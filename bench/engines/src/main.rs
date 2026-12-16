@@ -75,8 +75,8 @@ impl Zeta {
         };
         let lsm = Arc::new(Lsm::open(vfs, "state", opts).unwrap());
         let stop = Arc::new(AtomicBool::new(false));
-        // Two background threads, as the server's `zeta-storage` threads.
-        let bg = (0..2)
+        // Three background threads, as the server's `zeta-storage` threads.
+        let bg = (0..3)
             .map(|_| {
                 let (lsm, stop) = (lsm.clone(), stop.clone());
                 std::thread::spawn(move || {
