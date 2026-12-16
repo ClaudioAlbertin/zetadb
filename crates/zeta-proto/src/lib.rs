@@ -1,0 +1,426 @@
+//! The Zeta wire protocol (SPEC R-WIRE-1): protobuf messages generated from
+//! `proto/zeta/v1/zeta.proto`, the frame header, and conversions between
+//! wire messages and core types.
+
+use std::ops::Bound;
+
+use bytes::{BufMut, Bytes, BytesMut};
+use prost::Message;
+use zeta_core::{
+    Component, Condition, Error, IndexDef, IndexKey, Record, ScanItem, Tuple, WriteOp, WriteOutcome,
+};
+
+pub mod pb {
+    include!(concat!(env!("OUT_DIR"), "/zeta.v1.rs"));
+}
+
+// ---- framing -------------------------------------------------------------
+
+pub const HEADER_LEN: usize = 16;
+/// Largest accepted frame body. Bounds per-connection memory (SPEC §4.2).
+pub const MAX_FRAME_BODY: usize = 8 << 20;
+pub const MSG_REQUEST: u16 = 1;
+pub const MSG_RESPONSE: u16 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub len: u32,
+    pub request_id: u64,
+    pub msg_type: u16,
+    pub flags: u16,
+}
+
+impl Header {
+    pub fn decode(b: &[u8; HEADER_LEN]) -> Header {
+        Header {
+            len: u32::from_be_bytes(b[0..4].try_into().expect("4 bytes")),
+            request_id: u64::from_be_bytes(b[4..12].try_into().expect("8 bytes")),
+            msg_type: u16::from_be_bytes(b[12..14].try_into().expect("2 bytes")),
+            flags: u16::from_be_bytes(b[14..16].try_into().expect("2 bytes")),
+        }
+    }
+}
+
+/// Append a complete frame (header and body) to `out`.
+pub fn encode_frame(out: &mut BytesMut, request_id: u64, msg_type: u16, msg: &impl Message) {
+    let len = msg.encoded_len();
+    out.reserve(HEADER_LEN + len);
+    out.put_u32(len as u32);
+    out.put_u64(request_id);
+    out.put_u16(msg_type);
+    out.put_u16(0);
+    msg.encode(out).expect("BytesMut grows as needed");
+}
+
+// ---- core <-> wire conversions --------------------------------------------
+
+fn bad(msg: &str) -> Error {
+    Error::InvalidArgument(format!("malformed request: {msg}"))
+}
+
+pub fn tuple_to_pb(t: &Tuple) -> pb::Tuple {
+    use pb::component::Kind;
+    pb::Tuple {
+        components: t
+            .0
+            .iter()
+            .map(|c| pb::Component {
+                kind: Some(match c {
+                    Component::Null => Kind::Null(pb::Empty {}),
+                    Component::Bytes(b) => Kind::Bytes(Bytes::copy_from_slice(b)),
+                    Component::String(s) => Kind::String(s.clone()),
+                    Component::I64(v) => Kind::I64(*v),
+                    Component::U64(v) => Kind::U64(*v),
+                    Component::F64(v) => Kind::F64(*v),
+                    Component::Bool(v) => Kind::Bool(*v),
+                    Component::Uuid(u) => Kind::Uuid(Bytes::copy_from_slice(u)),
+                    Component::Timestamp(v) => Kind::Timestamp(*v),
+                }),
+            })
+            .collect(),
+    }
+}
+
+pub fn tuple_from_pb(t: Option<pb::Tuple>) -> Result<Tuple, Error> {
+    use pb::component::Kind;
+    let Some(t) = t else {
+        return Ok(Tuple::default());
+    };
+    t.components
+        .into_iter()
+        .map(|c| {
+            Ok(
+                match c.kind.ok_or_else(|| bad("component without a value"))? {
+                    Kind::Null(_) => Component::Null,
+                    Kind::Bytes(b) => Component::Bytes(b.to_vec()),
+                    Kind::String(s) => Component::String(s),
+                    Kind::I64(v) => Component::I64(v),
+                    Kind::U64(v) => Component::U64(v),
+                    Kind::F64(v) => Component::F64(v),
+                    Kind::Bool(v) => Component::Bool(v),
+                    Kind::Uuid(u) => Component::Uuid(
+                        u.as_ref()
+                            .try_into()
+                            .map_err(|_| bad("uuid must be 16 bytes"))?,
+                    ),
+                    Kind::Timestamp(v) => Component::Timestamp(v),
+                },
+            )
+        })
+        .collect::<Result<Vec<_>, Error>>()
+        .map(Tuple)
+}
+
+pub fn keys_to_pb(keys: &[IndexKey]) -> Vec<pb::IndexKey> {
+    keys.iter()
+        .map(|k| pb::IndexKey {
+            index: k.index.clone(),
+            key: Some(tuple_to_pb(&k.key)),
+        })
+        .collect()
+}
+
+pub fn keys_from_pb(keys: Vec<pb::IndexKey>) -> Result<Vec<IndexKey>, Error> {
+    keys.into_iter()
+        .map(|k| {
+            Ok(IndexKey {
+                index: k.index,
+                key: tuple_from_pb(k.key)?,
+            })
+        })
+        .collect()
+}
+
+pub fn cond_to_pb(c: &Option<Condition>) -> Option<pb::Condition> {
+    use pb::condition::Kind;
+    c.as_ref().map(|c| pb::Condition {
+        kind: Some(match c {
+            Condition::VersionIs(v) => Kind::VersionIs(*v),
+            Condition::Exists => Kind::Exists(pb::Empty {}),
+            Condition::NotExists => Kind::NotExists(pb::Empty {}),
+        }),
+    })
+}
+
+pub fn cond_from_pb(c: Option<pb::Condition>) -> Result<Option<Condition>, Error> {
+    use pb::condition::Kind;
+    let Some(c) = c else { return Ok(None) };
+    Ok(Some(
+        match c.kind.ok_or_else(|| bad("empty condition"))? {
+            Kind::VersionIs(v) => Condition::VersionIs(v),
+            Kind::Exists(_) => Condition::Exists,
+            Kind::NotExists(_) => Condition::NotExists,
+        },
+    ))
+}
+
+pub fn bound_to_pb(b: &Bound<Tuple>) -> pb::Bound {
+    use pb::bound::Kind;
+    pb::Bound {
+        kind: Some(match b {
+            Bound::Unbounded => Kind::Unbounded(pb::Empty {}),
+            Bound::Included(t) => Kind::Included(tuple_to_pb(t)),
+            Bound::Excluded(t) => Kind::Excluded(tuple_to_pb(t)),
+        }),
+    }
+}
+
+pub fn bound_from_pb(b: Option<pb::Bound>) -> Result<Bound<Tuple>, Error> {
+    use pb::bound::Kind;
+    Ok(match b.and_then(|b| b.kind) {
+        None | Some(Kind::Unbounded(_)) => Bound::Unbounded,
+        Some(Kind::Included(t)) => Bound::Included(tuple_from_pb(Some(t))?),
+        Some(Kind::Excluded(t)) => Bound::Excluded(tuple_from_pb(Some(t))?),
+    })
+}
+
+pub fn index_defs_to_pb(defs: &[IndexDef]) -> Vec<pb::IndexDef> {
+    defs.iter()
+        .map(|d| pb::IndexDef {
+            name: d.name.clone(),
+            unique: d.unique,
+        })
+        .collect()
+}
+
+pub fn index_def_from_pb(d: pb::IndexDef) -> IndexDef {
+    IndexDef {
+        name: d.name,
+        unique: d.unique,
+    }
+}
+
+pub fn record_to_pb(r: Record) -> pb::Record {
+    pb::Record {
+        pk: Some(tuple_to_pb(&r.pk)),
+        value: Bytes::from(r.value),
+        version: r.version,
+        keys: keys_to_pb(&r.keys),
+    }
+}
+
+pub fn record_from_pb(r: pb::Record) -> Result<Record, Error> {
+    Ok(Record {
+        pk: tuple_from_pb(r.pk)?,
+        value: r.value.to_vec(),
+        version: r.version,
+        keys: keys_from_pb(r.keys)?,
+    })
+}
+
+pub fn scan_item_from_pb(i: pb::ScanItem) -> Result<ScanItem, Error> {
+    Ok(ScanItem {
+        key: tuple_from_pb(i.key)?,
+        record: record_from_pb(i.record.ok_or_else(|| bad("scan item without record"))?)?,
+    })
+}
+
+pub fn write_op_to_pb(op: &WriteOp) -> pb::request::Op {
+    use pb::request::Op;
+    match op {
+        WriteOp::Put {
+            keyspace,
+            pk,
+            value,
+            keys,
+            cond,
+        } => Op::Put(pb::PutRequest {
+            keyspace: keyspace.clone(),
+            pk: Some(tuple_to_pb(pk)),
+            value: Bytes::copy_from_slice(value),
+            replace_keys: keys.is_some(),
+            keys: keys.as_deref().map(keys_to_pb).unwrap_or_default(),
+            cond: cond_to_pb(cond),
+        }),
+        WriteOp::AddKeys {
+            keyspace,
+            pk,
+            keys,
+            cond,
+        } => Op::AddKeys(pb::AddKeysRequest {
+            keyspace: keyspace.clone(),
+            pk: Some(tuple_to_pb(pk)),
+            keys: keys_to_pb(keys),
+            cond: cond_to_pb(cond),
+        }),
+        WriteOp::RemoveKeys {
+            keyspace,
+            pk,
+            keys,
+            cond,
+        } => Op::RemoveKeys(pb::RemoveKeysRequest {
+            keyspace: keyspace.clone(),
+            pk: Some(tuple_to_pb(pk)),
+            keys: keys_to_pb(keys),
+            cond: cond_to_pb(cond),
+        }),
+        WriteOp::Delete { keyspace, pk, cond } => Op::Delete(pb::DeleteRequest {
+            keyspace: keyspace.clone(),
+            pk: Some(tuple_to_pb(pk)),
+            cond: cond_to_pb(cond),
+        }),
+    }
+}
+
+pub fn write_outcome_to_pb(o: WriteOutcome) -> pb::WriteResult {
+    match o {
+        WriteOutcome::Written { version } => pb::WriteResult {
+            version,
+            deleted: false,
+            existed: false,
+        },
+        WriteOutcome::Deleted { existed } => pb::WriteResult {
+            version: 0,
+            deleted: true,
+            existed,
+        },
+    }
+}
+
+pub fn write_outcome_from_pb(w: pb::WriteResult) -> WriteOutcome {
+    if w.deleted {
+        WriteOutcome::Deleted { existed: w.existed }
+    } else {
+        WriteOutcome::Written { version: w.version }
+    }
+}
+
+pub fn error_to_pb(e: &Error) -> pb::Error {
+    use pb::ErrorCode as C;
+    let (code, current_version) = match e {
+        Error::KeyspaceNotFound(_) => (C::KeyspaceNotFound, None),
+        Error::IndexNotFound(_) => (C::IndexNotFound, None),
+        Error::AlreadyExists(_) => (C::AlreadyExists, None),
+        Error::NotFound => (C::NotFound, None),
+        Error::ConditionFailed { current_version } => (C::ConditionFailed, *current_version),
+        Error::UniqueViolation { .. } => (C::UniqueViolation, None),
+        Error::LimitExceeded(_) => (C::LimitExceeded, None),
+        Error::InvalidArgument(_) => (C::InvalidArgument, None),
+        Error::Overloaded => (C::Overloaded, None),
+        Error::DeadlineExceeded => (C::DeadlineExceeded, None),
+        Error::Unavailable(_) => (C::Unavailable, None),
+        Error::Storage(_) => (C::Storage, None),
+        Error::Corruption(_) => (C::Corruption, None),
+    };
+    // The detail carried in each variant travels in `message`.
+    let message = match e {
+        Error::KeyspaceNotFound(s) | Error::IndexNotFound(s) | Error::AlreadyExists(s) => s.clone(),
+        Error::UniqueViolation { index } => index.clone(),
+        Error::LimitExceeded(what) => what.to_string(),
+        Error::InvalidArgument(s)
+        | Error::Unavailable(s)
+        | Error::Storage(s)
+        | Error::Corruption(s) => s.clone(),
+        _ => String::new(),
+    };
+    pb::Error {
+        code: code as i32,
+        message,
+        current_version,
+    }
+}
+
+/// Limit names travel as text; map them back to the static names the core
+/// uses so errors round-trip exactly.
+fn limit_name(s: &str) -> &'static str {
+    for known in [
+        "key size",
+        "value size",
+        "indexes per keyspace",
+        "keys per record",
+        "scan limit",
+        "name length",
+    ] {
+        if s == known {
+            return known;
+        }
+    }
+    "unknown limit"
+}
+
+pub fn error_from_pb(e: pb::Error) -> Error {
+    use pb::ErrorCode as C;
+    let m = e.message;
+    match C::try_from(e.code).unwrap_or(C::Unspecified) {
+        C::KeyspaceNotFound => Error::KeyspaceNotFound(m),
+        C::IndexNotFound => Error::IndexNotFound(m),
+        C::AlreadyExists => Error::AlreadyExists(m),
+        C::NotFound => Error::NotFound,
+        C::ConditionFailed => Error::ConditionFailed {
+            current_version: e.current_version,
+        },
+        C::UniqueViolation => Error::UniqueViolation { index: m },
+        C::LimitExceeded => Error::LimitExceeded(limit_name(&m)),
+        C::InvalidArgument => Error::InvalidArgument(m),
+        C::Overloaded => Error::Overloaded,
+        C::DeadlineExceeded => Error::DeadlineExceeded,
+        C::Unavailable => Error::Unavailable(m),
+        C::Storage => Error::Storage(m),
+        C::Corruption => Error::Corruption(m),
+        C::Unspecified => Error::Unavailable(format!("unknown error code {}: {m}", e.code)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeta_core::tuple;
+
+    #[test]
+    fn tuple_roundtrip() {
+        let t = Tuple(vec![
+            Component::Null,
+            Component::Bytes(vec![0, 1]),
+            Component::String("é".into()),
+            Component::I64(-3),
+            Component::U64(u64::MAX),
+            Component::F64(1.5),
+            Component::Bool(true),
+            Component::Uuid([7; 16]),
+            Component::Timestamp(-1),
+        ]);
+        assert_eq!(tuple_from_pb(Some(tuple_to_pb(&t))).unwrap(), t);
+    }
+
+    #[test]
+    fn errors_roundtrip() {
+        for e in [
+            Error::KeyspaceNotFound("k".into()),
+            Error::ConditionFailed {
+                current_version: Some(3),
+            },
+            Error::ConditionFailed {
+                current_version: None,
+            },
+            Error::LimitExceeded("key size"),
+            Error::UniqueViolation { index: "u".into() },
+            Error::Overloaded,
+        ] {
+            assert_eq!(error_from_pb(error_to_pb(&e)), e);
+        }
+    }
+
+    #[test]
+    fn frame_header() {
+        let mut out = BytesMut::new();
+        let msg = pb::Request {
+            timeout_ms: 5,
+            op: Some(pb::request::Op::Get(pb::GetRequest {
+                keyspace: "a".into(),
+                pk: Some(tuple_to_pb(&tuple![1u64])),
+            })),
+        };
+        encode_frame(&mut out, 42, MSG_REQUEST, &msg);
+        let h = Header::decode(out[..HEADER_LEN].try_into().unwrap());
+        assert_eq!(
+            h,
+            Header {
+                len: (out.len() - HEADER_LEN) as u32,
+                request_id: 42,
+                msg_type: MSG_REQUEST,
+                flags: 0
+            }
+        );
+        assert_eq!(pb::Request::decode(&out[HEADER_LEN..]).unwrap(), msg);
+    }
+}

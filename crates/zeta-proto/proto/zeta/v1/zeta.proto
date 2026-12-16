@@ -1,0 +1,200 @@
+// Zeta native protocol, version 1 (SPEC §3.4, R-WIRE-1).
+//
+// Every frame is a 16-byte header followed by one protobuf message:
+//   u32 body_length | u64 request_id | u16 message_type | u16 flags   (big-endian)
+// message_type 1 = Request (client to server), 2 = Response (server to client).
+// Requests are multiplexed: responses carry the request id and may arrive in
+// any order.
+//
+// Evolution rules: never reuse or renumber a field; unknown fields are ignored.
+
+syntax = "proto3";
+
+package zeta.v1;
+
+message Empty {}
+
+// One key component (R-DATA-4).
+message Component {
+  oneof kind {
+    Empty null = 1;
+    bytes bytes = 2;
+    string string = 3;
+    sint64 i64 = 4;
+    uint64 u64 = 5;
+    double f64 = 6;
+    bool bool = 7;
+    bytes uuid = 8;       // exactly 16 bytes
+    sint64 timestamp = 9; // microseconds since the Unix epoch
+  }
+}
+
+message Tuple {
+  repeated Component components = 1;
+}
+
+message IndexKey {
+  string index = 1;
+  Tuple key = 2;
+}
+
+message IndexDef {
+  string name = 1;
+  bool unique = 2;
+}
+
+// A precondition on a record (R-API-1).
+message Condition {
+  oneof kind {
+    uint64 version_is = 1;
+    Empty exists = 2;
+    Empty not_exists = 3;
+  }
+}
+
+message Bound {
+  oneof kind {
+    Empty unbounded = 1;
+    Tuple included = 2;
+    Tuple excluded = 3;
+  }
+}
+
+message CreateKeyspaceRequest {
+  string name = 1;
+  repeated IndexDef indexes = 2;
+}
+
+message CreateIndexRequest {
+  string keyspace = 1;
+  IndexDef index = 2;
+}
+
+message PutRequest {
+  string keyspace = 1;
+  Tuple pk = 2;
+  bytes value = 3;
+  // When true, `keys` replaces the record's whole key set. When false, the
+  // key set is left unchanged.
+  bool replace_keys = 4;
+  repeated IndexKey keys = 5;
+  Condition cond = 6;
+}
+
+message AddKeysRequest {
+  string keyspace = 1;
+  Tuple pk = 2;
+  repeated IndexKey keys = 3;
+  Condition cond = 4;
+}
+
+message RemoveKeysRequest {
+  string keyspace = 1;
+  Tuple pk = 2;
+  repeated IndexKey keys = 3;
+  Condition cond = 4;
+}
+
+message DeleteRequest {
+  string keyspace = 1;
+  Tuple pk = 2;
+  Condition cond = 3;
+}
+
+message GetRequest {
+  string keyspace = 1;
+  Tuple pk = 2;
+}
+
+message GetByRequest {
+  string keyspace = 1;
+  string index = 2;
+  Tuple key = 3;
+}
+
+message ScanRequest {
+  string keyspace = 1;
+  string index = 2; // empty: the primary key
+  Bound start = 3;
+  Bound end = 4;
+  bool reverse = 5;
+  uint32 limit = 6;
+  bytes cursor = 7; // empty: start from the beginning
+}
+
+message Request {
+  // Relative deadline in milliseconds; 0 means the server default (R-API-3).
+  uint32 timeout_ms = 1;
+  oneof op {
+    CreateKeyspaceRequest create_keyspace = 10;
+    CreateIndexRequest create_index = 11;
+    PutRequest put = 12;
+    AddKeysRequest add_keys = 13;
+    RemoveKeysRequest remove_keys = 14;
+    DeleteRequest delete = 15;
+    GetRequest get = 16;
+    GetByRequest get_by = 17;
+    ScanRequest scan = 18;
+  }
+}
+
+message Record {
+  Tuple pk = 1;
+  bytes value = 2;
+  uint64 version = 3;
+  repeated IndexKey keys = 4;
+}
+
+message WriteResult {
+  uint64 version = 1;  // the new version; 0 for deletes
+  bool deleted = 2;    // true for deletes
+  bool existed = 3;    // deletes only: whether a record existed
+}
+
+message GetResponse {
+  Record record = 1; // absent: not found
+}
+
+message ScanItem {
+  Tuple key = 1;
+  Record record = 2;
+}
+
+message ScanResponse {
+  repeated ScanItem items = 1;
+  bytes cursor = 2; // empty: no more results
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  KEYSPACE_NOT_FOUND = 1;
+  INDEX_NOT_FOUND = 2;
+  ALREADY_EXISTS = 3;
+  NOT_FOUND = 4;
+  CONDITION_FAILED = 5;
+  UNIQUE_VIOLATION = 6;
+  LIMIT_EXCEEDED = 7;
+  INVALID_ARGUMENT = 8;
+  OVERLOADED = 9;
+  DEADLINE_EXCEEDED = 10;
+  UNAVAILABLE = 11;
+  STORAGE = 12;
+  CORRUPTION = 13;
+}
+
+message Error {
+  ErrorCode code = 1;
+  string message = 2;
+  // CONDITION_FAILED only.
+  optional uint64 current_version = 3;
+}
+
+message Response {
+  oneof result {
+    Error error = 1;
+    Empty ok = 2;
+    WriteResult write = 3;
+    GetResponse get = 4;
+    ScanResponse scan = 5;
+  }
+}

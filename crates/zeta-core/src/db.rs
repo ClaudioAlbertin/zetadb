@@ -1,0 +1,549 @@
+//! The single-node database engine: the data model (SPEC §2, §3.1) on top of
+//! the ordered byte store.
+//!
+//! Concurrency: reads run concurrently on snapshots. Writes are serialized by
+//! one writer lock; callers batch many write operations into one durable
+//! commit ([`Db::write_batch`]) to amortize fsync (group commit).
+
+use std::ops::Bound;
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+
+use crate::catalog::{Catalog, IndexMeta, KeyspaceDef};
+use crate::error::{Error, Result};
+use crate::layout::{self, PREFIX_LEN, PRIMARY_INDEX, SEP};
+use crate::limits::*;
+use crate::record::StoredRecord;
+use crate::simdisk::SimDisk;
+use crate::store::{ReadView, Store, StoreOptions, WriteView};
+use crate::tuple::Tuple;
+use crate::types::*;
+
+#[derive(Clone, Debug)]
+pub struct DbOptions {
+    pub cache_bytes: usize,
+    pub quick_repair: bool,
+    /// Benchmark experiments only: acknowledge writes without fsync. NOT
+    /// durable; violates R-STOR-3.
+    pub unsafe_no_fsync: bool,
+}
+
+impl Default for DbOptions {
+    fn default() -> Self {
+        DbOptions {
+            cache_bytes: 256 << 20,
+            quick_repair: true,
+            unsafe_no_fsync: false,
+        }
+    }
+}
+
+impl DbOptions {
+    fn store(&self) -> StoreOptions {
+        StoreOptions {
+            cache_bytes: self.cache_bytes,
+            quick_repair: self.quick_repair,
+            unsafe_no_fsync: self.unsafe_no_fsync,
+        }
+    }
+}
+
+pub struct Db {
+    store: Store,
+    catalog: RwLock<Arc<Catalog>>,
+    /// Held for the duration of every write. Contains the last version
+    /// assigned.
+    writer: Mutex<u64>,
+}
+
+const LAST_VERSION: &str = "last_version";
+
+impl Db {
+    pub fn open_file(path: &Path, opts: DbOptions) -> Result<Db> {
+        Self::init(Store::open_file(path, &opts.store())?)
+    }
+
+    pub fn open_sim(disk: SimDisk, opts: DbOptions) -> Result<Db> {
+        Self::init(Store::open_backend(disk, &opts.store())?)
+    }
+
+    fn init(store: Store) -> Result<Db> {
+        let view = store.read()?;
+        let mut catalog = Catalog::default();
+        let p = layout::prefix(layout::SYSTEM_KS, layout::CATALOG_INDEX);
+        let mut end = p.clone();
+        end.push(0xFF);
+        view.scan(Bound::Included(&p), Bound::Excluded(&end), false, |_, v| {
+            let def = KeyspaceDef::decode(v)?;
+            catalog.by_name.insert(def.name.clone(), Arc::new(def));
+            Ok(true)
+        })?;
+        let last = match view.get(&layout::meta_key(LAST_VERSION))? {
+            Some(b) => u64::from_be_bytes(
+                b.try_into()
+                    .map_err(|_| Error::Corruption("bad last_version".into()))?,
+            ),
+            None => 0,
+        };
+        Ok(Db {
+            store,
+            catalog: RwLock::new(Arc::new(catalog)),
+            writer: Mutex::new(last),
+        })
+    }
+
+    /// The last version assigned to any write. Versions come from one
+    /// counter, so this is the database's logical write clock.
+    pub fn last_version(&self) -> u64 {
+        *self.lock_writer()
+    }
+
+    pub fn catalog(&self) -> Arc<Catalog> {
+        self.catalog.read().expect("catalog lock poisoned").clone()
+    }
+
+    fn lock_writer(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.writer.lock().expect("writer lock poisoned")
+    }
+
+    // ---- keyspaces and indexes -------------------------------------------
+
+    /// Create a keyspace. Idempotent if a keyspace with exactly these
+    /// indexes already exists.
+    pub fn create_keyspace(&self, name: &str, indexes: &[IndexDef]) -> Result<()> {
+        validate_name(name)?;
+        if indexes.len() > MAX_INDEXES_PER_KEYSPACE {
+            return Err(Error::LimitExceeded("indexes per keyspace"));
+        }
+        for (i, d) in indexes.iter().enumerate() {
+            validate_name(&d.name)?;
+            if indexes[..i].iter().any(|o| o.name == d.name) {
+                return Err(Error::InvalidArgument(format!(
+                    "duplicate index name {}",
+                    d.name
+                )));
+            }
+        }
+        let _w = self.lock_writer();
+        let cat = self.catalog();
+        if let Some(existing) = cat.by_name.get(name) {
+            let same = existing.indexes.len() == indexes.len()
+                && existing
+                    .indexes
+                    .iter()
+                    .zip(indexes)
+                    .all(|(a, b)| a.name == b.name && a.unique == b.unique);
+            return if same {
+                Ok(())
+            } else {
+                Err(Error::AlreadyExists(name.to_string()))
+            };
+        }
+        let def = KeyspaceDef {
+            id: cat.next_keyspace_id(),
+            name: name.to_string(),
+            indexes: indexes
+                .iter()
+                .enumerate()
+                .map(|(i, d)| IndexMeta {
+                    id: i as u16 + 1,
+                    name: d.name.clone(),
+                    unique: d.unique,
+                })
+                .collect(),
+        };
+        self.store
+            .write(|w| w.insert(&layout::catalog_key(name), &def.encode()))?;
+        self.publish(cat, def);
+        Ok(())
+    }
+
+    /// Add an index to a keyspace. Metadata only: the index starts empty and
+    /// clients populate it with `add_keys` (R-DATA-7). Idempotent if an
+    /// identical index exists.
+    pub fn create_index(&self, keyspace: &str, index: &IndexDef) -> Result<()> {
+        validate_name(&index.name)?;
+        let _w = self.lock_writer();
+        let cat = self.catalog();
+        let ks = cat.get(keyspace)?;
+        if let Some(i) = ks.indexes.iter().find(|i| i.name == index.name) {
+            return if i.unique == index.unique {
+                Ok(())
+            } else {
+                Err(Error::AlreadyExists(index.name.clone()))
+            };
+        }
+        if ks.indexes.len() >= MAX_INDEXES_PER_KEYSPACE {
+            return Err(Error::LimitExceeded("indexes per keyspace"));
+        }
+        let mut def = (**ks).clone();
+        let id = def.indexes.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        def.indexes.push(IndexMeta {
+            id,
+            name: index.name.clone(),
+            unique: index.unique,
+        });
+        self.store
+            .write(|w| w.insert(&layout::catalog_key(keyspace), &def.encode()))?;
+        self.publish(cat, def);
+        Ok(())
+    }
+
+    fn publish(&self, old: Arc<Catalog>, def: KeyspaceDef) {
+        let mut cat = (*old).clone();
+        cat.by_name.insert(def.name.clone(), Arc::new(def));
+        *self.catalog.write().expect("catalog lock poisoned") = Arc::new(cat);
+    }
+
+    // ---- writes -----------------------------------------------------------
+
+    /// Apply `ops` in order in one durable commit. Each op succeeds or fails
+    /// on its own and sees the effects of earlier ops in the batch. The outer
+    /// `Err` means the commit itself failed and nothing was applied.
+    pub fn write_batch(&self, ops: &[WriteOp]) -> Result<Vec<Result<WriteOutcome>>> {
+        let mut guard = self.lock_writer();
+        let cat = self.catalog();
+        let mut version = *guard;
+        let results = self.store.write(|w| {
+            let results: Vec<_> = ops
+                .iter()
+                .map(|op| apply(w, &cat, op, &mut version))
+                .collect();
+            // A storage error inside an op poisons the whole batch.
+            if let Some(Err(e @ (Error::Storage(_) | Error::Corruption(_)))) = results
+                .iter()
+                .find(|r| matches!(r, Err(Error::Storage(_) | Error::Corruption(_))))
+            {
+                return Err(e.clone());
+            }
+            if version != *guard {
+                w.insert(&layout::meta_key(LAST_VERSION), &version.to_be_bytes())?;
+            }
+            Ok(results)
+        })?;
+        *guard = version;
+        Ok(results)
+    }
+
+    /// Convenience: one op in its own commit.
+    pub fn write(&self, op: WriteOp) -> Result<WriteOutcome> {
+        self.write_batch(std::slice::from_ref(&op))?
+            .pop()
+            .expect("one result per op")
+    }
+
+    // ---- reads ------------------------------------------------------------
+
+    pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
+        let cat = self.catalog();
+        let ks = cat.get(keyspace)?;
+        let pk_enc = encode_key(pk)?;
+        let view = self.store.read()?;
+        read_record(&view, ks, &pk_enc)
+    }
+
+    /// Exact lookup on a unique index.
+    pub fn get_by(&self, keyspace: &str, index: &str, key: &Tuple) -> Result<Option<Record>> {
+        let cat = self.catalog();
+        let ks = cat.get(keyspace)?;
+        let idx = ks.index(index)?;
+        if !idx.unique {
+            return Err(Error::InvalidArgument(format!(
+                "get_by needs a unique index; {index} is not unique"
+            )));
+        }
+        let key_enc = key.encode();
+        if key_enc.len() > MAX_KEY_BYTES {
+            return Err(Error::LimitExceeded("key size"));
+        }
+        let view = self.store.read()?;
+        match view.get(&layout::unique_entry_key(ks.id, idx.id, &key_enc))? {
+            None => Ok(None),
+            Some(pk_enc) => match read_record(&view, ks, &pk_enc)? {
+                Some(r) => Ok(Some(r)),
+                None => Err(Error::Corruption(format!(
+                    "index {index} points to a missing record"
+                ))),
+            },
+        }
+    }
+
+    pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
+        let cat = self.catalog();
+        let ks = cat.get(&req.keyspace)?;
+        let idx: Option<&IndexMeta> = req.index.as_deref().map(|i| ks.index(i)).transpose()?;
+        if req.limit == 0 {
+            return Err(Error::InvalidArgument(
+                "scan limit must be at least 1".into(),
+            ));
+        }
+        if req.limit > MAX_SCAN_LIMIT {
+            return Err(Error::LimitExceeded("scan limit"));
+        }
+        let index_id = idx.map_or(PRIMARY_INDEX, |i| i.id);
+        let (mut lo, mut hi) = layout::storage_bounds(ks.id, index_id, &req.start, &req.end);
+        if let Some(c) = &req.cursor {
+            if !c.starts_with(&layout::prefix(ks.id, index_id)) {
+                return Err(Error::InvalidArgument(
+                    "cursor does not belong to this scan".into(),
+                ));
+            }
+            if req.reverse {
+                hi = Bound::Excluded(c.clone());
+            } else {
+                lo = Bound::Excluded(c.clone());
+            }
+        }
+        let view = self.store.read()?;
+        let mut items = Vec::new();
+        let mut bytes = 0usize;
+        let mut last_key: Option<Vec<u8>> = None;
+        let limit = req.limit as usize;
+        view.scan(as_ref(&lo), as_ref(&hi), req.reverse, |k, v| {
+            let rest = &k[PREFIX_LEN..];
+            let item = match idx {
+                None => {
+                    let pk_enc = &rest[..rest.len() - 1];
+                    let pk = Tuple::decode(pk_enc)?;
+                    ScanItem {
+                        key: pk.clone(),
+                        record: to_record(ks, pk, StoredRecord::decode(v)?)?,
+                    }
+                }
+                Some(i) => {
+                    let (ikey, used) = Tuple::decode_prefix(rest)?;
+                    if rest.get(used) != Some(&SEP) {
+                        return Err(Error::Corruption("malformed index entry".into()));
+                    }
+                    let pk_enc = if i.unique { v } else { &rest[used + 1..] };
+                    let record = read_record(&view, ks, pk_enc)?.ok_or_else(|| {
+                        Error::Corruption(format!("index {} points to a missing record", i.name))
+                    })?;
+                    ScanItem { key: ikey, record }
+                }
+            };
+            bytes += item.record.value.len();
+            items.push(item);
+            last_key = Some(k.to_vec());
+            Ok(items.len() < limit && bytes < MAX_SCAN_BYTES)
+        })?;
+        let full = items.len() >= limit || bytes >= MAX_SCAN_BYTES;
+        Ok(ScanPage {
+            items,
+            cursor: if full { last_key } else { None },
+        })
+    }
+}
+
+fn as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    match b {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::InvalidArgument("names must not be empty".into()));
+    }
+    if name.len() > MAX_NAME_BYTES {
+        return Err(Error::LimitExceeded("name length"));
+    }
+    Ok(())
+}
+
+/// Validate and encode a primary or secondary key.
+fn encode_key(t: &Tuple) -> Result<Vec<u8>> {
+    if t.is_empty() {
+        return Err(Error::InvalidArgument(
+            "keys need at least one component".into(),
+        ));
+    }
+    let enc = t.encode();
+    if enc.len() > MAX_KEY_BYTES {
+        return Err(Error::LimitExceeded("key size"));
+    }
+    Ok(enc)
+}
+
+fn read_record(view: &ReadView, ks: &KeyspaceDef, pk_enc: &[u8]) -> Result<Option<Record>> {
+    match view.get(&layout::record_key(ks.id, pk_enc))? {
+        None => Ok(None),
+        Some(b) => Ok(Some(to_record(
+            ks,
+            Tuple::decode(pk_enc)?,
+            StoredRecord::decode(&b)?,
+        )?)),
+    }
+}
+
+fn to_record(ks: &KeyspaceDef, pk: Tuple, s: StoredRecord) -> Result<Record> {
+    let mut keys = Vec::with_capacity(s.keys.len());
+    for (id, k) in &s.keys {
+        keys.push((ks.index_by_id(*id)?.name.clone(), k));
+    }
+    keys.sort();
+    let keys = keys
+        .into_iter()
+        .map(|(index, k)| {
+            Ok(IndexKey {
+                index,
+                key: Tuple::decode(k)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Record {
+        pk,
+        value: s.value,
+        version: s.version,
+        keys,
+    })
+}
+
+type KeySet = Vec<(u16, Vec<u8>)>;
+
+/// Validate keys and convert them into a sorted, duplicate-free key set.
+fn resolve_keys(ks: &KeyspaceDef, keys: &[IndexKey]) -> Result<KeySet> {
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        let idx = ks.index(&k.index)?;
+        out.push((idx.id, encode_key(&k.key)?));
+    }
+    out.sort();
+    out.dedup();
+    if out.len() > MAX_KEYS_PER_RECORD {
+        return Err(Error::LimitExceeded("keys per record"));
+    }
+    Ok(out)
+}
+
+/// Apply one op inside a write transaction. All validation happens before
+/// the first mutation, so a failed op leaves no trace.
+fn apply(
+    w: &mut WriteView,
+    cat: &Catalog,
+    op: &WriteOp,
+    version: &mut u64,
+) -> Result<WriteOutcome> {
+    let ks = cat.get(op.keyspace())?;
+    let (pk, cond) = match op {
+        WriteOp::Put { pk, cond, .. }
+        | WriteOp::AddKeys { pk, cond, .. }
+        | WriteOp::RemoveKeys { pk, cond, .. }
+        | WriteOp::Delete { pk, cond, .. } => (pk, cond),
+    };
+    let pk_enc = encode_key(pk)?;
+    // Stateless validation.
+    let request_keys = match op {
+        WriteOp::Put { value, keys, .. } => {
+            if value.len() > MAX_VALUE_BYTES {
+                return Err(Error::LimitExceeded("value size"));
+            }
+            keys.as_ref().map(|k| resolve_keys(ks, k)).transpose()?
+        }
+        WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => {
+            Some(resolve_keys(ks, keys)?)
+        }
+        WriteOp::Delete { .. } => None,
+    };
+    // Stateful checks.
+    let rkey = layout::record_key(ks.id, &pk_enc);
+    let current = w
+        .get(&rkey)?
+        .map(|b| StoredRecord::decode(&b))
+        .transpose()?;
+    let current_version = current.as_ref().map(|r| r.version);
+    if let Some(c) = cond
+        && !c.holds(current_version)
+    {
+        return Err(Error::ConditionFailed { current_version });
+    }
+    let old_keys: KeySet = current.as_ref().map(|r| r.keys.clone()).unwrap_or_default();
+    let (new_keys, value) = match op {
+        WriteOp::Put { value, .. } => (
+            request_keys.unwrap_or_else(|| old_keys.clone()),
+            value.clone(),
+        ),
+        WriteOp::AddKeys { .. } | WriteOp::RemoveKeys { .. } => {
+            let cur = current.ok_or(Error::NotFound)?;
+            let req = request_keys.expect("validated above");
+            let mut merged: KeySet = if matches!(op, WriteOp::AddKeys { .. }) {
+                old_keys.iter().chain(req.iter()).cloned().collect()
+            } else {
+                old_keys
+                    .iter()
+                    .filter(|k| !req.contains(k))
+                    .cloned()
+                    .collect()
+            };
+            merged.sort();
+            merged.dedup();
+            if merged.len() > MAX_KEYS_PER_RECORD {
+                return Err(Error::LimitExceeded("keys per record"));
+            }
+            (merged, cur.value)
+        }
+        WriteOp::Delete { .. } => {
+            if current.is_none() {
+                return Ok(WriteOutcome::Deleted { existed: false });
+            }
+            update_index_entries(w, ks, &pk_enc, &old_keys, &Vec::new())?;
+            w.remove(&rkey)?;
+            return Ok(WriteOutcome::Deleted { existed: true });
+        }
+    };
+    update_index_entries(w, ks, &pk_enc, &old_keys, &new_keys)?;
+    *version += 1;
+    w.insert(
+        &rkey,
+        &StoredRecord {
+            version: *version,
+            keys: new_keys,
+            value,
+        }
+        .encode(),
+    )?;
+    Ok(WriteOutcome::Written { version: *version })
+}
+
+/// Move the record's index entries from `old` to `new`. Checks unique
+/// constraints before mutating anything.
+fn update_index_entries(
+    w: &mut WriteView,
+    ks: &KeyspaceDef,
+    pk_enc: &[u8],
+    old: &KeySet,
+    new: &KeySet,
+) -> Result<()> {
+    let added: Vec<_> = new.iter().filter(|k| !old.contains(k)).collect();
+    let removed: Vec<_> = old.iter().filter(|k| !new.contains(k)).collect();
+    for (id, key) in &added {
+        let idx = ks.index_by_id(*id)?;
+        if idx.unique
+            && let Some(owner) = w.get(&layout::unique_entry_key(ks.id, *id, key))?
+            && owner != pk_enc
+        {
+            return Err(Error::UniqueViolation {
+                index: idx.name.clone(),
+            });
+        }
+    }
+    for (id, key) in removed {
+        let unique = ks.index_by_id(*id)?.unique;
+        let k = if unique {
+            layout::unique_entry_key(ks.id, *id, key)
+        } else {
+            layout::nonunique_entry_key(ks.id, *id, key, pk_enc)
+        };
+        w.remove(&k)?;
+    }
+    for (id, key) in added {
+        if ks.index_by_id(*id)?.unique {
+            w.insert(&layout::unique_entry_key(ks.id, *id, key), pk_enc)?;
+        } else {
+            w.insert(&layout::nonunique_entry_key(ks.id, *id, key, pk_enc), &[])?;
+        }
+    }
+    Ok(())
+}

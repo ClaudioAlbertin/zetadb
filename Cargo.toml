@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/zeta-core", "crates/zeta-proto", "crates/zeta-server", "crates/zeta-client", "crates/zeta-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+zeta-core = { path = "crates/zeta-core" }
+zeta-proto = { path = "crates/zeta-proto" }
+zeta-client = { path = "crates/zeta-client" }
+redb = "5"
+prost = "0.14"
+prost-build = "0.14"
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+hdrhistogram = "7"
+tokio-postgres = "0.7"
+
+[profile.release]
+debug = 1
+codegen-units = 1
+lto = "thin"
+
+[profile.bench]
+inherits = "release"

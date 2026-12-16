@@ -1,0 +1,313 @@
+//! The reference model (SPEC R-VER-1): a deliberately simple, in-memory,
+//! obviously-correct implementation of the data model and API semantics.
+//! Randomized tests run the same operations against the model and the real
+//! engine and require identical results.
+//!
+//! The model works on structured tuples only. It never uses the byte encoding
+//! except to measure key sizes for limits.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::{Error, Result};
+use crate::limits::*;
+use crate::tuple::Tuple;
+use crate::types::*;
+
+#[derive(Clone, Debug, Default)]
+pub struct Model {
+    keyspaces: BTreeMap<String, Keyspace>,
+    version: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Keyspace {
+    indexes: Vec<IndexDef>,
+    records: BTreeMap<Tuple, Rec>,
+}
+
+#[derive(Clone, Debug)]
+struct Rec {
+    value: Vec<u8>,
+    version: u64,
+    keys: BTreeSet<IndexKey>,
+}
+
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::InvalidArgument("empty name".into()));
+    }
+    if name.len() > MAX_NAME_BYTES {
+        return Err(Error::LimitExceeded("name length"));
+    }
+    Ok(())
+}
+
+fn check_key(t: &Tuple) -> Result<()> {
+    if t.is_empty() {
+        return Err(Error::InvalidArgument("empty key".into()));
+    }
+    if t.encode().len() > MAX_KEY_BYTES {
+        return Err(Error::LimitExceeded("key size"));
+    }
+    Ok(())
+}
+
+impl Keyspace {
+    fn index(&self, name: &str) -> Result<&IndexDef> {
+        self.indexes
+            .iter()
+            .find(|i| i.name == name)
+            .ok_or_else(|| Error::IndexNotFound(name.to_string()))
+    }
+
+    fn check_keys(&self, keys: &[IndexKey]) -> Result<BTreeSet<IndexKey>> {
+        for k in keys {
+            self.index(&k.index)?;
+            check_key(&k.key)?;
+        }
+        let set: BTreeSet<IndexKey> = keys.iter().cloned().collect();
+        if set.len() > MAX_KEYS_PER_RECORD {
+            return Err(Error::LimitExceeded("keys per record"));
+        }
+        Ok(set)
+    }
+
+    fn record(&self, pk: &Tuple) -> Record {
+        let r = &self.records[pk];
+        Record {
+            pk: pk.clone(),
+            value: r.value.clone(),
+            version: r.version,
+            keys: r.keys.iter().cloned().collect(),
+        }
+    }
+}
+
+impl Model {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn last_version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn keyspace_names(&self) -> Vec<String> {
+        self.keyspaces.keys().cloned().collect()
+    }
+
+    pub fn indexes(&self, keyspace: &str) -> Vec<IndexDef> {
+        self.keyspaces
+            .get(keyspace)
+            .map(|k| k.indexes.clone())
+            .unwrap_or_default()
+    }
+
+    fn ks(&self, name: &str) -> Result<&Keyspace> {
+        self.keyspaces
+            .get(name)
+            .ok_or_else(|| Error::KeyspaceNotFound(name.to_string()))
+    }
+
+    pub fn create_keyspace(&mut self, name: &str, indexes: &[IndexDef]) -> Result<()> {
+        check_name(name)?;
+        if indexes.len() > MAX_INDEXES_PER_KEYSPACE {
+            return Err(Error::LimitExceeded("indexes per keyspace"));
+        }
+        for (i, d) in indexes.iter().enumerate() {
+            check_name(&d.name)?;
+            if indexes[..i].iter().any(|o| o.name == d.name) {
+                return Err(Error::InvalidArgument("duplicate index".into()));
+            }
+        }
+        if let Some(k) = self.keyspaces.get(name) {
+            return if k.indexes == indexes {
+                Ok(())
+            } else {
+                Err(Error::AlreadyExists(name.to_string()))
+            };
+        }
+        self.keyspaces.insert(
+            name.to_string(),
+            Keyspace {
+                indexes: indexes.to_vec(),
+                records: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn create_index(&mut self, keyspace: &str, index: &IndexDef) -> Result<()> {
+        check_name(&index.name)?;
+        let ks = self
+            .keyspaces
+            .get_mut(keyspace)
+            .ok_or_else(|| Error::KeyspaceNotFound(keyspace.to_string()))?;
+        if let Some(i) = ks.indexes.iter().find(|i| i.name == index.name) {
+            return if i.unique == index.unique {
+                Ok(())
+            } else {
+                Err(Error::AlreadyExists(index.name.clone()))
+            };
+        }
+        if ks.indexes.len() >= MAX_INDEXES_PER_KEYSPACE {
+            return Err(Error::LimitExceeded("indexes per keyspace"));
+        }
+        ks.indexes.push(index.clone());
+        Ok(())
+    }
+
+    pub fn apply(&mut self, op: &WriteOp) -> Result<WriteOutcome> {
+        let ks = self.ks(op.keyspace())?;
+        let (pk, cond) = match op {
+            WriteOp::Put { pk, cond, .. }
+            | WriteOp::AddKeys { pk, cond, .. }
+            | WriteOp::RemoveKeys { pk, cond, .. }
+            | WriteOp::Delete { pk, cond, .. } => (pk, cond),
+        };
+        check_key(pk)?;
+        let req_keys = match op {
+            WriteOp::Put { value, keys, .. } => {
+                if value.len() > MAX_VALUE_BYTES {
+                    return Err(Error::LimitExceeded("value size"));
+                }
+                keys.as_ref().map(|k| ks.check_keys(k)).transpose()?
+            }
+            WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => {
+                Some(ks.check_keys(keys)?)
+            }
+            WriteOp::Delete { .. } => None,
+        };
+        let current = ks.records.get(pk);
+        let current_version = current.map(|r| r.version);
+        if let Some(c) = cond
+            && !c.holds(current_version)
+        {
+            return Err(Error::ConditionFailed { current_version });
+        }
+        let old_keys = current.map(|r| r.keys.clone()).unwrap_or_default();
+        let (new_keys, value) = match op {
+            WriteOp::Put { value, .. } => {
+                (req_keys.unwrap_or_else(|| old_keys.clone()), value.clone())
+            }
+            WriteOp::AddKeys { .. } => {
+                let cur = current.ok_or(Error::NotFound)?;
+                let merged: BTreeSet<_> = old_keys
+                    .union(req_keys.as_ref().unwrap())
+                    .cloned()
+                    .collect();
+                if merged.len() > MAX_KEYS_PER_RECORD {
+                    return Err(Error::LimitExceeded("keys per record"));
+                }
+                (merged, cur.value.clone())
+            }
+            WriteOp::RemoveKeys { .. } => {
+                let cur = current.ok_or(Error::NotFound)?;
+                (
+                    old_keys
+                        .difference(req_keys.as_ref().unwrap())
+                        .cloned()
+                        .collect(),
+                    cur.value.clone(),
+                )
+            }
+            WriteOp::Delete { .. } => {
+                let ks = self.keyspaces.get_mut(op.keyspace()).unwrap();
+                return Ok(WriteOutcome::Deleted {
+                    existed: ks.records.remove(pk).is_some(),
+                });
+            }
+        };
+        // Unique constraints: no other record may hold an added unique key.
+        for k in new_keys.difference(&old_keys) {
+            if ks.index(&k.index)?.unique
+                && ks
+                    .records
+                    .iter()
+                    .any(|(opk, r)| opk != pk && r.keys.contains(k))
+            {
+                return Err(Error::UniqueViolation {
+                    index: k.index.clone(),
+                });
+            }
+        }
+        self.version += 1;
+        let version = self.version;
+        let ks = self.keyspaces.get_mut(op.keyspace()).unwrap();
+        ks.records.insert(
+            pk.clone(),
+            Rec {
+                value,
+                version,
+                keys: new_keys,
+            },
+        );
+        Ok(WriteOutcome::Written { version })
+    }
+
+    pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
+        let ks = self.ks(keyspace)?;
+        check_key(pk)?;
+        Ok(ks.records.contains_key(pk).then(|| ks.record(pk)))
+    }
+
+    pub fn get_by(&self, keyspace: &str, index: &str, key: &Tuple) -> Result<Option<Record>> {
+        let ks = self.ks(keyspace)?;
+        if !ks.index(index)?.unique {
+            return Err(Error::InvalidArgument("not unique".into()));
+        }
+        if key.encode().len() > MAX_KEY_BYTES {
+            return Err(Error::LimitExceeded("key size"));
+        }
+        let ik = IndexKey::new(index, key.clone());
+        Ok(ks
+            .records
+            .iter()
+            .find(|(_, r)| r.keys.contains(&ik))
+            .map(|(pk, _)| ks.record(pk)))
+    }
+
+    /// The complete, unpaginated result of a scan (`limit` and `cursor` are
+    /// validated but otherwise ignored).
+    pub fn scan_all(&self, req: &ScanRequest) -> Result<Vec<ScanItem>> {
+        let ks = self.ks(&req.keyspace)?;
+        if let Some(i) = &req.index {
+            ks.index(i)?;
+        }
+        if req.limit == 0 {
+            return Err(Error::InvalidArgument("limit".into()));
+        }
+        if req.limit > MAX_SCAN_LIMIT {
+            return Err(Error::LimitExceeded("scan limit"));
+        }
+        let mut entries: Vec<(Tuple, Tuple)> = match &req.index {
+            None => ks
+                .records
+                .keys()
+                .map(|pk| (pk.clone(), pk.clone()))
+                .collect(),
+            Some(i) => ks
+                .records
+                .iter()
+                .flat_map(|(pk, r)| {
+                    r.keys
+                        .iter()
+                        .filter(|k| &k.index == i)
+                        .map(move |k| (k.key.clone(), pk.clone()))
+                })
+                .collect(),
+        };
+        entries.sort();
+        entries.retain(|(k, _)| in_bounds(k, &req.start, &req.end));
+        if req.reverse {
+            entries.reverse();
+        }
+        Ok(entries
+            .into_iter()
+            .map(|(key, pk)| ScanItem {
+                key,
+                record: ks.record(&pk),
+            })
+            .collect())
+    }
+}

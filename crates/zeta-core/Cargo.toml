@@ -1,0 +1,10 @@
+[package]
+name = "zeta-core"
+description = "Zeta core: key encoding, data model, engine, storage. No async runtime; deterministic and simulatable."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+redb.workspace = true

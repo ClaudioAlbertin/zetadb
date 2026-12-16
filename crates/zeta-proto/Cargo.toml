@@ -1,0 +1,15 @@
+[package]
+name = "zeta-proto"
+description = "Zeta wire protocol: protobuf message definitions, framing, and conversions to core types (SPEC R-WIRE-1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+zeta-core.workspace = true
+prost.workspace = true
+bytes.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true

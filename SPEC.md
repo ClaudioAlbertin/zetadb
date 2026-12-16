@@ -1,0 +1,767 @@
+# Zeta — Specification
+
+> **This document is the source of truth for what Zeta is.** If the code and this
+> spec disagree, one of them is a bug, and the spec wins until it is deliberately
+> changed. The goal: delete every line of code, hand this spec plus the
+> conformance suite (§10) to a capable engineer or agent, and get back a database
+> that behaves the same — the same API semantics, guarantees, on-disk and wire
+> formats, and latency profile — even if the code differs.
+>
+> *Why* things are the way they are lives in [EVOLUTION.md](EVOLUTION.md), and
+> *how* they are built lives in [ARCHITECTURE.md](ARCHITECTURE.md). This file
+> says only *what*.
+
+## 0. Conventions
+
+- **MUST / MUST NOT / SHOULD / MAY** are used as in RFC 2119.
+- Each requirement has a stable ID like `R-DATA-3`. IDs are never reused or
+  renumbered. Deleted requirements stay as `~~R-X-N~~ (removed YYYY-MM-DD, see
+  E-NNNN)`. Tests cite the IDs they check.
+- Every requirement and design section carries a status:
+  - **[DECIDED]**: agreed by the project owner; code must conform.
+  - **[PROPOSED]**: the current best answer; build towards it, but it may change.
+  - **[OPEN]**: not settled; see the options listed. Code MUST NOT quietly bake
+    in an answer.
+- Numbers marked *(tbd)* are placeholders to be set from benchmarks.
+- **Decisions are provisional.** [DECIDED] means "build on this", not "this
+  is permanent". Each decision is validated during development, through
+  benchmarks, profiling, simulation and real use. When evidence shows a
+  decision is wrong, it is changed openly: a Reversal entry in EVOLUTION.md
+  records why, and the spec is updated. Agents surface such evidence as soon as
+  they find it, but do not reverse a decision on their own.
+
+---
+
+## 1. Positioning and goals
+
+### 1.1 North star and positioning [DECIDED]
+
+**North star.** The best database for (web) applications, including the
+demanding ones (ledgers and payment processing platforms), and a credible
+contender to eventually replace Postgres as the default choice. Two paths to
+adoption:
+1. it is easy to deploy and run yourself;
+2. it is suitable for cloud providers to offer as a managed service.
+
+Few key-value databases have managed options today; Zeta aims to be one that
+does. Decisions that would rule out either path need explicit sign-off.
+
+Zeta replaces Postgres or DynamoDB as the primary production database for
+applications that **know their access patterns**, at tens to hundreds of
+thousands of writes per second. It deliberately drops the dynamic parts of a
+relational database (SQL, the query planner, columns, queries without an index).
+Most applications don't use them, and they cause most production incidents.
+Applications already enforce their schema in code, so Zeta stores opaque values
+and gives the application explicit control over how each value can be found.
+
+### 1.2 Goals, in priority order
+
+1. **Correctness.** No acknowledged write is ever lost or reordered while the
+   failure model (§6.1) holds. Corruption is detected, never returned.
+2. **Predictable latency.** Tail latency is bounded and stable. There are no
+   background jobs, plan changes or maintenance tasks that cause latency spikes.
+   When there is a trade-off, a stable p99.9 beats a better median.
+3. **Speed and scale.** Beat Postgres on equivalent hardware and durability
+   (§4.1). Throughput scales horizontally, and every node serves traffic; there
+   is no single leader for the whole cluster.
+4. **Operational simplicity.** It deploys onto Kubernetes as one chart, with
+   close to zero required configuration, and recovers from node and zone loss
+   by itself.
+
+### 1.3 Non-goals (v1)
+
+- SQL, a query language, a query planner or optimizer, ad-hoc queries.
+- Looking inside values. Values are opaque bytes; the database never parses them.
+- Server-side scripting or stored procedures.
+- Interactive transactions that hold locks across client round trips (§3.3).
+- Replication across regions (multiple zones in one region is in scope).
+- Multi-tenancy and per-tenant quotas. The design MUST NOT rule them out,
+  because managed offerings need them (Q-20).
+
+### 1.4 Principles [DECIDED]
+
+These apply to every design and implementation decision. When two of them
+conflict, the goal order in §1.2 settles it.
+
+1. **Keep it simple.** Choose the simplest design that meets the
+   requirements. Complexity has to earn its place with a measured need, not an
+   anticipated one. When in doubt, leave it out.
+2. **Measure before optimizing.** Start with the straightforward approach,
+   including existing libraries. Replace it only when benchmarks or
+   profiling show it is the bottleneck or the cause of tail latency.
+3. **Prefer proven over novel.** Use well-understood techniques and
+   battle-tested components. Go beyond the state of the art only where it
+   clearly pays for itself in the goals of §1.2.
+4. **Predictable over peak.** A stable p99.9 beats a faster median. There is
+   no hidden or unbounded work.
+5. **Bounded everything.** Every queue, buffer, budget and retry has a limit.
+   Overload is rejected quickly; it is never absorbed.
+6. **Explicit over magic.** Clients state their access path, consistency mode
+   and transaction scope. The server does not guess.
+7. **Zero configuration.** Safe defaults; every knob must justify itself.
+8. **Testable by construction.** Everything can run under deterministic
+   simulation. Code that can't be tested deterministically isn't done.
+
+---
+
+## 2. Data model
+
+### 2.1 Keyspaces, records, keys [PROPOSED]
+
+- **R-DATA-1** Data lives in named **keyspaces** (roughly a table). A keyspace
+  defines its **indexes**. That is the only schema there is.
+- **R-DATA-2** A **record** has:
+  - exactly one **primary key**, unique within the keyspace and never changed;
+  - a **value**: an opaque byte blob;
+  - a **key set**: zero or more secondary keys, each belonging to one of the
+    keyspace's indexes. A record MAY have several keys in the same index
+    (e.g. one per tag);
+  - a **version**: a 64-bit number assigned by the server, which increases
+    strictly with every change to the record, whether to its value or its keys.
+- **R-DATA-3** Values are opaque, so the **client supplies the secondary keys**.
+  The server stores each record's key set next to the record. Deleting a record
+  therefore removes all of its index entries without the client listing them.
+- **R-DATA-9** **Keys can be added to or removed from an existing record at any
+  time**, without rewriting its value (`add_keys` and `remove_keys`, §3.1).
+  This is how a record becomes findable in new ways: by ID, by tenant range,
+  by external reference, and so on.
+- **R-DATA-10** Index entries are **strongly consistent** with their records.
+  A read through an index never sees an entry for a key the record no longer
+  has, and never misses one the record does have, even when the index entry
+  and the record live on different nodes. This is unlike DynamoDB's global
+  secondary indexes, which are only eventually consistent.
+
+### 2.2 Keys: typed tuples in an order-preserving encoding [PROPOSED]
+
+- **R-DATA-4** Every key (primary or secondary) is a **tuple** of 1..N
+  components. Each component is one of: `bytes`, `string` (UTF-8), `i64`, `u64`,
+  `f64` (total order), `bool`, `uuid`, `timestamp`, `null`.
+- **R-DATA-5** Tuples are encoded into bytes with a **self-describing,
+  order-preserving encoding**: comparing the encoded bytes with memcmp gives the
+  same order as comparing the tuples component by component. Index components
+  therefore need no declared types.
+- **R-DATA-6** Ordering is lexicographic by component. Supported access
+  patterns for any key:
+  - **exact** match on the full tuple;
+  - **prefix** match on the first k components;
+  - **range** on component k+1 after an exact prefix of k components;
+  - **range** over full tuples (from/to bounds, either inclusive or exclusive);
+  - forward and reverse iteration, with a limit and a resumable cursor.
+- **R-DATA-7** Index definition: `{ name, unique: bool }`. Creating an index
+  only changes metadata, so it takes effect immediately. A new index starts
+  empty, and clients populate it with `add_keys`. Dropping an index removes its
+  entries through paced background work (R-LAT-3). A unique index rejects a
+  write that would create a duplicate index key. A non-unique index stores
+  entries as `(index_key, primary_key)`, so duplicates sort next to each other
+  in primary-key order.
+
+- **R-DATA-11** [PROPOSED] **Versions.** Every successful `put`, `add_keys`
+  and `remove_keys` assigns the record a new version from **one counter per
+  database**, so versions also order writes across records. Deletes and failed
+  operations do not consume a version. (From stage 3, the commit timestamp
+  takes this role; see R-TXN-7.)
+
+There is no need to declare which keys are exact and which are range. Every
+index is ordered and supports both. What the client chooses is the **order of
+components** in a composite key, because that order decides which ranges are
+contiguous. See E-0002.
+
+### 2.3 Limits [PROPOSED]
+
+Hard limits keep memory and latency bounded and make static allocation
+possible (§4.3).
+
+| Limit | Value |
+|---|---|
+| Max encoded key size (primary or index) | 1 KiB *(tbd)* |
+| Max value size | 1 MiB *(tbd)* |
+| Max indexes per keyspace | 32 *(tbd)* |
+| Max keys per record (all indexes together) | 64 *(tbd)* |
+| Max records touched per transaction | 256 *(tbd)* |
+| Max scan page size | 1000 records or 4 MiB, whichever comes first *(tbd)* |
+
+- **R-DATA-8** Requests over any limit are rejected with an error, never
+  truncated.
+
+### ~~2.4 Changing indexes~~
+
+Resolved by R-DATA-7 and R-DATA-9 (E-0010).
+
+---
+
+## 3. API
+
+### 3.1 Operations [PROPOSED]
+
+| Op | Semantics |
+|---|---|
+| `put(ks, pk, value, keys?, cond?)` | Insert or replace the value. If `keys` is given, it replaces the record's whole key set; otherwise the key set is unchanged. |
+| `add_keys(ks, pk, keys, cond?)` | Add secondary keys to an existing record. |
+| `remove_keys(ks, pk, keys, cond?)` | Remove secondary keys from a record. |
+| `delete(ks, pk, cond?)` | Removes the record and all its index entries. |
+| `get(ks, pk)` | Returns `{value, version, keys}` or not-found. |
+| `get_by(ks, index, key)` | Exact lookup on a unique index. |
+| `scan(ks, index_or_primary, range, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
+| `txn(conds[], ops[])` | Atomic multi-record transaction (§3.3). |
+| `subscribe(...)` | Change data capture stream (§3.5). |
+
+- **R-API-4** **Operation semantics** that the reference model (R-VER-1) pins
+  down:
+  - **Order of checks.** An operation is checked in this order, and the first
+    failure is returned:
+    1. keyspace, keys and limits;
+    2. the condition;
+    3. whether the record exists, for `add_keys` and `remove_keys`, which fail
+       with `NotFound` if it does not;
+    4. the key-count limit after merging;
+    5. unique constraints.
+
+    A failed operation changes nothing.
+  - **Deleting a missing record** succeeds and reports `existed: false`.
+  - **Scanning a non-unique index** returns one item per matching index entry,
+    ordered by (index key, primary key). A record with several keys in the
+    range appears once for each key.
+  - **`create_keyspace` and `create_index`** are idempotent when the definition
+    is identical, and fail with `AlreadyExists` when it differs.
+- **R-API-1** `cond` is an optional precondition: `version == v`, `exists`, or
+  `not_exists`. This makes compare-and-set possible without a transaction.
+- **R-API-2** Every single operation is **atomic**, including all of its
+  index-entry changes, even when those entries live in other partitions.
+- **R-API-3** Every request has a client deadline. The server MUST drop work
+  whose deadline has passed rather than finish it.
+
+### 3.2 Consistency [PROPOSED]
+
+- **R-CONS-1** [DECIDED] **The default guarantee: serializable, with no stale reads.**
+  This needs no special clocks and adds no latency (R-TXN-7).
+  - **Serializable.** Every execution is equivalent to running all transactions
+    one at a time, in commit-timestamp order. This holds across all ranges.
+  - **No stale reads.** A read sees every write that was acknowledged before
+    the read began, for every key it reads. It makes no difference which
+    client wrote, which node served the read, or how word of the write reached
+    the reader (including channels outside Zeta).
+  - **Strictly serializable within a range.** Operations and transactions
+    that touch only one range are linearizable.
+- **R-CONS-7** [DECIDED] **The one permitted anomaly.** Suppose:
+  - transaction T1 is acknowledged before transaction T2 starts;
+  - T1 and T2 touch disjoint sets of ranges;
+  - and neither reads nor conditions on anything the other writes.
+
+  Then T2 MAY receive a lower commit timestamp than T1. A reader that runs
+  **concurrently with both** may then observe T2's effects without T1's. Any
+  read that starts after both are acknowledged sees both.
+  - **The way around it.** If the order matters, T2 includes a condition on a
+    record that T1 wrote, such as `exists` or `version`. T2 then touches T1's
+    range and is ordered after T1 (R-TXN-7).
+  - **Why it is allowed.** Removing this anomaly requires either a trusted
+    bound on clock error (Spanner's commit-wait) or a central timestamp
+    oracle (TiDB). Both conflict with the goals (E-0024).
+- **R-CONS-2** A multi-page scan reads from a **consistent snapshot**. The
+  cursor carries the snapshot timestamp, and a snapshot stays readable for at
+  least `snapshot_retention` (default 30 s *(tbd)*). A cursor older than that
+  fails with `SnapshotExpired`. It never returns a mix of states.
+- **R-CONS-3** **Read modes.** Every read (`get`, `get_by`, `scan`) takes a
+  read mode. Consistent reads are the default. The other modes trade freshness
+  for latency and spread the read load over every replica.
+
+  | Mode | Guarantee | Served by |
+  |---|---|---|
+  | `strong` (default) | R-CONS-1: serializable, and sees every write acknowledged before the read began. | The range's leaseholder (R-HA-2). |
+  | `session` | Read-your-writes and monotonic reads within a client session. | Any replica that has applied the session's latest commit timestamp. |
+  | `bounded(max_staleness)` | A consistent snapshot no older than `max_staleness`. | The nearest replica that is fresh enough. |
+  | `as_of(ts)` | A consistent snapshot at exactly `ts`. | Any replica that has closed `ts`. |
+
+- **R-CONS-4** **Non-strong reads are always consistent snapshots.** They are
+  never torn or partially applied, even across ranges. Staleness is always
+  explicit and bounded; it is never silent or unbounded, as it is with
+  Postgres read replicas. Each leader regularly publishes a **closed
+  timestamp**, a promise that no new write will commit below it. A follower
+  uses that timestamp to know which snapshots it can serve. A response reports
+  the timestamp it was served at.
+- **R-CONS-5** **Never fail because of freshness.** If no nearby replica is
+  fresh enough for a `session` or `bounded` read, the read is sent to the
+  leaseholder, or waits briefly within its deadline. It never returns an
+  error or older data.
+- **R-CONS-6** The client library tracks the session's latest commit timestamp
+  automatically. The application only has to choose `session` mode.
+
+### 3.3 Transactions [PROPOSED]
+
+The model is "Redis MULTI/EXEC with WATCH", but it works across partitions and
+keeps the guarantee of R-CONS-1.
+
+- **R-TXN-1** A transaction is **non-interactive**. It is sent as one
+  request: a list of **conditions** (R-API-1 conditions on any record, by
+  primary key or unique-index key) and a list of **operations** (put,
+  add_keys, remove_keys, delete) across any keyspaces and partitions. It
+  commits all or nothing.
+- **R-TXN-2** No lock or intent outlives one transaction's commit protocol.
+  Locks are never held while waiting for a client. This removes the main cause
+  of lock-wait tail latency in interactive databases.
+- **R-TXN-3** A transaction whose records all live in one partition commits in
+  **one consensus round**. A cross-partition transaction SHOULD also commit in
+  one consensus round on the fast path (§6.3), and MUST commit within a bounded
+  number of rounds.
+- **R-TXN-4** Read-modify-write patterns are done optimistically. The client
+  reads the records with their versions, then sends a `txn` whose conditions
+  are those versions. If a condition fails, the result says which ones.
+- **R-TXN-5** [OPEN, later] Optimistic interactive transactions, in the style
+  of FoundationDB: read at a snapshot, buffer writes, and validate the read set
+  at commit, with a bounded duration. They are not needed for v1.
+
+### 3.4 Wire protocol and clients [PROPOSED]
+
+- **R-WIRE-1** **Native protocol: our own framing around protobuf messages.**
+  - **Transport.** TCP, with TLS optional. The exact frame and message
+    definitions are `crates/zeta-proto/proto/zeta/v1/zeta.proto`, which is
+    normative.
+  - **Framing.** Each frame is a fixed header (length, request id, message
+    type, flags) followed by a body. Frames are multiplexed and pipelined over
+    one connection, and responses may arrive out of order.
+  - **Bodies.** Every message body is **standard protobuf (proto3)**, defined
+    in `.proto` files that are the published API schema. Any protobuf tool can
+    decode the messages, and clients in any language get generated code.
+  - **Large blobs.** Values are carried as protobuf `bytes` fields. The server
+    reads them in place from the receive buffer and never copies them.
+  - **Server-side decoding.** On the hot path the server MAY use a decoder that
+    is hand-written or generated for zero allocation, provided it accepts
+    exactly the protobuf wire format (R-EXEC-2).
+  - **Evolution.** The protocol evolves by protobuf's own rules: field numbers
+    are never reused, and unknown fields are ignored.
+- **R-WIRE-5** **gRPC gateway.** Each node also exposes the same `.proto`
+  services over gRPC. It is for tooling (`grpcurl`, Postman, service meshes)
+  and for languages that have no native client yet. It has the same semantics
+  and is slower. It is on by default and has no configuration of its own.
+- **R-WIRE-2** **Smart clients.** A client caches the partition map and sends
+  each request straight to a node that can serve it, which saves a network
+  hop. Any node also accepts any request and forwards it, so a simple client
+  works too, and a stale map costs a redirect, never a wrong answer.
+- **R-WIRE-3** There is a small HTTP endpoint for admin, health and metrics.
+  It is never on the data path.
+- **R-WIRE-4** [OPEN] Which client languages, and in what order. Rust first;
+  then likely TypeScript, Go, Java and Python.
+
+### 3.5 Change data capture [PROPOSED]
+
+- **R-CDC-1** `subscribe(keyspaces[], filter?, from)` streams every committed
+  change to the chosen keyspaces. `filter` can narrow it to a primary-key
+  prefix or range. `from` is `now`, a timestamp, or a cursor.
+- **R-CDC-2** Each event carries: keyspace, primary key, kind (`put`,
+  `keys_changed` or `delete`), the new value and key set, the version, the
+  commit timestamp, and a transaction id. [OPEN] Whether the previous value can
+  be included as well.
+- **R-CDC-3** **Ordering.** Events for one record arrive in commit order. Events
+  from one transaction share a transaction id and a commit timestamp. The
+  stream regularly emits **resolved-timestamp watermarks**: a watermark T
+  guarantees that every event with a commit timestamp ≤ T has already been
+  delivered. A consumer can therefore build a transactionally consistent view
+  of the data as of T.
+- **R-CDC-4** **Resume without gaps.** Every event and watermark carries an
+  opaque cursor. Reconnecting with a cursor continues from exactly that point,
+  so delivery is at least once and has no gaps.
+- **R-CDC-5** **Retention.** Changes are kept for `cdc_retention` (default
+  24 h *(tbd)*), within a disk budget. If a cursor is older than that, the
+  subscription fails with `CursorExpired`. The client then recovers with no
+  gap: it scans a snapshot at timestamp T (R-CONS-2), then subscribes from T.
+  The client library offers this "snapshot, then stream" bootstrap as one call.
+- **R-CDC-6** CDC MUST NOT affect foreground latency (R-LAT-1). Subscriptions
+  are served from followers where possible and run on a budget.
+- **R-CDC-7** [OPEN] Where cursors live: either the client stores them
+  (simplest, the server stays stateless), or the server stores durable named
+  subscriptions with consumer groups. Adapters that forward changes to Kafka,
+  NATS or webhooks are built outside the core, on top of `subscribe`.
+
+---
+
+## 4. Performance and latency predictability
+
+### 4.1 Targets [DECIDED: beat Postgres; numbers tbd]
+
+- **R-PERF-1** **The Postgres baseline.** Compare against Postgres on the same
+  hardware with **equivalent durability**: `synchronous_commit=on` and a
+  synchronous standby in another zone, which gives RPO 0. Zeta MUST beat
+  Postgres on throughput **and** on p99 and p99.9 for every standard workload
+  below.
+- **R-PERF-2** **Scale.** A reference cluster *(tbd: e.g. 9 nodes × 8 vCPU,
+  NVMe, 3 zones)* sustains **≥ 100k writes/s** of workload W2. Throughput grows
+  roughly linearly as nodes are added.
+- **R-PERF-3** **Accelerated soak.** Run a steady W5 load for 1 h *(tbd)* on a
+  small dataset, so that the dataset is overwritten at least 10× *(tbd)*. That
+  drives compaction, garbage collection and old-version cleanup into steady
+  state much faster than real time would. The p99.9 of the last 10 minutes MUST
+  stay within 1.5× *(tbd)* of the p99.9 of the first 10 minutes after warm-up.
+  Postgres typically fails this as autovacuum, bloat and checkpoints set in.
+  It is in the **extended** tier and runs only on explicit request (§10.1). A
+  24 h soak is the eventual target, once the infrastructure exists.
+
+Standard workloads (1 KiB values unless stated otherwise):
+
+| ID | Workload |
+|---|---|
+| W1 | Point read by primary key |
+| W2 | Insert with 2 secondary keys |
+| W3 | Update value (key set unchanged) |
+| W4 | Index range scan, 100 records |
+| W5 | Mixed: 70% W1, 20% W3, 5% W2, 5% W4 |
+| W6 | Cross-partition transaction touching 4 records |
+
+Latency targets, measured at the server and excluding the client's network hop:
+
+| Metric | Target |
+|---|---|
+| Point read (on the serving replica), p99 / p99.9 | ≤ 0.5 ms / ≤ 1 ms *(tbd)* |
+| Single-partition write, p99 | ≤ cross-zone RTT + fsync + 0.5 ms *(tbd)* |
+| p99.99 / p50 ratio, any op | ≤ 10× *(tbd)* |
+
+- **R-LAT-1** Those targets MUST hold **at all times** at up to 80% of rated
+  capacity. That includes compaction, garbage collection, snapshotting,
+  follower catch-up, CDC, node joins, splits and rebalancing. The only
+  exception is node or zone failure, which is covered by R-HA-3.
+- **R-LAT-2** Above capacity, the server MUST **shed load with a fast error**
+  (`Overloaded`, with a retry hint) instead of queueing without bound. Every
+  queue is bounded.
+
+### 4.2 Eliminated latency hazards [DECIDED in principle]
+
+| Hazard (as seen in e.g. Postgres) | How Zeta removes it |
+|---|---|
+| Query plan changes | There is no planner. Every request names its access path explicitly (R-DATA-6). |
+| Queries without an index | Impossible: every read goes through the primary key or a declared index. |
+| Autovacuum / GC debt | Old versions are reclaimed by **paced** work tied to the write rate. Debt cannot build up silently. |
+| Checkpoint I/O storms | Flushes and compaction run on a fixed I/O and CPU budget per unit of foreground work. |
+| LSM write stalls | Compaction is paced deterministically, so it can never fall behind far enough to stall (see §5). |
+| Lock waits behind slow clients | Transactions are non-interactive (R-TXN-2). |
+| Lock contention | Partitions use a single writer, and threads are pinned per core with shared-nothing state (§4.3). |
+| GC pauses | Rust; no runtime garbage collection. |
+| Allocator stalls / OOM | Memory is bounded and allocated up front (§4.3). |
+| Unbounded queueing | Bounded queues, deadlines (R-API-3), load shedding (R-LAT-2). |
+| Hot partition | Ranges split automatically by load as well as by size (R-PART-2). |
+
+- **R-LAT-3** Every background activity MUST have an explicit, bounded budget
+  and MUST be scheduled on the same deterministic scheduler as foreground work.
+  "Run when idle, catch up when behind" is forbidden.
+
+### 4.3 Execution model [PROPOSED]
+
+- **R-EXEC-1** **Thread-per-core** and shared-nothing. Each core owns its
+  partitions, its I/O queue and its memory. Cores exchange messages; they do not
+  take shared locks on hot paths.
+- **R-EXEC-2** Memory is allocated **at startup**, sized from configured
+  limits. No allocation on the hot path after startup. Exceeding capacity
+  sheds load (R-LAT-2); it does not grow memory.
+- **R-EXEC-3** All I/O, time, randomness and networking go through interfaces
+  that can be swapped for a deterministic simulator (§10.2). On Linux the
+  production I/O backend SHOULD use io_uring with O_DIRECT.
+
+---
+
+## 5. Storage engine [OPEN, leaning stated]
+
+Requirements, whatever the design:
+- **R-STOR-1** Every on-disk structure is checksummed. Any corruption that is
+  detected is reported and repaired from a replica. Corrupt data MUST NOT be
+  served.
+- **R-STOR-2** The on-disk format is versioned. A new version reads data
+  written by version N-1.
+- **R-STOR-3** Writes are durable once they are acknowledged: fsync or
+  O_DIRECT+FUA, with group commit.
+- **R-STOR-4** It supports snapshot reads at a timestamp (MVCC), as R-CONS-2,
+  R-CONS-3 and R-CDC-5 require.
+- **R-STOR-5** One node hosts thousands of partition replicas. They share one
+  storage engine and one write-ahead log per node, with no per-partition files
+  and no per-partition fsync.
+
+Options:
+- (a) **LSM with deterministically paced compaction**, as in TigerBeetle:
+  compaction work is spread evenly over each batch of writes, so debt is
+  bounded by construction. Writes are fast and MVCC fits naturally.
+- (b) **Copy-on-write B+tree**, as in LMDB: very predictable reads, but higher
+  write amplification and a single writer.
+- (c) **Bw-tree or B^ε-tree** variants: more complexity.
+
+Leaning: (a). Also to decide: whether the replication log doubles as the
+storage WAL, which would avoid writing everything twice.
+
+---
+
+## 6. Distribution and high availability
+
+### 6.1 Failure model [PROPOSED]
+
+The system tolerates, with no data loss:
+- the loss of any single **availability zone** (all of its nodes and disks);
+- the loss of any single node or disk, crash-stop;
+- silent disk corruption on a minority of replicas (R-STOR-1);
+- network partitions, message loss, reordering and duplication;
+- clock skew of any size. **Correctness MUST NOT depend on clock accuracy.**
+  Clock quality may affect only freshness and lag: how fresh follower reads
+  can be (R-CONS-4), and how quickly CDC watermarks advance (R-CDC-3).
+  Leaseholder leases rely on a bounded clock *rate* drift, which ordinary
+  hardware provides. If that bound is broken, they MUST fall back safely
+  (R-HA-2).
+
+### 6.2 Partitioning [DECIDED: partitioned, no single leader; details PROPOSED]
+
+- **R-PART-1** Every record and index entry lives in **one ordered keyspace**
+  (`keyspace_id | index_id | key…`). This keyspace is divided into contiguous
+  **ranges**, and each range is replicated independently. A secondary index is
+  therefore **global**: its entries are spread across ranges by index key, not
+  kept next to their records.
+- **R-PART-2** Ranges **split and merge automatically**, by size and by load.
+  Replicas and leadership are **rebalanced automatically** across nodes. All of
+  this is paced (R-LAT-3).
+- **R-PART-3** **Every node is active.** Write coordination for ranges is
+  spread evenly across nodes and zones. Losing one node affects only the
+  ranges it coordinated, about 1/N of them. No component is a cluster-wide
+  single leader or a throughput bottleneck. This includes metadata: the
+  partition map is itself a replicated range that clients cache (R-WIRE-2).
+- **R-PART-4** [OPEN] **Co-located indexes**, an optional optimization: an index
+  declared as co-located stores its entries under the record's own key prefix
+  (e.g. by tenant). Writes then stay in a single partition, at the cost of a
+  hot tenant being unable to split past its prefix. Revisit after the W6
+  benchmarks.
+
+### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
+
+- **R-HA-1** Replication factor 3 by default, placed so that **every zone
+  holds at most one replica** of each range. A write is acknowledged only after
+  a majority of replicas has made it durable. Losing one zone therefore loses
+  no acknowledged write: **RPO = 0**.
+- **R-REPL-2** **Multi-Raft.** Each range is its own Raft group. Pre-vote and
+  check-quorum are enabled. Leaders are spread evenly across nodes and zones
+  (R-PART-3). Heartbeats are coalesced per node pair rather than sent per
+  range. All of a node's ranges share one write-ahead log (R-STOR-5).
+- **R-HA-2** **Leaseholder reads.** Each range has a leaseholder, normally the
+  same node as the Raft leader. It serves `strong` reads (R-CONS-1)
+  locally, without a consensus round. The lease relies on a bounded
+  clock drift; if the bound is broken, it falls back to the ReadIndex
+  protocol, which stays correct.
+- **R-TXN-6** **Cross-range commit.** A transaction that spans ranges uses
+  two-phase commit run in parallel with the consensus round, as in CockroachDB's
+  "parallel commits". Every key is known upfront (R-TXN-1), so the
+  coordinator writes intents and the transaction record to every participant
+  range at once. The client is acknowledged as soon as all of those writes are
+  durable: **one consensus round on the fast path**. Intents are resolved
+  asynchronously, on a budget (R-LAT-3).
+- **R-TXN-7** **Timestamps** [DECIDED]. Every node runs a **hybrid logical
+  clock** (HLC), and every message between nodes carries the sender's HLC.
+  - **The core invariant.** A leaseholder never serves a read at a timestamp
+    below the commit timestamp of an already-acknowledged write to a key being
+    read. Suppose it finds an intent, left by a transaction still in its commit
+    protocol, on such a key. It first resolves that intent, which is bounded by
+    one consensus round. If the transaction committed, the leaseholder treats
+    its write as a version at its commit timestamp and advances its own HLC
+    past that timestamp.
+  - **Writes.** The commit timestamp of a transaction is the highest HLC among
+    the leaseholders of its participant ranges, as read during the commit
+    protocol (R-TXN-6). Each participant advances its HLC to at least that
+    timestamp. This adds no wait and no extra round trip.
+  - **Single-range strong reads.** The leaseholder serves the read at its
+    current HLC. It waits only for transactions already in their commit
+    protocol on the keys being read, with timestamps at or below the read
+    timestamp; that wait is bounded by one consensus round.
+  - **Multi-range strong reads**, such as scans across ranges or `get`s of
+    several keys:
+    - **First round.** The coordinator picks a read timestamp `ts` from its
+      own HLC and reads every range in parallel at `ts`.
+      - Each leaseholder advances its HLC to at least `ts` and returns its HLC
+        `h_i`.
+      - It also flags whether it holds a version of any requested key with a
+        timestamp in (`ts`, `h_i`].
+      - If no range flags anything, the result is the snapshot at `ts`, and
+        that is the common case.
+    - **Second round, only if some range flagged.** The coordinator re-reads
+      every touched range at `ts' = max(h_i)`, as a plain snapshot read with
+      no further checks.
+      - The invariant above guarantees that every write acknowledged before
+        the read began has a timestamp of at most `ts'`.
+      - Any version above `ts'` therefore came from a write that was concurrent
+        with the read. Excluding it is correct.
+    - So a multi-range strong read needs **at most one extra round**, and only
+      when a write lands in that narrow window. A read never restarts more
+      than once.
+  - **What clock skew can and cannot do.** Clock skew can affect only the
+    R-CONS-7 anomaly and freshness (R-CONS-4); it cannot make anything
+    incorrect. A message whose HLC is more than `max_clock_jump` ahead of the
+    receiver's (default 500 ms *(tbd)*) is rejected and logged, so that one bad
+    clock cannot drag the whole cluster's HLC forward.
+  - **Later option.** [OPEN, later] Where bounded clocks are available (for
+    example AWS ClockBound), an opt-in Spanner-style commit-wait could upgrade
+    R-CONS-1 to full strict serializability. Not in v1.
+- **R-REPL-1** The transaction layer and the replication layer are separated
+  by a narrow interface. Leaderless consensus (Accord/EPaxos) was rejected for
+  now (E-0017) but can be revisited behind that interface.
+
+### 6.4 Failover and zone loss [DECIDED: wait by default; easy re-replication]
+
+- **R-HA-3** **RTO.** Failover is automatic, with no human involved. Writes to
+  ranges whose leader was lost resume within **≤ 2 s *(tbd)*** of the failure,
+  once a new leader is elected and the old lease expires. Other ranges are not
+  interrupted. Clients retry transparently within the request deadline.
+- **R-HA-4** Graceful shutdown (rolling upgrades, node drains) MUST **hand off
+  coordination before stopping**. A planned restart MUST NOT cause an
+  availability blip larger than one in-flight request retry.
+- **R-HA-5** **Policy after losing a zone.**
+  - **By default the cluster runs degraded** (2 of 3 replicas) and waits for
+    the zone to come back. When it does, its replicas catch up automatically.
+  - **Re-replication is one command:** `zeta zone evacuate <zone>`, with either
+    `--to <new-zone>` or `--surviving`. Replicas from the lost zone are rebuilt
+    in a new zone, or in the surviving zones, which temporarily allows two
+    replicas per zone. Nodes in a new zone become eligible as soon as they
+    join through discovery.
+  - Evacuation runs on a priority budget that is higher than normal
+    rebalancing but still bounded by R-LAT-3.
+  - [OPEN] Also offer RF=5 across 3 zones (2-2-1), which survives a zone loss
+    plus one more node failure.
+
+### 6.5 Kubernetes deployment [PROPOSED]
+
+- **R-K8S-1** It deploys as **one StatefulSet** plus a headless Service and a
+  PodDisruptionBudget (`maxUnavailable: 1`), packaged as one Helm chart. **There
+  is no operator in v1**: the database manages itself (membership, placement,
+  rebalancing).
+- **R-K8S-2** **Zero-config bootstrap.** Nodes find their peers through the
+  headless Service's DNS. The cluster forms once the expected initial size (the
+  StatefulSet's replica count) is visible. Bootstrap MUST be safe against races:
+  a restart or a partial view MUST NOT produce two clusters.
+- **R-K8S-3** **Zone awareness.** Each node finds out its zone from the
+  `topology.kubernetes.io/zone` label of its Kubernetes node, which needs only
+  minimal RBAC. An environment-variable override exists for other platforms. The
+  chart uses `topologySpreadConstraints` to spread pods across zones.
+- **R-K8S-4** The only required setting is the storage class and size. Every
+  other setting has a safe default. Each new configuration knob needs a
+  justification in EVOLUTION.md.
+- **R-K8S-5** Readiness means "caught up and able to serve". Liveness MUST NOT
+  restart a node because it is slow, which would turn a latency problem into an
+  availability problem.
+
+---
+
+## 7. Observability [PROPOSED]
+
+- **R-OBS-1** Prometheus metrics, including latency **histograms** (not
+  averages) per operation, plus queue depths, background-work budget use,
+  replication state, CDC lag per subscription, and load-shedding counts.
+- **R-OBS-2** Structured logs. Logging on the hot path is rate-limited and
+  never blocks.
+- **R-OBS-3** A built-in endpoint for cluster and partition status. No
+  external tool is required for a basic diagnosis.
+
+---
+
+## 8. Security [OPEN]
+
+To decide: whether mTLS between nodes and between clients and nodes is the
+default, how authentication works (tokens or mTLS identities), and whether data
+is encrypted at rest or left to the volume layer.
+
+---
+
+## 9. Implementation constraints [PROPOSED]
+
+- **R-IMPL-1** Language: **Rust**, stable toolchain, pinned in
+  `rust-toolchain.toml`.
+- **R-IMPL-2** Each `unsafe` block carries a `// SAFETY:` comment and a test,
+  and is listed in `UNSAFE.md`.
+- **R-IMPL-3** **Assertions.** Code asserts its invariants generously, and
+  they stay on in release builds. An invariant violation crashes the process;
+  serving data from a state known to be wrong is never acceptable.
+  Expected errors such as I/O failures and bad input are handled as values;
+  they never cause a panic.
+- **R-IMPL-4** Dependencies are minimal and audited with `cargo-deny`.
+  Consensus, storage and the runtime MUST NOT depend on anything that would
+  prevent deterministic simulation (R-EXEC-3).
+- **R-IMPL-5** **Use an existing Raft library** [DECIDED]. We write no Raft
+  of our own, unless benchmarks or profiling show that the library causes real
+  problems (Principle 2). The library MUST be a pure state machine that does no
+  I/O and has no runtime or threads of its own, so that it runs unchanged
+  under deterministic simulation. Our code supplies storage, transport, timers
+  and multi-range batching around it.
+  - Choice [PROPOSED]: **`raft-rs`**, the Raft library that TiKV uses in
+    production. It is pure state-machine Raft, with pre-vote, check-quorum,
+    learners, joint consensus and ReadIndex.
+  - Risks to watch in profiling: allocation per message and per log entry,
+    which matters for R-EXEC-2; the cost of driving thousands of groups per
+    node; and its dependencies (protobuf types, logging).
+
+---
+
+## 10. Verification (normative)
+
+The conformance suite is **part of the spec**. A rewrite from this spec must
+pass it.
+
+### 10.1 Test tiers [DECIDED]
+
+Development has to iterate quickly, so tests and benchmarks are split into
+tiers by how long they take. Every check below belongs to exactly one tier.
+
+| Tier | Budget | When it runs | Contents |
+|---|---|---|---|
+| **quick** | ≤ 5 min *(tbd)* | After every significant change | Unit tests; model-based tests at reduced iteration counts; DST on a small fixed seed set; short benchmarks (~30 s per workload, single node or a small simulated cluster) to catch large regressions. |
+| **full** | ≤ 60 min *(tbd)* | At the end of a development session, and before merging a session's work | Everything in quick, plus: DST on the large fixed seed set; consistency checking (R-VER-3); crash-consistency runs; CDC conformance; all W1–W6 benchmarks on a real multi-node cluster, including failover injection; the Postgres comparison (R-PERF-1). |
+| **extended** | Hours | **Only on explicit request** | The accelerated soak (R-PERF-3); DST fuzzing with fresh seeds; the 24 h soak, eventually. |
+
+### 10.2 Requirements
+
+- **R-VER-1** **Model-based tests.** A simple in-memory reference model
+  implements §2–3 in a few hundred lines. Randomized operation sequences run
+  against both the model and the real system, and the results must match.
+- **R-VER-2** **Deterministic simulation testing (DST).** The whole cluster
+  (nodes, disks, network, clocks) runs in one process from a single seed, with
+  fault injection: crashes, disk corruption and torn writes, partitions,
+  packet loss and reordering, clock jumps, zone loss, splits and rebalancing
+  during traffic. A failing seed reproduces exactly. The quick and full tiers
+  run fixed seed sets. Fuzzing with fresh seeds is in the extended tier, and
+  any failing seed it finds is added to the fixed sets.
+- **R-VER-3** **Consistency checking.** Histories are recorded under the
+  simulator and on real clusters, and checked (Porcupine or Elle style) for
+  exactly the guarantee in R-CONS-1, including cross-partition transactions:
+  - serializability;
+  - no stale reads;
+  - strict serializability within a range.
+
+  The checker MUST permit the R-CONS-7 anomaly and MUST flag anything beyond
+  it. The simulator injects large clock skew, to prove that correctness does
+  not depend on clocks.
+- **R-VER-4** **Performance gates.** Benchmarks check §4.1, including with
+  background work and failovers injected. Each benchmark belongs to a tier
+  (§10.1). A regression beyond tolerance fails that tier.
+- **R-VER-5** **Crash consistency.** Kill the process at arbitrary points,
+  including in the middle of an fsync in the simulator, and verify that no
+  acknowledged write is lost and recovery succeeds.
+- **R-VER-6** Every fixed bug gets a regression test: a DST seed or a
+  model-based case.
+- **R-VER-7** **CDC conformance.** In the simulator, a consumer that rebuilds
+  state from a subscription, with forced disconnects and resumes, MUST match the
+  database exactly at every resolved watermark (R-CDC-3).
+
+---
+
+## 11. Open questions index
+
+| ID | Question | Section | Status |
+|---|---|---|---|
+| Q-1 | How are new indexes backfilled? | §2 | Resolved: `add_keys` (E-0010) |
+| Q-2 | Should there be stale or follower reads? | §3.2 | Proposed: read modes, R-CONS-3..6 (E-0020) |
+| Q-3 | Multi-record transactions: what scope? | §3.3 | Proposed: non-interactive and cross-partition (E-0011) |
+| Q-4 | Wire protocol | §3.4 | Proposed: our own framing, protobuf bodies, smart clients, gRPC gateway (E-0019) |
+| Q-5 | Storage engine design | §5 | Open, leaning LSM |
+| Q-6 | Replication factor after a zone loss | §6.4 | Decided: wait, plus `evacuate` (E-0014) |
+| Q-7 | Partitioning | §6.2 | Decided: partitioned, global indexes (E-0009) |
+| Q-8 | Security model | §8 | Open |
+| Q-9 | Our own Raft or a library (e.g. `raft-rs`) | §9 | Decided: a library; proposed `raft-rs` (E-0022) |
+| Q-10 | Expected scale | §1 | Resolved: 10⁴–10⁵+ writes/s (E-0008) |
+| Q-11 | Concrete latency targets and reference hardware | §4.1 | Open |
+| Q-12 | Multi-Raft with parallel commit, or leaderless (Accord-style) | §6.3 | Decided: Multi-Raft (E-0018) |
+| Q-18 | Cross-range consistency without special clocks | §6.3 | Decided: serializable with no stale reads, R-CONS-1, R-CONS-7, R-TXN-7 (E-0024) |
+| Q-13 | CDC cursors: stored by the client or server-side subscriptions | §3.5 | Open |
+| Q-14 | Optimistic interactive transactions | §3.3 | Open, later |
+| Q-15 | Client languages | §3.4 | Open |
+| Q-16 | Co-located indexes | §6.2 | Open, after the W6 benchmarks |
+| Q-17 | Should CDC events include the previous value? | §3.5 | Open |
+| Q-19 | Backups and point-in-time recovery: required before anyone runs ledgers or payments on Zeta | — | Open |
+| Q-20 | Multi-tenancy, isolation, quotas and metering for managed offerings | §1.3 | Open, later; must not be ruled out |
+| Q-21 | Idempotent requests, so that a retry after a timeout never applies a write twice | §3.1 | Open, high priority |
+| Q-22 | Licence: permissive or source-available. This affects whether cloud providers adopt Zeta. The owner decides. | — | Open |
+| Q-23 | Online upgrades and compatibility of the on-disk and wire formats across versions | §5, §3.4 | Open |

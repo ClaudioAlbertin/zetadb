@@ -1,0 +1,140 @@
+//! Keyspace and index definitions (SPEC R-DATA-1, R-DATA-7).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::error::{Error, Result};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexMeta {
+    /// 1-based; 0 is the primary key.
+    pub id: u16,
+    pub name: String,
+    pub unique: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyspaceDef {
+    pub id: u32,
+    pub name: String,
+    pub indexes: Vec<IndexMeta>,
+}
+
+impl KeyspaceDef {
+    pub fn index(&self, name: &str) -> Result<&IndexMeta> {
+        self.indexes
+            .iter()
+            .find(|i| i.name == name)
+            .ok_or_else(|| Error::IndexNotFound(name.to_string()))
+    }
+
+    pub fn index_by_id(&self, id: u16) -> Result<&IndexMeta> {
+        self.indexes.iter().find(|i| i.id == id).ok_or_else(|| {
+            Error::Corruption(format!(
+                "record refers to unknown index id {id} in {}",
+                self.name
+            ))
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.push(1u8); // format version
+        v.extend_from_slice(&self.id.to_be_bytes());
+        put_str(&mut v, &self.name);
+        v.extend_from_slice(&(self.indexes.len() as u16).to_be_bytes());
+        for i in &self.indexes {
+            v.extend_from_slice(&i.id.to_be_bytes());
+            v.push(i.unique as u8);
+            put_str(&mut v, &i.name);
+        }
+        v
+    }
+
+    pub fn decode(b: &[u8]) -> Result<KeyspaceDef> {
+        let mut r = Reader { b, pos: 0 };
+        if r.u8()? != 1 {
+            return Err(Error::Corruption(
+                "unknown keyspace definition format".into(),
+            ));
+        }
+        let id = r.u32()?;
+        let name = r.str()?;
+        let n = r.u16()?;
+        let mut indexes = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let id = r.u16()?;
+            let unique = r.u8()? != 0;
+            let name = r.str()?;
+            indexes.push(IndexMeta { id, name, unique });
+        }
+        Ok(KeyspaceDef { id, name, indexes })
+    }
+}
+
+fn put_str(v: &mut Vec<u8>, s: &str) {
+    v.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    v.extend_from_slice(s.as_bytes());
+}
+
+pub(crate) struct Reader<'a> {
+    pub b: &'a [u8],
+    pub pos: usize,
+}
+
+impl Reader<'_> {
+    pub fn take(&mut self, n: usize) -> Result<&[u8]> {
+        let s = self
+            .b
+            .get(self.pos..self.pos + n)
+            .ok_or_else(|| Error::Corruption("truncated stored data".into()))?;
+        self.pos += n;
+        Ok(s)
+    }
+    pub fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    pub fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_be_bytes(
+            self.take(2)?.try_into().expect("2 bytes"),
+        ))
+    }
+    pub fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(
+            self.take(4)?.try_into().expect("4 bytes"),
+        ))
+    }
+    pub fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(
+            self.take(8)?.try_into().expect("8 bytes"),
+        ))
+    }
+    pub fn str(&mut self) -> Result<String> {
+        let n = self.u16()? as usize;
+        String::from_utf8(self.take(n)?.to_vec())
+            .map_err(|_| Error::Corruption("invalid utf-8".into()))
+    }
+    pub fn rest(&mut self) -> &[u8] {
+        let s = &self.b[self.pos..];
+        self.pos = self.b.len();
+        s
+    }
+}
+
+/// The in-memory catalog: an immutable snapshot, replaced wholesale on change.
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    pub by_name: HashMap<String, Arc<KeyspaceDef>>,
+}
+
+impl Catalog {
+    pub fn get(&self, name: &str) -> Result<&Arc<KeyspaceDef>> {
+        self.by_name
+            .get(name)
+            .ok_or_else(|| Error::KeyspaceNotFound(name.to_string()))
+    }
+
+    pub fn next_keyspace_id(&self) -> u32 {
+        self.by_name.values().map(|k| k.id).max().unwrap_or(0) + 1
+    }
+}

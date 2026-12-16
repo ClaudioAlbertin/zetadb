@@ -1,0 +1,235 @@
+//! Shared support for the randomized tests: operation generators, result
+//! comparison and full-state comparison between the engine and the model.
+
+#![allow(dead_code)]
+
+use std::ops::Bound;
+
+use zeta_core::model::Model;
+use zeta_core::rng::SimRng;
+use zeta_core::*;
+
+/// Multiplier for iteration counts. 1 in the quick tier; the full tier sets
+/// `ZETA_TEST_SCALE` (SPEC §10.1).
+pub fn scale() -> u64 {
+    std::env::var("ZETA_TEST_SCALE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+}
+
+/// Seeds to run: `ZETA_SEED` pins a single seed for reproduction.
+pub fn seeds(n: u64) -> Vec<u64> {
+    match std::env::var("ZETA_SEED").ok().and_then(|s| s.parse().ok()) {
+        Some(s) => vec![s],
+        None => (0..n * scale()).collect(),
+    }
+}
+
+pub fn schema() -> Vec<(&'static str, Vec<IndexDef>)> {
+    vec![
+        (
+            "a",
+            vec![IndexDef::new("by_t", false), IndexDef::new("uniq", true)],
+        ),
+        ("b", vec![]),
+    ]
+}
+
+pub fn setup(db: &Db, model: &mut Model) {
+    for (name, idx) in schema() {
+        db.create_keyspace(name, &idx).unwrap();
+        model.create_keyspace(name, &idx).unwrap();
+    }
+}
+
+fn small_component(rng: &mut SimRng) -> Component {
+    match rng.below(4) {
+        0 => Component::U64(rng.range(0, 6)),
+        1 => Component::String(rng.choose(&["a", "b", "ab", ""]).to_string()),
+        2 => Component::I64(rng.range(0, 5) as i64 - 2),
+        _ => Component::Bytes(vec![0; rng.below(2)]),
+    }
+}
+
+pub fn small_tuple(rng: &mut SimRng, min: usize, max: usize) -> Tuple {
+    let n = rng.range(min as u64, max as u64 + 1) as usize;
+    Tuple((0..n).map(|_| small_component(rng)).collect())
+}
+
+pub fn keyspace(rng: &mut SimRng) -> String {
+    rng.choose(&["a", "a", "a", "b", "missing"]).to_string()
+}
+
+pub fn pk(rng: &mut SimRng) -> Tuple {
+    if rng.chance(1, 100) {
+        Tuple::default()
+    } else {
+        small_tuple(rng, 1, 2)
+    }
+}
+
+pub fn index_keys(rng: &mut SimRng) -> Vec<IndexKey> {
+    (0..rng.below(4))
+        .map(|_| {
+            let idx = rng
+                .choose(&["by_t", "by_t", "uniq", "late", "nope"])
+                .to_string();
+            let min = if rng.chance(1, 50) { 0 } else { 1 };
+            IndexKey::new(idx, small_tuple(rng, min, 2))
+        })
+        .collect()
+}
+
+pub fn cond(rng: &mut SimRng) -> Option<Condition> {
+    match rng.below(8) {
+        0 => Some(Condition::Exists),
+        1 => Some(Condition::NotExists),
+        2 => Some(Condition::VersionIs(rng.range(0, 40))),
+        _ => None,
+    }
+}
+
+pub fn value(rng: &mut SimRng) -> Vec<u8> {
+    if rng.chance(1, 1000) {
+        vec![7; zeta_core::limits::MAX_VALUE_BYTES + 1]
+    } else {
+        let n = rng.below(48);
+        rng.bytes(n)
+    }
+}
+
+pub fn write_op(rng: &mut SimRng) -> WriteOp {
+    let keyspace = keyspace(rng);
+    let pk = pk(rng);
+    let cond = cond(rng);
+    match rng.below(10) {
+        0..=3 => WriteOp::Put {
+            keyspace,
+            pk,
+            value: value(rng),
+            keys: rng.chance(2, 3).then(|| index_keys(rng)),
+            cond,
+        },
+        4..=5 => WriteOp::AddKeys {
+            keyspace,
+            pk,
+            keys: index_keys(rng),
+            cond,
+        },
+        6..=7 => WriteOp::RemoveKeys {
+            keyspace,
+            pk,
+            keys: index_keys(rng),
+            cond,
+        },
+        _ => WriteOp::Delete { keyspace, pk, cond },
+    }
+}
+
+pub fn bound(rng: &mut SimRng) -> Bound<Tuple> {
+    match rng.below(3) {
+        0 => Bound::Unbounded,
+        1 => Bound::Included(small_tuple(rng, 0, 2)),
+        _ => Bound::Excluded(small_tuple(rng, 0, 2)),
+    }
+}
+
+pub fn scan_request(rng: &mut SimRng) -> ScanRequest {
+    let index = match rng.below(4) {
+        0 => None,
+        1 => Some("by_t".to_string()),
+        2 => Some("uniq".to_string()),
+        _ => Some(rng.choose(&["late", "nope"]).to_string()),
+    };
+    let (start, end) = if rng.chance(1, 3) {
+        let p = small_tuple(rng, 0, 2);
+        (Bound::Included(p.clone()), Bound::Included(p))
+    } else {
+        (bound(rng), bound(rng))
+    };
+    ScanRequest {
+        keyspace: keyspace(rng),
+        index,
+        start,
+        end,
+        reverse: rng.chance(1, 2),
+        limit: if rng.chance(1, 50) {
+            0
+        } else {
+            rng.range(1, 6) as u32
+        },
+        cursor: None,
+    }
+}
+
+/// Results must be identical, except that the free-text detail of some
+/// errors may differ.
+pub fn same<T: PartialEq + std::fmt::Debug>(a: &Result<T>, b: &Result<T>) -> bool {
+    match (a, b) {
+        (Ok(x), Ok(y)) => x == y,
+        (Err(Error::InvalidArgument(_)), Err(Error::InvalidArgument(_))) => true,
+        (Err(Error::UniqueViolation { .. }), Err(Error::UniqueViolation { .. })) => true,
+        (Err(x), Err(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Scan through the engine page by page and return everything.
+pub fn scan_paged(db: &Db, req: &ScanRequest) -> Result<Vec<ScanItem>> {
+    let mut req = req.clone();
+    let mut out = Vec::new();
+    loop {
+        let page = db.scan(&req)?;
+        assert!(
+            page.items.len() <= req.limit as usize,
+            "page larger than limit"
+        );
+        out.extend(page.items);
+        match page.cursor {
+            None => return Ok(out),
+            Some(c) => req.cursor = Some(c),
+        }
+    }
+}
+
+/// Compare every keyspace and index, and the version counter, of the engine
+/// with the model. Returns a description of the first difference.
+pub fn state_diff(db: &Db, model: &Model) -> Option<String> {
+    if db.last_version() != model.last_version() {
+        return Some(format!(
+            "last version: engine {} model {}",
+            db.last_version(),
+            model.last_version()
+        ));
+    }
+    for ks in model.keyspace_names() {
+        let mut indexes: Vec<Option<String>> = vec![None];
+        indexes.extend(model.indexes(&ks).into_iter().map(|i| Some(i.name)));
+        for index in indexes {
+            let req = ScanRequest {
+                keyspace: ks.clone(),
+                index: index.clone(),
+                start: Bound::Unbounded,
+                end: Bound::Unbounded,
+                reverse: false,
+                limit: 7,
+                cursor: None,
+            };
+            let got = scan_paged(db, &req);
+            let want = model.scan_all(&req);
+            if !same(&got, &want) {
+                return Some(format!(
+                    "state differs in {ks}/{index:?}\n engine: {got:?}\n model:  {want:?}"
+                ));
+            }
+        }
+    }
+    None
+}
+
+pub fn assert_same_state(db: &Db, model: &Model, ctx: &str) {
+    if let Some(d) = state_diff(db, model) {
+        panic!("{ctx}: {d}");
+    }
+}
