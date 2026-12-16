@@ -15,6 +15,9 @@ Humans own the **intent** (the spec) and approve the changes listed in
 5. **[ARCHITECTURE.md](ARCHITECTURE.md)** says how the code is built today.
    Update it in the same change as any structural code change.
 6. **[ROADMAP.md](ROADMAP.md)** lists the stages and their status.
+7. **[research/](research/README.md)** records what we learned from other
+   systems and from components we might adopt. It informs decisions and
+   never overrides the spec.
 
 Diagrams in these documents are **plain ASCII**, inside code blocks. No
 Mermaid, D2 or images: ASCII renders everywhere, and humans and agents can
@@ -53,6 +56,15 @@ measured.
    renumbered.
 6. **Never weaken a test to make it pass.** A test whose expectation is wrong
    changes only together with a spec change and an EVOLUTION entry.
+7. **Keep research.** When you study another system or a third-party
+   component (a database, a storage engine, a library we might adopt),
+   save what you learned in `research/<name>.md` and list it in
+   [research/README.md](research/README.md). Date the note, link a source
+   for each fact, mark facts from memory **[unverified]** and your own
+   reasoning **[analysis]**, and end with what Zeta should and should not
+   take. When you learn more, update the note and its date rather than
+   starting another. Before designing a subsystem, read the notes on
+   systems that solve the same problem.
 
 ## Human-gated changes
 
