@@ -1600,3 +1600,43 @@ worst case matches RocksDB's and is likely the container's CPU quota
 (2 CPUs, more runnable threads than that) rather than the engine; p99
 write latency rose from about 0.2 to 0.4–0.5 ms for the same reason.
 Overwrite throughput is still 10–15% behind RocksDB.
+
+## E-0060 · 2026-12-16 · Decision · Principles for performance, footprint and regions; deferred indexes as an idea
+
+Affects: SPEC §1.2 (goal 5), §1.3, §1.4 (principles 1, 9-11), R-DATA-10,
+R-HA-6, Q-24, Q-25.
+
+**What the owner set out.** Four principles: simplicity and elegance are
+the route to the best performance and reliability, not a trade against
+them; a light footprint that is easy to deploy; performance without
+compromise; and a design built for several zones and several regions,
+with good recovery numbers across regions even if they are somewhat weaker
+than within one, at least on par with Aurora's global databases.
+
+**What changed.**
+- Principle 1 now states why simplicity is chosen, and three principles
+  were added at the end, so that existing references by number still hold.
+  Principle 9 (performance without compromise) does not conflict with
+  principle 2 (measure first): measurement decides where effort goes, and
+  principle 9 says a known, avoidable slowdown is a defect rather than
+  something to fix later.
+- Replication across regions is no longer a non-goal. Goal 5 and R-HA-6 set
+  targets for two shapes: replicas spread over regions (RPO 0, an
+  inter-region round trip per write) and asynchronous standby regions (at
+  most about 1 s of writes lost and about 1 min to take over). Goal 5 was
+  added last so the existing priority order is unchanged; its rank is the
+  owner's to move.
+- The figures follow Aurora Global Database, which is documented as
+  replicating with typically under a second of lag and recovering in
+  another region in about a minute **[unverified, from memory]**; check
+  them in a research note before they become targets.
+- How standby regions replicate, and when that ships, is open (Q-24).
+
+**Deferred indexes (Q-25).** The owner would like indexes that are filled
+in after the write is acknowledged, for queries that tolerate a short lag,
+such as pollers looking for work, so that writers do not pay for them.
+Today every write is atomic with all of its index entries (R-API-2,
+R-DATA-10), which makes each indexed write a cross-range transaction when
+the entries live elsewhere. Recorded as an open question under R-DATA-10
+and on the roadmap; R-DATA-10 itself is unchanged, since a deferred index
+would be an explicit choice per index.

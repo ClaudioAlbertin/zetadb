@@ -41,6 +41,9 @@ Zeta keeps the first and drops the second:
    and scale horizontally with no single leader for the whole cluster.
 4. **Operational simplicity.** One Helm chart on Kubernetes, close to zero
    configuration, and automatic recovery from node and zone loss.
+5. **Many zones and regions.** Zones are the normal deployment. Across
+   regions, losing a whole region loses at most about a second of writes and
+   service resumes elsewhere within about a minute.
 
 The full list, with non-goals and principles, is in [SPEC.md §1](SPEC.md).
 

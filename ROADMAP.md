@@ -233,6 +233,16 @@ Still to do:
   replication, CDC and secondary indexes; and whether bulk load bypasses the
   Raft log, as TiKV's SST ingestion does.
 
+- **Regions (R-HA-6, Q-24).** Replicas spread over regions need little
+  beyond placement and timeouts derived from measured round trips. Standby
+  regions with asynchronous replication need their own design: what is
+  shipped, how lag is bounded and reported, and how failover is decided.
+
+- **Deferred indexes (Q-25).** Indexes declared as filled in after the
+  write is acknowledged, for queries that tolerate a short lag, such as
+  pollers. Needs the semantics settled in SPEC §2.1 first; likely built on
+  the CDC stream (stage 4).
+
 - **Go client.** The owner wants one; it is not started. It follows the Rust
   client's behaviour: multiplexing, deadlines, redirects, and retrying only
   what is safe (R-API-5).

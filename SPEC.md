@@ -68,6 +68,13 @@ and gives the application explicit control over how each value can be found.
 4. **Operational simplicity.** It deploys onto Kubernetes as one chart, with
    close to zero required configuration, and recovers from node and zone loss
    by itself.
+5. **Many zones and regions.** Zeta runs across availability zones as its
+   normal deployment: losing a zone loses no acknowledged write and recovers
+   in seconds (§6.4). It also supports deployments across regions, where it
+   may give up a little on these numbers but stays at least on par with the
+   best managed relational offerings: losing a whole region loses at most
+   about a second of writes, and service resumes in another region within
+   about a minute (R-HA-6).
 
 ### 1.3 Non-goals (v1)
 
@@ -75,7 +82,6 @@ and gives the application explicit control over how each value can be found.
 - Looking inside values. Values are opaque bytes; the database never parses them.
 - Server-side scripting or stored procedures.
 - Interactive transactions that hold locks across client round trips (§3.3).
-- Replication across regions (multiple zones in one region is in scope).
 - Multi-tenancy and per-tenant quotas. The design MUST NOT rule them out,
   because managed offerings need them (Q-20).
 
@@ -84,9 +90,12 @@ and gives the application explicit control over how each value can be found.
 These apply to every design and implementation decision. When two of them
 conflict, the goal order in §1.2 settles it.
 
-1. **Keep it simple.** Choose the simplest design that meets the
-   requirements. Complexity has to earn its place with a measured need, not an
-   anticipated one. When in doubt, leave it out.
+1. **Keep it simple.** Simplicity and elegance are how Zeta wins, not a
+   price it pays: fewer moving parts mean fewer stalls, fewer bugs and less
+   to tune, and in the end the best performance and reliability. Choose the
+   simplest design that meets the requirements. Complexity has to earn its
+   place with a measured need, not an anticipated one. When in doubt, leave
+   it out.
 2. **Measure before optimizing.** Start with the straightforward approach,
    including existing libraries. Replace it only when benchmarks or
    profiling show it is the bottleneck or the cause of tail latency.
@@ -102,6 +111,19 @@ conflict, the goal order in §1.2 settles it.
 7. **Zero configuration.** Safe defaults; every knob must justify itself.
 8. **Testable by construction.** Everything can run under deterministic
    simulation. Code that can't be tested deterministically isn't done.
+9. **Performance without compromise.** Speed is a core feature, never an
+   afterthought. Every layer is designed for it from the start: data layout,
+   copies, allocations, round trips and fsyncs. A known, avoidable slowdown
+   is a defect, not a later optimization. Principle 2 decides where effort
+   goes; this one decides that effort goes there.
+10. **Lightweight.** A small footprint that is easy to deploy: one binary,
+    modest memory and CPU when idle, a fast start, and nothing else to run
+    alongside it (no external coordinator, runtime or sidecar). Zeta should
+    be as comfortable on a laptop or in CI as in a large cluster.
+11. **Built for zones and regions.** Every design assumes its nodes are
+    spread across availability zones, and possibly regions, with the
+    latency that brings. Nothing may depend on a single fast local network,
+    and nothing may rule out the deployments of §1.2 goal 5.
 
 ---
 
@@ -131,6 +153,20 @@ conflict, the goal order in §1.2 settles it.
   has, and never misses one the record does have, even when the index entry
   and the record live on different nodes. This is unlike DynamoDB's global
   secondary indexes, which are only eventually consistent.
+  - [OPEN] **Deferred indexes (Q-25).** Some indexes do not need to be
+    readable at once: a poller that looks for work, a report, a search by
+    status. For those, keeping every write atomic with its index entries,
+    often a cross-range transaction (R-API-2), costs write throughput for
+    nothing. An index could instead be declared **deferred**: the write is
+    acknowledged once the record commits, and its entries in that index are
+    filled in afterwards, with a bounded and observable lag. Questions to
+    settle: what a read through a deferred index may return (entries that
+    are stale or missing, or entries checked against the record so that
+    only missing ones remain); whether a client can wait for the index to
+    catch up with its own writes; how the lag is bounded under load
+    (R-LAT-3); and how it relates to CDC (§3.5), which already produces the
+    stream such an index would be built from. A unique index cannot be
+    deferred, because its check must happen at write time.
 
 ### 2.2 Keys: typed tuples in an order-preserving encoding [PROPOSED]
 
@@ -641,6 +677,17 @@ The system tolerates, with no data loss:
     rebalancing but still bounded by R-LAT-3.
   - [OPEN] Also offer RF=5 across 3 zones (2-2-1), which survives a zone loss
     plus one more node failure.
+- **R-HA-6** [PROPOSED; design OPEN, Q-24] **Across regions.** Two shapes, both
+  supported by the design from the start (§1.4 principle 11):
+  - **Replicas spread over three or more regions:** ordinary Raft, RPO = 0
+    even when a region is lost, at the cost of an inter-region round trip
+    on every write.
+  - **A primary region and standby regions** that replicate asynchronously:
+    writes keep in-region latency; losing the primary region loses at most
+    **about 1 s *(tbd)*** of acknowledged writes, and the standby region
+    takes over within **about 1 min *(tbd)***, including when an operator
+    triggers the failover. Reads in a standby region are consistent
+    snapshots (R-CONS-4).
 
 ### 6.5 Kubernetes deployment [PROPOSED]
 
@@ -793,3 +840,5 @@ tiers by how long they take. Every check below belongs to exactly one tier.
 | Q-21 | Idempotent requests, so that a retry after a timeout never applies a write twice | §3.1 | Open, high priority |
 | Q-22 | Licence: permissive or source-available. This affects whether cloud providers adopt Zeta. The owner decides. | — | Open |
 | Q-23 | Online upgrades and compatibility of the on-disk and wire formats across versions | §5, §3.4 | Open |
+| Q-24 | Across regions: how standby regions replicate (per range or per node, log shipping or learners), how failover is decided, and when it ships | §6.4 | Open: R-HA-6 sets the targets |
+| Q-25 | Deferred indexes, filled in after the write is acknowledged | §2.1 | Open (idea) |
