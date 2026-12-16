@@ -171,9 +171,9 @@ nodes, with no write-ahead log of its own:
 
 ```
  apply ──► active memtable ──freeze(tag)──► frozen memtables ──flush──► runs
-           (BTreeMap, every               (≤ max_frozen; the            (sorted files,
-            version tagged with            writer flushes one            newest first)
-            a commit sequence no.)         itself beyond that)                │
+           (BTreeMap, every               (≤ max_frozen; beyond         (sorted files,
+            version tagged with            that the writer flushes       newest first)
+            a commit sequence no.)         before its next commit)            │
                                                        merge (size-tiered) ◄──┘
  MANIFEST-n: live runs + durable tag (= applied index of the newest flushed
  memtable), written and fsynced before the change is installed.
@@ -187,11 +187,23 @@ nodes, with no write-ahead log of its own:
   simulator at random moments, never on the replica thread.
 - A run is blocks of 4 KiB with a CRC each, then a block index and a bloom
   filter (10 bits per key), which stay in memory, then a footer.
-- Merging is size-tiered: the newest runs merge once they add up to more
-  than 1/`size_ratio` of the next older run; tombstones are dropped at the
-  bottom. Above 12 runs, merging takes priority over flushing.
+- Merging is size-tiered: from the newest run down, a run joins while it is
+  no larger than all newer ones together, and `size_ratio` such runs merge
+  into one. Each byte is rewritten about log_ratio(data / memtable) times.
+  Tombstones are dropped at the bottom. From 12 runs on, background work
+  merges before it flushes; at 20, writers stall until a merge is done.
+- Backpressure runs before a commit (`make_room`), never after, so a write
+  that returns an error was not applied. A checkpoint does not freeze again
+  while an earlier frozen memtable still waits for its flush.
+- A commit syncs the directory (new runs), writes and syncs the manifest,
+  syncs the directory, removes the old manifest and syncs again. So only a
+  crash inside a commit leaves two manifests; a bad checksum on the newest
+  is a torn write only then, and corruption otherwise. If a commit fails
+  part way, the engine makes nothing more durable until it is reopened.
 - After a crash the engine comes back at exactly its durable tag (anything
   the live manifest does not name is deleted), and Raft replays the rest.
+  A new engine writes an empty manifest at once; a node refuses to start
+  with the other engine's files in its directory.
 
 ### 3.6 Replication details
 
@@ -233,7 +245,7 @@ conversion into core types currently copies values once.
 | Test | Where | What it proves |
 |---|---|---|
 | Encoding properties | `tuple.rs` unit tests | encoding order = structural order; round-trips |
-| LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views and crashes against a map: after a crash, exactly the state at the durable tag |
+| LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, and crashes, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging |
 | Crash consistency | `zeta-core/tests/crash.rs` | on `SimDisk`, crashes at arbitrary I/O points (including mid-commit, torn writes) recover to exactly a committed prefix; acknowledged writes survive |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |

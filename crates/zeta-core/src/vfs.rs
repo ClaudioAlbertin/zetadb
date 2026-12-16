@@ -70,6 +70,23 @@ struct SimDir {
     current: BTreeMap<String, SimDisk>,
     /// The directory as of the last `sync_dir`.
     durable: BTreeMap<String, SimDisk>,
+    /// Set by `arm_failure_all`: files created from now on fail after this
+    /// many operations, and directory operations after `dir_ops_left`.
+    armed: Option<u64>,
+    dir_ops_left: Option<u64>,
+}
+
+impl SimDir {
+    fn dir_op(&mut self) -> io::Result<()> {
+        match &mut self.dir_ops_left {
+            Some(0) => Err(io::Error::other("simulated I/O failure")),
+            Some(n) => {
+                *n -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
 }
 
 impl SimVfs {
@@ -94,6 +111,8 @@ impl SimVfs {
             inner: Arc::new(Mutex::new(SimDir {
                 current: durable.clone(),
                 durable,
+                armed: None,
+                dir_ops_left: None,
             })),
         }
     }
@@ -106,6 +125,16 @@ impl SimVfs {
         }
     }
 
+    /// Like [`SimVfs::arm_failure`], but files created later fail too, and
+    /// so do directory changes after `ops` of them: a crash can then cut
+    /// any multi-file operation at any point.
+    pub fn arm_failure_all(&self, ops: u64) {
+        self.arm_failure(ops);
+        let mut dir = self.dir();
+        dir.armed = Some(ops);
+        dir.dir_ops_left = Some(ops);
+    }
+
     /// Total `sync_data` calls on the files currently present.
     pub fn syncs(&self) -> u64 {
         self.dir().current.values().map(|d| d.syncs()).sum()
@@ -115,12 +144,22 @@ impl SimVfs {
 impl Vfs for SimVfs {
     fn open(&self, name: &str) -> io::Result<VfsFile> {
         let mut dir = self.dir();
-        let disk = dir.current.entry(name.to_string()).or_default().clone();
+        if !dir.current.contains_key(name) {
+            dir.dir_op()?;
+            let disk = SimDisk::default();
+            if let Some(ops) = dir.armed {
+                disk.arm_failure(ops);
+            }
+            dir.current.insert(name.to_string(), disk);
+        }
+        let disk = dir.current[name].clone();
         Ok(VfsFile(Arc::new(disk)))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
-        self.dir().current.remove(name);
+        let mut dir = self.dir();
+        dir.dir_op()?;
+        dir.current.remove(name);
         Ok(())
     }
 
@@ -130,6 +169,7 @@ impl Vfs for SimVfs {
 
     fn sync_dir(&self) -> io::Result<()> {
         let mut dir = self.dir();
+        dir.dir_op()?;
         dir.durable = dir.current.clone();
         Ok(())
     }

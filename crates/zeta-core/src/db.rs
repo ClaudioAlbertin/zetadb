@@ -326,13 +326,14 @@ impl Db {
                 })
                 .collect(),
         };
+        self.store.make_room()?;
         self.store.write(|tx| {
             tx.insert(&layout::catalog_key(name), &def.encode())?;
             record_applied(tx, at)
         })?;
         if let Some(i) = at {
             w.applied = i;
-            self.store.written(i)?;
+            self.store.written(i);
         }
         self.publish(cat, def);
         Ok(())
@@ -368,13 +369,14 @@ impl Db {
             name: index.name.clone(),
             unique: index.unique,
         });
+        self.store.make_room()?;
         self.store.write(|tx| {
             tx.insert(&layout::catalog_key(keyspace), &def.encode())?;
             record_applied(tx, at)
         })?;
         if let Some(i) = at {
             w.applied = i;
-            self.store.written(i)?;
+            self.store.written(i);
         }
         self.publish(cat, def);
         Ok(())
@@ -404,6 +406,7 @@ impl Db {
         let mut guard = self.lock_writer();
         let cat = self.catalog();
         let mut version = guard.last_version;
+        self.store.make_room()?;
         let results = self.store.write(|w| {
             let results: Vec<_> = ops
                 .iter()
@@ -425,7 +428,7 @@ impl Db {
         guard.last_version = version;
         if let Some(i) = at {
             guard.applied = i;
-            self.store.written(i)?;
+            self.store.written(i);
         }
         Ok(results)
     }

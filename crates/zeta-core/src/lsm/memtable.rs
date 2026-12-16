@@ -51,7 +51,10 @@ impl Memtable {
         for (k, v) in writes {
             added += k.len() + v.as_ref().map_or(0, Vec::len) + OVERHEAD;
             let versions = map.entry(k).or_default();
-            debug_assert!(versions.last().is_none_or(|(s, _)| *s < seq));
+            assert!(
+                versions.last().is_none_or(|(s, _)| *s < seq),
+                "sequence numbers increase"
+            );
             versions.push((seq, v));
         }
         self.bytes.fetch_add(added, Ordering::Relaxed);

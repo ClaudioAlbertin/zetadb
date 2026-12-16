@@ -52,8 +52,7 @@ pub struct LsmOptions {
     /// Most frozen memtables waiting for a flush before the writer flushes
     /// one itself.
     pub max_frozen: usize,
-    /// Merge runs so that each is at least this many times larger than the
-    /// next newer one.
+    /// Merge this many runs of similar size into one (at least 2).
     pub size_ratio: u64,
 }
 
@@ -67,10 +66,12 @@ impl Default for LsmOptions {
     }
 }
 
-/// Above this many runs, merging takes priority over flushing. Size-tiered
-/// merging keeps the count logarithmic in the data size, so this is reached
-/// only when flushes outpace merges.
+/// Above this many runs, background work merges before it flushes.
+/// Size-tiered merging keeps the count logarithmic in the data size, so
+/// this is reached only when flushes outpace merges.
 const MAX_RUNS: usize = 12;
+/// At this many runs, writers stall until a merge is done.
+const STALL_RUNS: usize = 20;
 
 fn se(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
@@ -100,6 +101,10 @@ pub struct Lsm {
     merge: Mutex<()>,
     /// Serializes manifest updates. Holds the next file number.
     manifest: Mutex<ManifestState>,
+    /// Set when a manifest commit failed part way: what is durable may then
+    /// differ from what is installed, so nothing more is made durable until
+    /// the engine is reopened (which recovers from what is on disk).
+    failed: std::sync::atomic::AtomicBool,
 }
 
 struct ManifestState {
@@ -112,7 +117,11 @@ impl Lsm {
     /// Open the engine whose files in `vfs` start with `prefix`, recovering
     /// the state as of the last manifest.
     pub fn open(vfs: Arc<dyn Vfs>, prefix: &str, opts: LsmOptions) -> Result<Lsm> {
-        let names = vfs.list().map_err(se)?;
+        if opts.memtable_bytes == 0 || opts.max_frozen == 0 || opts.size_ratio < 2 {
+            return Err(Error::InvalidArgument(format!("bad LSM options {opts:?}")));
+        }
+        let mut names = vfs.list().map_err(se)?;
+        names.sort();
         let mprefix = format!("{prefix}-MANIFEST-");
         let mut manifests: Vec<(u64, String)> = names
             .iter()
@@ -122,17 +131,35 @@ impl Lsm {
             })
             .collect();
         manifests.sort();
+        // A manifest is synced, and the directory too, before the previous
+        // one is removed. So only the newest can be torn by a crash, and
+        // then its predecessor still exists (or it is the very first).
+        // Anything else that fails its checksum is corruption.
         let mut found = None;
-        for (num, name) in manifests.iter().rev() {
-            if let Some(m) = Manifest::read(&*vfs, name)? {
-                found = Some((*num, m));
-                break;
+        for (i, (num, name)) in manifests.iter().enumerate().rev() {
+            match Manifest::read(&*vfs, name)? {
+                Some(m) => {
+                    found = Some((*num, m));
+                    break;
+                }
+                None => {
+                    let newest = i + 1 == manifests.len();
+                    let has_previous = *num == 1 || i > 0 && manifests[i - 1].0 + 1 == *num;
+                    if !(newest && has_previous) {
+                        return Err(Error::Corruption(format!("{name}: bad checksum")));
+                    }
+                }
             }
         }
         let (live, m) = found.unwrap_or((0, Manifest::default()));
         let mut runs = Vec::new();
         for num in &m.runs {
-            let file = vfs.open(&run_name(prefix, *num)).map_err(se)?;
+            let name = run_name(prefix, *num);
+            // Opening would create a missing file, empty.
+            if names.binary_search(&name).is_err() {
+                return Err(Error::Corruption(format!("{name} is missing")));
+            }
+            let file = vfs.open(&name).map_err(se)?;
             runs.push(Arc::new(Run::open(file, *num)?));
         }
         // Remove whatever the live manifest does not name: runs from
@@ -154,7 +181,7 @@ impl Lsm {
             }
         }
         vfs.sync_dir().map_err(se)?;
-        Ok(Lsm {
+        let lsm = Lsm {
             vfs,
             prefix: prefix.to_string(),
             opts,
@@ -172,11 +199,26 @@ impl Lsm {
                 next_file: m.next_file.max(1),
                 live,
             }),
-        })
+            failed: Default::default(),
+        };
+        if live == 0 {
+            // A new engine writes its (empty) manifest at once, so its
+            // directory is recognizably in use.
+            lsm.commit(|v| Version {
+                mem: v.mem.clone(),
+                frozen: v.frozen.clone(),
+                runs: v.runs.clone(),
+                durable_tag: v.durable_tag,
+            })?;
+        }
+        Ok(lsm)
     }
 
+    // Lock poisoning: a panic while holding any lock here is fatal to the
+    // node (assertions stay on in release, R-IMPL-3), so a poisoned lock is
+    // never seen by a node that keeps running; `expect` documents that.
+
     fn version(&self) -> Arc<Version> {
-        // Invariant: no code panics while holding this lock.
         self.current.read().expect("version lock poisoned").clone()
     }
 
@@ -220,27 +262,40 @@ impl Lsm {
     }
 
     /// Freeze the active memtable as the state at `tag`, to be flushed by
-    /// background work. Call between writes, never during one. Flushes one
-    /// itself if too many are waiting.
-    pub fn freeze(&self, tag: u64) -> Result<()> {
-        {
-            let _w = self.write.lock().expect("write lock poisoned");
-            if self.version().mem.is_empty() {
-                return Ok(());
-            }
-            self.update(|v| {
-                let mut frozen = vec![(v.mem.clone(), tag)];
-                frozen.extend(v.frozen.iter().cloned());
-                Version {
-                    mem: Arc::new(Memtable::new()),
-                    frozen,
-                    runs: v.runs.clone(),
-                    durable_tag: v.durable_tag,
-                }
-            });
+    /// background work. Call between writes, never during one: `tag` must
+    /// describe every write so far.
+    pub fn freeze(&self, tag: u64) {
+        let _w = self.write.lock().expect("write lock poisoned");
+        if self.version().mem.is_empty() {
+            return;
         }
-        while self.version().frozen.len() > self.opts.max_frozen {
-            self.background_work()?;
+        self.update(|v| {
+            let mut frozen = vec![(v.mem.clone(), tag)];
+            frozen.extend(v.frozen.iter().cloned());
+            Version {
+                mem: Arc::new(Memtable::new()),
+                frozen,
+                runs: v.runs.clone(),
+                durable_tag: v.durable_tag,
+            }
+        });
+    }
+
+    /// Frozen memtables waiting for a flush.
+    pub fn frozen(&self) -> usize {
+        self.version().frozen.len()
+    }
+
+    /// Backpressure, for the writer to call before a commit: if more than
+    /// `max_frozen` memtables wait, flush until they don't. Normally a
+    /// no-op: background work keeps up. Only if runs reach `STALL_RUNS`
+    /// does the writer merge too (a write stall), so reads stay bounded.
+    pub fn make_room(&self) -> Result<()> {
+        while self.frozen() > self.opts.max_frozen {
+            self.flush_one()?;
+        }
+        while self.version().runs.len() >= STALL_RUNS {
+            self.merge_one(true)?;
         }
         Ok(())
     }
@@ -254,13 +309,13 @@ impl Lsm {
     /// or else merge runs; merge first if runs have piled up. Returns
     /// whether there was anything to do.
     pub fn background_work(&self) -> Result<bool> {
-        if self.version().runs.len() >= MAX_RUNS && self.merge_one()? {
+        if self.version().runs.len() >= MAX_RUNS && self.merge_one(true)? {
             return Ok(true);
         }
         if self.flush_one()? {
             return Ok(true);
         }
-        self.merge_one()
+        self.merge_one(false)
     }
 
     fn new_file(&self) -> u64 {
@@ -276,6 +331,7 @@ impl Lsm {
     /// matches what is installed even if a writer freezes meanwhile.
     fn commit(&self, install: impl Fn(&Version) -> Version) -> Result<()> {
         let mut ms = self.manifest.lock().expect("manifest lock poisoned");
+        self.check_failed()?;
         let preview = install(&self.version());
         let m = Manifest {
             durable_tag: preview.durable_tag,
@@ -284,40 +340,84 @@ impl Lsm {
         };
         let num = ms.live + 1;
         let name = format!("{}-MANIFEST-{num:016x}", self.prefix);
-        m.write(&*self.vfs, &name)?;
-        // The new manifest (and every run it names) is durable before
-        // anything older is removed.
+        // The runs' directory entries are durable before the manifest that
+        // names them; the new manifest is durable before the old one goes.
         self.vfs.sync_dir().map_err(se)?;
-        if ms.live > 0 {
-            let old = format!("{}-MANIFEST-{:016x}", self.prefix, ms.live);
-            self.vfs.remove(&old).map_err(se)?;
+        let durable = || -> Result<()> {
+            m.write(&*self.vfs, &name)?;
+            self.vfs.sync_dir().map_err(se)?;
+            if ms.live > 0 {
+                // Durably, so that two manifests exist only after a crash
+                // inside a commit: a bad checksum on the newest is then a
+                // torn write only if its predecessor is still there.
+                let old = format!("{}-MANIFEST-{:016x}", self.prefix, ms.live);
+                self.vfs.remove(&old).map_err(se)?;
+                self.vfs.sync_dir().map_err(se)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = durable() {
+            self.failed.store(true, Ordering::Release);
+            return Err(e);
         }
         ms.live = num;
         self.update(install);
         Ok(())
     }
 
+    fn check_failed(&self) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(Error::Storage(
+                "an earlier manifest update failed; reopen to recover".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Write and sync a run. On failure, remove what was written.
     fn write_run(&self, entries: impl Iterator<Item = Result<Entry>>) -> Result<Arc<Run>> {
         let num = self.new_file();
-        let file = self.vfs.open(&run_name(&self.prefix, num)).map_err(se)?;
-        let mut w = RunWriter::new(file, num)?;
-        for e in entries {
-            let (k, v) = e?;
-            w.add(&k, v.as_deref())?;
+        let name = run_name(&self.prefix, num);
+        let file = self.vfs.open(&name).map_err(se)?;
+        let write = || -> Result<Run> {
+            let mut w = RunWriter::new(file, num)?;
+            for e in entries {
+                let (k, v) = e?;
+                w.add(&k, v.as_deref())?;
+            }
+            w.finish()
+        };
+        match write() {
+            Ok(run) => Ok(Arc::new(run)),
+            Err(e) => {
+                let _ = self.vfs.remove(&name);
+                Err(e)
+            }
         }
-        Ok(Arc::new(w.finish()?))
+    }
+
+    /// Commit a change that adds `new` runs; if it fails, remove them.
+    fn commit_or_remove(
+        &self,
+        new: &Arc<Run>,
+        install: impl Fn(&Version) -> Version,
+    ) -> Result<()> {
+        self.commit(install).inspect_err(|_| {
+            let _ = self.vfs.remove(&run_name(&self.prefix, new.num));
+        })
     }
 
     /// Flush the oldest frozen memtable. Returns false if there was none.
     fn flush_one(&self) -> Result<bool> {
         let _f = self.flush.lock().expect("flush lock poisoned");
+        self.check_failed()?;
         let Some((mem, tag)) = self.version().frozen.last().cloned() else {
             return Ok(false);
         };
         // A newer run cannot exist below an older one, and nothing older is
         // left in memory: no tombstone can be dropped here.
         let run = self.write_run(mem.latest().into_iter().map(Ok))?;
-        self.commit(|v| Version {
+        self.commit_or_remove(&run, |v| Version {
             mem: v.mem.clone(),
             frozen: v
                 .frozen
@@ -335,25 +435,33 @@ impl Lsm {
         Ok(true)
     }
 
-    /// Merge the two newest runs if the newer one has grown too large
-    /// relative to the older. Returns false if nothing needed merging.
-    fn merge_one(&self) -> Result<bool> {
+    /// Merge the newest runs once there are `size_ratio` of similar size
+    /// (size-tiered): starting from the newest, a run joins while it is no
+    /// larger than all the newer ones together. Each byte is then rewritten
+    /// about log_ratio(data / memtable) times. With `force`, merge the
+    /// newest two regardless. Returns false if nothing needed merging.
+    fn merge_one(&self, force: bool) -> Result<bool> {
         let _m = self.merge.lock().expect("merge lock poisoned");
+        self.check_failed()?;
         let v = self.version();
-        // Runs are newest first; merge at the first place where a run is not
-        // much larger than the newer runs above it.
-        let mut pick = None;
-        let mut newer = 0u64;
-        for i in 0..v.runs.len().saturating_sub(1) {
-            newer += v.runs[i].size;
-            if v.runs[i + 1].size < newer * self.opts.size_ratio {
-                pick = Some(i + 1);
-                break;
-            }
+        let mut take = usize::from(!v.runs.is_empty());
+        let mut newer = v.runs.first().map_or(0, |r| r.size);
+        while take < v.runs.len() && v.runs[take].size <= newer {
+            newer += v.runs[take].size;
+            take += 1;
         }
-        let Some(last) = pick else {
-            return Ok(false);
+        let width = if force {
+            2
+        } else {
+            self.opts.size_ratio as usize
         };
+        if take < width.max(2) {
+            if !force || v.runs.len() < 2 {
+                return Ok(false);
+            }
+            take = 2;
+        }
+        let last = take - 1;
         let inputs: Vec<Arc<Run>> = v.runs[..=last].to_vec();
         let bottom = last == v.runs.len() - 1;
         let merged = {
@@ -365,8 +473,23 @@ impl Lsm {
             // At the bottom no older version can hide behind a tombstone.
             self.write_run(it.filter(|e| !bottom || !matches!(e, Ok((_, None)))))?
         };
-        self.commit(|cur| {
-            // Flushes may have added newer runs above the inputs meanwhile.
+        self.commit_or_remove(&merged, |cur| {
+            // Flushes may have added newer runs above the inputs meanwhile;
+            // the inputs themselves are unchanged (only merges remove runs,
+            // and this one holds the merge lock).
+            let at = cur
+                .runs
+                .iter()
+                .position(|r| Arc::ptr_eq(r, &inputs[0]))
+                .expect("merge inputs are still installed");
+            assert!(
+                inputs
+                    .iter()
+                    .zip(&cur.runs[at..])
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+                    && cur.runs.len() >= at + inputs.len(),
+                "merge inputs are contiguous"
+            );
             let keep_new: Vec<Arc<Run>> = cur
                 .runs
                 .iter()
@@ -422,7 +545,7 @@ impl Lsm {
         f(&mut view)?;
         let run = self.write_run(view.writes.into_iter().filter(|(_, v)| v.is_some()).map(Ok))?;
         let old = self.version().runs.clone();
-        self.commit(|_| Version {
+        self.commit_or_remove(&run, |_| Version {
             mem: Arc::new(Memtable::new()),
             frozen: Vec::new(),
             runs: vec![run.clone()],
@@ -726,7 +849,7 @@ impl Manifest {
     fn read(vfs: &dyn Vfs, name: &str) -> Result<Option<Manifest>> {
         let f = vfs.open(name).map_err(se)?;
         let len = f.len().map_err(se)? as usize;
-        if len < 32 {
+        if len < 36 {
             return Ok(None);
         }
         let mut b = vec![0u8; len];

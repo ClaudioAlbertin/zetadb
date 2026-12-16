@@ -143,13 +143,17 @@ fn run(seed: u64) {
     let mut at_tag: BTreeMap<u64, Model> = BTreeMap::from([(0, Model::new())]);
     // Open read views, with the model they must keep seeing.
     let mut views: Vec<(ReadView, Model)> = Vec::new();
-    let (mut crashes, mut flushes) = (0, 0);
+    let (mut crashes, mut faults, mut work) = (0, 0, 0);
     for step in 0..3000 {
+        let mut crash = false;
         match rng.range(0, 100) {
             0..60 => {
                 let n = rng.range(1, 12);
                 let abort = rng.chance(1, 20);
                 let mut next = model.clone();
+                // As Db does: backpressure first, so an error means nothing
+                // was written.
+                lsm.make_room().unwrap();
                 let r: Result<()> = lsm.write(|w| {
                     for _ in 0..n {
                         let k = key(&mut rng);
@@ -179,18 +183,21 @@ fn run(seed: u64) {
                     tag += 1;
                     model = next;
                     if lsm.active_bytes() >= lsm.memtable_bytes() {
-                        lsm.freeze(tag).unwrap();
+                        lsm.freeze(tag);
                         at_tag.insert(tag, model.clone());
                     }
                 }
             }
             60..65 => {
-                lsm.freeze(tag).unwrap();
-                at_tag.insert(tag, model.clone());
+                // A checkpoint, as Store::checkpoint does it.
+                if lsm.frozen() == 0 {
+                    lsm.freeze(tag);
+                    at_tag.insert(tag, model.clone());
+                }
             }
             65..80 => {
                 if lsm.background_work().unwrap() {
-                    flushes += 1;
+                    work += 1;
                 }
             }
             80..88 => check_view(&ctx(step), &lsm.read(), &model, &mut rng),
@@ -209,52 +216,97 @@ fn run(seed: u64) {
             95..97 => {
                 // Install a snapshot: a fresh state at a new tag.
                 tag += 1;
-                let mut next = Model::new();
-                for _ in 0..rng.range(0, 100) {
-                    next.insert(key(&mut rng), value(&mut rng));
-                }
-                next.insert(TAG_KEY.to_vec(), tag.to_be_bytes().to_vec());
-                lsm.replace_all(tag, |w| {
-                    for (k, v) in &next {
-                        w.insert(k, v)?;
-                    }
-                    Ok(())
-                })
-                .unwrap();
+                let next = snapshot(&mut rng, tag);
+                lsm.replace_all(tag, |w| fill(w, &next)).unwrap();
                 assert_eq!(lsm.durable_tag(), tag);
                 model = next;
                 at_tag.insert(tag, model.clone());
             }
-            _ => {
-                // Crash: come back at the durable tag, exactly.
-                crashes += 1;
-                let durable = lsm.durable_tag();
-                views.clear();
-                drop(lsm);
-                vfs = vfs.crash(&mut rng);
-                lsm = Lsm::open(Arc::new(vfs.clone()), "state", opts.clone()).unwrap();
-                assert_eq!(lsm.durable_tag(), durable, "{}: durable tag", ctx(step));
-                let want = at_tag
-                    .get(&durable)
-                    .unwrap_or_else(|| panic!("{}: no model at tag {durable}", ctx(step)))
-                    .clone();
-                assert_eq!(full(&lsm.read()), want, "{}: state after crash", ctx(step));
-                model = want;
-                tag = durable;
-                at_tag.retain(|t, _| *t <= durable);
+            97..99 => {
+                // An I/O failure part way through durable work, then the
+                // crash that follows a storage error.
+                faults += 1;
+                vfs.arm_failure_all(rng.range(0, 15));
+                if rng.chance(1, 3) {
+                    tag += 1;
+                    let next = snapshot(&mut rng, tag);
+                    // The new state may be durable even if the call failed
+                    // (say, removing the old manifest failed).
+                    at_tag.insert(tag, next.clone());
+                    let _ = lsm.replace_all(tag, |w| fill(w, &next));
+                } else {
+                    if lsm.frozen() == 0 {
+                        lsm.freeze(tag);
+                        at_tag.insert(tag, model.clone());
+                    }
+                    for _ in 0..rng.range(1, 4) {
+                        if lsm.background_work().is_err() {
+                            break;
+                        }
+                    }
+                }
+                crash = true;
             }
+            _ => crash = true,
+        }
+        if crash {
+            // Come back at the durable tag, exactly. A failed operation may
+            // have made a newer state durable without reporting it.
+            crashes += 1;
+            let before = lsm.durable_tag();
+            views.clear();
+            drop(lsm);
+            vfs = vfs.crash(&mut rng);
+            lsm = Lsm::open(Arc::new(vfs.clone()), "state", opts.clone())
+                .unwrap_or_else(|e| panic!("{}: reopen: {e}", ctx(step)));
+            let after = lsm.durable_tag();
+            assert!(
+                after >= before,
+                "{}: durable tag {before} -> {after}",
+                ctx(step)
+            );
+            let want = at_tag
+                .get(&after)
+                .unwrap_or_else(|| panic!("{}: no model at tag {after}", ctx(step)))
+                .clone();
+            assert_eq!(full(&lsm.read()), want, "{}: state after crash", ctx(step));
+            model = want;
+            tag = after;
+            at_tag.retain(|t, _| *t <= after);
         }
         if step % 500 == 0 {
             assert_eq!(full(&lsm.read()), model, "{}: full state", ctx(step));
         }
-        // Background work keeps up: runs stay few.
+        // Backpressure holds frozen memtables to max_frozen, plus the one
+        // frozen after the last write, and runs below the stall limit, plus
+        // the flushes of one make_room.
         let (frozen, runs, _) = lsm.shape();
-        assert!(frozen <= opts.max_frozen, "{}: {frozen} frozen", ctx(step));
-        assert!(runs <= 14, "{}: {runs} runs", ctx(step));
+        assert!(
+            frozen <= opts.max_frozen + 1,
+            "{}: {frozen} frozen",
+            ctx(step)
+        );
+        assert!(runs <= 20 + 4, "{}: {runs} runs", ctx(step));
     }
     while lsm.background_work().unwrap() {}
     assert_eq!(full(&lsm.read()), model, "{}: final state", ctx(3000));
-    assert!(seed > 0 || crashes + flushes > 0);
+    assert!(seed > 0 || (crashes > 0 && faults > 0 && work > 0));
+}
+
+fn snapshot(rng: &mut SimRng, tag: u64) -> Model {
+    let mut next = Model::new();
+    for _ in 0..rng.range(0, 100) {
+        next.insert(key(rng), value(rng));
+    }
+    next.insert(TAG_KEY.to_vec(), tag.to_be_bytes().to_vec());
+    next
+}
+
+fn fill(w: &mut zeta_core::lsm::WriteView, m: &Model) -> Result<()> {
+    for (k, v) in m {
+        w.insert(k, v)?;
+    }
+    Ok(())
 }
 
 // spec: R-STOR-1, R-HA-1 (state after a crash is exactly a prefix that the
@@ -285,7 +337,7 @@ fn merges_bound_runs_and_drop_tombstones() {
             w.remove(&(round % 50).to_be_bytes())
         })
         .unwrap();
-        lsm.freeze(round + 1).unwrap();
+        lsm.freeze(round + 1);
         while lsm.background_work().unwrap() {}
     }
     let (frozen, runs, entries) = lsm.shape();
@@ -297,4 +349,143 @@ fn merges_bound_runs_and_drop_tombstones() {
         "{entries} entries in {runs} runs"
     );
     assert_eq!(lsm.durable_tag(), 200);
+}
+
+/// A flipped bit anywhere in the engine's files is reported as corruption,
+/// never returned as data.
+// spec: R-STOR-1
+#[test]
+fn bit_flips_are_detected() {
+    use zeta_core::vfs::Vfs;
+    for seed in seeds(30) {
+        let mut rng = SimRng::new(seed);
+        let vfs = SimVfs::new();
+        let opts = LsmOptions {
+            memtable_bytes: 4 << 10,
+            max_frozen: 1,
+            size_ratio: 3,
+        };
+        let lsm = Lsm::open(Arc::new(vfs.clone()), "state", opts.clone()).unwrap();
+        let mut model = Model::new();
+        for tag in 1..=60u64 {
+            lsm.write(|w| {
+                for _ in 0..10 {
+                    let (k, v) = (key(&mut rng), value(&mut rng));
+                    w.insert(&k, &v)?;
+                    model.insert(k, v);
+                }
+                Ok(())
+            })
+            .unwrap();
+            lsm.freeze(tag);
+            lsm.make_room().unwrap();
+            if rng.chance(1, 2) {
+                lsm.background_work().unwrap();
+            }
+        }
+        while lsm.background_work().unwrap() {}
+        drop(lsm);
+        for _ in 0..20 {
+            let copy = vfs.crash(&mut rng);
+            let names = copy.list().unwrap();
+            let name = rng.choose(&names).clone();
+            let f = copy.open(&name).unwrap();
+            let len = redb::StorageBackend::len(&f).unwrap();
+            let at = rng.range(0, len);
+            let mut b = [0u8];
+            redb::StorageBackend::read(&f, at, &mut b).unwrap();
+            b[0] ^= 1 << rng.range(0, 8);
+            redb::StorageBackend::write(&f, at, &b).unwrap();
+            let ctx = format!("seed {seed}: {name} byte {at}");
+            let lsm = match Lsm::open(Arc::new(copy), "state", opts.clone()) {
+                Err(Error::Corruption(_)) => continue,
+                Err(e) => panic!("{ctx}: open: {e}"),
+                Ok(l) => l,
+            };
+            let view = lsm.read();
+            for (k, v) in &model {
+                match view.get(k) {
+                    Ok(got) => assert_eq!(got.as_ref(), Some(v), "{ctx}: get"),
+                    Err(Error::Corruption(_)) => {}
+                    Err(e) => panic!("{ctx}: get: {e}"),
+                }
+            }
+            let mut got = Model::new();
+            match view.scan(Bound::Unbounded, Bound::Unbounded, false, |k, v| {
+                got.insert(k.to_vec(), v.to_vec());
+                Ok(true)
+            }) {
+                Ok(()) => assert_eq!(got, model, "{ctx}: scan"),
+                Err(Error::Corruption(_)) => {}
+                Err(e) => panic!("{ctx}: scan: {e}"),
+            }
+        }
+    }
+}
+
+/// Real threads: a writer, background work and readers at once. Every
+/// commit sets all keys to one value, so a reader that sees two values saw
+/// a torn snapshot.
+#[test]
+fn concurrent_readers_see_whole_commits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let vfs = SimVfs::new();
+    let opts = LsmOptions {
+        memtable_bytes: 2 << 10,
+        max_frozen: 2,
+        size_ratio: 2,
+    };
+    let lsm = Arc::new(Lsm::open(Arc::new(vfs), "state", opts).unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let keys: Vec<Vec<u8>> = (0..10u8).map(|i| vec![b'a', i]).collect();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                if !lsm.background_work().unwrap() {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        for _ in 0..3 {
+            s.spawn(|| {
+                let mut last = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let view = lsm.read();
+                    let mut seen = Vec::new();
+                    view.scan(Bound::Unbounded, Bound::Unbounded, false, |_, v| {
+                        seen.push(u64::from_be_bytes(v.try_into().unwrap()));
+                        Ok(true)
+                    })
+                    .unwrap();
+                    if let Some(&first) = seen.first() {
+                        assert_eq!(seen.len(), keys.len(), "a commit is all or nothing");
+                        assert!(seen.iter().all(|v| *v == first), "torn snapshot: {seen:?}");
+                        assert!(
+                            first >= last,
+                            "snapshots go back in time: {last} -> {first}"
+                        );
+                        let got = view.get(&keys[(first % 10) as usize]).unwrap();
+                        assert_eq!(got, Some(first.to_be_bytes().to_vec()));
+                        last = first;
+                    }
+                }
+            });
+        }
+        for i in 1..=20_000u64 {
+            lsm.make_room().unwrap();
+            lsm.write(|w| {
+                for k in &keys {
+                    w.insert(k, &i.to_be_bytes())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            if lsm.active_bytes() >= lsm.memtable_bytes() {
+                lsm.freeze(i);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let (_, runs, _) = lsm.shape();
+    assert!(runs <= 20, "{runs} runs");
 }

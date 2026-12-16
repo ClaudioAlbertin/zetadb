@@ -898,3 +898,41 @@ once.
   memtable treats empty or inverted bounds as an empty range.
 - With flushes much more frequent than merges, runs pile up: merging must
   take priority above a run count (12), or reads degrade without bound.
+
+## E-0043 · 2026-12-17 · Discovery · Review of the LSM engine: what it found
+
+Affects: E-0042, ARCHITECTURE §3.5.
+
+A fresh-agent review of E-0042 found no data-loss or isolation bug in normal
+operation, but these problems, now fixed:
+- **Write amplification.** The first merge policy rewrote the bottom run
+  whenever newer data reached a quarter of it: every byte was rewritten
+  about log₁.₂₅(data / memtable) times, ~30× at 100 GiB. Merging is now
+  size-tiered (log_ratio).
+- **Apply could wait for a merge.** Backpressure ran inside `freeze`, after
+  the commit, and could merge. It now runs before the commit, only flushes,
+  and stalls for a merge only at 20 runs. That also restores "an error means
+  nothing was applied". The proper answer to sustained overload is to shed
+  writes at admission (R-LAT-2), not to stall apply: a follow-up.
+- **A checkpoint froze tiny memtables on every step** once the log exceeded
+  its cap, because the LSM's durable index lags. A checkpoint now freezes
+  only when nothing frozen is waiting.
+- **Corruption read as a torn write.** Any manifest with a bad checksum made
+  recovery fall back to an older one, or to nothing, deleting every run.
+  Since the old manifest's removal is now synced, a bad newest manifest is
+  torn only if its predecessor still exists; otherwise it is corruption.
+- **Ordering:** run directory entries are synced before the manifest that
+  names them; the run footer is under the checksum; a missing run is
+  corruption, not an empty file; a failed commit stops further durable work
+  until reopening; partial runs are removed on failure.
+- **Engine identity:** a node started with the other engine opened an empty
+  store. A new LSM now writes its manifest at once, and the replica refuses
+  a directory holding the other engine's files.
+
+The model test previously crashed only between operations, when every file
+was synced, so none of the crash paths above were exercised. `SimVfs`
+gained `arm_failure_all`, which also fails files created later and directory
+operations; the model test uses it to cut flushes, merges and snapshot
+installs at any I/O step. A mutation that drops the run fsync now fails at
+seed 0. Not yet covered: the simulator's `sync_dir` makes the whole
+directory durable at once, so it cannot show POSIX's per-entry ordering.

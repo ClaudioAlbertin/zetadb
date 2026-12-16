@@ -8,7 +8,8 @@
 //! index  := (klen:u32 first_key offset:u64 len:u32)*
 //! bloom  := k:u8 bits*
 //! footer := index_off:u64 index_len:u64 bloom_off:u64 bloom_len:u64
-//!           entries:u64 crc32c(index ‖ bloom):u32 format:u32 magic:u64
+//!           entries:u64 crc32c(index ‖ bloom ‖ footer[..40]):u32
+//!           format:u32 magic:u64
 //! ```
 //!
 //! All integers are little-endian. Every block, and the index with the
@@ -127,11 +128,12 @@ impl RunWriter {
         footer.extend_from_slice(&(self.off + index_len).to_le_bytes());
         footer.extend_from_slice(&bloom_len.to_le_bytes());
         footer.extend_from_slice(&(self.hashes.len() as u64).to_le_bytes());
-        footer.extend_from_slice(&crc32c(&meta).to_le_bytes());
-        footer.extend_from_slice(&FORMAT.to_le_bytes());
-        footer.extend_from_slice(&MAGIC.to_le_bytes());
-        debug_assert_eq!(footer.len(), FOOTER);
         meta.extend_from_slice(&footer);
+        let crc = crc32c(&meta);
+        meta.extend_from_slice(&crc.to_le_bytes());
+        meta.extend_from_slice(&FORMAT.to_le_bytes());
+        meta.extend_from_slice(&MAGIC.to_le_bytes());
+        assert_eq!(meta.len() as u64, index_len + bloom_len + FOOTER as u64);
         self.file.write(self.off, &meta).map_err(se)?;
         self.file.sync_data().map_err(se)?;
         let size = self.off + meta.len() as u64;
@@ -174,17 +176,22 @@ impl Run {
         let (index_off, index_len) = (u64_at(0), u64_at(8));
         let (bloom_off, bloom_len) = (u64_at(16), u64_at(24));
         let entries = u64_at(32);
-        if bloom_off != index_off + index_len
-            || bloom_off + bloom_len + FOOTER as u64 != size
-            || bloom_len == 0
+        // At least the k byte and 64 bits of filter.
+        if bloom_off
+            .checked_add(bloom_len)
+            .and_then(|e| e.checked_add(FOOTER as u64))
+            != Some(size)
+            || index_off.checked_add(index_len) != Some(bloom_off)
+            || bloom_len < 9
         {
             return Err(corrupt("bad layout", num));
         }
-        let mut meta = vec![0u8; (index_len + bloom_len) as usize];
+        let mut meta = vec![0u8; (index_len + bloom_len) as usize + 40];
         file.read(index_off, &mut meta).map_err(se)?;
         if crc32c(&meta) != u32_at(40) {
             return Err(corrupt("bad index checksum", num));
         }
+        meta.truncate((index_len + bloom_len) as usize);
         let mut index = Vec::new();
         let mut rest = &meta[..index_len as usize];
         while !rest.is_empty() {

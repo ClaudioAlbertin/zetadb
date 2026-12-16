@@ -69,17 +69,23 @@ impl Store {
         }
     }
 
-    /// Note that the state now reflects `tag`. The log-structured engine
-    /// freezes its memtable here once it is full.
-    pub fn written(&self, tag: u64) -> Result<()> {
+    /// Backpressure, before a write: wait until the engine has room. The
+    /// log-structured engine flushes here if background work fell behind.
+    pub fn make_room(&self) -> Result<()> {
         match self {
             Store::BTree(_) => Ok(()),
-            Store::Lsm(s) => {
-                if s.active_bytes() >= s.memtable_bytes() {
-                    s.freeze(tag)?;
-                }
-                Ok(())
-            }
+            Store::Lsm(s) => s.make_room(),
+        }
+    }
+
+    /// Note that the state now reflects `tag`. The log-structured engine
+    /// freezes its memtable here once it is full. Infallible, so a write
+    /// that succeeded is never reported as failed.
+    pub fn written(&self, tag: u64) {
+        if let Store::Lsm(s) = self
+            && s.active_bytes() >= s.memtable_bytes()
+        {
+            s.freeze(tag);
         }
     }
 
@@ -94,7 +100,11 @@ impl Store {
                 Ok(tag)
             }
             Store::Lsm(s) => {
-                s.freeze(tag)?;
+                // While an earlier freeze still waits for its flush, another
+                // would only add a small memtable: let the flush finish.
+                if s.frozen() == 0 {
+                    s.freeze(tag);
+                }
                 Ok(s.durable_tag())
             }
         }
