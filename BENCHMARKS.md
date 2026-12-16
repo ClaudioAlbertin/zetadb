@@ -1,7 +1,7 @@
 # Benchmarks
 
 The current results, summarized. Analysis and history live in
-[EVOLUTION.md](EVOLUTION.md) (E-0029, E-0037, E-0038). Raw results are in
+[EVOLUTION.md](EVOLUTION.md) (E-0029, E-0037, E-0038, E-0044, E-0048, E-0049). Raw results are in
 `bench-results/*.jsonl`. To reproduce, run `scripts/bench-stage2.sh` (it
 needs Docker).
 
@@ -28,53 +28,48 @@ Workloads:
 | W4 | scan of 100 records via the secondary index |
 | W5 | mix: 70% W1, 20% W3, 5% W2, 5% W4 |
 
-## Results (2026-12-16, stage 2)
+## Results (2026-12-17, stage 2, main)
 
 Throughput in operations per second, with p99.9 latency in ms in brackets.
+Zeta runs on its own LSM engine (E-0046), with paced run writes (E-0049).
 
 | | W1 | W2 | W3 | W4 | W5 |
 |---|---|---|---|---|---|
-| **Zeta, 1 node** | **161 k** (1.6) | 18.5 k (208) | 13.5 k (90) | 7.9 k (26) | 20.6 k (17) |
-| **Zeta, 3 nodes** | **168 k** (1.6) | 6.6 k (349) | 7.0 k (598) | 7.4 k (24) | 8.0 k (64) |
-| Postgres 17 | 69 k (65) | 23.3 k (44) | 23.6 k (32) | 7.6 k (96) | 36.4 k (63) |
-| Redis 7 | 174 k (1.2) | 13.8 k (106) | 24.2 k (15) | 2.0 k (75) | 14.0 k (22) |
-| SQLite (in process) | 109 k (20) | 1.1 k (3,942) | 1.2 k (5,337) | 6.7 k (211) | 1.1 k (1,236) |
-| TiKV 8.5, 1 store | 38 k (26) | 4.4 k (57) | 5.7 k (141) | 1.7 k (129) | 8.7 k (133) |
+| **Zeta, 1 node** | **176 k** (1.6) | 18.1 k (28) | 13.6 k (18) | 7.2 k (23) | 18.2 k (14) |
+| **Zeta, 3 nodes** | **172 k** (1.6) | 7.1 k (39) | 6.9 k (156) | 7.0 k (28) | 11.8 k (24) |
+| Postgres 17 | 73 k (71) | 26.5 k (41) | 23.7 k (39) | 8.0 k (94) | 38.8 k (62) |
+| Redis 7 | 187 k (1.0) | 12.1 k (29) | 11.3 k (29) | 2.2 k (57) | 13.9 k (26) |
+| SQLite (in process) | 108 k (27) | 1.0 k (3,953) | 1.0 k (5,145) | 6.0 k (280) | 2.0 k (1,863) |
+| TiKV 8.5, 1 store | 41 k (30) | 4.2 k (45) | 6.1 k (40) | 2.7 k (80) | 9.2 k (69) |
 
-SQLite scans ran at 80 k/s on a smaller database in an earlier run. Here
-they ran after the insert workload had grown the file, with writers
-holding its single write lock.
+Against the stage-2 baseline on redb (2026-12-16), Zeta's write tails fell
+from 90–600 ms to 18–156 ms. SQLite's writes stall behind its single write
+lock.
 
-## Storage engine experiment (2026-12-17)
+## Asynchronous log (branch, 2026-12-17)
 
-Zeta on its own log-structured engine (E-0042, off by default) against
-redb, in the same containers; two rounds, ranges where they differ.
+Branch `experiment/async-log` (awaiting approval: it changes consensus)
+makes the log durable on its own thread and applies entries as soon as a
+majority holds them, so the leader's disk is one vote of three (E-0048).
+With paced run writes, two rounds each, same containers:
 
-| | W1 | W2 | W3 | W4 | W5 |
-|---|---|---|---|---|---|
-| Zeta, 1 node, redb | 140–156 k (1.7) | 16.1–17.4 k (78–205) | 16.3–16.4 k (165–446) | 7.1–7.9 k (21–43) | 13.1–19.8 k (12–14) |
-| Zeta, 1 node, **LSM** | 169 k (1.6) | 14.6–22.4 k (**22–24**) | 15.4–20.1 k (**20–91**) | 5.6 k (30) | 16.2–21.3 k (13–17) |
-| Zeta, 3 nodes, redb | 162 k (1.6) | 7.8 k (280) | 4.6 k (1,028) | 7.2 k (24) | 8.2 k (92) |
-| Zeta, 3 nodes, **LSM** | 167–175 k (1.6) | 8.5–8.9 k (138–203) | **6.9–7.4 k** (89–145) | 6.6–7.3 k (22–29) | **12.4–14.4 k** (46–96) |
+| | W2 | W3 | W5 |
+|---|---|---|---|
+| Zeta, 1 node | **27.6–28.3 k** (14–16) | **25.1–25.7 k** (14–15) | 37.5–37.9 k (16–21) |
+| Zeta, 3 nodes | 12.5–14.5 k (30–43) | 12.9–13.6 k (19–23) | **29.6–33.2 k** (28–42) |
 
-The LSM removes redb's checkpoint stall: write tails drop 3–10× and the
-3-node write workloads gain 50–60%. Sending the leader's appends before its
-own fsync (branch `experiment/send-before-fsync`, awaiting approval) takes
-a further ~0.9 ms off the 3-node write p50, for W2 9.2–9.7 k and W3
-7.2–9.5 k ops/s. Details in E-0044.
+One node now matches or beats Postgres on writes, with a tighter tail;
+three nodes double their writes and nearly triple the mixed workload.
 
 ## Reading the numbers
 
 - **Reads are Zeta's strength.** Strong point reads match Redis and run at
   2.3× Postgres with a far tighter tail. The leader's lease turns a
   consistent read into a local lookup.
-- **Writes trail Postgres, and the write tail is the main weakness.**
-  - Every 64 MiB of writes, the state machine's storage engine (redb) blocks
-    for about 190 ms while it checkpoints, which accounts for the p99.9 and
-    p99.99 spikes.
-  - The fix is a storage engine that makes state durable in the
-    background (ROADMAP, "Storage decision"); the experiment above shows
-    it works.
+- **Writes are bound by the fsync.** On this host one fsync takes 1–3.5 ms
+  and dominates the write path (E-0048); without it the same code does
+  57 k writes/s on one node. On main, writes trail Postgres; the
+  asynchronous log closes the gap.
 - **The 3-node numbers are pessimistic.** All three nodes share one host
   disk, so their fsyncs contend in a way they would not on separate machines.
 - **Noise.** On this shared VM disk, write numbers vary by up to ~40% between
