@@ -191,7 +191,7 @@ Not possible and not desirable: there is no embeddable LSM crate (it is Zig insi
 
 - Read the Zig `compaction.zig` body and the P99 talk to confirm the quota formula per beat and how "half_bar_commence" plans when levels are full (the overflow behaviour is the part my sources describe least).
 - Confirm table sizing: value block count per table and whether lookups read whole 512 KiB blocks.
-- Prototype step 1 on the `experiment/leveled` branch with `maintain(budget)` and compare the stall histogram with `scripts/bench-engines.sh` before changing anything else.
+- Prototype step 1 on a branch with `maintain(budget)` and compare the stall histogram with `scripts/bench-engines.sh` before changing anything else.
 - Decide the credit constant `c` from a write-amplification bound: with growth factor T and L levels, ingesting one byte can require up to about T bytes of merge input per level crossed (T=10, 4 levels gives the 16x of FAST21 Table 3 for RocksDB leveled); `c` must cover the planned worst case or the memtable fills and the writer waits (which is the stall again, now rare and visible).
 
 ## 10. Sources

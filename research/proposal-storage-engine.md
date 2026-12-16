@@ -5,7 +5,7 @@ decide on. Date: 2026-12-17. It proposes, it does not decide: decisions go
 to SPEC.md and EVOLUTION.md once agreed.
 
 Status of the engine at the time of writing: leveled LSM without its own
-WAL (branch `experiment/leveled`, E-0057 to E-0059). On Linux, 2 CPUs,
+WAL (E-0057 to E-0059, merged 2026-12-16). On Linux, 2 CPUs,
 1 M keys of 1 KiB, against RocksDB in the same runs: overwrite 378-412 k
 vs 438-475 k ops/s, worst write latency 44-80 vs 40-44 ms, point reads
 with 4 threads 405-434 k vs 373-383 k, 100-key scans 11.4-12.9 k vs
