@@ -1549,3 +1549,54 @@ ops/s (RocksDB 406–432 k), load 424–618 k → 476–558 k, worst write stall
 0.5–0.9 s → 187–213 ms (RocksDB 37 ms). What stalls remain are waits for
 one flush in progress: flushing keeps up with writes only just, so frozen
 memtables reach the limit.
+
+## E-0059 · 2026-12-17 · Decision (on a branch) · Two flushes at a time, installed in order
+
+Affects: R-LAT-3, `Lsm::flush_one`, the server's storage threads. On
+branch `experiment/leveled`.
+
+**Why.** After E-0058, writers still waited 50–90 ms at almost every
+memtable, and up to 200 ms. A trace showed why: flushes ran one at a
+time and took about 130 ms per 64 MiB memtable under load, while an
+unthrottled writer fills one in about 100 ms. About half of a flush is
+waiting for its data to reach the disk (fsync), and the manifest commit
+takes only 5–18 ms. The disk was not the limit: measured through
+/proc/self/io, the engine writes 2.4–2.8 times what the user writes, and
+RocksDB 3.0 times, with similar totals during the overwrite.
+
+The RocksDB research (research/rocksdb.md) suggested a graduated write
+delay instead. That smooths stalls without raising throughput, and the
+engine cannot sleep, so the caller would have to (R-EXEC-3); it stays an
+option if stalls come back.
+
+**What.** Up to two flushes run at once, each claiming the oldest frozen
+memtable not yet claimed. A flush writes its run and then waits until no
+older memtable is frozen before it installs, because reads look at
+frozen memtables before level 0 and the durable tag must only grow. If
+an older flush failed, the newer one removes its run and leaves the
+memtable for a later flush. The writer in `make_room` waits on a
+condition variable for the oldest flush in progress to install, and
+flushes itself only when none is in progress, which is always the case
+in the simulator. The server runs three storage threads, so two can
+flush while the third compacts.
+
+A threaded test flushes on three threads while a writer checks reads
+against a model and that the durable tag only grows, then reopens the
+engine. Letting flushes install out of order fails it every time.
+
+**Results** (as in E-0057, three runs each, RocksDB in the same runs):
+
+| | before (E-0058) | after | RocksDB |
+|---|---|---|---|
+| load | 476–558 k | 427–530 k | 517–549 k |
+| overwrite | 339–395 k | 378–412 k | 438–475 k |
+| worst write latency | 187–213 ms | 44–80 ms | 40–44 ms |
+| writes waiting in backpressure > 20 ms | many | none | – |
+| get, 4 threads | 300–410 k | 405–434 k | 373–383 k |
+| scan 100 | 7.2–12.8 k | 11.4–12.9 k | 9.7–10.1 k |
+
+No write now waits in backpressure longer than 20 ms. The remaining
+worst case matches RocksDB's and is likely the container's CPU quota
+(2 CPUs, more runnable threads than that) rather than the engine; p99
+write latency rose from about 0.2 to 0.4–0.5 ms for the same reason.
+Overwrite throughput is still 10–15% behind RocksDB.

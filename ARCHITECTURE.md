@@ -195,7 +195,11 @@ blocking apply (E-0037).
   and compaction run on the server's two `zeta-storage` threads, or in the
   simulator at random moments, never on the replica thread. Each worker
   flushes first; background work runs one compaction at a time, so a
-  worker is always free to flush (E-0057).
+  worker is always free to flush (E-0057). Two flushes may run at once,
+  since half of a flush is waiting for the disk; they install in the
+  order their memtables were frozen (E-0059). A writer over the
+  frozen-memtable limit waits for the oldest flush in progress, and
+  flushes itself only when none is (E-0058).
 - Cursors read ahead on a cache miss: one block, then twice as many at
   each further miss, up to 64 blocks (256 KiB) in one read. Merges read
   the same way but leave the block cache alone.

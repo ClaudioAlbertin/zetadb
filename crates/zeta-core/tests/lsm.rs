@@ -765,3 +765,81 @@ fn deletions_reaching_the_bottom_are_dropped() {
     assert_eq!(lsm.shape(), (0, 0, 0), "{:?}", lsm.levels());
     assert_eq!(full(&lsm.read()), Model::new());
 }
+
+/// Flushes running in parallel install in the order their memtables were
+/// frozen: newer data never ends up below older data, and the durable tag
+/// only grows. Several threads flush and compact while one writes, reading
+/// back against a model all along, and the state survives a reopen.
+// spec: R-STOR-3
+#[test]
+fn parallel_flushes_install_in_order() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for seed in seeds(4) {
+        let mut rng = SimRng::new(seed);
+        let vfs = SimVfs::new();
+        let opts = LsmOptions {
+            memtable_bytes: 4 << 10,
+            max_frozen: 3,
+            size_ratio: 3,
+            ..LsmOptions::default()
+        };
+        let lsm = Arc::new(Lsm::open(Arc::new(vfs.clone()), "s", opts.clone()).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let workers: Vec<_> = (0..3)
+            .map(|_| {
+                let (lsm, stop) = (lsm.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if !lsm.background_work().unwrap() {
+                            std::thread::yield_now();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut model = Model::new();
+        let mut durable = 0;
+        for tag in 1..=3000u64 {
+            lsm.make_room().unwrap();
+            lsm.write(|w| {
+                for _ in 0..4 {
+                    let k = rng.range(0, 300).to_be_bytes().to_vec();
+                    if rng.chance(1, 5) {
+                        w.remove(&k)?;
+                        model.remove(&k);
+                    } else {
+                        let v = tag.to_be_bytes().repeat(8);
+                        w.insert(&k, &v)?;
+                        model.insert(k, v);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            if lsm.active_bytes() >= opts.memtable_bytes {
+                lsm.freeze(tag);
+            }
+            let d = lsm.durable_tag();
+            assert!(d >= durable, "seed {seed}: durable tag {durable} -> {d}");
+            durable = d;
+            if tag % 50 == 0 {
+                assert_eq!(full(&lsm.read()), model, "seed {seed}: at {tag}");
+            }
+        }
+        lsm.freeze(3001);
+        while lsm.frozen() > 0 {
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(full(&lsm.read()), model, "seed {seed}: final");
+        drop(lsm);
+        let lsm = Lsm::open(Arc::new(vfs), "s", opts).unwrap();
+        // 3001, or 3000 if the memtable was frozen right after the last
+        // write and the final freeze had nothing to do.
+        assert!(lsm.durable_tag() >= 3000, "{}", lsm.durable_tag());
+        assert_eq!(full(&lsm.read()), model, "seed {seed}: reopened");
+    }
+}

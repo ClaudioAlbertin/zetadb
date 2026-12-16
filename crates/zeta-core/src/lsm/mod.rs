@@ -37,8 +37,8 @@ mod run;
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
@@ -80,6 +80,9 @@ const L0_STALL: usize = 20;
 /// one is always free to flush, so writers rarely wait for memory, as with
 /// RocksDB's flush slot. A stalled writer may still start one more.
 const BACKGROUND_COMPACTIONS: usize = 1;
+/// Flushes that run at once. A flush spends about half its time waiting for
+/// its data to reach the disk; a second one writes meanwhile (E-0059).
+const MAX_FLUSHES: usize = 2;
 
 fn se(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
@@ -170,13 +173,12 @@ pub struct Lsm {
     seq: AtomicU64,
     /// Serializes writers (one writer at a time).
     write: Mutex<()>,
-    /// Serializes flushes.
-    flush: Mutex<()>,
-    /// Writers in `make_room` waiting for a flush. Background work does
-    /// not start another flush while one waits: an unfair lock would
-    /// otherwise let a worker flush everything frozen, one memtable after
-    /// another, before the writer got the lock back (E-0058).
-    waiting: AtomicUsize,
+    /// The memtables that flushes in progress have claimed. Up to
+    /// [`MAX_FLUSHES`] run at once, and they install in the order the
+    /// memtables were frozen (E-0059).
+    flushing: Mutex<Vec<Arc<Memtable>>>,
+    /// Signalled whenever a flush ends, whether it installed or not.
+    flushed: Condvar,
     /// Held shared by each compaction and exclusively by `replace_all`,
     /// which must not run alongside any.
     merge: RwLock<()>,
@@ -297,8 +299,8 @@ impl Lsm {
             })),
             seq: AtomicU64::new(1),
             write: Mutex::new(()),
-            flush: Mutex::new(()),
-            waiting: AtomicUsize::new(0),
+            flushing: Mutex::new(Vec::new()),
+            flushed: Condvar::new(),
             merge: RwLock::new(()),
             claimed: Mutex::new(Claims::default()),
             manifest: Mutex::new(ManifestState {
@@ -401,16 +403,18 @@ impl Lsm {
     /// bounded.
     pub fn make_room(&self) -> Result<()> {
         let max = self.opts.max_frozen;
-        if self.frozen() > max {
-            // Each call waits for a flush in progress, if any, and flushes
-            // only if that did not make room.
-            self.waiting.fetch_add(1, Ordering::AcqRel);
-            let r = (|| {
-                while self.flush_one(Some(max))? {}
-                Ok(())
-            })();
-            self.waiting.fetch_sub(1, Ordering::AcqRel);
-            r?;
+        while self.frozen() > max {
+            // Wait for the oldest flush in progress, which is the next to
+            // install. Only with none in progress, flush one here: starting
+            // another would wait behind those anyway.
+            let st = self.flushing.lock().expect("flush lock poisoned");
+            if st.is_empty() {
+                drop(st);
+                self.flush_one()?;
+            } else if self.frozen() > max {
+                drop(self.flushed.wait(st).expect("flush lock poisoned"));
+            }
+            self.check_failed()?;
         }
         while self.version().l0.len() >= L0_STALL {
             // Nothing to compact means compactions in progress hold the
@@ -427,14 +431,15 @@ impl Lsm {
         self.version().durable_tag
     }
 
-    /// Do one unit of background work: flush the oldest frozen memtable, or
-    /// else run the most urgent compaction. Flushes come first, so writers
-    /// do not wait for memory while compactions catch up; `make_room`
-    /// bounds level 0. Several threads may call this at once: flushes run
-    /// one at a time, compactions on disjoint runs and key ranges. Returns
-    /// whether there was anything to do.
+    /// Do one unit of background work: flush the oldest frozen memtable not
+    /// yet being flushed, or else run the most urgent compaction. Flushes
+    /// come first, so writers do not wait for memory while compactions
+    /// catch up; `make_room` bounds level 0. Several threads may call this
+    /// at once: up to [`MAX_FLUSHES`] flushes run together, compactions on
+    /// disjoint runs and key ranges. Returns whether there was anything to
+    /// do.
     pub fn background_work(&self) -> Result<bool> {
-        if self.waiting.load(Ordering::Acquire) == 0 && self.flush_one(None)? {
+        if self.flush_one()? {
             return Ok(true);
         }
         let busy = self.claimed.lock().expect("claim lock poisoned").jobs.len();
@@ -566,22 +571,71 @@ impl Lsm {
         t
     }
 
-    /// Flush the oldest frozen memtable into level 0, if there are more
-    /// than `above` once a flush in progress is done. Returns false if
-    /// there was none to flush.
-    fn flush_one(&self, above: Option<usize>) -> Result<bool> {
-        let _f = self.flush.lock().expect("flush lock poisoned");
-        self.check_failed()?;
-        if above.is_some_and(|n| self.frozen() <= n) {
-            return Ok(false);
-        }
-        let Some((mem, tag)) = self.version().frozen.last().cloned() else {
-            return Ok(false);
+    /// Flush the oldest frozen memtable that no flush has claimed into
+    /// level 0. Returns false if there was none, or [`MAX_FLUSHES`] are in
+    /// progress already.
+    fn flush_one(&self) -> Result<bool> {
+        let (mem, tag) = {
+            let mut st = self.flushing.lock().expect("flush lock poisoned");
+            self.check_failed()?;
+            if st.len() >= MAX_FLUSHES {
+                return Ok(false);
+            }
+            // Frozen memtables are newest first.
+            let v = self.version();
+            let Some(next) = v
+                .frozen
+                .iter()
+                .rev()
+                .find(|(m, _)| !st.iter().any(|c| Arc::ptr_eq(c, m)))
+                .cloned()
+            else {
+                return Ok(false);
+            };
+            st.push(next.0.clone());
+            next
+        };
+        // Release the claim however this ends, and wake those waiting.
+        let _claim = Unclaim {
+            lsm: self,
+            mem: &mem,
         };
         // A newer run cannot exist below an older one, and nothing older is
         // left in memory: no tombstone can be dropped here. One run, however
         // large: level 0 runs overlap anyway.
         let new = self.write_runs(u64::MAX, |s| mem.for_each_latest(|k, v| s.add(k, v)))?;
+        // Install in order: once no older memtable is frozen. Reads see
+        // frozen memtables before level 0, and the durable tag only grows.
+        {
+            let mut st = self.flushing.lock().expect("flush lock poisoned");
+            loop {
+                let v = self.version();
+                let older = v
+                    .frozen
+                    .iter()
+                    .skip_while(|(m, _)| !Arc::ptr_eq(m, &mem))
+                    .skip(1);
+                let mut claimed = true;
+                let mut any = false;
+                for (m, _) in older {
+                    any = true;
+                    claimed &= st.iter().any(|c| Arc::ptr_eq(c, m));
+                }
+                if !any {
+                    break;
+                }
+                if !claimed {
+                    // An older flush failed, so this one cannot install
+                    // yet; it is retried after that one.
+                    drop(st);
+                    for r in &new {
+                        let _ = self.vfs.remove(&run_name(&self.prefix, r.num));
+                    }
+                    return Ok(false);
+                }
+                st = self.flushed.wait(st).expect("flush lock poisoned");
+            }
+        }
         self.commit_or_remove(&new, |v| Version {
             mem: v.mem.clone(),
             frozen: v
@@ -717,7 +771,11 @@ impl Lsm {
         f: impl FnOnce(&mut WriteView) -> Result<()>,
     ) -> Result<()> {
         let _w = self.write.lock().expect("write lock poisoned");
-        let _f = self.flush.lock().expect("flush lock poisoned");
+        // No flush in progress, and none starts while this holds the lock.
+        let mut _f = self.flushing.lock().expect("flush lock poisoned");
+        while !_f.is_empty() {
+            _f = self.flushed.wait(_f).expect("flush lock poisoned");
+        }
         let _m = self.merge.write().expect("merge lock poisoned");
         let mut view = WriteView {
             base: ReadView {
@@ -780,6 +838,22 @@ impl Lsm {
             .chain(&v.levels)
             .map(|l| (l.len(), level_bytes(l)))
             .collect()
+    }
+}
+
+/// Releases a flush's claim on its memtable when the flush ends, and wakes
+/// whoever waits for one.
+struct Unclaim<'a> {
+    lsm: &'a Lsm,
+    mem: &'a Arc<Memtable>,
+}
+
+impl Drop for Unclaim<'_> {
+    fn drop(&mut self) {
+        // Invariant: no code panics while holding this lock.
+        let mut st = self.lsm.flushing.lock().expect("flush lock poisoned");
+        st.retain(|m| !Arc::ptr_eq(m, self.mem));
+        self.lsm.flushed.notify_all();
     }
 }
 
