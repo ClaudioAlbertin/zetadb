@@ -334,8 +334,9 @@ enum Waiter {
     Read(oneshot::Sender<Result<(), Error>>),
 }
 
-/// Threads running the storage engine's background work.
-const STORAGE_WORKERS: usize = 2;
+/// Threads running the storage engine's background work: two can flush
+/// while the third compacts (E-0059).
+const STORAGE_WORKERS: usize = 3;
 
 /// Runs the storage engine's background work (flushes, merges) until
 /// `stop`, off the replica thread so it never delays apply (E-0042).
@@ -355,8 +356,8 @@ fn storage_loop(db: &Db, stop: &AtomicBool) {
 impl Driver {
     fn run(self, rx: smpsc::Receiver<Input>) {
         let stop = Arc::new(AtomicBool::new(false));
-        // Two workers, so a flush never waits behind a long merge, and new
-        // runs can be merged while an old merge is still going (E-0054).
+        // Several workers, so a flush never waits behind a long compaction
+        // (E-0054, E-0059).
         let storage: Vec<_> = (0..STORAGE_WORKERS)
             .map(|i| {
                 let db = self.replica.db().clone();

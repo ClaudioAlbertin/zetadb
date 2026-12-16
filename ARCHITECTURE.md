@@ -192,7 +192,7 @@ blocking apply (E-0037).
   merge never leaves a burst of dirty pages for the Raft log's fsyncs to
   wait behind (E-0049).
 - `freeze` happens when the memtable is full or at a checkpoint. Flushing
-  and compaction run on the server's two `zeta-storage` threads, or in the
+  and compaction run on the server's three `zeta-storage` threads, or in the
   simulator at random moments, never on the replica thread. Each worker
   flushes first; background work runs one compaction at a time, so a
   worker is always free to flush (E-0057). Two flushes may run at once,
