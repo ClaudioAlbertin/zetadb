@@ -11,6 +11,15 @@ Notes inform decisions; [SPEC.md](../SPEC.md) and
 from December 2026 rest partly on summaries of pages and papers; check a
 figure against its source before it goes into the spec.
 
+## Proposals
+
+Syntheses of the notes below, with the decisions they ask for.
+
+| Note | Subject | Updated |
+|---|---|---|
+| [proposal-storage-engine.md](proposal-storage-engine.md) | Keep, combine or adopt: what to do with Zeta's storage engine | 2026-12-17 |
+| [proposal-architecture.md](proposal-architecture.md) | Consensus, ledgers API, latency under load, availability, verification | 2026-12-17 |
+
 ## Storage engines
 
 | Note | Subject | Updated |
