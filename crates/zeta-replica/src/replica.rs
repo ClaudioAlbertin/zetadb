@@ -154,8 +154,6 @@ pub struct Replica {
     /// Readies whose log writes are not yet durable, oldest first, with the
     /// messages that must wait for them (E-0048).
     unpersisted: VecDeque<Unpersisted>,
-    /// The last log index known durable on this node.
-    persisted: u64,
     applied_ahead: u64,
     db: Arc<Db>,
     rng: SimRng,
@@ -262,17 +260,13 @@ impl Replica {
             max_uncommitted_size: 256 << 20,
             ..Config::default()
         };
-        // Everything recovered is durable. The state machine never becomes
-        // durable past what the log holds durably, or recovery would find
-        // it ahead of the log.
-        let persisted = log.last();
-        db.limit_freezes_to(persisted);
+        // Everything recovered is durable.
+        db.limit_freezes_to(log.last());
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let node = RawNode::new(&raft_cfg, log, &logger).map_err(io_err)?;
         let mut r = Replica {
             node,
             unpersisted: VecDeque::new(),
-            persisted,
             applied_ahead: 0,
             db,
             rng: SimRng::new(cfg.seed ^ cfg.id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
@@ -566,10 +560,6 @@ impl Replica {
                     .import_snapshot(s.get_data(), index, term)
                     .map_err(io_err)?;
                 self.node.mut_store().apply_snapshot(index, term)?;
-                // The log now holds nothing past the snapshot, durably.
-                self.truncate_persisted(index);
-                self.persisted = index;
-                self.db.limit_freezes_to(index);
                 // Anything waiting on an index the snapshot covers may or
                 // may not be in it: its outcome is unknown.
                 let covered: Vec<u64> = self.pending.range(..=index).map(|(i, _)| *i).collect();
@@ -600,13 +590,6 @@ impl Replica {
                 }
             }
             let committed = rd.take_committed_entries();
-            if let Some(first) = rd.entries().first()
-                && first.index <= self.node.store().last()
-            {
-                // A conflicting suffix is replaced: what was durable from
-                // here on is no longer this log's.
-                self.truncate_persisted(first.index - 1);
-            }
             let log = self.node.mut_store();
             log.append(rd.entries())?;
             if let Some(hs) = rd.hs() {
@@ -620,13 +603,11 @@ impl Replica {
                 // as this ready is advanced, so it must be durable by then.
                 log.writer().wait_all()?;
             }
-            let last = log.last();
             let messages = rd.take_persisted_messages();
             self.note_snapshots(&messages);
             self.unpersisted.push_back(Unpersisted {
                 ready: rd.number(),
                 job,
-                last,
                 messages,
             });
             self.apply(committed)?;
@@ -651,6 +632,8 @@ impl Replica {
     }
 
     fn apply(&mut self, entries: Vec<Entry>) -> io::Result<()> {
+        let persisted = self.persisted();
+        self.db.limit_freezes_to(persisted);
         for e in entries {
             let index = e.index;
             if index <= self.applied {
@@ -659,7 +642,7 @@ impl Replica {
                 continue;
             }
             assert_eq!(index, self.applied + 1, "entries are applied in order");
-            if index > self.persisted {
+            if index > persisted {
                 self.applied_ahead += 1;
             }
             let results = if e.get_entry_type() == EntryType::EntryNormal && !e.data.is_empty() {
@@ -690,33 +673,29 @@ impl Replica {
         Ok(())
     }
 
-    /// Note which readies' writes are now durable: tell Raft, release the
-    /// messages that waited for them, and let the state machine checkpoint
-    /// up to there.
+    /// Note which readies' writes are now durable: tell Raft, and release
+    /// the messages that waited for them.
     fn poll_persisted(&mut self) -> io::Result<()> {
         let done = self.node.store().writer().completed()?;
         let mut ready = None;
         while self.unpersisted.front().is_some_and(|u| u.job <= done) {
             let u = self.unpersisted.pop_front().expect("checked above");
             ready = Some(u.ready);
-            self.persisted = self.persisted.max(u.last);
             self.out.messages.extend(u.messages);
         }
         if let Some(n) = ready {
             self.node.on_persist_ready(n);
-            self.db.limit_freezes_to(self.persisted);
         }
         Ok(())
     }
 
-    /// Entries after `index` are being replaced: neither what is durable
-    /// nor what is being written covers them any more.
-    fn truncate_persisted(&mut self, index: u64) {
-        self.persisted = self.persisted.min(index);
-        for u in &mut self.unpersisted {
-            u.last = u.last.min(index);
-        }
-        self.db.limit_freezes_to(self.persisted);
+    /// The last index up to which this node's durable log holds the
+    /// entries the log holds now. raft-rs tracks it: it rises as writes
+    /// complete (checking terms) and falls when a conflicting suffix is
+    /// replaced. The state machine may become durable only up to here, or
+    /// recovery would find it ahead of the log.
+    fn persisted(&self) -> u64 {
+        self.node.raft.raft_log.persisted
     }
 
     /// Apply every committed entry, whether or not this node's own copy is
@@ -858,6 +837,7 @@ impl Replica {
         if self.applied_bytes < t.checkpoint_bytes && log_bytes < t.max_log_bytes {
             return Ok(());
         }
+        self.db.limit_freezes_to(self.persisted());
         let durable = self.db.checkpoint().map_err(io_err)?;
         self.applied_bytes = 0;
         let mut target = durable;
@@ -877,7 +857,6 @@ impl Replica {
 struct Unpersisted {
     ready: u64,
     job: u64,
-    last: u64,
     messages: Vec<Message>,
 }
 

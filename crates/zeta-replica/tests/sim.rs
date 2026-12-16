@@ -173,6 +173,8 @@ struct Node {
     writer: Option<Arc<QueueWriter>>,
     /// The replica's `applied_ahead` when last read.
     ahead_seen: u64,
+    /// A slow disk: until then, no log write completes.
+    disk_slow_until: u64,
     replica: Option<Replica>,
     /// While down: when it comes back.
     restart_at: u64,
@@ -277,6 +279,7 @@ struct Stats {
     transfers: u64,
     /// Entries applied before the node's own copy was durable.
     applied_ahead: u64,
+    slow_disks: u64,
 }
 
 impl Sim {
@@ -289,6 +292,7 @@ impl Sim {
                     vfs,
                     writer,
                     ahead_seen: 0,
+                    disk_slow_until: 0,
                     replica: Some(replica),
                     restart_at: 0,
                     batch: Vec::new(),
@@ -436,7 +440,47 @@ impl Sim {
         }
     }
 
+    fn crash(&mut self, id: u64) {
+        let n = &mut self.nodes[(id - 1) as usize];
+        n.replica = None;
+        if let Some(w) = n.writer.take() {
+            w.crash(&mut self.rng);
+        }
+        n.batch.clear();
+        n.stalled_until = 0;
+        n.missed_ticks = 0;
+        n.deferred_reads.clear();
+        n.disk_slow_until = 0;
+        n.vfs = n.vfs.crash(&mut self.rng);
+        n.restart_at = self.now + self.rng.range(10, 1500);
+        self.stats.crashes += 1;
+    }
+
     fn inject_faults(&mut self) {
+        // A slow disk, often the leader's: the others commit without it,
+        // and it applies ahead of its own log. A crash meanwhile must not
+        // leave its state machine ahead of its log.
+        if self.rng.chance(1, 400) {
+            let id = (1..=NODES)
+                .find(|id| {
+                    let n = &self.nodes[(*id - 1) as usize];
+                    n.replica.as_ref().is_some_and(|r| r.is_leader())
+                })
+                .filter(|_| self.rng.chance(2, 3))
+                .unwrap_or_else(|| self.rng.range(1, NODES + 1));
+            let until = self.now + self.rng.range(10, 400);
+            self.nodes[(id - 1) as usize].disk_slow_until = until;
+            self.stats.slow_disks += 1;
+        }
+        if self.rng.chance(1, 300)
+            && self.nodes.iter().all(|n| n.replica.is_some())
+            && let Some(id) = (1..=NODES).find(|id| {
+                let n = &self.nodes[(*id - 1) as usize];
+                n.replica.is_some() && self.now < n.disk_slow_until
+            })
+        {
+            self.crash(id);
+        }
         if self.nodes.iter().all(|n| !n.stalled(self.now)) && self.rng.chance(1, 1000) {
             let id = self.rng.range(1, NODES + 1);
             let until = self.now + self.rng.range(10, 400);
@@ -464,18 +508,7 @@ impl Sim {
         let down = self.nodes.iter().filter(|n| n.replica.is_none()).count();
         if down == 0 && self.rng.chance(1, 1500) {
             let id = self.rng.range(1, NODES + 1);
-            let n = &mut self.nodes[(id - 1) as usize];
-            n.replica = None;
-            if let Some(w) = n.writer.take() {
-                w.crash(&mut self.rng);
-            }
-            n.batch.clear();
-            n.stalled_until = 0;
-            n.missed_ticks = 0;
-            n.deferred_reads.clear();
-            n.vfs = n.vfs.crash(&mut self.rng);
-            n.restart_at = self.now + self.rng.range(10, 1500);
-            self.stats.crashes += 1;
+            self.crash(id);
         }
         match self.isolated {
             Some((_, until)) if self.now >= until => self.isolated = None,
@@ -507,6 +540,9 @@ impl Sim {
     fn run_log_writers(&mut self) {
         for id in 1..=NODES {
             let n = &self.nodes[(id - 1) as usize];
+            if self.now < n.disk_slow_until {
+                continue;
+            }
             let Some(w) = n.writer.clone() else { continue };
             let mut ran = false;
             for _ in 0..self.rng.below(3) {
@@ -961,6 +997,7 @@ fn replicated_group_is_consistent_under_faults() {
         total.stalls += s.stalls;
         total.transfers += s.transfers;
         total.applied_ahead += s.applied_ahead;
+        total.slow_disks += s.slow_disks;
     }
     eprintln!("simulation: {total:?}");
     assert!(total.writes_acked > 0 && total.reads_ok > 0);
