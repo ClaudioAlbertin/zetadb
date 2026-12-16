@@ -47,13 +47,15 @@ use std::sync::Arc;
 use prost::Message as _;
 use raft::prelude::MessageType;
 use raft::prelude::{ConfState, Entry, EntryType, Message};
-use raft::{Config, RawNode, ReadOnlyOption, SnapshotStatus, StateRole, Storage};
+use raft::{
+    Config, GetEntriesContext, RawNode, ReadOnlyOption, SnapshotStatus, StateRole, Storage,
+};
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::Vfs;
 use zeta_core::{Db, DbOptions, Error, IndexDef, WriteOp, WriteOutcome};
 use zeta_proto::{self as wire, ipb};
 
-use crate::log::RaftLog;
+use crate::log::{InlineWriter, LogWriter, RaftLog};
 
 /// Identifies a client request across the replica boundary.
 pub type Token = u64;
@@ -149,6 +151,12 @@ struct Pending {
 
 pub struct Replica {
     node: RawNode<RaftLog>,
+    /// Readies whose log writes are not yet durable, oldest first, with the
+    /// messages that must wait for them (E-0048).
+    unpersisted: VecDeque<Unpersisted>,
+    /// The last log index known durable on this node.
+    persisted: u64,
+    applied_ahead: u64,
     db: Arc<Db>,
     rng: SimRng,
     tuning: Tuning,
@@ -181,6 +189,9 @@ pub struct Replica {
 /// Safety margin for lease expiry, in ticks: tick phase differences between
 /// nodes and bounded clock-rate drift.
 const LEASE_MARGIN_TICKS: u64 = 2;
+/// At most this many bytes of entries are applied ahead of raft-rs per
+/// call (bounds the batch; the rest follows on the next call).
+const MAX_APPLY_BYTES: u64 = 16 << 20;
 
 fn not_leader() -> Error {
     Error::NotLeader { leader: None }
@@ -197,10 +208,20 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 
 impl Replica {
     pub fn open(cfg: ReplicaConfig, vfs: Arc<dyn Vfs>) -> io::Result<Replica> {
+        Self::open_with_writer(cfg, vfs, Arc::new(InlineWriter::default()))
+    }
+
+    /// [`Replica::open`], with log writes made durable by `writer`, which
+    /// may complete them in the background.
+    pub fn open_with_writer(
+        cfg: ReplicaConfig,
+        vfs: Arc<dyn Vfs>,
+        writer: Arc<dyn LogWriter>,
+    ) -> io::Result<Replica> {
         let db = Db::open(vfs.clone(), "state", cfg.db.clone());
         let db = Arc::new(db.map_err(io_err)?);
         let conf = ConfState::from((cfg.voters.clone(), vec![]));
-        let mut log = RaftLog::open_with(vfs, conf, cfg.tuning.segment_bytes)?;
+        let mut log = RaftLog::open_with(vfs, conf, cfg.tuning.segment_bytes, writer)?;
         let applied = db.applied_index();
         // A crash after a snapshot was imported but before the log was reset:
         // finish the reset.
@@ -241,10 +262,18 @@ impl Replica {
             max_uncommitted_size: 256 << 20,
             ..Config::default()
         };
+        // Everything recovered is durable. The state machine never becomes
+        // durable past what the log holds durably, or recovery would find
+        // it ahead of the log.
+        let persisted = log.last();
+        db.limit_freezes_to(persisted);
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let node = RawNode::new(&raft_cfg, log, &logger).map_err(io_err)?;
         let mut r = Replica {
             node,
+            unpersisted: VecDeque::new(),
+            persisted,
+            applied_ahead: 0,
             db,
             rng: SimRng::new(cfg.seed ^ cfg.id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             tuning: cfg.tuning,
@@ -291,6 +320,12 @@ impl Replica {
 
     pub fn applied(&self) -> u64 {
         self.applied
+    }
+
+    /// How many entries were applied before this node's own copy of them
+    /// was durable (E-0048).
+    pub fn applied_ahead(&self) -> u64 {
+        self.applied_ahead
     }
 
     /// raft-rs draws election timeouts from `thread_rng`, which would break
@@ -509,7 +544,11 @@ impl Replica {
                 .insert(ctx, (self.ticks, self.term(), tokens));
             self.node.read_index(ctx.to_be_bytes().to_vec());
         }
-        while self.node.has_ready() {
+        loop {
+            self.poll_persisted()?;
+            if !self.node.has_ready() {
+                break;
+            }
             let mut rd = self.node.ready();
             // Messages that need nothing persisted first: the leader sends
             // appends while it fsyncs its own copy.
@@ -519,13 +558,18 @@ impl Replica {
                 Some(send) if !msgs.is_empty() => send(msgs),
                 _ => self.out.messages.extend(msgs),
             }
-            if !rd.snapshot().is_empty() {
+            let has_snapshot = !rd.snapshot().is_empty();
+            if has_snapshot {
                 let s = rd.snapshot();
                 let (index, term) = (s.get_metadata().index, s.get_metadata().term);
                 self.db
                     .import_snapshot(s.get_data(), index, term)
                     .map_err(io_err)?;
                 self.node.mut_store().apply_snapshot(index, term)?;
+                // The log now holds nothing past the snapshot, durably.
+                self.truncate_persisted(index);
+                self.persisted = index;
+                self.db.limit_freezes_to(index);
                 // Anything waiting on an index the snapshot covers may or
                 // may not be in it: its outcome is unknown.
                 let covered: Vec<u64> = self.pending.range(..=index).map(|(i, _)| *i).collect();
@@ -556,26 +600,44 @@ impl Replica {
                 }
             }
             let committed = rd.take_committed_entries();
+            if let Some(first) = rd.entries().first()
+                && first.index <= self.node.store().last()
+            {
+                // A conflicting suffix is replaced: what was durable from
+                // here on is no longer this log's.
+                self.truncate_persisted(first.index - 1);
+            }
             let log = self.node.mut_store();
             log.append(rd.entries())?;
             if let Some(hs) = rd.hs() {
                 log.set_hard_state(hs.clone());
             }
-            log.sync()?;
-            let msgs = rd.take_persisted_messages();
-            self.note_snapshots(&msgs);
-            self.out.messages.extend(msgs);
-            self.apply(committed)?;
-            let mut light = self.node.advance(rd);
-            if let Some(c) = light.commit_index() {
-                self.node.mut_store().set_commit(c);
+            // Durable in the background; messages that acknowledge these
+            // writes (a follower's append responses, votes) wait for it.
+            let job = log.flush()?;
+            if has_snapshot {
+                // raft-rs moves the applied index to the snapshot's as soon
+                // as this ready is advanced, so it must be durable by then.
+                log.writer().wait_all()?;
             }
-            let msgs = light.take_messages();
-            self.note_snapshots(&msgs);
-            self.out.messages.extend(msgs);
-            self.apply(light.take_committed_entries())?;
+            let last = log.last();
+            let messages = rd.take_persisted_messages();
+            self.note_snapshots(&messages);
+            self.unpersisted.push_back(Unpersisted {
+                ready: rd.number(),
+                job,
+                last,
+                messages,
+            });
+            self.apply(committed)?;
+            self.node.advance_append_async(rd);
+            // Writes that completed already (all of them, with an inline
+            // writer, or a snapshot's) count at once: raft-rs only lets the
+            // applied index advance to what it knows is persisted.
+            self.poll_persisted()?;
             self.node.advance_apply();
         }
+        self.apply_committed()?;
         // A snapshot handed to the transport counts as sent: the follower is
         // probed again and gets another if it lost this one.
         for to in std::mem::take(&mut self.snapshots_sent) {
@@ -591,7 +653,15 @@ impl Replica {
     fn apply(&mut self, entries: Vec<Entry>) -> io::Result<()> {
         for e in entries {
             let index = e.index;
+            if index <= self.applied {
+                // Applied already, as soon as it was committed, before this
+                // node's own copy was durable.
+                continue;
+            }
             assert_eq!(index, self.applied + 1, "entries are applied in order");
+            if index > self.persisted {
+                self.applied_ahead += 1;
+            }
             let results = if e.get_entry_type() == EntryType::EntryNormal && !e.data.is_empty() {
                 Some(self.apply_command(index, &e.data)?)
             } else {
@@ -618,6 +688,65 @@ impl Replica {
             self.applied_bytes += e.data.len() as u64;
         }
         Ok(())
+    }
+
+    /// Note which readies' writes are now durable: tell Raft, release the
+    /// messages that waited for them, and let the state machine checkpoint
+    /// up to there.
+    fn poll_persisted(&mut self) -> io::Result<()> {
+        let done = self.node.store().writer().completed()?;
+        let mut ready = None;
+        while self.unpersisted.front().is_some_and(|u| u.job <= done) {
+            let u = self.unpersisted.pop_front().expect("checked above");
+            ready = Some(u.ready);
+            self.persisted = self.persisted.max(u.last);
+            self.out.messages.extend(u.messages);
+        }
+        if let Some(n) = ready {
+            self.node.on_persist_ready(n);
+            self.db.limit_freezes_to(self.persisted);
+        }
+        Ok(())
+    }
+
+    /// Entries after `index` are being replaced: neither what is durable
+    /// nor what is being written covers them any more.
+    fn truncate_persisted(&mut self, index: u64) {
+        self.persisted = self.persisted.min(index);
+        for u in &mut self.unpersisted {
+            u.last = u.last.min(index);
+        }
+        self.db.limit_freezes_to(self.persisted);
+    }
+
+    /// Apply every committed entry, whether or not this node's own copy is
+    /// durable yet: a committed entry is durable on a majority, so a leader
+    /// can answer once two followers hold it, without waiting for its own
+    /// disk (Raft thesis §10.2.1). raft-rs alone would wait for it.
+    fn apply_committed(&mut self) -> io::Result<()> {
+        let raft_log = &self.node.raft.raft_log;
+        // Invariant: every entry Raft knows of is in our log (the ready loop
+        // above drained them), so the committed prefix there is the one
+        // Raft committed.
+        assert!(
+            raft_log.unstable_entries().is_empty(),
+            "entries not yet handed to the log"
+        );
+        let commit = raft_log.committed.min(self.node.store().last());
+        if commit <= self.applied {
+            return Ok(());
+        }
+        let ents = self
+            .node
+            .store()
+            .entries(
+                self.applied + 1,
+                commit + 1,
+                Some(MAX_APPLY_BYTES),
+                GetEntriesContext::empty(false),
+            )
+            .map_err(io_err)?;
+        self.apply(ents)
     }
 
     fn deliver(&mut self, index: u64, waiting: Waiting, results: Applied) {
@@ -743,6 +872,13 @@ impl Replica {
         }
         self.node.mut_store().compact(target)
     }
+}
+
+struct Unpersisted {
+    ready: u64,
+    job: u64,
+    last: u64,
+    messages: Vec<Message>,
 }
 
 enum Applied {

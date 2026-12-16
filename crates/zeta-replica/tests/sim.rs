@@ -95,8 +95,84 @@ fn config(id: u64, seed: u64) -> ReplicaConfig {
     }
 }
 
+/// Log writes completed at moments the simulation picks, like the server's
+/// log-writer thread (E-0048); lost if the node crashes first.
+#[derive(Default)]
+struct QueueWriter {
+    jobs: std::sync::Mutex<std::collections::VecDeque<zeta_replica::log::LogJob>>,
+    done: std::sync::atomic::AtomicU64,
+}
+
+impl QueueWriter {
+    /// Complete the oldest job. Returns false if there was none.
+    fn run_one(&self) -> bool {
+        let Some(job) = self.jobs.lock().unwrap().pop_front() else {
+            return false;
+        };
+        job.write().unwrap();
+        job.file.sync_data().unwrap();
+        self.done
+            .store(job.number, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// A crash: some queued writes reached the file (in order), unsynced.
+    fn crash(&self, rng: &mut SimRng) {
+        for job in self.jobs.lock().unwrap().drain(..) {
+            if !rng.chance(1, 2) {
+                break;
+            }
+            job.write().unwrap();
+        }
+    }
+}
+
+impl zeta_replica::log::LogWriter for QueueWriter {
+    fn submit(&self, job: zeta_replica::log::LogJob) -> std::io::Result<()> {
+        self.jobs.lock().unwrap().push_back(job);
+        Ok(())
+    }
+
+    fn wait_all(&self) -> std::io::Result<()> {
+        while self.run_one() {}
+        Ok(())
+    }
+
+    fn completed(&self) -> std::io::Result<u64> {
+        Ok(self.done.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+/// Every third seed writes the log inline (as tests and tools do); the rest
+/// complete log writes in the background.
+fn open_replica(
+    id: u64,
+    seed: u64,
+    cfg_seed: u64,
+    vfs: &SimVfs,
+) -> (Replica, Option<Arc<QueueWriter>>) {
+    let cfg = config(id, cfg_seed);
+    if seed.is_multiple_of(3) {
+        let r = Replica::open(cfg, Arc::new(vfs.clone()));
+        (
+            r.unwrap_or_else(|e| panic!("seed {seed}: open of {id} failed: {e}")),
+            None,
+        )
+    } else {
+        let w = Arc::new(QueueWriter::default());
+        let r = Replica::open_with_writer(cfg, Arc::new(vfs.clone()), w.clone());
+        (
+            r.unwrap_or_else(|e| panic!("seed {seed}: open of {id} failed: {e}")),
+            Some(w),
+        )
+    }
+}
+
 struct Node {
     vfs: SimVfs,
+    writer: Option<Arc<QueueWriter>>,
+    /// The replica's `applied_ahead` when last read.
+    ahead_seen: u64,
     replica: Option<Replica>,
     /// While down: when it comes back.
     restart_at: u64,
@@ -199,6 +275,8 @@ struct Stats {
     snapshots: u64,
     stalls: u64,
     transfers: u64,
+    /// Entries applied before the node's own copy was durable.
+    applied_ahead: u64,
 }
 
 impl Sim {
@@ -206,9 +284,11 @@ impl Sim {
         let nodes = (1..=NODES)
             .map(|id| {
                 let vfs = SimVfs::new();
-                let replica = Replica::open(config(id, seed), Arc::new(vfs.clone())).unwrap();
+                let (replica, writer) = open_replica(id, seed, seed, &vfs);
                 Node {
                     vfs,
+                    writer,
+                    ahead_seen: 0,
                     replica: Some(replica),
                     restart_at: 0,
                     batch: Vec::new(),
@@ -278,6 +358,7 @@ impl Sim {
                 });
             }
         }
+        self.run_log_writers();
         // Deliver due messages, in (time, sequence) order. A stalled node's
         // messages wait for it.
         self.net.sort_by_key(|(t, s, _)| (*t, *s));
@@ -385,6 +466,9 @@ impl Sim {
             let id = self.rng.range(1, NODES + 1);
             let n = &mut self.nodes[(id - 1) as usize];
             n.replica = None;
+            if let Some(w) = n.writer.take() {
+                w.crash(&mut self.rng);
+            }
             n.batch.clear();
             n.stalled_until = 0;
             n.missed_ticks = 0;
@@ -409,10 +493,27 @@ impl Sim {
         for id in 1..=NODES {
             let n = &mut self.nodes[(id - 1) as usize];
             if n.replica.is_none() && self.now >= n.restart_at {
-                let cfg = config(id, self.seed + self.now);
-                let r = Replica::open(cfg, Arc::new(n.vfs.clone()))
-                    .unwrap_or_else(|e| panic!("seed {}: restart of {id} failed: {e}", self.seed));
+                let (r, w) = open_replica(id, self.seed, self.seed + self.now, &n.vfs);
                 n.replica = Some(r);
+                n.writer = w;
+                n.ahead_seen = 0;
+            }
+        }
+    }
+
+    /// The log writers run on their own threads, so even while the replica
+    /// thread is stalled. The replica learns of what they completed when it
+    /// next runs (here at once, unless it is stalled).
+    fn run_log_writers(&mut self) {
+        for id in 1..=NODES {
+            let n = &self.nodes[(id - 1) as usize];
+            let Some(w) = n.writer.clone() else { continue };
+            let mut ran = false;
+            for _ in 0..self.rng.below(3) {
+                ran |= w.run_one();
+            }
+            if ran && n.replica.is_some() && !n.stalled(self.now) {
+                self.ready(id);
             }
         }
     }
@@ -432,6 +533,10 @@ impl Sim {
         out.messages = early;
         let db = r.db().clone();
         let applied_here = r.applied();
+        let ahead = r.applied_ahead();
+        let n = &mut self.nodes[(id - 1) as usize];
+        self.stats.applied_ahead += ahead - n.ahead_seen;
+        n.ahead_seen = ahead;
         for e in out.applied {
             match self.log.get(&e.index) {
                 Some((t, d)) => assert!(
@@ -662,6 +767,7 @@ impl Sim {
                     self.ready(to);
                 }
             }
+            self.run_log_writers();
             if self.now.is_multiple_of(TICK_MS) {
                 for id in 1..=NODES {
                     self.nodes[(id - 1) as usize]
@@ -854,9 +960,14 @@ fn replicated_group_is_consistent_under_faults() {
         total.snapshots += s.snapshots;
         total.stalls += s.stalls;
         total.transfers += s.transfers;
+        total.applied_ahead += s.applied_ahead;
     }
     eprintln!("simulation: {total:?}");
     assert!(total.writes_acked > 0 && total.reads_ok > 0);
+    assert!(
+        total.applied_ahead > 0,
+        "no entry was applied ahead of its own fsync"
+    );
 }
 
 /// Regression (E-0036): a partitioned leader must not serve a strong read

@@ -27,6 +27,9 @@ pub type DbOptions = LsmOptions;
 
 pub struct Db {
     store: Lsm,
+    /// The memtable is frozen (so later made durable) only at applied
+    /// indexes up to here: see [`Db::limit_freezes_to`].
+    freeze_limit: std::sync::atomic::AtomicU64,
     catalog: RwLock<Arc<Catalog>>,
     /// Held for the duration of every write.
     writer: Mutex<WriterState>,
@@ -59,6 +62,7 @@ impl Db {
         }
         Ok(Db {
             store,
+            freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             catalog: RwLock::new(Arc::new(catalog)),
             writer: Mutex::new(state),
         })
@@ -195,7 +199,7 @@ impl Db {
         let w = self.lock_writer();
         // While an earlier freeze still waits for its flush, another would
         // only add a small memtable: let the flush finish.
-        if self.store.frozen() == 0 {
+        if self.store.frozen() == 0 && w.applied <= self.freeze_limit() {
             self.store.freeze(w.applied);
         }
         Ok(self.store.durable_tag())
@@ -205,9 +209,23 @@ impl Db {
     /// once it is full. Infallible, so a write that succeeded is never
     /// reported as failed.
     fn written(&self, i: u64) {
-        if self.store.active_bytes() >= self.store.memtable_bytes() {
+        if self.store.active_bytes() >= self.store.memtable_bytes() && i <= self.freeze_limit() {
             self.store.freeze(i);
         }
+    }
+
+    /// Never let state past log index `index` become durable, until the
+    /// limit is raised: a replica applies entries before its own copy of
+    /// the log is durable, and after a crash the state must not be ahead
+    /// of the log. The memtable may grow past its size meanwhile, by as
+    /// much as the log is behind.
+    pub fn limit_freezes_to(&self, index: u64) {
+        self.freeze_limit
+            .store(index, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn freeze_limit(&self) -> u64 {
+        self.freeze_limit.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// One unit of the storage engine's background work (flushing and

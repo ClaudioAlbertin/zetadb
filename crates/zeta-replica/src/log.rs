@@ -21,6 +21,12 @@
 //! Entries above the compaction point are kept in memory, which bounds the
 //! log by the compaction policy (see `replica.rs`). Whole segments below the
 //! compaction point are deleted.
+//!
+//! Appends become durable asynchronously (E-0048): [`RaftLog::flush`] hands
+//! the encoded records to a [`LogWriter`] as a numbered [`LogJob`], and the
+//! caller learns from [`LogWriter::completed`] when they are on disk. Jobs
+//! complete in order. Everything else (rotation, compaction, snapshot
+//! resets) first waits for every job in flight, so it runs as before.
 
 use std::collections::VecDeque;
 use std::io;
@@ -64,6 +70,56 @@ fn segment_id(name: &str) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
+/// Encoded records to write at `offset` in `file`, then make durable.
+pub struct LogJob {
+    pub number: u64,
+    pub file: VfsFile,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+impl LogJob {
+    /// Write the records without making them durable.
+    pub fn write(&self) -> io::Result<()> {
+        self.file.write(self.offset, &self.data)
+    }
+}
+
+/// Runs [`LogJob`]s in the order they are submitted.
+pub trait LogWriter: Send + Sync {
+    fn submit(&self, job: LogJob) -> io::Result<()>;
+    /// Return once every submitted job is durable.
+    fn wait_all(&self) -> io::Result<()>;
+    /// The number of the last durable job (all before it are durable too).
+    /// An error means a job failed: the log is unusable.
+    fn completed(&self) -> io::Result<u64>;
+}
+
+/// Runs each job at once, on the caller's thread: the log is durable when
+/// [`RaftLog::flush`] returns.
+#[derive(Default)]
+pub struct InlineWriter {
+    done: std::sync::atomic::AtomicU64,
+}
+
+impl LogWriter for InlineWriter {
+    fn submit(&self, job: LogJob) -> io::Result<()> {
+        job.write()?;
+        job.file.sync_data()?;
+        self.done
+            .store(job.number, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn wait_all(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn completed(&self) -> io::Result<u64> {
+        Ok(self.done.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
 struct Closed {
     id: u64,
     /// Highest entry index written to the segment (0 if none).
@@ -89,13 +145,16 @@ pub struct RaftLog {
     entries: VecDeque<Entry>,
     entry_bytes: u64,
     snapshotter: Option<Snapshotter>,
+    writer: Arc<dyn LogWriter>,
+    /// The number of the last job submitted.
+    submitted: u64,
 }
 
 impl RaftLog {
     /// Open the log in `vfs`, recovering whatever is there. `conf` is the
     /// (static, in stage 2) group membership.
     pub fn open(vfs: Arc<dyn Vfs>, conf: ConfState) -> io::Result<RaftLog> {
-        Self::open_with(vfs, conf, SEGMENT_BYTES)
+        Self::open_with(vfs, conf, SEGMENT_BYTES, Arc::new(InlineWriter::default()))
     }
 
     /// [`RaftLog::open`] with a different segment size (tests use small
@@ -104,6 +163,7 @@ impl RaftLog {
         vfs: Arc<dyn Vfs>,
         conf: ConfState,
         segment_bytes: u64,
+        writer: Arc<dyn LogWriter>,
     ) -> io::Result<RaftLog> {
         let mut ids: Vec<u64> = vfs.list()?.iter().filter_map(|n| segment_id(n)).collect();
         ids.sort_unstable();
@@ -135,6 +195,8 @@ impl RaftLog {
             entry_bytes: st.entries.iter().map(|e| e.data.len() as u64).sum(),
             entries: st.entries,
             snapshotter: None,
+            submitted: writer.completed()?,
+            writer,
         };
         // Start every run in a fresh segment that restates the state, so
         // older segments are never written again.
@@ -246,21 +308,42 @@ impl RaftLog {
         self.hard.commit = commit;
     }
 
-    /// Write everything appended so far and make it durable.
-    pub fn sync(&mut self) -> io::Result<()> {
+    /// Start making everything appended so far durable. Returns the number
+    /// of the job that covers it ([`LogWriter::completed`] reaches it once
+    /// it is durable); with nothing to write, the last job submitted.
+    pub fn flush(&mut self) -> io::Result<u64> {
         if self.pending.is_empty() {
-            return Ok(());
+            return Ok(self.submitted);
         }
-        self.file
-            .write(self.file_len, &self.pending)
-            .map_err(io_err)?;
-        self.file.sync_data().map_err(io_err)?;
-        self.file_len += self.pending.len() as u64;
-        self.pending.clear();
+        self.submitted += 1;
+        let data = std::mem::replace(&mut self.pending, Vec::with_capacity(64 << 10));
+        let len = data.len() as u64;
+        self.writer.submit(LogJob {
+            number: self.submitted,
+            file: self.file.clone(),
+            offset: self.file_len,
+            data,
+        })?;
+        self.file_len += len;
+        let job = self.submitted;
         if self.file_len >= self.segment_bytes {
+            // The next segment is created only once this one is wholly
+            // durable, so only the last segment can end in a torn record.
+            self.writer.wait_all()?;
             self.rotate()?;
         }
-        Ok(())
+        Ok(job)
+    }
+
+    /// Write everything appended so far and make it durable.
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.flush()?;
+        self.writer.wait_all()
+    }
+
+    /// The log's writer.
+    pub fn writer(&self) -> &Arc<dyn LogWriter> {
+        &self.writer
     }
 
     /// Discard entries up to `index`, which the caller has made durable
@@ -630,7 +713,14 @@ mod tests {
         for seed in 0..50 {
             let mut rng = SimRng::new(seed);
             let vfs = SimVfs::new();
-            let open = |vfs: &SimVfs| RaftLog::open_with(Arc::new(vfs.clone()), conf(), 1 << 20);
+            let open = |vfs: &SimVfs| {
+                RaftLog::open_with(
+                    Arc::new(vfs.clone()),
+                    conf(),
+                    1 << 20,
+                    Arc::new(InlineWriter::default()),
+                )
+            };
             let mut log = open(&vfs).unwrap();
             log.append(&[ent(1, 1, &rng.bytes(700))]).unwrap();
             log.sync().unwrap();
@@ -659,8 +749,15 @@ mod tests {
         for seed in 0..500 {
             let mut rng = SimRng::new(seed);
             let vfs = SimVfs::new();
-            let open_small =
-                |vfs: &SimVfs| RaftLog::open_with(Arc::new(vfs.clone()), conf(), 2048).unwrap();
+            let open_small = |vfs: &SimVfs| {
+                RaftLog::open_with(
+                    Arc::new(vfs.clone()),
+                    conf(),
+                    2048,
+                    Arc::new(InlineWriter::default()),
+                )
+                .unwrap()
+            };
             let mut vfs = vfs;
             let mut log = open_small(&vfs);
             // Terms of every index ever appended and not truncated, kept
