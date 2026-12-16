@@ -171,6 +171,9 @@ blocking apply (E-0037).
 - A commit tags its writes with a sequence number; a reader takes the
   current version (memtables and runs, behind an `Arc`) and the sequence
   number, and sees exactly the commits up to it.
+- Runs are written in 1 MiB chunks and synced every 8 MiB, so a flush or
+  merge never leaves a burst of dirty pages for the Raft log's fsyncs to
+  wait behind (E-0049).
 - `freeze` happens when the memtable is full or at a checkpoint. Flushing
   and merging run on the server's `zeta-storage` thread, or in the
   simulator at random moments, never on the replica thread.

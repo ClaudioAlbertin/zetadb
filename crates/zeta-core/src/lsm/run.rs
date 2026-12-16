@@ -39,6 +39,10 @@ const DELETE: u8 = 1;
 const ENTRY_HEADER: usize = 17;
 /// Target block size. Small blocks keep point reads cheap.
 const BLOCK: usize = 4096;
+/// Finished blocks are written to the file in chunks of about this size.
+const WRITE_CHUNK: usize = 1 << 20;
+/// A run being written is synced every this many bytes.
+const SYNC_EVERY: u64 = 8 << 20;
 const BLOOM_BITS_PER_KEY: usize = 10;
 const BLOOM_K: u8 = 7;
 
@@ -54,7 +58,13 @@ fn corrupt(what: &str, num: u64) -> Error {
 pub struct RunWriter {
     file: VfsFile,
     num: u64,
+    /// Bytes of finished blocks; `off` counts them, `written` those
+    /// already handed to the file.
     off: u64,
+    out: Vec<u8>,
+    written: u64,
+    /// Bytes written since the last sync.
+    unsynced: u64,
     block: Vec<u8>,
     block_first: Option<Vec<u8>>,
     index: Vec<(Vec<u8>, u64, u32)>,
@@ -69,6 +79,9 @@ impl RunWriter {
             file,
             num,
             off: 0,
+            out: Vec::with_capacity(WRITE_CHUNK + BLOCK * 2),
+            written: 0,
+            unsynced: 0,
             block: Vec::with_capacity(BLOCK * 2),
             block_first: None,
             index: Vec::new(),
@@ -110,10 +123,32 @@ impl RunWriter {
         };
         let crc = crc32c(&self.block);
         self.block.extend_from_slice(&crc.to_le_bytes());
-        self.file.write(self.off, &self.block).map_err(se)?;
+        self.out.extend_from_slice(&self.block);
         self.index.push((first, self.off, self.block.len() as u32));
         self.off += self.block.len() as u64;
         self.block.clear();
+        if self.out.len() >= WRITE_CHUNK {
+            self.write_out()?;
+        }
+        Ok(())
+    }
+
+    /// Hand buffered blocks to the file, syncing every [`SYNC_EVERY`]
+    /// bytes: a flush or merge then never leaves hundreds of megabytes for
+    /// the final sync, which would stall the Raft log's fsyncs on the same
+    /// disk behind it (E-0049).
+    fn write_out(&mut self) -> Result<()> {
+        if self.out.is_empty() {
+            return Ok(());
+        }
+        self.file.write(self.written, &self.out).map_err(se)?;
+        self.written += self.out.len() as u64;
+        self.unsynced += self.out.len() as u64;
+        self.out.clear();
+        if self.unsynced >= SYNC_EVERY {
+            self.file.sync_data().map_err(se)?;
+            self.unsynced = 0;
+        }
         Ok(())
     }
 
@@ -121,6 +156,8 @@ impl RunWriter {
     /// ready to read.
     pub fn finish(mut self, cache: Arc<BlockCache>) -> Result<Run> {
         self.finish_block()?;
+        self.write_out()?;
+        assert_eq!(self.written, self.off, "every block is written");
         let mut meta = Vec::new();
         for (k, off, len) in &self.index {
             meta.extend_from_slice(&(k.len() as u32).to_le_bytes());
