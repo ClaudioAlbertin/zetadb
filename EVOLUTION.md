@@ -1077,3 +1077,147 @@ The format number stays 1: the earlier layout only ever existed behind an
 experimental flag, so no data in it needs reading (R-STOR-2 applies from
 here on). Cost: 9 more bytes per entry, about 1% for 1 KiB values; the
 in-process benchmark's point reads moved within noise (1.1–1.4 µs).
+
+## E-0048 · 2026-12-17 · Experiment · Asynchronous log persistence and apply on commit
+
+Affects: the write path (ARCHITECTURE §3.3), consensus (human-gated: on
+branch `experiment/async-log`, stacked on `experiment/send-before-fsync`).
+
+**Where the time went.** Counters on the replica thread (1 node, W2, 64
+clients) showed the log fsync taking 87% of it: one fsync of ~35 KB per
+batch of ~32 writes, at 1.1–3.5 ms each on this host's disk, with apply at
+~5 µs per operation. Without the fsync the same path did 57k ops/s instead
+of 18k; on 3 nodes sharing one disk, 37k instead of 3k. The fsync times
+swing just as much with memtable flushes disabled, so the swings come from
+the host's disk, not from the storage engine.
+
+**The hedge the owner asked about.** Raft already commits at a majority,
+2 of 3. What it did not do was let the leader's own disk be just one of
+the three votes: the leader appended, fsynced, and only then sent or
+counted anything, and raft-rs hands entries to the application only once
+they are durable locally. Raft permits more (thesis §10.2.1): the leader
+may send before its own fsync, commit when two followers hold an entry,
+and apply it at once. The upper-bound experiment (the leader skipping its
+fsync entirely) doubled 3-node writes, so it was built properly:
+- the log hands writes to a `LogWriter`; the server's runs on its own
+  thread and coalesces whatever queued during the previous fsync;
+- raft-rs's async ready API tracks durability; acknowledgements (append
+  responses, votes) wait for their write;
+- committed entries are applied when raft-rs's commit index covers them,
+  not when raft-rs hands them out;
+- the state machine never freezes past raft-rs's persisted index (which
+  falls when a conflicting suffix is replaced), so recovery never finds it
+  ahead of the log. An earlier hand-written version of that index survived
+  a mutation the simulator could not see; raft-rs's own is used instead.
+
+**Verification.** The simulator completes log writes at random later
+moments (two thirds of seeds), half-writes or loses queued ones in
+crashes, and slows disks, usually the leader's, with crashes during the
+slowdown. Mutations caught: releasing acknowledgements before the write
+is durable; removing the freeze limit (a node restarts with its state
+machine ahead of its log); applying one entry past the commit index.
+
+**Results** (ops/s, two rounds each, same containers; p50 in ms):
+
+| | main | send before fsync | async log |
+|---|---|---|---|
+| 3 nodes W2 | 6.1k / 5.4k (9.8 / 8.8) | 8.3k / 8.0k (7.4) | 9.5k / 12.7k (4.3 / 4.1) |
+| 3 nodes W3 | 6.1k / 6.5k (9.4 / 9.3) | 7.2k / 5.0k (7.8 / 9.1) | 12.5k / 11.1k (4.3 / 4.7) |
+| 3 nodes W5 | 8.8k / 10.4k (4.6 / 4.3) | 8.3k / 12.2k (5.5 / 4.4) | 29.6k / 31.0k (0.9) |
+| 1 node W2 | 11.7k / 14.2k (5.2 / 2.7) | — | 20.7k / 26.3k (2.1 / 2.2) |
+| 1 node W3 | 10.4k / 13.1k (5.8 / 3.1) | — | 25.1k / 24.5k (2.3 / 2.4) |
+| 1 node W5 | 20.3k / 16.7k (2.7 / 3.4) | — | 37.2k / 37.0k (1.2 / 1.1) |
+
+Single-node writes now match Postgres in the same containers (W2 26.4k,
+W3 24.4k at the last full run). Mixed W5 gains most: a lease read waits
+until the leader has applied the commit index, and the leader no longer
+waits for its own disk to apply. p99.9 is equal or better; the maximum
+still shows occasional spikes of 0.2–0.8 s, as main does (0.1–0.4 s): log
+fsyncs stuck behind the storage engine's write bursts (E-0049).
+
+**Review.** A fresh-agent review found no ordering bug, and these gaps,
+all fixed on the branch: recovery did not sync the unsynced tail a crash
+of the process alone leaves in the operating system's cache (a bug on
+main too, fixed there; the simulator now crashes the process alone half
+the time and found it at once); held acknowledgements could queue one
+per heartbeat while a disk was stuck; raft-rs's persisted index can be
+fooled in groups of five or more, so our own per-write count now bounds
+it too; the log-writer thread kept writing after its node was killed, and
+kept the input queue from ever disconnecting.
+
+**Not done.** Buffers handed to the writer are allocated per batch
+(R-EXEC-2: recycle them). Rotation, compaction and snapshot installs still
+wait for the writer on the replica thread (rare: once per 64 MiB).
+
+## E-0049 · 2026-12-17 · Discovery · Background write bursts stall the log's fsync
+
+Affects: `lsm/run.rs`.
+
+Logging every event over 50 ms on a node under W2 showed no write stall
+and no slow pass of the replica thread. It showed memtable flushes of
+~0.2 s and merges of 0.5–2.3 s on the storage thread, and the one slow log
+fsync (251 ms) during one of them. A run was written in 4 KiB writes and
+synced once at the end, so the operating system held up to hundreds of
+megabytes of dirty pages and wrote them out in one burst, and the log's
+fsync on the same disk waited behind it (RocksDB's `bytes_per_sync`
+addresses the same problem).
+
+Runs are now written in 1 MiB chunks and synced every 8 MiB. Measured with
+the asynchronous log (E-0048), two rounds each, p99.9 in ms:
+
+| | before | after |
+|---|---|---|
+| 1 node W2 | 24.8 / 17.3 | 14.1 / 15.9 |
+| 1 node W5 | 30.0 / 77.5 | 21.0 / 16.2 |
+| 3 nodes W2 | 73.5 / 85.9 | 43.4 / 29.5 |
+| 3 nodes W3 | 68.4 / 119.4 | 23.0 / 19.3 |
+
+Throughput did not change. Maxima of 0.3–0.7 s remain, on both; the next
+suspects are merges that rewrite everything in one step (bounding merge
+steps is on the roadmap) and the 2-CPU containers the merges share.
+
+## E-0050 · 2026-12-17 · Option · Durability by replication, without a per-write fsync
+
+Affects: R-STOR-3, R-HA-1, the failure model (SPEC §6.1). For the owner
+to decide; nothing is built.
+
+**The question.** Kafka acknowledges a write (acks=all) once every in-sync
+replica has it in memory, and leaves flushing to the operating system. Raft
+implementations normally fsync before counting a replica. Should Zeta?
+
+**What it would buy.** The fsync is the write path's main cost on the
+benchmark host (E-0048): without it the same code did 57k ops/s on one
+node instead of 18k, and 37k on three nodes instead of 3k (three nodes
+sharing one disk exaggerate this). With the asynchronous log, the
+leader's own fsync is already off the path; this option would take the
+followers' off too, leaving one network round trip.
+
+**What it would cost.** R-HA-1 promises no acknowledged write is lost when
+a zone is lost. Without fsync that still holds for any failure that
+leaves a majority's memory or page cache intact (one zone lost, process
+crashes, any number of them). It fails when a majority loses power before
+the operating system writes the data out, typically within 5–30 s: a
+whole-region power event, or a correlated kernel crash. Raft also assumes
+a node that restarts remembers its votes and log; one that forgets can
+vote twice in a term, which breaks safety, not only durability. A design
+without fsync must therefore still fsync votes and term changes, and a
+node that lost its unsynced tail must rejoin as a learner until it has
+caught up (as Kafka's KIP-966 and some Raft variants do).
+
+**Options.**
+1. Keep the per-write fsync (today). Matches Postgres's and TiKV's
+   default guarantee.
+2. Acknowledge on a majority's memory; fsync in the background within a
+   bounded delay (say 10 ms); fsync votes synchronously; a restarted node
+   with a lost tail rejoins as a learner. RPO = 0 for anything short of a
+   majority losing power within that delay.
+3. Make it a per-keyspace or per-write choice. A ledger keeps option 1;
+   a session store takes option 2. This adds a setting, which zero-config
+   (R-K8S-4) argues against.
+
+**Recommendation.** Keep option 1 as the default: being a system of record
+for ledgers and payments rules out silently weakening durability, and the
+asynchronous log already recovers most of the gap (single-node writes
+level with Postgres). Revisit option 2 when the benchmarks run on real
+machines with power-loss-protected NVMe, where an fsync costs tens of
+microseconds and the gap may not be worth the risk at all.

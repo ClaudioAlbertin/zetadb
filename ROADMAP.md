@@ -113,12 +113,13 @@ Not done, carried forward:
 - **The state machine's storage blocks apply** during checkpoints (~190 ms
   stalls; E-0037). This is the top performance item; see "Storage decision"
   below.
-- **Log I/O overlaps nothing.** The fsync, apply and the next batch run one
-  after another. Move to raft-rs's asynchronous persistence: a log-writer
-  thread in the server, modelled in the simulator. This is TiKV's main
-  lesson, worth roughly 20%. A first step, sending the leader's appends
-  before its own fsync, is on branch `experiment/send-before-fsync` awaiting
-  approval: about one fsync off the 3-node write p50 (E-0044).
+- **Log I/O overlaps nothing.** Built on branch `experiment/async-log`
+  (stacked on `experiment/send-before-fsync`), awaiting approval since it
+  changes consensus: a log-writer thread, raft-rs's asynchronous
+  persistence, and apply on commit, so the leader's disk is one vote of
+  three. 1.5–3× the throughput on 1 and 3 nodes, p50 halved (E-0048).
+- **Durability by replication without a per-write fsync** (E-0050): an
+  option for the owner, not recommended as the default.
 - **Snapshots** are one message, ≤ 256 MiB. They need streaming in chunks,
   with flow control.
 - A **linearizability checker** (R-VER-3). The simulator's checker covers
