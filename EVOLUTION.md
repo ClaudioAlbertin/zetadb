@@ -1292,3 +1292,30 @@ RocksDB's numbers become the target for our engine:
 
 The harness lives outside the workspace, so neither engine becomes a
 dependency of Zeta.
+
+## E-0053 · 2026-12-17 · Decision · CI stays small: functional tests only, on Linux
+
+Affects: `.github/`, `scripts/test-scaled.sh`, `scripts/test-full.sh`.
+
+The project is on the free GitHub Actions plan, so CI is kept deliberately
+small and easy for a human to read. What runs where:
+- **Every pull request and every push to main:** the quick tier, and the
+  dependency audit (cargo-deny).
+- **Weekly and on demand:** the randomized and crash tests at 20x seeds
+  (`scripts/test-scaled.sh`).
+- **Never in CI:** benchmarks, and the extended tier. Benchmark numbers from
+  shared runners are not comparable anyway, and the Docker benchmarks stay a
+  local step of `scripts/test-full.sh`.
+
+Linux runners only: they are the cheapest (macOS runners cost 10x the minutes
+on private repositories), they have Docker, and Linux containers are what
+Zeta deploys on (R-K8S-*). The code is portable; developers run it on macOS.
+
+The commands for the scaled tests used to be written out twice, in
+`test-full.sh` and in the nightly workflow, and the copies drifted (the LSM
+test was missing from CI). They now live in one script. Dependabot opens its
+version updates monthly, and only main saves the build cache, so that pull
+requests do not evict it.
+
+Not decided: whether the release profile (thin LTO, one codegen unit) is worth
+its build time in CI. Measure the first runs before changing anything.
