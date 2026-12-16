@@ -853,3 +853,67 @@ fn parallel_flushes_install_in_order() {
         assert_eq!(full(&lsm.read()), model, "seed {seed}: reopened");
     }
 }
+
+/// The memtable counts all the memory its writes take, not only what it
+/// keeps: a key overwritten within one commit, and an aborted commit, leave
+/// copies in a chunk that the entries kept hold alive. Keys and values of
+/// any size survive a flush and a reopen (E-0065).
+// spec: R-EXEC-2
+#[test]
+fn memtables_count_everything_they_hold() {
+    let vfs = SimVfs::new();
+    let open = || Lsm::open(Arc::new(vfs.clone()), "s", LsmOptions::default()).unwrap();
+    let lsm = open();
+    let v = vec![7u8; 1000];
+    lsm.write(|w| {
+        for _ in 0..1000 {
+            w.insert(b"k", &v)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let after_overwrites = lsm.active_bytes();
+    assert!(after_overwrites >= 1000 * 1000, "{after_overwrites} bytes");
+    let aborted = lsm.write(|w| {
+        for i in 0..100u32 {
+            w.insert(&i.to_be_bytes(), &v)?;
+        }
+        Err::<(), _>(Error::InvalidArgument("abort".into()))
+    });
+    assert!(aborted.is_err());
+    lsm.write(|w| w.insert(b"after", b"x")).unwrap();
+    let after_abort = lsm.active_bytes();
+    assert!(
+        after_abort >= after_overwrites + 100 * 1000,
+        "{after_overwrites} -> {after_abort} bytes"
+    );
+    // Around and beyond the size that gets an allocation of its own, and
+    // beyond a whole chunk.
+    let sizes = [100usize, 128 << 10, 200 << 10, 1 << 20, (3 << 20) / 2];
+    let big = |n: usize| (0..n).map(|i| (i * 31 % 251) as u8).collect::<Vec<u8>>();
+    lsm.write(|w| {
+        for (i, &n) in sizes.iter().enumerate() {
+            w.insert(&[b'v', i as u8], &big(n))?;
+        }
+        w.insert(&big(200 << 10), b"a large key")
+    })
+    .unwrap();
+    let check = |lsm: &Lsm| {
+        let view = lsm.read();
+        for (i, &n) in sizes.iter().enumerate() {
+            assert_eq!(view.get(&[b'v', i as u8]).unwrap(), Some(big(n)), "{n}");
+        }
+        assert_eq!(
+            view.get(&big(200 << 10)).unwrap(),
+            Some(b"a large key".to_vec())
+        );
+        assert_eq!(view.get(b"k").unwrap(), Some(v.clone()));
+        assert_eq!(view.get(&0u32.to_be_bytes()).unwrap(), None);
+    };
+    check(&lsm);
+    lsm.freeze(1);
+    while lsm.background_work().unwrap() {}
+    check(&lsm);
+    drop(lsm);
+    check(&open());
+}

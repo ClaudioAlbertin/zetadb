@@ -1787,3 +1787,25 @@ run's reads were lower because two runs were still in level 0 after
 settling; the second run ended with none, and reads matched. Measured on
 macOS with I/O taken out, the gain is only 2-3% of CPU: the cost was
 latency on the writer's thread rather than total CPU.
+
+## E-0066 · 2026-12-16 · Discovery · Shared chunks must count what they hold, not what is live
+
+Affects: `lsm/memtable.rs` (E-0065); R-EXEC-2.
+
+The review of E-0065 found that the memtable counted only the entries it
+kept, while a slice keeps its whole chunk alive. A client batch that
+writes one key many times copies every value into the chunk, but only the
+last counts: one 8 MiB request added a few hundred counted bytes, so a
+repeated batch could pin gigabytes on every replica before the memtable
+froze. Aborted commits left uncounted copies the same way. And a value
+too large for the rest of a chunk abandoned it, so a stream of values
+near 1 MiB held about twice what was counted.
+
+Now the writer's chunk counts every byte copied, plus any tail it
+abandons, and the next commit adds that to its memtable. Keys and values
+of 128 KiB or more get an allocation of their own, so the most a chunk
+can waste is an eighth of it. `OVERHEAD`, the estimate for a map entry,
+rose from 48 to 128 bytes to match the new layout (a 32-byte key handle,
+a 48-byte inline version, and spare room in B-tree nodes). A test writes
+one key 1000 times in a commit and aborts another; with the old
+accounting it saw 1129 bytes where 1 MB had been copied.

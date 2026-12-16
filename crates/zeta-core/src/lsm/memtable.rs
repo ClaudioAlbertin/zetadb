@@ -14,24 +14,48 @@ pub type Slot = Option<Vec<u8>>;
 /// One entry as sources yield it: a key and its value or tombstone.
 pub type Entry = (Vec<u8>, Slot);
 
-/// Rough per-entry overhead in the map, for the size estimate.
-const OVERHEAD: usize = 48;
+/// Rough memory per entry in the map besides its key and value: the key's
+/// handle (32 bytes), one inline version (48) and the B-tree nodes' spare
+/// room.
+const OVERHEAD: usize = 128;
 
 /// Writers copy keys and values into chunks of this size, and memtables
 /// hold them as slices of those chunks: a write allocates nothing per key
 /// or value, and freeing a flushed memtable frees a few chunks instead of
-/// every key and value (E-0065). A larger key or value gets a chunk of its
-/// own.
+/// every key and value (E-0065).
 const CHUNK: usize = 1 << 20;
 
-/// Copy `b` into what is left of `chunk`, starting a new chunk when it does
-/// not fit, and return it as a slice of the chunk.
-pub fn copy(chunk: &mut BytesMut, b: &[u8]) -> Bytes {
-    if chunk.capacity() - chunk.len() < b.len() {
-        *chunk = BytesMut::with_capacity(CHUNK.max(b.len()));
+/// A key or value at least this large gets an allocation of its own, so
+/// that it never makes a writer abandon most of a chunk.
+const OWN: usize = CHUNK / 8;
+
+/// The chunk a writer copies into, and the memory its copies have taken
+/// that no memtable has counted yet.
+#[derive(Default)]
+pub struct Chunk {
+    buf: BytesMut,
+    used: usize,
+}
+
+impl Chunk {
+    /// Copy `b` and return it as a slice of the chunk. Everything copied
+    /// counts, including what is later replaced within the same commit or
+    /// belongs to an aborted one: a slice keeps its whole chunk alive.
+    pub fn copy(&mut self, b: &[u8]) -> Bytes {
+        if b.len() >= OWN {
+            self.used += b.len();
+            return Bytes::copy_from_slice(b);
+        }
+        let free = self.buf.capacity() - self.buf.len();
+        if free < b.len() {
+            // The rest of this chunk is never used.
+            self.used += free;
+            self.buf = BytesMut::with_capacity(CHUNK);
+        }
+        self.used += b.len();
+        self.buf.extend_from_slice(b);
+        self.buf.split().freeze()
     }
-    chunk.extend_from_slice(b);
-    chunk.split().freeze()
 }
 
 /// A version: the commit's sequence number and its value or tombstone.
@@ -95,12 +119,12 @@ impl Memtable {
     }
 
     /// Add one commit's writes, all at sequence number `seq`. They are
-    /// slices of a writer's chunk ([`copy`]), kept as they are.
-    pub fn apply(&self, seq: u64, writes: BTreeMap<Bytes, Option<Bytes>>) {
-        let mut added = 0;
+    /// slices of `chunk`, kept as they are, and the memory the chunk has
+    /// taken since it was last applied counts towards this memtable.
+    pub fn apply(&self, seq: u64, writes: BTreeMap<Bytes, Option<Bytes>>, chunk: &mut Chunk) {
+        let added = std::mem::take(&mut chunk.used) + writes.len() * OVERHEAD;
         let mut inner = self.inner.write().expect("memtable lock poisoned");
         for (k, v) in writes {
-            added += k.len() + v.as_ref().map_or(0, Bytes::len) + OVERHEAD;
             if let Some(versions) = inner.map.get_mut(&k) {
                 versions.push((seq, v));
             } else {
