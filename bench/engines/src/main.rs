@@ -161,7 +161,13 @@ impl Engine for Zeta {
     }
     fn shape(&self) -> String {
         let (_, runs, entries) = self.lsm.shape();
-        format!("   {runs} runs, {entries} entries")
+        let levels: Vec<String> = self
+            .lsm
+            .levels()
+            .iter()
+            .map(|(n, b)| format!("{n}/{}M", b >> 20))
+            .collect();
+        format!("   {runs} runs, {entries} entries, levels {}", levels.join(" "))
     }
 }
 
