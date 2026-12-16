@@ -334,6 +334,9 @@ enum Waiter {
     Read(oneshot::Sender<Result<(), Error>>),
 }
 
+/// Threads running the storage engine's background work.
+const STORAGE_WORKERS: usize = 2;
+
 /// Runs the storage engine's background work (flushes, merges) until
 /// `stop`, off the replica thread so it never delays apply (E-0042).
 fn storage_loop(db: &Db, stop: &AtomicBool) {
@@ -352,27 +355,34 @@ fn storage_loop(db: &Db, stop: &AtomicBool) {
 impl Driver {
     fn run(self, rx: smpsc::Receiver<Input>) {
         let stop = Arc::new(AtomicBool::new(false));
-        let storage = {
-            let db = self.replica.db().clone();
-            let stop = stop.clone();
-            std::thread::Builder::new()
-                .name("zeta-storage".into())
-                .spawn(move || {
-                    let run = std::panic::AssertUnwindSafe(|| storage_loop(&db, &stop));
-                    if std::panic::catch_unwind(run).is_err() {
-                        // A failed assertion in the storage engine is fatal
-                        // to the node (R-IMPL-3); the message is printed.
-                        std::process::abort();
-                    }
-                })
-        };
+        // Two workers, so a flush never waits behind a long merge, and new
+        // runs can be merged while an old merge is still going (E-0054).
+        let storage: Vec<_> = (0..STORAGE_WORKERS)
+            .map(|i| {
+                let db = self.replica.db().clone();
+                let stop = stop.clone();
+                std::thread::Builder::new()
+                    .name(format!("zeta-storage-{i}"))
+                    .spawn(move || {
+                        let run = std::panic::AssertUnwindSafe(|| storage_loop(&db, &stop));
+                        if std::panic::catch_unwind(run).is_err() {
+                            // A failed assertion in the storage engine is
+                            // fatal to the node (R-IMPL-3); the message is
+                            // printed.
+                            std::process::abort();
+                        }
+                    })
+            })
+            .collect();
         self.run_loop(rx);
         stop.store(true, Ordering::Relaxed);
-        match storage {
-            Ok(h) => {
-                let _ = h.join();
+        for worker in storage {
+            match worker {
+                Ok(h) => {
+                    let _ = h.join();
+                }
+                Err(e) => eprintln!("could not start a storage thread: {e}"),
             }
-            Err(e) => eprintln!("could not start the storage thread: {e}"),
         }
     }
 
