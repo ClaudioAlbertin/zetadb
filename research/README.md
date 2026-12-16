@@ -12,3 +12,4 @@ Notes inform decisions; [SPEC.md](../SPEC.md) and
 | Note | Subject | Last updated |
 |---|---|---|
 | [tikv.md](tikv.md) | TiKV: Raftstore, Raft Engine, multi-Raft, PD, reads, flow control | 2026-12-16 |
+| [rocksdb.md](rocksdb.md) | RocksDB: write and read paths, SST format, compaction, flow control, recovery, how others use it | 2026-12-17 |
