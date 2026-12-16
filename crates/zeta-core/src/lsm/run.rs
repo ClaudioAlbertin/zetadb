@@ -4,7 +4,12 @@
 //! block*  index  bloom  footer
 //!
 //! block  := entry* crc32c(entries):u32
-//! entry  := klen:u32 vlen:u32 key value      (vlen = u32::MAX: tombstone)
+//! entry  := kind:u8 klen:u32 vlen:u32 ts:u64 key value
+//!           kind: 0 put, 1 delete (no value), 2 range delete (value: the
+//!           exclusive end key; reserved for range-scoped snapshot installs,
+//!           E-0045, and rejected until implemented)
+//!           ts: the version's timestamp, for MVCC (E-0045); 0 until then.
+//!           Entries are ordered by key, then by ts descending.
 //! index  := (klen:u32 first_key offset:u64 len:u32)*
 //! bloom  := k:u8 bits*
 //! footer := index_off:u64 index_len:u64 bloom_off:u64 bloom_len:u64
@@ -28,7 +33,10 @@ use crate::vfs::VfsFile;
 const MAGIC: u64 = 0x7a65_7461_5255_4e31; // "zetaRUN1"
 const FORMAT: u32 = 1;
 const FOOTER: usize = 56;
-const TOMBSTONE: u32 = u32::MAX;
+const PUT: u8 = 0;
+const DELETE: u8 = 1;
+/// Bytes before an entry's key.
+const ENTRY_HEADER: usize = 17;
 /// Target block size. Small blocks keep point reads cheap.
 const BLOCK: usize = 4096;
 const BLOOM_BITS_PER_KEY: usize = 10;
@@ -78,10 +86,13 @@ impl RunWriter {
         if self.block_first.is_none() {
             self.block_first = Some(key.to_vec());
         }
+        self.block.push(if value.is_some() { PUT } else { DELETE });
         self.block
             .extend_from_slice(&(key.len() as u32).to_le_bytes());
-        let vlen = value.map_or(TOMBSTONE, |v| v.len() as u32);
+        let vlen = value.map_or(0, |v| v.len() as u32);
         self.block.extend_from_slice(&vlen.to_le_bytes());
+        // The timestamp: 0 until MVCC.
+        self.block.extend_from_slice(&0u64.to_le_bytes());
         self.block.extend_from_slice(key);
         if let Some(v) = value {
             self.block.extend_from_slice(v);
@@ -296,11 +307,17 @@ impl Block {
         let mut offsets = Vec::new();
         let mut pos = 0usize;
         while pos < buf.len() {
-            let h = buf.get(pos..pos + 8).ok_or_else(bad)?;
-            let kl = u32::from_le_bytes(h[..4].try_into().expect("4 bytes")) as usize;
-            let vl = u32::from_le_bytes(h[4..].try_into().expect("4 bytes"));
-            let vl = if vl == TOMBSTONE { 0 } else { vl as usize };
-            let end = pos + 8 + kl + vl;
+            let h = buf.get(pos..pos + ENTRY_HEADER).ok_or_else(bad)?;
+            let kind = h[0];
+            let kl = u32::from_le_bytes(h[1..5].try_into().expect("4 bytes")) as usize;
+            let vl = u32::from_le_bytes(h[5..9].try_into().expect("4 bytes")) as usize;
+            match kind {
+                PUT => {}
+                DELETE if vl == 0 => {}
+                DELETE => return Err(bad()),
+                _ => return Err(corrupt(&format!("entry kind {kind} is not supported"), num)),
+            }
+            let end = pos + ENTRY_HEADER + kl + vl;
             if end > buf.len() {
                 return Err(bad());
             }
@@ -314,21 +331,24 @@ impl Block {
         self.offsets.len()
     }
 
-    fn header(&self, i: usize) -> (usize, usize, u32) {
+    /// (where the key starts, key length, value length, kind). `parse`
+    /// validated every entry, so the slicing cannot fail.
+    fn header(&self, i: usize) -> (usize, usize, usize, u8) {
         let p = self.offsets[i] as usize;
-        let kl = u32::from_le_bytes(self.data[p..p + 4].try_into().expect("4 bytes"));
-        let vl = u32::from_le_bytes(self.data[p + 4..p + 8].try_into().expect("4 bytes"));
-        (p + 8, kl as usize, vl)
+        let h = &self.data[p..p + ENTRY_HEADER];
+        let kl = u32::from_le_bytes(h[1..5].try_into().expect("4 bytes"));
+        let vl = u32::from_le_bytes(h[5..9].try_into().expect("4 bytes"));
+        (p + ENTRY_HEADER, kl as usize, vl as usize, h[0])
     }
 
     pub fn key(&self, i: usize) -> &[u8] {
-        let (k, kl, _) = self.header(i);
+        let (k, kl, _, _) = self.header(i);
         &self.data[k..k + kl]
     }
 
     pub fn value(&self, i: usize) -> Option<&[u8]> {
-        let (k, kl, vl) = self.header(i);
-        (vl != TOMBSTONE).then(|| &self.data[k + kl..k + kl + vl as usize])
+        let (k, kl, vl, kind) = self.header(i);
+        (kind == PUT).then(|| &self.data[k + kl..k + kl + vl])
     }
 
     /// The first entry whose key fails `pred` (keys are sorted).
@@ -569,4 +589,41 @@ pub fn hash(key: &[u8]) -> u64 {
     h ^= h >> 27;
     h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^ (h >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(entries: &[(u8, &[u8], &[u8])]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for (kind, k, v) in entries {
+            b.push(*kind);
+            b.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(k);
+            b.extend_from_slice(v);
+        }
+        let crc = crc32c(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    // spec: R-STOR-1, R-STOR-2
+    #[test]
+    fn entry_kinds() {
+        let b = Block::parse(block(&[(PUT, b"a", b"1"), (DELETE, b"b", b"")]), 1).unwrap();
+        assert_eq!((b.key(0), b.value(0)), (&b"a"[..], Some(&b"1"[..])));
+        assert_eq!((b.key(1), b.value(1)), (&b"b"[..], None));
+        // Reserved range deletes, unknown kinds and deletes with a value are
+        // refused, even under a valid checksum.
+        for bad in [
+            block(&[(2, b"a", b"z")]),
+            block(&[(9, b"a", b"")]),
+            block(&[(DELETE, b"a", b"x")]),
+        ] {
+            assert!(matches!(Block::parse(bad, 1), Err(Error::Corruption(_))));
+        }
+    }
 }

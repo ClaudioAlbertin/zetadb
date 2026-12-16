@@ -1056,3 +1056,24 @@ replay, and get the same results as the first time.
 
 The stage-3 format additions recommended in E-0045 follow in their own
 change.
+
+## E-0047 · 2026-12-17 · Decision · Stage-3 fields in the run format
+
+Affects: the run file format (`lsm/run.rs`), stage 3.
+
+Before any data exists in the adopted format, each entry gains what E-0045
+found stage 3 needs, so the format does not change again for it:
+- a **kind** byte: put, delete, and a reserved **range delete** (value: the
+  exclusive end key), for installing a snapshot of one range without
+  touching its neighbours. Until range deletes are implemented, a run
+  holding one is refused as corrupt rather than misread;
+- a **timestamp** (u64), for MVCC versions; 0 until then. Entries will be
+  ordered by key, then timestamp descending.
+
+Per-range applied indexes need no format change: they are ordinary keys,
+as the applied index already is.
+
+The format number stays 1: the earlier layout only ever existed behind an
+experimental flag, so no data in it needs reading (R-STOR-2 applies from
+here on). Cost: 9 more bytes per entry, about 1% for 1 KiB values; the
+in-process benchmark's point reads moved within noise (1.1–1.4 µs).
