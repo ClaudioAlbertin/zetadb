@@ -26,6 +26,10 @@ figure against its source before it goes into the spec.
 | [leanstore-umbra.md](leanstore-umbra.md) | LeanStore, Umbra and vmcache: buffer-managed B-trees for NVMe | 2026-12-17 |
 | [wiredtiger.md](wiredtiger.md) | WiredTiger (MongoDB): B-tree, checkpoints, eviction | 2026-12-17 |
 | [innodb.md](innodb.md) | InnoDB: the classic clustered B+tree with redo and undo | 2026-12-17 |
+| [bitcask-halodb.md](bitcask-halodb.md) | Bitcask and HaloDB: log-structured hash stores with an in-memory key directory | 2026-12-17 |
+| [forestdb.md](forestdb.md) | ForestDB (Couchbase): HB+-trie | 2026-12-17 |
+| [classic-embedded-stores.md](classic-embedded-stores.md) | Berkeley DB, Tokyo and Kyoto Cabinet, Sophia, UnQLite | 2026-12-17 |
+| [rust-embedded-stores.md](rust-embedded-stores.md) | canopydb, Nebari, persy, jammdb, heed and Meilisearch's use of LMDB | 2026-12-17 |
 | [splinterdb.md](splinterdb.md) | SplinterDB: size-tiered B-epsilon tree | 2026-12-17 |
 | [b-epsilon-trees.md](b-epsilon-trees.md) | B-epsilon trees in practice: TokuDB, PerconaFT, BetrFS | 2026-12-17 |
 | [pebblesdb.md](pebblesdb.md) | PebblesDB: fragmented LSM with guards | 2026-12-17 |
@@ -57,6 +61,11 @@ figure against its source before it goes into the spec.
 | [tikv.md](tikv.md) | TiKV: Raftstore, Raft Engine, multi-Raft, PD, reads, flow control | 2026-12-16 |
 | [foundationdb.md](foundationdb.md) | FoundationDB: unbundled transactions, simulation testing, Ratekeeper | 2026-12-17 |
 | [cockroachdb.md](cockroachdb.md) | CockroachDB's KV layer: leases, parallel commits, admission control | 2026-12-17 |
+| [yugabytedb.md](yugabytedb.md) | YugabyteDB: DocDB, Raft per tablet, hybrid time | 2026-12-17 |
+| [scylladb.md](scylladb.md) | ScyllaDB above storage: shard per core, tablets, shard-aware drivers | 2026-12-17 |
+| [spanner.md](spanner.md) | Spanner: TrueTime, Paxos groups, transactions | 2026-12-17 |
+| [dynamodb.md](dynamodb.md) | DynamoDB: Multi-Paxos partitions, admission control, log-only replicas | 2026-12-17 |
+| [etcd.md](etcd.md) | etcd: Raft, leases and its limits | 2026-12-17 |
 | [olric.md](olric.md) | Olric, a distributed in-memory key-value store | stage 2 |
 | [tigerbeetle.md](tigerbeetle.md) | TigerBeetle: VSR, storage-fault tolerance, the ledger data model | 2026-12-17 |
 | [ledgers-on-databases.md](ledgers-on-databases.md) | Ledgers built on general-purpose databases: hot accounts, idempotency | 2026-12-17 |
