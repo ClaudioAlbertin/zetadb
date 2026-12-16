@@ -321,8 +321,8 @@ fn lsm_matches_model_through_crashes() {
     }
 }
 
-/// Merging leaves one run per size tier and drops deleted keys at the
-/// bottom.
+/// Under constant overwrites and deletes, compaction keeps the number of
+/// runs and the entries in them bounded.
 #[test]
 fn merges_bound_runs_and_drop_tombstones() {
     let vfs = SimVfs::new();
@@ -727,4 +727,41 @@ fn background_flushes_do_not_starve_a_waiting_writer() {
             "round {round}: the writer waited until {frozen} were frozen"
         );
     }
+}
+
+/// Deleting every key leaves nothing on disk once the deletions are
+/// compacted into the bottom level: a tombstone with nothing older below it
+/// is dropped, along with what it deletes.
+#[test]
+fn deletions_reaching_the_bottom_are_dropped() {
+    let opts = LsmOptions {
+        memtable_bytes: 16 << 10,
+        max_frozen: 4,
+        ..LsmOptions::default()
+    };
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "s", opts).unwrap();
+    // All the data in level 1, the only level.
+    lsm.replace_all(1, |w| {
+        for i in 0..200u64 {
+            w.insert(&i.to_be_bytes(), &[7; 100])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(lsm.levels().len(), 2, "{:?}", lsm.levels());
+    // Delete it all over enough memtables to compact level 0.
+    for (tag, keys) in (0..200u64).collect::<Vec<_>>().chunks(50).enumerate() {
+        lsm.write(|w| {
+            for i in keys {
+                w.remove(&i.to_be_bytes())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        lsm.freeze(tag as u64 + 2);
+        lsm.make_room().unwrap();
+    }
+    while lsm.background_work().unwrap() {}
+    assert_eq!(lsm.shape(), (0, 0, 0), "{:?}", lsm.levels());
+    assert_eq!(full(&lsm.read()), Model::new());
 }

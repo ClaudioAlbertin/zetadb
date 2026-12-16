@@ -141,6 +141,7 @@ fn overlapping(runs: &[Arc<Run>], lo: &[u8], hi: &[u8]) -> Vec<Arc<Run>> {
 
 /// The smallest and largest key of `runs` (none empty).
 fn key_range(runs: &[Arc<Run>]) -> (Vec<u8>, Vec<u8>) {
+    assert!(!runs.is_empty(), "a key range of no runs");
     let lo = runs.iter().map(|r| r.first_key()).min().unwrap_or_default();
     let hi = runs.iter().map(|r| r.last_key()).max().unwrap_or_default();
     (lo.to_vec(), hi.to_vec())
@@ -520,16 +521,15 @@ impl Lsm {
             split,
             open: None,
             done: Vec::new(),
+            created: Vec::new(),
         };
         let r = fill(&mut s).and_then(|()| s.cut());
-        let Splitter { open, done, .. } = s;
+        let Splitter { done, created, .. } = s;
         match r {
             Ok(()) => Ok(done),
             Err(e) => {
-                for run in &done {
-                    let _ = self.vfs.remove(&run_name(&self.prefix, run.num));
-                }
-                if let Some((_, num)) = open {
+                // Every file created, finished or not.
+                for num in created {
                     let _ = self.vfs.remove(&run_name(&self.prefix, num));
                 }
                 Err(e)
@@ -788,22 +788,25 @@ impl Lsm {
 pub struct Splitter<'a> {
     lsm: &'a Lsm,
     split: u64,
-    open: Option<(RunWriter, u64)>,
+    open: Option<RunWriter>,
     done: Vec<Arc<Run>>,
+    /// The number of every file created, to remove them all on failure.
+    created: Vec<u64>,
 }
 
 impl Splitter<'_> {
     fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
         if self.open.is_none() {
             let num = self.lsm.new_file();
+            self.created.push(num);
             let file = self
                 .lsm
                 .vfs
                 .open(&run_name(&self.lsm.prefix, num))
                 .map_err(se)?;
-            self.open = Some((RunWriter::new(file, num)?, num));
+            self.open = Some(RunWriter::new(file, num)?);
         }
-        let (w, _) = self.open.as_mut().expect("a run is open");
+        let w = self.open.as_mut().expect("a run is open");
         w.add(key, value)?;
         if w.bytes() >= self.split {
             self.cut()?;
@@ -813,7 +816,7 @@ impl Splitter<'_> {
 
     /// Finish the open run, if any.
     fn cut(&mut self) -> Result<()> {
-        if let Some((w, _)) = self.open.take() {
+        if let Some(w) = self.open.take() {
             self.done.push(Arc::new(w.finish(self.lsm.cache.clone())?));
         }
         Ok(())
