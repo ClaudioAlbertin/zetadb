@@ -2,3 +2,6 @@
 /bench/engines/target
 *.redb
 /bench-results/tmp
+.DS_Store
+/.claude/worktrees/
+/.claude/settings.local.json
