@@ -19,6 +19,7 @@
 //! - A node that is not the leader answers `NotLeader` with the leader's
 //!   address, and the client retries there.
 
+mod logwriter;
 pub mod vfs;
 
 use std::collections::{BTreeMap, HashMap};
@@ -131,6 +132,8 @@ enum Input {
     Shutdown(smpsc::Sender<()>),
     /// Stop at once, as in a crash.
     Kill,
+    /// Log writes became durable.
+    Persisted,
 }
 
 impl Input {
@@ -141,7 +144,7 @@ impl Input {
             Input::CreateKeyspace(..) | Input::CreateIndex(..) | Input::Read(_) => {
                 Some(SMALL_REQUEST)
             }
-            Input::Raft(_) | Input::Shutdown(_) | Input::Kill => None,
+            Input::Raft(_) | Input::Shutdown(_) | Input::Kill | Input::Persisted => None,
         }
     }
 }
@@ -189,7 +192,14 @@ impl Server {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        let replica = Replica::open(
+        let (input, input_rx) = smpsc::sync_channel(cfg.input_queue + RAFT_HEADROOM);
+        let wake = input.clone();
+        let writer = logwriter::ThreadWriter::spawn(move || {
+            // A full queue means the replica thread runs anyway.
+            let _ = wake.try_send(Input::Persisted);
+        })
+        .map_err(unavailable)?;
+        let replica = Replica::open_with_writer(
             ReplicaConfig {
                 id: cfg.id,
                 voters: voters.clone(),
@@ -199,6 +209,7 @@ impl Server {
                 record_applied: false,
             },
             vfs,
+            writer,
         )
         .map_err(|e| Error::Storage(e.to_string()))?;
         let db = replica.db().clone();
@@ -210,7 +221,6 @@ impl Server {
                 peer_tx.insert(id, spawn_peer(a.clone()));
             }
         }
-        let (input, input_rx) = smpsc::sync_channel(cfg.input_queue + RAFT_HEADROOM);
         let admission = Arc::new(Admission::default());
         let rt = tokio::runtime::Handle::current();
         let leader = Arc::new(AtomicU64::new(0));
@@ -449,6 +459,8 @@ impl Driver {
                 self.replica.read(t);
             }
             Input::Kill => unreachable!("handled by the loop"),
+            // Handled by the ready that follows every input.
+            Input::Persisted => {}
             Input::Shutdown(ack) => {
                 if self.replica.is_leader() && !self.single {
                     // Hand off to the most caught-up live follower; Raft
