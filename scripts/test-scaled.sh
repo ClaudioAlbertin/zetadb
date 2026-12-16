@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# The randomized and crash tests at 20x the seeds. This is the part of the
+# full tier (SPEC §10.1) that needs no Docker; test-full.sh runs it after the
+# quick tier, and CI runs it weekly.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ZETA_TEST_SCALE=20 cargo test --release -p zeta-core --test model_based --test crash --test lsm
+ZETA_TEST_SCALE=20 cargo test --release -p zeta-replica

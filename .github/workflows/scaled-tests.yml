@@ -1,0 +1,29 @@
+name: Scaled tests
+
+# The randomized and crash tests at 20x the seeds (scripts/test-scaled.sh), the
+# part of the full tier (SPEC §10.1) that needs no Docker. The quick tier
+# already runs on every pull request and push to main, so it is not repeated.
+# Runs weekly and on demand. Benchmarks and the extended tier never run in CI.
+#
+# To reproduce a failure locally: ZETA_SEED=<seed from the log> cargo test ...
+
+on:
+  schedule:
+    - cron: "23 2 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  scaled:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-rust
+      - run: scripts/test-scaled.sh
