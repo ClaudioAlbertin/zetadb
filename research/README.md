@@ -35,6 +35,9 @@ figure against its source before it goes into the spec.
 | [sled.md](sled.md) | sled: its first design and the rewrite | 2026-12-17 |
 | [surrealkv.md](surrealkv.md) | SurrealKV (SurrealDB's engine), with a deterministic simulation harness | 2026-12-17 |
 | [slatedb-tonbo-agatedb.md](slatedb-tonbo-agatedb.md) | SlateDB (LSM on object storage), Tonbo, AgateDB | 2026-12-17 |
+| [wisckey-and-value-separation.md](wisckey-and-value-separation.md) | Key-value separation: WiscKey, HashKV, DiffKV, Parallax, and the Raft log as the value log | 2026-12-17 |
+| [badgerdb.md](badgerdb.md) | BadgerDB: WiscKey in Go, value-log GC, SSI transactions | 2026-12-17 |
+| [titan-terarkdb.md](titan-terarkdb.md) | Titan, TerarkDB, RocksDB BlobDB and Pebble blob files | 2026-12-17 |
 | [splinterdb.md](splinterdb.md) | SplinterDB: size-tiered B-epsilon tree | 2026-12-17 |
 | [b-epsilon-trees.md](b-epsilon-trees.md) | B-epsilon trees in practice: TokuDB, PerconaFT, BetrFS | 2026-12-17 |
 | [pebblesdb.md](pebblesdb.md) | PebblesDB: fragmented LSM with guards | 2026-12-17 |
