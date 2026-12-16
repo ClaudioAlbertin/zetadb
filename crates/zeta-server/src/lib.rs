@@ -161,6 +161,9 @@ pub struct Server {
     pub addr: SocketAddr,
     accept: tokio::task::JoinHandle<()>,
     input: smpsc::SyncSender<Input>,
+    /// The log writer's way to wake the replica thread; it lives as long
+    /// as the server.
+    _wake: Arc<smpsc::SyncSender<Input>>,
     leader: Arc<AtomicU64>,
 }
 
@@ -193,10 +196,21 @@ impl Server {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let (input, input_rx) = smpsc::sync_channel(cfg.input_queue + RAFT_HEADROOM);
-        let wake = input.clone();
+        // The writer wakes the replica thread through the input queue, at
+        // most one wake-up queued at a time. It holds the sender weakly, so
+        // the queue still disconnects once the server is gone.
+        let wake_tx = Arc::new(input.clone());
+        let wake = Arc::downgrade(&wake_tx);
+        let wake_queued = Arc::new(AtomicBool::new(false));
+        let queued = wake_queued.clone();
         let writer = logwriter::ThreadWriter::spawn(move || {
-            // A full queue means the replica thread runs anyway.
-            let _ = wake.try_send(Input::Persisted);
+            if !queued.swap(true, Ordering::AcqRel)
+                && let Some(tx) = wake.upgrade()
+                // A full queue means the replica thread runs anyway.
+                && tx.try_send(Input::Persisted).is_err()
+            {
+                queued.store(false, Ordering::Release);
+            }
         })
         .map_err(unavailable)?;
         let replica = Replica::open_with_writer(
@@ -226,6 +240,7 @@ impl Server {
         let leader = Arc::new(AtomicU64::new(0));
         let driver = Driver {
             leader: leader.clone(),
+            wake_queued,
             admission: admission.clone(),
             next_tick: Instant::now() + cfg.tick,
             replica,
@@ -269,6 +284,7 @@ impl Server {
             accept,
             input,
             leader,
+            _wake: wake_tx,
         })
     }
 
@@ -297,6 +313,8 @@ impl Server {
 /// Owns the replica; runs on its own thread.
 struct Driver {
     leader: Arc<AtomicU64>,
+    /// A wake-up from the log writer is queued.
+    wake_queued: Arc<AtomicBool>,
     admission: Arc<Admission>,
     /// When the next tick period ends.
     next_tick: Instant,
@@ -460,7 +478,7 @@ impl Driver {
             }
             Input::Kill => unreachable!("handled by the loop"),
             // Handled by the ready that follows every input.
-            Input::Persisted => {}
+            Input::Persisted => self.wake_queued.store(false, Ordering::Release),
             Input::Shutdown(ack) => {
                 if self.replica.is_leader() && !self.single {
                     // Hand off to the most caught-up live follower; Raft
