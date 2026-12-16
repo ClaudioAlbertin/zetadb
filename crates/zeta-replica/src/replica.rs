@@ -216,7 +216,11 @@ impl Replica {
                 vfs.sync_dir()?;
                 Db::open_backend(db_file, db_opts)
             }
-            Engine::Lsm => Db::open_lsm(vfs.clone(), "state", db_opts.lsm),
+            Engine::Lsm => {
+                let mut lsm = db_opts.lsm.clone();
+                lsm.cache_bytes = db_opts.cache_bytes;
+                Db::open_lsm(vfs.clone(), "state", lsm)
+            }
         };
         let db = Arc::new(db.map_err(io_err)?);
         let conf = ConfState::from((cfg.voters.clone(), vec![]));

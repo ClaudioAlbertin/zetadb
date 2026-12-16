@@ -68,7 +68,20 @@ fn main() {
     }
     store.checkpoint(tag).unwrap();
     while store.background_work().unwrap() {}
-    println!("{engine}: load {keys} keys in {:?}", t.elapsed());
+    let runs = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "run")
+        })
+        .count();
+    println!(
+        "{engine}: load {keys} keys in {:?} ({runs} runs)",
+        t.elapsed()
+    );
 
     let n = 1_000_000;
     let t = Instant::now();

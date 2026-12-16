@@ -16,11 +16,13 @@
 //! bloom filter, is checksummed: corruption is detected, never returned
 //! (SPEC R-STOR-1). The index and the bloom filter stay in memory.
 
+use std::collections::{HashMap, VecDeque};
 use std::ops::Bound;
+use std::sync::{Arc, Mutex};
 
 use redb::StorageBackend;
 
-use super::memtable::{Entry, Slot};
+use super::memtable::Slot;
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
 use crate::vfs::VfsFile;
@@ -108,7 +110,7 @@ impl RunWriter {
 
     /// Write the index, bloom filter and footer, and sync. Returns the run,
     /// ready to read.
-    pub fn finish(mut self) -> Result<Run> {
+    pub fn finish(mut self, cache: Arc<BlockCache>) -> Result<Run> {
         self.finish_block()?;
         let mut meta = Vec::new();
         for (k, off, len) in &self.index {
@@ -142,6 +144,7 @@ impl RunWriter {
             file: self.file,
             index: self.index,
             bloom,
+            cache,
             size,
             entries: self.hashes.len() as u64,
         })
@@ -155,13 +158,14 @@ pub struct Run {
     /// (first key, offset, length) of each block.
     index: Vec<(Vec<u8>, u64, u32)>,
     bloom: Bloom,
+    cache: Arc<BlockCache>,
     /// File size in bytes.
     pub size: u64,
     pub entries: u64,
 }
 
 impl Run {
-    pub fn open(file: VfsFile, num: u64) -> Result<Run> {
+    pub fn open(file: VfsFile, num: u64, cache: Arc<BlockCache>) -> Result<Run> {
         let size = file.len().map_err(se)?;
         if size < FOOTER as u64 {
             return Err(corrupt("too short", num));
@@ -213,44 +217,39 @@ impl Run {
             k: b[0],
             bits: b[1..].to_vec(),
         };
+        // Blocks lie before the index, in order, within the file.
+        let mut end = 0;
+        for (_, off, len) in &index {
+            if *off != end || *len < 4 {
+                return Err(corrupt("bad block index", num));
+            }
+            end = off + *len as u64;
+        }
+        if end != index_off {
+            return Err(corrupt("bad block index", num));
+        }
         Ok(Run {
             num,
             file,
             index,
             bloom,
+            cache,
             size,
             entries,
         })
     }
 
-    fn read_block(&self, i: usize) -> Result<Vec<Entry>> {
+    /// Block `i`, from the cache or read and verified.
+    fn block(&self, i: usize) -> Result<Arc<Block>> {
         let (_, off, len) = &self.index[i];
+        if let Some(b) = self.cache.get(self.num, *off) {
+            return Ok(b);
+        }
         let mut buf = vec![0u8; *len as usize];
         self.file.read(*off, &mut buf).map_err(se)?;
-        let bad = || corrupt("bad block", self.num);
-        let (body, crc) = buf
-            .split_at_checked(buf.len().saturating_sub(4))
-            .ok_or_else(bad)?;
-        if crc.len() != 4 || crc32c(body) != u32::from_le_bytes(crc.try_into().expect("4 bytes")) {
-            return Err(bad());
-        }
-        let mut out = Vec::new();
-        let mut rest = body;
-        while !rest.is_empty() {
-            let (h, r) = rest.split_at_checked(8).ok_or_else(bad)?;
-            let kl = u32::from_le_bytes(h[..4].try_into().expect("4 bytes")) as usize;
-            let vl = u32::from_le_bytes(h[4..].try_into().expect("4 bytes"));
-            let (k, r) = r.split_at_checked(kl).ok_or_else(bad)?;
-            let (v, r) = if vl == TOMBSTONE {
-                (None, r)
-            } else {
-                let (v, r) = r.split_at_checked(vl as usize).ok_or_else(bad)?;
-                (Some(v.to_vec()), r)
-            };
-            out.push((k.to_vec(), v));
-            rest = r;
-        }
-        Ok(out)
+        let b = Arc::new(Block::parse(buf, self.num)?);
+        self.cache.insert(self.num, *off, b.clone());
+        Ok(b)
     }
 
     /// The block that would hold `key`, if any.
@@ -261,23 +260,169 @@ impl Run {
     }
 
     /// `None` if the run has no entry for `key`; `Some(None)` for a
-    /// tombstone.
-    pub fn get(&self, key: &[u8]) -> Result<Option<Slot>> {
-        if !self.bloom.may_contain(hash(key)) {
+    /// tombstone. `h` is `hash(key)`, computed once for all runs.
+    pub fn get(&self, key: &[u8], h: u64) -> Result<Option<Slot>> {
+        if !self.bloom.may_contain(h) {
             return Ok(None);
         }
         let Some(b) = self.block_for(key) else {
             return Ok(None);
         };
-        Ok(self
-            .read_block(b)?
-            .into_iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v))
+        let block = self.block(b)?;
+        let i = block.partition_point(|k| k < key);
+        Ok((i < block.len() && block.key(i) == key).then(|| block.value(i).map(<[u8]>::to_vec)))
     }
 }
 
-/// Iterates a run's entries within bounds, a block at a time.
+/// One block's entries, checksum-verified and indexed: entries are read in
+/// place, without decoding the whole block.
+pub struct Block {
+    data: Vec<u8>,
+    /// Offset of each entry in `data`.
+    offsets: Vec<u32>,
+}
+
+impl Block {
+    fn parse(mut buf: Vec<u8>, num: u64) -> Result<Block> {
+        let bad = || corrupt("bad block", num);
+        if buf.len() < 4 {
+            return Err(bad());
+        }
+        let body_len = buf.len() - 4;
+        let crc = u32::from_le_bytes(buf[body_len..].try_into().expect("4 bytes"));
+        buf.truncate(body_len);
+        if crc32c(&buf) != crc {
+            return Err(bad());
+        }
+        // Validate the layout once, so the accessors can index freely.
+        let mut offsets = Vec::new();
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let h = buf.get(pos..pos + 8).ok_or_else(bad)?;
+            let kl = u32::from_le_bytes(h[..4].try_into().expect("4 bytes")) as usize;
+            let vl = u32::from_le_bytes(h[4..].try_into().expect("4 bytes"));
+            let vl = if vl == TOMBSTONE { 0 } else { vl as usize };
+            let end = pos + 8 + kl + vl;
+            if end > buf.len() {
+                return Err(bad());
+            }
+            offsets.push(pos as u32);
+            pos = end;
+        }
+        Ok(Block { data: buf, offsets })
+    }
+
+    pub fn len(&self) -> usize {
+        self.offsets.len()
+    }
+
+    fn header(&self, i: usize) -> (usize, usize, u32) {
+        let p = self.offsets[i] as usize;
+        let kl = u32::from_le_bytes(self.data[p..p + 4].try_into().expect("4 bytes"));
+        let vl = u32::from_le_bytes(self.data[p + 4..p + 8].try_into().expect("4 bytes"));
+        (p + 8, kl as usize, vl)
+    }
+
+    pub fn key(&self, i: usize) -> &[u8] {
+        let (k, kl, _) = self.header(i);
+        &self.data[k..k + kl]
+    }
+
+    pub fn value(&self, i: usize) -> Option<&[u8]> {
+        let (k, kl, vl) = self.header(i);
+        (vl != TOMBSTONE).then(|| &self.data[k + kl..k + kl + vl as usize])
+    }
+
+    /// The first entry whose key fails `pred` (keys are sorted).
+    fn partition_point(&self, pred: impl Fn(&[u8]) -> bool) -> usize {
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if pred(self.key(mid)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// The entries within the bounds, as a range of entry numbers.
+    fn range(&self, lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> std::ops::Range<usize> {
+        let start = match lo {
+            Bound::Included(l) => self.partition_point(|k| k < l.as_slice()),
+            Bound::Excluded(l) => self.partition_point(|k| k <= l.as_slice()),
+            Bound::Unbounded => 0,
+        };
+        let end = match hi {
+            Bound::Included(h) => self.partition_point(|k| k <= h.as_slice()),
+            Bound::Excluded(h) => self.partition_point(|k| k < h.as_slice()),
+            Bound::Unbounded => self.len(),
+        };
+        start..end.max(start)
+    }
+
+    fn bytes(&self) -> usize {
+        self.data.len() + 4 * self.offsets.len() + 64
+    }
+}
+
+const CACHE_SHARDS: usize = 16;
+
+/// Verified blocks, shared by all runs of an engine, bounded in bytes.
+/// Eviction is first-in, first-out: simple, and enough while the hot set
+/// fits (SPEC §1.4: measure before building more).
+pub struct BlockCache {
+    shards: Vec<Mutex<CacheShard>>,
+    shard_bytes: usize,
+}
+
+#[derive(Default)]
+struct CacheShard {
+    map: HashMap<(u64, u64), Arc<Block>>,
+    order: VecDeque<(u64, u64)>,
+    bytes: usize,
+}
+
+impl BlockCache {
+    pub fn new(bytes: usize) -> Arc<BlockCache> {
+        Arc::new(BlockCache {
+            shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
+            shard_bytes: bytes / CACHE_SHARDS,
+        })
+    }
+
+    fn shard(&self, run: u64, off: u64) -> std::sync::MutexGuard<'_, CacheShard> {
+        let i = (run.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (off >> 12)) as usize % CACHE_SHARDS;
+        // A panic while holding the lock is fatal to the node (R-IMPL-3).
+        self.shards[i].lock().expect("cache lock poisoned")
+    }
+
+    fn get(&self, run: u64, off: u64) -> Option<Arc<Block>> {
+        self.shard(run, off).map.get(&(run, off)).cloned()
+    }
+
+    fn insert(&self, run: u64, off: u64, block: Arc<Block>) {
+        let size = block.bytes();
+        if size > self.shard_bytes {
+            return;
+        }
+        let mut s = self.shard(run, off);
+        if s.map.insert((run, off), block).is_some() {
+            return;
+        }
+        s.order.push_back((run, off));
+        s.bytes += size;
+        while s.bytes > self.shard_bytes {
+            let old = s.order.pop_front().expect("bytes > 0 means entries");
+            let b = s.map.remove(&old).expect("order and map agree");
+            s.bytes -= b.bytes();
+        }
+    }
+}
+
+/// A cursor over a run's entries within bounds, a block at a time. Entries
+/// are read in place: `key` and `value` borrow from the cached block.
 pub struct RunCursor<'a> {
     run: &'a Run,
     lo: Bound<Vec<u8>>,
@@ -285,7 +430,11 @@ pub struct RunCursor<'a> {
     reverse: bool,
     /// The next block to load, if any.
     next: Option<usize>,
-    buf: std::collections::VecDeque<Entry>,
+    /// The current block, the entries of it still to visit, and the entry
+    /// the cursor is on.
+    block: Option<Arc<Block>>,
+    rest: std::ops::Range<usize>,
+    pos: Option<usize>,
 }
 
 fn after_lo(k: &[u8], lo: &Bound<Vec<u8>>) -> bool {
@@ -305,6 +454,7 @@ fn before_hi(k: &[u8], hi: &Bound<Vec<u8>>) -> bool {
 }
 
 impl<'a> RunCursor<'a> {
+    /// A cursor before the first entry: call `advance` to reach it.
     pub fn new(run: &'a Run, lo: Bound<Vec<u8>>, hi: Bound<Vec<u8>>, reverse: bool) -> Self {
         let next = if run.index.is_empty() {
             None
@@ -325,43 +475,54 @@ impl<'a> RunCursor<'a> {
             hi,
             reverse,
             next,
-            buf: Default::default(),
+            block: None,
+            rest: 0..0,
+            pos: None,
         }
     }
 
-    pub fn next(&mut self) -> Result<Option<Entry>> {
+    /// The current entry's key; `None` once past the end.
+    pub fn key(&self) -> Option<&[u8]> {
+        Some(self.block.as_ref()?.key(self.pos?))
+    }
+
+    /// The current entry's value; `None` for a tombstone (or past the end).
+    pub fn value(&self) -> Option<&[u8]> {
+        self.block.as_ref()?.value(self.pos?)
+    }
+
+    /// Move to the next entry.
+    pub fn advance(&mut self) -> Result<()> {
         loop {
-            if let Some(e) = self.buf.pop_front() {
-                return Ok(Some(e));
+            let i = if self.reverse {
+                self.rest.next_back()
+            } else {
+                self.rest.next()
+            };
+            if i.is_some() {
+                self.pos = i;
+                return Ok(());
             }
+            self.pos = None;
+            self.block = None;
             let Some(b) = self.next else {
-                return Ok(None);
+                return Ok(());
             };
             // Stop once a whole block lies outside the bounds.
             let first = &self.run.index[b].0;
             if !self.reverse && !before_hi(first, &self.hi) {
                 self.next = None;
-                return Ok(None);
+                return Ok(());
             }
             self.next = if self.reverse {
-                b.checked_sub(1)
+                // Blocks before this one hold only smaller keys: stop below lo.
+                b.checked_sub(1).filter(|_| after_lo(first, &self.lo))
             } else {
                 Some(b + 1).filter(|n| *n < self.run.index.len())
             };
-            let mut entries: Vec<Entry> = self
-                .run
-                .read_block(b)?
-                .into_iter()
-                .filter(|(k, _)| after_lo(k, &self.lo) && before_hi(k, &self.hi))
-                .collect();
-            if self.reverse {
-                // Blocks before this one hold only smaller keys: stop below lo.
-                if !after_lo(first, &self.lo) {
-                    self.next = None;
-                }
-                entries.reverse();
-            }
-            self.buf.extend(entries);
+            let block = self.run.block(b)?;
+            self.rest = block.range(&self.lo, &self.hi);
+            self.block = Some(block);
         }
     }
 }
@@ -399,7 +560,7 @@ fn probes(h: u64, k: u8, m: u64) -> impl Iterator<Item = u64> {
 
 /// A stable 64-bit hash (FNV-1a, then a splitmix finalizer). Stored in
 /// files, so it must never change.
-fn hash(key: &[u8]) -> u64 {
+pub fn hash(key: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in key {
         h ^= b as u64;

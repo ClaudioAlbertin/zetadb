@@ -98,6 +98,7 @@ fn config(id: u64, seed: u64, engine: Engine) -> ReplicaConfig {
                 memtable_bytes: 8 << 10,
                 max_frozen: 2,
                 size_ratio: 3,
+                cache_bytes: 64 << 10,
             },
             ..DbOptions::default()
         },

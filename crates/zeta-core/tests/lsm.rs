@@ -38,6 +38,8 @@ fn options(rng: &mut SimRng) -> LsmOptions {
         memtable_bytes: rng.range(512, 16 << 10) as usize,
         max_frozen: rng.range(1, 4) as usize,
         size_ratio: rng.range(2, 5),
+        // From none at all to everything, through constant eviction.
+        cache_bytes: *rng.choose(&[0, 16 << 10, 256 << 10, 64 << 20]),
     }
 }
 
@@ -327,6 +329,7 @@ fn merges_bound_runs_and_drop_tombstones() {
         memtable_bytes: 1 << 10,
         max_frozen: 2,
         size_ratio: 4,
+        ..LsmOptions::default()
     };
     let lsm = Lsm::open(Arc::new(vfs.clone()), "s", opts).unwrap();
     for round in 0..200u64 {
@@ -364,6 +367,7 @@ fn bit_flips_are_detected() {
             memtable_bytes: 4 << 10,
             max_frozen: 1,
             size_ratio: 3,
+            ..LsmOptions::default()
         };
         let lsm = Lsm::open(Arc::new(vfs.clone()), "state", opts.clone()).unwrap();
         let mut model = Model::new();
@@ -434,6 +438,7 @@ fn concurrent_readers_see_whole_commits() {
         memtable_bytes: 2 << 10,
         max_frozen: 2,
         size_ratio: 2,
+        cache_bytes: 32 << 10,
     };
     let lsm = Arc::new(Lsm::open(Arc::new(vfs), "state", opts).unwrap());
     let stop = Arc::new(AtomicBool::new(false));

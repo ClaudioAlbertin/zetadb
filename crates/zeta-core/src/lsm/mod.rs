@@ -43,7 +43,7 @@ use crate::crc::crc32c;
 use crate::error::{Error, Result};
 use crate::vfs::Vfs;
 use memtable::{Entry, Memtable, Slot};
-use run::{Run, RunCursor, RunWriter};
+use run::{BlockCache, Run, RunCursor, RunWriter};
 
 #[derive(Clone, Debug)]
 pub struct LsmOptions {
@@ -54,6 +54,8 @@ pub struct LsmOptions {
     pub max_frozen: usize,
     /// Merge this many runs of similar size into one (at least 2).
     pub size_ratio: u64,
+    /// Bytes of verified blocks to keep in memory.
+    pub cache_bytes: usize,
 }
 
 impl Default for LsmOptions {
@@ -62,6 +64,7 @@ impl Default for LsmOptions {
             memtable_bytes: 64 << 20,
             max_frozen: 4,
             size_ratio: 4,
+            cache_bytes: 256 << 20,
         }
     }
 }
@@ -101,6 +104,7 @@ pub struct Lsm {
     merge: Mutex<()>,
     /// Serializes manifest updates. Holds the next file number.
     manifest: Mutex<ManifestState>,
+    cache: Arc<BlockCache>,
     /// Set when a manifest commit failed part way: what is durable may then
     /// differ from what is installed, so nothing more is made durable until
     /// the engine is reopened (which recovers from what is on disk).
@@ -152,6 +156,7 @@ impl Lsm {
             }
         }
         let (live, m) = found.unwrap_or((0, Manifest::default()));
+        let cache = BlockCache::new(opts.cache_bytes);
         let mut runs = Vec::new();
         for num in &m.runs {
             let name = run_name(prefix, *num);
@@ -160,7 +165,7 @@ impl Lsm {
                 return Err(Error::Corruption(format!("{name} is missing")));
             }
             let file = vfs.open(&name).map_err(se)?;
-            runs.push(Arc::new(Run::open(file, *num)?));
+            runs.push(Arc::new(Run::open(file, *num, cache.clone())?));
         }
         // Remove whatever the live manifest does not name: runs from
         // unfinished flushes or merges, and older manifests.
@@ -200,6 +205,7 @@ impl Lsm {
                 live,
             }),
             failed: Default::default(),
+            cache,
         };
         if live == 0 {
             // A new engine writes its (empty) manifest at once, so its
@@ -385,7 +391,7 @@ impl Lsm {
                 let (k, v) = e?;
                 w.add(&k, v.as_deref())?;
             }
-            w.finish()
+            w.finish(self.cache.clone())
         };
         match write() {
             Ok(run) => Ok(Arc::new(run)),
@@ -465,11 +471,11 @@ impl Lsm {
         let inputs: Vec<Arc<Run>> = v.runs[..=last].to_vec();
         let bottom = last == v.runs.len() - 1;
         let merged = {
-            let mut cursors: Vec<RunCursor> = inputs
+            let cursors: Vec<RunCursor> = inputs
                 .iter()
                 .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false))
                 .collect();
-            let it = Merge::new(&mut cursors, false)?;
+            let it = Merge::new(cursors, false)?.entries();
             // At the bottom no older version can hide behind a tombstone.
             self.write_run(it.filter(|e| !bottom || !matches!(e, Ok((_, None)))))?
         };
@@ -593,8 +599,9 @@ impl ReadView {
                 return Ok(s);
             }
         }
+        let h = run::hash(key);
         for r in &v.runs {
-            if let Some(s) = r.get(key)? {
+            if let Some(s) = r.get(key, h)? {
                 return Ok(s);
             }
         }
@@ -638,12 +645,12 @@ impl ReadView {
                 reverse,
             )));
         }
-        let merge = Merge::new(&mut sources, reverse)?;
-        for e in merge {
-            let (k, v) = e?;
-            if let Some(v) = v
-                && !f(&k, &v)?
-            {
+        let mut merge = Merge::new(sources, reverse)?;
+        while let Some(go) = merge.next_with(|k, v| match v {
+            Some(v) => f(k, v),
+            None => Ok(true),
+        })? {
+            if !go? {
                 break;
             }
         }
@@ -685,6 +692,7 @@ struct MemCursor<'a> {
     reverse: bool,
     buf: std::collections::VecDeque<Entry>,
     done: bool,
+    cur: Option<Entry>,
 }
 
 const MEM_CHUNK: usize = 64;
@@ -705,10 +713,11 @@ impl<'a> MemCursor<'a> {
             reverse,
             buf: Default::default(),
             done: false,
+            cur: None,
         }
     }
 
-    fn next(&mut self) -> Option<Entry> {
+    fn advance(&mut self) {
         if self.buf.is_empty() && !self.done {
             let chunk = self.mem.chunk(
                 self.lo.as_ref().map(|x| x.as_slice()),
@@ -729,7 +738,27 @@ impl<'a> MemCursor<'a> {
             }
             self.buf.extend(chunk);
         }
-        self.buf.pop_front()
+        self.cur = self.buf.pop_front();
+    }
+}
+
+/// A positioned cursor: `key` is `None` once it is past the end; `value`
+/// is `None` for a tombstone.
+trait Cursor {
+    fn key(&self) -> Option<&[u8]>;
+    fn value(&self) -> Option<&[u8]>;
+    fn advance(&mut self) -> Result<()>;
+}
+
+impl Cursor for RunCursor<'_> {
+    fn key(&self) -> Option<&[u8]> {
+        RunCursor::key(self)
+    }
+    fn value(&self) -> Option<&[u8]> {
+        RunCursor::value(self)
+    }
+    fn advance(&mut self) -> Result<()> {
+        RunCursor::advance(self)
     }
 }
 
@@ -738,58 +767,63 @@ enum Source<'a> {
     Run(RunCursor<'a>),
 }
 
-trait Cursor {
-    fn advance(&mut self) -> Result<Option<Entry>>;
-}
-
 impl Cursor for Source<'_> {
-    fn advance(&mut self) -> Result<Option<Entry>> {
+    fn key(&self) -> Option<&[u8]> {
         match self {
-            Source::Mem(m) => Ok(m.next()),
-            Source::Run(r) => r.next(),
+            Source::Mem(m) => m.cur.as_ref().map(|(k, _)| k.as_slice()),
+            Source::Run(r) => r.key(),
         }
     }
-}
-
-impl Cursor for RunCursor<'_> {
-    fn advance(&mut self) -> Result<Option<Entry>> {
-        self.next()
+    fn value(&self) -> Option<&[u8]> {
+        match self {
+            Source::Mem(m) => m.cur.as_ref().and_then(|(_, v)| v.as_deref()),
+            Source::Run(r) => r.value(),
+        }
+    }
+    fn advance(&mut self) -> Result<()> {
+        match self {
+            Source::Mem(m) => {
+                m.advance();
+                Ok(())
+            }
+            Source::Run(r) => r.advance(),
+        }
     }
 }
 
 /// Merges sorted sources; on equal keys the earliest source (the newest
-/// data) wins. Yields tombstones too.
-struct Merge<'s, C: Cursor> {
-    sources: &'s mut [C],
-    heads: Vec<Option<Entry>>,
+/// data) wins. Visits tombstones too.
+struct Merge<C: Cursor> {
+    sources: Vec<C>,
     reverse: bool,
+    /// The last key visited, reused to avoid an allocation per entry.
+    last: Vec<u8>,
 }
 
-impl<'s, C: Cursor> Merge<'s, C> {
-    fn new(sources: &'s mut [C], reverse: bool) -> Result<Self> {
-        let mut heads = Vec::with_capacity(sources.len());
-        for s in sources.iter_mut() {
-            heads.push(s.advance()?);
+impl<C: Cursor> Merge<C> {
+    fn new(mut sources: Vec<C>, reverse: bool) -> Result<Self> {
+        for s in &mut sources {
+            s.advance()?;
         }
         Ok(Merge {
             sources,
-            heads,
             reverse,
+            last: Vec::new(),
         })
     }
-}
 
-impl<C: Cursor> Iterator for Merge<'_, C> {
-    type Item = Result<Entry>;
-
-    fn next(&mut self) -> Option<Result<Entry>> {
+    /// Visit the next entry with `f(key, value or None for a tombstone)`.
+    /// Returns `None` once all sources are exhausted.
+    fn next_with<R>(&mut self, f: impl FnOnce(&[u8], Option<&[u8]>) -> R) -> Result<Option<R>> {
         let mut best: Option<usize> = None;
-        for (i, h) in self.heads.iter().enumerate() {
-            let Some((k, _)) = h else { continue };
+        for i in 0..self.sources.len() {
+            let Some(k) = self.sources[i].key() else {
+                continue;
+            };
             let better = match best {
                 None => true,
                 Some(b) => {
-                    let bk = &self.heads[b].as_ref().expect("best has a head").0;
+                    let bk = self.sources[b].key().expect("best is positioned");
                     if self.reverse { k > bk } else { k < bk }
                 }
             };
@@ -797,19 +831,29 @@ impl<C: Cursor> Iterator for Merge<'_, C> {
                 best = Some(i);
             }
         }
-        let b = best?;
-        let winner = self.heads[b].take().expect("best has a head");
+        let Some(b) = best else {
+            return Ok(None);
+        };
+        let winner = &self.sources[b];
+        let key = winner.key().expect("best is positioned");
+        let out = f(key, winner.value());
+        self.last.clear();
+        self.last.extend_from_slice(key);
         // Advance every source positioned at the same key.
-        for i in 0..self.heads.len() {
-            let same = i == b || self.heads[i].as_ref().is_some_and(|(k, _)| *k == winner.0);
-            if same {
-                match self.sources[i].advance() {
-                    Ok(h) => self.heads[i] = h,
-                    Err(e) => return Some(Err(e)),
-                }
+        for s in &mut self.sources {
+            if s.key() == Some(self.last.as_slice()) {
+                s.advance()?;
             }
         }
-        Some(Ok(winner))
+        Ok(Some(out))
+    }
+
+    /// The remaining entries, copied out (for writing runs).
+    fn entries(mut self) -> impl Iterator<Item = Result<Entry>> {
+        std::iter::from_fn(move || {
+            self.next_with(|k, v| (k.to_vec(), v.map(<[u8]>::to_vec)))
+                .transpose()
+        })
     }
 }
 
