@@ -7,9 +7,64 @@ Zeta should and should not take. The rules are in
 [CLAUDE.md](../CLAUDE.md) ("Keep research").
 
 Notes inform decisions; [SPEC.md](../SPEC.md) and
-[EVOLUTION.md](../EVOLUTION.md) record the decisions themselves.
+[EVOLUTION.md](../EVOLUTION.md) record the decisions themselves. Many notes
+from December 2026 rest partly on summaries of pages and papers; check a
+figure against its source before it goes into the spec.
 
-| Note | Subject | Last updated |
+## Storage engines
+
+| Note | Subject | Updated |
+|---|---|---|
+| [rocksdb.md](rocksdb.md) | RocksDB as a whole: write and read paths, SST format, compaction, flow control, recovery | 2026-12-17 |
+| [pebble.md](pebble.md) | Pebble (CockroachDB): L0 sublevels, flush splitting, compaction pacing | 2026-12-17 |
+| [speedb.md](speedb.md) | Speedb, the RocksDB fork, and what its changes measured | 2026-12-17 |
+| [scylladb-cassandra-storage.md](scylladb-cassandra-storage.md) | ScyllaDB and Cassandra storage: compaction strategies, I/O scheduler, SSTable formats | 2026-12-17 |
+| [lmdb-mdbx.md](lmdb-mdbx.md) | LMDB and libmdbx: copy-on-write B+tree with mmap | 2026-12-17 |
+| [bbolt.md](bbolt.md) | bbolt (etcd's engine) and what etcd learned from it | 2026-12-17 |
+| [redb.md](redb.md) | redb, the Rust B-tree Zeta used before its own engine | 2026-12-17 |
+| [sanakirja.md](sanakirja.md) | Sanakirja (Pijul's Rust B-tree), briefly | 2026-12-17 |
+| [leanstore-umbra.md](leanstore-umbra.md) | LeanStore, Umbra and vmcache: buffer-managed B-trees for NVMe | 2026-12-17 |
+| [wiredtiger.md](wiredtiger.md) | WiredTiger (MongoDB): B-tree, checkpoints, eviction | 2026-12-17 |
+| [innodb.md](innodb.md) | InnoDB: the classic clustered B+tree with redo and undo | 2026-12-17 |
+| [splinterdb.md](splinterdb.md) | SplinterDB: size-tiered B-epsilon tree | 2026-12-17 |
+| [b-epsilon-trees.md](b-epsilon-trees.md) | B-epsilon trees in practice: TokuDB, PerconaFT, BetrFS | 2026-12-17 |
+| [pebblesdb.md](pebblesdb.md) | PebblesDB: fragmented LSM with guards | 2026-12-17 |
+| [tidehunter.md](tidehunter.md) | Tidehunter, Sui's replacement for RocksDB | 2026-12-17 |
+| [faster-tsavorite.md](faster-tsavorite.md) | FASTER and Tsavorite (Garnet): HybridLog hash store | 2026-12-17 |
+| [bf-tree.md](bf-tree.md) | Bf-Tree: B-tree with mini-pages (Microsoft, 2024) | 2026-12-17 |
+| [bw-tree.md](bw-tree.md) | Bw-Tree and LLAMA: latch-free B-tree, and its critiques | 2026-12-17 |
+| [aerospike.md](aerospike.md) | Aerospike: index in memory, data on raw SSD | 2026-12-17 |
+| [lsm-research-2015-2026.md](lsm-research-2015-2026.md) | LSM research on tail latency, stalls and tuning: Monkey, SILK, vLSM and more | 2026-12-17 |
+
+## Consensus and replication
+
+| Note | Subject | Updated |
+|---|---|---|
+| [raft-rs.md](raft-rs.md) | raft-rs, the Raft library Zeta uses | 2026-12-17 |
+| [openraft.md](openraft.md) | openraft, the main Rust alternative | 2026-12-17 |
+| [raft-implementations.md](raft-implementations.md) | etcd/raft, hashicorp/raft, Dragonboat, Ratis, NuRaft, Redpanda's and CockroachDB's Raft | 2026-12-17 |
+| [building-our-own-consensus.md](building-our-own-consensus.md) | What writing our own replication would take, and gain | 2026-12-17 |
+| [consensus-paxos-family.md](consensus-paxos-family.md) | Multi-Paxos, Flexible Paxos, Mencius, Compartmentalized Paxos, VSR | 2026-12-17 |
+| [consensus-leaderless.md](consensus-leaderless.md) | EPaxos, Atlas, Tempo, Accord, Fast Paxos, CURP, Gryff | 2026-12-17 |
+| [chain-replication.md](chain-replication.md) | Chain replication, CRAQ, Hermes, primary-backup | 2026-12-17 |
+| [deterministic-databases.md](deterministic-databases.md) | Calvin, SLOG, Detock | 2026-12-17 |
+| [quorums-and-clocks.md](quorums-and-clocks.md) | Aurora quorums, erasure-coded Raft, witnesses, leases and clocks | 2026-12-17 |
+
+## Databases and logs
+
+| Note | Subject | Updated |
 |---|---|---|
 | [tikv.md](tikv.md) | TiKV: Raftstore, Raft Engine, multi-Raft, PD, reads, flow control | 2026-12-16 |
-| [rocksdb.md](rocksdb.md) | RocksDB: write and read paths, SST format, compaction, flow control, recovery, how others use it | 2026-12-17 |
+| [foundationdb.md](foundationdb.md) | FoundationDB: unbundled transactions, simulation testing, Ratekeeper | 2026-12-17 |
+| [cockroachdb.md](cockroachdb.md) | CockroachDB's KV layer: leases, parallel commits, admission control | 2026-12-17 |
+| [olric.md](olric.md) | Olric, a distributed in-memory key-value store | stage 2 |
+| [tigerbeetle.md](tigerbeetle.md) | TigerBeetle: VSR, storage-fault tolerance, the ledger data model | 2026-12-17 |
+| [ledgers-on-databases.md](ledgers-on-databases.md) | Ledgers built on general-purpose databases: hot accounts, idempotency | 2026-12-17 |
+| [neon.md](neon.md) | Neon: Postgres with the WAL and the pages stored apart | 2026-12-17 |
+| [kafka.md](kafka.md) | Kafka: log segments, ISR, KRaft, idempotent producers | 2026-12-17 |
+| [redpanda.md](redpanda.md) | Redpanda: thread per core, Raft per partition, fsync per batch | 2026-12-17 |
+| [pulsar-bookkeeper.md](pulsar-bookkeeper.md) | Pulsar and BookKeeper | 2026-12-17 |
+| [object-storage-logs.md](object-storage-logs.md) | WarpStream and AutoMQ: logs on object storage | 2026-12-17 |
+| [duckdb.md](duckdb.md) | DuckDB: columnar storage and vectorised execution | 2026-12-17 |
+| [sqlite.md](sqlite.md) | SQLite, its testing, and its replicated variants | 2026-12-17 |
+| [redis-family.md](redis-family.md) | Redis, Valkey, Dragonfly and KeyDB | 2026-12-17 |
