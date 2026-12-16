@@ -155,6 +155,9 @@ pub struct Replica {
     /// messages that must wait for them (E-0048).
     unpersisted: VecDeque<Unpersisted>,
     applied_ahead: u64,
+    /// The last index the durable log holds as the log holds it now, by
+    /// our own count: see [`Replica::persisted`].
+    written: u64,
     db: Arc<Db>,
     rng: SimRng,
     tuning: Tuning,
@@ -231,8 +234,9 @@ impl Replica {
         }
         let snap_db = db.clone();
         log.set_snapshotter(Arc::new(move || snap_db.export_snapshot().map_err(io_err)));
-        // Invariants: the log is fsynced before entries are applied, and it
-        // is compacted only behind a checkpoint.
+        // Invariants: the state machine becomes durable only up to what the
+        // log holds durably, and the log is compacted only behind a
+        // checkpoint.
         assert!(
             applied >= log.snap_index() && applied <= log.last(),
             "applied index {applied} outside the log ({}..={})",
@@ -260,14 +264,16 @@ impl Replica {
             max_uncommitted_size: 256 << 20,
             ..Config::default()
         };
-        // Everything recovered is durable.
-        db.limit_freezes_to(log.last());
+        // Everything recovered is durable (replay synced it).
+        let written = log.last();
+        db.limit_freezes_to(written);
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let node = RawNode::new(&raft_cfg, log, &logger).map_err(io_err)?;
         let mut r = Replica {
             node,
             unpersisted: VecDeque::new(),
             applied_ahead: 0,
+            written,
             db,
             rng: SimRng::new(cfg.seed ^ cfg.id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             tuning: cfg.tuning,
@@ -560,6 +566,9 @@ impl Replica {
                     .import_snapshot(s.get_data(), index, term)
                     .map_err(io_err)?;
                 self.node.mut_store().apply_snapshot(index, term)?;
+                // The log now durably holds nothing past the snapshot.
+                self.truncate_written(index);
+                self.written = index;
                 // Anything waiting on an index the snapshot covers may or
                 // may not be in it: its outcome is unknown.
                 let covered: Vec<u64> = self.pending.range(..=index).map(|(i, _)| *i).collect();
@@ -590,6 +599,13 @@ impl Replica {
                 }
             }
             let committed = rd.take_committed_entries();
+            if let Some(first) = rd.entries().first()
+                && first.index <= self.node.store().last()
+            {
+                // A conflicting suffix is replaced: what is or will be
+                // durable from here on is no longer this log's.
+                self.truncate_written(first.index - 1);
+            }
             let log = self.node.mut_store();
             log.append(rd.entries())?;
             if let Some(hs) = rd.hs() {
@@ -603,13 +619,25 @@ impl Replica {
                 // as this ready is advanced, so it must be durable by then.
                 log.writer().wait_all()?;
             }
+            let last = log.last();
             let messages = rd.take_persisted_messages();
             self.note_snapshots(&messages);
-            self.unpersisted.push_back(Unpersisted {
-                ready: rd.number(),
-                job,
-                messages,
-            });
+            match self.unpersisted.back_mut() {
+                // A ready that wrote nothing new waits for the same job as
+                // the one before it: one entry per job keeps this queue as
+                // bounded as the writer's.
+                Some(u) if u.job == job => {
+                    u.ready = rd.number();
+                    u.last = last;
+                    u.messages.extend(messages);
+                }
+                _ => self.unpersisted.push_back(Unpersisted {
+                    ready: rd.number(),
+                    job,
+                    last,
+                    messages,
+                }),
+            }
             self.apply(committed)?;
             self.node.advance_append_async(rd);
             // Writes that completed already (all of them, with an inline
@@ -681,6 +709,7 @@ impl Replica {
         while self.unpersisted.front().is_some_and(|u| u.job <= done) {
             let u = self.unpersisted.pop_front().expect("checked above");
             ready = Some(u.ready);
+            self.written = self.written.max(u.last);
             self.out.messages.extend(u.messages);
         }
         if let Some(n) = ready {
@@ -689,13 +718,25 @@ impl Replica {
         Ok(())
     }
 
+    /// Entries after `index` are being replaced: neither what is durable
+    /// nor what is being written holds this log's entries there any more.
+    fn truncate_written(&mut self, index: u64) {
+        self.written = self.written.min(index);
+        for u in &mut self.unpersisted {
+            u.last = u.last.min(index);
+        }
+    }
+
     /// The last index up to which this node's durable log holds the
-    /// entries the log holds now. raft-rs tracks it: it rises as writes
-    /// complete (checking terms) and falls when a conflicting suffix is
-    /// replaced. The state machine may become durable only up to here, or
-    /// recovery would find it ahead of the log.
+    /// entries the log holds now. The state machine may become durable only
+    /// up to here, or recovery would find it ahead of the log. raft-rs
+    /// tracks the same index (rising as writes complete, checking terms,
+    /// falling when a conflicting suffix is replaced), but its term check
+    /// cannot tell an old write of the same entries' indexes and term from
+    /// a newer one in groups of five or more; our own count, kept per write,
+    /// can. Each guards the other.
     fn persisted(&self) -> u64 {
-        self.node.raft.raft_log.persisted
+        self.node.raft.raft_log.persisted.min(self.written)
     }
 
     /// Apply every committed entry, whether or not this node's own copy is
@@ -857,6 +898,9 @@ impl Replica {
 struct Unpersisted {
     ready: u64,
     job: u64,
+    /// The log's last index once the job is durable (lowered if a
+    /// conflicting suffix replaces part of it meanwhile).
+    last: u64,
     messages: Vec<Message>,
 }
 
