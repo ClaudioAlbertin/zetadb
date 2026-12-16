@@ -1665,3 +1665,65 @@ is open to further ideas from it. In their terms:
 
 Each piece still lands as its own change, with tests, and the gated ones
 (formats, consensus, dependencies) in their own commits.
+
+## E-0062 · 2026-12-16 · Dead end · Narrow level-0 compactions
+
+Affects: ARCHITECTURE §3.5 (unchanged); storage proposal A2.
+
+**Tried.** Every level-0 compaction rewrote 280-380 MB on the server
+benchmark, essentially the whole data set, because each level-0 run
+spans all keys and so overlaps all of level 1. Following Pebble, flushes
+were cut at level 1's run boundaries, and a level-0 compaction took one
+slice: from the oldest run, the level-0 runs overlapping it and the
+level-1 runs below, widened until nothing else overlapped. Level 0 was
+due by depth (runs covering one key), with a run-count backstop so that
+keys written in order could not pile up. The model-based tests passed,
+and caught each of three deliberate mistakes (compacting all of level 0,
+not widening the slice, not splitting flushes).
+
+**Measured** (`bench-engines.sh`, 1 M keys of 1 KiB, old and new back to
+back):
+
+| | before | narrow |
+|---|---|---|
+| load | 474 k | 426 k |
+| overwrite | 349 k | 356 k |
+| scan 100 | 12.6 k | 11.7 k |
+| written to disk, in all | 2.4x | 3.1x |
+| on disk after settling | 1027 MiB | 1167 MiB |
+| worst write | 56 / 65 ms | 33 / 79 ms |
+
+**Why it was dropped.** It wrote 29% more, used more space and loaded
+10% slower, for no gain in worst-case latency. Slices reach the depth
+trigger at different times and the backstop compacts shallow ones, so a
+level-1 run is rewritten for less new data **[analysis]**. Narrow steps
+only matter if large compactions cause the stalls, and E-0063 shows the
+benchmark's remaining stalls do not come from them. Revisit with paced
+compaction (A7), which bounds work per step by design, or if a
+larger-than-memory benchmark (A8) shows long level-0 compactions hurting.
+
+## E-0063 · 2026-12-16 · Discovery · The benchmark's worst latencies are the host disk's
+
+Affects: BENCHMARKS, `scripts/bench-stage2.sh`; follows E-0049.
+
+Worst-case latencies of 0.3-0.9 s remained on the server benchmark after
+leveled compaction, and a Postgres primary with two synchronous standbys
+on the same host showed the same (0.6-0.9 s). Throwaway instrumentation
+timed every slow request, log fsync, flush, compaction and backpressure
+wait against the wall clock:
+- Every slow request lined up with one slow fsync of the Raft log.
+- On three nodes, the log fsyncs of all three nodes, in three separate
+  containers, stalled for 610-660 ms and ended within the same few
+  milliseconds, once with no node flushing or compacting at the time.
+- On one node, one such stall (879 ms) came during a 312 MB level-0
+  compaction, and another (322 ms) during no background work at all.
+- CPU throttling was negligible: at most 16 throttled periods per node,
+  0.14 s in all.
+
+So the remaining maxima on this benchmark come from the host's storage
+(the virtual machine's disk, flushed to macOS), which every container
+shares; they are not Zeta's, and they hit Postgres alike. On separate
+machines a stall on one node's disk would not even delay a commit,
+since any two of three copies make it durable. The benchmark cannot
+measure Zeta's own worst case below this floor; that needs separate
+machines with their own disks.
