@@ -3,8 +3,11 @@ name: CI
 # Quick tier (SPEC §10.1): runs scripts/test-quick.sh, the same script
 # developers run locally, so CI and local runs cannot drift apart.
 
+# Runs on pull requests and on pushes to main. Not on every branch push, which
+# would run everything twice for a branch that has a pull request.
 on:
   push:
+    branches: [main]
   pull_request:
 
 concurrency:
