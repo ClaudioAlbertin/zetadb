@@ -1,7 +1,6 @@
-//! The provisional storage engine: one ordered byte table in redb.
+//! The B-tree engine: one ordered byte table in redb.
 //!
-//! All redb usage is confined to this module, so the engine can be replaced
-//! (SPEC Q-5) without touching the data model code.
+//! All redb usage is confined to this module (SPEC Q-5).
 
 use std::ops::Bound;
 use std::path::Path;
@@ -18,28 +17,16 @@ fn se(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
 }
 
-#[derive(Clone, Debug)]
-pub struct StoreOptions {
-    pub cache_bytes: usize,
-    /// redb's quick-repair: saves allocator state on every commit so that
-    /// recovery after a crash does not walk the whole database. Costs commit
-    /// latency; keeps recovery time bounded (see EVOLUTION).
-    pub quick_repair: bool,
-    /// Make every commit durable (fsync). When false, commits are atomic and
-    /// visible but not durable until the next [`Store::checkpoint`]; a crash
-    /// rolls back to the last durable commit. Replicated nodes use this: the
-    /// Raft log is the write-ahead log (E-0034).
-    pub sync_commits: bool,
-}
+use super::StoreOptions;
 
-pub struct Store {
+pub struct BTree {
     db: Database,
     quick_repair: bool,
     sync_commits: bool,
 }
 
-impl Store {
-    pub fn open_file(path: &Path, opts: &StoreOptions) -> Result<Store> {
+impl BTree {
+    pub fn open_file(path: &Path, opts: &StoreOptions) -> Result<BTree> {
         let db = Database::builder()
             .set_cache_size(opts.cache_bytes)
             .create(path)
@@ -47,7 +34,7 @@ impl Store {
         Self::init(db, opts)
     }
 
-    pub fn open_backend(backend: impl StorageBackend, opts: &StoreOptions) -> Result<Store> {
+    pub fn open_backend(backend: impl StorageBackend, opts: &StoreOptions) -> Result<BTree> {
         let db = Database::builder()
             .set_cache_size(opts.cache_bytes)
             .create_with_backend(backend)
@@ -55,8 +42,8 @@ impl Store {
         Self::init(db, opts)
     }
 
-    fn init(db: Database, opts: &StoreOptions) -> Result<Store> {
-        let store = Store {
+    fn init(db: Database, opts: &StoreOptions) -> Result<BTree> {
+        let store = BTree {
             db,
             quick_repair: opts.quick_repair,
             sync_commits: opts.sync_commits,
@@ -73,19 +60,22 @@ impl Store {
 
     /// Run `f` in one atomic write transaction, durable if `sync_commits`.
     /// If `f` fails the transaction is rolled back.
-    pub fn write<T>(&self, f: impl FnOnce(&mut WriteView<'_>) -> Result<T>) -> Result<T> {
+    pub fn write<T>(&self, f: impl FnOnce(&mut super::WriteView<'_>) -> Result<T>) -> Result<T> {
         self.write_with(self.sync_commits, f)
     }
 
     /// Replace the whole table with what `f` inserts, durably.
-    pub fn replace_all(&self, f: impl FnOnce(&mut WriteView<'_>) -> Result<()>) -> Result<()> {
+    pub fn replace_all(
+        &self,
+        f: impl FnOnce(&mut super::WriteView<'_>) -> Result<()>,
+    ) -> Result<()> {
         let mut tx = self.db.begin_write().map_err(se)?;
         tx.set_durability(Durability::Immediate).map_err(se)?;
         tx.set_quick_repair(self.quick_repair);
         tx.delete_table(KV).map_err(se)?;
         {
             let table = tx.open_table(KV).map_err(se)?;
-            let mut view = WriteView { table };
+            let mut view = super::WriteView::BTree(WriteView { table });
             f(&mut view)?;
         }
         tx.commit().map_err(se)?;
@@ -100,7 +90,7 @@ impl Store {
     fn write_with<T>(
         &self,
         durable: bool,
-        f: impl FnOnce(&mut WriteView<'_>) -> Result<T>,
+        f: impl FnOnce(&mut super::WriteView<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut tx = self.db.begin_write().map_err(se)?;
         if durable {
@@ -111,7 +101,7 @@ impl Store {
         }
         let out = {
             let table = tx.open_table(KV).map_err(se)?;
-            let mut view = WriteView { table };
+            let mut view = super::WriteView::BTree(WriteView { table });
             f(&mut view)?
         };
         tx.commit().map_err(se)?;

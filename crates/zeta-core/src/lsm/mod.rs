@@ -1,0 +1,753 @@
+//! Zeta's own storage engine for the replicated state machine: a small
+//! log-structured merge tree **without a write-ahead log** (E-0042).
+//!
+//! The Raft log is already the node's durable record of every write
+//! (E-0034), so the state machine needs no log of its own. It only needs to
+//! make its state durable from time to time without ever blocking apply,
+//! which is what redb could not do (E-0037).
+//!
+//! ```text
+//!   write ──► active memtable ──freeze──► frozen memtables ──flush──► runs
+//!              (in memory)                (in memory)          (files, newest first)
+//!                                                                  │
+//!                                       merge the two newest ◄─────┘
+//! ```
+//!
+//! - **Writes** go to the active memtable, tagged with a commit sequence
+//!   number, so readers see exactly the commits in their snapshot.
+//! - The caller **freezes** the memtable with a tag (the Raft index it
+//!   reflects) when it grows past a size, or on request.
+//! - **Background work** ([`Lsm::background_work`]) flushes frozen
+//!   memtables to immutable sorted runs and merges runs. It runs on the
+//!   caller's thread: the server gives it a thread of its own, the
+//!   simulator runs it at chosen moments. The engine itself spawns nothing
+//!   and does all I/O through the [`Vfs`] (R-EXEC-3).
+//! - The **manifest** names the live runs and the tag of the newest flushed
+//!   memtable: the *durable tag*. After a crash the engine holds exactly the
+//!   state as of that tag, and Raft replays the rest.
+//! - **Backpressure:** if frozen memtables pile up beyond a limit, the
+//!   writer flushes one itself. That only happens when background work falls
+//!   behind.
+
+mod memtable;
+mod run;
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use redb::StorageBackend;
+
+use crate::crc::crc32c;
+use crate::error::{Error, Result};
+use crate::vfs::Vfs;
+use memtable::{Entry, Memtable, Slot};
+use run::{Run, RunCursor, RunWriter};
+
+#[derive(Clone, Debug)]
+pub struct LsmOptions {
+    /// Freeze the active memtable once it holds this much.
+    pub memtable_bytes: usize,
+    /// Most frozen memtables waiting for a flush before the writer flushes
+    /// one itself.
+    pub max_frozen: usize,
+    /// Merge runs so that each is at least this many times larger than the
+    /// next newer one.
+    pub size_ratio: u64,
+}
+
+impl Default for LsmOptions {
+    fn default() -> Self {
+        LsmOptions {
+            memtable_bytes: 64 << 20,
+            max_frozen: 4,
+            size_ratio: 4,
+        }
+    }
+}
+
+/// Above this many runs, merging takes priority over flushing. Size-tiered
+/// merging keeps the count logarithmic in the data size, so this is reached
+/// only when flushes outpace merges.
+const MAX_RUNS: usize = 12;
+
+fn se(e: impl std::fmt::Display) -> Error {
+    Error::Storage(e.to_string())
+}
+
+/// Everything a reader needs, as of one moment.
+struct Version {
+    mem: Arc<Memtable>,
+    /// Frozen memtables with their tags, newest first.
+    frozen: Vec<(Arc<Memtable>, u64)>,
+    /// Runs, newest first.
+    runs: Vec<Arc<Run>>,
+    durable_tag: u64,
+}
+
+pub struct Lsm {
+    vfs: Arc<dyn Vfs>,
+    prefix: String,
+    opts: LsmOptions,
+    current: RwLock<Arc<Version>>,
+    /// The last committed sequence number.
+    seq: AtomicU64,
+    /// Serializes writers (one writer at a time).
+    write: Mutex<()>,
+    /// Serializes flushes, and merges, so each runs alone.
+    flush: Mutex<()>,
+    merge: Mutex<()>,
+    /// Serializes manifest updates. Holds the next file number.
+    manifest: Mutex<ManifestState>,
+}
+
+struct ManifestState {
+    next_file: u64,
+    /// Number of the live manifest file.
+    live: u64,
+}
+
+impl Lsm {
+    /// Open the engine whose files in `vfs` start with `prefix`, recovering
+    /// the state as of the last manifest.
+    pub fn open(vfs: Arc<dyn Vfs>, prefix: &str, opts: LsmOptions) -> Result<Lsm> {
+        let names = vfs.list().map_err(se)?;
+        let mprefix = format!("{prefix}-MANIFEST-");
+        let mut manifests: Vec<(u64, String)> = names
+            .iter()
+            .filter_map(|n| {
+                let num = u64::from_str_radix(n.strip_prefix(&mprefix)?, 16).ok()?;
+                Some((num, n.clone()))
+            })
+            .collect();
+        manifests.sort();
+        let mut found = None;
+        for (num, name) in manifests.iter().rev() {
+            if let Some(m) = Manifest::read(&*vfs, name)? {
+                found = Some((*num, m));
+                break;
+            }
+        }
+        let (live, m) = found.unwrap_or((0, Manifest::default()));
+        let mut runs = Vec::new();
+        for num in &m.runs {
+            let file = vfs.open(&run_name(prefix, *num)).map_err(se)?;
+            runs.push(Arc::new(Run::open(file, *num)?));
+        }
+        // Remove whatever the live manifest does not name: runs from
+        // unfinished flushes or merges, and older manifests.
+        let rprefix = format!("{prefix}-");
+        for n in &names {
+            let Some(rest) = n.strip_prefix(&rprefix) else {
+                continue;
+            };
+            let keep = if let Some(num) = rest.strip_prefix("MANIFEST-") {
+                u64::from_str_radix(num, 16).ok() == Some(live) && live > 0
+            } else if let Some(num) = rest.strip_suffix(".run") {
+                u64::from_str_radix(num, 16).is_ok_and(|x| m.runs.contains(&x))
+            } else {
+                true
+            };
+            if !keep {
+                vfs.remove(n).map_err(se)?;
+            }
+        }
+        vfs.sync_dir().map_err(se)?;
+        Ok(Lsm {
+            vfs,
+            prefix: prefix.to_string(),
+            opts,
+            current: RwLock::new(Arc::new(Version {
+                mem: Arc::new(Memtable::new()),
+                frozen: Vec::new(),
+                runs,
+                durable_tag: m.durable_tag,
+            })),
+            seq: AtomicU64::new(1),
+            write: Mutex::new(()),
+            flush: Mutex::new(()),
+            merge: Mutex::new(()),
+            manifest: Mutex::new(ManifestState {
+                next_file: m.next_file.max(1),
+                live,
+            }),
+        })
+    }
+
+    fn version(&self) -> Arc<Version> {
+        // Invariant: no code panics while holding this lock.
+        self.current.read().expect("version lock poisoned").clone()
+    }
+
+    fn update(&self, f: impl FnOnce(&Version) -> Version) {
+        let mut cur = self.current.write().expect("version lock poisoned");
+        *cur = Arc::new(f(&cur));
+    }
+
+    /// A consistent snapshot of the latest committed state.
+    pub fn read(&self) -> ReadView {
+        // The version first, then the sequence number: everything the
+        // version holds in runs and frozen memtables was committed before.
+        let version = self.version();
+        let seq = self.seq.load(Ordering::Acquire);
+        ReadView { version, seq }
+    }
+
+    /// Run `f` as one atomic commit. If `f` fails, nothing is written.
+    pub fn write<T>(&self, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
+        let _w = self.write.lock().expect("write lock poisoned");
+        let mut view = WriteView {
+            base: self.read(),
+            writes: BTreeMap::new(),
+        };
+        let out = f(&mut view)?;
+        if !view.writes.is_empty() {
+            let seq = self.seq.load(Ordering::Acquire) + 1;
+            view.base.version.mem.apply(seq, view.writes);
+            self.seq.store(seq, Ordering::Release);
+        }
+        Ok(out)
+    }
+
+    /// Memory held by the active memtable.
+    pub fn active_bytes(&self) -> usize {
+        self.version().mem.bytes()
+    }
+
+    pub fn memtable_bytes(&self) -> usize {
+        self.opts.memtable_bytes
+    }
+
+    /// Freeze the active memtable as the state at `tag`, to be flushed by
+    /// background work. Call between writes, never during one. Flushes one
+    /// itself if too many are waiting.
+    pub fn freeze(&self, tag: u64) -> Result<()> {
+        {
+            let _w = self.write.lock().expect("write lock poisoned");
+            if self.version().mem.is_empty() {
+                return Ok(());
+            }
+            self.update(|v| {
+                let mut frozen = vec![(v.mem.clone(), tag)];
+                frozen.extend(v.frozen.iter().cloned());
+                Version {
+                    mem: Arc::new(Memtable::new()),
+                    frozen,
+                    runs: v.runs.clone(),
+                    durable_tag: v.durable_tag,
+                }
+            });
+        }
+        while self.version().frozen.len() > self.opts.max_frozen {
+            self.background_work()?;
+        }
+        Ok(())
+    }
+
+    /// The tag of the newest state that survives a crash.
+    pub fn durable_tag(&self) -> u64 {
+        self.version().durable_tag
+    }
+
+    /// Do one unit of background work: flush the oldest frozen memtable,
+    /// or else merge runs; merge first if runs have piled up. Returns
+    /// whether there was anything to do.
+    pub fn background_work(&self) -> Result<bool> {
+        if self.version().runs.len() >= MAX_RUNS && self.merge_one()? {
+            return Ok(true);
+        }
+        if self.flush_one()? {
+            return Ok(true);
+        }
+        self.merge_one()
+    }
+
+    fn new_file(&self) -> u64 {
+        let mut m = self.manifest.lock().expect("manifest lock poisoned");
+        let n = m.next_file;
+        m.next_file += 1;
+        n
+    }
+
+    /// Apply `install` to the version: first write a manifest for the
+    /// result and make it durable, then install it. Commits are serialized,
+    /// and only they change runs and the durable tag, so the manifest
+    /// matches what is installed even if a writer freezes meanwhile.
+    fn commit(&self, install: impl Fn(&Version) -> Version) -> Result<()> {
+        let mut ms = self.manifest.lock().expect("manifest lock poisoned");
+        let preview = install(&self.version());
+        let m = Manifest {
+            durable_tag: preview.durable_tag,
+            next_file: ms.next_file,
+            runs: preview.runs.iter().map(|r| r.num).collect(),
+        };
+        let num = ms.live + 1;
+        let name = format!("{}-MANIFEST-{num:016x}", self.prefix);
+        m.write(&*self.vfs, &name)?;
+        // The new manifest (and every run it names) is durable before
+        // anything older is removed.
+        self.vfs.sync_dir().map_err(se)?;
+        if ms.live > 0 {
+            let old = format!("{}-MANIFEST-{:016x}", self.prefix, ms.live);
+            self.vfs.remove(&old).map_err(se)?;
+        }
+        ms.live = num;
+        self.update(install);
+        Ok(())
+    }
+
+    fn write_run(&self, entries: impl Iterator<Item = Result<Entry>>) -> Result<Arc<Run>> {
+        let num = self.new_file();
+        let file = self.vfs.open(&run_name(&self.prefix, num)).map_err(se)?;
+        let mut w = RunWriter::new(file, num)?;
+        for e in entries {
+            let (k, v) = e?;
+            w.add(&k, v.as_deref())?;
+        }
+        Ok(Arc::new(w.finish()?))
+    }
+
+    /// Flush the oldest frozen memtable. Returns false if there was none.
+    fn flush_one(&self) -> Result<bool> {
+        let _f = self.flush.lock().expect("flush lock poisoned");
+        let Some((mem, tag)) = self.version().frozen.last().cloned() else {
+            return Ok(false);
+        };
+        // A newer run cannot exist below an older one, and nothing older is
+        // left in memory: no tombstone can be dropped here.
+        let run = self.write_run(mem.latest().into_iter().map(Ok))?;
+        self.commit(|v| Version {
+            mem: v.mem.clone(),
+            frozen: v
+                .frozen
+                .iter()
+                .filter(|(m, _)| !Arc::ptr_eq(m, &mem))
+                .cloned()
+                .collect(),
+            runs: {
+                let mut r = vec![run.clone()];
+                r.extend(v.runs.iter().cloned());
+                r
+            },
+            durable_tag: tag,
+        })?;
+        Ok(true)
+    }
+
+    /// Merge the two newest runs if the newer one has grown too large
+    /// relative to the older. Returns false if nothing needed merging.
+    fn merge_one(&self) -> Result<bool> {
+        let _m = self.merge.lock().expect("merge lock poisoned");
+        let v = self.version();
+        // Runs are newest first; merge at the first place where a run is not
+        // much larger than the newer runs above it.
+        let mut pick = None;
+        let mut newer = 0u64;
+        for i in 0..v.runs.len().saturating_sub(1) {
+            newer += v.runs[i].size;
+            if v.runs[i + 1].size < newer * self.opts.size_ratio {
+                pick = Some(i + 1);
+                break;
+            }
+        }
+        let Some(last) = pick else {
+            return Ok(false);
+        };
+        let inputs: Vec<Arc<Run>> = v.runs[..=last].to_vec();
+        let bottom = last == v.runs.len() - 1;
+        let merged = {
+            let mut cursors: Vec<RunCursor> = inputs
+                .iter()
+                .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false))
+                .collect();
+            let it = Merge::new(&mut cursors, false)?;
+            // At the bottom no older version can hide behind a tombstone.
+            self.write_run(it.filter(|e| !bottom || !matches!(e, Ok((_, None)))))?
+        };
+        self.commit(|cur| {
+            // Flushes may have added newer runs above the inputs meanwhile.
+            let keep_new: Vec<Arc<Run>> = cur
+                .runs
+                .iter()
+                .take_while(|r| !Arc::ptr_eq(r, &inputs[0]))
+                .cloned()
+                .collect();
+            let mut r = keep_new;
+            r.push(merged.clone());
+            r.extend(
+                cur.runs
+                    .iter()
+                    .skip_while(|x| !Arc::ptr_eq(x, &inputs[last]))
+                    .skip(1)
+                    .cloned(),
+            );
+            Version {
+                mem: cur.mem.clone(),
+                frozen: cur.frozen.clone(),
+                runs: r,
+                durable_tag: cur.durable_tag,
+            }
+        })?;
+        for r in &inputs {
+            self.vfs
+                .remove(&run_name(&self.prefix, r.num))
+                .map_err(se)?;
+        }
+        Ok(true)
+    }
+
+    /// Replace everything with what `f` writes, durably, as the state at
+    /// `tag` (installing a snapshot).
+    pub fn replace_all(
+        &self,
+        tag: u64,
+        f: impl FnOnce(&mut WriteView) -> Result<()>,
+    ) -> Result<()> {
+        let _w = self.write.lock().expect("write lock poisoned");
+        let _f = self.flush.lock().expect("flush lock poisoned");
+        let _m = self.merge.lock().expect("merge lock poisoned");
+        let mut view = WriteView {
+            base: ReadView {
+                version: Arc::new(Version {
+                    mem: Arc::new(Memtable::new()),
+                    frozen: Vec::new(),
+                    runs: Vec::new(),
+                    durable_tag: 0,
+                }),
+                seq: 0,
+            },
+            writes: BTreeMap::new(),
+        };
+        f(&mut view)?;
+        let run = self.write_run(view.writes.into_iter().filter(|(_, v)| v.is_some()).map(Ok))?;
+        let old = self.version().runs.clone();
+        self.commit(|_| Version {
+            mem: Arc::new(Memtable::new()),
+            frozen: Vec::new(),
+            runs: vec![run.clone()],
+            durable_tag: tag,
+        })?;
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        for r in old {
+            self.vfs
+                .remove(&run_name(&self.prefix, r.num))
+                .map_err(se)?;
+        }
+        Ok(())
+    }
+
+    /// Counts for tests and metrics: frozen memtables, runs, and entries
+    /// in runs (including overwritten ones not yet merged away).
+    pub fn shape(&self) -> (usize, usize, u64) {
+        let v = self.version();
+        (
+            v.frozen.len(),
+            v.runs.len(),
+            v.runs.iter().map(|r| r.entries).sum(),
+        )
+    }
+}
+
+fn run_name(prefix: &str, num: u64) -> String {
+    format!("{prefix}-{num:016x}.run")
+}
+
+/// A snapshot for reading.
+pub struct ReadView {
+    version: Arc<Version>,
+    seq: u64,
+}
+
+impl ReadView {
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let v = &self.version;
+        if let Some(s) = v.mem.get(key, self.seq) {
+            return Ok(s);
+        }
+        for (m, _) in &v.frozen {
+            if let Some(s) = m.get(key, self.seq) {
+                return Ok(s);
+            }
+        }
+        for r in &v.runs {
+            if let Some(s) = r.get(key)? {
+                return Ok(s);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Visit entries within the bounds in order (or reverse order) until
+    /// `f` returns `Ok(false)`.
+    pub fn scan(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        reverse: bool,
+        mut f: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let owned = |b: Bound<&[u8]>| b.map(|x| x.to_vec());
+        let (lo, hi) = (owned(lo), owned(hi));
+        let v = &self.version;
+        let mut sources: Vec<Source> = Vec::new();
+        sources.push(Source::Mem(MemCursor::new(
+            &v.mem,
+            self.seq,
+            lo.clone(),
+            hi.clone(),
+            reverse,
+        )));
+        for (m, _) in &v.frozen {
+            sources.push(Source::Mem(MemCursor::new(
+                m,
+                self.seq,
+                lo.clone(),
+                hi.clone(),
+                reverse,
+            )));
+        }
+        for r in &v.runs {
+            sources.push(Source::Run(RunCursor::new(
+                r,
+                lo.clone(),
+                hi.clone(),
+                reverse,
+            )));
+        }
+        let merge = Merge::new(&mut sources, reverse)?;
+        for e in merge {
+            let (k, v) = e?;
+            if let Some(v) = v
+                && !f(&k, &v)?
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A write in progress: reads see its own writes.
+pub struct WriteView {
+    base: ReadView,
+    writes: BTreeMap<Vec<u8>, Slot>,
+}
+
+impl WriteView {
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.writes.get(key) {
+            Some(s) => Ok(s.clone()),
+            None => self.base.get(key),
+        }
+    }
+
+    pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.writes.insert(key.to_vec(), Some(value.to_vec()));
+        Ok(())
+    }
+
+    pub fn remove(&mut self, key: &[u8]) -> Result<()> {
+        self.writes.insert(key.to_vec(), None);
+        Ok(())
+    }
+}
+
+/// Reads a memtable a chunk at a time, so no lock is held between chunks.
+struct MemCursor<'a> {
+    mem: &'a Memtable,
+    seq: u64,
+    lo: Bound<Vec<u8>>,
+    hi: Bound<Vec<u8>>,
+    reverse: bool,
+    buf: std::collections::VecDeque<Entry>,
+    done: bool,
+}
+
+const MEM_CHUNK: usize = 64;
+
+impl<'a> MemCursor<'a> {
+    fn new(
+        mem: &'a Memtable,
+        seq: u64,
+        lo: Bound<Vec<u8>>,
+        hi: Bound<Vec<u8>>,
+        reverse: bool,
+    ) -> Self {
+        MemCursor {
+            mem,
+            seq,
+            lo,
+            hi,
+            reverse,
+            buf: Default::default(),
+            done: false,
+        }
+    }
+
+    fn next(&mut self) -> Option<Entry> {
+        if self.buf.is_empty() && !self.done {
+            let chunk = self.mem.chunk(
+                self.lo.as_ref().map(|x| x.as_slice()),
+                self.hi.as_ref().map(|x| x.as_slice()),
+                self.reverse,
+                self.seq,
+                MEM_CHUNK,
+            );
+            if chunk.len() < MEM_CHUNK {
+                self.done = true;
+            }
+            if let Some((k, _)) = chunk.last() {
+                if self.reverse {
+                    self.hi = Bound::Excluded(k.clone());
+                } else {
+                    self.lo = Bound::Excluded(k.clone());
+                }
+            }
+            self.buf.extend(chunk);
+        }
+        self.buf.pop_front()
+    }
+}
+
+enum Source<'a> {
+    Mem(MemCursor<'a>),
+    Run(RunCursor<'a>),
+}
+
+trait Cursor {
+    fn advance(&mut self) -> Result<Option<Entry>>;
+}
+
+impl Cursor for Source<'_> {
+    fn advance(&mut self) -> Result<Option<Entry>> {
+        match self {
+            Source::Mem(m) => Ok(m.next()),
+            Source::Run(r) => r.next(),
+        }
+    }
+}
+
+impl Cursor for RunCursor<'_> {
+    fn advance(&mut self) -> Result<Option<Entry>> {
+        self.next()
+    }
+}
+
+/// Merges sorted sources; on equal keys the earliest source (the newest
+/// data) wins. Yields tombstones too.
+struct Merge<'s, C: Cursor> {
+    sources: &'s mut [C],
+    heads: Vec<Option<Entry>>,
+    reverse: bool,
+}
+
+impl<'s, C: Cursor> Merge<'s, C> {
+    fn new(sources: &'s mut [C], reverse: bool) -> Result<Self> {
+        let mut heads = Vec::with_capacity(sources.len());
+        for s in sources.iter_mut() {
+            heads.push(s.advance()?);
+        }
+        Ok(Merge {
+            sources,
+            heads,
+            reverse,
+        })
+    }
+}
+
+impl<C: Cursor> Iterator for Merge<'_, C> {
+    type Item = Result<Entry>;
+
+    fn next(&mut self) -> Option<Result<Entry>> {
+        let mut best: Option<usize> = None;
+        for (i, h) in self.heads.iter().enumerate() {
+            let Some((k, _)) = h else { continue };
+            let better = match best {
+                None => true,
+                Some(b) => {
+                    let bk = &self.heads[b].as_ref().expect("best has a head").0;
+                    if self.reverse { k > bk } else { k < bk }
+                }
+            };
+            if better {
+                best = Some(i);
+            }
+        }
+        let b = best?;
+        let winner = self.heads[b].take().expect("best has a head");
+        // Advance every source positioned at the same key.
+        for i in 0..self.heads.len() {
+            let same = i == b || self.heads[i].as_ref().is_some_and(|(k, _)| *k == winner.0);
+            if same {
+                match self.sources[i].advance() {
+                    Ok(h) => self.heads[i] = h,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+        Some(Ok(winner))
+    }
+}
+
+/// The list of live runs and the durable tag.
+#[derive(Default)]
+struct Manifest {
+    durable_tag: u64,
+    next_file: u64,
+    /// Newest first.
+    runs: Vec<u64>,
+}
+
+const MANIFEST_MAGIC: u64 = 0x7a65_7461_4d41_4e31; // "zetaMAN1"
+const MANIFEST_FORMAT: u32 = 1;
+
+impl Manifest {
+    fn write(&self, vfs: &dyn Vfs, name: &str) -> Result<()> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&MANIFEST_MAGIC.to_le_bytes());
+        b.extend_from_slice(&MANIFEST_FORMAT.to_le_bytes());
+        b.extend_from_slice(&self.durable_tag.to_le_bytes());
+        b.extend_from_slice(&self.next_file.to_le_bytes());
+        b.extend_from_slice(&(self.runs.len() as u32).to_le_bytes());
+        for r in &self.runs {
+            b.extend_from_slice(&r.to_le_bytes());
+        }
+        let crc = crc32c(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        let f = vfs.open(name).map_err(se)?;
+        f.set_len(0).map_err(se)?;
+        f.write(0, &b).map_err(se)?;
+        f.sync_data().map_err(se)?;
+        Ok(())
+    }
+
+    /// `None` if the file is torn or not a manifest.
+    fn read(vfs: &dyn Vfs, name: &str) -> Result<Option<Manifest>> {
+        let f = vfs.open(name).map_err(se)?;
+        let len = f.len().map_err(se)? as usize;
+        if len < 32 {
+            return Ok(None);
+        }
+        let mut b = vec![0u8; len];
+        f.read(0, &mut b).map_err(se)?;
+        let (body, crc) = b.split_at(len - 4);
+        if crc32c(body) != u32::from_le_bytes(crc.try_into().expect("4 bytes")) {
+            return Ok(None);
+        }
+        let u64_at = |i: usize| u64::from_le_bytes(body[i..i + 8].try_into().expect("8 bytes"));
+        let u32_at = |i: usize| u32::from_le_bytes(body[i..i + 4].try_into().expect("4 bytes"));
+        if u64_at(0) != MANIFEST_MAGIC || u32_at(8) != MANIFEST_FORMAT {
+            return Err(Error::Corruption(format!("{name}: not a manifest")));
+        }
+        let n = u32_at(28) as usize;
+        if body.len() != 32 + 8 * n {
+            return Err(Error::Corruption(format!("{name}: bad length")));
+        }
+        Ok(Some(Manifest {
+            durable_tag: u64_at(12),
+            next_file: u64_at(20),
+            runs: (0..n).map(|i| u64_at(32 + 8 * i)).collect(),
+        }))
+    }
+}

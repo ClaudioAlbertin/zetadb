@@ -5,10 +5,12 @@
 //! deterministic simulation (SPEC R-EXEC-3).
 
 pub mod catalog;
+pub mod crc;
 pub mod db;
 pub mod error;
 pub mod layout;
 pub mod limits;
+pub mod lsm;
 pub mod model;
 pub mod record;
 pub mod rng;
@@ -18,7 +20,7 @@ pub mod tuple;
 pub mod types;
 pub mod vfs;
 
-pub use db::{Db, DbOptions};
+pub use db::{Db, DbOptions, Engine};
 pub use error::{Error, Result};
 pub use tuple::{Component, Tuple};
 pub use types::*;

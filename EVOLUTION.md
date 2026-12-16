@@ -862,3 +862,39 @@ reasons, so that the audit starts green and any **new** advisory fails CI:
 - **Seven advisories in rustls 0.21, rustls-webpki 0.101, h2 and related
   crates**, via tikv-client 0.4. Only `zeta-bench` uses them; they are never
   linked into Zeta.
+
+## E-0042 · 2026-12-17 · Experiment · Zeta's own log-structured engine, behind the store interface
+
+Affects: Q-5, ARCHITECTURE §3.5, `zeta-core/src/lsm/`, `zeta-core/src/store/`.
+
+**Why.** E-0037 showed that redb cannot make its state durable without
+blocking apply for ~190 ms, and E-0038 that every system with a flat write
+tail keeps state maintenance off the commit path. The state machine of a
+replicated node needs very little from an engine: snapshot reads, ordered
+scans, atomic batches, and *some* way to become durable up to a known log
+index without blocking writes. The Raft log already provides the write-ahead
+log, so an LSM without a WAL of its own is the natural fit.
+
+**Why our own, not a crate.** RocksDB and fjall spawn their own threads and
+use the file system directly, which breaks deterministic simulation
+(R-EXEC-3), and a new crate is human-gated anyway. The engine is small
+(~900 lines): a `BTreeMap` memtable with versions tagged by commit sequence
+number, immutable sorted runs with CRC-checked blocks and a bloom filter, a
+manifest that names the live runs and the *durable tag*, and size-tiered
+merging. It spawns nothing and does all I/O through the `Vfs`; the caller
+drives background work (a thread in the server, random moments in the
+simulator).
+
+**Status.** An experiment, selectable with `DbOptions::engine` (and a
+`--engine lsm` server flag for benchmarks; not a supported setting). redb
+stays the default, because switching changes the on-disk format and
+answers Q-5, both of which are the human's call. It is tested by a model
+test with crashes (1,000 seeds), and by the replication simulation on every
+odd seed. A mutation that drops a run on recovery fails the simulation at
+once.
+
+**Discoveries.**
+- `BTreeMap::range` panics on an empty excluded range such as `(a, a)`. The
+  memtable treats empty or inverted bounds as an empty range.
+- With flushes much more frequent than merges, runs pile up: merging must
+  take priority above a run count (12), or reads degrade without bound.

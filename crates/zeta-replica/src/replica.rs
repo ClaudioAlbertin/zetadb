@@ -50,7 +50,7 @@ use raft::prelude::{ConfState, Entry, EntryType, Message};
 use raft::{Config, RawNode, ReadOnlyOption, SnapshotStatus, StateRole, Storage};
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::Vfs;
-use zeta_core::{Db, DbOptions, Error, IndexDef, WriteOp, WriteOutcome};
+use zeta_core::{Db, DbOptions, Engine, Error, IndexDef, WriteOp, WriteOutcome};
 use zeta_proto::{self as wire, ipb};
 
 use crate::log::RaftLog;
@@ -199,9 +199,15 @@ impl Replica {
     pub fn open(cfg: ReplicaConfig, vfs: Arc<dyn Vfs>) -> io::Result<Replica> {
         let mut db_opts = cfg.db.clone();
         db_opts.sync_commits = false;
-        let db_file = vfs.open("state.redb")?;
-        vfs.sync_dir()?;
-        let db = Arc::new(Db::open_backend(db_file, db_opts).map_err(io_err)?);
+        let db = match db_opts.engine {
+            Engine::BTree => {
+                let db_file = vfs.open("state.redb")?;
+                vfs.sync_dir()?;
+                Db::open_backend(db_file, db_opts)
+            }
+            Engine::Lsm => Db::open_lsm(vfs.clone(), "state", db_opts.lsm),
+        };
+        let db = Arc::new(db.map_err(io_err)?);
         let conf = ConfState::from((cfg.voters.clone(), vec![]));
         let mut log = RaftLog::open_with(vfs, conf, cfg.tuning.segment_bytes)?;
         let applied = db.applied_index();

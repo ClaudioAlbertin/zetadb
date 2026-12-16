@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as smpsc;
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ use protobuf::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use zeta_core::{Db, DbOptions, Error, IndexDef, ScanRequest, WriteOp};
+use zeta_core::{Db, DbOptions, Engine, Error, IndexDef, ScanRequest, WriteOp};
 use zeta_proto::{
     self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, pb,
 };
@@ -306,8 +306,43 @@ enum Waiter {
     Read(oneshot::Sender<Result<(), Error>>),
 }
 
+/// Runs the storage engine's background work (flushes, merges) until
+/// `stop`, off the replica thread so it never delays apply (E-0042).
+fn storage_loop(db: &Db, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        match db.background_work() {
+            Ok(true) => {}
+            Ok(false) => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => {
+                eprintln!("storage background work failed: {e}");
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
 impl Driver {
-    fn run(mut self, rx: smpsc::Receiver<Input>) {
+    fn run(self, rx: smpsc::Receiver<Input>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let storage = (self.cfg.db.engine == Engine::Lsm).then(|| {
+            let db = self.replica.db().clone();
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name("zeta-storage".into())
+                .spawn(move || storage_loop(&db, &stop))
+        });
+        self.run_loop(rx);
+        stop.store(true, Ordering::Relaxed);
+        match storage {
+            Some(Ok(h)) => {
+                let _ = h.join();
+            }
+            Some(Err(e)) => eprintln!("could not start the storage thread: {e}"),
+            None => {}
+        }
+    }
+
+    fn run_loop(mut self, rx: smpsc::Receiver<Input>) {
         if self.single {
             self.replica.campaign();
             self.ready();

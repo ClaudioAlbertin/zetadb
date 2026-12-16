@@ -13,11 +13,13 @@ use crate::catalog::{Catalog, IndexMeta, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout::{self, PREFIX_LEN, PRIMARY_INDEX, SEP};
 use crate::limits::*;
+use crate::lsm::LsmOptions;
 use crate::record::StoredRecord;
 use crate::simdisk::SimDisk;
-use crate::store::{ReadView, Store, StoreOptions, WriteView};
+use crate::store::{ReadView, Store, StoreOptions, WriteView, btree::BTree};
 use crate::tuple::Tuple;
 use crate::types::*;
+use crate::vfs::Vfs;
 use redb::StorageBackend;
 
 #[derive(Clone, Debug)]
@@ -27,6 +29,20 @@ pub struct DbOptions {
     /// See [`StoreOptions::sync_commits`]. False only when something else
     /// (the Raft log) makes writes durable.
     pub sync_commits: bool,
+    /// The storage engine of a replicated node (E-0042). Not a supported
+    /// setting: an experiment until the engine decision is made.
+    pub engine: Engine,
+    pub lsm: LsmOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Engine {
+    /// redb, a B-tree (the default).
+    #[default]
+    BTree,
+    /// Zeta's log-structured engine, for replicated nodes only: it relies
+    /// on the Raft log to replay writes lost in a crash.
+    Lsm,
 }
 
 impl Default for DbOptions {
@@ -35,6 +51,8 @@ impl Default for DbOptions {
             cache_bytes: 256 << 20,
             quick_repair: true,
             sync_commits: true,
+            engine: Engine::BTree,
+            lsm: LsmOptions::default(),
         }
     }
 }
@@ -68,7 +86,7 @@ const APPLIED_INDEX: &str = "applied_index";
 
 impl Db {
     pub fn open_file(path: &Path, opts: DbOptions) -> Result<Db> {
-        Self::init(Store::open_file(path, &opts.store())?)
+        Self::init(Store::BTree(BTree::open_file(path, &opts.store())?))
     }
 
     pub fn open_sim(disk: SimDisk, opts: DbOptions) -> Result<Db> {
@@ -76,11 +94,28 @@ impl Db {
     }
 
     pub fn open_backend(backend: impl StorageBackend, opts: DbOptions) -> Result<Db> {
-        Self::init(Store::open_backend(backend, &opts.store())?)
+        Self::init(Store::BTree(BTree::open_backend(backend, &opts.store())?))
+    }
+
+    /// Open the log-structured engine on files named `prefix-*` in `vfs`.
+    /// After a crash it holds the state as of [`Db::applied_index`], an
+    /// index that may be older than the last write: the caller must replay
+    /// the rest.
+    pub fn open_lsm(vfs: Arc<dyn Vfs>, prefix: &str, opts: LsmOptions) -> Result<Db> {
+        Self::init(Store::open_lsm(vfs, prefix, opts)?)
     }
 
     fn init(store: Store) -> Result<Db> {
         let (catalog, state) = load_state(&store)?;
+        // Each flushed memtable ends with the write that recorded its tag.
+        if let Some(t) = store.durable_tag()
+            && t != state.applied
+        {
+            return Err(Error::Corruption(format!(
+                "durable state is at index {t} but records index {}",
+                state.applied
+            )));
+        }
         Ok(Db {
             store,
             catalog: RwLock::new(Arc::new(catalog)),
@@ -136,7 +171,7 @@ impl Db {
             pairs.push((k, v));
         }
         let snap = [index.to_be_bytes(), term.to_be_bytes()].concat();
-        self.store.replace_all(|tx| {
+        self.store.replace_all(index, |tx| {
             for (k, v) in &pairs {
                 tx.insert(k, v)?;
             }
@@ -212,12 +247,19 @@ impl Db {
         self.lock_writer().applied
     }
 
-    /// Make every write so far durable. Returns the applied index that is
-    /// now durable.
+    /// Make every write so far durable, at once (B-tree) or in the
+    /// background (log-structured engine). Returns the newest applied index
+    /// that is already durable: a crash never loses state up to it.
     pub fn checkpoint(&self) -> Result<u64> {
         let w = self.lock_writer();
-        self.store.checkpoint()?;
-        Ok(w.applied)
+        self.store.checkpoint(w.applied)
+    }
+
+    /// One unit of the storage engine's background work (flushing and
+    /// merging). Returns whether there was any. Callers run it on a thread
+    /// of their own, or in the simulator at chosen moments.
+    pub fn background_work(&self) -> Result<bool> {
+        self.store.background_work()
     }
 
     pub fn catalog(&self) -> Arc<Catalog> {
@@ -290,6 +332,7 @@ impl Db {
         })?;
         if let Some(i) = at {
             w.applied = i;
+            self.store.written(i)?;
         }
         self.publish(cat, def);
         Ok(())
@@ -331,6 +374,7 @@ impl Db {
         })?;
         if let Some(i) = at {
             w.applied = i;
+            self.store.written(i)?;
         }
         self.publish(cat, def);
         Ok(())
@@ -381,6 +425,7 @@ impl Db {
         guard.last_version = version;
         if let Some(i) = at {
             guard.applied = i;
+            self.store.written(i)?;
         }
         Ok(results)
     }

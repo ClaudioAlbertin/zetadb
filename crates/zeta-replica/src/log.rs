@@ -32,7 +32,7 @@ use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 use redb::StorageBackend;
 use zeta_core::vfs::{Vfs, VfsFile};
 
-use crate::crc::crc32c;
+use zeta_core::crc::crc32c;
 
 /// A segment is closed and a new one started once it reaches this size.
 pub const SEGMENT_BYTES: u64 = 64 << 20;

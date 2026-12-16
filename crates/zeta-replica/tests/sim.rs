@@ -77,12 +77,28 @@ fn tuning() -> Tuning {
     }
 }
 
-fn config(id: u64, seed: u64) -> ReplicaConfig {
+/// Odd seeds run the log-structured engine (E-0042), even ones the B-tree.
+fn engine(seed: u64) -> Engine {
+    if seed % 2 == 1 {
+        Engine::Lsm
+    } else {
+        Engine::BTree
+    }
+}
+
+fn config(id: u64, seed: u64, engine: Engine) -> ReplicaConfig {
     ReplicaConfig {
         id,
         voters: (1..=NODES).collect(),
         db: DbOptions {
             cache_bytes: 1 << 20,
+            engine,
+            // Tiny memtables, so flushes and merges happen all the time.
+            lsm: lsm::LsmOptions {
+                memtable_bytes: 8 << 10,
+                max_frozen: 2,
+                size_ratio: 3,
+            },
             ..DbOptions::default()
         },
         tuning: tuning(),
@@ -202,7 +218,8 @@ impl Sim {
         let nodes = (1..=NODES)
             .map(|id| {
                 let vfs = SimVfs::new();
-                let replica = Replica::open(config(id, seed), Arc::new(vfs.clone())).unwrap();
+                let replica =
+                    Replica::open(config(id, seed, engine(seed)), Arc::new(vfs.clone())).unwrap();
                 Node {
                     vfs,
                     replica: Some(replica),
@@ -263,6 +280,17 @@ impl Sim {
         }
         self.restart_nodes();
         self.resume_nodes();
+        // The storage engine's background work runs on its own thread, so
+        // even while the replica thread is stalled.
+        for id in 1..=NODES {
+            if self.rng.chance(1, 8)
+                && let Some(r) = self.nodes[(id - 1) as usize].replica.as_ref()
+            {
+                r.db().background_work().unwrap_or_else(|e| {
+                    panic!("seed {}: node {id} background work: {e}", self.seed)
+                });
+            }
+        }
         // Deliver due messages, in (time, sequence) order. A stalled node's
         // messages wait for it.
         self.net.sort_by_key(|(t, s, _)| (*t, *s));
@@ -394,7 +422,8 @@ impl Sim {
         for id in 1..=NODES {
             let n = &mut self.nodes[(id - 1) as usize];
             if n.replica.is_none() && self.now >= n.restart_at {
-                let r = Replica::open(config(id, self.seed + self.now), Arc::new(n.vfs.clone()))
+                let cfg = config(id, self.seed + self.now, engine(self.seed));
+                let r = Replica::open(cfg, Arc::new(n.vfs.clone()))
                     .unwrap_or_else(|e| panic!("seed {}: restart of {id} failed: {e}", self.seed));
                 n.replica = Some(r);
             }
