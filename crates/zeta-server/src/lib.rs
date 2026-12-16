@@ -492,7 +492,15 @@ impl Driver {
     }
 
     fn ready(&mut self) {
-        if let Err(e) = self.replica.handle_ready() {
+        let peers = &self.peers;
+        let mut send = |msgs: Vec<RaftMessage>| {
+            for m in msgs {
+                if let Some(tx) = peers.get(&m.to) {
+                    let _ = tx.try_send(m);
+                }
+            }
+        };
+        if let Err(e) = self.replica.handle_ready_with(Some(&mut send)) {
             // Invariant: a replica whose storage failed must not continue
             // (it may have lost data it acknowledged to its peers).
             eprintln!("fatal storage error: {e}");

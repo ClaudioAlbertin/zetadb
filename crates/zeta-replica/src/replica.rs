@@ -464,6 +464,18 @@ impl Replica {
     /// error is a storage failure: the replica must be discarded (and the
     /// node restarted), never used again.
     pub fn handle_ready(&mut self) -> io::Result<()> {
+        self.handle_ready_with(None)
+    }
+
+    /// Like [`Replica::handle_ready`], but hands messages that need nothing
+    /// persisted first (the leader's appends) to `send` as soon as they
+    /// exist, before this node's own log fsync, instead of leaving them in
+    /// the output. Followers then write their copies while the leader
+    /// writes its own (Raft thesis §10.2.1), instead of one fsync later.
+    pub fn handle_ready_with(
+        &mut self,
+        mut send: Option<&mut dyn FnMut(Vec<Message>)>,
+    ) -> io::Result<()> {
         let e = self.tuning.election_ticks as u64;
         // A round that has not completed within an election timeout (its
         // heartbeats lost) is retried; a late answer is still used.
@@ -503,7 +515,10 @@ impl Replica {
             // appends while it fsyncs its own copy.
             let msgs = rd.take_messages();
             self.note_snapshots(&msgs);
-            self.out.messages.extend(msgs);
+            match send.as_mut() {
+                Some(send) if !msgs.is_empty() => send(msgs),
+                _ => self.out.messages.extend(msgs),
+            }
             if !rd.snapshot().is_empty() {
                 let s = rd.snapshot();
                 let (index, term) = (s.get_metadata().index, s.get_metadata().term);
