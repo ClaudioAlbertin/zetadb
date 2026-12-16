@@ -29,7 +29,7 @@ trait Engine: Send + Sync {
     fn get(&self, key: &[u8]) -> bool;
     /// Visits up to `n` entries from `lo`; returns how many it saw.
     fn scan(&self, lo: &[u8], n: usize) -> usize;
-    /// Waits until background work has caught up.
+    /// Waits until all background work (flushes and merges) is done.
     fn settle(&self);
     /// Engine-specific shape after settling, for the report.
     fn shape(&self) -> String {
@@ -62,7 +62,7 @@ struct Zeta {
     lsm: Arc<Lsm>,
     tag: std::sync::Mutex<u64>,
     stop: Arc<AtomicBool>,
-    bg: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    bg: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl Zeta {
@@ -75,22 +75,24 @@ impl Zeta {
         };
         let lsm = Arc::new(Lsm::open(vfs, "state", opts).unwrap());
         let stop = Arc::new(AtomicBool::new(false));
-        // One background thread, as the server's `zeta-storage` thread.
-        let bg = {
-            let (lsm, stop) = (lsm.clone(), stop.clone());
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    if !lsm.background_work().unwrap() {
-                        std::thread::sleep(Duration::from_millis(5));
+        // Two background threads, as the server's `zeta-storage` threads.
+        let bg = (0..2)
+            .map(|_| {
+                let (lsm, stop) = (lsm.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if !lsm.background_work().unwrap() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                     }
-                }
+                })
             })
-        };
+            .collect();
         Zeta {
             lsm,
             tag: std::sync::Mutex::new(0),
             stop,
-            bg: std::sync::Mutex::new(Some(bg)),
+            bg: std::sync::Mutex::new(bg),
         }
     }
 }
@@ -98,7 +100,7 @@ impl Zeta {
 impl Drop for Zeta {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.bg.lock().unwrap().take() {
+        for h in self.bg.lock().unwrap().drain(..) {
             h.join().unwrap();
         }
     }
@@ -108,7 +110,13 @@ impl Engine for Zeta {
     fn write_batch(&self, kvs: &[(Vec<u8>, Vec<u8>)]) {
         let mut tag = self.tag.lock().unwrap();
         *tag += 1;
+        let (frozen, runs) = (self.lsm.frozen(), self.lsm.shape().1);
+        let t = Instant::now();
         self.lsm.make_room().unwrap();
+        let el = t.elapsed();
+        if el > Duration::from_millis(20) {
+            eprintln!("stall {el:?} in make_room: {frozen} frozen, {runs} runs");
+        }
         self.lsm
             .write(|w| {
                 for (k, v) in kvs {
@@ -138,7 +146,12 @@ impl Engine for Zeta {
     fn settle(&self) {
         let tag = *self.tag.lock().unwrap();
         self.lsm.freeze(tag);
-        while self.lsm.frozen() > 0 {
+        // The workers stop finding work once nothing needs flushing and no
+        // merge qualifies; one more call here confirms it.
+        while self.lsm.frozen() > 0
+            || self.lsm.merging() > 0
+            || self.lsm.background_work().unwrap()
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -196,7 +209,7 @@ impl Engine for Fjall {
         seen
     }
     fn settle(&self) {
-        while self.db.outstanding_flushes() > 0 {
+        while self.db.outstanding_flushes() > 0 || self.db.active_compactions() > 0 {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -251,7 +264,12 @@ impl Engine for Rocks {
         seen
     }
     fn settle(&self) {
-        let _ = self.db.flush();
+        self.db.flush().unwrap();
+        let busy = |p| self.db.property_int_value(p).unwrap().unwrap_or(0) > 0;
+        use rocksdb::properties::{COMPACTION_PENDING, NUM_RUNNING_COMPACTIONS};
+        while busy(COMPACTION_PENDING) || busy(NUM_RUNNING_COMPACTIONS) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

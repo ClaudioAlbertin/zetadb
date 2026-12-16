@@ -1319,3 +1319,56 @@ requests do not evict it.
 
 Not decided: whether the release profile (thin LTO, one codegen unit) is worth
 its build time in CI. Measure the first runs before changing anything.
+
+## E-0054 · 2026-12-17 · Discovery · Closing the gap to RocksDB: stalls, then reads
+
+Affects: R-LAT-3, SPEC §5. Follows E-0052. Harness: `scripts/bench-engines.sh`
+(Linux, one container per engine, 2 CPUs and 2 GiB like a server node).
+
+**Measure on Linux.** On macOS, Rust's `sync_data` is `F_FULLFSYNC`, which
+flushes the drive's cache; it dominated a CPU profile of our engine. The
+engines are compared on Linux from now on, like the servers.
+
+**Where the write stalls came from.** A log of every stall showed two
+causes. The writer flushed memtables itself once a fifth was waiting
+(160–220 ms each), because the one background thread was inside a long
+merge; then, with 19 runs, it merged itself for 3.9 s. Three changes:
+1. Two background workers, as RocksDB's two background jobs. The engine
+   already gave flushes and merges separate locks.
+2. A merge claims its input runs; a new one only takes runs newer than any
+   claimed run. Size-tiered selection always starts at the newest run, so
+   while a long merge rewrites old runs, newly flushed ones can still be
+   merged. A deterministic test holds several merges open across writes,
+   flushes and crashes; mutations that let merges share runs or misjudge
+   the bottom run both fail it.
+3. Flushes come before merges in every worker, and a flush streams the
+   frozen memtable into the run instead of copying it out first, with
+   blocks built in place in the output buffer.
+
+**Why scans were slow.** Counters showed a 100-entry scan missing the cache
+on 29 blocks and spending 225 of its 333 µs in 4 KiB reads. Cursors now
+read ahead, doubling up to 256 KiB, as RocksDB's iterators do; merges read
+the same way and no longer fill the block cache with their input.
+
+**Results** (1 M keys, 1 KiB values; reads after all background work is
+done):
+
+| ops/s | before | after | RocksDB | fjall |
+|---|---|---|---|---|
+| load | 374 k | 445–474 k | 426–498 k | 207–224 k |
+| overwrite | 135 k | 225–275 k | 406–432 k | 156–159 k |
+| worst stall | 3.9 s | 0.5–1.2 s | 37 ms | 101–142 ms |
+| get, 1 thread | 94 k | 150 k | 170 k | 126 k |
+| scan 100 | 1.8 k | 5.3 k | 8.1 k | 8.6 k |
+
+**What is left, in order of size.**
+- *CRC32C in software* (about 1.3 GB/s). Skipping read-side checks lifted
+  point reads by a third; in a flush it is about 50 of ~120 ms. RocksDB
+  uses the CPU's CRC instruction. Using it needs a crate or an `unsafe`
+  block, both for the owner to approve.
+- *Runs at rest.* Size-tiered merging can settle anywhere from 2 to 9
+  runs; scans ran at 5.3 k/s with 2 and 1.5 k/s with 9. RocksDB's levels
+  keep a scan to a few sources. A leveled or hybrid policy is next.
+- *Flush speed.* Writers still stall when flushing cannot keep up with
+  about 500 MB/s of writes: a flush runs at 400–560 MB/s, half of it CRC.
+  The server's write path is far below that rate today.
