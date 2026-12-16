@@ -7,10 +7,11 @@
 //! which is what redb could not do (E-0037).
 //!
 //! ```text
-//!   write ──► active memtable ──freeze──► frozen memtables ──flush──► runs
-//!              (in memory)                (in memory)          (files, newest first)
-//!                                                                  │
-//!                                       merge the two newest ◄─────┘
+//!   write ──► active memtable ──freeze──► frozen memtables ──flush──► level 0
+//!              (in memory)                (in memory)          (runs overlap)
+//!                                                                  │ compaction
+//!                                  levels 1..n: runs with disjoint ◄┘
+//!                                  key ranges, each level larger
 //! ```
 //!
 //! - **Writes** go to the active memtable, tagged with a commit sequence
@@ -18,13 +19,15 @@
 //! - The caller **freezes** the memtable with a tag (the Raft index it
 //!   reflects) when it grows past a size, or on request.
 //! - **Background work** ([`Lsm::background_work`]) flushes frozen
-//!   memtables to immutable sorted runs and merges runs. It runs on the
-//!   caller's thread: the server gives it a thread of its own, the
+//!   memtables to immutable sorted runs in level 0 and compacts runs down
+//!   the levels (leveled, as in RocksDB: E-0057). It runs on the caller's
+//!   threads: the server gives it threads of its own, the
 //!   simulator runs it at chosen moments. The engine itself spawns nothing
 //!   and does all I/O through the [`Vfs`] (R-EXEC-3).
-//! - The **manifest** names the live runs and the tag of the newest flushed
-//!   memtable: the *durable tag*. After a crash the engine holds exactly the
-//!   state as of that tag, and Raft replays the rest.
+//! - The **manifest** names the live runs with their levels and the tag of
+//!   the newest flushed memtable: the *durable tag*. After a crash the
+//!   engine holds exactly the state as of that tag, and Raft replays the
+//!   rest.
 //! - **Backpressure:** if frozen memtables pile up beyond a limit, the
 //!   writer flushes one itself. That only happens when background work falls
 //!   behind.
@@ -50,7 +53,8 @@ pub struct LsmOptions {
     /// Most frozen memtables waiting for a flush before the writer flushes
     /// one itself.
     pub max_frozen: usize,
-    /// Merge this many runs of similar size into one (at least 2).
+    /// Each level below the first holds this many times as much as the one
+    /// above it (at least 2).
     pub size_ratio: u64,
     /// Bytes of verified blocks to keep in memory.
     pub cache_bytes: usize,
@@ -61,18 +65,21 @@ impl Default for LsmOptions {
         LsmOptions {
             memtable_bytes: 64 << 20,
             max_frozen: 4,
-            size_ratio: 4,
+            size_ratio: 10,
             cache_bytes: 256 << 20,
         }
     }
 }
 
-/// Above this many runs, background work merges even runs of unequal size.
-/// Size-tiered merging keeps the count logarithmic in the data size, so
-/// this is reached only when flushes outpace merges.
-const MAX_RUNS: usize = 12;
-/// At this many runs, writers stall until a merge is done.
-const STALL_RUNS: usize = 20;
+/// Level 0 is compacted into level 1 once it holds this many runs. Level 1
+/// holds as much as this many memtables.
+const L0_TRIGGER: usize = 4;
+/// At this many runs in level 0, writers stall until a compaction is done.
+const L0_STALL: usize = 20;
+/// Compactions background work runs at once. With more workers than this,
+/// one is always free to flush, so writers rarely wait for memory, as with
+/// RocksDB's flush slot. A stalled writer may still start one more.
+const BACKGROUND_COMPACTIONS: usize = 1;
 
 fn se(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
@@ -83,9 +90,74 @@ struct Version {
     mem: Arc<Memtable>,
     /// Frozen memtables with their tags, newest first.
     frozen: Vec<(Arc<Memtable>, u64)>,
-    /// Runs, newest first.
-    runs: Vec<Arc<Run>>,
+    /// Level 0: runs flushed from memtables, newest first. Their key ranges
+    /// overlap.
+    l0: Vec<Arc<Run>>,
+    /// Levels 1 and below (`levels[0]` is level 1): each holds runs with
+    /// disjoint key ranges, in key order, and older data than the levels
+    /// above it.
+    levels: Vec<Vec<Arc<Run>>>,
     durable_tag: u64,
+}
+
+impl Version {
+    fn runs(&self) -> impl Iterator<Item = &Arc<Run>> {
+        self.l0.iter().chain(self.levels.iter().flatten())
+    }
+
+    /// Level `level` (0 for level 0), empty if it does not exist yet.
+    fn level(&self, level: usize) -> &[Arc<Run>] {
+        if level == 0 {
+            &self.l0
+        } else {
+            self.levels.get(level - 1).map_or(&[], Vec::as_slice)
+        }
+    }
+
+    /// The same version with other runs.
+    fn with_runs(&self, l0: Vec<Arc<Run>>, levels: Vec<Vec<Arc<Run>>>) -> Version {
+        Version {
+            mem: self.mem.clone(),
+            frozen: self.frozen.clone(),
+            l0,
+            levels,
+            durable_tag: self.durable_tag,
+        }
+    }
+}
+
+fn level_bytes(runs: &[Arc<Run>]) -> u64 {
+    runs.iter().map(|r| r.size).sum()
+}
+
+/// Runs in `runs` (one level, in key order) that may hold keys in
+/// `[lo, hi]`.
+fn overlapping(runs: &[Arc<Run>], lo: &[u8], hi: &[u8]) -> Vec<Arc<Run>> {
+    runs.iter()
+        .filter(|r| r.overlaps(lo, hi))
+        .cloned()
+        .collect()
+}
+
+/// The smallest and largest key of `runs` (none empty).
+fn key_range(runs: &[Arc<Run>]) -> (Vec<u8>, Vec<u8>) {
+    let lo = runs.iter().map(|r| r.first_key()).min().unwrap_or_default();
+    let hi = runs.iter().map(|r| r.last_key()).max().unwrap_or_default();
+    (lo.to_vec(), hi.to_vec())
+}
+
+/// What compactions in progress hold.
+#[derive(Default)]
+struct Claims {
+    /// Runs they read; only the compaction that claimed a run removes it.
+    runs: Vec<u64>,
+    /// Each one's id, the level it writes, and the key range it covers.
+    /// Two compactions never write overlapping ranges into one level.
+    jobs: Vec<(u64, usize, Vec<u8>, Vec<u8>)>,
+    next_job: u64,
+    /// For each level, the last key compacted out of it, so compactions
+    /// take its runs in turn.
+    pointers: Vec<Vec<u8>>,
 }
 
 pub struct Lsm {
@@ -99,13 +171,11 @@ pub struct Lsm {
     write: Mutex<()>,
     /// Serializes flushes.
     flush: Mutex<()>,
-    /// Held shared by each merge and exclusively by `replace_all`, which
-    /// must not run alongside any merge.
+    /// Held shared by each compaction and exclusively by `replace_all`,
+    /// which must not run alongside any.
     merge: RwLock<()>,
-    /// Numbers of the runs that merges in progress have claimed. Merges
-    /// may run at once on disjoint runs: a new one only takes runs newer
-    /// than every claimed run.
-    claimed: Mutex<Vec<u64>>,
+    /// What compactions in progress hold; several may run at once.
+    claimed: Mutex<Claims>,
     /// Serializes manifest updates. Holds the next file number.
     manifest: Mutex<ManifestState>,
     cache: Arc<BlockCache>,
@@ -161,15 +231,33 @@ impl Lsm {
         }
         let (live, m) = found.unwrap_or((0, Manifest::default()));
         let cache = BlockCache::new(opts.cache_bytes);
-        let mut runs = Vec::new();
-        for num in &m.runs {
+        let mut l0 = Vec::new();
+        let mut levels: Vec<Vec<Arc<Run>>> = Vec::new();
+        for (num, level) in &m.runs {
             let name = run_name(prefix, *num);
             // Opening would create a missing file, empty.
             if names.binary_search(&name).is_err() {
                 return Err(Error::Corruption(format!("{name} is missing")));
             }
             let file = vfs.open(&name).map_err(se)?;
-            runs.push(Arc::new(Run::open(file, *num, cache.clone())?));
+            let run = Arc::new(Run::open(file, *num, cache.clone())?);
+            match *level as usize {
+                0 => l0.push(run),
+                l => {
+                    if levels.len() < l {
+                        levels.resize(l, Vec::new());
+                    }
+                    levels[l - 1].push(run);
+                }
+            }
+        }
+        for (i, level) in levels.iter().enumerate() {
+            if !level.windows(2).all(|w| w[0].last_key() < w[1].first_key()) {
+                return Err(Error::Corruption(format!(
+                    "{prefix}: level {} has overlapping runs",
+                    i + 1
+                )));
+            }
         }
         // Remove whatever the live manifest does not name: runs from
         // unfinished flushes or merges, and older manifests.
@@ -181,7 +269,7 @@ impl Lsm {
             let keep = if let Some(num) = rest.strip_prefix("MANIFEST-") {
                 u64::from_str_radix(num, 16).ok() == Some(live) && live > 0
             } else if let Some(num) = rest.strip_suffix(".run") {
-                u64::from_str_radix(num, 16).is_ok_and(|x| m.runs.contains(&x))
+                u64::from_str_radix(num, 16).is_ok_and(|x| m.runs.iter().any(|(n, _)| *n == x))
             } else {
                 true
             };
@@ -197,14 +285,15 @@ impl Lsm {
             current: RwLock::new(Arc::new(Version {
                 mem: Arc::new(Memtable::new()),
                 frozen: Vec::new(),
-                runs,
+                l0,
+                levels,
                 durable_tag: m.durable_tag,
             })),
             seq: AtomicU64::new(1),
             write: Mutex::new(()),
             flush: Mutex::new(()),
             merge: RwLock::new(()),
-            claimed: Mutex::new(Vec::new()),
+            claimed: Mutex::new(Claims::default()),
             manifest: Mutex::new(ManifestState {
                 next_file: m.next_file.max(1),
                 live,
@@ -215,12 +304,7 @@ impl Lsm {
         if live == 0 {
             // A new engine writes its (empty) manifest at once, so its
             // directory is recognizably in use.
-            lsm.commit(|v| Version {
-                mem: v.mem.clone(),
-                frozen: v.frozen.clone(),
-                runs: v.runs.clone(),
-                durable_tag: v.durable_tag,
-            })?;
+            lsm.commit(|v| v.with_runs(v.l0.clone(), v.levels.clone()))?;
         }
         Ok(lsm)
     }
@@ -286,7 +370,8 @@ impl Lsm {
             Version {
                 mem: Arc::new(Memtable::new()),
                 frozen,
-                runs: v.runs.clone(),
+                l0: v.l0.clone(),
+                levels: v.levels.clone(),
                 durable_tag: v.durable_tag,
             }
         });
@@ -294,7 +379,7 @@ impl Lsm {
 
     /// Runs that merges in progress are rewriting.
     pub fn merging(&self) -> usize {
-        self.claimed.lock().expect("claim lock poisoned").len()
+        self.claimed.lock().expect("claim lock poisoned").runs.len()
     }
 
     /// Frozen memtables waiting for a flush.
@@ -304,16 +389,17 @@ impl Lsm {
 
     /// Backpressure, for the writer to call before a commit: if more than
     /// `max_frozen` memtables wait, flush until they don't. Normally a
-    /// no-op: background work keeps up. Only if runs reach `STALL_RUNS`
-    /// does the writer merge too (a write stall), so reads stay bounded.
+    /// no-op: background work keeps up. Only if level 0 reaches `L0_STALL`
+    /// runs does the writer compact too (a write stall), so reads stay
+    /// bounded.
     pub fn make_room(&self) -> Result<()> {
         while self.frozen() > self.opts.max_frozen {
             self.flush_one()?;
         }
-        while self.version().runs.len() >= STALL_RUNS {
-            // Nothing to merge means merges in progress hold the runs;
-            // they will bring the count down.
-            if !self.merge_one(true)? {
+        while self.version().l0.len() >= L0_STALL {
+            // Nothing to compact means compactions in progress hold the
+            // runs; they will bring the count down.
+            if !self.compact_one()? {
                 break;
             }
         }
@@ -325,17 +411,21 @@ impl Lsm {
         self.version().durable_tag
     }
 
-    /// Do one unit of background work: flush the oldest frozen memtable,
-    /// or else merge runs, forcing a merge once runs have piled up. Flushes
-    /// come first, so writers do not wait for memory while merges catch up;
-    /// `make_room` bounds the runs. Several threads may call this at once:
-    /// flushes run one at a time, merges on disjoint runs. Returns whether
-    /// there was anything to do.
+    /// Do one unit of background work: flush the oldest frozen memtable, or
+    /// else run the most urgent compaction. Flushes come first, so writers
+    /// do not wait for memory while compactions catch up; `make_room`
+    /// bounds level 0. Several threads may call this at once: flushes run
+    /// one at a time, compactions on disjoint runs and key ranges. Returns
+    /// whether there was anything to do.
     pub fn background_work(&self) -> Result<bool> {
         if self.flush_one()? {
             return Ok(true);
         }
-        self.merge_one(self.version().runs.len() >= MAX_RUNS)
+        let busy = self.claimed.lock().expect("claim lock poisoned").jobs.len();
+        if busy >= BACKGROUND_COMPACTIONS {
+            return Ok(false);
+        }
+        self.compact_one()
     }
 
     fn new_file(&self) -> u64 {
@@ -356,7 +446,15 @@ impl Lsm {
         let m = Manifest {
             durable_tag: preview.durable_tag,
             next_file: ms.next_file,
-            runs: preview.runs.iter().map(|r| r.num).collect(),
+            runs: preview
+                .l0
+                .iter()
+                .map(|r| (r.num, 0))
+                .chain(preview.levels.iter().enumerate().flat_map(|(i, l)| {
+                    let level = u8::try_from(i + 1).expect("fewer than 256 levels");
+                    l.iter().map(move |r| (r.num, level))
+                }))
+                .collect(),
         };
         let num = ms.live + 1;
         let name = format!("{}-MANIFEST-{num:016x}", self.prefix);
@@ -394,21 +492,31 @@ impl Lsm {
         Ok(())
     }
 
-    /// Write and sync a run with what `fill` adds. On failure, remove what
-    /// was written.
-    fn write_run(&self, fill: impl FnOnce(&mut RunWriter) -> Result<()>) -> Result<Arc<Run>> {
-        let num = self.new_file();
-        let name = run_name(&self.prefix, num);
-        let file = self.vfs.open(&name).map_err(se)?;
-        let write = || -> Result<Run> {
-            let mut w = RunWriter::new(file, num)?;
-            fill(&mut w)?;
-            w.finish(self.cache.clone())
+    /// Write runs with what `fill` adds through the [`Splitter`], each
+    /// synced, cut at about `split` bytes. Empty output writes no run. On
+    /// failure, remove what was written.
+    fn write_runs(
+        &self,
+        split: u64,
+        fill: impl FnOnce(&mut Splitter<'_>) -> Result<()>,
+    ) -> Result<Vec<Arc<Run>>> {
+        let mut s = Splitter {
+            lsm: self,
+            split,
+            open: None,
+            done: Vec::new(),
         };
-        match write() {
-            Ok(run) => Ok(Arc::new(run)),
+        let r = fill(&mut s).and_then(|()| s.cut());
+        let Splitter { open, done, .. } = s;
+        match r {
+            Ok(()) => Ok(done),
             Err(e) => {
-                let _ = self.vfs.remove(&name);
+                for run in &done {
+                    let _ = self.vfs.remove(&run_name(&self.prefix, run.num));
+                }
+                if let Some((_, num)) = open {
+                    let _ = self.vfs.remove(&run_name(&self.prefix, num));
+                }
                 Err(e)
             }
         }
@@ -417,15 +525,34 @@ impl Lsm {
     /// Commit a change that adds `new` runs; if it fails, remove them.
     fn commit_or_remove(
         &self,
-        new: &Arc<Run>,
+        new: &[Arc<Run>],
         install: impl Fn(&Version) -> Version,
     ) -> Result<()> {
         self.commit(install).inspect_err(|_| {
-            let _ = self.vfs.remove(&run_name(&self.prefix, new.num));
+            for r in new {
+                let _ = self.vfs.remove(&run_name(&self.prefix, r.num));
+            }
         })
     }
 
-    /// Flush the oldest frozen memtable. Returns false if there was none.
+    /// Bytes at which compaction output is cut into another run: about a
+    /// memtable, so a compaction step rewrites a bounded amount.
+    fn file_bytes(&self) -> u64 {
+        self.opts.memtable_bytes as u64
+    }
+
+    /// How much level `level` (1 and below) holds before it is compacted
+    /// into the next.
+    fn target(&self, level: usize) -> u64 {
+        let mut t = (L0_TRIGGER * self.opts.memtable_bytes) as u64;
+        for _ in 1..level {
+            t = t.saturating_mul(self.opts.size_ratio);
+        }
+        t
+    }
+
+    /// Flush the oldest frozen memtable into level 0. Returns false if
+    /// there was none.
     fn flush_one(&self) -> Result<bool> {
         let _f = self.flush.lock().expect("flush lock poisoned");
         self.check_failed()?;
@@ -433,9 +560,10 @@ impl Lsm {
             return Ok(false);
         };
         // A newer run cannot exist below an older one, and nothing older is
-        // left in memory: no tombstone can be dropped here.
-        let run = self.write_run(|w| mem.for_each_latest(|k, v| w.add(k, v)))?;
-        self.commit_or_remove(&run, |v| Version {
+        // left in memory: no tombstone can be dropped here. One run, however
+        // large: level 0 runs overlap anyway.
+        let new = self.write_runs(u64::MAX, |s| mem.for_each_latest(|k, v| s.add(k, v)))?;
+        self.commit_or_remove(&new, |v| Version {
             mem: v.mem.clone(),
             frozen: v
                 .frozen
@@ -443,74 +571,127 @@ impl Lsm {
                 .filter(|(m, _)| !Arc::ptr_eq(m, &mem))
                 .cloned()
                 .collect(),
-            runs: {
-                let mut r = vec![run.clone()];
-                r.extend(v.runs.iter().cloned());
-                r
-            },
+            l0: new.iter().chain(&v.l0).cloned().collect(),
+            levels: v.levels.clone(),
             durable_tag: tag,
         })?;
         Ok(true)
     }
 
-    /// Merge the newest runs once there are `size_ratio` of similar size
-    /// (size-tiered): starting from the newest, a run joins while it is no
-    /// larger than all the newer ones together. Each byte is then rewritten
-    /// about log_ratio(data / memtable) times. With `force`, merge the
-    /// newest two regardless. Returns false if nothing needed merging.
-    fn merge_one(&self, force: bool) -> Result<bool> {
-        match self.start_merge(force)? {
+    /// Run the most urgent compaction, if any is due and possible.
+    fn compact_one(&self) -> Result<bool> {
+        match self.start_compaction()? {
             Some(job) => job.finish().map(|()| true),
             None => Ok(false),
         }
     }
 
-    /// Choose a merge and claim its inputs, without doing it yet. Only runs
-    /// newer than any claimed run are candidates, so merges in progress
-    /// never share a run. While a long merge rewrites old runs, newer ones
-    /// can still be merged as flushes add them. Public so that tests can
-    /// interleave a merge with other work.
-    pub fn start_merge(&self, force: bool) -> Result<Option<MergeJob<'_>>> {
+    /// Choose a compaction and claim what it needs, without doing it yet.
+    /// Levels are tried by how far they are over their size (level 0 by its
+    /// run count), most urgent first. Public so that tests can interleave a
+    /// compaction with other work.
+    pub fn start_compaction(&self) -> Result<Option<Compaction<'_>>> {
         let shared = self.merge.read().expect("merge lock poisoned");
         self.check_failed()?;
-        let mut claimed = self.claimed.lock().expect("claim lock poisoned");
+        let mut claims = self.claimed.lock().expect("claim lock poisoned");
         let v = self.version();
-        let free = v
-            .runs
-            .iter()
-            .position(|r| claimed.contains(&r.num))
-            .unwrap_or(v.runs.len());
-        let runs = &v.runs[..free];
-        let mut take = usize::from(!runs.is_empty());
-        let mut newer = runs.first().map_or(0, |r| r.size);
-        while take < runs.len() && runs[take].size <= newer {
-            newer += runs[take].size;
-            take += 1;
+        let mut due: Vec<(f64, usize)> = vec![(v.l0.len() as f64 / L0_TRIGGER as f64, 0)];
+        for (i, l) in v.levels.iter().enumerate() {
+            due.push((level_bytes(l) as f64 / self.target(i + 1) as f64, i + 1));
         }
-        let width = if force {
-            2
-        } else {
-            self.opts.size_ratio as usize
-        };
-        if take < width.max(2) {
-            if !force || runs.len() < 2 {
-                return Ok(None);
+        due.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (score, level) in due {
+            if score < 1.0 {
+                break;
             }
-            take = 2;
+            let Some((inputs, out)) = self.plan(&v, &mut claims, level) else {
+                continue;
+            };
+            let (lo, hi) = key_range(&inputs);
+            // Tombstones can go only if nothing older for this key range
+            // lies below the output level. Compactions in progress cannot
+            // change that: one moving data below it for these keys would
+            // need runs this one claims.
+            let deeper = v
+                .levels
+                .iter()
+                .skip(out)
+                .any(|l| l.iter().any(|r| r.overlaps(&lo, &hi)));
+            let id = claims.next_job;
+            claims.next_job += 1;
+            claims.runs.extend(inputs.iter().map(|r| r.num));
+            claims.jobs.push((id, out, lo, hi));
+            // A run from level 1 or below that overlaps nothing in the next
+            // level moves down without being rewritten.
+            let trivial = level > 0 && inputs.len() == 1;
+            return Ok(Some(Compaction {
+                lsm: self,
+                id,
+                from: level,
+                out,
+                inputs,
+                bottom: !deeper,
+                trivial,
+                _shared: shared,
+            }));
         }
-        let inputs: Vec<Arc<Run>> = runs[..take].to_vec();
-        claimed.extend(inputs.iter().map(|r| r.num));
-        Ok(Some(MergeJob {
-            lsm: self,
-            // At the bottom no older version can hide behind a tombstone.
-            bottom: take == v.runs.len(),
-            inputs,
-            _shared: shared,
-        }))
+        Ok(None)
+    }
+
+    /// The inputs of a compaction out of `level`, newest first, and the
+    /// level it writes; `None` if what it needs is claimed or its output
+    /// would overlap another compaction's in the same level.
+    fn plan(
+        &self,
+        v: &Version,
+        claims: &mut Claims,
+        level: usize,
+    ) -> Option<(Vec<Arc<Run>>, usize)> {
+        let out = level + 1;
+        let free = |c: &Claims, runs: &[Arc<Run>], lo: &[u8], hi: &[u8]| {
+            runs.iter().all(|r| !c.runs.contains(&r.num))
+                && !c
+                    .jobs
+                    .iter()
+                    .any(|(_, l, a, b)| *l == out && a.as_slice() <= hi && lo <= b.as_slice())
+        };
+        if level == 0 {
+            // All of level 0 at once, one such compaction at a time: its
+            // runs overlap, so a newer one cannot go below an older one.
+            if v.l0.is_empty() {
+                return None;
+            }
+            let (lo, hi) = key_range(&v.l0);
+            let below = overlapping(v.level(1), &lo, &hi);
+            let (lo, hi) = key_range(&[v.l0.clone(), below.clone()].concat());
+            if !free(claims, &[v.l0.clone(), below.clone()].concat(), &lo, &hi) {
+                return None;
+            }
+            return Some(([v.l0.clone(), below].concat(), out));
+        }
+        // One run of this level, taken in key order after the last one
+        // compacted, with what it overlaps in the next level.
+        let runs = v.level(level);
+        if claims.pointers.len() <= level {
+            claims.pointers.resize(level + 1, Vec::new());
+        }
+        let start = runs.partition_point(|r| r.first_key() <= claims.pointers[level].as_slice());
+        for i in (start..runs.len()).chain(0..start) {
+            let run = &runs[i];
+            let below = overlapping(v.level(out), run.first_key(), run.last_key());
+            let inputs = [vec![run.clone()], below].concat();
+            let (lo, hi) = key_range(&inputs);
+            if free(claims, &inputs, &lo, &hi) {
+                claims.pointers[level] = run.last_key().to_vec();
+                return Some((inputs, out));
+            }
+        }
+        None
     }
 
     /// Replace everything with what `f` writes, durably, as the state at
-    /// `tag` (installing a snapshot).
+    /// `tag` (installing a snapshot). The state goes into level 1, cut into
+    /// runs like compaction output.
     pub fn replace_all(
         &self,
         tag: u64,
@@ -524,7 +705,8 @@ impl Lsm {
                 version: Arc::new(Version {
                     mem: Arc::new(Memtable::new()),
                     frozen: Vec::new(),
-                    runs: Vec::new(),
+                    l0: Vec::new(),
+                    levels: Vec::new(),
                     durable_tag: 0,
                 }),
                 seq: 0,
@@ -532,19 +714,24 @@ impl Lsm {
             writes: BTreeMap::new(),
         };
         f(&mut view)?;
-        let run = self.write_run(|w| {
+        let new = self.write_runs(self.file_bytes(), |s| {
             for (k, v) in &view.writes {
                 if let Some(v) = v {
-                    w.add(k, Some(v))?;
+                    s.add(k, Some(v))?;
                 }
             }
             Ok(())
         })?;
-        let old = self.version().runs.clone();
-        self.commit_or_remove(&run, |_| Version {
+        let old: Vec<Arc<Run>> = self.version().runs().cloned().collect();
+        self.commit_or_remove(&new, |_| Version {
             mem: Arc::new(Memtable::new()),
             frozen: Vec::new(),
-            runs: vec![run.clone()],
+            l0: Vec::new(),
+            levels: if new.is_empty() {
+                Vec::new()
+            } else {
+                vec![new.clone()]
+            },
             durable_tag: tag,
         })?;
         self.seq.fetch_add(1, Ordering::AcqRel);
@@ -562,77 +749,140 @@ impl Lsm {
         let v = self.version();
         (
             v.frozen.len(),
-            v.runs.len(),
-            v.runs.iter().map(|r| r.entries).sum(),
+            v.runs().count(),
+            v.runs().map(|r| r.entries).sum(),
         )
+    }
+
+    /// Runs and bytes in each level, level 0 first.
+    pub fn levels(&self) -> Vec<(usize, u64)> {
+        let v = self.version();
+        std::iter::once(&v.l0)
+            .chain(&v.levels)
+            .map(|l| (l.len(), level_bytes(l)))
+            .collect()
     }
 }
 
-/// A merge whose inputs are claimed: [`MergeJob::finish`] writes the
-/// merged run and installs it in their place. Dropping it unclaims them.
-pub struct MergeJob<'a> {
+/// Writes compaction or flush output as runs of about `split` bytes,
+/// creating each file only once it has an entry.
+pub struct Splitter<'a> {
     lsm: &'a Lsm,
-    /// Contiguous runs, newest first.
+    split: u64,
+    open: Option<(RunWriter, u64)>,
+    done: Vec<Arc<Run>>,
+}
+
+impl Splitter<'_> {
+    fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        if self.open.is_none() {
+            let num = self.lsm.new_file();
+            let file = self
+                .lsm
+                .vfs
+                .open(&run_name(&self.lsm.prefix, num))
+                .map_err(se)?;
+            self.open = Some((RunWriter::new(file, num)?, num));
+        }
+        let (w, _) = self.open.as_mut().expect("a run is open");
+        w.add(key, value)?;
+        if w.bytes() >= self.split {
+            self.cut()?;
+        }
+        Ok(())
+    }
+
+    /// Finish the open run, if any.
+    fn cut(&mut self) -> Result<()> {
+        if let Some((w, _)) = self.open.take() {
+            self.done.push(Arc::new(w.finish(self.lsm.cache.clone())?));
+        }
+        Ok(())
+    }
+}
+
+/// A compaction whose inputs are claimed: [`Compaction::finish`] writes its
+/// output and installs it in their place. Dropping it releases the claims.
+pub struct Compaction<'a> {
+    lsm: &'a Lsm,
+    id: u64,
+    /// The level the first input comes from, and the level written.
+    from: usize,
+    out: usize,
+    /// Runs from `from` (newest first), then the runs of `out` they
+    /// overlap.
     inputs: Vec<Arc<Run>>,
+    /// Whether nothing older for these keys lies below `out`, so
+    /// tombstones can go.
     bottom: bool,
+    /// One run moving down a level as it is.
+    trivial: bool,
     _shared: std::sync::RwLockReadGuard<'a, ()>,
 }
 
-impl MergeJob<'_> {
+impl Compaction<'_> {
     pub fn finish(self) -> Result<()> {
         let lsm = self.lsm;
-        let (inputs, bottom) = (&self.inputs, self.bottom);
-        let last = inputs.len() - 1;
-        let merged = {
-            let cursors: Vec<RunCursor> = inputs
+        let (from, out, bottom) = (self.from, self.out, self.bottom);
+        let new = if self.trivial {
+            self.inputs.clone()
+        } else {
+            let cursors: Vec<RunCursor> = self
+                .inputs
                 .iter()
                 .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false, false))
                 .collect();
-            let it = Merge::new(cursors, false)?.entries();
-            lsm.write_run(|w| {
-                for e in it {
-                    let (k, v) = e?;
-                    // At the bottom no older version can hide behind a
-                    // tombstone.
-                    if !(bottom && v.is_none()) {
-                        w.add(&k, v.as_deref())?;
+            let mut merge = Merge::new(cursors, false)?;
+            lsm.write_runs(lsm.file_bytes(), |s| {
+                while let Some(r) = merge.next_with(|k, v| {
+                    if bottom && v.is_none() {
+                        Ok(())
+                    } else {
+                        s.add(k, v)
                     }
+                })? {
+                    r?;
                 }
                 Ok(())
             })?
         };
-        lsm.commit_or_remove(&merged, |cur| {
-            // Flushes may have added newer runs above the inputs, and other
-            // merges may have replaced runs elsewhere; the inputs themselves
-            // are unchanged, since only the merge that claimed a run
-            // removes it.
-            let at = cur
-                .runs
+        let inputs = &self.inputs;
+        let install = |cur: &Version| {
+            // Only this compaction removes its inputs: they are all still
+            // installed, where they were.
+            let gone = |r: &Arc<Run>| inputs.iter().any(|x| Arc::ptr_eq(x, r));
+            let present =
+                |level: usize, r: &Arc<Run>| cur.level(level).iter().any(|x| Arc::ptr_eq(x, r));
+            assert!(
+                inputs.iter().all(|r| present(from, r) || present(out, r)),
+                "compaction inputs are still installed"
+            );
+            let l0: Vec<Arc<Run>> = cur.l0.iter().filter(|r| !gone(r)).cloned().collect();
+            let mut levels: Vec<Vec<Arc<Run>>> = cur
+                .levels
                 .iter()
-                .position(|r| Arc::ptr_eq(r, &inputs[0]))
-                .expect("merge inputs are still installed");
-            assert!(
-                cur.runs.len() >= at + inputs.len()
-                    && inputs
-                        .iter()
-                        .zip(&cur.runs[at..])
-                        .all(|(a, b)| Arc::ptr_eq(a, b)),
-                "merge inputs are contiguous"
-            );
-            assert!(
-                !bottom || at + inputs.len() == cur.runs.len(),
-                "a bottom merge's inputs are still the oldest runs"
-            );
-            let mut r: Vec<Arc<Run>> = cur.runs[..at].to_vec();
-            r.push(merged.clone());
-            r.extend(cur.runs[at + last + 1..].iter().cloned());
-            Version {
-                mem: cur.mem.clone(),
-                frozen: cur.frozen.clone(),
-                runs: r,
-                durable_tag: cur.durable_tag,
+                .map(|l| l.iter().filter(|r| !gone(r)).cloned().collect())
+                .collect();
+            if levels.len() < out {
+                levels.resize(out, Vec::new());
             }
-        })?;
+            let level = &mut levels[out - 1];
+            level.extend(new.iter().cloned());
+            level.sort_by(|a, b| a.first_key().cmp(b.first_key()));
+            assert!(
+                level.windows(2).all(|w| w[0].last_key() < w[1].first_key()),
+                "runs of a level have disjoint key ranges"
+            );
+            while levels.last().is_some_and(Vec::is_empty) {
+                levels.pop();
+            }
+            cur.with_runs(l0, levels)
+        };
+        if self.trivial {
+            lsm.commit(install)?;
+            return Ok(());
+        }
+        lsm.commit_or_remove(&new, install)?;
         for r in inputs {
             lsm.vfs.remove(&run_name(&lsm.prefix, r.num)).map_err(se)?;
         }
@@ -640,11 +890,14 @@ impl MergeJob<'_> {
     }
 }
 
-impl Drop for MergeJob<'_> {
+impl Drop for Compaction<'_> {
     fn drop(&mut self) {
         // Invariant: no code panics while holding this lock.
-        let mut claimed = self.lsm.claimed.lock().expect("claim lock poisoned");
-        claimed.retain(|n| !self.inputs.iter().any(|r| r.num == *n));
+        let mut claims = self.lsm.claimed.lock().expect("claim lock poisoned");
+        claims
+            .runs
+            .retain(|n| !self.inputs.iter().any(|r| r.num == *n));
+        claims.jobs.retain(|(id, _, _, _)| *id != self.id);
     }
 }
 
@@ -670,8 +923,17 @@ impl ReadView {
             }
         }
         let h = run::hash(key);
-        for r in &v.runs {
+        for r in &v.l0 {
             if let Some(s) = r.get(key, h)? {
+                return Ok(s);
+            }
+        }
+        // At most one run per level can hold the key.
+        for level in &v.levels {
+            let i = level.partition_point(|r| r.last_key() < key);
+            if let Some(r) = level.get(i).filter(|r| r.first_key() <= key)
+                && let Some(s) = r.get(key, h)?
+            {
                 return Ok(s);
             }
         }
@@ -707,13 +969,21 @@ impl ReadView {
                 reverse,
             )));
         }
-        for r in &v.runs {
+        for r in &v.l0 {
             sources.push(Source::Run(RunCursor::new(
                 r,
                 lo.clone(),
                 hi.clone(),
                 reverse,
                 true,
+            )));
+        }
+        for level in &v.levels {
+            sources.push(Source::Level(LevelCursor::new(
+                level,
+                lo.clone(),
+                hi.clone(),
+                reverse,
             )));
         }
         let mut merge = Merge::new(sources, reverse)?;
@@ -833,9 +1103,87 @@ impl Cursor for RunCursor<'_> {
     }
 }
 
+/// Walks one level's runs in key order (or reverse), one run at a time:
+/// their key ranges are disjoint, so this is a sorted source.
+struct LevelCursor<'a> {
+    runs: &'a [Arc<Run>],
+    lo: Bound<Vec<u8>>,
+    hi: Bound<Vec<u8>>,
+    reverse: bool,
+    /// The next run to open, if any, and the cursor on the current one.
+    next: Option<usize>,
+    cur: Option<RunCursor<'a>>,
+}
+
+impl<'a> LevelCursor<'a> {
+    fn new(runs: &'a [Arc<Run>], lo: Bound<Vec<u8>>, hi: Bound<Vec<u8>>, reverse: bool) -> Self {
+        let next = if reverse {
+            // The last run that starts at or below `hi`.
+            runs.partition_point(|r| match &hi {
+                Bound::Included(h) => r.first_key() <= h.as_slice(),
+                Bound::Excluded(h) => r.first_key() < h.as_slice(),
+                Bound::Unbounded => true,
+            })
+            .checked_sub(1)
+        } else {
+            // The first run that ends at or above `lo`.
+            Some(runs.partition_point(|r| match &lo {
+                Bound::Included(l) => r.last_key() < l.as_slice(),
+                Bound::Excluded(l) => r.last_key() <= l.as_slice(),
+                Bound::Unbounded => false,
+            }))
+            .filter(|i| *i < runs.len())
+        };
+        LevelCursor {
+            runs,
+            lo,
+            hi,
+            reverse,
+            next,
+            cur: None,
+        }
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        if let Some(c) = &mut self.cur {
+            c.advance()?;
+            if c.key().is_some() {
+                return Ok(());
+            }
+        }
+        self.cur = None;
+        while let Some(i) = self.next {
+            let run = &self.runs[i];
+            // Runs past the bounds hold nothing within them.
+            let within = if self.reverse {
+                run::after_lo(run.last_key(), &self.lo)
+            } else {
+                run::before_hi(run.first_key(), &self.hi)
+            };
+            if !within {
+                self.next = None;
+                break;
+            }
+            self.next = if self.reverse {
+                i.checked_sub(1)
+            } else {
+                Some(i + 1).filter(|n| *n < self.runs.len())
+            };
+            let mut c = RunCursor::new(run, self.lo.clone(), self.hi.clone(), self.reverse, true);
+            c.advance()?;
+            if c.key().is_some() {
+                self.cur = Some(c);
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 enum Source<'a> {
     Mem(MemCursor<'a>),
     Run(RunCursor<'a>),
+    Level(LevelCursor<'a>),
 }
 
 impl Cursor for Source<'_> {
@@ -843,12 +1191,14 @@ impl Cursor for Source<'_> {
         match self {
             Source::Mem(m) => m.cur.as_ref().map(|(k, _)| k.as_slice()),
             Source::Run(r) => r.key(),
+            Source::Level(l) => l.cur.as_ref()?.key(),
         }
     }
     fn value(&self) -> Option<&[u8]> {
         match self {
             Source::Mem(m) => m.cur.as_ref().and_then(|(_, v)| v.as_deref()),
             Source::Run(r) => r.value(),
+            Source::Level(l) => l.cur.as_ref()?.value(),
         }
     }
     fn advance(&mut self) -> Result<()> {
@@ -858,6 +1208,7 @@ impl Cursor for Source<'_> {
                 Ok(())
             }
             Source::Run(r) => r.advance(),
+            Source::Level(l) => l.advance(),
         }
     }
 }
@@ -918,14 +1269,6 @@ impl<C: Cursor> Merge<C> {
         }
         Ok(Some(out))
     }
-
-    /// The remaining entries, copied out (for writing runs).
-    fn entries(mut self) -> impl Iterator<Item = Result<Entry>> {
-        std::iter::from_fn(move || {
-            self.next_with(|k, v| (k.to_vec(), v.map(<[u8]>::to_vec)))
-                .transpose()
-        })
-    }
 }
 
 /// The list of live runs and the durable tag.
@@ -933,12 +1276,15 @@ impl<C: Cursor> Merge<C> {
 struct Manifest {
     durable_tag: u64,
     next_file: u64,
-    /// Newest first.
-    runs: Vec<u64>,
+    /// Each run with its level: level 0 newest first, then each level in
+    /// key order.
+    runs: Vec<(u64, u8)>,
 }
 
 const MANIFEST_MAGIC: u64 = 0x7a65_7461_4d41_4e31; // "zetaMAN1"
-const MANIFEST_FORMAT: u32 = 1;
+/// Format 2 records each run's level (E-0057). Format 1, from before
+/// levels, listed runs newest first; they read as level 0.
+const MANIFEST_FORMAT: u32 = 2;
 
 impl Manifest {
     fn write(&self, vfs: &dyn Vfs, name: &str) -> Result<()> {
@@ -948,8 +1294,9 @@ impl Manifest {
         b.extend_from_slice(&self.durable_tag.to_le_bytes());
         b.extend_from_slice(&self.next_file.to_le_bytes());
         b.extend_from_slice(&(self.runs.len() as u32).to_le_bytes());
-        for r in &self.runs {
+        for (r, level) in &self.runs {
             b.extend_from_slice(&r.to_le_bytes());
+            b.push(*level);
         }
         let crc = crc32c(&b);
         b.extend_from_slice(&crc.to_le_bytes());
@@ -975,17 +1322,24 @@ impl Manifest {
         }
         let u64_at = |i: usize| u64::from_le_bytes(body[i..i + 8].try_into().expect("8 bytes"));
         let u32_at = |i: usize| u32::from_le_bytes(body[i..i + 4].try_into().expect("4 bytes"));
-        if u64_at(0) != MANIFEST_MAGIC || u32_at(8) != MANIFEST_FORMAT {
+        let format = u32_at(8);
+        if u64_at(0) != MANIFEST_MAGIC || !(1..=MANIFEST_FORMAT).contains(&format) {
             return Err(Error::Corruption(format!("{name}: not a manifest")));
         }
         let n = u32_at(28) as usize;
-        if body.len() != 32 + 8 * n {
+        let each = if format == 1 { 8 } else { 9 };
+        if body.len() != 32 + each * n {
             return Err(Error::Corruption(format!("{name}: bad length")));
         }
         Ok(Some(Manifest {
             durable_tag: u64_at(12),
             next_file: u64_at(20),
-            runs: (0..n).map(|i| u64_at(32 + 8 * i)).collect(),
+            runs: (0..n)
+                .map(|i| {
+                    let at = 32 + each * i;
+                    (u64_at(at), if format == 1 { 0 } else { body[at + 8] })
+                })
+                .collect(),
         }))
     }
 }

@@ -174,12 +174,15 @@ blocking apply (E-0037).
 
 ```
  apply ──► active memtable ──freeze(tag)──► frozen memtables ──flush──► runs
-           (BTreeMap, every               (≤ max_frozen; beyond         (sorted files,
-            version tagged with            that the writer flushes       newest first)
-            a commit sequence no.)         before its next commit)            │
-                                                       merge (size-tiered) ◄──┘
- MANIFEST-n: live runs + durable tag (= applied index of the newest flushed
- memtable), written and fsynced before the change is installed.
+           (BTreeMap, every               (≤ max_frozen; beyond         level 0
+            version tagged with            that the writer flushes       (runs overlap,
+            a commit sequence no.)         before its next commit)        newest first)
+                                                                              │ all of it, at 4 runs
+                                                      level 1: disjoint runs ◄┘
+                                                         │ one run at a time, over target
+                                                      level 2 (× size_ratio) ... level n
+ MANIFEST-n: live runs with their levels + durable tag (= applied index of
+ the newest flushed memtable), written and fsynced before it is installed.
 ```
 
 - A commit tags its writes with a sequence number; a reader takes the
@@ -189,21 +192,29 @@ blocking apply (E-0037).
   merge never leaves a burst of dirty pages for the Raft log's fsyncs to
   wait behind (E-0049).
 - `freeze` happens when the memtable is full or at a checkpoint. Flushing
-  and merging run on the server's two `zeta-storage` threads, or in the
+  and compaction run on the server's two `zeta-storage` threads, or in the
   simulator at random moments, never on the replica thread. Each worker
-  flushes first and merges otherwise. A merge claims its input runs, and a
-  new merge only takes runs newer than every claimed one, so new runs are
-  merged while a long merge of old ones goes on (E-0054).
+  flushes first; background work runs one compaction at a time, so a
+  worker is always free to flush (E-0057).
 - Cursors read ahead on a cache miss: one block, then twice as many at
   each further miss, up to 64 blocks (256 KiB) in one read. Merges read
   the same way but leave the block cache alone.
 - A run is blocks of 4 KiB with a CRC each, then a block index and a bloom
   filter (10 bits per key), which stay in memory, then a footer.
-- Merging is size-tiered: from the newest run down, a run joins while it is
-  no larger than all newer ones together, and `size_ratio` such runs merge
-  into one. Each byte is rewritten about log_ratio(data / memtable) times.
-  Tombstones are dropped at the bottom. From 12 runs on, background work
-  merges before it flushes; at 20, writers stall until a merge is done.
+- Compaction is leveled, as in RocksDB (E-0057). Level 0 holds flushed
+  runs, which overlap; at 4 of them, all are merged with the level-1 runs
+  they overlap. Below, each level's runs have disjoint key ranges; level 1
+  holds 4 memtables and each further level `size_ratio` times more. A level
+  over its target pushes one run, taken in key order round-robin, into the
+  runs it overlaps in the next level; a run that overlaps nothing moves
+  down without a rewrite. Output is cut into runs of about a memtable.
+  Tombstones go when nothing below the output level overlaps the keys.
+  A point read checks level 0 and then at most one run per level; a scan
+  merges the level-0 runs and one cursor per level.
+- Compactions claim their input runs and reserve the key range they write
+  in their output level, so several can run at once without sharing a run
+  or writing overlapping runs into one level. At 20 runs in level 0,
+  writers stall and compact.
 - Backpressure runs before a commit (`make_room`), never after, so a write
   that returns an error was not applied. A checkpoint does not freeze again
   while an earlier frozen memtable still waits for its flush.

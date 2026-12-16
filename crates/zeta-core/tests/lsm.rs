@@ -280,15 +280,16 @@ fn run(seed: u64) {
             assert_eq!(full(&lsm.read()), model, "{}: full state", ctx(step));
         }
         // Backpressure holds frozen memtables to max_frozen, plus the one
-        // frozen after the last write, and runs below the stall limit, plus
-        // the flushes of one make_room.
-        let (frozen, runs, _) = lsm.shape();
+        // frozen after the last write, and level 0 below the stall limit,
+        // plus the flushes of one make_room.
+        let (frozen, _, _) = lsm.shape();
         assert!(
             frozen <= opts.max_frozen + 1,
             "{}: {frozen} frozen",
             ctx(step)
         );
-        assert!(runs <= 20 + 4, "{}: {runs} runs", ctx(step));
+        let l0 = lsm.levels()[0].0;
+        assert!(l0 <= 20 + 4, "{}: {l0} runs in level 0", ctx(step));
     }
     while lsm.background_work().unwrap() {}
     assert_eq!(full(&lsm.read()), model, "{}: final state", ctx(3000));
@@ -491,16 +492,16 @@ fn concurrent_readers_see_whole_commits() {
         }
         stop.store(true, Ordering::Relaxed);
     });
-    let (_, runs, _) = lsm.shape();
-    assert!(runs <= 20, "{runs} runs");
+    let l0 = lsm.levels()[0].0;
+    assert!(l0 <= 20, "{l0} runs in level 0");
 }
 
-/// Merges in progress interleaved with commits, flushes and other merges:
-/// several merges may hold claimed runs at once, finish in any order, or
-/// be abandoned, and readers must always see the model. Ends with a crash,
+/// Compactions in progress interleaved with commits, flushes and other
+/// compactions: several may hold claimed runs at once, finish in any order,
+/// or be abandoned, and readers must always see the model. Ends with a crash,
 /// after which the engine holds exactly the state at its durable tag.
 #[test]
-fn merges_in_progress_interleave_with_other_work() {
+fn compactions_in_progress_interleave_with_other_work() {
     for seed in seeds(40) {
         let mut rng = SimRng::new(seed);
         let ctx = |step: usize| format!("seed {seed} step {step}");
@@ -547,7 +548,7 @@ fn merges_in_progress_interleave_with_other_work() {
                 }
                 65..75 => {
                     if jobs.len() < 3
-                        && let Some(job) = lsm.start_merge(rng.chance(1, 3)).unwrap()
+                        && let Some(job) = lsm.start_compaction().unwrap()
                     {
                         started += 1;
                         if !jobs.is_empty() {
@@ -571,10 +572,11 @@ fn merges_in_progress_interleave_with_other_work() {
         }
         drop(jobs);
         while lsm.background_work().unwrap() {}
+        let deepest = lsm.levels().len();
         assert_eq!(full(&lsm.read()), model, "{}: final state", ctx(2000));
         assert!(
-            seed > 0 || (started > 0 && concurrent > 0),
-            "{started} {concurrent}"
+            seed > 0 || (started > 0 && concurrent > 0 && deepest >= 4),
+            "{started} {concurrent} {deepest}"
         );
         let durable = lsm.durable_tag();
         drop(lsm);
@@ -587,4 +589,86 @@ fn merges_in_progress_interleave_with_other_work() {
             "seed {seed}: state after crash"
         );
     }
+}
+
+/// A manifest of format 1, from before levels, still opens: its runs,
+/// listed newest first, become level 0 (R-STOR-2), and compaction then
+/// moves them into levels as usual.
+// spec: R-STOR-2
+#[test]
+fn reads_a_format_1_manifest() {
+    use zeta_core::crc::crc32c;
+    use zeta_core::vfs::Vfs;
+    let vfs = SimVfs::new();
+    let opts = LsmOptions {
+        memtable_bytes: 1 << 10,
+        max_frozen: 4,
+        size_ratio: 3,
+        ..LsmOptions::default()
+    };
+    let mut model = Model::new();
+    {
+        let lsm = Lsm::open(Arc::new(vfs.clone()), "s", opts.clone()).unwrap();
+        // Three runs in level 0, overlapping, newer ones overwriting.
+        for round in 1..=3u64 {
+            lsm.write(|w| {
+                for i in 0..30u64 {
+                    let (k, v) = ((i * round % 40).to_be_bytes(), round.to_be_bytes());
+                    w.insert(&k, &v)?;
+                    model.insert(k.to_vec(), v.to_vec());
+                }
+                Ok(())
+            })
+            .unwrap();
+            lsm.freeze(round);
+            // Flush only: a compaction would move runs out of level 0.
+            while lsm.frozen() > 0 {
+                lsm.make_room().unwrap();
+                if lsm.frozen() > 0 {
+                    lsm.background_work().unwrap();
+                }
+            }
+        }
+        assert_eq!(lsm.levels()[0].0, 3);
+    }
+    // Rewrite the live manifest as format 1: the same runs, newest first,
+    // without levels.
+    let name = vfs
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.starts_with("s-MANIFEST-"))
+        .unwrap();
+    let f = vfs.open(&name).unwrap();
+    let mut b = vec![0u8; f.len().unwrap() as usize];
+    f.read(0, &mut b).unwrap();
+    let n = u32::from_le_bytes(b[28..32].try_into().unwrap()) as usize;
+    let mut v1 = b[..32].to_vec();
+    v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+    for i in 0..n {
+        let at = 32 + 9 * i;
+        assert_eq!(b[at + 8], 0, "level 0");
+        v1.extend_from_slice(&b[at..at + 8]);
+    }
+    let crc = crc32c(&v1);
+    v1.extend_from_slice(&crc.to_le_bytes());
+    f.set_len(0).unwrap();
+    f.write(0, &v1).unwrap();
+    f.sync_data().unwrap();
+    drop(f);
+    let lsm = Lsm::open(Arc::new(vfs.clone()), "s", opts).unwrap();
+    assert_eq!(lsm.levels()[0].0, 3);
+    assert_eq!(full(&lsm.read()), model);
+    assert_eq!(lsm.durable_tag(), 3);
+    // A fourth run reaches the trigger for compacting level 0.
+    lsm.write(|w| {
+        w.insert(b"z", b"4")?;
+        model.insert(b"z".to_vec(), b"4".to_vec());
+        Ok(())
+    })
+    .unwrap();
+    lsm.freeze(4);
+    while lsm.background_work().unwrap() {}
+    assert_eq!(lsm.levels()[0].0, 0, "{:?}", lsm.levels());
+    assert_eq!(full(&lsm.read()), model);
 }

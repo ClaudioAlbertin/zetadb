@@ -494,8 +494,8 @@ Decided (E-0046): (a), as Zeta's own engine, and **the replication log
 doubles as the storage WAL**: the engine has no log of its own, records
 the log index each commit applies, and after a crash holds exactly the
 state at its last durable index; the log replays the rest. Compaction is
-size-tiered today; pacing it deterministically per batch of writes, as in
-(a), is still to do (ROADMAP).
+leveled, as in RocksDB (E-0057); pacing it deterministically per batch of
+writes, as in (a), is still to do (ROADMAP).
 
 ---
 

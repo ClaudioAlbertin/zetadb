@@ -1465,3 +1465,57 @@ durable writes is a candidate; we have not looked. W4 is 585/s because a scan
 is one range read plus 100 point reads of 1 KiB, about 59 k reads/s; the
 point reads of one scan share a read version and a round trip, and that
 the rate stays near W1's suggests the storage process is the limit.
+
+## E-0057 · 2026-12-17 · Decision (on a branch) · Leveled compaction
+
+Affects: SPEC §5, R-STOR-2, R-LAT-3, the manifest format (format 2).
+Follows E-0054 and E-0055. Built on branch `experiment/leveled` at the
+owner's request; the format change awaits approval before it merges.
+
+**Why.** Size-tiered merging left old versions in older runs: settled, the
+engine held 1.89 M entries for 1 M keys, 1.9 GB on disk against RocksDB's
+1.15 GB, which no longer fit a node's page cache, and scans fell to 2.2 k/s.
+It also rewrote most of the data in single merges, the source of the
+remaining write stalls (E-0055).
+
+**What.** Leveled compaction as in RocksDB: level 0 holds flushed runs,
+which overlap; levels below hold runs with disjoint key ranges, level 1
+four memtables and each further level `size_ratio` (now 10) times more.
+Level 0 is merged with what it overlaps in level 1 once it has four runs;
+a level over its target pushes one run, round-robin by key, into what it
+overlaps below, or moves it down as it is if it overlaps nothing. Output
+is cut into runs of about a memtable. Compactions keep claiming their
+inputs and also reserve the key range they write in their output level,
+so several may run at once. Background work runs one at a time so that a
+worker is always free to flush, as RocksDB keeps a slot for flushes.
+
+The manifest records each run's level (format 2). Format 1 still opens,
+with every run in level 0 (R-STOR-2), and a test rewrites a manifest to
+format 1 to check it.
+
+**Tests.** The model tests reach six levels and up to 86 compactions
+started while another was open. Mutations that always drop tombstones,
+start a level cursor one run late, or move a run down a level although it
+overlaps the next are all caught. A check that also looked at compactions
+in progress before dropping tombstones was removed: the claims already
+make it impossible to fail, and no mutation of it could be caught.
+
+**Results** (Linux, 1 M keys of 1 KiB, as in E-0054; reads settled):
+
+| ops/s | size-tiered | leveled | RocksDB |
+|---|---|---|---|
+| on disk | 1.94 GB | 1.07–1.13 GB | 1.15 GB |
+| get, 1 thread | 212 k | 174–239 k | 170 k |
+| get, 4 threads | 245 k | 370–398 k | 245 k |
+| scan 100 | 2.2 k | 10.8 k | 8.1 k |
+| load | 436–458 k | 424–618 k | 426–498 k |
+| overwrite | 256–321 k | 302–347 k | 406–432 k |
+| worst write stall | 0.66–0.98 s | 0.5–0.9 s | 37 ms |
+
+Reads and space now match or beat RocksDB. Writes do not, and the stalls
+remain: level 0's compaction takes all of level 0 and everything it
+overlaps in level 1, 1–2 GB and 2.8 s once level 1 has grown past its
+target, and flushes fall behind while it saturates the node. Next, in
+order: slow writers gradually instead of stopping them (RocksDB's delayed
+writes), compact within level 0 when it piles up, and split level 0's
+compaction by key range so that it is bounded like the others.

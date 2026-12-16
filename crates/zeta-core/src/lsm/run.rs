@@ -97,6 +97,11 @@ impl RunWriter {
         })
     }
 
+    /// Bytes of the run so far, without its index and filter.
+    pub fn bytes(&self) -> u64 {
+        self.off + (self.out.len() - self.block_start) as u64
+    }
+
     pub fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
         assert!(
             self.hashes.is_empty() || self.last.as_slice() < key,
@@ -197,11 +202,17 @@ impl RunWriter {
         Ok(Run {
             num: self.num,
             file: self.file,
+            first: self
+                .index
+                .first()
+                .map(|(k, _, _)| k.clone())
+                .unwrap_or_default(),
             index: self.index,
             bloom,
             cache,
             size,
             entries: self.hashes.len() as u64,
+            last: self.last,
         })
     }
 }
@@ -217,6 +228,9 @@ pub struct Run {
     /// File size in bytes.
     pub size: u64,
     pub entries: u64,
+    /// The smallest and largest key (empty if the run has no entries).
+    first: Vec<u8>,
+    last: Vec<u8>,
 }
 
 impl Run {
@@ -283,15 +297,42 @@ impl Run {
         if end != index_off {
             return Err(corrupt("bad block index", num));
         }
-        Ok(Run {
+        let mut run = Run {
             num,
             file,
+            first: index.first().map(|(k, _, _)| k.clone()).unwrap_or_default(),
             index,
             bloom,
             cache,
             size,
             entries,
-        })
+            last: Vec::new(),
+        };
+        // The largest key is the last entry of the last block.
+        if let Some(i) = run.index.len().checked_sub(1) {
+            let b = run.block(i)?;
+            let n = b
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| corrupt("empty block", num))?;
+            run.last = b.key(n).to_vec();
+        }
+        Ok(run)
+    }
+
+    /// The smallest key in the run.
+    pub fn first_key(&self) -> &[u8] {
+        &self.first
+    }
+
+    /// The largest key in the run.
+    pub fn last_key(&self) -> &[u8] {
+        &self.last
+    }
+
+    /// Whether the run may hold keys within `[lo, hi]`.
+    pub fn overlaps(&self, lo: &[u8], hi: &[u8]) -> bool {
+        self.first.as_slice() <= hi && lo <= self.last.as_slice()
     }
 
     /// Block `i`, from the cache or read and verified.
@@ -532,7 +573,7 @@ pub struct RunCursor<'a> {
     pos: Option<usize>,
 }
 
-fn after_lo(k: &[u8], lo: &Bound<Vec<u8>>) -> bool {
+pub(super) fn after_lo(k: &[u8], lo: &Bound<Vec<u8>>) -> bool {
     match lo {
         Bound::Included(l) => k >= l.as_slice(),
         Bound::Excluded(l) => k > l.as_slice(),
@@ -540,7 +581,7 @@ fn after_lo(k: &[u8], lo: &Bound<Vec<u8>>) -> bool {
     }
 }
 
-fn before_hi(k: &[u8], hi: &Bound<Vec<u8>>) -> bool {
+pub(super) fn before_hi(k: &[u8], hi: &Bound<Vec<u8>>) -> bool {
     match hi {
         Bound::Included(h) => k <= h.as_slice(),
         Bound::Excluded(h) => k < h.as_slice(),
