@@ -77,6 +77,14 @@ impl SimDisk {
         self.st().syncs
     }
 
+    /// Stop failing I/O (a restarted process), keeping the contents,
+    /// synced or not.
+    pub fn clear_failure(&self) {
+        let mut st = self.st();
+        st.fail_after = None;
+        st.failed = false;
+    }
+
     /// The image a crash right now would leave behind.
     pub fn crash_image(&self, rng: &mut SimRng) -> Vec<u8> {
         let st = self.st();

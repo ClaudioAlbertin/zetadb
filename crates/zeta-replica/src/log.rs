@@ -377,13 +377,20 @@ impl Replay {
                     // A torn write at the tail: cut it off, so a later
                     // append can never be followed by stale bytes.
                     file.set_len(pos as u64).map_err(io_err)?;
-                    file.sync_data().map_err(io_err)?;
                     break;
                 }
                 return Err(corrupt(format!("segment {id}: bad record at offset {pos}")));
             };
             pos += HEADER + body.len();
             max_index = max_index.max(self.apply(id, body)?);
+        }
+        if last {
+            // After a crash of the process alone, the tail may still be only
+            // in the operating system's cache: what replay saw must be
+            // durable before anything relies on it (votes, acknowledgements,
+            // the state machine's freeze limit), and before a newer segment
+            // makes this one no longer the last.
+            file.sync_data().map_err(io_err)?;
         }
         Ok(max_index)
     }
@@ -609,6 +616,37 @@ mod tests {
         assert_eq!((log.snap_index(), log.last()), (2, 3));
         assert_eq!(log.term(2).unwrap(), 1);
         assert!(log.term(1).is_err());
+    }
+
+    /// Records written but not synced when the process alone crashes are
+    /// still in the operating system's cache at restart. Recovery must make
+    /// them durable before it starts a new segment: after a later power
+    /// loss, the older segment would otherwise end in a torn record, which
+    /// is corruption anywhere but in the last segment. The log also must
+    /// not have counted them (votes, acknowledgements) without that.
+    // spec: R-STOR-3, R-VER-5
+    #[test]
+    fn unsynced_tail_survives_process_crash_then_power_loss() {
+        for seed in 0..50 {
+            let mut rng = SimRng::new(seed);
+            let vfs = SimVfs::new();
+            let open = |vfs: &SimVfs| RaftLog::open_with(Arc::new(vfs.clone()), conf(), 1 << 20);
+            let mut log = open(&vfs).unwrap();
+            log.append(&[ent(1, 1, &rng.bytes(700))]).unwrap();
+            log.sync().unwrap();
+            log.append(&[ent(2, 1, &rng.bytes(3000))]).unwrap();
+            // The write lands, the fsync fails: then the process dies.
+            vfs.arm_failure(1);
+            assert!(log.sync().is_err());
+            drop(log);
+            vfs.clear_failures();
+            let log = open(&vfs).expect("reopen after the process crash");
+            let last = log.last();
+            drop(log);
+            let vfs = vfs.crash(&mut rng);
+            let log = open(&vfs).expect("reopen after the later power loss");
+            assert!(log.last() >= last, "seed {seed}: lost what replay had seen");
+        }
     }
 
     /// Crash at random points, including in the middle of a sync, with

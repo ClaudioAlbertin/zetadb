@@ -149,6 +149,17 @@ impl SimVfs {
         dir.dir_ops_left = Some(ops);
     }
 
+    /// A crash of the process alone: the operating system keeps every file
+    /// as written, synced or not; injected failures stop.
+    pub fn clear_failures(&self) {
+        let mut dir = self.dir();
+        for disk in dir.current.values() {
+            disk.clear_failure();
+        }
+        dir.armed = None;
+        dir.dir_ops_left = None;
+    }
+
     /// Total `sync_data` calls on the files currently present.
     pub fn syncs(&self) -> u64 {
         self.dir().current.values().map(|d| d.syncs()).sum()
