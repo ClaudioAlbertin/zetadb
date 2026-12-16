@@ -1,6 +1,6 @@
 # Building our own consensus: what Zeta can learn from TigerBeetle, FoundationDB and others
 
-Research note for Zeta, a distributed key-value database in Rust (multi-Raft on raft-rs, one shared fsynced Raft log per node as the only WAL, own LSM, everything under a deterministic simulator, code written by AI agents). Date: 2026-12-17. Consensus changes are human-gated; nothing here is a proposal to merge.
+Research note for Zeta, a distributed key-value database in Rust (multi-Raft on raft-rs, one shared fsynced Raft log per node as the only WAL, own LSM, everything under a deterministic simulator, code written by AI agents). Date: 2026-12-17. Consensus changes are human-gated; nothing here is a proposal to merge. Updated 2026-12-16 (later session): section 8 revises scope, verification, effort and risk, and ends with the recommendation of the alternatives research.
 
 ## Method and confidence
 
@@ -96,3 +96,78 @@ Ranked by how often it has bitten others **[analysis from evidence below]**:
 - Run the same simulation seeds on each core (when the interface allows) and compare externally visible histories.
 - Go/Java/C++ systems (Dragonboat, etcd, Ratis, Redpanda, ClickHouse Keeper, NuRaft) run as Docker servers; see `raft-implementations.md` §11.
 - A fair-comparison caveat: with a real fsync per batch on this host the disk dominates; compare also with the fsync replaced by a fixed 50 us delay (power-loss-protected NVMe) to expose library CPU.
+
+## 8. Update 2026-12-16: scope, verification, effort, risk, and the recommendation
+
+New evidence since section 6, from [rust-consensus-crates.md](rust-consensus-crates.md), [raft-rs.md](raft-rs.md) §1b and §3b, [openraft.md](openraft.md) §8b, [raft-implementations.md](raft-implementations.md) §12 and [chained-raft.md](chained-raft.md). Reasoning is **[analysis]** unless sourced.
+
+### 8.1 Scope: what the core must contain, and what Zeta already owns
+
+```
+                      Zeta already owns (stays outside any core)
+ +-------------------------------------------------------------------------+
+ | shared log writer + fsync batching | transport + store-level heartbeats  |
+ | snapshot data (LSM checkpoints)    | ticks, timers, injected Rng, clock  |
+ | apply to the engine                | lease rules (R-HA-2a, E-0036)       |
+ | membership orchestration (stage 3) | persisted-write counting (E-0048)   |
+ +------------------------------------+------------------------------------+
+                                      | events in, commands out
+ +------------------------------------v------------------------------------+
+ | Core a Zeta-owned implementation must supply                             |
+ |  terms, votes, pre-vote, check-quorum, election timeouts from an Rng     |
+ |  log matching, conflict backtracking, truncate/append rules              |
+ |  per-follower progress (probe/replicate/snapshot), inflight by count AND |
+ |   bytes, uncommitted-size limit, commit index from a quorum abstraction  |
+ |  configuration change (joint consensus or one-at-a-time), learners       |
+ |  leadership transfer; ReadIndex with per-leader sequence numbers         |
+ |  the async-persistence contract (ack only what is durable)               |
+ +--------------------------------------------------------------------------+
+```
+
+- **Size.** The Verus port of raft-rs counts **6,563 lines of verified implementation** (non-blank, non-comment, excluding unverified functions), 1,318 lines of specification and 21,793 lines of proof ([ReFlex summary](https://github.com/reflex-prover/reflex/blob/main/docs/ghost-log/raftrs/verification-summary.md), counts of 2026-12-14). That fixes the earlier "3-6k lines" estimate (section 5) at the upper end for something with raft-rs's features, and noraft ("minimal, feature-complete", no pre-vote or check-quorum mentioned) at the lower. The *proof* is 3.3 times the code.
+- **What moves into the core if Zeta owns it:** election suppression and vote conditions tied to store-level support (fortification, P12), because they cannot be bolted on from outside raft-rs (the election timer and check-quorum are internal); everything else on the "already owns" side stays where it is. So a Zeta core is mainly justified by P12, not by speed.
+- **What it removes:** the protobuf types and the `thread_rng` patch; allocation-free messages; the open-bug list of raft-rs.
+
+### 8.2 How to verify it, cheapest first
+
+1. **Port etcd/raft's interaction (datadriven) test scripts** as golden tests against the new core: they encode years of discovered cases (reads, membership, snapshots) **[unverified: etcd/raft's `testdata/` and `rafttest` datadriven harness from memory]**. Also port the regression cases of raft-rs #595-#611 and etcd-io/raft#392.
+2. **Differential testing in the simulator**: the same seed drives the new core and raft-rs through the same fault schedule; compare *invariants* and the **committed sequence per range**, not message bytes (leaders will differ). Divergence in committed values is a bug in one of them; divergence in timing is expected.
+3. **A Rust model in stateright** ([crate](https://crates.io/crates/stateright), MIT) of the core on 3 and 5 nodes with loss, duplication, restart, and the membership change rule, checked exhaustively to a depth. Cheap, runs in CI.
+4. **TLA+ for the parts random simulation reaches rarely**: lease, store-level support and fortification, joint consensus, leader transfer. Base: Ongaro's Raft spec **[unverified: github.com/ongardie/raft.tla]**; CockroachDB and LeaseGuard publish theirs ([arXiv 2512.15659](https://arxiv.org/abs/2512.15659)); the spec is written before the code.
+5. **Refinement proof (stretch):** ReFlex shows a real raft-rs port proved against a Raft spec in Verus (safety only, 270 trusted lines, tools Verus and Z3; it found a number of raft-rs and openraft defects, listed in rust-consensus-crates.md section 2). For Zeta this is a *tool to borrow*, not a requirement: the proof costs 3.3x the code, and tracks a port, not Zeta's integration. Open question whether the verified port could itself be Zeta's core (MIT licence, but a port in Verus's subset of Rust, with the toolchain in the build) **[unverified: size of the delta to raft-rs and performance, which ReFlex reports separately]**.
+6. **Jepsen-style black-box checks** on real containers (real OS, fsync, clocks): openraft runs eight nemesis scenarios on every push to main ([README](https://github.com/databendlabs/openraft)). Zeta's simulator covers partition, loss, duplication, crash; add pause, clock skew and a log-corruption nemesis (sections 3 and 6).
+7. **Mutation testing of the tests** as in E-0036 and E-0048: each mutation of the core must be caught; a mutation score is the acceptance criterion.
+8. **Fresh-agent review** with only the spec and the diff (CLAUDE.md "Reviewing").
+
+### 8.3 Effort and risk
+
+| Item | Estimate **[analysis]** |
+|---|---|
+| Core in Rust, written by agents, to first passing simulator runs | 1-2 weeks of agent time; 5-7k lines, comparable to raft-rs's verified port |
+| TLA+ model of core plus lease/support, with TLC runs | 1-2 weeks; the most valuable part and needed for P12 under any option |
+| Differential and golden-test harness | about 1 week; also useful against a pinned raft-rs |
+| Reaching confidence parity with raft-rs | the long pole: weeks of simulator running at `ZETA_TEST_SCALE` large, plus Jepsen-style runs; no shortcut |
+| Review burden | high: every line is consensus logic and wire protocol, both human-gated |
+
+Risks, ranked by the 2026 evidence: (1) **subtle logic bugs in read, membership and pipelining paths**, exactly where raft-rs, etcd/raft (#392) and openraft (#2245, #2246) all had bugs in 2026; an etcd-descended core inherits the *known* ones, a new core has *unknown* ones; (2) **a second consensus implementation to keep in step** while raft-rs is still used for comparison; (3) **drift** between spec, model and code unless the TLA+ or stateright model is in CI; (4) the one thing that cannot be tested away, a mistaken assumption shared by author and tests (CLAUDE.md's fresh-agent review addresses it).
+
+### 8.4 Recommendation (2026-12-16)
+
+Ranked, with the evidence behind each rank.
+
+1. **Stay on raft-rs and take the E-0061 pin, but pick the revision deliberately.** Reasons: it is the only sans-IO core with all of Zeta's required features and Zeta's simulator results; it is a replaceable layer behind `zeta-replica`; its known defects (raft-rs #599-#611, #595, #600) sit in paths Zeta does not use yet (`batch_append`, caller-reused read contexts) or has not shipped yet (removal of a leader or node, snapshot install), so they can be tested for before stage 3 ships them. Before pinning: (a) read raft-rs's open issues again; (b) put the three removal cases, the entry-less ReadIndex and the snapshot-timeout case into the simulator; (c) decide whether to carry ReFlex's patches in a vendored copy. A vendored copy (option B) is the fallback if upstream does not take correctness fixes by the time stage 3 starts. Gated: dependency source.
+2. **Build the verification that makes any later switch cheap, now.** The golden tests and differential harness (8.2 items 1-3) and a TLA+ model of lease plus store liveness (P12) are needed whether Zeta later vendors raft-rs, adopts openraft or writes its own core, and they raise confidence in raft-rs today. They change no code, format or wire protocol.
+3. **Do not switch to openraft now; keep it as a measured fallback.** Its determinism objection is smaller than E-0022 said (the `Engine` is I/O-free and `rt-sim` is deterministic), its fixes land faster, and it carries flexible quorums. But it needs an async rewrite of the replica thread model, has no shared-log multi-group support, is pre-1.0, and no listed user runs thousands of groups per node. A **spike** (one range, Zeta's log writer behind `RaftLogStorage`, same simulator seeds, 1 KiB values with fsync) is the proportionate way to find out; it needs a new dependency, so it needs approval.
+4. **Do not write our own core yet; prepare so that it is a decision, not a leap.** The gain is protocol freedom (P12 election suppression, allocation-free messages), and neither is measured as needed. Revisit when the TLA+ model of P12 shows that the support protocol needs changes *inside* the Raft core. The path then is option B first (vendor and patch), a new core last.
+5. **No chained, relay or pull topology for voters; keep the hook for learners and snapshots.** With one voter per zone every topology moves the same cross-zone bytes and the star hides any one slow follower. See [chained-raft.md](chained-raft.md) §5. The optional experiment is a deterministic model of star, chain and delegate under a slow member.
+
+**What evidence would change the recommendation:**
+
+| Evidence | Moves to |
+|---|---|
+| raft-rs maintainers decline or ignore correctness fixes through stage 3 start; or a new raft-rs defect that the simulator cannot catch in a path Zeta needs | vendor raft-rs (option B), then possibly openraft |
+| the openraft spike runs Zeta's simulator seeds with no divergence, and matches Zeta's 3-node W2 figures (E-0048) with fsync | openraft, rewriting the replica around its `Engine` and `RaftLogStorage` |
+| the TLA+ model of store-level support needs election or check-quorum changes inside the core | vendored raft-rs with patches, then own core |
+| a profile at thousands of ranges per node shows per-group tick cost or allocation in raft-rs dominating after the shared log writer exists | own core, or vendored raft-rs with allocation fixes |
+| leader NIC or message CPU, not fsync, limits a node; or groups with two or more voters per zone ship | simulate and then prototype a delegate (TiKV-style) topology |
+| ReFlex's verified raft-rs port tracks upstream fixes and proves cheap to depend on | adopt the verified port as the pinned revision |

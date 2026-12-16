@@ -1,6 +1,6 @@
 # Other Raft implementations: what Zeta can learn from them
 
-Survey of etcd/raft, hashicorp/raft, Dragonboat, Apache Ratis, NuRaft (and ClickHouse Keeper), Redpanda's Raft, and CockroachDB's use of etcd/raft, for Zeta, a distributed key-value database in Rust (multi-Raft, shared fsynced Raft log as only WAL, own LSM, deterministic simulation). Date: 2026-12-17.
+Survey of etcd/raft, hashicorp/raft, Dragonboat, Apache Ratis, NuRaft (and ClickHouse Keeper), Redpanda's Raft, and CockroachDB's use of etcd/raft, for Zeta, a distributed key-value database in Rust (multi-Raft, shared fsynced Raft log as only WAL, own LSM, deterministic simulation). Date: 2026-12-17; updated 2026-12-16 (later session: release status and a "what a Zeta-owned core should copy" list, section 12).
 
 ## Method and confidence
 
@@ -130,3 +130,40 @@ Common feature: **none of these figures include per-write fsync on a real disk a
 - **Redpanda:** the official Docker image, `rpk` and `rpk topic produce` / Kafka clients with `acks=all`, `--smp 2 --memory 2G`, fsync default (it flushes on every `acks=-1` batch).
 - **hashicorp/raft:** `hraftd` example or Consul's KV in Docker; set `raft-wal` log store.
 - For a fair comparison with Zeta: 3 nodes in separate containers with 2 CPUs and 2 GiB, 1 KiB values, the library's log with fsync on, no compression, client batching limited to what Zeta's clients do (64 closed-loop clients), report ops/s, p50, p99, p99.9, max, and run 1, 100, 1,000 and 10,000 groups for the multi-group libraries.
+
+## 12. Update 2026-12-16: release status and what a Zeta-owned core should copy
+
+### 12.1 Release and activity check (GitHub API, 2026-12-16)
+
+| Library | Latest release | Last push | Stars | Reading |
+|---|---|---|---|---|
+| etcd-io/raft | v3.7.0, 2026-06-23 (v3.6.0 2025-02-05) | 2026-12-11 | 1.2k | actively maintained; the reference core |
+| hashicorp/raft | v1.8.0, 2026-09-16 (v1.7.3 2025-03-20) | 2026-11-29 | 9.2k | maintained |
+| NuRaft | v3.0.0, 2025-03-31 (v2.1.0 2023-01) | 2026-12-16 | 1.2k | maintained, slowly |
+| Apache Ratis | no GitHub releases; JIRA active | 2026-12-16 | 1.5k | maintained (Ozone) |
+| Dragonboat | v3.3.8, 2023-09-25 | **2025-07-23** | 5.3k | **slow**: no release in 39 months, last push 17 months ago; this confirms the "maintenance looks slow" line of section 3 |
+| raft-rs | 0.7.0, 2023-03-07 | 2026-12-08 | 3.4k | see [raft-rs.md](raft-rs.md) |
+| openraft | 0.10.2, 2026-11-30 | 2026-12-16 | 2.1k | see [openraft.md](openraft.md) |
+
+### 12.2 Correctness lineage matters for a port
+
+raft-rs is a port of etcd/raft and inherits its bugs: the reused-ReadIndex-context stale read was fixed in etcd/raft (etcd-io/raft#392, #397, documented in #398) but is still open in raft-rs ([#600](https://github.com/tikv/raft-rs/issues/600)). **[analysis]** A Zeta-owned core that tracks etcd/raft's tracker, `Progress` and read-only code would need a standing check of etcd/raft's issue list. Conversely etcd/raft is the best source of regression tests to port.
+
+### 12.3 What a Zeta-owned core should copy, and from where
+
+| Piece | Copy from | Why |
+|---|---|---|
+| Message-based async storage interface (append and apply as local messages, responses only after durable) | etcd/raft `AsyncStorageWrites` ([docs](https://pkg.go.dev/go.etcd.io/raft/v3)) | matches E-0048 and E-0051; the cleanest statement of the "held acknowledgement" rule |
+| Progress states (probe, replicate, snapshot), inflight window by count **and bytes**, uncommitted-size limit | etcd/raft | flow control with bounds (CLAUDE.md "bounded everything") |
+| Pre-vote, check-quorum, leader step-down on lost quorum; leadership transfer that suspends leases | etcd/raft, plus Zeta's E-0036 rules | already on in Zeta; carry the regression tests |
+| Read-index with per-leader sequence numbers, not caller-chosen contexts | etcd-io/raft#397 | avoids the #600 class by construction |
+| Event in, commands out core, with a separate I/O runtime | openraft `Engine` ([source](https://github.com/databendlabs/openraft/blob/main/openraft/src/engine/mod.rs)); noraft `Node` + `Action` | the shape Zeta's simulator needs |
+| Quorum abstraction with separate election and commit quorums, tracked as one `ProgressTracker` | openraft `membership` crate; [quorum-set](https://crates.io/crates/quorum-set) (0.6.2, 2026-11) | flexible quorums, witnesses, learners later |
+| Store-level liveness and leader fortification for leases | CockroachDB (section 7), LeaseGuard (arXiv 2512.15659) | P12; specified in TLA+ before code |
+| Per-stage batching pipeline (step, save, commit, apply) and one log writer for all groups | Dragonboat, TiKV raftstore | R-STOR-5 |
+| Unified log+snapshot membership rule: a configuration takes effect when **applied**, one change at a time | etcd/raft README | avoids the Redis-Raft membership bugs |
+| Deterministic message and timer interface with a `Rng` argument | none; Zeta's own (E-0036 patches raft-rs to take the timeout) | R-EXEC-3 |
+
+### 12.4 Relays and delegates
+
+TiKV's leader-to-delegate follower replication, PigPaxos relays, MongoDB chained pull replication and Ratis streaming pipelines are covered in [chained-raft.md](chained-raft.md); none of them is in etcd/raft, hashicorp/raft, openraft or Dragonboat.

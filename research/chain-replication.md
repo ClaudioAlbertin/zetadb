@@ -1,6 +1,6 @@
 # Chain replication, Hermes and primary-backup: what Zeta can learn from it
 
-Zeta is a distributed key-value database in Rust (Multi-Raft over raft-rs, leader leases, RPO 0, hash partitioning, deterministic simulation). Date: 2026-12-17.
+Zeta is a distributed key-value database in Rust (Multi-Raft over raft-rs, leader leases, RPO 0, hash partitioning, deterministic simulation). Date: 2026-12-17; updated 2026-12-16 (later session: see section 10 for chain-shaped data flow *inside* a Raft group).
 
 ## Method and confidence
 
@@ -98,3 +98,7 @@ To benchmark ourselves: **FoundationDB** is already in BENCHMARKS.md; **Kafka** 
 ## Verification (2026-12-17)
 
 Confirmed: Hermes abstract (local reads, concurrent writes at all replicas, invalidations plus logical timestamps, 5 replicas, 3.6x tail at 5% writes). Hermes' membership/lease details and CRAQ's clean/dirty protocol and numbers were not read from the primary text. Kafka ISR, FoundationDB recovery times and PacificA remain [unverified]. The ranking is unchanged.
+
+## 10. Update 2026-12-16: chain-shaped flow inside a majority-quorum group
+
+This note covers chains with all-replica acknowledgement. The different question, whether a Raft leader may forward through a follower or relay (so-called "chained Raft"), has its own note, [chained-raft.md](chained-raft.md). In one line: no paper is called "Chained Raft"; the real designs are PigPaxos relays, TiKV's follower replication (delegate per data centre, unmerged upstream since 2019), MongoDB's pull-based chained sync, Ratis streaming pipelines and BW-Raft secretaries; with one voter per zone none of them saves cross-zone bytes, and a chain makes a slow first hop stall every later follower. Recommendation: nothing for Zeta's voters; keep the hook for learners and snapshots. The Hermes, CRAQ and all-ack conclusions above stand.
