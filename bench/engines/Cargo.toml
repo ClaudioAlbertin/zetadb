@@ -1,0 +1,20 @@
+[package]
+name = "engine-compare"
+description = "Zeta's storage engine against fjall and RocksDB, in process, on the same workload."
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Kept out of the main workspace: the engines compared against are not
+# dependencies of Zeta, and RocksDB's C++ build stays out of the test tiers.
+[workspace]
+
+[dependencies]
+zeta-core = { path = "../../crates/zeta-core" }
+zeta-server = { path = "../../crates/zeta-server" }
+fjall = "3"
+rocksdb = { version = "0.25", default-features = false, features = ["lz4"] }
+hdrhistogram = "7"
+
+[profile.release]
+debug = 1

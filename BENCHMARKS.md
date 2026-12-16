@@ -52,6 +52,23 @@ The script runs W1 to W5 one after another on one cluster. Run alone on a
 fresh one-node cluster, W2 reaches 18–26 k (E-0048); why the order costs
 that much is not yet known.
 
+## Storage engine against fjall and RocksDB (2026-12-17)
+
+In process on macOS, 1 M keys with 1 KiB values, same memory budget, no
+compression, no synced WAL (E-0052). Two rounds.
+
+| ops/s | Zeta | fjall 3.1 | RocksDB 11.8 |
+|---|---|---|---|
+| load / overwrite | 242–296 k / 156–172 k | 306–311 k / 224–226 k | **766–772 k / 741–742 k** |
+| worst write stall | **0.8–3.4 s** | 40–98 ms | 0.2 ms |
+| get, 1 / 4 threads | 172–194 k / 552–605 k | 215–222 k / 684–745 k | 212–213 k / 762–779 k |
+| scan 100 | 3.5–3.9 k | 7.7–7.9 k | **12.8–13.0 k** |
+
+Our engine loses on stalls (one thread flushes and merges in turn) and on
+scans (too many runs), not on the write itself. Neither alternative can
+run under the deterministic simulator, so the plan is to close the gap,
+not to switch.
+
 ## Reading the numbers
 
 - **Reads are Zeta's strength.** Strong point reads match Redis and run at

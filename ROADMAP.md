@@ -113,6 +113,11 @@ Not done, carried forward:
 - **The state machine's storage blocks apply** during checkpoints (~190 ms
   stalls; E-0037). This is the top performance item; see "Storage decision"
   below.
+- **Close the storage engine's gap to RocksDB** (E-0052): writes stall up
+  to 3.4 s while a merge holds up flushes, and scans run 3.5× slower
+  through too many runs. Flush independently of merges, merge in bounded
+  paced steps, keep fewer runs on the read path, then profile scans.
+  The server's write maxima and W4 depend on it.
 - **Snapshots** are one message, ≤ 256 MiB. They need streaming in chunks,
   with flow control.
 - A **linearizability checker** (R-VER-3). The simulator's checker covers

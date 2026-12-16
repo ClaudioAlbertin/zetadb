@@ -1237,3 +1237,58 @@ cheap, never by skipping it.
 The asynchronous log (E-0048) and the early send (E-0044) were approved
 and merged at the same time; both keep the guarantee, since a write is
 still acknowledged only once a majority has it on disk.
+
+## E-0052 · 2026-12-17 · Discovery · Our LSM against fjall and RocksDB
+
+Affects: R-LAT-3, SPEC §5 (storage engine), W4. Harness: `bench/engines`.
+
+**What was measured.** The three engines in one process on macOS (APFS),
+two rounds each: 1 M keys of 24 bytes, 1 KiB incompressible values,
+loaded in random order in batches of 100, then all overwritten in another
+random order; then random point reads on 1 and 4 threads and 100-entry
+scans. All get a 64 MiB memtable, a 256 MiB cache, no compression and no
+synced write-ahead log, since Zeta's Raft log is its WAL (RocksDB's WAL
+is off; fjall's journal cannot be turned off and is written unsynced).
+Each engine runs its background work as it chooses; ours on one thread,
+as in the server.
+
+| ops/s (p99.9, max) | Zeta | fjall 3.1 | RocksDB 11.8 |
+|---|---|---|---|
+| load | 242–296 k (0.2 ms, **0.8–1.0 s**) | 306–311 k (25–27 ms, 40 ms) | **766–772 k** (0.13 ms, 0.2 ms) |
+| overwrite | 156–172 k (0.3–0.5 ms, **3.0–3.4 s**) | 224–226 k (37–42 ms, 60–98 ms) | **741–742 k** (0.13–0.16 ms, 0.2 ms) |
+| get, 1 thread | 172–194 k (5.5–6.0 µs p50) | 215–222 k (4.2–4.4 µs) | 212–213 k (4.4–4.5 µs) |
+| get, 4 threads | 552–605 k | 684–745 k | 762–779 k |
+| scan 100 | 3.5–3.9 k | 7.7–7.9 k | **12.8–13.0 k** |
+| on disk after | 2,044 MiB | 2,237–2,252 MiB | 2,347–2,556 MiB |
+
+**Why we trail.**
+- *Write stalls, not slow writes.* Our median batch is the fastest of the
+  three (41–45 µs against RocksDB's 76–83 µs); the throughput is lost in
+  a few stalls of up to 3.4 s. One background thread flushes and merges
+  in turn, so a flush waits behind a whole merge, the frozen memtables
+  fill up, and the writer blocks in `make_room`. RocksDB flushes on a
+  thread of its own and slows writers gradually long before it stops
+  them. This is also the likely cause of the server's remaining
+  0.3–0.7 s maxima (E-0049).
+- *Too many runs on the read path.* After the workload we hold 9 runs
+  and 2 M entries for 1 M live keys. A point read probes up to 9 blooms,
+  and a scan merges 9 runs plus the memtable: 3.4–3.7× slower than
+  RocksDB. The server's W4 (6–7 k scans/s) is close to this ceiling.
+
+**What it means.** Switching engines is not the answer. Neither engine
+can run under the deterministic simulator: fjall calls `std::fs` and
+spawns threads directly, and RocksDB's pluggable environment is C++ that
+the Rust binding does not expose, with background threads it schedules
+itself. Losing the simulator would cost more than the gap, which has
+known remedies and is not today's bottleneck: the server's writes are
+bound by the fsync (at most ~38 k/s against the engine's 150 k+).
+
+RocksDB's numbers become the target for our engine:
+1. flush independently of merges, and merge in bounded steps (the paced
+   compaction of SPEC §5 option (a)), so a writer never waits for a merge;
+2. keep fewer runs on the read path (leveled or hybrid merging, dropping
+   overwritten versions sooner);
+3. profile the scan path, which is behind even with the same run count.
+
+The harness lives outside the workspace, so neither engine becomes a
+dependency of Zeta.

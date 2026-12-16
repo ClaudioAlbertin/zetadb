@@ -279,5 +279,7 @@ Tiers (SPEC §10.1): `scripts/test-quick.sh` (~30 s today),
   E-0035).
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in Docker).
 - Benchmarks: `scripts/bench-stage2.sh [duration] [records] [concurrency] [targets]`
+- Storage engine against fjall and RocksDB, in process: `bench/engines`
+  (its own crate, outside the workspace; `cargo run --release -- <zeta|fjall|rocksdb> [keys]`)
   (`scripts/bench-stage1.sh` is the single-node stage 1 baseline);
   results are appended to `bench-results/*.jsonl`.

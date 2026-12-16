@@ -1,3 +1,4 @@
 /target
+/bench/engines/target
 *.redb
 /bench-results/tmp
