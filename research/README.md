@@ -30,6 +30,11 @@ figure against its source before it goes into the spec.
 | [forestdb.md](forestdb.md) | ForestDB (Couchbase): HB+-trie | 2026-12-17 |
 | [classic-embedded-stores.md](classic-embedded-stores.md) | Berkeley DB, Tokyo and Kyoto Cabinet, Sophia, UnQLite | 2026-12-17 |
 | [rust-embedded-stores.md](rust-embedded-stores.md) | canopydb, Nebari, persy, jammdb, heed and Meilisearch's use of LMDB | 2026-12-17 |
+| [tigerbeetle-lsm.md](tigerbeetle-lsm.md) | TigerBeetle's LSM forest: compaction paced per batch, static allocation | 2026-12-17 |
+| [fjall.md](fjall.md) | fjall, the Rust LSM | 2026-12-17 |
+| [sled.md](sled.md) | sled: its first design and the rewrite | 2026-12-17 |
+| [surrealkv.md](surrealkv.md) | SurrealKV (SurrealDB's engine), with a deterministic simulation harness | 2026-12-17 |
+| [slatedb-tonbo-agatedb.md](slatedb-tonbo-agatedb.md) | SlateDB (LSM on object storage), Tonbo, AgateDB | 2026-12-17 |
 | [splinterdb.md](splinterdb.md) | SplinterDB: size-tiered B-epsilon tree | 2026-12-17 |
 | [b-epsilon-trees.md](b-epsilon-trees.md) | B-epsilon trees in practice: TokuDB, PerconaFT, BetrFS | 2026-12-17 |
 | [pebblesdb.md](pebblesdb.md) | PebblesDB: fragmented LSM with guards | 2026-12-17 |
