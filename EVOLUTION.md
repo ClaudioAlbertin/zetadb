@@ -1386,3 +1386,12 @@ them directly needs `unsafe`. The `crc32c` crate wraps them with runtime
 detection and a software fallback; nothing on disk changes, since the
 checksum is the same. The old implementation stays in the tests as an
 oracle, compared at every alignment.
+
+**Results** (Linux, 1 M keys of 1 KiB, as in E-0054): point reads
+136–212 k ops/s on one thread (was 94–150 k; RocksDB 170 k) and 245–306 k
+on four (was 156–200 k; RocksDB 245 k); overwrites 256–321 k (was
+225–275 k). Scans reached 10.7–11.6 k (RocksDB 8.1 k) while the data fit
+in the page cache, but only 2.2 k once settled: our runs then held
+1.89 M entries for 1 M keys, 1.9 GB against RocksDB's fully compacted
+1.15 GB, which no longer fit in the container's 2 GiB. Space
+amplification, not checksums, is now what limits scans at rest.

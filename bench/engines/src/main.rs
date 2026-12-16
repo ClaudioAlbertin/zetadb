@@ -146,13 +146,17 @@ impl Engine for Zeta {
     fn settle(&self) {
         let tag = *self.tag.lock().unwrap();
         self.lsm.freeze(tag);
-        // The workers stop finding work once nothing needs flushing and no
-        // merge qualifies; one more call here confirms it.
-        while self.lsm.frozen() > 0
-            || self.lsm.merging() > 0
-            || self.lsm.background_work().unwrap()
-        {
-            std::thread::sleep(Duration::from_millis(10));
+        // Done once several checks in a row find nothing to flush, no merge
+        // in progress and none to start: a worker may claim runs between
+        // two of these checks.
+        let mut quiet = 0;
+        while quiet < 5 {
+            let idle = self.lsm.frozen() == 0
+                && self.lsm.merging() == 0
+                && !self.lsm.background_work().unwrap()
+                && self.lsm.merging() == 0;
+            quiet = if idle { quiet + 1 } else { 0 };
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     fn shape(&self) -> String {
