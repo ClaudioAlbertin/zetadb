@@ -1,0 +1,10 @@
+{"label":"zeta-1node","target":"zeta","workload":"w1","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":175803,"p50_ms":0.331,"p95_ms":0.677,"p99_ms":0.983,"p999_ms":1.771,"max_ms":6.395,"errors":0}
+{"label":"zeta-1node","target":"zeta","workload":"w2","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":13850,"p50_ms":3.161,"p95_ms":10.519,"p99_ms":13.927,"p999_ms":22.399,"max_ms":50.463,"errors":0}
+{"label":"zeta-1node","target":"zeta","workload":"w3","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":17253,"p50_ms":2.939,"p95_ms":7.647,"p99_ms":11.055,"p999_ms":43.039,"max_ms":151.423,"errors":0}
+{"label":"zeta-1node","target":"zeta","workload":"w4","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":6034,"p50_ms":10.639,"p95_ms":18.287,"p99_ms":21.935,"p999_ms":26.607,"max_ms":38.623,"errors":0}
+{"label":"zeta-1node","target":"zeta","workload":"w5","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":37844,"p50_ms":1.093,"p95_ms":4.951,"p99_ms":7.383,"p999_ms":20.847,"max_ms":96.767,"errors":0}
+{"label":"zeta-3node","target":"zeta","workload":"w1","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":163162,"p50_ms":0.355,"p95_ms":0.754,"p99_ms":1.073,"p999_ms":1.805,"max_ms":4.787,"errors":0}
+{"label":"zeta-3node","target":"zeta","workload":"w2","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":9355,"p50_ms":5.363,"p95_ms":13.855,"p99_ms":18.639,"p999_ms":52.991,"max_ms":313.855,"errors":0}
+{"label":"zeta-3node","target":"zeta","workload":"w3","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":11733,"p50_ms":4.939,"p95_ms":9.407,"p99_ms":17.103,"p999_ms":34.911,"max_ms":58.431,"errors":0}
+{"label":"zeta-3node","target":"zeta","workload":"w4","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":6861,"p50_ms":9.255,"p95_ms":16.255,"p99_ms":19.519,"p999_ms":23.823,"max_ms":32.047,"errors":0}
+{"label":"zeta-3node","target":"zeta","workload":"w5","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":29588,"p50_ms":0.841,"p95_ms":7.159,"p99_ms":12.111,"p999_ms":28.831,"max_ms":93.311,"errors":0}

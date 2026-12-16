@@ -1221,3 +1221,19 @@ asynchronous log already recovers most of the gap (single-node writes
 level with Postgres). Revisit option 2 when the benchmarks run on real
 machines with power-loss-protected NVMe, where an fsync costs tens of
 microseconds and the gap may not be worth the risk at all.
+
+## E-0051 · 2026-12-17 · Decision · Acknowledged writes are always on stable storage
+
+Affects: R-STOR-3, R-HA-1. Settles E-0050.
+
+The owner rejected durability by replication without a per-write fsync:
+Zeta does not tolerate losing an acknowledged write, including to a
+power loss across a majority of replicas. R-STOR-3 now says so, and no
+mode or setting will trade it away for speed. The fsync's cost is to be
+cut by overlapping it (E-0044, E-0048), batching it across Raft groups
+(R-STOR-5), and running on drives with power-loss protection, where it is
+cheap, never by skipping it.
+
+The asynchronous log (E-0048) and the early send (E-0044) were approved
+and merged at the same time; both keep the guarantee, since a write is
+still acknowledged only once a majority has it on disk.

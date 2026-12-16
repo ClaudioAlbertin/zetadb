@@ -473,7 +473,9 @@ Requirements, whatever the design:
 - **R-STOR-2** The on-disk format is versioned. A new version reads data
   written by version N-1.
 - **R-STOR-3** Writes are durable once they are acknowledged: fsync or
-  O_DIRECT+FUA, with group commit.
+  O_DIRECT+FUA, with group commit. An acknowledged write is on stable
+  storage on a majority of replicas; no mode acknowledges a write held only
+  in memory, whatever it would gain in speed (E-0051).
 - **R-STOR-4** It supports snapshot reads at a timestamp (MVCC), as R-CONS-2,
   R-CONS-3 and R-CDC-5 require.
 - **R-STOR-5** One node hosts thousands of partition replicas. They share one
