@@ -280,6 +280,7 @@ struct Stats {
     /// Entries applied before the node's own copy was durable.
     applied_ahead: u64,
     slow_disks: u64,
+    process_crashes: u64,
 }
 
 impl Sim {
@@ -451,7 +452,13 @@ impl Sim {
         n.missed_ticks = 0;
         n.deferred_reads.clear();
         n.disk_slow_until = 0;
-        n.vfs = n.vfs.crash(&mut self.rng);
+        // Half the crashes are the process's alone: the operating system
+        // keeps what was written but not synced, until a later power loss.
+        if self.rng.chance(1, 2) {
+            n.vfs = n.vfs.crash(&mut self.rng);
+        } else {
+            self.stats.process_crashes += 1;
+        }
         n.restart_at = self.now + self.rng.range(10, 1500);
         self.stats.crashes += 1;
     }
@@ -998,6 +1005,7 @@ fn replicated_group_is_consistent_under_faults() {
         total.transfers += s.transfers;
         total.applied_ahead += s.applied_ahead;
         total.slow_disks += s.slow_disks;
+        total.process_crashes += s.process_crashes;
     }
     eprintln!("simulation: {total:?}");
     assert!(total.writes_acked > 0 && total.reads_ok > 0);
