@@ -10,12 +10,19 @@
 # process, `single` redundancy, `ssd` storage engine) commits only after its
 # transaction log is fsynced, which is its default and cannot be switched off.
 #
-# Caveat: all containers share one host disk, so the 3 Zeta nodes' fsyncs
-# contend with each other in a way they would not on 3 machines.
+# `pgsync` is Postgres shaped like 3 Zeta nodes: a primary and two
+# standbys, each with the same limits, and quorum commit
+# (synchronous_standby_names = 'ANY 1 (...)'): a commit waits until two of
+# the three copies are flushed, as a Raft majority. Losing a machine loses
+# no acknowledged write, and both pay the same price for sharing one disk.
+#
+# Caveat: all containers share one host disk and the host's CPUs, so the
+# replicas' fsyncs contend with each other in a way they would not on
+# separate machines, and the network between them has almost no latency.
 #
 # Usage: scripts/bench-stage2.sh [duration_s] [records] [concurrency] [targets]
-#   targets: comma-separated subset of zeta1,zeta3,postgres,redis,sqlite,
-#            tikv,fdb (default: all)
+#   targets: comma-separated subset of zeta1,zeta3,postgres,pgsync,redis,
+#            sqlite,tikv,fdb (default: all)
 # FDB_VERSION (default 7.4.11) picks the FoundationDB server image, and the
 # client library taken from it (scripts/build-linux.sh).
 set -euo pipefail
@@ -23,7 +30,7 @@ cd "$(dirname "$0")/.."
 DURATION=${1:-20}
 RECORDS=${2:-200000}
 CONCURRENCY=${3:-64}
-TARGETS=${4:-zeta1,zeta3,postgres,redis,sqlite,tikv,fdb}
+TARGETS=${4:-zeta1,zeta3,postgres,pgsync,redis,sqlite,tikv,fdb}
 CPUS=2
 MEM=2g
 NET=zeta-bench
@@ -34,7 +41,7 @@ export FDB_VERSION=${FDB_VERSION:-7.4.11}
 
 scripts/build-linux.sh
 
-NODES="zeta-n1 zeta-n2 zeta-n3 zeta-pg zeta-redis zeta-sqlite zeta-pd zeta-tikv zeta-fdb"
+NODES="zeta-n1 zeta-n2 zeta-n3 zeta-pg zeta-pg2 zeta-pg3 zeta-redis zeta-sqlite zeta-pd zeta-tikv zeta-fdb"
 cleanup() {
   docker rm -f $NODES >/dev/null 2>&1 || true
   [ -z "${FDB_DIR:-}" ] || rm -rf "$FDB_DIR"
@@ -89,6 +96,39 @@ if [[ ",$TARGETS," == *",postgres,"* ]]; then
   for _ in $(seq 1 60); do docker exec zeta-pg pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
   sleep 2
   run_bench postgres postgres-1node --pg "host=zeta-pg user=postgres password=postgres dbname=postgres"
+  docker rm -f zeta-pg >/dev/null; docker volume rm -f zeta-pg-data >/dev/null
+fi
+
+if [[ ",$TARGETS," == *",pgsync,"* ]]; then
+  echo "== Postgres, primary and two standbys, quorum commit"
+  docker run -d --name zeta-pg --network $NET --cpus $CPUS --memory $MEM -v zeta-pg-data:/var/lib/postgresql/data \
+    -e POSTGRES_PASSWORD=postgres postgres:17 -c shared_buffers=512MB -c max_connections=300 -c synchronous_commit=on >/dev/null
+  for _ in $(seq 1 60); do docker exec zeta-pg pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
+  sleep 2
+  docker exec zeta-pg bash -c "echo 'host replication all all scram-sha-256' >> /var/lib/postgresql/data/pg_hba.conf"
+  docker exec -u postgres zeta-pg psql -q -c "select pg_reload_conf()" >/dev/null
+  # Each standby copies the primary, then streams from it under its
+  # cluster_name, which names it in synchronous_standby_names.
+  for i in 2 3; do
+    docker run -d --name "zeta-pg$i" --network $NET --cpus $CPUS --memory $MEM -v "zeta-pg$i-data":/var/lib/postgresql/data \
+      -u postgres -e PGPASSWORD=postgres --entrypoint bash postgres:17 -c "
+        chmod 700 /var/lib/postgresql/data
+        pg_basebackup -h zeta-pg -U postgres -D /var/lib/postgresql/data -R -X stream
+        exec postgres -c cluster_name=s$i -c shared_buffers=512MB -c max_connections=300" >/dev/null
+  done
+  # A commit waits for the primary and any one standby to flush it: two
+  # of three copies on disk, as a Raft majority.
+  docker exec -u postgres zeta-pg psql -q -c "alter system set synchronous_standby_names = 'ANY 1 (s2, s3)'" \
+    -c "select pg_reload_conf()" >/dev/null
+  for _ in $(seq 1 90); do
+    [ "$(docker exec -u postgres zeta-pg psql -tAc "select count(*) from pg_stat_replication where sync_state = 'quorum'" 2>/dev/null)" = 2 ] && break
+    sleep 1
+  done
+  [ "$(docker exec -u postgres zeta-pg psql -tAc "select count(*) from pg_stat_replication where sync_state = 'quorum'")" = 2 ] \
+    || { echo "standbys are not in the commit quorum"; exit 1; }
+  run_bench postgres postgres-3node --pg "host=zeta-pg user=postgres password=postgres dbname=postgres"
+  docker rm -f zeta-pg zeta-pg2 zeta-pg3 >/dev/null
+  docker volume rm -f zeta-pg-data zeta-pg2-data zeta-pg3-data >/dev/null
 fi
 
 if [[ ",$TARGETS," == *",redis,"* ]]; then

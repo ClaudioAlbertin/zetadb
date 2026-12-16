@@ -1,0 +1,5 @@
+{"label":"postgres-3node","target":"postgres","workload":"w1","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":69677,"p50_ms":0.269,"p95_ms":0.787,"p99_ms":3.059,"p999_ms":68.159,"max_ms":74.559,"errors":0}
+{"label":"postgres-3node","target":"postgres","workload":"w2","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":13025,"p50_ms":4.075,"p95_ms":6.679,"p99_ms":19.935,"p999_ms":77.631,"max_ms":878.591,"errors":0}
+{"label":"postgres-3node","target":"postgres","workload":"w3","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":8438,"p50_ms":5.519,"p95_ms":14.295,"p99_ms":38.207,"p999_ms":85.247,"max_ms":597.503,"errors":0}
+{"label":"postgres-3node","target":"postgres","workload":"w4","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":8110,"p50_ms":1.917,"p95_ms":72.319,"p99_ms":79.487,"p999_ms":95.359,"max_ms":201.855,"errors":0}
+{"label":"postgres-3node","target":"postgres","workload":"w5","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":30056,"p50_ms":0.185,"p95_ms":9.095,"p99_ms":16.199,"p999_ms":47.775,"max_ms":65.663,"errors":0}
