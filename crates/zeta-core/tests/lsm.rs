@@ -494,3 +494,97 @@ fn concurrent_readers_see_whole_commits() {
     let (_, runs, _) = lsm.shape();
     assert!(runs <= 20, "{runs} runs");
 }
+
+/// Merges in progress interleaved with commits, flushes and other merges:
+/// several merges may hold claimed runs at once, finish in any order, or
+/// be abandoned, and readers must always see the model. Ends with a crash,
+/// after which the engine holds exactly the state at its durable tag.
+#[test]
+fn merges_in_progress_interleave_with_other_work() {
+    for seed in seeds(40) {
+        let mut rng = SimRng::new(seed);
+        let ctx = |step: usize| format!("seed {seed} step {step}");
+        let mut opts = options(&mut rng);
+        opts.size_ratio = 2;
+        let vfs = SimVfs::new();
+        let lsm = Lsm::open(Arc::new(vfs.clone()), "state", opts.clone()).unwrap();
+        let mut model = Model::new();
+        let mut at_tag: BTreeMap<u64, Model> = BTreeMap::from([(0, Model::new())]);
+        let mut tag = 0u64;
+        let mut jobs = Vec::new();
+        let (mut started, mut concurrent) = (0, 0);
+        for step in 0..2000 {
+            match rng.range(0, 100) {
+                0..50 => {
+                    lsm.make_room().unwrap();
+                    let mut next = model.clone();
+                    lsm.write(|w| {
+                        for _ in 0..rng.range(1, 6) {
+                            let k = key(&mut rng);
+                            if rng.chance(1, 4) {
+                                w.remove(&k)?;
+                                next.remove(&k);
+                            } else {
+                                let v = value(&mut rng);
+                                w.insert(&k, &v)?;
+                                next.insert(k, v);
+                            }
+                        }
+                        tag += 1;
+                        w.insert(TAG_KEY, &tag.to_be_bytes())?;
+                        next.insert(TAG_KEY.to_vec(), tag.to_be_bytes().to_vec());
+                        Ok(())
+                    })
+                    .unwrap();
+                    model = next;
+                    if lsm.active_bytes() >= lsm.memtable_bytes() || rng.chance(1, 10) {
+                        lsm.freeze(tag);
+                        at_tag.insert(tag, model.clone());
+                    }
+                }
+                50..65 => {
+                    lsm.background_work().unwrap();
+                }
+                65..75 => {
+                    if jobs.len() < 3
+                        && let Some(job) = lsm.start_merge(rng.chance(1, 3)).unwrap()
+                    {
+                        started += 1;
+                        if !jobs.is_empty() {
+                            concurrent += 1;
+                        }
+                        jobs.push(job);
+                    }
+                }
+                75..85 => {
+                    if !jobs.is_empty() {
+                        let job = jobs.swap_remove(rng.below(jobs.len()));
+                        if rng.chance(1, 8) {
+                            drop(job);
+                        } else {
+                            job.finish().unwrap();
+                        }
+                    }
+                }
+                _ => check_view(&ctx(step), &lsm.read(), &model, &mut rng),
+            }
+        }
+        drop(jobs);
+        while lsm.background_work().unwrap() {}
+        assert_eq!(full(&lsm.read()), model, "{}: final state", ctx(2000));
+        assert!(
+            seed > 0 || (started > 0 && concurrent > 0),
+            "{started} {concurrent}"
+        );
+        let durable = lsm.durable_tag();
+        drop(lsm);
+        let vfs = vfs.crash(&mut rng);
+        let lsm = Lsm::open(Arc::new(vfs), "state", opts).unwrap();
+        assert_eq!(lsm.durable_tag(), durable, "seed {seed}: durable tag");
+        assert_eq!(
+            full(&lsm.read()),
+            at_tag[&durable],
+            "seed {seed}: state after crash"
+        );
+    }
+}

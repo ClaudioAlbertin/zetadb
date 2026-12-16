@@ -67,7 +67,7 @@ impl Default for LsmOptions {
     }
 }
 
-/// Above this many runs, background work merges before it flushes.
+/// Above this many runs, background work merges even runs of unequal size.
 /// Size-tiered merging keeps the count logarithmic in the data size, so
 /// this is reached only when flushes outpace merges.
 const MAX_RUNS: usize = 12;
@@ -97,9 +97,15 @@ pub struct Lsm {
     seq: AtomicU64,
     /// Serializes writers (one writer at a time).
     write: Mutex<()>,
-    /// Serializes flushes, and merges, so each runs alone.
+    /// Serializes flushes.
     flush: Mutex<()>,
-    merge: Mutex<()>,
+    /// Held shared by each merge and exclusively by `replace_all`, which
+    /// must not run alongside any merge.
+    merge: RwLock<()>,
+    /// Numbers of the runs that merges in progress have claimed. Merges
+    /// may run at once on disjoint runs: a new one only takes runs newer
+    /// than every claimed run.
+    claimed: Mutex<Vec<u64>>,
     /// Serializes manifest updates. Holds the next file number.
     manifest: Mutex<ManifestState>,
     cache: Arc<BlockCache>,
@@ -197,7 +203,8 @@ impl Lsm {
             seq: AtomicU64::new(1),
             write: Mutex::new(()),
             flush: Mutex::new(()),
-            merge: Mutex::new(()),
+            merge: RwLock::new(()),
+            claimed: Mutex::new(Vec::new()),
             manifest: Mutex::new(ManifestState {
                 next_file: m.next_file.max(1),
                 live,
@@ -285,6 +292,11 @@ impl Lsm {
         });
     }
 
+    /// Runs that merges in progress are rewriting.
+    pub fn merging(&self) -> usize {
+        self.claimed.lock().expect("claim lock poisoned").len()
+    }
+
     /// Frozen memtables waiting for a flush.
     pub fn frozen(&self) -> usize {
         self.version().frozen.len()
@@ -299,7 +311,11 @@ impl Lsm {
             self.flush_one()?;
         }
         while self.version().runs.len() >= STALL_RUNS {
-            self.merge_one(true)?;
+            // Nothing to merge means merges in progress hold the runs;
+            // they will bring the count down.
+            if !self.merge_one(true)? {
+                break;
+            }
         }
         Ok(())
     }
@@ -310,16 +326,16 @@ impl Lsm {
     }
 
     /// Do one unit of background work: flush the oldest frozen memtable,
-    /// or else merge runs; merge first if runs have piled up. Returns
-    /// whether there was anything to do.
+    /// or else merge runs, forcing a merge once runs have piled up. Flushes
+    /// come first, so writers do not wait for memory while merges catch up;
+    /// `make_room` bounds the runs. Several threads may call this at once:
+    /// flushes run one at a time, merges on disjoint runs. Returns whether
+    /// there was anything to do.
     pub fn background_work(&self) -> Result<bool> {
-        if self.version().runs.len() >= MAX_RUNS && self.merge_one(true)? {
-            return Ok(true);
-        }
         if self.flush_one()? {
             return Ok(true);
         }
-        self.merge_one(false)
+        self.merge_one(self.version().runs.len() >= MAX_RUNS)
     }
 
     fn new_file(&self) -> u64 {
@@ -378,17 +394,15 @@ impl Lsm {
         Ok(())
     }
 
-    /// Write and sync a run. On failure, remove what was written.
-    fn write_run(&self, entries: impl Iterator<Item = Result<Entry>>) -> Result<Arc<Run>> {
+    /// Write and sync a run with what `fill` adds. On failure, remove what
+    /// was written.
+    fn write_run(&self, fill: impl FnOnce(&mut RunWriter) -> Result<()>) -> Result<Arc<Run>> {
         let num = self.new_file();
         let name = run_name(&self.prefix, num);
         let file = self.vfs.open(&name).map_err(se)?;
         let write = || -> Result<Run> {
             let mut w = RunWriter::new(file, num)?;
-            for e in entries {
-                let (k, v) = e?;
-                w.add(&k, v.as_deref())?;
-            }
+            fill(&mut w)?;
             w.finish(self.cache.clone())
         };
         match write() {
@@ -420,7 +434,7 @@ impl Lsm {
         };
         // A newer run cannot exist below an older one, and nothing older is
         // left in memory: no tombstone can be dropped here.
-        let run = self.write_run(mem.latest().into_iter().map(Ok))?;
+        let run = self.write_run(|w| mem.for_each_latest(|k, v| w.add(k, v)))?;
         self.commit_or_remove(&run, |v| Version {
             mem: v.mem.clone(),
             frozen: v
@@ -445,13 +459,32 @@ impl Lsm {
     /// about log_ratio(data / memtable) times. With `force`, merge the
     /// newest two regardless. Returns false if nothing needed merging.
     fn merge_one(&self, force: bool) -> Result<bool> {
-        let _m = self.merge.lock().expect("merge lock poisoned");
+        match self.start_merge(force)? {
+            Some(job) => job.finish().map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Choose a merge and claim its inputs, without doing it yet. Only runs
+    /// newer than any claimed run are candidates, so merges in progress
+    /// never share a run. While a long merge rewrites old runs, newer ones
+    /// can still be merged as flushes add them. Public so that tests can
+    /// interleave a merge with other work.
+    pub fn start_merge(&self, force: bool) -> Result<Option<MergeJob<'_>>> {
+        let shared = self.merge.read().expect("merge lock poisoned");
         self.check_failed()?;
+        let mut claimed = self.claimed.lock().expect("claim lock poisoned");
         let v = self.version();
-        let mut take = usize::from(!v.runs.is_empty());
-        let mut newer = v.runs.first().map_or(0, |r| r.size);
-        while take < v.runs.len() && v.runs[take].size <= newer {
-            newer += v.runs[take].size;
+        let free = v
+            .runs
+            .iter()
+            .position(|r| claimed.contains(&r.num))
+            .unwrap_or(v.runs.len());
+        let runs = &v.runs[..free];
+        let mut take = usize::from(!runs.is_empty());
+        let mut newer = runs.first().map_or(0, |r| r.size);
+        while take < runs.len() && runs[take].size <= newer {
+            newer += runs[take].size;
             take += 1;
         }
         let width = if force {
@@ -460,68 +493,20 @@ impl Lsm {
             self.opts.size_ratio as usize
         };
         if take < width.max(2) {
-            if !force || v.runs.len() < 2 {
-                return Ok(false);
+            if !force || runs.len() < 2 {
+                return Ok(None);
             }
             take = 2;
         }
-        let last = take - 1;
-        let inputs: Vec<Arc<Run>> = v.runs[..=last].to_vec();
-        let bottom = last == v.runs.len() - 1;
-        let merged = {
-            let cursors: Vec<RunCursor> = inputs
-                .iter()
-                .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false))
-                .collect();
-            let it = Merge::new(cursors, false)?.entries();
+        let inputs: Vec<Arc<Run>> = runs[..take].to_vec();
+        claimed.extend(inputs.iter().map(|r| r.num));
+        Ok(Some(MergeJob {
+            lsm: self,
             // At the bottom no older version can hide behind a tombstone.
-            self.write_run(it.filter(|e| !bottom || !matches!(e, Ok((_, None)))))?
-        };
-        self.commit_or_remove(&merged, |cur| {
-            // Flushes may have added newer runs above the inputs meanwhile;
-            // the inputs themselves are unchanged (only merges remove runs,
-            // and this one holds the merge lock).
-            let at = cur
-                .runs
-                .iter()
-                .position(|r| Arc::ptr_eq(r, &inputs[0]))
-                .expect("merge inputs are still installed");
-            assert!(
-                inputs
-                    .iter()
-                    .zip(&cur.runs[at..])
-                    .all(|(a, b)| Arc::ptr_eq(a, b))
-                    && cur.runs.len() >= at + inputs.len(),
-                "merge inputs are contiguous"
-            );
-            let keep_new: Vec<Arc<Run>> = cur
-                .runs
-                .iter()
-                .take_while(|r| !Arc::ptr_eq(r, &inputs[0]))
-                .cloned()
-                .collect();
-            let mut r = keep_new;
-            r.push(merged.clone());
-            r.extend(
-                cur.runs
-                    .iter()
-                    .skip_while(|x| !Arc::ptr_eq(x, &inputs[last]))
-                    .skip(1)
-                    .cloned(),
-            );
-            Version {
-                mem: cur.mem.clone(),
-                frozen: cur.frozen.clone(),
-                runs: r,
-                durable_tag: cur.durable_tag,
-            }
-        })?;
-        for r in &inputs {
-            self.vfs
-                .remove(&run_name(&self.prefix, r.num))
-                .map_err(se)?;
-        }
-        Ok(true)
+            bottom: take == v.runs.len(),
+            inputs,
+            _shared: shared,
+        }))
     }
 
     /// Replace everything with what `f` writes, durably, as the state at
@@ -533,7 +518,7 @@ impl Lsm {
     ) -> Result<()> {
         let _w = self.write.lock().expect("write lock poisoned");
         let _f = self.flush.lock().expect("flush lock poisoned");
-        let _m = self.merge.lock().expect("merge lock poisoned");
+        let _m = self.merge.write().expect("merge lock poisoned");
         let mut view = WriteView {
             base: ReadView {
                 version: Arc::new(Version {
@@ -547,7 +532,14 @@ impl Lsm {
             writes: BTreeMap::new(),
         };
         f(&mut view)?;
-        let run = self.write_run(view.writes.into_iter().filter(|(_, v)| v.is_some()).map(Ok))?;
+        let run = self.write_run(|w| {
+            for (k, v) in &view.writes {
+                if let Some(v) = v {
+                    w.add(k, Some(v))?;
+                }
+            }
+            Ok(())
+        })?;
         let old = self.version().runs.clone();
         self.commit_or_remove(&run, |_| Version {
             mem: Arc::new(Memtable::new()),
@@ -573,6 +565,86 @@ impl Lsm {
             v.runs.len(),
             v.runs.iter().map(|r| r.entries).sum(),
         )
+    }
+}
+
+/// A merge whose inputs are claimed: [`MergeJob::finish`] writes the
+/// merged run and installs it in their place. Dropping it unclaims them.
+pub struct MergeJob<'a> {
+    lsm: &'a Lsm,
+    /// Contiguous runs, newest first.
+    inputs: Vec<Arc<Run>>,
+    bottom: bool,
+    _shared: std::sync::RwLockReadGuard<'a, ()>,
+}
+
+impl MergeJob<'_> {
+    pub fn finish(self) -> Result<()> {
+        let lsm = self.lsm;
+        let (inputs, bottom) = (&self.inputs, self.bottom);
+        let last = inputs.len() - 1;
+        let merged = {
+            let cursors: Vec<RunCursor> = inputs
+                .iter()
+                .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false, false))
+                .collect();
+            let it = Merge::new(cursors, false)?.entries();
+            lsm.write_run(|w| {
+                for e in it {
+                    let (k, v) = e?;
+                    // At the bottom no older version can hide behind a
+                    // tombstone.
+                    if !(bottom && v.is_none()) {
+                        w.add(&k, v.as_deref())?;
+                    }
+                }
+                Ok(())
+            })?
+        };
+        lsm.commit_or_remove(&merged, |cur| {
+            // Flushes may have added newer runs above the inputs, and other
+            // merges may have replaced runs elsewhere; the inputs themselves
+            // are unchanged, since only the merge that claimed a run
+            // removes it.
+            let at = cur
+                .runs
+                .iter()
+                .position(|r| Arc::ptr_eq(r, &inputs[0]))
+                .expect("merge inputs are still installed");
+            assert!(
+                cur.runs.len() >= at + inputs.len()
+                    && inputs
+                        .iter()
+                        .zip(&cur.runs[at..])
+                        .all(|(a, b)| Arc::ptr_eq(a, b)),
+                "merge inputs are contiguous"
+            );
+            assert!(
+                !bottom || at + inputs.len() == cur.runs.len(),
+                "a bottom merge's inputs are still the oldest runs"
+            );
+            let mut r: Vec<Arc<Run>> = cur.runs[..at].to_vec();
+            r.push(merged.clone());
+            r.extend(cur.runs[at + last + 1..].iter().cloned());
+            Version {
+                mem: cur.mem.clone(),
+                frozen: cur.frozen.clone(),
+                runs: r,
+                durable_tag: cur.durable_tag,
+            }
+        })?;
+        for r in inputs {
+            lsm.vfs.remove(&run_name(&lsm.prefix, r.num)).map_err(se)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MergeJob<'_> {
+    fn drop(&mut self) {
+        // Invariant: no code panics while holding this lock.
+        let mut claimed = self.lsm.claimed.lock().expect("claim lock poisoned");
+        claimed.retain(|n| !self.inputs.iter().any(|r| r.num == *n));
     }
 }
 
@@ -641,6 +713,7 @@ impl ReadView {
                 lo.clone(),
                 hi.clone(),
                 reverse,
+                true,
             )));
         }
         let mut merge = Merge::new(sources, reverse)?;

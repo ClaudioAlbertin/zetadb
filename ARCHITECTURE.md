@@ -189,8 +189,14 @@ blocking apply (E-0037).
   merge never leaves a burst of dirty pages for the Raft log's fsyncs to
   wait behind (E-0049).
 - `freeze` happens when the memtable is full or at a checkpoint. Flushing
-  and merging run on the server's `zeta-storage` thread, or in the
-  simulator at random moments, never on the replica thread.
+  and merging run on the server's two `zeta-storage` threads, or in the
+  simulator at random moments, never on the replica thread. Each worker
+  flushes first and merges otherwise. A merge claims its input runs, and a
+  new merge only takes runs newer than every claimed one, so new runs are
+  merged while a long merge of old ones goes on (E-0054).
+- Cursors read ahead on a cache miss: one block, then twice as many at
+  each further miss, up to 64 blocks (256 KiB) in one read. Merges read
+  the same way but leave the block cache alone.
 - A run is blocks of 4 KiB with a CRC each, then a block index and a bloom
   filter (10 bits per key), which stay in memory, then a footer.
 - Merging is size-tiered: from the newest run down, a run joins while it is

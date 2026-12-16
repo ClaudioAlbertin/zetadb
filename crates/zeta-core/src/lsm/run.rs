@@ -43,6 +43,11 @@ const BLOCK: usize = 4096;
 const WRITE_CHUNK: usize = 1 << 20;
 /// A run being written is synced every this many bytes.
 const SYNC_EVERY: u64 = 8 << 20;
+/// Most blocks a cursor reads ahead in one read (256 KiB of 4 KiB blocks).
+/// It starts at one block and doubles while the cursor keeps going, as
+/// RocksDB's iterators do: short scans read little, long ones read in
+/// large sequential chunks (E-0054).
+const MAX_READAHEAD: usize = 64;
 const BLOOM_BITS_PER_KEY: usize = 10;
 const BLOOM_K: u8 = 7;
 
@@ -65,11 +70,13 @@ pub struct RunWriter {
     written: u64,
     /// Bytes written since the last sync.
     unsynced: u64,
-    block: Vec<u8>,
+    /// Where the open block starts in `out`; blocks are built in place.
+    block_start: usize,
     block_first: Option<Vec<u8>>,
     index: Vec<(Vec<u8>, u64, u32)>,
     hashes: Vec<u64>,
-    last: Option<Vec<u8>>,
+    /// The last key added, if any (reused, to check the order).
+    last: Vec<u8>,
 }
 
 impl RunWriter {
@@ -82,36 +89,37 @@ impl RunWriter {
             out: Vec::with_capacity(WRITE_CHUNK + BLOCK * 2),
             written: 0,
             unsynced: 0,
-            block: Vec::with_capacity(BLOCK * 2),
+            block_start: 0,
             block_first: None,
             index: Vec::new(),
             hashes: Vec::new(),
-            last: None,
+            last: Vec::new(),
         })
     }
 
     pub fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
         assert!(
-            self.last.as_deref().is_none_or(|l| l < key),
+            self.hashes.is_empty() || self.last.as_slice() < key,
             "run keys must be strictly ascending"
         );
-        self.last = Some(key.to_vec());
+        self.last.clear();
+        self.last.extend_from_slice(key);
         if self.block_first.is_none() {
             self.block_first = Some(key.to_vec());
         }
-        self.block.push(if value.is_some() { PUT } else { DELETE });
-        self.block
-            .extend_from_slice(&(key.len() as u32).to_le_bytes());
+        let out = &mut self.out;
+        out.push(if value.is_some() { PUT } else { DELETE });
+        out.extend_from_slice(&(key.len() as u32).to_le_bytes());
         let vlen = value.map_or(0, |v| v.len() as u32);
-        self.block.extend_from_slice(&vlen.to_le_bytes());
+        out.extend_from_slice(&vlen.to_le_bytes());
         // The timestamp: 0 until MVCC.
-        self.block.extend_from_slice(&0u64.to_le_bytes());
-        self.block.extend_from_slice(key);
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(key);
         if let Some(v) = value {
-            self.block.extend_from_slice(v);
+            out.extend_from_slice(v);
         }
         self.hashes.push(hash(key));
-        if self.block.len() >= BLOCK {
+        if self.out.len() - self.block_start >= BLOCK {
             self.finish_block()?;
         }
         Ok(())
@@ -121,12 +129,12 @@ impl RunWriter {
         let Some(first) = self.block_first.take() else {
             return Ok(());
         };
-        let crc = crc32c(&self.block);
-        self.block.extend_from_slice(&crc.to_le_bytes());
-        self.out.extend_from_slice(&self.block);
-        self.index.push((first, self.off, self.block.len() as u32));
-        self.off += self.block.len() as u64;
-        self.block.clear();
+        let crc = crc32c(&self.out[self.block_start..]);
+        self.out.extend_from_slice(&crc.to_le_bytes());
+        let len = self.out.len() - self.block_start;
+        self.index.push((first, self.off, len as u32));
+        self.off += len as u64;
+        self.block_start = self.out.len();
         if self.out.len() >= WRITE_CHUNK {
             self.write_out()?;
         }
@@ -145,6 +153,7 @@ impl RunWriter {
         self.written += self.out.len() as u64;
         self.unsynced += self.out.len() as u64;
         self.out.clear();
+        self.block_start = 0;
         if self.unsynced >= SYNC_EVERY {
             self.file.sync_data().map_err(se)?;
             self.unsynced = 0;
@@ -296,6 +305,30 @@ impl Run {
         let b = Arc::new(Block::parse(buf, self.num)?);
         self.cache.insert(self.num, *off, b.clone());
         Ok(b)
+    }
+
+    /// Blocks `first..first + n`, with a single read, verified. Blocks are
+    /// contiguous in the file. With `fill_cache`, they are cached as well.
+    fn read_blocks(&self, first: usize, n: usize, fill_cache: bool) -> Result<Vec<Arc<Block>>> {
+        assert!(n > 0 && first + n <= self.index.len(), "blocks in range");
+        let (_, start, _) = self.index[first];
+        let (_, last_off, last_len) = self.index[first + n - 1];
+        let end = last_off + u64::from(last_len);
+        let mut buf = vec![0u8; (end - start) as usize];
+        self.file.read(start, &mut buf).map_err(se)?;
+        let mut out = Vec::with_capacity(n);
+        for (_, off, len) in &self.index[first..first + n] {
+            let at = (off - start) as usize;
+            let block = buf
+                .get(at..at + *len as usize)
+                .ok_or_else(|| corrupt("blocks are not contiguous", self.num))?;
+            let b = Arc::new(Block::parse(block.to_vec(), self.num)?);
+            if fill_cache {
+                self.cache.insert(self.num, *off, b.clone());
+            }
+            out.push(b);
+        }
+        Ok(out)
     }
 
     /// The block that would hold `key`, if any.
@@ -485,6 +518,13 @@ pub struct RunCursor<'a> {
     reverse: bool,
     /// The next block to load, if any.
     next: Option<usize>,
+    /// Blocks already read ahead, in visiting order, with their numbers.
+    ahead: VecDeque<(usize, Arc<Block>)>,
+    /// Blocks to read at the next miss.
+    readahead: usize,
+    /// Whether blocks read go into the cache (not for merges, whose input
+    /// would evict what readers use).
+    fill_cache: bool,
     /// The current block, the entries of it still to visit, and the entry
     /// the cursor is on.
     block: Option<Arc<Block>>,
@@ -510,7 +550,13 @@ fn before_hi(k: &[u8], hi: &Bound<Vec<u8>>) -> bool {
 
 impl<'a> RunCursor<'a> {
     /// A cursor before the first entry: call `advance` to reach it.
-    pub fn new(run: &'a Run, lo: Bound<Vec<u8>>, hi: Bound<Vec<u8>>, reverse: bool) -> Self {
+    pub fn new(
+        run: &'a Run,
+        lo: Bound<Vec<u8>>,
+        hi: Bound<Vec<u8>>,
+        reverse: bool,
+        fill_cache: bool,
+    ) -> Self {
         let next = if run.index.is_empty() {
             None
         } else if reverse {
@@ -530,10 +576,54 @@ impl<'a> RunCursor<'a> {
             hi,
             reverse,
             next,
+            ahead: VecDeque::new(),
+            readahead: 1,
+            fill_cache,
             block: None,
             rest: 0..0,
             pos: None,
         }
+    }
+
+    /// Block `b`, which the cursor visits next. On a cache miss, read
+    /// ahead past it in the same read, as far as the readahead and the
+    /// bounds allow, and double the readahead for the next miss.
+    fn load(&mut self, b: usize) -> Result<Arc<Block>> {
+        if let Some((n, block)) = self.ahead.pop_front() {
+            assert_eq!(n, b, "read-ahead blocks are visited in order");
+            return Ok(block);
+        }
+        let run = self.run;
+        if let Some(block) = run.cache.get(run.num, run.index[b].1) {
+            return Ok(block);
+        }
+        // How many blocks the cursor would visit from `b` on, within the
+        // bounds and the readahead.
+        let mut n = 1;
+        while n < self.readahead {
+            let more = if self.reverse {
+                b >= n && after_lo(&run.index[b + 1 - n].0, &self.lo)
+            } else {
+                b + n < run.index.len() && before_hi(&run.index[b + n].0, &self.hi)
+            };
+            if !more {
+                break;
+            }
+            n += 1;
+        }
+        self.readahead = (self.readahead * 2).min(MAX_READAHEAD);
+        let first = if self.reverse { b + 1 - n } else { b };
+        let mut blocks = run.read_blocks(first, n, self.fill_cache)?;
+        if self.reverse {
+            blocks.reverse();
+        }
+        let mut it = blocks.into_iter();
+        let block = it.next().expect("at least one block");
+        for (i, x) in it.enumerate() {
+            let num = if self.reverse { b - i - 1 } else { b + i + 1 };
+            self.ahead.push_back((num, x));
+        }
+        Ok(block)
     }
 
     /// The current entry's key; `None` once past the end.
@@ -575,7 +665,7 @@ impl<'a> RunCursor<'a> {
             } else {
                 Some(b + 1).filter(|n| *n < self.run.index.len())
             };
-            let block = self.run.block(b)?;
+            let block = self.load(b)?;
             self.rest = block.range(&self.lo, &self.hi);
             self.block = Some(block);
         }

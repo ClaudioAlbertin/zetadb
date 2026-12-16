@@ -91,16 +91,17 @@ impl Memtable {
         }
     }
 
-    /// The newest version of every key, in key order (for a flush, once
-    /// frozen).
-    pub fn latest(&self) -> Vec<Entry> {
-        self.read()
-            .iter()
-            .map(|(k, vs)| {
-                let (_, v) = vs.last().expect("a key has at least one version");
-                (k.clone(), v.clone())
-            })
-            .collect()
+    /// Visit the newest version of every key, in key order (for a flush,
+    /// once frozen: no writer then waits on the lock).
+    pub fn for_each_latest(
+        &self,
+        mut f: impl FnMut(&[u8], Option<&[u8]>) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        for (k, vs) in self.read().iter() {
+            let (_, v) = vs.last().expect("a key has at least one version");
+            f(k, v.as_deref())?;
+        }
+        Ok(())
     }
 }
 
