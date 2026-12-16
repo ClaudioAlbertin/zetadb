@@ -167,7 +167,10 @@ impl Engine for Zeta {
             .iter()
             .map(|(n, b)| format!("{n}/{}M", b >> 20))
             .collect();
-        format!("   {runs} runs, {entries} entries, levels {}", levels.join(" "))
+        format!(
+            "   {runs} runs, {entries} entries, levels {}",
+            levels.join(" ")
+        )
     }
 }
 
@@ -296,6 +299,28 @@ fn report(name: &str, label: &str, ops: u64, el: Duration, h: &Histogram<u64>) {
     );
 }
 
+/// Bytes this process has caused to be written to storage so far, where
+/// the OS reports it (Linux): flushes and compactions included, so the
+/// difference over a phase shows the engine's write amplification.
+fn disk_written() -> Option<u64> {
+    let io = std::fs::read_to_string("/proc/self/io").ok()?;
+    io.lines()
+        .find_map(|l| l.strip_prefix("write_bytes:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// "wrote N MiB (x per byte written by the user)" since `since`.
+fn wrote(since: Option<u64>, user_bytes: u64) -> String {
+    match (since, disk_written()) {
+        (Some(a), Some(b)) => format!(
+            "   wrote {} MiB ({:.1}x)",
+            (b - a) >> 20,
+            (b - a) as f64 / user_bytes as f64
+        ),
+        _ => String::new(),
+    }
+}
+
 fn hist() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap()
 }
@@ -304,6 +329,7 @@ fn hist() -> Histogram<u64> {
 fn writes(e: &dyn Engine, name: &str, label: &str, order: &[u64], rng: &mut SimRng) {
     let mut h = hist();
     let t = Instant::now();
+    let w0 = disk_written();
     for chunk in order.chunks(BATCH as usize) {
         let kvs: Vec<_> = chunk.iter().map(|&i| (key(i), value(rng))).collect();
         let s = Instant::now();
@@ -312,6 +338,8 @@ fn writes(e: &dyn Engine, name: &str, label: &str, order: &[u64], rng: &mut SimR
     }
     let el = t.elapsed();
     report(name, label, order.len() as u64, el, &h);
+    let user = order.len() as u64 * (key(0).len() + VALUE) as u64;
+    println!("{name:8} {label:12} {}", wrote(w0, user));
 }
 
 fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64) {
@@ -403,6 +431,7 @@ fn main() {
     for i in (1..order.len()).rev() {
         order.swap(i, rng.range(0, i as u64 + 1) as usize);
     }
+    let w0 = disk_written();
     writes(&*e, &name, "load", &order, &mut rng);
     for i in (1..order.len()).rev() {
         order.swap(i, rng.range(0, i as u64 + 1) as usize);
@@ -416,6 +445,9 @@ fn main() {
         dir_bytes(&dir) >> 20,
         e.shape()
     );
+    // Everything written for the load and the overwrite, once settled.
+    let user = 2 * keys * (key(0).len() + VALUE) as u64;
+    println!("{name:8} in all       {}", wrote(w0, user));
 
     reads(&e, &name, 1, keys);
     reads(&e, &name, 4, keys);
