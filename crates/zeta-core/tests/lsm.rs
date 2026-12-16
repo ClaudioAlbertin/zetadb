@@ -681,10 +681,10 @@ fn reads_a_format_1_manifest() {
 /// waits for it: on the server, that left writers stalled until every
 /// frozen memtable had been flushed (E-0058).
 ///
-/// The count is read after the writer returns, while the worker goes on
-/// flushing, so a writer thread the scheduler holds back can see fewer in
-/// one round without any fault. Starvation shows in every round, so most
-/// rounds must pass (E-0064).
+/// `make_room` reports the count it let the writer through at. A writer
+/// thread the scheduler holds back between waking and counting can still
+/// see fewer without any fault, so most rounds must pass, not all;
+/// starvation shows in every round (E-0064, E-0067).
 // spec: R-LAT-3
 #[test]
 fn background_flushes_do_not_starve_a_waiting_writer() {
@@ -711,25 +711,30 @@ fn background_flushes_do_not_starve_a_waiting_writer() {
             .unwrap();
             lsm.freeze(tag);
         }
+        // Two workers, as flushes run on the server: one is nearly always
+        // in progress, so a writer that waited for none would starve.
         let stop = Arc::new(AtomicBool::new(false));
-        let worker = {
-            let (lsm, stop) = (lsm.clone(), stop.clone());
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    lsm.background_work().unwrap();
-                }
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let (lsm, stop) = (lsm.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        lsm.background_work().unwrap();
+                    }
+                })
             })
-        };
+            .collect();
         // Let the worker get going.
         while lsm.frozen() > 14 {
             std::thread::yield_now();
         }
-        lsm.make_room().unwrap();
         // The writer returns once the limit is met, while the worker still
         // has memtables to flush.
-        let frozen = lsm.frozen();
+        let frozen = lsm.make_room().unwrap();
         stop.store(true, Ordering::Relaxed);
-        worker.join().unwrap();
+        for w in workers {
+            w.join().unwrap();
+        }
         seen.push(frozen);
     }
     let early = seen.iter().filter(|&&f| f >= max_frozen - 1).count();

@@ -1809,3 +1809,22 @@ rose from 48 to 128 bytes to match the new layout (a 32-byte key handle,
 a 48-byte inline version, and spare room in B-tree nodes). A test writes
 one key 1000 times in a commit and aborts another; with the old
 accounting it saw 1129 bytes where 1 MB had been copied.
+
+## E-0067 · 2026-12-16 · Discovery · The starvation test counts at the moment the writer goes ahead
+
+Affects: `Lsm::make_room`, `background_flushes_do_not_starve_a_waiting_writer`
+(E-0058, E-0064).
+
+With flushes faster after E-0065, the starvation test failed again
+([2, 2, 0, 4, 4]): it still counted frozen memtables after `make_room`
+returned, by which time the worker had flushed more. `make_room` now
+returns the count it let the writer through at, and the test reads that.
+
+Counting exactly made the test weaker in one way. With a single worker,
+a writer that waits until no flush is in progress (the starving
+behaviour) often finds such a moment between two flushes, and the test
+caught it once in three tries. It now runs two workers, as the server
+does, so a flush is nearly always in progress: the starving writer then
+sees no frozen memtables left in 4 tries of 5, and the test passed 40
+runs of 40 as it is. Rounds that see fewer only through scheduling stay
+tolerated, three rounds of five must pass.

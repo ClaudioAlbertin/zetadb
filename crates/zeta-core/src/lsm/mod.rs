@@ -407,10 +407,12 @@ impl Lsm {
     /// `max_frozen` memtables wait, flush until they don't. Normally a
     /// no-op: background work keeps up. Only if level 0 reaches `L0_STALL`
     /// runs does the writer compact too (a write stall), so reads stay
-    /// bounded.
-    pub fn make_room(&self) -> Result<()> {
+    /// bounded. Returns how many memtables were frozen when the writer went
+    /// ahead.
+    pub fn make_room(&self) -> Result<usize> {
         let max = self.opts.max_frozen;
-        while self.frozen() > max {
+        let mut frozen = self.frozen();
+        while frozen > max {
             // Wait for the oldest flush in progress, which is the next to
             // install. Only with none in progress, flush one here: starting
             // another would wait behind those anyway.
@@ -422,6 +424,7 @@ impl Lsm {
                 drop(self.flushed.wait(st).expect("flush lock poisoned"));
             }
             self.check_failed()?;
+            frozen = self.frozen();
         }
         while self.version().l0.len() >= L0_STALL {
             // Nothing to compact means compactions in progress hold the
@@ -430,7 +433,7 @@ impl Lsm {
                 break;
             }
         }
-        Ok(())
+        Ok(frozen)
     }
 
     /// The tag of the newest state that survives a crash.
