@@ -48,6 +48,15 @@ figure against its source before it goes into the spec.
 | [aerospike.md](aerospike.md) | Aerospike: index in memory, data on raw SSD | 2026-12-17 |
 | [lsm-research-2015-2026.md](lsm-research-2015-2026.md) | LSM research on tail latency, stalls and tuning: Monkey, SILK, vLSM and more | 2026-12-17 |
 
+## Data structures
+
+| Note | Subject | Updated |
+|---|---|---|
+| [in-memory-ordered-indexes.md](in-memory-ordered-indexes.md) | Masstree, ART, HOT, Wormhole, skip lists and tries for memtables, and Rust crates | 2026-12-17 |
+| [learned-indexes.md](learned-indexes.md) | RMI, ALEX, PGM, LIPP and learned indexes in LSMs | 2026-12-17 |
+| [hash-kv-designs.md](hash-kv-designs.md) | MICA, cuckoo hashing (MemC3, libcuckoo), Dash, CLHT | 2026-12-17 |
+| [ssd-native-kv.md](ssd-native-kv.md) | KVell, TreeLine, KV-SSDs, ZNS, io_uring and persistent memory | 2026-12-17 |
+
 ## Consensus and replication
 
 | Note | Subject | Updated |
