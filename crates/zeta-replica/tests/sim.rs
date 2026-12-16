@@ -423,9 +423,13 @@ impl Sim {
             .replica
             .as_mut()
             .expect("ready on a live node");
-        r.handle_ready()
+        // As the server does: the leader's appends leave before its fsync.
+        let mut early = Vec::new();
+        r.handle_ready_with(Some(&mut |m| early.extend(m)))
             .unwrap_or_else(|e| panic!("seed {}: node {id} storage error: {e}", self.seed));
-        let out = r.take_output();
+        let mut out = r.take_output();
+        early.append(&mut out.messages);
+        out.messages = early;
         let db = r.db().clone();
         let applied_here = r.applied();
         for e in out.applied {
