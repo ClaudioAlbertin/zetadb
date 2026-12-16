@@ -199,6 +199,17 @@ impl Replica {
     pub fn open(cfg: ReplicaConfig, vfs: Arc<dyn Vfs>) -> io::Result<Replica> {
         let mut db_opts = cfg.db.clone();
         db_opts.sync_commits = false;
+        // The other engine's files mean the node was started with a
+        // different engine: opening an empty store instead would lose state.
+        let files = vfs.list()?;
+        let btree = files.iter().any(|n| n == "state.redb");
+        let lsm = files.iter().any(|n| n.starts_with("state-"));
+        if (db_opts.engine == Engine::BTree && lsm) || (db_opts.engine == Engine::Lsm && btree) {
+            return Err(io::Error::other(format!(
+                "the data directory holds another storage engine's files than {:?}",
+                db_opts.engine
+            )));
+        }
         let db = match db_opts.engine {
             Engine::BTree => {
                 let db_file = vfs.open("state.redb")?;

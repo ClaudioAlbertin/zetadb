@@ -329,7 +329,14 @@ impl Driver {
             let stop = stop.clone();
             std::thread::Builder::new()
                 .name("zeta-storage".into())
-                .spawn(move || storage_loop(&db, &stop))
+                .spawn(move || {
+                    let run = std::panic::AssertUnwindSafe(|| storage_loop(&db, &stop));
+                    if std::panic::catch_unwind(run).is_err() {
+                        // A failed assertion in the storage engine is fatal
+                        // to the node (R-IMPL-3); the message is printed.
+                        std::process::abort();
+                    }
+                })
         });
         self.run_loop(rx);
         stop.store(true, Ordering::Relaxed);

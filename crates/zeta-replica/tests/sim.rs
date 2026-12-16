@@ -1020,3 +1020,15 @@ fn lease_overlap_experiment() {
     }
     eprintln!("worst overlap: {worst} ms (tick {TICK_MS} ms)");
 }
+
+/// Restarting a node with the other storage engine fails instead of
+/// opening an empty store.
+#[test]
+fn engine_mismatch_is_refused() {
+    for (first, second) in [(Engine::Lsm, Engine::BTree), (Engine::BTree, Engine::Lsm)] {
+        let vfs = SimVfs::new();
+        drop(Replica::open(config(1, 0, first), Arc::new(vfs.clone())).unwrap());
+        assert!(Replica::open(config(1, 0, second), Arc::new(vfs.clone())).is_err());
+        assert!(Replica::open(config(1, 0, first), Arc::new(vfs)).is_ok());
+    }
+}
