@@ -37,7 +37,7 @@ mod run;
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::crc::crc32c;
@@ -171,6 +171,11 @@ pub struct Lsm {
     write: Mutex<()>,
     /// Serializes flushes.
     flush: Mutex<()>,
+    /// Writers in `make_room` waiting for a flush. Background work does
+    /// not start another flush while one waits: an unfair lock would
+    /// otherwise let a worker flush everything frozen, one memtable after
+    /// another, before the writer got the lock back (E-0058).
+    waiting: AtomicUsize,
     /// Held shared by each compaction and exclusively by `replace_all`,
     /// which must not run alongside any.
     merge: RwLock<()>,
@@ -292,6 +297,7 @@ impl Lsm {
             seq: AtomicU64::new(1),
             write: Mutex::new(()),
             flush: Mutex::new(()),
+            waiting: AtomicUsize::new(0),
             merge: RwLock::new(()),
             claimed: Mutex::new(Claims::default()),
             manifest: Mutex::new(ManifestState {
@@ -393,8 +399,17 @@ impl Lsm {
     /// runs does the writer compact too (a write stall), so reads stay
     /// bounded.
     pub fn make_room(&self) -> Result<()> {
-        while self.frozen() > self.opts.max_frozen {
-            self.flush_one()?;
+        let max = self.opts.max_frozen;
+        if self.frozen() > max {
+            // Each call waits for a flush in progress, if any, and flushes
+            // only if that did not make room.
+            self.waiting.fetch_add(1, Ordering::AcqRel);
+            let r = (|| {
+                while self.flush_one(Some(max))? {}
+                Ok(())
+            })();
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+            r?;
         }
         while self.version().l0.len() >= L0_STALL {
             // Nothing to compact means compactions in progress hold the
@@ -418,7 +433,7 @@ impl Lsm {
     /// one at a time, compactions on disjoint runs and key ranges. Returns
     /// whether there was anything to do.
     pub fn background_work(&self) -> Result<bool> {
-        if self.flush_one()? {
+        if self.waiting.load(Ordering::Acquire) == 0 && self.flush_one(None)? {
             return Ok(true);
         }
         let busy = self.claimed.lock().expect("claim lock poisoned").jobs.len();
@@ -551,11 +566,15 @@ impl Lsm {
         t
     }
 
-    /// Flush the oldest frozen memtable into level 0. Returns false if
-    /// there was none.
-    fn flush_one(&self) -> Result<bool> {
+    /// Flush the oldest frozen memtable into level 0, if there are more
+    /// than `above` once a flush in progress is done. Returns false if
+    /// there was none to flush.
+    fn flush_one(&self, above: Option<usize>) -> Result<bool> {
         let _f = self.flush.lock().expect("flush lock poisoned");
         self.check_failed()?;
+        if above.is_some_and(|n| self.frozen() <= n) {
+            return Ok(false);
+        }
         let Some((mem, tag)) = self.version().frozen.last().cloned() else {
             return Ok(false);
         };

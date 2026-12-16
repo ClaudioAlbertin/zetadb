@@ -1519,3 +1519,33 @@ target, and flushes fall behind while it saturates the node. Next, in
 order: slow writers gradually instead of stopping them (RocksDB's delayed
 writes), compact within level 0 when it piles up, and split level 0's
 compaction by key range so that it is bounded like the others.
+
+## E-0058 · 2026-12-17 · Discovery · Background flushes starved a waiting writer
+
+Affects: R-LAT-3, `Lsm::make_room`. On branch `experiment/leveled`.
+
+**Symptom.** With leveled compaction, writers still stalled for 0.5–0.9 s
+when frozen memtables passed the limit, although flushes were finishing
+every 120–180 ms. A timeline of flushes and stalls showed that frozen
+memtables fell from five to one during each stall, and the stall ended
+only when none were left.
+
+**Cause.** The writer in `make_room` waits on the flush lock. A storage
+worker releases that lock after a flush and takes it again at once for
+the next one, before the woken writer runs, since the standard mutex is
+not fair. The writer got the lock only once the worker had flushed
+everything, and then, without checking again, flushed once more itself.
+Giving the container four CPUs instead of two changed nothing, which ruled
+out CPU contention.
+
+**Fix.** A writer waiting in `make_room` is counted, and background work
+starts no flush while one waits. Having the lock, the writer flushes only
+if the limit is still exceeded. A threaded test checks that the writer
+returns while memtables are still frozen; without the fix it fails every
+time, with the writer seeing none left.
+
+**Results** (as in E-0057, two runs): overwrite 302–347 k → 339–395 k
+ops/s (RocksDB 406–432 k), load 424–618 k → 476–558 k, worst write stall
+0.5–0.9 s → 187–213 ms (RocksDB 37 ms). What stalls remain are waits for
+one flush in progress: flushing keeps up with writes only just, so frozen
+memtables reach the limit.

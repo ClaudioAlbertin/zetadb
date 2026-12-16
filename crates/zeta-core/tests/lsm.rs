@@ -672,3 +672,59 @@ fn reads_a_format_1_manifest() {
     assert_eq!(lsm.levels()[0].0, 0, "{:?}", lsm.levels());
     assert_eq!(full(&lsm.read()), model);
 }
+
+/// A writer over the frozen-memtable limit waits for at most the flush in
+/// progress and then flushes only what makes room. Background work flushing
+/// alongside must not take the flush lock again and again while the writer
+/// waits for it: on the server, that left writers stalled until every
+/// frozen memtable had been flushed (E-0058).
+// spec: R-LAT-3
+#[test]
+fn background_flushes_do_not_starve_a_waiting_writer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let max_frozen = 4;
+    for round in 0..5u64 {
+        let vfs = SimVfs::new();
+        let opts = LsmOptions {
+            memtable_bytes: 1 << 20,
+            max_frozen,
+            ..LsmOptions::default()
+        };
+        let lsm = Arc::new(Lsm::open(Arc::new(vfs), "s", opts).unwrap());
+        // Freeze far more memtables than the limit, each worth a flush that
+        // takes a while.
+        for tag in 1..=16u64 {
+            lsm.write(|w| {
+                for i in 0..512u64 {
+                    w.insert(&(tag * 1000 + i).to_be_bytes(), &[round as u8; 1024])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            lsm.freeze(tag);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (lsm, stop) = (lsm.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    lsm.background_work().unwrap();
+                }
+            })
+        };
+        // Let the worker get going.
+        while lsm.frozen() > 14 {
+            std::thread::yield_now();
+        }
+        lsm.make_room().unwrap();
+        // The writer returns once the limit is met, while the worker still
+        // has memtables to flush.
+        let frozen = lsm.frozen();
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        assert!(
+            frozen >= max_frozen - 1,
+            "round {round}: the writer waited until {frozen} were frozen"
+        );
+    }
+}
