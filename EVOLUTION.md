@@ -985,3 +985,53 @@ scans are slower in process; a merge is one unbounded unit of work (merges
 need splitting into bounded steps, for example by key range, before data
 sizes grow); the engine is ~1,800 lines (with the store interface) that Zeta must own,
 twice what E-0042 estimated.
+
+## E-0045 · 2026-12-17 · Design · What stage 3 asks of the storage engine
+
+Affects: Q-5, ROADMAP "Storage decision" and stage 3, R-STOR-4, R-STOR-5,
+R-CONS-2, R-CDC-5.
+
+Building the LSM (E-0042) showed where stage 3 will press on it. These
+points should shape the on-disk format *before* Q-5 is decided, so that
+adopting the engine does not force a format migration a stage later.
+
+**Many ranges on one engine (R-STOR-5).** Thousands of ranges per node
+share one engine and one log, with no per-range files or fsyncs.
+- *Durability per range.* Today the engine's durable tag is the single
+  range's applied index. With many ranges, each range keeps its applied
+  index as a key in its own data, written in the same commit as its writes,
+  as `Db` already does. A flush then makes every range durable up to the
+  index that its own key records, and recovery reads that key per range. The
+  engine's tag becomes a flush sequence number; nothing in it is
+  per-range. A shared log segment can be dropped once every range's
+  durable index covers its entries in that segment.
+- *Snapshot installs become range-scoped.* `replace_all` replaces the whole
+  engine; with many ranges it must replace one key span. In an LSM that is
+  a **range tombstone** over the span plus the snapshot's data as a new run
+  above it, so the format needs range tombstones.
+- *Splits are metadata only.* All ranges live in one ordered key space, so
+  splitting a range moves no data. Merging by key range (also needed to
+  bound merge work, E-0044) then aligns maintenance with ranges.
+
+**MVCC (R-STOR-4, R-CONS-2/3, R-CDC-5).** Snapshot reads at a timestamp,
+consistent multi-page scans, follower reads at a closed timestamp, and
+CDC bootstrap all need old versions to stay readable for a retention
+period.
+- *Versions on disk.* The memtable already keeps versions, by a node-local
+  sequence number; runs keep only the newest. Runs must instead store
+  (key, timestamp) pairs, newest first, and merges keep every version newer
+  than the retention horizon plus the newest one older than it.
+- *Replicated timestamps.* The timestamp must be the HLC timestamp assigned
+  by the leaseholder and carried in the log entry, not a local sequence
+  number, so that every replica stores identical versions and a follower
+  can serve `as_of` reads at a closed timestamp.
+- *Read path.* Bloom filters and block search work on the user key, and a
+  read at T takes the first version at or below T. The in-place block
+  format (E-0044) extends to this directly.
+
+**Recommendation.** If Q-5 is decided for the LSM, its first adopted format
+should already carry a per-entry timestamp (zero until stage 3), a range
+tombstone entry kind, and per-range applied indexes as data rather than in
+the manifest. All three are cheap now and costly after deployment (R-STOR-2
+allows format migration, but every migration is a risk). None of this is
+built yet; it waits for the decision.

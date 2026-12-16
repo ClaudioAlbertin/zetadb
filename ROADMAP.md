@@ -164,7 +164,10 @@ drive (R-EXEC-3). Before or soon after adopting it:
 - shed writes at admission when storage falls behind, instead of stalling
   apply (R-LAT-2);
 - make the simulator's directory sync per entry, to check POSIX ordering;
-- remove `--engine` and the redb path from replicated nodes.
+- remove `--engine` and the redb path from replicated nodes;
+- make the adopted format ready for stage 3 (E-0045): a per-entry
+  timestamp for MVCC, range tombstones for range-scoped snapshot installs,
+  and per-range applied indexes kept as data.
 
 ## Stage 3 — Multiple ranges, timestamps and transactions
 
