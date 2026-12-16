@@ -188,6 +188,11 @@ blocking apply (E-0037).
 - A commit tags its writes with a sequence number; a reader takes the
   current version (memtables and runs, behind an `Arc`) and the sequence
   number, and sees exactly the commits up to it.
+- A writer copies keys and values into 1 MiB chunks held under the write
+  lock, and the memtable keeps them as slices of those chunks (`Bytes`),
+  with one version inline per key. A write allocates nothing per key or
+  value, and freeing a flushed memtable, which whichever thread drops the
+  last reference does, frees a few chunks (E-0065).
 - Runs are written in 1 MiB chunks and synced every 8 MiB, so a flush or
   merge never leaves a burst of dirty pages for the Raft log's fsyncs to
   wait behind (E-0049).

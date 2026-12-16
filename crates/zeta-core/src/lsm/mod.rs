@@ -43,7 +43,8 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
 use crate::vfs::Vfs;
-use memtable::{Entry, Memtable, Slot};
+use bytes::{Bytes, BytesMut};
+use memtable::{Entry, Memtable};
 use run::{BlockCache, Run, RunCursor, RunWriter};
 
 #[derive(Clone, Debug)]
@@ -171,8 +172,9 @@ pub struct Lsm {
     current: RwLock<Arc<Version>>,
     /// The last committed sequence number.
     seq: AtomicU64,
-    /// Serializes writers (one writer at a time).
-    write: Mutex<()>,
+    /// Serializes writers (one writer at a time), and holds the chunk their
+    /// keys and values are copied into (see [`memtable::copy`]).
+    write: Mutex<BytesMut>,
     /// The memtables that flushes in progress have claimed. Up to
     /// [`MAX_FLUSHES`] run at once, and they install in the order the
     /// memtables were frozen (E-0059).
@@ -298,7 +300,7 @@ impl Lsm {
                 durable_tag: m.durable_tag,
             })),
             seq: AtomicU64::new(1),
-            write: Mutex::new(()),
+            write: Mutex::new(BytesMut::new()),
             flushing: Mutex::new(Vec::new()),
             flushed: Condvar::new(),
             merge: RwLock::new(()),
@@ -342,12 +344,16 @@ impl Lsm {
 
     /// Run `f` as one atomic commit. If `f` fails, nothing is written.
     pub fn write<T>(&self, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
-        let _w = self.write.lock().expect("write lock poisoned");
+        let mut w = self.write.lock().expect("write lock poisoned");
         let mut view = WriteView {
             base: self.read(),
             writes: BTreeMap::new(),
+            chunk: std::mem::take(&mut *w),
         };
-        let out = f(&mut view)?;
+        let out = f(&mut view);
+        // What an aborted write copied stays unused in the chunk.
+        *w = std::mem::take(&mut view.chunk);
+        let out = out?;
         if !view.writes.is_empty() {
             let seq = self.seq.load(Ordering::Acquire) + 1;
             view.base.version.mem.apply(seq, view.writes);
@@ -789,6 +795,7 @@ impl Lsm {
                 seq: 0,
             },
             writes: BTreeMap::new(),
+            chunk: BytesMut::new(),
         };
         f(&mut view)?;
         let new = self.write_runs(self.file_bytes(), |s| {
@@ -1098,24 +1105,29 @@ impl ReadView {
 /// A write in progress: reads see its own writes.
 pub struct WriteView {
     base: ReadView,
-    writes: BTreeMap<Vec<u8>, Slot>,
+    writes: BTreeMap<Bytes, Option<Bytes>>,
+    /// Where keys and values are copied; the memtable keeps them there.
+    chunk: BytesMut,
 }
 
 impl WriteView {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         match self.writes.get(key) {
-            Some(s) => Ok(s.clone()),
+            Some(s) => Ok(s.as_deref().map(<[u8]>::to_vec)),
             None => self.base.get(key),
         }
     }
 
     pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.writes.insert(key.to_vec(), Some(value.to_vec()));
+        let k = memtable::copy(&mut self.chunk, key);
+        let v = memtable::copy(&mut self.chunk, value);
+        self.writes.insert(k, Some(v));
         Ok(())
     }
 
     pub fn remove(&mut self, key: &[u8]) -> Result<()> {
-        self.writes.insert(key.to_vec(), None);
+        let k = memtable::copy(&mut self.chunk, key);
+        self.writes.insert(k, None);
         Ok(())
     }
 }

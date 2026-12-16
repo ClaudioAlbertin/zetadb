@@ -1727,3 +1727,63 @@ machines a stall on one node's disk would not even delay a commit,
 since any two of three copies make it durable. The benchmark cannot
 measure Zeta's own worst case below this floor; that needs separate
 machines with their own disks.
+
+## E-0064 · 2026-12-16 · Discovery · Two threaded tests measured the scheduler
+
+Affects: `background_flushes_do_not_starve_a_waiting_writer` (E-0058),
+`concurrent_readers_see_whole_commits`.
+
+Both tests run real threads, and both failed now and then without any
+fault in the engine:
+- The starvation test read the number of frozen memtables after the
+  writer returned, while the worker went on flushing. A writer thread the
+  scheduler held back for a few milliseconds saw 0 in one round of five
+  (once in about 150 runs, under load). The starvation it guards against
+  shows in every round, so it now requires at least three rounds of five
+  to pass. With the writer made to wait until no flush is in progress
+  (the starving behaviour), it fails in each of three tries, seeing
+  [2, 4, 0, 0, 1], [0, 4, 3, 0, 0] and [0, 0, 0, 0, 0]; it passed 40
+  runs of 40 as it is.
+- The concurrent-readers test bounded level 0 at 20 runs, the writers'
+  stall point. After the last writer passes the stall, the worker may
+  still flush the memtables already frozen, at most `max_frozen` of them,
+  so the bound is now 20 plus that, as the model-based test already
+  allowed. The faster writer of E-0065 made the race show.
+
+## E-0065 · 2026-12-16 · Decision · Keys and values in shared chunks
+
+Affects: `lsm/memtable.rs`, `Lsm::write`; storage proposal A1; R-EXEC-2.
+
+**Measured first.** With I/O taken out, a write cost about 3.0 µs of CPU:
+15% memtable insert, 23% flush, 62% compaction. Sampling the write phase
+put 11% in allocating and freeing, over half of it in freeing flushed
+memtables: every key held three heap buffers (key, value, version list),
+and a 64 MB memtable is tens of thousands of them.
+
+**Change.** A writer copies keys and values into 1 MiB chunks held under
+the write lock (`BytesMut`), and the memtable keeps them as `Bytes`
+slices of those chunks, with one version inline per key and a list only
+for keys written more than once. A write allocates nothing per key or
+value; freeing a memtable drops a few chunks. An aborted write leaves
+unused space in its chunk. No format changes. `bytes` was already
+approved and used by four of the workspace's crates; `zeta-core` now uses
+it too.
+
+**Results** (`bench-engines.sh`, 1 M keys of 1 KiB, Linux, 2 CPUs; old
+and new back to back, then the new again):
+
+| | before | after | after, again |
+|---|---|---|---|
+| load | 445 k | 637 k | 595 k |
+| overwrite | 337 k | 576 k | 510 k |
+| worst write | 55 / 50 ms | 28 / 26 ms | 26 / 58 ms |
+| get, 4 threads | 413 k | 303 k | 398 k |
+| scan 100 | 13.7 k | 9.3 k | 12.9 k |
+
+Writes are 50-70% faster. Freeing a flushed memtable falls to whichever
+thread drops the last reference to it, often the writer, and freeing tens
+of thousands of buffers took milliseconds on the write path. The first
+run's reads were lower because two runs were still in level 0 after
+settling; the second run ended with none, and reads matched. Measured on
+macOS with I/O taken out, the gain is only 2-3% of CPU: the cost was
+latency on the writer's thread rather than total CPU.
