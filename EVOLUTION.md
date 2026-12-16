@@ -1395,3 +1395,73 @@ in the page cache, but only 2.2 k once settled: our runs then held
 1.89 M entries for 1 M keys, 1.9 GB against RocksDB's fully compacted
 1.15 GB, which no longer fit in the container's 2 GiB. Space
 amplification, not checksums, is now what limits scans at rest.
+
+## E-0056 · 2026-12-17 · Discovery · FoundationDB as a benchmark target
+
+Affects: `crates/zeta-bench`, `scripts/bench-stage2.sh`, `scripts/build-linux.sh`,
+BENCHMARKS.md. A new dependency (`foundationdb` 0.12, benchmark only), at the
+owner's request to add FoundationDB as a reference: strict serializability,
+ordered keys, used as a system of record.
+
+**Results** (W1–W5, 200 k records, 64 clients, one `fdbserver`, `single`
+redundancy, `ssd` engine, 20 s): 42.1 k reads/s (p99.9 22 ms), 8.5 k inserts
+(40 ms), 4.0 k updates (216 ms), 585 scans (317 ms), 6.1 k mixed (93 ms); zero
+errors. A first 20 s run of the same configuration, while another benchmark
+shared the machine, got 22 k on W1: this target is sensitive to a noisy host
+like the others. The final run was checked to have the machine to itself.
+
+**How it is set up, and why.**
+- *Durability.* A FoundationDB commit is acknowledged only after the
+  transaction log has been fsynced. There is no setting for it, so nothing
+  needs weakening or strengthening to match the others.
+- *One process.* `fdbserver` holds every role (coordinator, log, proxies,
+  resolver, storage). Redundancy is `single`: one process cannot hold a second
+  replica, and the others run one node too. `--memory 2GiB --cache-memory
+  1GiB` replace the image's start script defaults (8 GiB, 2 GiB), which do
+  not fit a 2 GiB container; 1 GiB matches Zeta's `--cache-mb 1024`. The
+  script keeps the image's `--knob_disable_posix_kernel_aio=1`.
+- *One core.* Every `fdbserver` process is single-threaded, so one process
+  never uses much more than one of the 2 CPUs (`docker stats` showed
+  0.5–0.9 CPUs busy in short runs). A production deployment on 2 cores would run two
+  processes. We did not, since the task was a single process; it is the first
+  thing to try if FoundationDB's numbers must be pushed.
+- *Cluster file.* The script writes `docker:docker@<container ip>:4500` and
+  copies it out for the load generator, which is simpler than depending on
+  hostname resolution in the cluster file.
+
+**Things that bite.**
+- *Client library.* The crate links `libfdb_c` at build time and runs bindgen,
+  which needs libclang, so a plain `cargo build` on a development machine
+  fails. It is behind the `fdb` feature of `zeta-bench`; only
+  `build-linux.sh` enables it, and the quick tier never builds it. The
+  library is copied from the `foundationdb/foundationdb` image of the version
+  under test (`/usr/lib/libfdb_c.so`, arm64 natively) and the benchmark
+  container loads it with `LD_LIBRARY_PATH`. The crate's `fdb-7_4` feature
+  fixes the API version and must match the server's major.minor.
+- *Threading.* The client runs all I/O on one network thread per process, and
+  every `Database` handle shares it. We open 8 handles, as for TiKV, but
+  they do not add threads. We did not check whether this thread limits the
+  load generator at 42 k reads/s.
+- *Limits.* A transaction cannot run for more than 5 s (`transaction_too_old`
+  once its read version is that old), may write at most 10 MB, and keys and
+  values are capped at 10 kB and 100 kB. The 1 KiB records are far inside
+  all of them; W4 reads 100 records at one read version, well within 5 s. An
+  unreachable cluster is retried forever by default, so the benchmark sets a
+  10 s transaction timeout.
+- *Retries.* `Database::run` retries conflicts (error 1020) itself, so
+  conflicts would show up as latency, never as errors. The benchmark has no
+  contended keys beyond a random 64-in-200 k pick, and none was seen.
+- *Unique index.* FoundationDB has no unique constraint. W2 reads the
+  external-id key and the record key first (read conflict ranges), then
+  writes both and the tenant entry in the same transaction, so two clients
+  inserting the same id conflict.
+
+**What the numbers say.** Reads are 42 k/s from one storage process, level
+with TiKV and short of Zeta's lease-served 170 k. Inserts reach 8.5 k, twice TiKV's
+4.2 k but under Redis (12.1 k) and Postgres (26.5 k). Updates are not: 4.0 k with a p95 of 52 ms and p99.9
+of 216 ms, though an update is the same transaction plus one read. They run
+right after the insert workload, so a backlog on the storage server's
+durable writes is a candidate; we have not looked. W4 is 585/s because a scan
+is one range read plus 100 point reads of 1 KiB, about 59 k reads/s; the
+point reads of one scan share a read version and a round trip, and that
+the rate stays near W1's suggests the storage process is the limit.

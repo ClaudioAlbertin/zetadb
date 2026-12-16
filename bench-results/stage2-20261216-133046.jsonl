@@ -1,0 +1,5 @@
+{"label":"fdb-1process","target":"fdb","workload":"w1","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":42135,"p50_ms":1.401,"p95_ms":1.976,"p99_ms":2.659,"p999_ms":21.663,"max_ms":40.607,"errors":0}
+{"label":"fdb-1process","target":"fdb","workload":"w2","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":8529,"p50_ms":6.499,"p95_ms":13.135,"p99_ms":30.207,"p999_ms":39.551,"max_ms":49.983,"errors":0}
+{"label":"fdb-1process","target":"fdb","workload":"w3","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":4028,"p50_ms":8.207,"p95_ms":51.743,"p99_ms":177.535,"p999_ms":216.319,"max_ms":252.543,"errors":0}
+{"label":"fdb-1process","target":"fdb","workload":"w4","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":585,"p50_ms":104.959,"p95_ms":138.111,"p99_ms":200.319,"p999_ms":317.183,"max_ms":330.239,"errors":0}
+{"label":"fdb-1process","target":"fdb","workload":"w5","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":6147,"p50_ms":7.823,"p95_ms":22.991,"p99_ms":60.511,"p999_ms":92.607,"max_ms":122.687,"errors":0}

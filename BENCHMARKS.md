@@ -17,6 +17,10 @@ needs Docker).
   - Redis: AOF with `appendfsync always`;
   - SQLite: WAL with `synchronous=FULL`;
   - TiKV: its default synced Raft log.
+  - FoundationDB: a commit is acknowledged only after its transaction log is
+    fsynced. This is the only mode it has; there is no setting to weaken it.
+    One `fdbserver` process, `single` redundancy (one process holds no
+    replica), `ssd` storage engine, 1 GiB of page cache.
 
 Workloads:
 
@@ -43,6 +47,7 @@ from the full tier's run the same day; they have not changed since.
 | Redis 7 | 187 k (1.0) | 12.1 k (29) | 11.3 k (29) | 2.2 k (57) | 13.9 k (26) |
 | SQLite (in process) | 108 k (27) | 1.0 k (3,953) | 1.0 k (5,145) | 6.0 k (280) | 2.0 k (1,863) |
 | TiKV 8.5, 1 store | 41 k (30) | 4.2 k (45) | 6.1 k (40) | 2.7 k (80) | 9.2 k (69) |
+| FoundationDB 7.4, 1 process | 42 k (22) | 8.5 k (40) | 4.0 k (216) | 0.6 k (317) | 6.1 k (93) |
 
 Against the stage-2 baseline on redb (2026-12-16): write tails fell from
 90–600 ms to 22–55 ms, 3-node writes rose 30–60%, and the mixed workload
@@ -78,6 +83,11 @@ not to switch.
   and dominates the write path (E-0048); without it the same code does
   57 k writes/s on one node. Single-row writes still trail Postgres;
   the mixed workload is level with it, at a third of its p99.9.
+- **FoundationDB** (E-0056) serves a read from one single-threaded storage
+  process, so one `fdbserver` uses little more than 1 of its 2 CPUs. Reads
+  are level with TiKV and inserts twice as fast, but updates are slower with
+  a long tail, and a 100-record scan is 100 point reads plus a range read,
+  so W4 is its weakest workload.
 - **The 3-node numbers are pessimistic.** All three nodes share one host
   disk, so their fsyncs contend in a way they would not on separate machines.
 - **Noise.** On this shared VM disk, write numbers vary by up to ~40% between
