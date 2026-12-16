@@ -38,10 +38,12 @@ Throughput in operations per second, with p99.9 latency in ms in brackets.
 | **Zeta, 3 nodes** | **168 k** (1.6) | 6.6 k (349) | 7.0 k (598) | 7.4 k (24) | 8.0 k (64) |
 | Postgres 17 | 69 k (65) | 23.3 k (44) | 23.6 k (32) | 7.6 k (96) | 36.4 k (63) |
 | Redis 7 | 174 k (1.2) | 13.8 k (106) | 24.2 k (15) | 2.0 k (75) | 14.0 k (22) |
-| SQLite (in process) | 109 k (20) | 1.1 k (3,942) | 1.1 k (5,509) | 80 k (56) | 4.9 k (1,734) |
-| TiKV 8.5, 1 store\* | 40 k (25) | 4.4 k (59) | 6.0 k (50) | 2.6 k (78) | 10.4 k (53) |
+| SQLite (in process) | 109 k (20) | 1.1 k (3,942) | 1.2 k (5,337) | 6.7 k (211) | 1.1 k (1,236) |
+| TiKV 8.5, 1 store | 38 k (26) | 4.4 k (57) | 5.7 k (141) | 1.7 k (129) | 8.7 k (133) |
 
-\* From the earlier 100 k-record run. SQLite's W3 to W5 are also from that run.
+SQLite scans ran at 80 k/s on a smaller database in an earlier run. Here
+they ran after the insert workload had grown the file, with writers
+holding its single write lock.
 
 ## Reading the numbers
 

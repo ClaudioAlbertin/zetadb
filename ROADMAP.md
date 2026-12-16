@@ -125,6 +125,18 @@ Not done, carried forward:
   placement (R-HA-1).
 - The real-directory `Vfs` and the server loop are covered only by e2e
   tests, not by the simulator.
+- From the independent review of stage 2:
+  - **A corrupt record at the end of the last log segment** is treated as
+    a torn write and cut off. If it had been synced, an acknowledged entry
+    or a vote is lost. TiKV's raft-engine makes the same trade-off. A fix
+    needs a way to tell a torn write from a corrupted one, for example by
+    flagging a sync with a commit marker.
+  - **Snapshots** are rebuilt on the replica thread every time a follower
+    needs one, and are held whole in a peer queue.
+  - **Peers are not authenticated**, and Raft frames arrive on the client
+    port (Q-8, E-0041).
+  - **R-WIRE-2:** non-leaders redirect rather than forward (stage 3).
+  - **R-STOR-2:** log segments carry no format version yet.
 
 ### Storage decision (before or early in stage 3)
 
