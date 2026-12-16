@@ -4,9 +4,11 @@
 mod common;
 
 use common::*;
+use std::sync::Arc;
 use zeta_core::model::Model;
 use zeta_core::rng::SimRng;
-use zeta_core::simdisk::SimDisk;
+
+use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 
 // spec: R-VER-1, R-API-1, R-API-2, R-DATA-2..10, R-DATA-6
@@ -19,7 +21,7 @@ fn engine_matches_model() {
 
 fn run(seed: u64, steps: usize) {
     let mut rng = SimRng::new(seed);
-    let db = Db::open_sim(SimDisk::new(), DbOptions::default()).unwrap();
+    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
     let mut model = Model::new();
     setup(&db, &mut model);
     let mut step = 0;
@@ -90,19 +92,23 @@ fn run(seed: u64, steps: usize) {
 
 #[test]
 fn reopen_preserves_everything() {
-    let disk = SimDisk::new();
+    let vfs = SimVfs::new();
     let mut model = Model::new();
     let mut rng = SimRng::new(99);
     {
-        let db = Db::open_sim(disk.clone(), DbOptions::default()).unwrap();
+        let db = Db::open(Arc::new(vfs.clone()), "state", DbOptions::default()).unwrap();
         setup(&db, &mut model);
         for _ in 0..200 {
             let op = write_op(&mut rng);
             let (a, b) = (db.write(op.clone()), model.apply(&op));
             assert!(same(&a, &b));
         }
+        // Durable only once flushed: a replicated node replays the log for
+        // the rest.
+        db.checkpoint().unwrap();
+        while db.background_work().unwrap() {}
     }
-    let db = Db::open_sim(disk, DbOptions::default()).unwrap();
+    let db = Db::open(Arc::new(vfs), "state", DbOptions::default()).unwrap();
     assert_same_state(&db, &model, "after reopen");
     // Versions continue from where they were.
     let op = WriteOp::Put {

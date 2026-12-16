@@ -3,7 +3,6 @@
 //! Without `--peers` the node is a single-node group. SIGTERM or SIGINT
 //! stops it gracefully, handing leadership to a peer first (R-HA-4).
 
-use zeta_core::Engine;
 use zeta_server::{Config, Server};
 
 fn main() {
@@ -33,15 +32,6 @@ fn main() {
                     .parse::<usize>()
                     .unwrap_or_else(|_| usage("bad --cache-mb"))
                     << 20
-            }
-            "--no-quick-repair" => cfg.db.quick_repair = false,
-            // An experiment, not a supported setting (E-0042).
-            "--engine" => {
-                cfg.db.engine = match val().as_str() {
-                    "btree" => Engine::BTree,
-                    "lsm" => Engine::Lsm,
-                    _ => usage("bad --engine: btree or lsm"),
-                }
             }
             "--max-batch" => {
                 cfg.max_batch = val().parse().unwrap_or_else(|_| usage("bad --max-batch"))
@@ -76,7 +66,7 @@ fn main() {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--id N --peers 1=HOST:PORT,...] [--cache-mb N] [--no-quick-repair] [--max-batch N] [--engine btree|lsm]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--id N --peers 1=HOST:PORT,...] [--cache-mb N] [--max-batch N]"
     );
     std::process::exit(2)
 }

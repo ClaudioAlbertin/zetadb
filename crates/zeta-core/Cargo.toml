@@ -7,4 +7,3 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-redb.workspace = true

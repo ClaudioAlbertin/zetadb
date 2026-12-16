@@ -1496,15 +1496,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redb"
-version = "5.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "redis"
 version = "1.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2604,9 +2595,6 @@ dependencies = [
 [[package]]
 name = "zeta-core"
 version = "0.1.0"
-dependencies = [
- "redb",
-]
 
 [[package]]
 name = "zeta-proto"
@@ -2626,7 +2614,6 @@ dependencies = [
  "prost 0.14.6",
  "protobuf",
  "raft",
- "redb",
  "slog",
  "zeta-core",
  "zeta-proto",
@@ -2639,7 +2626,6 @@ dependencies = [
  "bytes",
  "prost 0.14.6",
  "protobuf",
- "redb",
  "tokio",
  "zeta-client",
  "zeta-core",

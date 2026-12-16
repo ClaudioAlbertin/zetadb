@@ -13,4 +13,3 @@ slog.workspace = true
 protobuf.workspace = true
 prost.workspace = true
 bytes.workspace = true
-redb.workspace = true

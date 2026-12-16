@@ -77,30 +77,17 @@ fn tuning() -> Tuning {
     }
 }
 
-/// Odd seeds run the log-structured engine (E-0042), even ones the B-tree.
-fn engine(seed: u64) -> Engine {
-    if seed % 2 == 1 {
-        Engine::Lsm
-    } else {
-        Engine::BTree
-    }
-}
-
-fn config(id: u64, seed: u64, engine: Engine) -> ReplicaConfig {
+fn config(id: u64, seed: u64) -> ReplicaConfig {
     ReplicaConfig {
         id,
         voters: (1..=NODES).collect(),
+        // Tiny memtables and cache, so flushes, merges and evictions happen
+        // all the time.
         db: DbOptions {
-            cache_bytes: 1 << 20,
-            engine,
-            // Tiny memtables, so flushes and merges happen all the time.
-            lsm: lsm::LsmOptions {
-                memtable_bytes: 8 << 10,
-                max_frozen: 2,
-                size_ratio: 3,
-                cache_bytes: 64 << 10,
-            },
-            ..DbOptions::default()
+            memtable_bytes: 8 << 10,
+            max_frozen: 2,
+            size_ratio: 3,
+            cache_bytes: 64 << 10,
         },
         tuning: tuning(),
         seed,
@@ -219,8 +206,7 @@ impl Sim {
         let nodes = (1..=NODES)
             .map(|id| {
                 let vfs = SimVfs::new();
-                let replica =
-                    Replica::open(config(id, seed, engine(seed)), Arc::new(vfs.clone())).unwrap();
+                let replica = Replica::open(config(id, seed), Arc::new(vfs.clone())).unwrap();
                 Node {
                     vfs,
                     replica: Some(replica),
@@ -423,7 +409,7 @@ impl Sim {
         for id in 1..=NODES {
             let n = &mut self.nodes[(id - 1) as usize];
             if n.replica.is_none() && self.now >= n.restart_at {
-                let cfg = config(id, self.seed + self.now, engine(self.seed));
+                let cfg = config(id, self.seed + self.now);
                 let r = Replica::open(cfg, Arc::new(n.vfs.clone()))
                     .unwrap_or_else(|e| panic!("seed {}: restart of {id} failed: {e}", self.seed));
                 n.replica = Some(r);
@@ -1020,16 +1006,4 @@ fn lease_overlap_experiment() {
         }
     }
     eprintln!("worst overlap: {worst} ms (tick {TICK_MS} ms)");
-}
-
-/// Restarting a node with the other storage engine fails instead of
-/// opening an empty store.
-#[test]
-fn engine_mismatch_is_refused() {
-    for (first, second) in [(Engine::Lsm, Engine::BTree), (Engine::BTree, Engine::Lsm)] {
-        let vfs = SimVfs::new();
-        drop(Replica::open(config(1, 0, first), Arc::new(vfs.clone())).unwrap());
-        assert!(Replica::open(config(1, 0, second), Arc::new(vfs.clone())).is_err());
-        assert!(Replica::open(config(1, 0, first), Arc::new(vfs)).is_ok());
-    }
 }

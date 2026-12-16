@@ -35,7 +35,7 @@ use protobuf::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use zeta_core::{Db, DbOptions, Engine, Error, IndexDef, ScanRequest, WriteOp};
+use zeta_core::{Db, DbOptions, Error, IndexDef, ScanRequest, WriteOp};
 use zeta_proto::{
     self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, pb,
 };
@@ -324,7 +324,7 @@ fn storage_loop(db: &Db, stop: &AtomicBool) {
 impl Driver {
     fn run(self, rx: smpsc::Receiver<Input>) {
         let stop = Arc::new(AtomicBool::new(false));
-        let storage = (self.cfg.db.engine == Engine::Lsm).then(|| {
+        let storage = {
             let db = self.replica.db().clone();
             let stop = stop.clone();
             std::thread::Builder::new()
@@ -337,15 +337,14 @@ impl Driver {
                         std::process::abort();
                     }
                 })
-        });
+        };
         self.run_loop(rx);
         stop.store(true, Ordering::Relaxed);
         match storage {
-            Some(Ok(h)) => {
+            Ok(h) => {
                 let _ = h.join();
             }
-            Some(Err(e)) => eprintln!("could not start the storage thread: {e}"),
-            None => {}
+            Err(e) => eprintln!("could not start the storage thread: {e}"),
         }
     }
 

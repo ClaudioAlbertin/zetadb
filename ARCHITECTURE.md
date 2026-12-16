@@ -40,18 +40,16 @@ read modes do not exist yet (see ROADMAP).
    │ RaftLog: segmented, CRC-checked log; the node's ONLY fsynced WAL             │
    └──────┬───────────────────────────────────────┬──────────────────────────────┘
           ▼                                       ▼
-   raft-*.log segments (Vfs)          zeta-core Db (Vfs), one of two engines:
-                                      - redb (default): commits WITHOUT fsync,
-                                        durable checkpoint every 64 MiB of log
-                                      - LSM (experiment, E-0042): memtable,
-                                        background flush to runs, no WAL
+   raft-*.log segments (Vfs)          zeta-core Db on Zeta's LSM (Vfs): memtable,
+                                      background flush to sorted runs, no WAL
+                                      of its own (the Raft log is one)
 ```
 
 ## 2. Crates
 
 | Crate | Responsibility | Depends on |
 |---|---|---|
-| `zeta-core` | Tuple encoding, data model, engine (`Db`), the store with its two engines (`store/`, `lsm/`), reference model, `Vfs` and simulated disk, CRC32C, deterministic PRNG. **No async runtime, no direct I/O** except through what is handed to it, so it runs under simulation (R-EXEC-3). | redb |
+| `zeta-core` | Tuple encoding, data model, engine (`Db`), the log-structured storage engine (`lsm/`), reference model, `Vfs` and simulated disk, CRC32C, deterministic PRNG. **No async runtime, no direct I/O** except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. | zeta-replica, tokio |
@@ -121,10 +119,9 @@ remove stale index entries without the client listing them (R-DATA-3).
 4. The Raft log is the only fsynced WAL (E-0034). Every 64 MiB of applied
    log, a **checkpoint** makes the state durable, and the log is compacted
    up to the newest durable index (on the leader, also no further than what
-   followers still need, unless the log exceeds 1 GiB). With redb the
-   checkpoint is a durable commit that stalls the replica thread for
-   ~190 ms (E-0037); with the LSM it only freezes the memtable, and the
-   storage thread flushes it (§3.5).
+   followers still need, unless the log exceeds 1 GiB). A checkpoint only
+   freezes the memtable; the storage thread flushes it (§3.5), so apply
+   never waits for it (it used to, by ~190 ms, with redb: E-0037).
 5. A proposal is keyed by (log index, term). If another term's entry ends up
    at that index, the proposal was lost and the client gets `NOT_LEADER`,
    which means "not executed": safe to retry.
@@ -132,10 +129,9 @@ remove stale index entries without the client listing them (R-DATA-3).
    follower needs entries that were compacted away. Installing one replaces
    the whole state and resets the log.
 
-**Recovery.** On open, the store holds the state as of its last
-checkpoint (redb: or later, if unsynced commits happened to reach the
-disk; LSM: exactly its durable tag) and records its applied index. The log
-replays everything after that.
+**Recovery.** On open, the engine holds exactly the state as of its
+durable tag, which is the applied index it records. The log replays
+everything after that.
 
 ### 3.4 Read path
 
@@ -153,21 +149,14 @@ order, then fetch each record by primary key from the same snapshot. A page
 is consistent, but **separate pages are separate snapshots** for now
 (R-CONS-2 is not yet met).
 
-### 3.5 Storage engines
+### 3.5 Storage engine
 
-`store/mod.rs` puts two engines behind one interface (snapshot reads with
-`get` and ordered scans; atomic write batches; `replace_all` for snapshot
-installs; checkpoints), chosen by `DbOptions::engine`. SPEC Q-5 is open, so
-both stay until the human decides.
-
-**redb** (`store/btree.rs`, the default) is a stepping stone (E-0027).
-Commits run without fsync; checkpoints are durable commits with
-quick-repair on (E-0028). It is a poor fit for this write path: pages freed
-by an unsynced commit cannot be reused until the next durable one, so
-checkpoints are large and block apply (E-0037).
-
-**LSM** (`lsm/`, an experiment, E-0042) is Zeta's own engine for replicated
-nodes, with no write-ahead log of its own:
+Zeta's own log-structured engine (`lsm/`, E-0042, decided in E-0046) holds
+the state machine, with no write-ahead log of its own. `Db` sits directly
+on it: snapshot reads with `get` and ordered scans; atomic write batches;
+`replace_all` for snapshot installs; freezes at checkpoints. redb, the
+stage 1–2 engine, was removed: it could not become durable without
+blocking apply (E-0037).
 
 ```
  apply ──► active memtable ──freeze(tag)──► frozen memtables ──flush──► runs
@@ -247,13 +236,13 @@ conversion into core types currently copies values once.
 | Encoding properties | `tuple.rs` unit tests | encoding order = structural order; round-trips |
 | LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, and crashes, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging |
-| Crash consistency | `zeta-core/tests/crash.rs` | on `SimDisk`, crashes at arbitrary I/O points (including mid-commit, torn writes) recover to exactly a committed prefix; acknowledged writes survive |
+| Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
-| Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions and crashes: agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence; odd seeds run the LSM with tiny memtables; plus the isolated-leader lease regression (E-0036) |
+| Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions and crashes: agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence; tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost |
 | Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W5 vs Postgres, Redis, SQLite and TiKV in identical containers |
 
-`SimDisk` implements redb's `StorageBackend`: writes are volatile until
+`SimDisk` implements the `File` trait: writes are volatile until
 `sync_data`; a crash keeps the durable image plus a random subset of
 unsynced writes (torn at 512-byte sectors); `arm_failure(n)` fails all I/O
 after `n` operations. Every random choice comes from `SimRng` and one seed;

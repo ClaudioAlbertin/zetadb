@@ -14,7 +14,6 @@ zeta-core = { path = "crates/zeta-core" }
 zeta-proto = { path = "crates/zeta-proto" }
 zeta-client = { path = "crates/zeta-client" }
 zeta-replica = { path = "crates/zeta-replica" }
-redb = "5"
 prost = "0.14"
 prost-build = "0.14"
 bytes = "1"

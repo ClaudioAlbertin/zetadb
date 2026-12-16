@@ -1,74 +1,32 @@
-//! The single-node database engine: the data model (SPEC §2, §3.1) on top of
-//! the ordered byte store.
+//! The replicated state machine's database: the data model (SPEC §2, §3.1)
+//! on top of the log-structured engine ([`crate::lsm`]).
+//!
+//! Durability comes from the Raft log (E-0034): writes carry the log index
+//! they apply, stored in the same commit, and after a crash the database
+//! holds the state as of [`Db::applied_index`], which may be older than the
+//! last write. The caller replays the log from there.
 //!
 //! Concurrency: reads run concurrently on snapshots. Writes are serialized by
-//! one writer lock; callers batch many write operations into one durable
-//! commit ([`Db::write_batch`]) to amortize fsync (group commit).
+//! one writer lock; callers batch many operations into one commit
+//! ([`Db::write_batch_at`]).
 
 use std::ops::Bound;
-use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::catalog::{Catalog, IndexMeta, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout::{self, PREFIX_LEN, PRIMARY_INDEX, SEP};
 use crate::limits::*;
-use crate::lsm::LsmOptions;
+use crate::lsm::{Lsm, LsmOptions, ReadView, WriteView};
 use crate::record::StoredRecord;
-use crate::simdisk::SimDisk;
-use crate::store::{ReadView, Store, StoreOptions, WriteView, btree::BTree};
 use crate::tuple::Tuple;
 use crate::types::*;
 use crate::vfs::Vfs;
-use redb::StorageBackend;
 
-#[derive(Clone, Debug)]
-pub struct DbOptions {
-    pub cache_bytes: usize,
-    pub quick_repair: bool,
-    /// See [`StoreOptions::sync_commits`]. False only when something else
-    /// (the Raft log) makes writes durable.
-    pub sync_commits: bool,
-    /// The storage engine of a replicated node (E-0042). Not a supported
-    /// setting: an experiment until the engine decision is made.
-    pub engine: Engine,
-    pub lsm: LsmOptions,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Engine {
-    /// redb, a B-tree (the default).
-    #[default]
-    BTree,
-    /// Zeta's log-structured engine, for replicated nodes only: it relies
-    /// on the Raft log to replay writes lost in a crash.
-    Lsm,
-}
-
-impl Default for DbOptions {
-    fn default() -> Self {
-        DbOptions {
-            cache_bytes: 256 << 20,
-            quick_repair: true,
-            sync_commits: true,
-            engine: Engine::BTree,
-            lsm: LsmOptions::default(),
-        }
-    }
-}
-
-impl DbOptions {
-    fn store(&self) -> StoreOptions {
-        StoreOptions {
-            cache_bytes: self.cache_bytes,
-            quick_repair: self.quick_repair,
-            sync_commits: self.sync_commits,
-        }
-    }
-}
+pub type DbOptions = LsmOptions;
 
 pub struct Db {
-    store: Store,
+    store: Lsm,
     catalog: RwLock<Arc<Catalog>>,
     /// Held for the duration of every write.
     writer: Mutex<WriterState>,
@@ -85,32 +43,15 @@ const LAST_VERSION: &str = "last_version";
 const APPLIED_INDEX: &str = "applied_index";
 
 impl Db {
-    pub fn open_file(path: &Path, opts: DbOptions) -> Result<Db> {
-        Self::init(Store::BTree(BTree::open_file(path, &opts.store())?))
-    }
-
-    pub fn open_sim(disk: SimDisk, opts: DbOptions) -> Result<Db> {
-        Self::open_backend(disk, opts)
-    }
-
-    pub fn open_backend(backend: impl StorageBackend, opts: DbOptions) -> Result<Db> {
-        Self::init(Store::BTree(BTree::open_backend(backend, &opts.store())?))
-    }
-
-    /// Open the log-structured engine on files named `prefix-*` in `vfs`.
-    /// After a crash it holds the state as of [`Db::applied_index`], an
-    /// index that may be older than the last write: the caller must replay
-    /// the rest.
-    pub fn open_lsm(vfs: Arc<dyn Vfs>, prefix: &str, opts: LsmOptions) -> Result<Db> {
-        Self::init(Store::open_lsm(vfs, prefix, opts)?)
-    }
-
-    fn init(store: Store) -> Result<Db> {
+    /// Open the database on files named `prefix-*` in `vfs`. After a crash
+    /// it holds the state as of [`Db::applied_index`]: the caller replays
+    /// the log from there.
+    pub fn open(vfs: Arc<dyn Vfs>, prefix: &str, opts: DbOptions) -> Result<Db> {
+        let store = Lsm::open(vfs, prefix, opts)?;
         let (catalog, state) = load_state(&store)?;
         // Each flushed memtable ends with the write that recorded its tag.
-        if let Some(t) = store.durable_tag()
-            && t != state.applied
-        {
+        let t = store.durable_tag();
+        if t != state.applied {
             return Err(Error::Corruption(format!(
                 "durable state is at index {t} but records index {}",
                 state.applied
@@ -126,7 +67,7 @@ impl Db {
     /// The whole database as of the last applied index, for a Raft snapshot.
     /// Returns that index and the data.
     pub fn export_snapshot(&self) -> Result<(u64, Vec<u8>)> {
-        let view = self.store.read()?;
+        let view = self.store.read();
         let applied = match view.get(&layout::meta_key(APPLIED_INDEX))? {
             Some(b) => u64::from_be_bytes(
                 b.try_into()
@@ -187,7 +128,7 @@ impl Db {
 
     /// The (index, term) of the last snapshot imported, if any.
     pub fn last_snapshot(&self) -> Result<Option<(u64, u64)>> {
-        let view = self.store.read()?;
+        let view = self.store.read();
         Ok(match view.get(&layout::meta_key(SNAPSHOT))? {
             Some(b) if b.len() == 16 => Some((
                 u64::from_be_bytes(b[..8].try_into().expect("8 bytes")),
@@ -205,9 +146,9 @@ pub const MAX_SNAPSHOT_BYTES: usize = 256 << 20;
 const SNAPSHOT_FORMAT: u8 = 1;
 const SNAPSHOT: &str = "snapshot";
 
-fn load_state(store: &Store) -> Result<(Catalog, WriterState)> {
+fn load_state(store: &Lsm) -> Result<(Catalog, WriterState)> {
     {
-        let view = store.read()?;
+        let view = store.read();
         let mut catalog = Catalog::default();
         let p = layout::prefix(layout::SYSTEM_KS, layout::CATALOG_INDEX);
         let mut end = p.clone();
@@ -242,17 +183,31 @@ impl Db {
     }
 
     /// The last replicated log index applied. After a crash this is the last
-    /// index made durable by a [`Db::checkpoint`] (or a synced commit).
+    /// index made durable by a [`Db::checkpoint`].
     pub fn applied_index(&self) -> u64 {
         self.lock_writer().applied
     }
 
-    /// Make every write so far durable, at once (B-tree) or in the
-    /// background (log-structured engine). Returns the newest applied index
-    /// that is already durable: a crash never loses state up to it.
+    /// Start making every write so far durable, in the background. Returns
+    /// the newest applied index that is already durable: a crash never
+    /// loses state up to it.
     pub fn checkpoint(&self) -> Result<u64> {
         let w = self.lock_writer();
-        self.store.checkpoint(w.applied)
+        // While an earlier freeze still waits for its flush, another would
+        // only add a small memtable: let the flush finish.
+        if self.store.frozen() == 0 {
+            self.store.freeze(w.applied);
+        }
+        Ok(self.store.durable_tag())
+    }
+
+    /// Note that the state now reflects log index `i`: freeze the memtable
+    /// once it is full. Infallible, so a write that succeeded is never
+    /// reported as failed.
+    fn written(&self, i: u64) {
+        if self.store.active_bytes() >= self.store.memtable_bytes() {
+            self.store.freeze(i);
+        }
     }
 
     /// One unit of the storage engine's background work (flushing and
@@ -333,7 +288,7 @@ impl Db {
         })?;
         if let Some(i) = at {
             w.applied = i;
-            self.store.written(i);
+            self.written(i);
         }
         self.publish(cat, def);
         Ok(())
@@ -376,7 +331,7 @@ impl Db {
         })?;
         if let Some(i) = at {
             w.applied = i;
-            self.store.written(i);
+            self.written(i);
         }
         self.publish(cat, def);
         Ok(())
@@ -428,7 +383,7 @@ impl Db {
         guard.last_version = version;
         if let Some(i) = at {
             guard.applied = i;
-            self.store.written(i);
+            self.written(i);
         }
         Ok(results)
     }
@@ -446,7 +401,7 @@ impl Db {
         let cat = self.catalog();
         let ks = cat.get(keyspace)?;
         let pk_enc = encode_key(pk)?;
-        let view = self.store.read()?;
+        let view = self.store.read();
         read_record(&view, ks, &pk_enc)
     }
 
@@ -464,7 +419,7 @@ impl Db {
         if key_enc.len() > MAX_KEY_BYTES {
             return Err(Error::LimitExceeded("key size"));
         }
-        let view = self.store.read()?;
+        let view = self.store.read();
         match view.get(&layout::unique_entry_key(ks.id, idx.id, &key_enc))? {
             None => Ok(None),
             Some(pk_enc) => match read_record(&view, ks, &pk_enc)? {
@@ -502,7 +457,7 @@ impl Db {
                 lo = Bound::Excluded(c.clone());
             }
         }
-        let view = self.store.read()?;
+        let view = self.store.read();
         let mut items = Vec::new();
         let mut bytes = 0usize;
         let mut last_key: Option<Vec<u8>> = None;
@@ -551,7 +506,7 @@ fn as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
     }
 }
 
-fn record_applied(w: &mut WriteView<'_>, at: Option<u64>) -> Result<()> {
+fn record_applied(w: &mut WriteView, at: Option<u64>) -> Result<()> {
     match at {
         Some(i) => w.insert(&layout::meta_key(APPLIED_INDEX), &i.to_be_bytes()),
         None => Ok(()),

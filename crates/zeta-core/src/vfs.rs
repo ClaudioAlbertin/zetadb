@@ -5,22 +5,33 @@
 //! a real directory; tests use [`SimVfs`], whose crashes lose unsynced data
 //! (including directory changes) like a real disk can.
 //!
-//! Files are redb [`StorageBackend`]s, so the same simulated disk serves
-//! redb and the Raft log.
+//! Files are reached through [`File`]: positional reads and writes, length,
+//! and `sync_data`.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use redb::{BackendError, StorageBackend};
-
 use crate::rng::SimRng;
 use crate::simdisk::SimDisk;
 
+/// An open file: positional I/O. Writes are durable only after
+/// `sync_data`.
+pub trait File: Send + Sync + 'static {
+    fn len(&self) -> io::Result<u64>;
+    fn is_empty(&self) -> io::Result<bool> {
+        Ok(self.len()? == 0)
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()>;
+    fn set_len(&self, len: u64) -> io::Result<()>;
+    fn sync_data(&self) -> io::Result<()>;
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()>;
+}
+
 /// A shareable handle to an open file.
 #[derive(Clone)]
-pub struct VfsFile(pub Arc<dyn StorageBackend>);
+pub struct VfsFile(pub Arc<dyn File>);
 
 impl fmt::Debug for VfsFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -28,20 +39,23 @@ impl fmt::Debug for VfsFile {
     }
 }
 
-impl StorageBackend for VfsFile {
-    fn len(&self) -> Result<u64, BackendError> {
+impl VfsFile {
+    pub fn len(&self) -> io::Result<u64> {
         self.0.len()
     }
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+    pub fn is_empty(&self) -> io::Result<bool> {
+        self.0.is_empty()
+    }
+    pub fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         self.0.read(offset, out)
     }
-    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+    pub fn set_len(&self, len: u64) -> io::Result<()> {
         self.0.set_len(len)
     }
-    fn sync_data(&self) -> Result<(), BackendError> {
+    pub fn sync_data(&self) -> io::Result<()> {
         self.0.sync_data()
     }
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+    pub fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.0.write(offset, data)
     }
 }

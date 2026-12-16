@@ -37,8 +37,6 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use redb::StorageBackend;
-
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
 use crate::vfs::Vfs;

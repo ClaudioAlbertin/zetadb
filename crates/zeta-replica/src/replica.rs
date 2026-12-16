@@ -50,7 +50,7 @@ use raft::prelude::{ConfState, Entry, EntryType, Message};
 use raft::{Config, RawNode, ReadOnlyOption, SnapshotStatus, StateRole, Storage};
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::Vfs;
-use zeta_core::{Db, DbOptions, Engine, Error, IndexDef, WriteOp, WriteOutcome};
+use zeta_core::{Db, DbOptions, Error, IndexDef, WriteOp, WriteOutcome};
 use zeta_proto::{self as wire, ipb};
 
 use crate::log::RaftLog;
@@ -197,31 +197,7 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 
 impl Replica {
     pub fn open(cfg: ReplicaConfig, vfs: Arc<dyn Vfs>) -> io::Result<Replica> {
-        let mut db_opts = cfg.db.clone();
-        db_opts.sync_commits = false;
-        // The other engine's files mean the node was started with a
-        // different engine: opening an empty store instead would lose state.
-        let files = vfs.list()?;
-        let btree = files.iter().any(|n| n == "state.redb");
-        let lsm = files.iter().any(|n| n.starts_with("state-"));
-        if (db_opts.engine == Engine::BTree && lsm) || (db_opts.engine == Engine::Lsm && btree) {
-            return Err(io::Error::other(format!(
-                "the data directory holds another storage engine's files than {:?}",
-                db_opts.engine
-            )));
-        }
-        let db = match db_opts.engine {
-            Engine::BTree => {
-                let db_file = vfs.open("state.redb")?;
-                vfs.sync_dir()?;
-                Db::open_backend(db_file, db_opts)
-            }
-            Engine::Lsm => {
-                let mut lsm = db_opts.lsm.clone();
-                lsm.cache_bytes = db_opts.cache_bytes;
-                Db::open_lsm(vfs.clone(), "state", lsm)
-            }
-        };
+        let db = Db::open(vfs.clone(), "state", cfg.db.clone());
         let db = Arc::new(db.map_err(io_err)?);
         let conf = ConfState::from((cfg.voters.clone(), vec![]));
         let mut log = RaftLog::open_with(vfs, conf, cfg.tuning.segment_bytes)?;

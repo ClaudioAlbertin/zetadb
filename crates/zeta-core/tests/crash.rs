@@ -1,122 +1,149 @@
-//! Crash consistency on a simulated disk (SPEC R-VER-5): crash at arbitrary
-//! points, including in the middle of a commit, and check that every
-//! acknowledged write survives and that the recovered state is exactly the
-//! state after some prefix of the attempted batches.
+//! Crash recovery of the replicated state machine's database (SPEC R-VER-5,
+//! E-0034, E-0042): every batch carries the log index it applies. Crash at
+//! arbitrary points, including in the middle of flushes and merges, and
+//! check that the database comes back holding exactly the state as of its
+//! applied index, and that replaying the log from there gives the same
+//! results as the first time.
 
 mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use common::*;
 use zeta_core::model::Model;
 use zeta_core::rng::SimRng;
-use zeta_core::simdisk::SimDisk;
+use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 
 // spec: R-VER-5, R-STOR-3
 #[test]
-fn recovers_to_a_committed_prefix() {
+fn recovers_to_the_applied_index_and_replays() {
     let mut total = Stats::default();
-    for seed in seeds(200) {
-        let s = run(seed, 60);
+    for seed in seeds(100) {
+        let s = run(seed, 300);
         total.crashes += s.crashes;
-        total.failed_commits += s.failed_commits;
-        total.failed_landed += s.failed_landed;
+        total.failures += s.failures;
+        total.replayed += s.replayed;
     }
     eprintln!("crash test: {total:?}");
-    assert!(total.failed_commits > 0, "no commit was interrupted");
+    assert!(total.failures > 0 && total.replayed > 0);
 }
 
 #[derive(Debug, Default)]
 struct Stats {
     crashes: u64,
-    /// Commits interrupted by an injected I/O failure.
-    failed_commits: u64,
-    /// Interrupted commits whose batch nevertheless survived the crash.
-    failed_landed: u64,
+    /// Background work interrupted by an injected I/O failure.
+    failures: u64,
+    /// Log entries replayed after crashes.
+    replayed: u64,
 }
 
-fn open(disk: SimDisk, quick_repair: bool) -> Db {
-    Db::open_sim(
-        disk,
-        DbOptions {
-            cache_bytes: 1 << 20,
-            quick_repair,
-            ..DbOptions::default()
-        },
-    )
-    .expect("database must open after a crash")
+fn options() -> DbOptions {
+    DbOptions {
+        memtable_bytes: 4 << 10,
+        max_frozen: 2,
+        size_ratio: 3,
+        cache_bytes: 64 << 10,
+    }
 }
 
-fn run(seed: u64, rounds: usize) -> Stats {
+fn open(vfs: &SimVfs, ctx: &str) -> Db {
+    Db::open(Arc::new(vfs.clone()), "state", options())
+        .unwrap_or_else(|e| panic!("{ctx}: database must open after a crash: {e}"))
+}
+
+fn run(seed: u64, rounds: u64) -> Stats {
     let mut stats = Stats::default();
     let mut rng = SimRng::new(seed);
-    let quick_repair = rng.chance(1, 2);
-    let mut disk = SimDisk::new();
-    let mut db = open(disk.clone(), quick_repair);
+    let mut vfs = SimVfs::new();
+    let mut db = open(&vfs, "start");
+    // The "log": each index's batch, and the model after applying it.
+    let mut log: BTreeMap<u64, Vec<WriteOp>> = BTreeMap::new();
+    let mut after: BTreeMap<u64, Model> = BTreeMap::from([(0, Model::new())]);
     let mut model = Model::new();
-    setup(&db, &mut model);
-    let mut crashes = 0;
-    for round in 0..rounds {
-        let ctx = format!("seed {seed} round {round} (quick_repair={quick_repair})");
+    // Index 1 creates the schema.
+    let create_schema = |db: &Db, model: &mut Model| {
+        for (name, idx) in schema() {
+            db.create_keyspace_at(name, &idx, Some(1)).unwrap();
+            model.create_keyspace(name, &idx).unwrap();
+        }
+    };
+    create_schema(&db, &mut model);
+    after.insert(1, model.clone());
+    for index in 2..rounds {
+        let ctx = format!("seed {seed} index {index}");
         let ops: Vec<WriteOp> = (0..rng.range(1, 8)).map(|_| write_op(&mut rng)).collect();
-        let armed = rng.chance(1, 3);
-        if armed {
-            disk.arm_failure(rng.range(0, 40));
+        let want: Vec<_> = ops.iter().map(|op| model.apply(op)).collect();
+        let got = db.write_batch_at(&ops, Some(index)).unwrap();
+        for ((op, g), w) in ops.iter().zip(&got).zip(&want) {
+            assert!(same(g, w), "{ctx}: {op:?}\n engine: {g:?}\n model:  {w:?}");
         }
-        let mut after = model.clone();
-        let want: Vec<_> = ops.iter().map(|op| after.apply(op)).collect();
-        let committed = match db.write_batch(&ops) {
-            Ok(got) => {
-                for ((op, g), w) in ops.iter().zip(&got).zip(&want) {
-                    assert!(same(g, w), "{ctx}: {op:?}\n engine: {g:?}\n model:  {w:?}");
+        log.insert(index, ops);
+        after.insert(index, model.clone());
+        if rng.chance(1, 10) {
+            db.checkpoint().unwrap();
+        }
+        let crash = if rng.chance(1, 12) {
+            // Background work cut short by an I/O failure, then the crash
+            // that follows a storage error.
+            vfs.arm_failure_all(rng.range(0, 20));
+            for _ in 0..rng.range(1, 4) {
+                if db.background_work().is_err() {
+                    stats.failures += 1;
+                    break;
                 }
-                true
             }
-            Err(_) => {
-                assert!(armed, "{ctx}: commit failed without injected failure");
-                stats.failed_commits += 1;
-                false
+            true
+        } else {
+            if rng.chance(1, 3) {
+                db.background_work().unwrap();
             }
+            rng.chance(1, 40)
         };
-        if committed {
-            model = after.clone();
-        }
-        if armed || rng.chance(1, 10) {
-            // Crash: keep the durable image plus a random subset of
-            // unsynced writes, then recover.
-            crashes += 1;
-            let image = disk.crash_image(&mut rng);
+        if crash {
+            stats.crashes += 1;
             drop(db);
-            disk = SimDisk::from_image(image);
-            db = open(disk.clone(), quick_repair);
-            if committed {
-                // An acknowledged batch must survive.
-                assert_same_state(
-                    &db,
-                    &model,
-                    &format!("{ctx}: after crash, acknowledged batch"),
-                );
-            } else {
-                // An unacknowledged batch may or may not have landed, but
-                // atomically.
-                let before_ok = state_diff(&db, &model).is_none();
-                if !before_ok {
-                    assert_same_state(
-                        &db,
-                        &after,
-                        &format!(
-                            "{ctx}: after crash, state is neither before nor after the failed batch"
-                        ),
-                    );
-                    model = after;
-                    stats.failed_landed += 1;
-                }
+            vfs = vfs.crash(&mut rng);
+            db = open(&vfs, &ctx);
+            // Exactly the state as of the recovered applied index...
+            let applied = db.applied_index();
+            assert!(
+                applied <= index,
+                "{ctx}: applied {applied} is in the future"
+            );
+            model = after
+                .get(&applied)
+                .unwrap_or_else(|| panic!("{ctx}: recovered at unknown index {applied}"))
+                .clone();
+            assert_same_state(&db, &model, &format!("{ctx}: after crash at {applied}"));
+            assert_eq!(
+                db.last_version(),
+                model.last_version(),
+                "{ctx}: version clock"
+            );
+            // ...and replaying the log from there reproduces every result.
+            if applied == 0 {
+                create_schema(&db, &mut model);
             }
+            for (i, ops) in log.range(applied + 1..).take_while(|(i, _)| **i <= index) {
+                let want: Vec<_> = ops.iter().map(|op| model.apply(op)).collect();
+                let got = db.write_batch_at(ops, Some(*i)).unwrap();
+                for (g, w) in got.iter().zip(&want) {
+                    assert!(
+                        same(g, w),
+                        "{ctx}: replay of {i}\n engine: {g:?}\n model: {w:?}"
+                    );
+                }
+                assert_eq!(
+                    model.last_version(),
+                    after[i].last_version(),
+                    "{ctx}: replay of {i}"
+                );
+                stats.replayed += 1;
+            }
+            assert_same_state(&db, &after[&index], &format!("{ctx}: after replay"));
         }
     }
-    assert!(
-        crashes > 0 || rounds < 10,
-        "seed {seed}: no crash was exercised"
-    );
-    stats.crashes = crashes;
     stats
 }

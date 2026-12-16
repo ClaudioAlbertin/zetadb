@@ -1035,3 +1035,24 @@ tombstone entry kind, and per-range applied indexes as data rather than in
 the manifest. All three are cheap now and costly after deployment (R-STOR-2
 allows format migration, but every migration is a risk). None of this is
 built yet; it waits for the decision.
+
+## E-0046 · 2026-12-17 · Decision · Adopt Zeta's own LSM; remove redb
+
+Affects: Q-5 (now decided), ARCHITECTURE §3.5, the on-disk format, the
+dependency list.
+
+The owner decided, on the evidence of E-0044, to adopt the log-structured
+engine and its on-disk format, and to keep iterating on performance. redb
+is removed entirely, not kept beside it: one engine is simpler to reason
+about and to test, and nothing else needed redb. `Vfs` files now implement
+Zeta's own five-method `File` trait instead of redb's `StorageBackend`.
+
+`Db` is now explicitly the replicated state machine's database: it is
+durable only up to its applied index, and a caller replays the log from
+there. The stage-1 crash test, which checked that each synced commit
+survives, became a recovery test of exactly that contract: crash at any
+point (also inside flushes and merges), come back at the applied index,
+replay, and get the same results as the first time.
+
+The stage-3 format additions recommended in E-0045 follow in their own
+change.

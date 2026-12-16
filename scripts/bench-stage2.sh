@@ -12,9 +12,8 @@
 # contend with each other in a way they would not on 3 machines.
 #
 # Usage: scripts/bench-stage2.sh [duration_s] [records] [concurrency] [targets]
-#   targets: comma-separated subset of zeta1,zeta3,zeta1lsm,zeta3lsm,
-#            postgres,redis,sqlite,tikv (default: all but the *lsm ones,
-#            which run Zeta on its experimental LSM engine, E-0042)
+#   targets: comma-separated subset of zeta1,zeta3,postgres,redis,sqlite,
+#            tikv (default: all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 DURATION=${1:-20}
@@ -74,20 +73,6 @@ if [[ ",$TARGETS," == *",zeta3,"* ]]; then
   echo "== Zeta, 3 nodes"
   start_zeta 3
   run_bench zeta zeta-3node --addr zeta-n1:7400,zeta-n2:7400,zeta-n3:7400
-  stop_zeta
-fi
-
-if [[ ",$TARGETS," == *",zeta1lsm,"* ]]; then
-  echo "== Zeta, 1 node, LSM engine"
-  start_zeta 1 --engine lsm
-  run_bench zeta zeta-1node-lsm --addr zeta-n1:7400
-  stop_zeta
-fi
-
-if [[ ",$TARGETS," == *",zeta3lsm,"* ]]; then
-  echo "== Zeta, 3 nodes, LSM engine"
-  start_zeta 3 --engine lsm
-  run_bench zeta zeta-3node-lsm --addr zeta-n1:7400,zeta-n2:7400,zeta-n3:7400
   stop_zeta
 fi
 

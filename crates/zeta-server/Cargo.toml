@@ -10,7 +10,6 @@ publish.workspace = true
 zeta-core.workspace = true
 zeta-proto.workspace = true
 zeta-replica.workspace = true
-redb.workspace = true
 protobuf.workspace = true
 prost.workspace = true
 bytes.workspace = true

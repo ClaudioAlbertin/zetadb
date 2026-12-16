@@ -29,7 +29,6 @@ use std::sync::Arc;
 use protobuf::Message as _;
 use raft::prelude::{ConfState, Entry, HardState};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
-use redb::StorageBackend;
 use zeta_core::vfs::{Vfs, VfsFile};
 
 use zeta_core::crc::crc32c;

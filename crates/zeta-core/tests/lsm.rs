@@ -394,12 +394,12 @@ fn bit_flips_are_detected() {
             let names = copy.list().unwrap();
             let name = rng.choose(&names).clone();
             let f = copy.open(&name).unwrap();
-            let len = redb::StorageBackend::len(&f).unwrap();
+            let len = f.len().unwrap();
             let at = rng.range(0, len);
             let mut b = [0u8];
-            redb::StorageBackend::read(&f, at, &mut b).unwrap();
+            f.read(at, &mut b).unwrap();
             b[0] ^= 1 << rng.range(0, 8);
-            redb::StorageBackend::write(&f, at, &b).unwrap();
+            f.write(at, &b).unwrap();
             let ctx = format!("seed {seed}: {name} byte {at}");
             let lsm = match Lsm::open(Arc::new(copy), "state", opts.clone()) {
                 Err(Error::Corruption(_)) => continue,

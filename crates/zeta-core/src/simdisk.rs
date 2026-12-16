@@ -11,7 +11,9 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use redb::{BackendError, StorageBackend};
+use std::io;
+
+use crate::vfs::File;
 
 use crate::rng::SimRng;
 
@@ -105,12 +107,12 @@ impl SimDisk {
     }
 }
 
-fn io_err(msg: &str) -> BackendError {
-    BackendError::Io(std::io::Error::other(msg.to_string()))
+fn io_err(msg: &str) -> io::Error {
+    io::Error::other(msg.to_string())
 }
 
 impl State {
-    fn tick(&mut self) -> Result<(), BackendError> {
+    fn tick(&mut self) -> io::Result<()> {
         self.ops += 1;
         if let Some(n) = self.fail_after
             && self.ops > n
@@ -125,12 +127,12 @@ impl State {
     }
 }
 
-impl StorageBackend for SimDisk {
-    fn len(&self) -> Result<u64, BackendError> {
+impl File for SimDisk {
+    fn len(&self) -> io::Result<u64> {
         Ok(self.st().current.len() as u64)
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         let mut st = self.st();
         st.tick()?;
         let off = offset as usize;
@@ -142,7 +144,7 @@ impl StorageBackend for SimDisk {
         Ok(())
     }
 
-    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+    fn set_len(&self, len: u64) -> io::Result<()> {
         let mut st = self.st();
         st.tick()?;
         st.current.resize(len as usize, 0);
@@ -150,7 +152,7 @@ impl StorageBackend for SimDisk {
         Ok(())
     }
 
-    fn sync_data(&self) -> Result<(), BackendError> {
+    fn sync_data(&self) -> io::Result<()> {
         let mut st = self.st();
         st.tick()?;
         let pending = std::mem::take(&mut st.pending);
@@ -170,7 +172,7 @@ impl StorageBackend for SimDisk {
         Ok(())
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut st = self.st();
         st.tick()?;
         let off = offset as usize;

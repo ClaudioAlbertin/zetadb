@@ -1,16 +1,14 @@
 //! In-process comparison of the two storage engines on a real directory:
 //! load, point reads and short scans, with no network in the way.
 //!
-//! cargo run --release -p zeta-server --example engine_bench -- [btree|lsm] [keys]
+//! cargo run --release -p zeta-server --example engine_bench -- [label] [keys]
 
 use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Instant;
 
-use zeta_core::lsm::LsmOptions;
+use zeta_core::lsm::{Lsm, LsmOptions};
 use zeta_core::rng::SimRng;
-use zeta_core::store::btree::BTree;
-use zeta_core::store::{Store, StoreOptions};
 use zeta_server::vfs::DirVfs;
 
 fn key(i: u64) -> Vec<u8> {
@@ -31,23 +29,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let vfs = Arc::new(DirVfs::open(&dir).unwrap());
-    let store = match engine {
-        "btree" => {
-            let f = zeta_core::vfs::Vfs::open(&*vfs, "state.redb").unwrap();
-            Store::BTree(
-                BTree::open_backend(
-                    f,
-                    &StoreOptions {
-                        cache_bytes: 1 << 30,
-                        quick_repair: true,
-                        sync_commits: false,
-                    },
-                )
-                .unwrap(),
-            )
-        }
-        _ => Store::open_lsm(vfs, "state", LsmOptions::default()).unwrap(),
-    };
+    let store = Lsm::open(vfs, "state", LsmOptions::default()).unwrap();
     let mut rng = SimRng::new(1);
     let t = Instant::now();
     let mut tag = 0;
@@ -63,10 +45,12 @@ fn main() {
                 Ok(())
             })
             .unwrap();
-        store.written(tag);
+        if store.active_bytes() >= store.memtable_bytes() {
+            store.freeze(tag);
+        }
         while store.background_work().unwrap() {}
     }
-    store.checkpoint(tag).unwrap();
+    store.freeze(tag);
     while store.background_work().unwrap() {}
     let runs = std::fs::read_dir(&dir)
         .unwrap()
@@ -87,7 +71,7 @@ fn main() {
     let t = Instant::now();
     let mut found = 0;
     for _ in 0..n {
-        let view = store.read().unwrap();
+        let view = store.read();
         if view.get(&key(rng.range(0, keys))).unwrap().is_some() {
             found += 1;
         }
@@ -99,7 +83,7 @@ fn main() {
     let n = 100_000;
     let t = Instant::now();
     for _ in 0..n {
-        let view = store.read().unwrap();
+        let view = store.read();
         let lo = key(rng.range(0, keys));
         let mut seen = 0;
         view.scan(Bound::Included(&lo), Bound::Unbounded, false, |_, _| {

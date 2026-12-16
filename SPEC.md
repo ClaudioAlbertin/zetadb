@@ -464,7 +464,7 @@ Latency targets, measured at the server and excluding the client's network hop:
 
 ---
 
-## 5. Storage engine [OPEN, leaning stated]
+## 5. Storage engine [DECIDED]
 
 Requirements, whatever the design:
 - **R-STOR-1** Every on-disk structure is checksummed. Any corruption that is
@@ -488,8 +488,12 @@ Options:
   write amplification and a single writer.
 - (c) **Bw-tree or B^ε-tree** variants: more complexity.
 
-Leaning: (a). Also to decide: whether the replication log doubles as the
-storage WAL, which would avoid writing everything twice.
+Decided (E-0046): (a), as Zeta's own engine, and **the replication log
+doubles as the storage WAL**: the engine has no log of its own, records
+the log index each commit applies, and after a crash holds exactly the
+state at its last durable index; the log replays the rest. Compaction is
+size-tiered today; pacing it deterministically per batch of writes, as in
+(a), is still to do (ROADMAP).
 
 ---
 
@@ -768,7 +772,7 @@ tiers by how long they take. Every check below belongs to exactly one tier.
 | Q-2 | Should there be stale or follower reads? | §3.2 | Proposed: read modes, R-CONS-3..6 (E-0020) |
 | Q-3 | Multi-record transactions: what scope? | §3.3 | Proposed: non-interactive and cross-partition (E-0011) |
 | Q-4 | Wire protocol | §3.4 | Proposed: our own framing, protobuf bodies, smart clients, gRPC gateway (E-0019) |
-| Q-5 | Storage engine design | §5 | Open, leaning LSM |
+| Q-5 | Storage engine design | §5 | Decided: Zeta's own LSM, no WAL of its own (E-0046) |
 | Q-6 | Replication factor after a zone loss | §6.4 | Decided: wait, plus `evacuate` (E-0014) |
 | Q-7 | Partitioning | §6.2 | Decided: partitioned, global indexes (E-0009) |
 | Q-8 | Security model | §8 | Open |

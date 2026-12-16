@@ -20,8 +20,6 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
-use redb::StorageBackend;
-
 use super::memtable::Slot;
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
