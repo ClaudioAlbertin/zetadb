@@ -1,0 +1,30 @@
+name: Dependency audit
+
+# R-IMPL-4: dependencies are audited with cargo-deny (advisories, licenses,
+# bans, sources). Also runs weekly, because new advisories appear without any
+# change to this repository.
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: deny-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --config .github/deny.toml check

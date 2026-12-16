@@ -12,3 +12,6 @@ zeta-client.workspace = true
 tokio.workspace = true
 hdrhistogram.workspace = true
 tokio-postgres.workspace = true
+redis.workspace = true
+rusqlite.workspace = true
+tikv-client.workspace = true

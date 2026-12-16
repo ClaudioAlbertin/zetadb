@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/zeta-core", "crates/zeta-proto", "crates/zeta-server", "crates/zeta-client", "crates/zeta-bench"]
+members = ["crates/zeta-core", "crates/zeta-proto", "crates/zeta-server", "crates/zeta-client",
+    "crates/zeta-replica", "crates/zeta-bench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,13 +13,22 @@ publish = false
 zeta-core = { path = "crates/zeta-core" }
 zeta-proto = { path = "crates/zeta-proto" }
 zeta-client = { path = "crates/zeta-client" }
+zeta-replica = { path = "crates/zeta-replica" }
 redb = "5"
 prost = "0.14"
 prost-build = "0.14"
 bytes = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
 hdrhistogram = "7"
 tokio-postgres = "0.7"
+# Benchmark comparisons only (zeta-bench), never linked into Zeta itself.
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "script"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+tikv-client = { version = "0.4", default-features = false }
+# Raft (R-IMPL-5). Default features pull in a global logger; we pass our own.
+raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
+slog = "2"
+protobuf = "2"
 
 [profile.release]
 debug = 1

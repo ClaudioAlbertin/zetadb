@@ -61,7 +61,8 @@ Stop and get explicit human approval before any of these:
 - the **on-disk format** or the **wire protocol**;
 - **consensus and replication** logic, including Raft, membership, leases and
   failover;
-- a **new dependency** (crate), or a significant version bump;
+- a **new dependency** (crate). Version bumps of existing dependencies are
+  not gated: Dependabot PRs auto-merge once CI passes;
 - a new `unsafe` block;
 - a new **configuration knob**, since zero-config is a goal (R-K8S-4);
 - relaxing a latency gate or a simulation invariant.
@@ -114,3 +115,56 @@ Review every non-trivial change with a fresh agent, one that did not write the
 code. Give it **only the spec and the diff**, and ask: "Does this conform to the
 spec? What spec requirement does it violate or leave untested?" This catches
 the case where the author agent's context has drifted from the spec.
+
+## Commits
+
+Agents commit on their own, without asking. Only humans push, unless they ask
+an agent to.
+
+**When to commit:** whenever a coherent, reviewable step is done **and the
+quick tier passes**. In practice:
+- a requirement implemented together with its tests;
+- a bug fixed together with its regression test (R-VER-6);
+- a refactor with no change in behaviour;
+- a decision or discovery recorded in the docs on its own.
+
+Also commit **before anything risky**: mutation testing, performance
+experiments, large refactors. Then `git` can undo the experiment and no
+scratch backups are needed. Never commit a red tree or temporary
+instrumentation (profiling counters, debug output, experiment knobs);
+discard it with `git checkout`, or keep it on a throwaway branch.
+
+**How big:** one subsystem per commit, and small enough to review in one
+sitting. A stage milestone is a series of commits, not one huge one. Each
+commit must build and pass the quick tier on its own. Human-gated changes go
+in **their own commit**, so the human can review exactly that.
+
+**The message** is for a human skimming history: plain, readable prose, with
+no boilerplate. It says what the diff cannot:
+
+```
+replica: serve strong reads from a lease instead of a quorum round
+
+raft-rs's own lease mode serves stale reads when the leader is partitioned
+(the simulator caught it), so the leader now grants itself a lease only
+from a completed ReadIndex round, and the lease always ends before another
+node could be elected. Reads normally skip the network round trip entirely.
+
+Verified with the isolated-leader regression test, which fails with a lease
+that is too long, and 320 simulation seeds.
+
+Co-Authored-By: <the agent's model> <noreply@anthropic.com>
+```
+
+- **Subject:** `<area>: <what changed>`, imperative, ≤ 72 characters.
+  `<area>` is the crate without its `zeta-` prefix (`core`, `replica`,
+  `server`, `client`, `proto`, `bench`), or `spec`, `docs`, `scripts`,
+  `build`.
+- **Body:**
+  - why the change was made, and what it does in terms of behaviour;
+  - how it was verified;
+  - for a performance change, the numbers before and after;
+  - any known gaps.
+  It does not name approvers: the human co-authors the commits.
+- **Leave out** what the diff already shows: which files, docs, spec
+  entries or tests were touched.

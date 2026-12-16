@@ -180,6 +180,10 @@ enum ErrorCode {
   UNAVAILABLE = 11;
   STORAGE = 12;
   CORRUPTION = 13;
+  // This node cannot serve the request because it is not the leader. The
+  // request was not executed; retrying elsewhere is safe. `message` holds
+  // the leader's client address if known, otherwise it is empty.
+  NOT_LEADER = 14;
 }
 
 message Error {

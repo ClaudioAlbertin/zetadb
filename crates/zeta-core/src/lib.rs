@@ -16,6 +16,7 @@ pub mod simdisk;
 pub mod store;
 pub mod tuple;
 pub mod types;
+pub mod vfs;
 
 pub use db::{Db, DbOptions};
 pub use error::{Error, Result};

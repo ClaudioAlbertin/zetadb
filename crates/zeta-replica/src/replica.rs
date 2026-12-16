@@ -1,0 +1,739 @@
+//! One replica of a Raft group, with the state machine (`Db`) on top.
+//!
+//! The replica does no I/O except through its [`Vfs`] and takes time only as
+//! `tick()` calls, so the cluster simulator can drive it deterministically
+//! (SPEC R-EXEC-3, R-VER-2). Production runs it on one thread (see
+//! `zeta-server`).
+//!
+//! Write path (E-0034):
+//! 1. The leader proposes a batch of client operations as one log entry.
+//! 2. Every replica appends entries to its [`RaftLog`] and fsyncs. That is
+//!    the only fsync on the write path.
+//! 3. Committed entries are applied to `Db` with unsynced commits, recording
+//!    the applied index in the same commit.
+//! 4. Every `checkpoint_bytes` of applied entries, `Db` makes everything
+//!    durable and the log is compacted behind it.
+//!
+//! Reads (R-HA-2): a `strong` read is served by the leader once it has
+//! applied up to the commit index at the time of the read, and only while it
+//! holds a **lease** (E-0036):
+//! - A lease is earned by a ReadIndex round (raft-rs `Safe` mode): a quorum
+//!   acknowledged this leader after tick `s`. Each of those followers then
+//!   refuses votes for `election_ticks` ticks (check-quorum), so no other
+//!   leader can exist before `s + election_ticks`. The lease runs to
+//!   `s + election_ticks - LEASE_MARGIN_TICKS`, assuming tick rates differ by
+//!   less than the margin (bounded clock-rate drift, SPEC §6.1).
+//! - A replica that just started has forgotten which leader it acknowledged,
+//!   so it refuses votes for its first `election_ticks` ticks.
+//! - Ticks measure **real time**. If the node's thread stalls (a slow fsync,
+//!   a checkpoint), the driver reports every tick period that passed
+//!   ([`Replica::tick_elapsed`]) before handing the replica any input, so a
+//!   stall can never stretch a lease.
+//! - No lease in a term in which a leadership transfer was started: a
+//!   delayed `TimeoutNow` lets its target win an election at once, even
+//!   after the transfer was abandoned.
+//! - Without a valid lease a read waits for its own ReadIndex round, which
+//!   is correct without any clock assumption. The leader renews the lease
+//!   ahead of expiry, so reads normally take the local path.
+//!
+//! raft-rs's own `LeaseBased` mode is NOT safe: a partitioned leader keeps
+//! serving until its next check-quorum, up to a full election timeout after
+//! a new leader is elected (see the regression test in `tests/sim.rs`).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::sync::Arc;
+
+use prost::Message as _;
+use raft::prelude::MessageType;
+use raft::prelude::{ConfState, Entry, EntryType, Message};
+use raft::{Config, RawNode, ReadOnlyOption, SnapshotStatus, StateRole, Storage};
+use zeta_core::rng::SimRng;
+use zeta_core::vfs::Vfs;
+use zeta_core::{Db, DbOptions, Error, IndexDef, WriteOp, WriteOutcome};
+use zeta_proto::{self as wire, ipb};
+
+use crate::log::RaftLog;
+
+/// Identifies a client request across the replica boundary.
+pub type Token = u64;
+
+/// Internal tuning. Not configuration (R-K8S-4): tests shrink the sizes to
+/// exercise checkpoints and compaction.
+#[derive(Clone, Debug)]
+pub struct Tuning {
+    /// Ticks without a leader before a follower campaigns, at least. Each
+    /// timeout is drawn from `[election_ticks, 2 * election_ticks)`.
+    pub election_ticks: usize,
+    pub heartbeat_ticks: usize,
+    /// Checkpoint the state machine after this many bytes of applied entries.
+    pub checkpoint_bytes: u64,
+    /// Above this much retained log, compact to the checkpoint even if a
+    /// follower still needs older entries (it will need a snapshot, which
+    /// stage 2 does not have yet).
+    pub max_log_bytes: u64,
+    pub segment_bytes: u64,
+    /// Largest append message, in entry bytes.
+    pub max_msg_bytes: u64,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            election_ticks: 10,
+            heartbeat_ticks: 2,
+            checkpoint_bytes: 64 << 20,
+            max_log_bytes: 1 << 30,
+            segment_bytes: crate::log::SEGMENT_BYTES,
+            max_msg_bytes: 4 << 20,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ReplicaConfig {
+    pub id: u64,
+    /// Every voter, including this replica. Static in stage 2.
+    pub voters: Vec<u64>,
+    pub db: DbOptions,
+    pub tuning: Tuning,
+    /// Seed for election timeouts (deterministic under simulation).
+    pub seed: u64,
+    /// Report every applied entry in [`Output::applied`] (for checkers).
+    pub record_applied: bool,
+}
+
+pub enum Proposal {
+    Write(Vec<(Token, WriteOp)>),
+    CreateKeyspace(Token, String, Vec<IndexDef>),
+    CreateIndex(Token, String, IndexDef),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Write(WriteOutcome),
+    Ok,
+}
+
+/// An applied log entry, reported when `record_applied` is set.
+#[derive(Clone, Debug)]
+pub struct AppliedEntry {
+    pub index: u64,
+    pub term: u64,
+    pub data: Vec<u8>,
+}
+
+/// Everything the replica wants done after a call.
+#[derive(Default)]
+pub struct Output {
+    /// Raft messages to send to other replicas.
+    pub messages: Vec<Message>,
+    /// Results of proposals, with the log index they were applied at (0 if
+    /// they were not applied).
+    pub replies: Vec<(Token, u64, Result<Reply, Error>)>,
+    /// Reads that may now run against the state machine (`Ok`), or must be
+    /// refused (`Err`, safe to retry elsewhere).
+    pub reads: Vec<(Token, Result<(), Error>)>,
+    pub applied: Vec<AppliedEntry>,
+}
+
+enum Waiting {
+    Write(Vec<Token>),
+    Admin(Token),
+}
+
+struct Pending {
+    term: u64,
+    waiting: Waiting,
+}
+
+pub struct Replica {
+    node: RawNode<RaftLog>,
+    db: Arc<Db>,
+    rng: SimRng,
+    tuning: Tuning,
+    record_applied: bool,
+    /// Proposals by log index, waiting to be applied.
+    pending: BTreeMap<u64, Pending>,
+    /// Reads not yet given to Raft.
+    new_reads: Vec<Token>,
+    /// Reads waiting for ReadIndex, by request context, with the tick and
+    /// term the round started at. An empty list is a lease renewal.
+    reads_by_ctx: BTreeMap<u64, (u64, u64, Vec<Token>)>,
+    /// Ticks since this replica started.
+    ticks: u64,
+    /// The lease: (term, valid before this tick).
+    lease: (u64, u64),
+    /// The last term in which a leadership transfer was started: no lease
+    /// in that term.
+    transfer_term: u64,
+    renewing: bool,
+    next_read_ctx: u64,
+    /// Reads that know their index and wait for it to be applied.
+    reads_by_index: VecDeque<(u64, Vec<Token>)>,
+    was_leader: bool,
+    snapshots_sent: Vec<u64>,
+    applied: u64,
+    applied_bytes: u64,
+    out: Output,
+}
+
+/// Safety margin for lease expiry, in ticks: tick phase differences between
+/// nodes and bounded clock-rate drift.
+const LEASE_MARGIN_TICKS: u64 = 2;
+
+fn not_leader() -> Error {
+    Error::NotLeader { leader: None }
+}
+
+/// The request may or may not have been executed (R-API-5).
+fn unknown_outcome() -> Error {
+    Error::Unavailable("outcome unknown: the request may or may not have been applied".into())
+}
+
+fn io_err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+impl Replica {
+    pub fn open(cfg: ReplicaConfig, vfs: Arc<dyn Vfs>) -> io::Result<Replica> {
+        let mut db_opts = cfg.db.clone();
+        db_opts.sync_commits = false;
+        let db_file = vfs.open("state.redb")?;
+        vfs.sync_dir()?;
+        let db = Arc::new(Db::open_backend(db_file, db_opts).map_err(io_err)?);
+        let conf = ConfState::from((cfg.voters.clone(), vec![]));
+        let mut log = RaftLog::open_with(vfs, conf, cfg.tuning.segment_bytes)?;
+        let applied = db.applied_index();
+        // A crash after a snapshot was imported but before the log was reset:
+        // finish the reset.
+        if let Some((si, st)) = db.last_snapshot().map_err(io_err)?
+            && si == applied
+            && log.term(applied).ok() != Some(st)
+        {
+            log.apply_snapshot(si, st)?;
+        }
+        let snap_db = db.clone();
+        log.set_snapshotter(Arc::new(move || snap_db.export_snapshot().map_err(io_err)));
+        // Invariants: the log is fsynced before entries are applied, and it
+        // is compacted only behind a checkpoint.
+        assert!(
+            applied >= log.snap_index() && applied <= log.last(),
+            "applied index {applied} outside the log ({}..={})",
+            log.snap_index(),
+            log.last()
+        );
+        // The commit index is persisted lazily; anything applied was
+        // committed.
+        if log.hard_state().commit < applied {
+            log.set_commit(applied);
+        }
+        let t = &cfg.tuning;
+        let raft_cfg = Config {
+            id: cfg.id,
+            election_tick: t.election_ticks,
+            heartbeat_tick: t.heartbeat_ticks,
+            min_election_tick: t.election_ticks,
+            max_election_tick: 2 * t.election_ticks,
+            applied,
+            check_quorum: true,
+            pre_vote: true,
+            read_only_option: ReadOnlyOption::Safe,
+            max_size_per_msg: t.max_msg_bytes,
+            max_inflight_msgs: 256,
+            max_uncommitted_size: 256 << 20,
+            ..Config::default()
+        };
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let node = RawNode::new(&raft_cfg, log, &logger).map_err(io_err)?;
+        let mut r = Replica {
+            node,
+            db,
+            rng: SimRng::new(cfg.seed ^ cfg.id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            tuning: cfg.tuning,
+            record_applied: cfg.record_applied,
+            pending: BTreeMap::new(),
+            new_reads: Vec::new(),
+            reads_by_ctx: BTreeMap::new(),
+            ticks: 0,
+            lease: (0, 0),
+            transfer_term: 0,
+            renewing: false,
+            next_read_ctx: 1,
+            reads_by_index: VecDeque::new(),
+            was_leader: false,
+            snapshots_sent: Vec::new(),
+            applied,
+            applied_bytes: 0,
+            out: Output::default(),
+        };
+        r.fix_election_timeout();
+        Ok(r)
+    }
+
+    pub fn db(&self) -> &Arc<Db> {
+        &self.db
+    }
+
+    pub fn id(&self) -> u64 {
+        self.node.raft.id
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.node.raft.state == StateRole::Leader
+    }
+
+    /// The current leader's id, 0 if unknown.
+    pub fn leader_id(&self) -> u64 {
+        self.node.raft.leader_id
+    }
+
+    pub fn term(&self) -> u64 {
+        self.node.raft.term
+    }
+
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    /// raft-rs draws election timeouts from `thread_rng`, which would break
+    /// determinism. Every timeout reset also zeroes `election_elapsed`, so
+    /// whenever it is zero we replace the timeout with one from our seeded
+    /// generator before any tick can read it.
+    fn fix_election_timeout(&mut self) {
+        if self.node.raft.election_elapsed == 0 {
+            let e = self.tuning.election_ticks;
+            let t = e + self.rng.below(e);
+            self.node.raft.set_randomized_election_timeout(t);
+        }
+    }
+
+    pub fn tick(&mut self) {
+        self.tick_elapsed(1);
+    }
+
+    /// Advance by `periods` tick periods of real time (at least 1), for
+    /// example after the driving thread stalled. The lease and the restart
+    /// vote guard count all of them. Raft's own timers advance by one tick:
+    /// firing many at once would start elections before the messages queued
+    /// during the stall are processed, and slower Raft timers are always
+    /// safe (they only delay elections and heartbeats).
+    pub fn tick_elapsed(&mut self, periods: u64) {
+        assert!(periods >= 1, "a tick is at least one period");
+        self.ticks += periods;
+        self.node.tick();
+        self.fix_election_timeout();
+    }
+
+    /// Whether this replica may serve a strong read locally right now.
+    pub fn has_lease(&self) -> bool {
+        self.is_leader()
+            && self.lease.0 == self.term()
+            && self.ticks < self.lease.1
+            && self.transfer_term != self.term()
+            && self.node.raft.lead_transferee.is_none()
+    }
+
+    /// The best voter to hand leadership to: the most caught-up one that
+    /// has been active recently.
+    pub fn transfer_target(&self) -> Option<u64> {
+        let me = self.id();
+        self.node
+            .raft
+            .prs()
+            .iter()
+            .filter(|(id, pr)| **id != me && pr.recent_active)
+            .max_by_key(|(id, pr)| (pr.matched, std::cmp::Reverse(**id)))
+            .map(|(id, _)| *id)
+    }
+
+    pub fn step(&mut self, msg: Message) {
+        let t = msg.get_msg_type();
+        if self.ticks < self.tuning.election_ticks as u64
+            && (t == MessageType::MsgRequestVote || t == MessageType::MsgRequestPreVote)
+        {
+            // Just started: we may have acknowledged a leader whose lease
+            // depends on our vote. Dropping is like losing the message.
+            return;
+        }
+        // Errors here are messages from unknown peers or stale ones; Raft
+        // tolerates losing them.
+        let _ = self.node.step(msg);
+        self.fix_election_timeout();
+    }
+
+    pub fn campaign(&mut self) {
+        let _ = self.node.campaign();
+        self.fix_election_timeout();
+    }
+
+    /// Hand leadership to `to` (graceful shutdown, R-HA-4).
+    pub fn transfer_leader(&mut self, to: u64) {
+        self.revoke_lease_for_transfer();
+        self.node.transfer_leader(to);
+        self.fix_election_timeout();
+    }
+
+    fn revoke_lease_for_transfer(&mut self) {
+        self.transfer_term = self.term();
+        self.lease = (0, 0);
+    }
+
+    /// Propose a command. Replies arrive in [`Output::replies`].
+    pub fn propose(&mut self, p: Proposal) {
+        let (cmd, waiting) = match p {
+            Proposal::Write(ops) => {
+                let batch = ipb::WriteBatch {
+                    ops: ops.iter().map(|(_, op)| wire::log_op_to_pb(op)).collect(),
+                };
+                let tokens = ops.into_iter().map(|(t, _)| t).collect();
+                (ipb::command::Cmd::Write(batch), Waiting::Write(tokens))
+            }
+            Proposal::CreateKeyspace(t, name, idx) => (
+                ipb::command::Cmd::CreateKeyspace(wire::pb::CreateKeyspaceRequest {
+                    name,
+                    indexes: wire::index_defs_to_pb(&idx),
+                }),
+                Waiting::Admin(t),
+            ),
+            Proposal::CreateIndex(t, keyspace, idx) => (
+                ipb::command::Cmd::CreateIndex(wire::pb::CreateIndexRequest {
+                    keyspace,
+                    index: wire::index_defs_to_pb(std::slice::from_ref(&idx)).pop(),
+                }),
+                Waiting::Admin(t),
+            ),
+        };
+        if !self.is_leader() {
+            self.fail(waiting, not_leader());
+            return;
+        }
+        let data = ipb::Command { cmd: Some(cmd) }.encode_to_vec();
+        match self.node.propose(vec![], data) {
+            Ok(()) => {
+                let index = self.node.raft.raft_log.last_index();
+                let term = self.node.raft.term;
+                if let Some(old) = self.pending.insert(index, Pending { term, waiting }) {
+                    // Our own new entry replaced an older, uncommitted one at
+                    // this index: that proposal is lost for good.
+                    assert!(old.term < term, "one proposal per index and term");
+                    self.fail(old.waiting, not_leader());
+                }
+            }
+            // Dropped proposals were never appended: safe to retry. raft-rs
+            // drops them when not leader, during a leadership transfer, or
+            // when too much is uncommitted (overload).
+            Err(_) => {
+                let e = if self.is_leader() && self.node.raft.lead_transferee.is_none() {
+                    Error::Overloaded
+                } else {
+                    not_leader()
+                };
+                self.fail(waiting, e);
+            }
+        }
+        self.fix_election_timeout();
+    }
+
+    /// Ask to serve a strong read. Its permission arrives in
+    /// [`Output::reads`].
+    pub fn read(&mut self, token: Token) {
+        if self.has_lease() {
+            let index = self.node.raft.raft_log.committed;
+            self.reads_by_index.push_back((index, vec![token]));
+        } else if self.is_leader() {
+            self.new_reads.push(token);
+        } else {
+            self.out.reads.push((token, Err(not_leader())));
+        }
+    }
+
+    fn fail(&mut self, waiting: Waiting, e: Error) {
+        match waiting {
+            Waiting::Write(tokens) => {
+                for t in tokens {
+                    self.out.replies.push((t, 0, Err(e.clone())));
+                }
+            }
+            Waiting::Admin(t) => self.out.replies.push((t, 0, Err(e))),
+        }
+    }
+
+    pub fn take_output(&mut self) -> Output {
+        std::mem::take(&mut self.out)
+    }
+
+    /// Do all pending work: persist, send, apply. Call after any input. An
+    /// error is a storage failure: the replica must be discarded (and the
+    /// node restarted), never used again.
+    pub fn handle_ready(&mut self) -> io::Result<()> {
+        let e = self.tuning.election_ticks as u64;
+        // A round that has not completed within an election timeout (its
+        // heartbeats lost) is retried; a late answer is still used.
+        if self.renewing
+            && self
+                .reads_by_ctx
+                .values()
+                .map(|(t, _, _)| *t)
+                .max()
+                .is_none_or(|t| t + e <= self.ticks)
+        {
+            self.renewing = false;
+        }
+        // raft-rs silently drops ReadIndex requests until the leader has
+        // committed an entry in its own term: wait for that.
+        let can_read = self.is_leader() && self.node.raft.commit_to_current_term();
+        if self.node.raft.lead_transferee.is_some() {
+            self.revoke_lease_for_transfer();
+        }
+        let renew = can_read
+            && !self.renewing
+            && self.transfer_term != self.term()
+            && self.node.raft.lead_transferee.is_none()
+            && (self.lease.0 != self.term() || self.lease.1 <= self.ticks + e / 2);
+        if can_read && (!self.new_reads.is_empty() || renew) {
+            let ctx = self.next_read_ctx;
+            self.next_read_ctx += 1;
+            self.renewing = true;
+            let tokens = std::mem::take(&mut self.new_reads);
+            self.reads_by_ctx
+                .insert(ctx, (self.ticks, self.term(), tokens));
+            self.node.read_index(ctx.to_be_bytes().to_vec());
+        }
+        while self.node.has_ready() {
+            let mut rd = self.node.ready();
+            // Messages that need nothing persisted first: the leader sends
+            // appends while it fsyncs its own copy.
+            let msgs = rd.take_messages();
+            self.note_snapshots(&msgs);
+            self.out.messages.extend(msgs);
+            if !rd.snapshot().is_empty() {
+                let s = rd.snapshot();
+                let (index, term) = (s.get_metadata().index, s.get_metadata().term);
+                self.db
+                    .import_snapshot(s.get_data(), index, term)
+                    .map_err(io_err)?;
+                self.node.mut_store().apply_snapshot(index, term)?;
+                // Anything waiting on an index the snapshot covers may or
+                // may not be in it: its outcome is unknown.
+                let covered: Vec<u64> = self.pending.range(..=index).map(|(i, _)| *i).collect();
+                for i in covered {
+                    let p = self.pending.remove(&i).expect("listed above");
+                    self.fail(p.waiting, unknown_outcome());
+                }
+                self.applied = index;
+                self.applied_bytes = 0;
+            }
+            for rs in rd.take_read_states() {
+                // Contexts are ours, 8 bytes; anything else is not ours.
+                let Ok(ctx) = <[u8; 8]>::try_from(rs.request_ctx.as_slice()) else {
+                    continue;
+                };
+                let ctx = u64::from_be_bytes(ctx);
+                if let Some((tick, term, tokens)) = self.reads_by_ctx.remove(&ctx) {
+                    self.renewing = false;
+                    if term == self.term() {
+                        let until = tick + e - LEASE_MARGIN_TICKS;
+                        if self.lease.0 != term || self.lease.1 < until {
+                            self.lease = (term, until);
+                        }
+                    }
+                    if !tokens.is_empty() {
+                        self.reads_by_index.push_back((rs.index, tokens));
+                    }
+                }
+            }
+            let committed = rd.take_committed_entries();
+            let log = self.node.mut_store();
+            log.append(rd.entries())?;
+            if let Some(hs) = rd.hs() {
+                log.set_hard_state(hs.clone());
+            }
+            log.sync()?;
+            let msgs = rd.take_persisted_messages();
+            self.note_snapshots(&msgs);
+            self.out.messages.extend(msgs);
+            self.apply(committed)?;
+            let mut light = self.node.advance(rd);
+            if let Some(c) = light.commit_index() {
+                self.node.mut_store().set_commit(c);
+            }
+            let msgs = light.take_messages();
+            self.note_snapshots(&msgs);
+            self.out.messages.extend(msgs);
+            self.apply(light.take_committed_entries())?;
+            self.node.advance_apply();
+        }
+        // A snapshot handed to the transport counts as sent: the follower is
+        // probed again and gets another if it lost this one.
+        for to in std::mem::take(&mut self.snapshots_sent) {
+            self.node.report_snapshot(to, SnapshotStatus::Finish);
+        }
+        self.release_reads();
+        self.check_role();
+        self.maybe_checkpoint()?;
+        self.fix_election_timeout();
+        Ok(())
+    }
+
+    fn apply(&mut self, entries: Vec<Entry>) -> io::Result<()> {
+        for e in entries {
+            let index = e.index;
+            assert_eq!(index, self.applied + 1, "entries are applied in order");
+            let results = if e.get_entry_type() == EntryType::EntryNormal && !e.data.is_empty() {
+                Some(self.apply_command(index, &e.data)?)
+            } else {
+                None
+            };
+            match self.pending.remove(&index) {
+                Some(p) if p.term == e.term => {
+                    let results = results.expect("our proposals are normal, non-empty entries");
+                    self.deliver(index, p.waiting, results);
+                }
+                // Another leader's entry took this index: ours was lost and
+                // can never commit, so retrying is safe.
+                Some(p) => self.fail(p.waiting, not_leader()),
+                None => {}
+            }
+            if self.record_applied {
+                self.out.applied.push(AppliedEntry {
+                    index,
+                    term: e.term,
+                    data: e.data.to_vec(),
+                });
+            }
+            self.applied = index;
+            self.applied_bytes += e.data.len() as u64;
+        }
+        Ok(())
+    }
+
+    fn deliver(&mut self, index: u64, waiting: Waiting, results: Applied) {
+        match (waiting, results) {
+            (Waiting::Write(tokens), Applied::Write(results)) => {
+                assert_eq!(tokens.len(), results.len(), "one result per op");
+                for (t, r) in tokens.into_iter().zip(results) {
+                    self.out.replies.push((t, index, r.map(Reply::Write)));
+                }
+            }
+            (Waiting::Admin(t), Applied::Admin(r)) => {
+                self.out.replies.push((t, index, r.map(|()| Reply::Ok)));
+            }
+            _ => unreachable!("a proposal's entry holds the command it proposed"),
+        }
+    }
+
+    fn apply_command(&mut self, index: u64, data: &[u8]) -> io::Result<Applied> {
+        let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
+        let cmd = ipb::Command::decode(data)
+            .map_err(|e| bad(format!("undecodable command at {index}: {e}")))?;
+        let at = Some(index);
+        // A storage error while applying a committed entry cannot be
+        // skipped: it is fatal for this replica.
+        let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
+        Ok(match cmd.cmd {
+            Some(ipb::command::Cmd::Write(b)) => {
+                let ops = b
+                    .ops
+                    .into_iter()
+                    .map(wire::log_op_from_pb)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| bad(format!("bad op at {index}: {e}")))?;
+                let results = self.db.write_batch_at(&ops, at).map_err(io_err)?;
+                Applied::Write(results)
+            }
+            Some(ipb::command::Cmd::CreateKeyspace(c)) => {
+                let idx: Vec<_> = c.indexes.into_iter().map(wire::index_def_from_pb).collect();
+                let r = self.db.create_keyspace_at(&c.name, &idx, at);
+                if let Err(e) = &r
+                    && fatal(e)
+                {
+                    return Err(io_err(e));
+                }
+                Applied::Admin(r)
+            }
+            Some(ipb::command::Cmd::CreateIndex(c)) => {
+                let r = match c.index {
+                    Some(i) => {
+                        self.db
+                            .create_index_at(&c.keyspace, &wire::index_def_from_pb(i), at)
+                    }
+                    None => Err(Error::InvalidArgument("missing index".into())),
+                };
+                if let Err(e) = &r
+                    && fatal(e)
+                {
+                    return Err(io_err(e));
+                }
+                Applied::Admin(r)
+            }
+            None => return Err(bad(format!("empty command at {index}"))),
+        })
+    }
+
+    fn note_snapshots(&mut self, msgs: &[Message]) {
+        for m in msgs {
+            if m.get_msg_type() == MessageType::MsgSnapshot {
+                self.snapshots_sent.push(m.to);
+            }
+        }
+    }
+
+    fn release_reads(&mut self) {
+        while let Some((index, _)) = self.reads_by_index.front() {
+            if *index > self.applied {
+                break;
+            }
+            let (_, tokens) = self.reads_by_index.pop_front().expect("front exists");
+            for t in tokens {
+                self.out.reads.push((t, Ok(())));
+            }
+        }
+    }
+
+    /// A replica that loses leadership refuses the reads it has not served;
+    /// proposals stay pending until their index is decided.
+    fn check_role(&mut self) {
+        let leader = self.is_leader();
+        if self.was_leader && !leader {
+            let mut refused: Vec<Token> = std::mem::take(&mut self.new_reads);
+            for (_, (_, _, ts)) in std::mem::take(&mut self.reads_by_ctx) {
+                refused.extend(ts);
+            }
+            self.renewing = false;
+            for (_, ts) in std::mem::take(&mut self.reads_by_index) {
+                refused.extend(ts);
+            }
+            for t in refused {
+                self.out.reads.push((t, Err(not_leader())));
+            }
+        }
+        self.was_leader = leader;
+    }
+
+    fn maybe_checkpoint(&mut self) -> io::Result<()> {
+        let t = &self.tuning;
+        let log_bytes = self.node.store().entry_bytes();
+        if self.applied_bytes < t.checkpoint_bytes && log_bytes < t.max_log_bytes {
+            return Ok(());
+        }
+        let durable = self.db.checkpoint().map_err(io_err)?;
+        self.applied_bytes = 0;
+        let mut target = durable;
+        if self.is_leader() && log_bytes < t.max_log_bytes {
+            // Keep what lagging followers still need (no snapshots yet).
+            let me = self.id();
+            for (id, pr) in self.node.raft.prs().iter() {
+                if *id != me {
+                    target = target.min(pr.matched);
+                }
+            }
+        }
+        self.node.mut_store().compact(target)
+    }
+}
+
+enum Applied {
+    Write(Vec<Result<WriteOutcome, Error>>),
+    Admin(Result<(), Error>),
+}

@@ -1,0 +1,5 @@
+{"label":"tikv-1store","target":"tikv","workload":"w1","concurrency":64,"records":100000,"duration_s":15,"ops_per_s":40013,"p50_ms":1.334,"p99_ms":8.035,"p999_ms":24.527,"p9999_ms":149.119,"max_ms":182.143,"errors":0}
+{"label":"tikv-1store","target":"tikv","workload":"w2","concurrency":64,"records":100000,"duration_s":15,"ops_per_s":4391,"p50_ms":13.863,"p99_ms":28.479,"p999_ms":58.943,"p9999_ms":63.167,"max_ms":65.663,"errors":0}
+{"label":"tikv-1store","target":"tikv","workload":"w3","concurrency":64,"records":100000,"duration_s":15,"ops_per_s":5951,"p50_ms":10.015,"p99_ms":23.967,"p999_ms":50.111,"p9999_ms":63.327,"max_ms":68.159,"errors":24}
+{"label":"tikv-1store","target":"tikv","workload":"w4","concurrency":64,"records":100000,"duration_s":15,"ops_per_s":2569,"p50_ms":12.911,"p99_ms":72.767,"p999_ms":77.631,"p9999_ms":82.431,"max_ms":87.935,"errors":0}
+{"label":"tikv-1store","target":"tikv","workload":"w5","concurrency":64,"records":100000,"duration_s":15,"ops_per_s":10414,"p50_ms":1.875,"p99_ms":44.095,"p999_ms":52.799,"p9999_ms":65.471,"max_ms":76.223,"errors":19}

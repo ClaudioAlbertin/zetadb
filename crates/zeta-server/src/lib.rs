@@ -1,79 +1,155 @@
-//! The Zeta server (stage 1: a single node).
+//! The Zeta server: one node of a Raft group (stage 2: one range).
 //!
-//! Structure:
-//! - One **writer thread** owns all writes. It drains a bounded queue and
-//!   applies everything waiting in one durable commit (group commit), so
-//!   one fsync serves many requests.
-//! - **Reads** run directly on the connection's task against a storage
-//!   snapshot, concurrently with writes.
-//! - Every queue is bounded. A full write queue rejects new writes with
-//!   `Overloaded` immediately (R-LAT-2). Each request carries a deadline;
-//!   work whose deadline has passed is dropped, not executed (R-API-3).
-//! - Per connection, at most `max_inflight_per_conn` requests run at once.
-//!   Beyond that the server stops reading the socket, which pushes back on
-//!   the client through TCP.
+//! Structure (ARCHITECTURE §3):
+//! - The **replica thread** owns the [`Replica`]. It drains a bounded input
+//!   queue (client writes, read requests, Raft messages), proposes waiting
+//!   writes as one log entry (group commit), ticks Raft, and routes the
+//!   output: Raft messages to peers, results to waiting requests.
+//! - **Reads** ask the replica thread for permission (the leader's lease,
+//!   R-HA-2), then run on the request's own task against a snapshot,
+//!   concurrently with everything else.
+//! - **Peers** use the same port as clients: frames of type `MSG_RAFT` carry
+//!   Raft messages. Each peer has one outgoing connection with a bounded
+//!   queue; when it is full, messages are dropped (Raft tolerates loss).
+//! - Every queue is bounded. Client requests are admitted into the input
+//!   queue only up to a count and a byte budget, and are otherwise rejected
+//!   with `Overloaded` immediately (R-LAT-2). Raft messages have reserved
+//!   room, so client overload cannot starve heartbeats and cause elections. Each request carries a deadline;
+//!   writes whose deadline has passed are dropped, not proposed (R-API-3).
+//! - A node that is not the leader answers `NotLeader` with the leader's
+//!   address, and the client retries there.
 
+pub mod vfs;
+
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc as smpsc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use prost::Message;
+use protobuf::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use zeta_core::{Db, DbOptions, Error, IndexDef, ScanRequest, WriteOp, WriteOutcome};
-use zeta_proto::{self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_REQUEST, MSG_RESPONSE, pb};
+use zeta_core::{Db, DbOptions, Error, IndexDef, ScanRequest, WriteOp};
+use zeta_proto::{
+    self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, pb,
+};
+use zeta_replica::raft::prelude::Message as RaftMessage;
+use zeta_replica::{Proposal, Replica, ReplicaConfig, Reply, Token, Tuning};
+
+/// Raft frames may carry snapshots, which are larger than client frames.
+const MAX_RAFT_FRAME: usize = zeta_core::db::MAX_SNAPSHOT_BYTES + (1 << 20);
+/// Room in the input queue that only Raft messages can use.
+const RAFT_HEADROOM: usize = 4096;
+/// Most bytes of client requests waiting in the input queue.
+const MAX_QUEUED_BYTES: usize = 256 << 20;
+/// Charge for a request whose size is not tracked.
+const SMALL_REQUEST: usize = 64;
+
+/// Admission control for client requests into the input queue.
+#[derive(Default)]
+struct Admission {
+    count: std::sync::atomic::AtomicUsize,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl Admission {
+    fn admit(&self, max_count: usize, bytes: usize) -> bool {
+        let c = self.count.fetch_add(1, Ordering::AcqRel);
+        let b = self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        if c >= max_count || b + bytes > MAX_QUEUED_BYTES {
+            self.release(bytes);
+            return false;
+        }
+        true
+    }
+
+    fn release(&self, bytes: usize) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+        self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// This node's id, 1-based, unique in the group.
+    pub id: u64,
     pub listen: SocketAddr,
+    /// Every voter's id and address (clients and peers use the same
+    /// address), including this node. Empty: a single-node group.
+    pub peers: BTreeMap<u64, String>,
+    /// Directory for the Raft log and the state machine.
     pub data: PathBuf,
     pub db: DbOptions,
-    /// Capacity of the write queue in front of the writer thread.
-    pub write_queue: usize,
-    /// Most write operations applied in one commit.
+    /// Capacity of the replica thread's input queue.
+    pub input_queue: usize,
+    /// Most write operations, and bytes, proposed in one log entry.
     pub max_batch: usize,
+    pub max_batch_bytes: usize,
     pub max_inflight_per_conn: usize,
     /// Deadline for requests that do not set one.
     pub default_timeout: Duration,
+    /// Raft tick. Elections take 10 to 20 ticks.
+    pub tick: Duration,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
+            id: 1,
             listen: "127.0.0.1:7400".parse().expect("valid address"),
-            data: PathBuf::from("zeta.redb"),
+            peers: BTreeMap::new(),
+            data: PathBuf::from("zeta-data"),
             db: DbOptions::default(),
-            write_queue: 8192,
+            input_queue: 16384,
             max_batch: 1024,
+            max_batch_bytes: 4 << 20,
             max_inflight_per_conn: 1024,
             default_timeout: Duration::from_secs(5),
+            tick: Duration::from_millis(100),
         }
     }
 }
 
-enum Job {
-    Op(WriteOp),
-    CreateKeyspace(String, Vec<IndexDef>),
-    CreateIndex(String, IndexDef),
+enum Input {
+    Raft(RaftMessage),
+    Write {
+        op: WriteOp,
+        bytes: usize,
+        deadline: Instant,
+        reply: oneshot::Sender<Result<Reply, Error>>,
+    },
+    CreateKeyspace(String, Vec<IndexDef>, oneshot::Sender<Result<Reply, Error>>),
+    CreateIndex(String, IndexDef, oneshot::Sender<Result<Reply, Error>>),
+    Read(oneshot::Sender<Result<(), Error>>),
+    /// Hand off leadership (R-HA-4), then stop; acknowledged when done.
+    Shutdown(smpsc::Sender<()>),
+    /// Stop at once, as in a crash.
+    Kill,
 }
 
-enum Reply {
-    Write(WriteOutcome),
-    Ok,
-}
-
-struct WriteJob {
-    job: Job,
-    deadline: Instant,
-    reply: oneshot::Sender<Result<Reply, Error>>,
+impl Input {
+    /// What a client request was charged on admission; None for the rest.
+    fn admitted_bytes(&self) -> Option<usize> {
+        match self {
+            Input::Write { bytes, .. } => Some(*bytes),
+            Input::CreateKeyspace(..) | Input::CreateIndex(..) | Input::Read(_) => {
+                Some(SMALL_REQUEST)
+            }
+            Input::Raft(_) | Input::Shutdown(_) | Input::Kill => None,
+        }
+    }
 }
 
 struct Ctx {
     db: Arc<Db>,
-    writes: mpsc::Sender<WriteJob>,
+    input: smpsc::SyncSender<Input>,
+    admission: Arc<Admission>,
     cfg: Config,
 }
 
@@ -81,20 +157,90 @@ struct Ctx {
 pub struct Server {
     pub addr: SocketAddr,
     accept: tokio::task::JoinHandle<()>,
+    input: smpsc::SyncSender<Input>,
+    leader: Arc<AtomicU64>,
+}
+
+fn unavailable(e: impl std::fmt::Display) -> Error {
+    Error::Unavailable(e.to_string())
+}
+
+fn unknown_outcome() -> Error {
+    unavailable("deadline passed; the write may or may not have been applied")
 }
 
 impl Server {
-    /// Open the database, start the writer thread and accept connections.
+    /// Open the node's data, start the replica thread and accept
+    /// connections.
     pub async fn start(cfg: Config) -> Result<Server, Error> {
-        let db = Arc::new(Db::open_file(&cfg.data, cfg.db.clone())?);
-        let listener = TcpListener::bind(cfg.listen)
-            .await
-            .map_err(|e| Error::Unavailable(e.to_string()))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| Error::Unavailable(e.to_string()))?;
-        let writes = spawn_writer(db.clone(), cfg.write_queue, cfg.max_batch);
-        let ctx = Arc::new(Ctx { db, writes, cfg });
+        let vfs = Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
+        let voters: Vec<u64> = if cfg.peers.is_empty() {
+            vec![cfg.id]
+        } else {
+            cfg.peers.keys().copied().collect()
+        };
+        if !voters.contains(&cfg.id) {
+            return Err(Error::InvalidArgument(format!(
+                "node id {} is not among the peers",
+                cfg.id
+            )));
+        }
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let replica = Replica::open(
+            ReplicaConfig {
+                id: cfg.id,
+                voters: voters.clone(),
+                db: cfg.db.clone(),
+                tuning: Tuning::default(),
+                seed,
+                record_applied: false,
+            },
+            vfs,
+        )
+        .map_err(|e| Error::Storage(e.to_string()))?;
+        let db = replica.db().clone();
+        let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
+        let addr = listener.local_addr().map_err(unavailable)?;
+        let mut peer_tx = BTreeMap::new();
+        for (&id, a) in &cfg.peers {
+            if id != cfg.id {
+                peer_tx.insert(id, spawn_peer(a.clone()));
+            }
+        }
+        let (input, input_rx) = smpsc::sync_channel(cfg.input_queue + RAFT_HEADROOM);
+        let admission = Arc::new(Admission::default());
+        let rt = tokio::runtime::Handle::current();
+        let leader = Arc::new(AtomicU64::new(0));
+        let driver = Driver {
+            leader: leader.clone(),
+            admission: admission.clone(),
+            next_tick: Instant::now() + cfg.tick,
+            replica,
+            peers: peer_tx,
+            addrs: cfg.peers.clone(),
+            single: voters.len() == 1,
+            cfg: cfg.clone(),
+            waiting: HashMap::new(),
+            next_token: 1,
+            batch: Vec::new(),
+            batch_bytes: 0,
+        };
+        std::thread::Builder::new()
+            .name("zeta-replica".into())
+            .spawn(move || {
+                let _rt = rt.enter();
+                driver.run(input_rx);
+            })
+            .map_err(unavailable)?;
+        let ctx = Arc::new(Ctx {
+            db,
+            input: input.clone(),
+            admission,
+            cfg,
+        });
         let accept = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -108,92 +254,287 @@ impl Server {
                 }
             }
         });
-        Ok(Server { addr, accept })
+        Ok(Server {
+            addr,
+            accept,
+            input,
+            leader,
+        })
     }
 
-    pub fn stop(self) {
+    /// The id of the leader this node knows of, 0 if none.
+    pub fn leader_id(&self) -> u64 {
+        self.leader.load(Ordering::Relaxed)
+    }
+
+    /// Stop gracefully: hand leadership to a follower first (R-HA-4).
+    pub async fn stop(self) {
+        let (tx, rx) = smpsc::channel();
+        if self.input.send(Input::Shutdown(tx)).is_ok() {
+            let _ =
+                tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5))).await;
+        }
         self.accept.abort();
+    }
+
+    /// Stop abruptly, as in a crash: no hand-off.
+    pub fn kill(self) {
+        self.accept.abort();
+        let _ = self.input.send(Input::Kill);
     }
 }
 
-fn spawn_writer(db: Arc<Db>, queue: usize, max_batch: usize) -> mpsc::Sender<WriteJob> {
-    let (tx, mut rx) = mpsc::channel::<WriteJob>(queue);
-    std::thread::Builder::new()
-        .name("zeta-writer".into())
-        .spawn(move || {
-            let mut jobs: Vec<WriteJob> = Vec::with_capacity(max_batch);
-            while let Some(first) = rx.blocking_recv() {
-                jobs.push(first);
-                while jobs.len() < max_batch {
+/// Owns the replica; runs on its own thread.
+struct Driver {
+    leader: Arc<AtomicU64>,
+    admission: Arc<Admission>,
+    /// When the next tick period ends.
+    next_tick: Instant,
+    replica: Replica,
+    peers: BTreeMap<u64, mpsc::Sender<RaftMessage>>,
+    addrs: BTreeMap<u64, String>,
+    single: bool,
+    cfg: Config,
+    waiting: HashMap<Token, Waiter>,
+    next_token: Token,
+    batch: Vec<(Token, WriteOp)>,
+    batch_bytes: usize,
+}
+
+enum Waiter {
+    Write(oneshot::Sender<Result<Reply, Error>>),
+    Read(oneshot::Sender<Result<(), Error>>),
+}
+
+impl Driver {
+    fn run(mut self, rx: smpsc::Receiver<Input>) {
+        if self.single {
+            self.replica.campaign();
+            self.ready();
+        }
+        let mut shutdown: Option<(smpsc::Sender<()>, Instant)> = None;
+        loop {
+            let wait = self.next_tick.saturating_duration_since(Instant::now());
+            let got = rx.recv_timeout(wait);
+            // Account for all the time that passed (including any stall in
+            // the last round) before the replica sees any input: the lease
+            // depends on it (E-0036).
+            self.catch_up_clock();
+            match got {
+                Ok(Input::Kill) => return,
+                Ok(i) => {
+                    if let Some(ack) = self.input(i) {
+                        shutdown = Some((ack, Instant::now() + Duration::from_secs(3)));
+                    }
+                    // Drain whatever else is waiting, so it shares one
+                    // proposal and one fsync.
+                    while let Ok(i) = rx.try_recv() {
+                        if matches!(i, Input::Kill) {
+                            return;
+                        }
+                        if let Some(ack) = self.input(i) {
+                            shutdown = Some((ack, Instant::now() + Duration::from_secs(3)));
+                        }
+                    }
+                }
+                Err(smpsc::RecvTimeoutError::Timeout) => {}
+                Err(smpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            self.flush_batch();
+            self.catch_up_clock();
+            self.ready();
+            if let Some((ack, until)) = &shutdown
+                && (self.single || !self.replica.is_leader() || Instant::now() >= *until)
+            {
+                let _ = ack.send(());
+                return;
+            }
+        }
+    }
+
+    /// Tell the replica about every tick period that has ended.
+    fn catch_up_clock(&mut self) {
+        let now = Instant::now();
+        if now < self.next_tick {
+            return;
+        }
+        let tick = self.cfg.tick;
+        let periods = 1 + ((now - self.next_tick).as_nanos() / tick.as_nanos()) as u64;
+        self.replica.tick_elapsed(periods);
+        self.next_tick += tick * periods as u32;
+    }
+
+    /// Handle one input. Returns the acknowledgement channel on shutdown.
+    fn input(&mut self, i: Input) -> Option<smpsc::Sender<()>> {
+        if let Some(bytes) = i.admitted_bytes() {
+            self.admission.release(bytes);
+        }
+        match i {
+            Input::Raft(m) => self.replica.step(m),
+            Input::Write {
+                op,
+                bytes,
+                deadline,
+                reply,
+            } => {
+                if deadline <= Instant::now() {
+                    let _ = reply.send(Err(Error::DeadlineExceeded));
+                    return None;
+                }
+                if self.batch.len() >= self.cfg.max_batch
+                    || self.batch_bytes + bytes > self.cfg.max_batch_bytes
+                {
+                    self.flush_batch();
+                }
+                let t = self.token(Waiter::Write(reply));
+                self.batch.push((t, op));
+                self.batch_bytes += bytes;
+            }
+            Input::CreateKeyspace(name, idx, reply) => {
+                self.flush_batch();
+                let t = self.token(Waiter::Write(reply));
+                self.replica.propose(Proposal::CreateKeyspace(t, name, idx));
+            }
+            Input::CreateIndex(ks, idx, reply) => {
+                self.flush_batch();
+                let t = self.token(Waiter::Write(reply));
+                self.replica.propose(Proposal::CreateIndex(t, ks, idx));
+            }
+            Input::Read(reply) => {
+                // Draining a long queue takes time: the lease check must see
+                // the current time.
+                self.catch_up_clock();
+                let t = self.token(Waiter::Read(reply));
+                self.replica.read(t);
+            }
+            Input::Kill => unreachable!("handled by the loop"),
+            Input::Shutdown(ack) => {
+                if self.replica.is_leader() && !self.single {
+                    // Hand off to the most caught-up live follower; Raft
+                    // completes the transfer once it has everything.
+                    if let Some(to) = self.replica.transfer_target() {
+                        self.replica.transfer_leader(to);
+                    }
+                }
+                return Some(ack);
+            }
+        }
+        None
+    }
+
+    fn token(&mut self, w: Waiter) -> Token {
+        let t = self.next_token;
+        self.next_token += 1;
+        self.waiting.insert(t, w);
+        t
+    }
+
+    fn flush_batch(&mut self) {
+        if !self.batch.is_empty() {
+            self.batch_bytes = 0;
+            self.replica
+                .propose(Proposal::Write(std::mem::take(&mut self.batch)));
+        }
+    }
+
+    fn leader_hint(&self) -> Option<String> {
+        self.addrs.get(&self.replica.leader_id()).cloned()
+    }
+
+    fn fix(&self, e: Error) -> Error {
+        match e {
+            Error::NotLeader { leader: None } => Error::NotLeader {
+                leader: self.leader_hint(),
+            },
+            e => e,
+        }
+    }
+
+    fn ready(&mut self) {
+        if let Err(e) = self.replica.handle_ready() {
+            // Invariant: a replica whose storage failed must not continue
+            // (it may have lost data it acknowledged to its peers).
+            eprintln!("fatal storage error: {e}");
+            std::process::abort();
+        }
+        self.leader
+            .store(self.replica.leader_id(), Ordering::Relaxed);
+        let out = self.replica.take_output();
+        for m in out.messages {
+            if let Some(tx) = self.peers.get(&m.to) {
+                let _ = tx.try_send(m);
+            }
+        }
+        for (t, _, r) in out.replies {
+            if let Some(Waiter::Write(tx)) = self.waiting.remove(&t) {
+                let _ = tx.send(r.map_err(|e| self.fix(e)));
+            }
+        }
+        for (t, r) in out.reads {
+            if let Some(Waiter::Read(tx)) = self.waiting.remove(&t) {
+                let _ = tx.send(r.map_err(|e| self.fix(e)));
+            }
+        }
+    }
+}
+
+/// An outgoing connection to one peer, reconnecting as needed.
+fn spawn_peer(addr: String) -> mpsc::Sender<RaftMessage> {
+    let (tx, mut rx) = mpsc::channel::<RaftMessage>(4096);
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_millis(20);
+        let mut buf = BytesMut::with_capacity(256 << 10);
+        loop {
+            let mut stream = match TcpStream::connect(&addr).await {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    backoff = Duration::from_millis(20);
+                    s
+                }
+                Err(_) => {
+                    // Drop what queued up while unreachable: it is stale.
+                    while rx.try_recv().is_ok() {}
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(1));
+                    continue;
+                }
+            };
+            loop {
+                let Some(m) = rx.recv().await else { return };
+                encode_raft(&mut buf, &m);
+                while buf.len() < (1 << 20) {
                     match rx.try_recv() {
-                        Ok(j) => jobs.push(j),
+                        Ok(m) => encode_raft(&mut buf, &m),
                         Err(_) => break,
                     }
                 }
-                process(&db, &mut jobs);
+                if stream.write_all(&buf).await.is_err() {
+                    buf.clear();
+                    break;
+                }
+                buf.clear();
             }
-        })
-        .expect("spawn writer thread");
+        }
+    });
     tx
 }
 
-/// Apply a drained group of jobs in arrival order. Consecutive data writes
-/// share one commit; catalog changes commit on their own.
-fn process(db: &Db, jobs: &mut Vec<WriteJob>) {
-    let now = Instant::now();
-    let mut ops = Vec::new();
-    let mut replies = Vec::new();
-    for j in jobs.drain(..) {
-        if j.deadline <= now {
-            let _ = j.reply.send(Err(Error::DeadlineExceeded));
-            continue;
-        }
-        match j.job {
-            Job::Op(op) => {
-                ops.push(op);
-                replies.push(j.reply);
-            }
-            admin => {
-                flush(db, &mut ops, &mut replies);
-                let r = match admin {
-                    Job::CreateKeyspace(name, idx) => db.create_keyspace(&name, &idx),
-                    Job::CreateIndex(ks, idx) => db.create_index(&ks, &idx),
-                    Job::Op(_) => unreachable!("handled above"),
-                };
-                let _ = j.reply.send(r.map(|_| Reply::Ok));
-            }
-        }
-    }
-    flush(db, &mut ops, &mut replies);
-}
-
-fn flush(
-    db: &Db,
-    ops: &mut Vec<WriteOp>,
-    replies: &mut Vec<oneshot::Sender<Result<Reply, Error>>>,
-) {
-    if ops.is_empty() {
-        return;
-    }
-    match db.write_batch(ops) {
-        Ok(results) => {
-            for (r, reply) in results.into_iter().zip(replies.drain(..)) {
-                let _ = reply.send(r.map(Reply::Write));
-            }
-        }
-        Err(e) => {
-            for reply in replies.drain(..) {
-                let _ = reply.send(Err(e.clone()));
-            }
-        }
-    }
-    ops.clear();
+fn encode_raft(buf: &mut BytesMut, m: &RaftMessage) {
+    use bytes::BufMut;
+    let body = m
+        .write_to_bytes()
+        .expect("encoding a raft message into memory cannot fail");
+    buf.put_u32(body.len() as u32);
+    buf.put_u64(0);
+    buf.put_u16(MSG_RAFT);
+    buf.put_u16(0);
+    buf.extend_from_slice(&body);
 }
 
 async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
     let (rd, mut wr) = stream.into_split();
-    let mut rd = BufReader::with_capacity(64 << 10, rd);
+    let mut rd = BufReader::with_capacity(256 << 10, rd);
     let (resp_tx, mut resp_rx) =
         mpsc::channel::<(u64, pb::Response)>(ctx.cfg.max_inflight_per_conn);
     let writer = tokio::spawn(async move {
@@ -220,12 +561,33 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
             break;
         }
         let h = Header::decode(&hdr);
-        if h.msg_type != MSG_REQUEST || h.len as usize > MAX_FRAME_BODY {
-            break; // protocol violation: drop the connection
-        }
-        let mut body = vec![0u8; h.len as usize];
-        if rd.read_exact(&mut body).await.is_err() {
+        let limit = match h.msg_type {
+            MSG_REQUEST => MAX_FRAME_BODY,
+            MSG_RAFT => MAX_RAFT_FRAME,
+            _ => break, // protocol violation: drop the connection
+        };
+        if h.len as usize > limit {
             break;
+        }
+        // Grow the buffer as bytes arrive, rather than trusting the
+        // header's length for the allocation.
+        let mut body = Vec::with_capacity((h.len as usize).min(1 << 20));
+        match (&mut rd).take(h.len as u64).read_to_end(&mut body).await {
+            Ok(n) if n == h.len as usize => {}
+            _ => break,
+        }
+        if h.msg_type == MSG_RAFT {
+            match RaftMessage::parse_from_bytes(&body) {
+                Ok(m) => match ctx.input.try_send(Input::Raft(m)) {
+                    // A full queue drops the message; Raft retransmits.
+                    Ok(()) | Err(smpsc::TrySendError::Full(_)) => {}
+                    // This node stopped: close, so the peer reconnects to
+                    // whatever replaces it.
+                    Err(smpsc::TrySendError::Disconnected(_)) => break,
+                },
+                Err(_) => break,
+            }
+            continue;
         }
         let Ok(permit) = inflight.clone().acquire_owned().await else {
             break;
@@ -233,7 +595,12 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
         let ctx = ctx.clone();
         let resp_tx = resp_tx.clone();
         tokio::spawn(async move {
-            let resp = handle_request(&ctx, Bytes::from(body)).await;
+            let resp = match execute(&ctx, Bytes::from(body)).await {
+                Ok(r) => r,
+                Err(e) => pb::Response {
+                    result: Some(pb::response::Result::Error(wire::error_to_pb(&e))),
+                },
+            };
             let _ = resp_tx.send((h.request_id, resp)).await;
             drop(permit);
         });
@@ -242,16 +609,35 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
     let _ = writer.await;
 }
 
-fn err(e: Error) -> pb::Response {
-    pb::Response {
-        result: Some(pb::response::Result::Error(wire::error_to_pb(&e))),
+/// Queue a client request for the replica thread, if admission allows.
+fn submit(ctx: &Ctx, i: Input) -> Result<(), Error> {
+    let bytes = i
+        .admitted_bytes()
+        .expect("only client requests are submitted");
+    if !ctx.admission.admit(ctx.cfg.input_queue, bytes) {
+        return Err(Error::Overloaded);
     }
+    ctx.input.try_send(i).map_err(|e| {
+        ctx.admission.release(bytes);
+        match e {
+            // Cannot happen while admission holds (Raft has its own room),
+            // but overload is the honest answer if it does.
+            smpsc::TrySendError::Full(_) => Error::Overloaded,
+            // The node is stopping: nothing was executed, so retrying
+            // elsewhere is safe.
+            smpsc::TrySendError::Disconnected(_) => Error::NotLeader { leader: None },
+        }
+    })
 }
 
-async fn handle_request(ctx: &Ctx, body: Bytes) -> pb::Response {
-    match execute(ctx, body).await {
-        Ok(r) => r,
-        Err(e) => err(e),
+/// Wait for a strong-read permit from the leader (R-HA-2).
+async fn read_permit(ctx: &Ctx, deadline: Instant) -> Result<(), Error> {
+    let (tx, rx) = oneshot::channel();
+    submit(ctx, Input::Read(tx))?;
+    match tokio::time::timeout_at(deadline.into(), rx).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => Err(unavailable("replica dropped the request")),
+        Err(_) => Err(Error::DeadlineExceeded),
     }
 }
 
@@ -269,9 +655,11 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
     let op = req
         .op
         .ok_or_else(|| Error::InvalidArgument("request without an operation".into()))?;
-    let job = match op {
+    let (tx, rx) = oneshot::channel();
+    match op {
         Op::Get(g) => {
             let pk = wire::tuple_from_pb(g.pk)?;
+            read_permit(ctx, deadline).await?;
             let rec = ctx.db.get(&g.keyspace, &pk)?;
             return Ok(pb::Response {
                 result: Some(R::Get(pb::GetResponse {
@@ -281,6 +669,7 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
         }
         Op::GetBy(g) => {
             let key = wire::tuple_from_pb(g.key)?;
+            read_permit(ctx, deadline).await?;
             let rec = ctx.db.get_by(&g.keyspace, &g.index, &key)?;
             return Ok(pb::Response {
                 result: Some(R::Get(pb::GetResponse {
@@ -306,6 +695,7 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
                     Some(s.cursor.to_vec())
                 },
             };
+            read_permit(ctx, deadline).await?;
             let page = ctx.db.scan(&req)?;
             let items = page
                 .items
@@ -322,66 +712,55 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
                 })),
             });
         }
-        Op::CreateKeyspace(c) => Job::CreateKeyspace(
-            c.name,
-            c.indexes.into_iter().map(wire::index_def_from_pb).collect(),
-        ),
-        Op::CreateIndex(c) => Job::CreateIndex(
-            c.keyspace,
-            wire::index_def_from_pb(
-                c.index
-                    .ok_or_else(|| Error::InvalidArgument("missing index".into()))?,
+        Op::CreateKeyspace(c) => submit(
+            ctx,
+            Input::CreateKeyspace(
+                c.name,
+                c.indexes.into_iter().map(wire::index_def_from_pb).collect(),
+                tx,
             ),
-        ),
-        Op::Put(p) => Job::Op(WriteOp::Put {
-            keyspace: p.keyspace,
-            pk: wire::tuple_from_pb(p.pk)?,
-            value: p.value.to_vec(),
-            keys: if p.replace_keys {
-                Some(wire::keys_from_pb(p.keys)?)
-            } else {
-                None
-            },
-            cond: wire::cond_from_pb(p.cond)?,
-        }),
-        Op::AddKeys(a) => Job::Op(WriteOp::AddKeys {
-            keyspace: a.keyspace,
-            pk: wire::tuple_from_pb(a.pk)?,
-            keys: wire::keys_from_pb(a.keys)?,
-            cond: wire::cond_from_pb(a.cond)?,
-        }),
-        Op::RemoveKeys(r) => Job::Op(WriteOp::RemoveKeys {
-            keyspace: r.keyspace,
-            pk: wire::tuple_from_pb(r.pk)?,
-            keys: wire::keys_from_pb(r.keys)?,
-            cond: wire::cond_from_pb(r.cond)?,
-        }),
-        Op::Delete(d) => Job::Op(WriteOp::Delete {
-            keyspace: d.keyspace,
-            pk: wire::tuple_from_pb(d.pk)?,
-            cond: wire::cond_from_pb(d.cond)?,
-        }),
-    };
-    let (tx, rx) = oneshot::channel();
-    ctx.writes
-        .try_send(WriteJob {
-            job,
-            deadline,
-            reply: tx,
-        })
-        .map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => Error::Overloaded,
-            mpsc::error::TrySendError::Closed(_) => Error::Unavailable("writer stopped".into()),
-        })?;
-    match rx
-        .await
-        .map_err(|_| Error::Unavailable("writer dropped the request".into()))??
-    {
-        Reply::Write(w) => Ok(pb::Response {
-            result: Some(R::Write(wire::write_outcome_to_pb(w))),
-        }),
-        Reply::Ok => Ok(pb::Response {
-            result: Some(R::Ok(pb::Empty {})),
-        }),
+        )?,
+        Op::CreateIndex(c) => submit(
+            ctx,
+            Input::CreateIndex(
+                c.keyspace,
+                wire::index_def_from_pb(
+                    c.index
+                        .ok_or_else(|| Error::InvalidArgument("missing index".into()))?,
+                ),
+                tx,
+            ),
+        )?,
+        write => {
+            let op = wire::write_op_from_pb(write)?;
+            let bytes = match &op {
+                WriteOp::Put { value, .. } => value.len() + 64,
+                _ => 64,
+            };
+            submit(
+                ctx,
+                Input::Write {
+                    op,
+                    bytes,
+                    deadline,
+                    reply: tx,
+                },
+            )?;
+        }
     }
+    // A write: wait for its result, but not past the deadline. Once it was
+    // queued it may be proposed and applied at any time, so giving up on it
+    // means its outcome is unknown (R-API-5): never `DeadlineExceeded`,
+    // which promises it was not executed.
+    let r = match tokio::time::timeout_at(deadline.into(), rx).await {
+        Ok(Ok(r)) => r?,
+        Ok(Err(_)) => return Err(unknown_outcome()),
+        Err(_) => return Err(unknown_outcome()),
+    };
+    Ok(pb::Response {
+        result: Some(match r {
+            Reply::Write(w) => R::Write(wire::write_outcome_to_pb(w)),
+            Reply::Ok => R::Ok(pb::Empty {}),
+        }),
+    })
 }

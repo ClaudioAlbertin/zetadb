@@ -1,0 +1,23 @@
+name: Set up Rust and protoc
+description: >-
+  Installs the toolchain pinned in rust-toolchain.toml, protoc (needed by
+  raft-proto and zeta-proto; see scripts/protoc-compat) and a cargo cache.
+runs:
+  using: composite
+  steps:
+    - name: Install protoc
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq protobuf-compiler
+        protoc --version
+    - name: Install the pinned Rust toolchain
+      shell: bash
+      # rustup >= 1.28 no longer installs the toolchain from rust-toolchain.toml
+      # on first use, so ask for it explicitly. The channel, components and
+      # profile all come from the file, so CI cannot drift from local runs.
+      run: |
+        rustup show active-toolchain || rustup toolchain install
+        rustc --version
+        cargo --version
+    - uses: Swatinem/rust-cache@v2

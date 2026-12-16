@@ -1,7 +1,10 @@
 //! Closed-loop load generator for the standard workloads (SPEC §4.1).
 //!
-//! `zeta-bench --target zeta --addr HOST:PORT [options]`
+//! `zeta-bench --target zeta --addr HOST:PORT[,HOST:PORT...] [options]`
 //! `zeta-bench --target postgres --pg "host=.. user=.. dbname=.." [options]`
+//! `zeta-bench --target redis --redis redis://HOST:6379 [options]`
+//! `zeta-bench --target sqlite --sqlite PATH [options]` (in-process)
+//! `zeta-bench --target tikv --pd HOST:2379 [options]` (transactional API)
 //!
 //! Dataset: `records` rows with a 1 KiB random value, a non-unique tenant key
 //! (100 records per tenant) and a unique external id. Workloads:
@@ -11,7 +14,6 @@
 //! Note: a closed loop understates tail latency under overload (coordinated
 //! omission). Good enough to compare two systems under the same driver.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -27,8 +29,12 @@ const KS: &str = "bench";
 #[derive(Clone)]
 struct Opts {
     target: String,
-    addr: SocketAddr,
+    /// Zeta node addresses (any subset of the cluster).
+    addrs: Vec<String>,
     pg: String,
+    redis: String,
+    sqlite: String,
+    pd: String,
     workloads: Vec<String>,
     duration: Duration,
     warmup: Duration,
@@ -44,8 +50,11 @@ struct Opts {
 fn parse() -> Opts {
     let mut o = Opts {
         target: "zeta".into(),
-        addr: "127.0.0.1:7400".parse().unwrap(),
+        addrs: vec!["127.0.0.1:7400".into()],
         pg: "host=127.0.0.1 user=postgres password=postgres dbname=postgres".into(),
+        redis: "redis://127.0.0.1:6379".into(),
+        sqlite: "bench.sqlite".into(),
+        pd: "127.0.0.1:2379".into(),
         workloads: vec![
             "w1".into(),
             "w2".into(),
@@ -68,8 +77,11 @@ fn parse() -> Opts {
         let mut v = || args.next().unwrap_or_else(|| panic!("{a} needs a value"));
         match a.as_str() {
             "--target" => o.target = v(),
-            "--addr" => o.addr = v().parse().expect("--addr"),
+            "--addr" => o.addrs = v().split(',').map(str::to_string).collect(),
             "--pg" => o.pg = v(),
+            "--redis" => o.redis = v(),
+            "--sqlite" => o.sqlite = v(),
+            "--pd" => o.pd = v(),
             "--workload" => o.workloads = v().split(',').map(str::to_string).collect(),
             "--duration" => o.duration = Duration::from_secs(v().parse().expect("--duration")),
             "--warmup" => o.warmup = Duration::from_secs(v().parse().expect("--warmup")),
@@ -117,6 +129,66 @@ fn pick(w: &str, rng: &mut SimRng, records: u64, next_id: &AtomicU64) -> Op {
 enum Driver {
     Zeta(Client),
     Pg(Arc<tokio_postgres::Client>, Arc<PgStatements>),
+    Redis(redis::aio::MultiplexedConnection, Arc<RedisScripts>),
+    Sqlite(Arc<std::sync::Mutex<rusqlite::Connection>>),
+    Tikv(Arc<tikv_client::TransactionClient>),
+}
+
+/// TiKV keys: `r{id}` → version (8 bytes) ‖ value; `t{tenant}{id}` → empty;
+/// `e{ext}` → id. Integers are big-endian, so ranges sort numerically. Each
+/// write is one optimistic transaction, as TiDB would issue it.
+mod tk {
+    pub fn rec(id: u64) -> Vec<u8> {
+        let mut k = b"r".to_vec();
+        k.extend_from_slice(&id.to_be_bytes());
+        k
+    }
+    pub fn tenant(t: u64, id: u64) -> Vec<u8> {
+        let mut k = b"t".to_vec();
+        k.extend_from_slice(&t.to_be_bytes());
+        k.extend_from_slice(&id.to_be_bytes());
+        k
+    }
+    pub fn ext(id: u64) -> Vec<u8> {
+        format!("eext-{id}").into_bytes()
+    }
+}
+
+/// Redis has no secondary indexes: a record is a hash `r:{id}` (val, ver),
+/// the tenant index a sorted set `t:{tenant}`, the unique index a key
+/// `e:{ext}`. Each operation is one server-side script, so it is atomic and
+/// takes one round trip, like the other systems.
+struct RedisScripts {
+    insert: redis::Script,
+    update: redis::Script,
+    scan: redis::Script,
+}
+
+impl RedisScripts {
+    fn new() -> Self {
+        RedisScripts {
+            // KEYS: record, ext key, tenant set. ARGV: id, value.
+            insert: redis::Script::new(
+                "if redis.call('EXISTS', KEYS[1]) == 1 then return redis.error_reply('exists') end
+                 if redis.call('SET', KEYS[2], ARGV[1], 'NX') == false then return redis.error_reply('dup ext') end
+                 redis.call('HSET', KEYS[1], 'val', ARGV[2], 'ver', 1)
+                 redis.call('ZADD', KEYS[3], ARGV[1], ARGV[1])
+                 return 1",
+            ),
+            update: redis::Script::new(
+                "if redis.call('EXISTS', KEYS[1]) == 0 then return redis.error_reply('missing') end
+                 redis.call('HSET', KEYS[1], 'val', ARGV[1])
+                 return redis.call('HINCRBY', KEYS[1], 'ver', 1)",
+            ),
+            // KEYS: tenant set. Returns up to 100 records in id order.
+            scan: redis::Script::new(
+                "local ids = redis.call('ZRANGE', KEYS[1], 0, 99)
+                 local out = {}
+                 for i, id in ipairs(ids) do out[i] = redis.call('HGETALL', 'r:' .. id) end
+                 return out",
+            ),
+        }
+    }
 }
 
 struct PgStatements {
@@ -175,8 +247,147 @@ impl Driver {
                 Op::Scan(t) => c.query(&s.scan, &[&(t as i64)]).await.map(|_| ()),
             }
             .map_err(|e| e.to_string()),
+            Driver::Redis(c, s) => {
+                let mut c = c.clone();
+                match *op {
+                    Op::Read(id) => redis::cmd("HGETALL")
+                        .arg(format!("r:{id}"))
+                        .query_async::<Vec<Vec<u8>>>(&mut c)
+                        .await
+                        .map(|r| assert!(!r.is_empty(), "missing {id}")),
+                    Op::Insert(id) => s
+                        .insert
+                        .key(format!("r:{id}"))
+                        .key(format!("e:ext-{id}"))
+                        .key(format!("t:{}", id / PER_TENANT))
+                        .arg(id)
+                        .arg(value)
+                        .invoke_async::<i64>(&mut c)
+                        .await
+                        .map(|_| ()),
+                    Op::Update(id) => s
+                        .update
+                        .key(format!("r:{id}"))
+                        .arg(value)
+                        .invoke_async::<i64>(&mut c)
+                        .await
+                        .map(|_| ()),
+                    Op::Scan(t) => s
+                        .scan
+                        .key(format!("t:{t}"))
+                        .invoke_async::<Vec<Vec<Vec<u8>>>>(&mut c)
+                        .await
+                        .map(|_| ()),
+                }
+                .map_err(|e| e.to_string())
+            }
+            Driver::Tikv(c) => {
+                use tikv_client::TransactionOptions;
+                let r: Result<(), tikv_client::Error> = async {
+                    match *op {
+                        Op::Read(id) => {
+                            let ts = c.current_timestamp().await?;
+                            let mut s = c.snapshot(ts, TransactionOptions::new_optimistic());
+                            assert!(s.get(tk::rec(id)).await?.is_some(), "missing {id}");
+                        }
+                        Op::Insert(id) => {
+                            let mut t = c.begin_optimistic().await?;
+                            let mut v = 1u64.to_be_bytes().to_vec();
+                            v.extend_from_slice(&value);
+                            t.insert(tk::rec(id), v).await?;
+                            t.insert(tk::ext(id), id.to_be_bytes().to_vec()).await?;
+                            t.put(tk::tenant(id / PER_TENANT, id), Vec::new()).await?;
+                            t.commit().await?;
+                        }
+                        Op::Update(id) => {
+                            let mut t = c.begin_optimistic().await?;
+                            let old = t.get(tk::rec(id)).await?.expect("record exists");
+                            let ver = u64::from_be_bytes(old[..8].try_into().expect("8 bytes"));
+                            let mut v = (ver + 1).to_be_bytes().to_vec();
+                            v.extend_from_slice(&value);
+                            t.put(tk::rec(id), v).await?;
+                            t.commit().await?;
+                        }
+                        Op::Scan(tenant) => {
+                            let ts = c.current_timestamp().await?;
+                            let mut s = c.snapshot(ts, TransactionOptions::new_optimistic());
+                            let ids: Vec<_> = s
+                                .scan_keys(tk::tenant(tenant, 0)..tk::tenant(tenant + 1, 0), 100)
+                                .await?
+                                .map(|k| {
+                                    let k: Vec<u8> = k.into();
+                                    tk::rec(u64::from_be_bytes(
+                                        k[9..17].try_into().expect("8 bytes"),
+                                    ))
+                                })
+                                .collect();
+                            let _ = s.batch_get(ids).await?.count();
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+                r.map_err(|e| e.to_string())
+            }
+            Driver::Sqlite(c) => {
+                let (c, id_or_t) = (
+                    c.clone(),
+                    match *op {
+                        Op::Read(i) | Op::Insert(i) | Op::Update(i) | Op::Scan(i) => i as i64,
+                    },
+                );
+                let kind = match op {
+                    Op::Read(_) => 0,
+                    Op::Insert(_) => 1,
+                    Op::Update(_) => 2,
+                    Op::Scan(_) => 3,
+                };
+                tokio::task::spawn_blocking(move || {
+                    let c = c.lock().expect("sqlite lock");
+                    match kind {
+                        0 => c
+                            .prepare_cached("SELECT id, tenant, ext, version, value FROM bench WHERE id = ?1")?
+                            .query_row([id_or_t], |r| r.get::<_, Vec<u8>>(4))
+                            .map(|_| ()),
+                        1 => c
+                            .prepare_cached("INSERT INTO bench (id, tenant, ext, version, value) VALUES (?1, ?2, ?3, 1, ?4)")?
+                            .execute(rusqlite::params![
+                                id_or_t,
+                                id_or_t / PER_TENANT as i64,
+                                format!("ext-{id_or_t}"),
+                                value
+                            ])
+                            .map(|_| ()),
+                        2 => c
+                            .prepare_cached("UPDATE bench SET value = ?2, version = version + 1 WHERE id = ?1")?
+                            .execute(rusqlite::params![id_or_t, value])
+                            .map(|_| ()),
+                        _ => {
+                            let mut s = c.prepare_cached(
+                                "SELECT id, tenant, ext, version, value FROM bench WHERE tenant = ?1 ORDER BY id LIMIT 100",
+                            )?;
+                            let mut rows = s.query([id_or_t])?;
+                            while rows.next()?.is_some() {}
+                            Ok(())
+                        }
+                    }
+                })
+                .await
+                .expect("sqlite task")
+                .map_err(|e| e.to_string())
+            }
         }
     }
+}
+
+fn open_sqlite(o: &Opts) -> rusqlite::Connection {
+    let c = rusqlite::Connection::open(&o.sqlite).expect("open sqlite");
+    // Durable like the others: WAL, fsync on every commit.
+    c.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=60000; PRAGMA cache_size=-262144;",
+    )
+    .expect("sqlite pragmas");
+    c
 }
 
 async fn connect_pg(o: &Opts) -> Driver {
@@ -208,13 +419,40 @@ async fn drivers(o: &Opts) -> Vec<Driver> {
         let mut v = Vec::new();
         for _ in 0..o.connections {
             v.push(Driver::Zeta(
-                Client::connect(o.addr)
+                Client::connect_cluster(&o.addrs)
                     .await
                     .expect("connect to zeta")
                     .with_timeout(Duration::from_secs(10)),
             ));
         }
         v
+    } else if o.target == "redis" {
+        let client = redis::Client::open(o.redis.as_str()).expect("redis url");
+        let scripts = Arc::new(RedisScripts::new());
+        let mut v = Vec::new();
+        for _ in 0..o.connections {
+            let c = client
+                .get_multiplexed_async_connection()
+                .await
+                .expect("connect to redis");
+            v.push(Driver::Redis(c, scripts.clone()));
+        }
+        v
+    } else if o.target == "tikv" {
+        // The client multiplexes; share one per connection slot.
+        let mut v = Vec::new();
+        for _ in 0..o.connections {
+            let c = tikv_client::TransactionClient::new(vec![o.pd.clone()])
+                .await
+                .expect("connect to tikv");
+            v.push(Driver::Tikv(Arc::new(c)));
+        }
+        v
+    } else if o.target == "sqlite" {
+        // One connection per concurrent request; SQLite serializes writers.
+        (0..o.concurrency)
+            .map(|_| Driver::Sqlite(Arc::new(std::sync::Mutex::new(open_sqlite(o)))))
+            .collect()
     } else {
         // Postgres needs a connection per concurrent request.
         let mut v = Vec::new();
@@ -227,7 +465,7 @@ async fn drivers(o: &Opts) -> Vec<Driver> {
 
 async fn setup(o: &Opts) {
     if o.target == "zeta" {
-        let c = Client::connect(o.addr).await.expect("connect");
+        let c = Client::connect_cluster(&o.addrs).await.expect("connect");
         c.create_keyspace(
             KS,
             &[
@@ -237,6 +475,27 @@ async fn setup(o: &Opts) {
         )
         .await
         .expect("create keyspace");
+    } else if o.target == "redis" {
+        let client = redis::Client::open(o.redis.as_str()).expect("redis url");
+        let mut c = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("connect to redis");
+        redis::cmd("FLUSHALL")
+            .query_async::<()>(&mut c)
+            .await
+            .expect("flush redis");
+    } else if o.target == "tikv" {
+        // A fresh store needs no schema.
+    } else if o.target == "sqlite" {
+        let _ = std::fs::remove_file(&o.sqlite);
+        open_sqlite(o)
+            .execute_batch(
+                "CREATE TABLE bench (id INTEGER PRIMARY KEY, tenant INTEGER NOT NULL, ext TEXT NOT NULL UNIQUE,
+                                     version INTEGER NOT NULL, value BLOB NOT NULL);
+                 CREATE INDEX bench_tenant ON bench (tenant, id);",
+            )
+            .expect("create sqlite table");
     } else {
         let (client, conn) = tokio_postgres::connect(&o.pg, tokio_postgres::NoTls)
             .await
@@ -335,21 +594,21 @@ async fn run_workload(o: &Opts, w: &str, drivers: &Arc<Vec<Driver>>, next_id: &A
     let ops = hist.len() as f64 / secs;
     let q = |p: f64| hist.value_at_quantile(p) as f64 / 1000.0;
     println!(
-        "{:<9} {:<4} {:>10.0} ops/s   p50 {:>7.2}ms  p99 {:>7.2}ms  p99.9 {:>7.2}ms  p99.99 {:>7.2}ms  max {:>7.2}ms  errors {}",
+        "{:<9} {:<4} {:>10.0} ops/s   p50 {:>7.2}ms  p95 {:>7.2}ms  p99 {:>7.2}ms  p99.9 {:>7.2}ms  max {:>7.2}ms  errors {}",
         o.target,
         w,
         ops,
         q(0.5),
+        q(0.95),
         q(0.99),
         q(0.999),
-        q(0.9999),
         hist.max() as f64 / 1000.0,
         errors
     );
     if let Some(path) = &o.out {
         use std::io::Write;
         let line = format!(
-            "{{\"label\":\"{}\",\"target\":\"{}\",\"workload\":\"{}\",\"concurrency\":{},\"records\":{},\"duration_s\":{},\"ops_per_s\":{:.0},\"p50_ms\":{:.3},\"p99_ms\":{:.3},\"p999_ms\":{:.3},\"p9999_ms\":{:.3},\"max_ms\":{:.3},\"errors\":{}}}\n",
+            "{{\"label\":\"{}\",\"target\":\"{}\",\"workload\":\"{}\",\"concurrency\":{},\"records\":{},\"duration_s\":{},\"ops_per_s\":{:.0},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"p999_ms\":{:.3},\"max_ms\":{:.3},\"errors\":{}}}\n",
             o.label,
             o.target,
             w,
@@ -358,9 +617,9 @@ async fn run_workload(o: &Opts, w: &str, drivers: &Arc<Vec<Driver>>, next_id: &A
             secs,
             ops,
             q(0.5),
+            q(0.95),
             q(0.99),
             q(0.999),
-            q(0.9999),
             hist.max() as f64 / 1000.0,
             errors
         );

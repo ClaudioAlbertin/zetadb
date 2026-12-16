@@ -13,7 +13,7 @@ deterministic simulation, grows with the code from the start.
 | Stage | Theme | Status |
 |---|---|---|
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
-| 2 | Replication: one Raft group over 3 nodes, log-based write path | next |
+| 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
 | 3 | Multiple ranges, timestamps and transactions | — |
 | 4 | Read modes and change data capture | — |
 | 5 | Kubernetes and operations | — |
@@ -92,6 +92,53 @@ moved to stage 4. Main findings:
 - **Benchmarks.** Write latency with 3 replicas (with injected latency between
   zones), and failover time.
 
+### Stage 2 outcome (see E-0034..E-0038)
+
+Done:
+- The Raft log as the only WAL.
+- Logical command replication, with checkpoints and snapshots.
+- Our own read lease. raft-rs's lease mode is unsafe (E-0036).
+- A 3-node cluster on real sockets: redirects, retries that are safe, and
+  leadership hand-off on stop.
+- Writes resume about 250 ms after the leader crashes (e2e test, 10 ms
+  ticks).
+- The deterministic simulator covers crashes, partitions, loss and
+  duplication.
+- Benchmarks against Postgres, Redis, SQLite and TiKV (E-0038).
+
+Results: point reads beat Postgres 2.4× and match Redis. Writes run at about
+half of Postgres, with a 10× worse tail.
+
+Not done, carried forward:
+- **The state machine's storage blocks apply** during checkpoints (~190 ms
+  stalls; E-0037). This is the top performance item; see "Storage decision"
+  below.
+- **Log I/O overlaps nothing.** The fsync, apply and the next batch run one
+  after another. Move to raft-rs's asynchronous persistence: a log-writer
+  thread in the server, modelled in the simulator. This is TiKV's main
+  lesson, worth roughly 20%.
+- **Snapshots** are one message, ≤ 256 MiB. They need streaming in chunks,
+  with flow control.
+- A **linearizability checker** (R-VER-3). The simulator's checker covers
+  stale reads and model equivalence, not full linearizability.
+- **Failover benchmark** with injected latency between zones; zone-aware
+  placement (R-HA-1).
+- The real-directory `Vfs` and the server loop are covered only by e2e
+  tests, not by the simulator.
+
+### Storage decision (before or early in stage 3)
+
+The evidence is in E-0037 and E-0038. The state machine needs durability
+that never blocks apply. Options:
+1. Keep redb and pay the stall.
+2. An LSM-style engine from a crate (fjall, or RocksDB as TiKV uses).
+3. **Zeta's own engine.** It needs no WAL of its own, since the Raft log is
+   one, and it would run under the simulator. The owner is open to this if
+   it is worth it.
+
+A small prototype that measures (3) against (2) under W2/W3 would settle it.
+Moved here from stage 6, because the write path depends on it.
+
 ## Stage 3 — Multiple ranges, timestamps and transactions
 
 - **Ranges.** Ranges and the partition map (a meta range). Automatic splits
@@ -140,3 +187,25 @@ moved to stage 4. Main findings:
   zero-allocation hot path (R-EXEC-*).
 - **Gates.** Latency gates and the accelerated soak (R-PERF-3).
 - **Product.** Security (Q-8), and clients in other languages (Q-15).
+
+## Later, not scheduled
+
+- **Bulk operations.** The spec does not cover them yet, so they need a
+  spec section first. Three kinds:
+  - **Batched requests:** many gets, or many independent writes, in one
+    request, each with its own result. Writes are not atomic as a group;
+    atomicity is the `txn` API's job (stage 3). This saves a round trip per
+    operation, and the server already proposes many writes as one log entry.
+  - **Bulk load:** importing a large dataset quickly, for example by building
+    sorted runs or snapshots offline and ingesting them, instead of millions
+    of individual writes. This matters for migrating off Postgres.
+  - **Bulk delete or update by range or index prefix:** with bounded work
+    per step, so it never blocks foreground traffic (R-LAT-3).
+
+  Open questions: limits per request; how bulk load interacts with
+  replication, CDC and secondary indexes; and whether bulk load bypasses the
+  Raft log, as TiKV's SST ingestion does.
+
+- **Go client.** The owner wants one; it is not started. It follows the Rust
+  client's behaviour: multiplexing, deadlines, redirects, and retrying only
+  what is safe (R-API-5).

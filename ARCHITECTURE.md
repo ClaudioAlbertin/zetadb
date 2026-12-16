@@ -7,47 +7,59 @@
 > already constrains today's code. Update it in the same change as the code it
 > describes.
 
-**Current state: stage 1, a single-node MVP.** Replication, multiple ranges,
-transactions, CDC and read modes do not exist yet (see ROADMAP).
+**Current state: stage 2, one replicated range.** A group of 1 or 3 nodes
+replicates one range through Raft. Multiple ranges, transactions, CDC and
+read modes do not exist yet (see ROADMAP).
 
 ## 1. Overview
 
 ```
-            client application
-                   │  zeta-client (Rust): one multiplexed TCP connection per Client
-                   ▼
-   ┌──────────────────────────── zeta-server ─────────────────────────────┐
-   │  connection task: read frames ─► per-request task (≤1024 in flight)  │
-   │        │                                   │                         │
-   │        │ reads: run inline on a            │ writes: try_send into   │
-   │        │ storage snapshot                  │ bounded queue (8192)    │
-   │        ▼                                   ▼                         │
-   │   Db::get / get_by / scan          writer thread: drain ≤1024 jobs,  │
-   │                                    one Db::write_batch = one commit  │
-   └────────┬───────────────────────────────────┬─────────────────────────┘
-            ▼                                   ▼
-   ┌──────────────────────────── zeta-core ───────────────────────────────┐
-   │  Db: catalog, data model, index maintenance, validation, limits      │
-   │  layout: records and index entries → one ordered byte keyspace       │
-   │  store: the only module that touches redb                            │
-   └────────────────────────────────┬─────────────────────────────────────┘
-                                    ▼
-                redb (copy-on-write B-tree) on a file, or on SimDisk in tests
+             client application
+                    │  zeta-client: one multiplexed connection to the leader;
+                    │  follows NOT_LEADER redirects, retries what is safe
+                    ▼
+   ┌───────────────────────────── zeta-server (one node) ──────────────────────────┐
+   │ connection task: read frames ─► per-request task (≤1024 in flight)           │
+   │      │ MSG_RAFT frames             │ reads                  │ writes, schema   │
+   │      │ (from peers)                │ ask for a read permit, │                  │
+   │      │                             │ then run on a snapshot │                  │
+   │      ▼                             ▼                        ▼                  │
+   │   bounded input queue (16384) ───────────────────────────────────────────┐    │
+   │                                                                          ▼    │
+   │   replica thread: drain inputs ─► batch writes (≤1024 ops / 4 MiB) into one   │
+   │   proposal ─► Raft tick/step ─► handle_ready ─► route the output:             │
+   │   messages to peer queues, results and read permits to waiting requests      │
+   │      │                                                                        │
+   │      ▼                                                                        │
+   │   peer tasks: one outgoing connection per peer, bounded queue (4096); a full  │
+   │   queue drops messages (Raft retransmits)                                     │
+   └──────┬────────────────────────────────────────────────────────────────────────┘
+          ▼
+   ┌──────────────────────────── zeta-replica ───────────────────────────────────┐
+   │ Replica: raft-rs RawNode + our read lease + proposal bookkeeping + apply     │
+   │ RaftLog: segmented, CRC-checked log; the node's ONLY fsynced WAL             │
+   └──────┬───────────────────────────────────────┬──────────────────────────────┘
+          ▼                                       ▼
+   raft-*.log segments (Vfs)          zeta-core Db on state.redb (Vfs):
+                                      committed WITHOUT fsync; checkpointed
+                                      durably every 64 MiB of applied log
 ```
 
 ## 2. Crates
 
 | Crate | Responsibility | Depends on |
 |---|---|---|
-| `zeta-core` | Tuple encoding, data model, engine (`Db`), storage wrapper, reference model, simulated disk, deterministic PRNG. **No async runtime, no direct I/O** except through the storage backend handed to it, so it runs under simulation (R-EXEC-3). | redb |
-| `zeta-proto` | The `.proto` schema (the published API), frame header, conversions between wire messages and core types. | zeta-core, prost, bytes |
-| `zeta-server` | Network shell: accepts connections, decodes requests, enforces deadlines and bounded queues, runs the writer thread. | zeta-core, zeta-proto, tokio |
-| `zeta-client` | Rust client: multiplexed requests over one connection, deadlines. | zeta-core, zeta-proto, tokio |
-| `zeta-bench` | Closed-loop load generator for workloads W1–W5 against Zeta or Postgres. | zeta-client, tokio-postgres, hdrhistogram |
+| `zeta-core` | Tuple encoding, data model, engine (`Db`), storage wrapper, reference model, `Vfs` and simulated disk, deterministic PRNG. **No async runtime, no direct I/O** except through what is handed to it, so it runs under simulation (R-EXEC-3). | redb |
+| `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
+| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), CRC32C (`crc.rs`), and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
+| `zeta-server` | Network shell: client and peer connections on one port, the replica thread, deadlines, bounded queues, the real-directory `Vfs`. | zeta-replica, tokio |
+| `zeta-client` | Rust client: multiplexed requests over one connection to the leader; redirects and retries (R-API-5). | zeta-core, zeta-proto, tokio |
+| `zeta-bench` | Closed-loop load generator for W1–W5 against Zeta, Postgres, Redis, SQLite and TiKV. | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, hdrhistogram |
 
-Rule: the async runtime (tokio) lives only in shells (`zeta-server`,
-`zeta-client`, `zeta-bench`). Anything that must be deterministic belongs in
-`zeta-core` and takes its I/O, time and randomness as inputs.
+Rule: the async runtime (tokio) and threads live only in shells
+(`zeta-server`, `zeta-client`, `zeta-bench`). Anything that must be
+deterministic belongs in `zeta-core` or `zeta-replica` and takes its I/O,
+time and randomness as inputs.
 
 ## 3. Data model implementation
 
@@ -83,35 +95,80 @@ remove stale index entries without the client listing them (R-DATA-3).
 
 ### 3.3 Write path
 
-`Db::write_batch(ops)` runs one redb write transaction:
+```
+ client ─► server ─► input queue ─► replica thread
+                                     │ 1. batch waiting writes into one Command
+                                     │ 2. propose; Raft appends to the log
+                                     │ 3. log write + fsync (one per batch)
+                                     │ 4. send appends to followers
+                                     │ 5. majority durable ─► committed
+                                     │ 6. apply: Db::write_batch_at(index),
+                                     │    redb commit without fsync
+                                     ▼
+                         results to the waiting requests
+```
 
-1. Per op, **validate everything first** (keyspace, keys, limits, the
-   condition, existence, unique constraints), then mutate. A failed op leaves
-   no trace and does not affect the others in the batch.
-2. Versions come from **one counter per database** (`last_version`, persisted
-   in the same transaction).
-3. Commit durably (fsync). Only then are callers acknowledged.
+1. Writes queue in the bounded input queue. The replica thread drains all of
+   them and proposes them as **one log entry** (group commit). Expired writes
+   are dropped before proposing (R-API-3).
+2. Commands are **logical**: the operations themselves, not their effects.
+   Every replica applies them deterministically, in log order, and computes
+   the same results (versions, condition failures).
+3. Apply validates each op first, then mutates, exactly as in stage 1. The
+   **applied index is written in the same redb transaction** as the data.
+4. The Raft log is the only fsynced WAL (E-0034). Every 64 MiB of applied
+   log, a **checkpoint** commits redb durably, and the log is compacted up
+   to it (on the leader, also no further than what followers still need,
+   unless the log exceeds 1 GiB). Known problem: a checkpoint stalls the
+   replica thread for ~190 ms (E-0037).
+5. A proposal is keyed by (log index, term). If another term's entry ends up
+   at that index, the proposal was lost and the client gets `NOT_LEADER`,
+   which means "not executed": safe to retry.
+6. **Snapshots** are a full dump of `Db` (≤ 256 MiB for now), sent when a
+   follower needs entries that were compacted away. Installing one replaces
+   the whole state and resets the log.
 
-The server's writer thread drains up to 1024 queued writes into one batch
-(group commit), so one commit serves many requests. Catalog changes are
-committed on their own.
+**Recovery.** On open, redb holds the state as of its last checkpoint, or
+later if unsynced commits happened to reach the disk; it records its
+applied index. The log replays everything after that.
 
 ### 3.4 Read path
 
-Reads take a redb read snapshot and run on the connection's tokio task.
-They are concurrent with each other and with the writer. Index scans read the
-index entries in order, then fetch each record by primary key from the same
-snapshot. Cursors are the last storage key returned; a page is consistent, but
-**separate pages are separate snapshots** for now (R-CONS-2 is not yet met).
+A strong read (R-CONS-1) first asks the replica thread for a **read permit**:
+- If the leader holds a **lease** (R-HA-2a, E-0036), the permit is granted
+  as soon as the state machine has applied up to the current commit index,
+  usually at once.
+- Otherwise the read waits for a ReadIndex round.
+
+A follower answers `NOT_LEADER` with the leader's address.
+
+The read itself takes a redb snapshot and runs on the request's own task,
+concurrently with everything else. Index scans read the index entries in
+order, then fetch each record by primary key from the same snapshot. A page
+is consistent, but **separate pages are separate snapshots** for now
+(R-CONS-2 is not yet met).
 
 ### 3.5 Storage engine: redb, provisionally
 
 redb is a stepping stone (SPEC Q-5, E-0027). It is confined to `store.rs`.
-Settings: `Durability::Immediate`; **quick-repair on** (bounded recovery time,
-E-0028). Known limit: write throughput is bound by the cost of each durable
-commit (E-0029). The planned fix comes with replication: the Raft log becomes
-the durable write-ahead log, state-machine commits stop fsyncing, and
-checkpoints are paced.
+Commits run without fsync; checkpoints are durable commits with quick-repair
+on (E-0028). redb is a poor fit for this write path: pages freed by an
+unsynced commit cannot be reused until the next durable one, so checkpoints
+are large and block apply (E-0037). Replacing it is the main open question
+for stage 3.
+
+### 3.6 Replication details
+
+- raft-rs 0.7, with check-quorum and pre-vote on and `Safe` read-only mode.
+  Elections take 10–20 ticks; the server ticks every 100 ms (the tests use
+  10 ms).
+- Election timeouts are drawn from Zeta's seeded generator, not raft-rs's
+  `thread_rng`.
+- Peers are configured statically (`--id`, `--peers`). Discovery and
+  membership changes are later stages.
+- Graceful stop transfers leadership to another voter first (R-HA-4); a
+  stopped node closes incoming peer connections, so peers reconnect to
+  whatever replaces it.
 
 ## 4. Wire protocol
 
@@ -125,10 +182,13 @@ conversion into core types currently copies values once.
 
 | Resource | Bound | When exceeded |
 |---|---|---|
-| Frame size | 8 MiB | connection closed |
+| Frame size | 8 MiB (Raft frames: 257 MiB, for snapshots) | connection closed |
 | Requests in flight per connection | 1024 | server stops reading the socket (TCP backpressure) |
-| Write queue | 8192 jobs | `Overloaded`, immediately |
-| Writes per commit | 1024 | rest wait for the next commit |
+| Replica input queue | 16384 | `Overloaded`, immediately; Raft messages are dropped |
+| Writes per proposal | 1024 ops or 4 MiB | the rest go in the next proposal |
+| Peer send queue | 4096 messages | dropped; Raft retransmits |
+| Raft in flight | 256 appends, 256 MiB uncommitted | proposals rejected |
+| Log size | 1 GiB | leader compacts even if a follower then needs a snapshot |
 | Request deadline | client-set, default 5 s | `DeadlineExceeded`; expired writes are never applied |
 | Scan page | 1000 records or 4 MiB | page ends; cursor returned |
 
@@ -139,8 +199,10 @@ conversion into core types currently copies values once.
 | Encoding properties | `tuple.rs` unit tests | encoding order = structural order; round-trips |
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging |
 | Crash consistency | `zeta-core/tests/crash.rs` | on `SimDisk`, crashes at arbitrary I/O points (including mid-commit, torn writes) recover to exactly a committed prefix; acknowledged writes survive |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines |
-| Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W5 vs Postgres in identical containers |
+| Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
+| Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions and crashes: agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence; plus the isolated-leader lease regression (E-0036) |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost |
+| Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W5 vs Postgres, Redis, SQLite and TiKV in identical containers |
 
 `SimDisk` implements redb's `StorageBackend`: writes are volatile until
 `sync_data`; a crash keeps the durable image plus a random subset of
@@ -155,7 +217,12 @@ Tiers (SPEC §10.1): `scripts/test-quick.sh` (~30 s today),
 ## 7. Build and run
 
 - Toolchain pinned in `rust-toolchain.toml`.
-- `cargo run -p zeta-server --release -- --listen 127.0.0.1:7400 --data zeta.redb`
+- One node: `cargo run -p zeta-server --release -- --listen 127.0.0.1:7400 --data zeta-data`
+- A cluster: add `--id N --peers 1=host1:7400,2=host2:7400,3=host3:7400` to
+  each node.
+- raft-rs's build needs `scripts/protoc-compat` (set in `.cargo/config.toml`,
+  E-0035).
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in Docker).
-- Benchmarks: `scripts/bench-stage1.sh [duration] [records] [concurrency]`;
+- Benchmarks: `scripts/bench-stage2.sh [duration] [records] [concurrency] [targets]`
+  (`scripts/bench-stage1.sh` is the single-node stage 1 baseline);
   results are appended to `bench-results/*.jsonl`.

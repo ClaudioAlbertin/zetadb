@@ -1,0 +1,58 @@
+# cargo-deny configuration (SPEC R-IMPL-4). Used as:
+#   cargo deny --config .github/deny.toml check
+# Move to the repo root as deny.toml if you want a plain `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# Known-vulnerable or yanked crates fail the check. To accept an advisory,
+# add its ID to `ignore` with a reason, and record it in EVOLUTION.md.
+# Present when this file was written; each is held back by an old dependency
+# of a dependency we cannot bump. Remove an entry once its dependency moves.
+ignore = [
+    # protobuf 2 via raft 0.7 / raft-proto (consensus path: revisit when raft updates).
+    "RUSTSEC-2024-0437",
+    # rustls 0.21, rustls-webpki 0.101, h2 via tonic 0.10 via tikv-client 0.4,
+    # which only zeta-bench uses (comparison benchmarks, never linked into Zeta).
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0258",
+    "RUSTSEC-2026-0346",
+    "RUSTSEC-2026-0349",
+    "RUSTSEC-2026-0382",
+]
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "0BSD",
+    "Unlicense",
+    "MPL-2.0",
+]
+
+# Workspace crates are `publish = false` and carry no license field.
+[licenses.private]
+ignore = true
+
+[bans]
+# Duplicate versions are common in a large tree; report them, do not fail.
+multiple-versions = "warn"
+# Path dependencies between workspace crates have no version requirement.
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

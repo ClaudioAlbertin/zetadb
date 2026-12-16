@@ -36,15 +36,16 @@
 
 ### 1.1 North star and positioning [DECIDED]
 
-**North star.** The best database for (web) applications, including the
-demanding ones (ledgers and payment processing platforms), and a credible
-contender to eventually replace Postgres as the default choice. Two paths to
-adoption:
-1. it is easy to deploy and run yourself;
-2. it is suitable for cloud providers to offer as a managed service.
+**North star.** Zeta aims to be the default system of record for modern
+distributed applications, including those with the strictest correctness
+requirements, such as ledgers and payment systems. In the long run it should
+be a credible alternative to Postgres as the default choice for new systems.
+It must be practical in two ways:
+1. **self-hosted**, easy to deploy and operate;
+2. **managed**, suitable for cloud providers to offer as a service.
 
-Few key-value databases have managed options today; Zeta aims to be one that
-does. Decisions that would rule out either path need explicit sign-off.
+Few distributed key-value databases are available as a managed service.
+Decisions that would rule out either path need explicit sign-off.
 
 Zeta replaces Postgres or DynamoDB as the primary production database for
 applications that **know their access patterns**, at tens to hundreds of
@@ -229,6 +230,14 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   index-entry changes, even when those entries live in other partitions.
 - **R-API-3** Every request has a client deadline. The server MUST drop work
   whose deadline has passed rather than finish it.
+- **R-API-5** **Redirects and safe retries.** A node that cannot serve a
+  request because it is not the leader answers `NOT_LEADER`, with the
+  leader's address when it knows it. `NOT_LEADER` guarantees that the request
+  **was not executed** and never will be, so the client may retry it
+  anywhere. Clients follow redirects within the request deadline. They retry
+  reads after any connection failure, but a write whose connection failed
+  after it was sent has an **unknown outcome** and is reported as
+  `UNAVAILABLE`, never retried silently (see Q-21 for idempotency keys).
 
 ### 3.2 Consistency [PROPOSED]
 
@@ -536,6 +545,19 @@ The system tolerates, with no data loss:
   locally, without a consensus round. The lease relies on a bounded
   clock drift; if the bound is broken, it falls back to the ReadIndex
   protocol, which stays correct.
+  - **R-HA-2a** [PROPOSED] **Lease rules (stage 2, E-0036).** Time is counted
+    in each node's local Raft ticks. A leader grants itself a lease only
+    from a completed ReadIndex round, until `issue_tick + election_timeout
+    - 2` ticks, counted from when the round was **issued**. No other node can
+    be elected before then, because:
+    - check-quorum and pre-vote are on;
+    - a restarted node ignores vote and pre-vote requests for its first
+      election timeout;
+    - no lease is granted while a leadership transfer, which skips the
+      election timeout, is in progress.
+  - Without a lease, the leader serves a strong read after a ReadIndex round.
+    raft-rs's own `LeaseBased` mode MUST NOT be used: it serves stale reads
+    (E-0036).
 - **R-TXN-6** **Cross-range commit.** A transaction that spans ranges uses
   two-phase commit run in parallel with the consensus round, as in CockroachDB's
   "parallel commits". Every key is known upfront (R-TXN-1), so the

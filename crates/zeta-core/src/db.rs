@@ -18,14 +18,15 @@ use crate::simdisk::SimDisk;
 use crate::store::{ReadView, Store, StoreOptions, WriteView};
 use crate::tuple::Tuple;
 use crate::types::*;
+use redb::StorageBackend;
 
 #[derive(Clone, Debug)]
 pub struct DbOptions {
     pub cache_bytes: usize,
     pub quick_repair: bool,
-    /// Benchmark experiments only: acknowledge writes without fsync. NOT
-    /// durable; violates R-STOR-3.
-    pub unsafe_no_fsync: bool,
+    /// See [`StoreOptions::sync_commits`]. False only when something else
+    /// (the Raft log) makes writes durable.
+    pub sync_commits: bool,
 }
 
 impl Default for DbOptions {
@@ -33,7 +34,7 @@ impl Default for DbOptions {
         DbOptions {
             cache_bytes: 256 << 20,
             quick_repair: true,
-            unsafe_no_fsync: false,
+            sync_commits: true,
         }
     }
 }
@@ -43,7 +44,7 @@ impl DbOptions {
         StoreOptions {
             cache_bytes: self.cache_bytes,
             quick_repair: self.quick_repair,
-            unsafe_no_fsync: self.unsafe_no_fsync,
+            sync_commits: self.sync_commits,
         }
     }
 }
@@ -51,12 +52,19 @@ impl DbOptions {
 pub struct Db {
     store: Store,
     catalog: RwLock<Arc<Catalog>>,
-    /// Held for the duration of every write. Contains the last version
-    /// assigned.
-    writer: Mutex<u64>,
+    /// Held for the duration of every write.
+    writer: Mutex<WriterState>,
+}
+
+struct WriterState {
+    /// The last version assigned.
+    last_version: u64,
+    /// The last replicated log index applied (0 outside replication).
+    applied: u64,
 }
 
 const LAST_VERSION: &str = "last_version";
+const APPLIED_INDEX: &str = "applied_index";
 
 impl Db {
     pub fn open_file(path: &Path, opts: DbOptions) -> Result<Db> {
@@ -64,10 +72,106 @@ impl Db {
     }
 
     pub fn open_sim(disk: SimDisk, opts: DbOptions) -> Result<Db> {
-        Self::init(Store::open_backend(disk, &opts.store())?)
+        Self::open_backend(disk, opts)
+    }
+
+    pub fn open_backend(backend: impl StorageBackend, opts: DbOptions) -> Result<Db> {
+        Self::init(Store::open_backend(backend, &opts.store())?)
     }
 
     fn init(store: Store) -> Result<Db> {
+        let (catalog, state) = load_state(&store)?;
+        Ok(Db {
+            store,
+            catalog: RwLock::new(Arc::new(catalog)),
+            writer: Mutex::new(state),
+        })
+    }
+
+    /// The whole database as of the last applied index, for a Raft snapshot.
+    /// Returns that index and the data.
+    pub fn export_snapshot(&self) -> Result<(u64, Vec<u8>)> {
+        let view = self.store.read()?;
+        let applied = match view.get(&layout::meta_key(APPLIED_INDEX))? {
+            Some(b) => u64::from_be_bytes(
+                b.try_into()
+                    .map_err(|_| Error::Corruption("bad applied_index".into()))?,
+            ),
+            None => 0,
+        };
+        let mut out = vec![SNAPSHOT_FORMAT];
+        view.scan(Bound::Unbounded, Bound::Unbounded, false, |k, v| {
+            if out.len() + k.len() + v.len() + 8 > MAX_SNAPSHOT_BYTES {
+                return Err(Error::LimitExceeded("snapshot size"));
+            }
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k);
+            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            out.extend_from_slice(v);
+            Ok(true)
+        })?;
+        Ok((applied, out))
+    }
+
+    /// Replace the whole database with a snapshot taken at log index
+    /// `index` (term `term`), durably.
+    pub fn import_snapshot(&self, data: &[u8], index: u64, term: u64) -> Result<()> {
+        let mut w = self.lock_writer();
+        let bad = || Error::Corruption("malformed snapshot".into());
+        if data.first() != Some(&SNAPSHOT_FORMAT) {
+            return Err(bad());
+        }
+        let mut pairs = Vec::new();
+        let mut rest = &data[1..];
+        while !rest.is_empty() {
+            let mut take = || -> Result<&[u8]> {
+                let (l, r) = rest.split_at_checked(4).ok_or_else(bad)?;
+                let l = u32::from_le_bytes(l.try_into().map_err(|_| bad())?) as usize;
+                let (v, r) = r.split_at_checked(l).ok_or_else(bad)?;
+                rest = r;
+                Ok(v)
+            };
+            let k = take()?;
+            let v = take()?;
+            pairs.push((k, v));
+        }
+        let snap = [index.to_be_bytes(), term.to_be_bytes()].concat();
+        self.store.replace_all(|tx| {
+            for (k, v) in &pairs {
+                tx.insert(k, v)?;
+            }
+            tx.insert(&layout::meta_key(APPLIED_INDEX), &index.to_be_bytes())?;
+            tx.insert(&layout::meta_key(SNAPSHOT), &snap)
+        })?;
+        let (catalog, state) = load_state(&self.store)?;
+        assert_eq!(state.applied, index, "snapshot import records its index");
+        *self.catalog.write().expect("catalog lock poisoned") = Arc::new(catalog);
+        *w = state;
+        Ok(())
+    }
+
+    /// The (index, term) of the last snapshot imported, if any.
+    pub fn last_snapshot(&self) -> Result<Option<(u64, u64)>> {
+        let view = self.store.read()?;
+        Ok(match view.get(&layout::meta_key(SNAPSHOT))? {
+            Some(b) if b.len() == 16 => Some((
+                u64::from_be_bytes(b[..8].try_into().expect("8 bytes")),
+                u64::from_be_bytes(b[8..].try_into().expect("8 bytes")),
+            )),
+            Some(_) => return Err(Error::Corruption("bad snapshot meta".into())),
+            None => None,
+        })
+    }
+}
+
+/// Snapshots larger than this are refused until streaming snapshots exist
+/// (ROADMAP: stage 3).
+pub const MAX_SNAPSHOT_BYTES: usize = 256 << 20;
+const SNAPSHOT_FORMAT: u8 = 1;
+const SNAPSHOT: &str = "snapshot";
+
+fn load_state(store: &Store) -> Result<(Catalog, WriterState)> {
+    {
         let view = store.read()?;
         let mut catalog = Catalog::default();
         let p = layout::prefix(layout::SYSTEM_KS, layout::CATALOG_INDEX);
@@ -78,31 +182,49 @@ impl Db {
             catalog.by_name.insert(def.name.clone(), Arc::new(def));
             Ok(true)
         })?;
-        let last = match view.get(&layout::meta_key(LAST_VERSION))? {
-            Some(b) => u64::from_be_bytes(
-                b.try_into()
-                    .map_err(|_| Error::Corruption("bad last_version".into()))?,
-            ),
-            None => 0,
+        let meta_u64 = |name: &str| -> Result<u64> {
+            match view.get(&layout::meta_key(name))? {
+                Some(b) => Ok(u64::from_be_bytes(
+                    b.try_into()
+                        .map_err(|_| Error::Corruption(format!("bad {name}")))?,
+                )),
+                None => Ok(0),
+            }
         };
-        Ok(Db {
-            store,
-            catalog: RwLock::new(Arc::new(catalog)),
-            writer: Mutex::new(last),
-        })
+        let state = WriterState {
+            last_version: meta_u64(LAST_VERSION)?,
+            applied: meta_u64(APPLIED_INDEX)?,
+        };
+        Ok((catalog, state))
     }
+}
 
+impl Db {
     /// The last version assigned to any write. Versions come from one
     /// counter, so this is the database's logical write clock.
     pub fn last_version(&self) -> u64 {
-        *self.lock_writer()
+        self.lock_writer().last_version
+    }
+
+    /// The last replicated log index applied. After a crash this is the last
+    /// index made durable by a [`Db::checkpoint`] (or a synced commit).
+    pub fn applied_index(&self) -> u64 {
+        self.lock_writer().applied
+    }
+
+    /// Make every write so far durable. Returns the applied index that is
+    /// now durable.
+    pub fn checkpoint(&self) -> Result<u64> {
+        let w = self.lock_writer();
+        self.store.checkpoint()?;
+        Ok(w.applied)
     }
 
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.read().expect("catalog lock poisoned").clone()
     }
 
-    fn lock_writer(&self) -> std::sync::MutexGuard<'_, u64> {
+    fn lock_writer(&self) -> std::sync::MutexGuard<'_, WriterState> {
         self.writer.lock().expect("writer lock poisoned")
     }
 
@@ -111,6 +233,16 @@ impl Db {
     /// Create a keyspace. Idempotent if a keyspace with exactly these
     /// indexes already exists.
     pub fn create_keyspace(&self, name: &str, indexes: &[IndexDef]) -> Result<()> {
+        self.create_keyspace_at(name, indexes, None)
+    }
+
+    /// [`Db::create_keyspace`] as the command at replicated log index `at`.
+    pub fn create_keyspace_at(
+        &self,
+        name: &str,
+        indexes: &[IndexDef],
+        at: Option<u64>,
+    ) -> Result<()> {
         validate_name(name)?;
         if indexes.len() > MAX_INDEXES_PER_KEYSPACE {
             return Err(Error::LimitExceeded("indexes per keyspace"));
@@ -124,7 +256,7 @@ impl Db {
                 )));
             }
         }
-        let _w = self.lock_writer();
+        let mut w = self.lock_writer();
         let cat = self.catalog();
         if let Some(existing) = cat.by_name.get(name) {
             let same = existing.indexes.len() == indexes.len()
@@ -152,8 +284,13 @@ impl Db {
                 })
                 .collect(),
         };
-        self.store
-            .write(|w| w.insert(&layout::catalog_key(name), &def.encode()))?;
+        self.store.write(|tx| {
+            tx.insert(&layout::catalog_key(name), &def.encode())?;
+            record_applied(tx, at)
+        })?;
+        if let Some(i) = at {
+            w.applied = i;
+        }
         self.publish(cat, def);
         Ok(())
     }
@@ -162,8 +299,13 @@ impl Db {
     /// clients populate it with `add_keys` (R-DATA-7). Idempotent if an
     /// identical index exists.
     pub fn create_index(&self, keyspace: &str, index: &IndexDef) -> Result<()> {
+        self.create_index_at(keyspace, index, None)
+    }
+
+    /// [`Db::create_index`] as the command at replicated log index `at`.
+    pub fn create_index_at(&self, keyspace: &str, index: &IndexDef, at: Option<u64>) -> Result<()> {
         validate_name(&index.name)?;
-        let _w = self.lock_writer();
+        let mut w = self.lock_writer();
         let cat = self.catalog();
         let ks = cat.get(keyspace)?;
         if let Some(i) = ks.indexes.iter().find(|i| i.name == index.name) {
@@ -183,8 +325,13 @@ impl Db {
             name: index.name.clone(),
             unique: index.unique,
         });
-        self.store
-            .write(|w| w.insert(&layout::catalog_key(keyspace), &def.encode()))?;
+        self.store.write(|tx| {
+            tx.insert(&layout::catalog_key(keyspace), &def.encode())?;
+            record_applied(tx, at)
+        })?;
+        if let Some(i) = at {
+            w.applied = i;
+        }
         self.publish(cat, def);
         Ok(())
     }
@@ -201,9 +348,18 @@ impl Db {
     /// on its own and sees the effects of earlier ops in the batch. The outer
     /// `Err` means the commit itself failed and nothing was applied.
     pub fn write_batch(&self, ops: &[WriteOp]) -> Result<Vec<Result<WriteOutcome>>> {
+        self.write_batch_at(ops, None)
+    }
+
+    /// [`Db::write_batch`] as the command at replicated log index `at`.
+    pub fn write_batch_at(
+        &self,
+        ops: &[WriteOp],
+        at: Option<u64>,
+    ) -> Result<Vec<Result<WriteOutcome>>> {
         let mut guard = self.lock_writer();
         let cat = self.catalog();
-        let mut version = *guard;
+        let mut version = guard.last_version;
         let results = self.store.write(|w| {
             let results: Vec<_> = ops
                 .iter()
@@ -216,12 +372,16 @@ impl Db {
             {
                 return Err(e.clone());
             }
-            if version != *guard {
+            if version != guard.last_version {
                 w.insert(&layout::meta_key(LAST_VERSION), &version.to_be_bytes())?;
             }
+            record_applied(w, at)?;
             Ok(results)
         })?;
-        *guard = version;
+        guard.last_version = version;
+        if let Some(i) = at {
+            guard.applied = i;
+        }
         Ok(results)
     }
 
@@ -340,6 +500,13 @@ fn as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
         Bound::Included(v) => Bound::Included(v.as_slice()),
         Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
         Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+fn record_applied(w: &mut WriteView<'_>, at: Option<u64>) -> Result<()> {
+    match at {
+        Some(i) => w.insert(&layout::meta_key(APPLIED_INDEX), &i.to_be_bytes()),
+        None => Ok(()),
     }
 }
 

@@ -1,0 +1,3 @@
+[env]
+# See scripts/protoc-compat.
+PROTOC = { value = "scripts/protoc-compat", relative = true }

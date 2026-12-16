@@ -10,9 +10,23 @@ use zeta_core::{
     Component, Condition, Error, IndexDef, IndexKey, Record, ScanItem, Tuple, WriteOp, WriteOutcome,
 };
 
-pub mod pb {
-    include!(concat!(env!("OUT_DIR"), "/zeta.v1.rs"));
+mod generated {
+    pub mod zeta {
+        pub mod v1 {
+            include!(concat!(env!("OUT_DIR"), "/zeta.v1.rs"));
+        }
+        pub mod internal {
+            pub mod v1 {
+                include!(concat!(env!("OUT_DIR"), "/zeta.internal.v1.rs"));
+            }
+        }
+    }
 }
+
+/// Messages between nodes and in the replicated log.
+pub use generated::zeta::internal::v1 as ipb;
+/// The public API messages.
+pub use generated::zeta::v1 as pb;
 
 // ---- framing -------------------------------------------------------------
 
@@ -21,6 +35,8 @@ pub const HEADER_LEN: usize = 16;
 pub const MAX_FRAME_BODY: usize = 8 << 20;
 pub const MSG_REQUEST: u16 = 1;
 pub const MSG_RESPONSE: u16 = 2;
+/// Node to node: a Raft message (raft-rs `eraftpb::Message`).
+pub const MSG_RAFT: u16 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -262,6 +278,68 @@ pub fn write_op_to_pb(op: &WriteOp) -> pb::request::Op {
     }
 }
 
+/// Decode a client's write request into a core operation.
+pub fn write_op_from_pb(op: pb::request::Op) -> Result<WriteOp, Error> {
+    use pb::request::Op;
+    Ok(match op {
+        Op::Put(p) => WriteOp::Put {
+            keyspace: p.keyspace,
+            pk: tuple_from_pb(p.pk)?,
+            value: p.value.to_vec(),
+            keys: if p.replace_keys {
+                Some(keys_from_pb(p.keys)?)
+            } else {
+                None
+            },
+            cond: cond_from_pb(p.cond)?,
+        },
+        Op::AddKeys(a) => WriteOp::AddKeys {
+            keyspace: a.keyspace,
+            pk: tuple_from_pb(a.pk)?,
+            keys: keys_from_pb(a.keys)?,
+            cond: cond_from_pb(a.cond)?,
+        },
+        Op::RemoveKeys(r) => WriteOp::RemoveKeys {
+            keyspace: r.keyspace,
+            pk: tuple_from_pb(r.pk)?,
+            keys: keys_from_pb(r.keys)?,
+            cond: cond_from_pb(r.cond)?,
+        },
+        Op::Delete(d) => WriteOp::Delete {
+            keyspace: d.keyspace,
+            pk: tuple_from_pb(d.pk)?,
+            cond: cond_from_pb(d.cond)?,
+        },
+        _ => return Err(bad("not a write operation")),
+    })
+}
+
+/// A write operation as stored in the replicated log.
+pub fn log_op_to_pb(op: &WriteOp) -> ipb::WriteOp {
+    use ipb::write_op::Op as L;
+    use pb::request::Op;
+    ipb::WriteOp {
+        op: Some(match write_op_to_pb(op) {
+            Op::Put(p) => L::Put(p),
+            Op::AddKeys(a) => L::AddKeys(a),
+            Op::RemoveKeys(r) => L::RemoveKeys(r),
+            Op::Delete(d) => L::Delete(d),
+            _ => unreachable!("write_op_to_pb returns write operations only"),
+        }),
+    }
+}
+
+pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
+    use ipb::write_op::Op as L;
+    use pb::request::Op;
+    write_op_from_pb(match op.op.ok_or_else(|| bad("empty log op"))? {
+        L::Put(p) => Op::Put(p),
+        L::AddKeys(a) => Op::AddKeys(a),
+        L::RemoveKeys(r) => Op::RemoveKeys(r),
+        L::Delete(d) => Op::Delete(d),
+    })
+}
+
 pub fn write_outcome_to_pb(o: WriteOutcome) -> pb::WriteResult {
     match o {
         WriteOutcome::Written { version } => pb::WriteResult {
@@ -301,6 +379,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::Unavailable(_) => (C::Unavailable, None),
         Error::Storage(_) => (C::Storage, None),
         Error::Corruption(_) => (C::Corruption, None),
+        Error::NotLeader { .. } => (C::NotLeader, None),
     };
     // The detail carried in each variant travels in `message`.
     let message = match e {
@@ -311,6 +390,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         | Error::Unavailable(s)
         | Error::Storage(s)
         | Error::Corruption(s) => s.clone(),
+        Error::NotLeader { leader } => leader.clone().unwrap_or_default(),
         _ => String::new(),
     };
     pb::Error {
@@ -357,6 +437,9 @@ pub fn error_from_pb(e: pb::Error) -> Error {
         C::Unavailable => Error::Unavailable(m),
         C::Storage => Error::Storage(m),
         C::Corruption => Error::Corruption(m),
+        C::NotLeader => Error::NotLeader {
+            leader: if m.is_empty() { None } else { Some(m) },
+        },
         C::Unspecified => Error::Unavailable(format!("unknown error code {}: {m}", e.code)),
     }
 }
@@ -395,6 +478,10 @@ mod tests {
             Error::LimitExceeded("key size"),
             Error::UniqueViolation { index: "u".into() },
             Error::Overloaded,
+            Error::NotLeader { leader: None },
+            Error::NotLeader {
+                leader: Some("10.0.0.1:7400".into()),
+            },
         ] {
             assert_eq!(error_from_pb(error_to_pb(&e)), e);
         }

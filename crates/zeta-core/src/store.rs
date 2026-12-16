@@ -25,14 +25,17 @@ pub struct StoreOptions {
     /// recovery after a crash does not walk the whole database. Costs commit
     /// latency; keeps recovery time bounded (see EVOLUTION).
     pub quick_repair: bool,
-    /// Benchmark experiments only: commit without fsync. NOT durable.
-    pub unsafe_no_fsync: bool,
+    /// Make every commit durable (fsync). When false, commits are atomic and
+    /// visible but not durable until the next [`Store::checkpoint`]; a crash
+    /// rolls back to the last durable commit. Replicated nodes use this: the
+    /// Raft log is the write-ahead log (E-0034).
+    pub sync_commits: bool,
 }
 
 pub struct Store {
     db: Database,
     quick_repair: bool,
-    durability: Durability,
+    sync_commits: bool,
 }
 
 impl Store {
@@ -53,17 +56,12 @@ impl Store {
     }
 
     fn init(db: Database, opts: &StoreOptions) -> Result<Store> {
-        let durability = if opts.unsafe_no_fsync {
-            Durability::None
-        } else {
-            Durability::Immediate
-        };
         let store = Store {
             db,
-            quick_repair: opts.quick_repair && !opts.unsafe_no_fsync,
-            durability,
+            quick_repair: opts.quick_repair,
+            sync_commits: opts.sync_commits,
         };
-        store.write(|_| Ok(()))?;
+        store.checkpoint()?;
         Ok(store)
     }
 
@@ -73,12 +71,44 @@ impl Store {
         Ok(ReadView { table })
     }
 
-    /// Run `f` in one durable, atomic write transaction. If `f` fails the
-    /// transaction is rolled back.
+    /// Run `f` in one atomic write transaction, durable if `sync_commits`.
+    /// If `f` fails the transaction is rolled back.
     pub fn write<T>(&self, f: impl FnOnce(&mut WriteView<'_>) -> Result<T>) -> Result<T> {
+        self.write_with(self.sync_commits, f)
+    }
+
+    /// Replace the whole table with what `f` inserts, durably.
+    pub fn replace_all(&self, f: impl FnOnce(&mut WriteView<'_>) -> Result<()>) -> Result<()> {
         let mut tx = self.db.begin_write().map_err(se)?;
-        tx.set_durability(self.durability).map_err(se)?;
+        tx.set_durability(Durability::Immediate).map_err(se)?;
         tx.set_quick_repair(self.quick_repair);
+        tx.delete_table(KV).map_err(se)?;
+        {
+            let table = tx.open_table(KV).map_err(se)?;
+            let mut view = WriteView { table };
+            f(&mut view)?;
+        }
+        tx.commit().map_err(se)?;
+        Ok(())
+    }
+
+    /// Make every earlier commit durable.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.write_with(true, |_| Ok(()))
+    }
+
+    fn write_with<T>(
+        &self,
+        durable: bool,
+        f: impl FnOnce(&mut WriteView<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut tx = self.db.begin_write().map_err(se)?;
+        if durable {
+            tx.set_durability(Durability::Immediate).map_err(se)?;
+            tx.set_quick_repair(self.quick_repair);
+        } else {
+            tx.set_durability(Durability::None).map_err(se)?;
+        }
         let out = {
             let table = tx.open_table(KV).map_err(se)?;
             let mut view = WriteView { table };

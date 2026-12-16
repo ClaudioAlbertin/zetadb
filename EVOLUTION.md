@@ -627,3 +627,238 @@ yet cover, so they are recorded as open questions:
 - **Licence (Q-22).** It affects adoption by cloud providers, and it is the
   owner's call.
 - **Online upgrades (Q-23).** Format compatibility across versions.
+
+## E-0034 · 2026-12-16 · Decision · Stage 2 write path: the Raft log is the only write-ahead log
+
+Affects: SPEC §4, ARCHITECTURE §3, `zeta-replica`.
+
+E-0029 showed that durable B-tree commits cannot carry the write load. Stage 2
+therefore makes the **Raft log the node's only fsynced write-ahead log**:
+- The log is segmented and append-only. Each record is
+  `len:u32 crc32c:u32 kind:u8 body`, with kinds ENTRIES, HARD (hard state),
+  COMPACT and RESET (snapshot installed). A torn tail of the last segment is
+  cut on open; a bad record anywhere else is corruption.
+- The state machine is redb, committed **without** fsync. The applied index
+  is written in the same transaction as the data, so after a crash the node
+  replays the log from exactly the right place.
+- Periodically a durable redb commit (a **checkpoint**) makes the state
+  durable, and the log is compacted up to it. A leader also keeps what
+  lagging followers still need, unless the log exceeds its bound.
+- **Logical replication:** log entries are write batches (an internal
+  protobuf `Command`), applied deterministically on every replica. The
+  leader proposes everything waiting as one entry, so one fsync covers many
+  client writes (group commit).
+- **Snapshots** are a full dump of the state machine (bounded at 256 MiB for
+  now; streaming is a ROADMAP item). The leader reports `Finish` as soon as
+  the snapshot is handed to the transport; a lost one is simply re-sent.
+
+The simulator (3 replicas, loss, duplication, partitions, crashes with torn
+writes) checks agreement, results against the reference model, durability,
+no stale reads and convergence. Mutations it catches: reads that skip
+ReadIndex, a missing log fsync, an over-long lease. At 320 seeds it ran 2,864
+crashes, 2,156 partitions, 1.08 M writes and 720 k reads with no violation.
+
+## E-0035 · 2026-12-16 · Discovery · raft-rs needs protoc 3.x and protobuf 2
+
+`raft-proto`'s build script rejects any protoc that does not report version
+3.x, and current protoc reports 36.x. `scripts/protoc-compat` answers
+`--version` with a 3.x string and passes everything else through; it is set
+in `.cargo/config.toml`. The generated code works with modern protoc.
+
+raft-rs 0.7 also pins the `protobuf` 2 crate (rust-protobuf), so the Raft
+messages use that crate while everything else uses prost. Peers send raft-rs
+messages as-is inside `MSG_RAFT` frames. If raft-rs ever moves on, this shim
+and the second protobuf crate go away.
+
+## E-0036 · 2026-12-16 · Discovery · raft-rs `LeaseBased` reads are unsafe; Zeta uses its own lease
+
+Affects: SPEC R-HA-2, `zeta-replica`.
+
+raft-rs offers `ReadOnlyOption::LeaseBased`, which serves reads on the
+leader without a quorum round. The simulator showed it **serves stale
+reads**: an isolated leader keeps believing it leads until its next
+check-quorum, and an experiment measured up to 73 ms in which a new leader
+already accepted writes while the old one still served reads. TiKV's notes
+reach the same conclusion. Zeta instead:
+- uses `Safe` ReadIndex rounds, and grants itself a lease only from a
+  completed round: until `issue_tick + election_ticks - 2`, counted from when
+  the round was **issued**, so the lease always ends before any other node
+  can win an election;
+- makes a restarted node drop vote and pre-vote requests for its first
+  election timeout, so a restart cannot shorten an election (a node that
+  forgot its timer would otherwise vote early);
+- grants no lease while a leadership transfer is in progress, since a
+  transfer deliberately skips the election timeout;
+- renews the lease ahead of expiry, so reads normally take the local path.
+
+Two raft-rs behaviours cost time to discover:
+- raft-rs **silently drops** a ReadIndex request until the leader has
+  committed an entry in its current term. The lease is only requested after
+  `commit_to_current_term()`, and a round that never answers is retried after
+  one election timeout.
+- raft-rs draws election timeouts from `thread_rng`. For determinism Zeta
+  overrides each one with `set_randomized_election_timeout` from its seeded
+  generator.
+
+The regression test `isolated_leader_never_serves_stale_reads` requires the
+old leader to hold a lease when it is cut off. With a 2E lease it fails at
+seed 0.
+
+## E-0037 · 2026-12-16 · Discovery · redb is a poor fit for "log as WAL, checkpoint rarely"
+
+Affects: the stage 3 storage question (ROADMAP), possibly SPEC R-IMPL-4.
+
+With the stage 2 write path, a single node does 11–17 k updates/s against
+Postgres's 22–32 k at the same 2 CPUs, with p99.9 of 200–700 ms against
+Postgres's 30–60 ms. Profiling the replica thread under W3:
+- ~98% busy; ~75% of it in the log fsync, which costs 0.85–2.7 ms here,
+  against a steady 0.8 ms for a plain `dd` with O_DSYNC on the same disk;
+- about 32 writes per fsync at 64 clients, since half of them are always
+  waiting for the previous batch's reply (the loop is serial);
+- every 64 MiB of log, a redb **checkpoint stalls the thread for ~190 ms**.
+  That stall is the whole write tail.
+
+What does not help (each measured):
+- checkpointing more often: 8 MiB or 2 MiB checkpoints still take
+  130–460 ms each, and throughput drops;
+- turning off quick-repair;
+- a background thread that fsyncs `state.redb` every 20–100 ms to spread the
+  writeback: checkpoints stay as slow and log fsyncs get slower;
+- more CPUs (6 instead of 2);
+- preallocating log segments: on this btrfs, an fsync that grows the file
+  costs the same as one that does not.
+
+A standalone measurement explains it. After N unsynced redb commits of 32
+updates (50 k records of 1 KiB), a durable commit costs about 50 ms of CPU
+(on tmpfs) plus about 130 ms of disk, for any N ≥ 2,000, and the file grows
+from 136 to 272 MiB. redb cannot reuse a page freed by an unsynced commit
+until the next durable one, so every unsynced commit writes fresh pages, and
+the durable commit must write out and fsync all of them, plus the freed-page
+lists, while holding the only write transaction.
+
+Postgres, by contrast, checkpoints in a background process that spreads its
+writes, and commits never wait for it. Zeta needs the same property: the
+state machine must make itself durable **without blocking apply**. Options,
+for the owner to decide (a new engine or dependency is human-gated):
+1. Keep redb and accept a ~200 ms write stall every 64 MiB.
+2. An LSM-style state machine: the Raft log is already the WAL, so the
+   engine only needs a memtable, background flushes to immutable sorted
+   files, and compaction. That could be an existing crate (fjall; RocksDB as
+   TiKV does) or Zeta's own engine, which the owner is open to if it is
+   worth it. Our own would be small, because it needs no WAL of its own, and
+   would run under the simulator.
+3. Overlap the log fsync with apply (a log-writer thread; raft-rs supports
+   asynchronous persistence). This is worth ~20% whatever the engine, and is
+   TiKV's main lesson.
+
+## E-0038 · 2026-12-16 · Discovery · Stage 2 against Postgres, Redis, SQLite and TiKV: numbers and lessons
+
+Affects: ROADMAP (stage 3 priorities). Script: `scripts/bench-stage2.sh`.
+
+Setup:
+- OrbStack's Linux VM; each database node gets 2 CPUs and 2 GiB, and the
+  load generator gets 4 CPUs.
+- 100 k records of 1 KiB, 64 concurrent clients, 15 s per workload.
+- Every system acknowledges a write only once it is durable.
+- All containers share one btrfs disk, whose fsync costs ~0.8 ms.
+- Write numbers vary by up to ~40% between runs (Postgres W2: 17 k and 27 k).
+
+| ops/s (p99.9)       | W1 get        | W2 insert     | W3 update     | W4 scan 100  | W5 mixed      |
+|---------------------|---------------|---------------|---------------|--------------|---------------|
+| Zeta, 1 node        | 179 k (2 ms)  | 11.4 k (58)   | 10.7 k (464)  | 7.9 k (21)   | 16.7 k (17)   |
+| Zeta, 3 nodes       | 172 k (2 ms)  | 7.5 k (558)   | 6.1 k (510)   | 7.5 k (25)   | 13.0 k (23)   |
+| Postgres 17         | 74 k (68 ms)  | 17–27 k (39)  | 23–26 k (29)  | 8.3 k (90)   | 37–40 k (59)  |
+| Redis 7, AOF always | 184 k (1 ms)  | 12.2 k (38)   | 16.6 k (26)   | 2.2 k (69)   | 11.2 k (23)   |
+| SQLite, in process  | 115 k (30 ms) | 1.1 k (3 s)   | 1.1 k (5.5 s) | 80 k (56)    | 4.9 k (1.7 s) |
+| TiKV 8.5, 1 store   | 40 k (25 ms)  | 4.4 k (59)    | 6.0 k (50)    | 2.6 k (78)   | 10.4 k (53)   |
+
+Where Zeta stands:
+- **Point reads** match Redis and are 2.4× Postgres, with the tightest tail.
+  The lease makes a strong read a local B-tree lookup.
+- **Scans** tie with Postgres. At ~100 KiB per response, W4 is mostly
+  network and encoding; SQLite's 80 k shows what skipping the network buys.
+- **Writes** run at about half of Postgres, and the **write tail is 10×
+  worse**. The cause is redb (E-0037).
+
+What each system's architecture teaches us:
+- **Postgres:**
+  - group commit on one WAL, with checkpoints and page writeback in
+    background processes, so commits never wait for them;
+  - its tail is flat for writes, but reads are capped by one process per
+    connection.
+  - Lesson: durable-state maintenance must be off the commit path.
+- **Redis:**
+  - one thread, everything in memory;
+  - AOF with `appendfsync always` fsyncs once per event-loop turn before
+    replying, which is group commit;
+  - AOF rewrites run in a forked child.
+  - It matches our reads and beats our writes with a flat tail, despite one
+    core, because nothing but the fsync is ever on the write path. Its W4 is
+    poor because scripts run on that single thread.
+  - Lesson: "in-memory state + log + background compaction" gives flat
+    tails, which is what an LSM state machine would give us.
+- **SQLite:**
+  - one writer at a time, and each commit fsyncs on its own, with no group
+    commit;
+  - that is a 1.1 k writes/s ceiling with multi-second queueing tails, while
+    in-process reads are the fastest of all.
+  - Lessons: group commit is not optional; and a later embedded or
+    co-located read path could pay off for scans.
+- **TiKV** (RocksDB, plus raft-engine for the log):
+  - every transaction fetches a timestamp from PD (TSO), and a write is
+    two-phase (prewrite, then commit), which is two Raft writes;
+  - every read needs a TSO round trip first, hence 40 k reads/s and 4–6 k
+    writes/s.
+  - Its tails are flat, because RocksDB flushes and compacts in the
+    background.
+  - Lessons: avoid a central timestamp oracle and 2PC on the single-range
+    path (SPEC R-TXN-6/7 already do); background engine work must never
+    block apply.
+
+The common thread: every system with a flat write tail keeps state
+maintenance off the commit path. Zeta's next performance step is therefore
+the state machine's storage (E-0037), not the consensus layer.
+
+## E-0039 · 2026-12-16 · Decision · Agents commit on their own, in small traceable steps
+
+Affects: CLAUDE.md "Commits".
+
+The owner asked agents to commit whenever it makes sense, and to decide how,
+since the project is run entirely by AI. The rules:
+- **When.** Commit after every coherent, green step, and before every risky
+  experiment. Earlier in stage 2, a mutation test nearly destroyed
+  uncommitted code, and scratch backups were the only safety net.
+- **Size.** One subsystem per commit; each commit builds and passes the
+  quick tier; human-gated changes are isolated so they can be reviewed
+  exactly.
+- **Messages** are readable prose for a human skimming history. They say
+  why a change was made, how it was verified and measured numbers: what the
+  diff cannot show. They name no approvers, since the owner co-authors the
+  commits. They do not list which docs or spec
+  entries changed. The owner preferred this to a structured trailer format.
+- **Push.** Humans push.
+
+## E-0040 · 2026-12-16 · Decision · Dependency version bumps are not human-gated
+
+Affects: CLAUDE.md "Human-gated changes", `.github/`.
+
+The owner does not want to approve each dependency update. Dependabot PRs,
+including major versions, auto-merge once the required CI checks pass. CI
+(the quick tier, plus cargo-deny) is the gate. Adding a **new** crate
+remains human-gated.
+
+## E-0041 · 2026-12-16 · Discovery · Known security advisories in the dependency tree
+
+Affects: `.github/deny.toml`, the CI audit (R-IMPL-4).
+
+cargo-deny found 8 RUSTSEC advisories. They are listed as ignored, with
+reasons, so that the audit starts green and any **new** advisory fails CI:
+- **RUSTSEC-2024-0437, protobuf 2, via raft-rs 0.7.** Parsing a crafted
+  message can recurse without bound. This is on the consensus path: peers'
+  Raft frames are parsed with it, and the client port currently accepts Raft
+  frames from anyone (no authentication, Q-8). Mitigation, until raft-rs
+  moves off protobuf 2: authenticate peers, or move them to a separate port,
+  before any deployment that untrusted clients can reach.
+- **Seven advisories in rustls 0.21, rustls-webpki 0.101, h2 and related
+  crates**, via tikv-client 0.4. Only `zeta-bench` uses them; they are never
+  linked into Zeta.

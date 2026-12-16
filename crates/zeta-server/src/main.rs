@@ -1,6 +1,7 @@
-//! `zeta-server --listen ADDR --data PATH [--cache-mb N] [--no-quick-repair]`
-
-use std::time::Duration;
+//! `zeta-server --listen ADDR --data DIR [--id N --peers 1=HOST:PORT,2=...]`
+//!
+//! Without `--peers` the node is a single-node group. SIGTERM or SIGINT
+//! stops it gracefully, handing leadership to a peer first (R-HA-4).
 
 use zeta_server::{Config, Server};
 
@@ -18,6 +19,14 @@ fn main() {
         match a.as_str() {
             "--listen" => cfg.listen = val().parse().unwrap_or_else(|_| usage("bad --listen")),
             "--data" => cfg.data = val().into(),
+            "--id" => cfg.id = val().parse().unwrap_or_else(|_| usage("bad --id")),
+            "--peers" => {
+                for p in val().split(',') {
+                    let (id, addr) = p.split_once('=').unwrap_or_else(|| usage("bad --peers"));
+                    let id = id.parse().unwrap_or_else(|_| usage("bad --peers id"));
+                    cfg.peers.insert(id, addr.to_string());
+                }
+            }
             "--cache-mb" => {
                 cfg.db.cache_bytes = val()
                     .parse::<usize>()
@@ -25,7 +34,6 @@ fn main() {
                     << 20
             }
             "--no-quick-repair" => cfg.db.quick_repair = false,
-            "--unsafe-no-fsync" => cfg.db.unsafe_no_fsync = true,
             "--max-batch" => {
                 cfg.max_batch = val().parse().unwrap_or_else(|_| usage("bad --max-batch"))
             }
@@ -46,15 +54,20 @@ fn main() {
             server.addr,
             cfg.data.display()
         );
-        loop {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
         }
+        eprintln!("stopping: handing off leadership");
+        server.stop().await;
     });
 }
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data PATH [--cache-mb N] [--no-quick-repair] [--max-batch N]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--id N --peers 1=HOST:PORT,...] [--cache-mb N] [--no-quick-repair] [--max-batch N]"
     );
     std::process::exit(2)
 }

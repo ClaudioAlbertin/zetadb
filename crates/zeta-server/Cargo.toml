@@ -1,6 +1,6 @@
 [package]
 name = "zeta-server"
-description = "Zeta server: the network shell around the core engine (stage 1: single node)."
+description = "Zeta server: one node of a replicated Zeta group."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 zeta-core.workspace = true
 zeta-proto.workspace = true
+zeta-replica.workspace = true
+redb.workspace = true
+protobuf.workspace = true
 prost.workspace = true
 bytes.workspace = true
 tokio.workspace = true

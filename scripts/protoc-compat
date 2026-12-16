@@ -1,0 +1,6 @@
+#!/bin/sh
+# raft-proto's build script (protobuf-build 0.14) rejects any protoc whose
+# major version is not 3, although newer versions work. Report a 3.x version
+# for `--version` and pass everything else to the real protoc. See E-0035.
+if [ "$1" = "--version" ]; then echo "libprotoc 3.21.12"; exit 0; fi
+exec protoc "$@"

@@ -1,0 +1,16 @@
+[package]
+name = "zeta-replica"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+zeta-core.workspace = true
+zeta-proto.workspace = true
+raft.workspace = true
+slog.workspace = true
+protobuf.workspace = true
+prost.workspace = true
+bytes.workspace = true
+redb.workspace = true

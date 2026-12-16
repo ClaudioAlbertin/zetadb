@@ -1,0 +1,32 @@
+// Messages that only Zeta nodes exchange or store. Not part of the public
+// API. `Command` is stored in the Raft log, so it is part of the on-disk
+// format: change it only compatibly (SPEC R-STOR-4).
+syntax = "proto3";
+
+package zeta.internal.v1;
+
+import "zeta/v1/zeta.proto";
+
+// One entry of the replicated log.
+message Command {
+  oneof cmd {
+    WriteBatch write = 1;
+    zeta.v1.CreateKeyspaceRequest create_keyspace = 2;
+    zeta.v1.CreateIndexRequest create_index = 3;
+  }
+}
+
+// Write operations from one or more clients, applied in order. Each op
+// succeeds or fails on its own (see Db::write_batch).
+message WriteBatch {
+  repeated WriteOp ops = 1;
+}
+
+message WriteOp {
+  oneof op {
+    zeta.v1.PutRequest put = 1;
+    zeta.v1.AddKeysRequest add_keys = 2;
+    zeta.v1.RemoveKeysRequest remove_keys = 3;
+    zeta.v1.DeleteRequest delete = 4;
+  }
+}

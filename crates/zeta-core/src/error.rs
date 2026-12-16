@@ -30,6 +30,12 @@ pub enum Error {
     Unavailable(String),
     Storage(String),
     Corruption(String),
+    /// This node is not the leader, so it did not execute the request;
+    /// retrying at the leader is safe. Carries the leader's client address
+    /// if known.
+    NotLeader {
+        leader: Option<String>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -50,6 +56,7 @@ impl fmt::Display for Error {
             Error::Unavailable(m) => write!(f, "unavailable: {m}"),
             Error::Storage(m) => write!(f, "storage error: {m}"),
             Error::Corruption(m) => write!(f, "corruption: {m}"),
+            Error::NotLeader { leader } => write!(f, "not the leader (leader: {leader:?})"),
         }
     }
 }
