@@ -936,3 +936,52 @@ operations; the model test uses it to cut flushes, merges and snapshot
 installs at any I/O step. A mutation that drops the run fsync now fails at
 seed 0. Not yet covered: the simulator's `sync_dir` makes the whole
 directory durable at once, so it cannot show POSIX's per-entry ordering.
+
+## E-0044 · 2026-12-17 · Experiment · LSM vs redb, measured; sending appends before the fsync
+
+Affects: Q-5, ROADMAP "Storage decision", E-0042, E-0037.
+
+**Engine, in process** (600 k keys, `engine_bench` example): after the block
+cache and in-place reads, a point read costs 1.10 µs on the LSM against
+1.08 µs on redb; a 100-entry scan 7.8 µs against 3.8 µs; loading is 3×
+faster (0.75 s against 2.3 s). Before the cache, point reads cost 5.5 µs,
+because every read past the bloom filter decoded a whole 4 KiB block.
+
+**End to end** (`bench-stage2.sh`, same containers, ops/s and p99.9 ms; two
+rounds, results vary by up to ~20% between runs even on read-only W4):
+
+| | W1 | W2 | W3 | W4 | W5 |
+|---|---|---|---|---|---|
+| 1 node, redb | 140–156 k | 16.1–17.4 k (78–205) | 16.3–16.4 k (165–446) | 7.1–7.9 k | 13.1–19.8 k |
+| 1 node, LSM | 169 k | 14.6–22.4 k (22–24) | 15.4–20.1 k (20–91) | 5.6 k | 16.2–21.3 k (13–17) |
+| 3 nodes, redb | 162 k | 7.8 k (280) | 4.6 k (1,028) | 7.2 k | 8.2 k (92) |
+| 3 nodes, LSM | 167–175 k | 8.5–8.9 k (138–203) | 6.9–7.4 k (89–145) | 6.6–7.3 k | 12.4–14.4 k (46–96) |
+
+What it shows:
+- **The checkpoint stall is gone.** Write tails drop by 3–10×, and 3-node
+  W3 and W5 gain 50–60% in throughput. That was the purpose (E-0037).
+- **Write throughput on one node is unchanged within noise.** The log fsync,
+  not the state machine, bounds it now; the next lever is overlapping that
+  fsync with other work.
+- **Point reads match redb; scans cost about 2× in process.** W4 end to end
+  is within noise of redb on 3 nodes, 10–20% behind on 1 node.
+- What remains of the write tail (p99.9 of 70–200 ms on 3 nodes) has another
+  cause: all three nodes share one host disk here.
+
+**Sending the leader's appends before its own fsync.** The server sent all
+Raft messages only after the leader's fsync and apply, so followers started
+their fsync one fsync late. raft-rs already marks those appends as safe to
+send early. On branch `experiment/send-before-fsync` (replication logic,
+human-gated), the leader sends them at once. A/B on 3 nodes with the LSM,
+two runs each, alternating: W2 8.5–8.9 k → 9.2–9.7 k ops/s with p50 6.5 →
+5.6 ms; W3 6.9–7.3 k → 7.2–9.5 k with p50 7.0 → 6.1 ms. The p50 drop of
+about one fsync was the same in both runs, and on redb too.
+
+**Recommendation for Q-5:** adopt the LSM as the state machine's engine
+and remove redb from the replicated path. It removes the stall that
+dominated the write tail, costs nothing on point reads, and keeps the whole
+storage stack deterministic and testable under the simulator. Known costs:
+scans are slower in process; a merge is one unbounded unit of work (merges
+need splitting into bounded steps, for example by key range, before data
+sizes grow); the engine is ~1,800 lines (with the store interface) that Zeta must own,
+twice what E-0042 estimated.

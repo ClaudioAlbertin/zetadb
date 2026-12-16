@@ -45,6 +45,24 @@ SQLite scans ran at 80 k/s on a smaller database in an earlier run. Here
 they ran after the insert workload had grown the file, with writers
 holding its single write lock.
 
+## Storage engine experiment (2026-12-17)
+
+Zeta on its own log-structured engine (E-0042, off by default) against
+redb, in the same containers; two rounds, ranges where they differ.
+
+| | W1 | W2 | W3 | W4 | W5 |
+|---|---|---|---|---|---|
+| Zeta, 1 node, redb | 140–156 k (1.7) | 16.1–17.4 k (78–205) | 16.3–16.4 k (165–446) | 7.1–7.9 k (21–43) | 13.1–19.8 k (12–14) |
+| Zeta, 1 node, **LSM** | 169 k (1.6) | 14.6–22.4 k (**22–24**) | 15.4–20.1 k (**20–91**) | 5.6 k (30) | 16.2–21.3 k (13–17) |
+| Zeta, 3 nodes, redb | 162 k (1.6) | 7.8 k (280) | 4.6 k (1,028) | 7.2 k (24) | 8.2 k (92) |
+| Zeta, 3 nodes, **LSM** | 167–175 k (1.6) | 8.5–8.9 k (138–203) | **6.9–7.4 k** (89–145) | 6.6–7.3 k (22–29) | **12.4–14.4 k** (46–96) |
+
+The LSM removes redb's checkpoint stall: write tails drop 3–10× and the
+3-node write workloads gain 50–60%. Sending the leader's appends before its
+own fsync (branch `experiment/send-before-fsync`, awaiting approval) takes
+a further ~0.9 ms off the 3-node write p50, for W2 9.2–9.7 k and W3
+7.2–9.5 k ops/s. Details in E-0044.
+
 ## Reading the numbers
 
 - **Reads are Zeta's strength.** Strong point reads match Redis and run at
@@ -55,7 +73,8 @@ holding its single write lock.
     for about 190 ms while it checkpoints, which accounts for the p99.9 and
     p99.99 spikes.
   - The fix is a storage engine that makes state durable in the
-    background (ROADMAP, "Storage decision").
+    background (ROADMAP, "Storage decision"); the experiment above shows
+    it works.
 - **The 3-node numbers are pessimistic.** All three nodes share one host
   disk, so their fsyncs contend in a way they would not on separate machines.
 - **Noise.** On this shared VM disk, write numbers vary by up to ~40% between

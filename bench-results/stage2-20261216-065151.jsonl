@@ -1,0 +1,5 @@
+{"label":"zeta-3node-lsm","target":"zeta","workload":"w1","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":174727,"p50_ms":0.336,"p95_ms":0.681,"p99_ms":0.954,"p999_ms":1.546,"max_ms":4.871,"errors":0}
+{"label":"zeta-3node-lsm","target":"zeta","workload":"w2","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":8860,"p50_ms":6.471,"p95_ms":9.271,"p99_ms":21.279,"p999_ms":137.855,"max_ms":361.215,"errors":0}
+{"label":"zeta-3node-lsm","target":"zeta","workload":"w3","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":6906,"p50_ms":6.891,"p95_ms":24.335,"p99_ms":31.919,"p999_ms":89.407,"max_ms":950.783,"errors":0}
+{"label":"zeta-3node-lsm","target":"zeta","workload":"w4","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":7340,"p50_ms":8.655,"p95_ms":15.143,"p99_ms":18.287,"p999_ms":22.143,"max_ms":27.199,"errors":0}
+{"label":"zeta-3node-lsm","target":"zeta","workload":"w5","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":14350,"p50_ms":3.385,"p95_ms":8.375,"p99_ms":14.103,"p999_ms":45.951,"max_ms":301.311,"errors":0}

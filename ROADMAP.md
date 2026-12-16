@@ -116,7 +116,9 @@ Not done, carried forward:
 - **Log I/O overlaps nothing.** The fsync, apply and the next batch run one
   after another. Move to raft-rs's asynchronous persistence: a log-writer
   thread in the server, modelled in the simulator. This is TiKV's main
-  lesson, worth roughly 20%.
+  lesson, worth roughly 20%. A first step, sending the leader's appends
+  before its own fsync, is on branch `experiment/send-before-fsync` awaiting
+  approval: about one fsync off the 3-node write p50 (E-0044).
 - **Snapshots** are one message, ≤ 256 MiB. They need streaming in chunks,
   with flow control.
 - A **linearizability checker** (R-VER-3). The simulator's checker covers
@@ -150,6 +152,19 @@ that never blocks apply. Options:
 
 A small prototype that measures (3) against (2) under W2/W3 would settle it.
 Moved here from stage 6, because the write path depends on it.
+
+**Status (2026-12-17):** (3) is built, behind the store interface and off by
+default (E-0042, E-0043), and measured against redb (E-0044): the stall is
+gone, write tails drop 3–10×, point reads match. The recommendation is to
+adopt it. Deciding is the owner's call, since it changes the on-disk format
+and answers Q-5. (2) was not prototyped: both candidate crates spawn their
+own threads and use the file system directly, which the simulator cannot
+drive (R-EXEC-3). Before or soon after adopting it:
+- split merges into bounded steps (today one merge can rewrite all data);
+- shed writes at admission when storage falls behind, instead of stalling
+  apply (R-LAT-2);
+- make the simulator's directory sync per entry, to check POSIX ordering;
+- remove `--engine` and the redb path from replicated nodes.
 
 ## Stage 3 — Multiple ranges, timestamps and transactions
 
