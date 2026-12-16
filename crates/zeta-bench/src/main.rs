@@ -5,6 +5,7 @@
 //! `zeta-bench --target redis --redis redis://HOST:6379 [options]`
 //! `zeta-bench --target sqlite --sqlite PATH [options]` (in-process)
 //! `zeta-bench --target tikv --pd HOST:2379 [options]` (transactional API)
+//! `zeta-bench --target fdb --fdb PATH/fdb.cluster [options]` (needs `--features fdb`)
 //!
 //! Dataset: `records` rows with a 1 KiB random value, a non-unique tenant key
 //! (100 records per tenant) and a unique external id. Workloads:
@@ -35,6 +36,7 @@ struct Opts {
     redis: String,
     sqlite: String,
     pd: String,
+    fdb: String,
     workloads: Vec<String>,
     duration: Duration,
     warmup: Duration,
@@ -55,6 +57,7 @@ fn parse() -> Opts {
         redis: "redis://127.0.0.1:6379".into(),
         sqlite: "bench.sqlite".into(),
         pd: "127.0.0.1:2379".into(),
+        fdb: "/etc/foundationdb/fdb.cluster".into(),
         workloads: vec![
             "w1".into(),
             "w2".into(),
@@ -82,6 +85,7 @@ fn parse() -> Opts {
             "--redis" => o.redis = v(),
             "--sqlite" => o.sqlite = v(),
             "--pd" => o.pd = v(),
+            "--fdb" => o.fdb = v(),
             "--workload" => o.workloads = v().split(',').map(str::to_string).collect(),
             "--duration" => o.duration = Duration::from_secs(v().parse().expect("--duration")),
             "--warmup" => o.warmup = Duration::from_secs(v().parse().expect("--warmup")),
@@ -132,6 +136,7 @@ enum Driver {
     Redis(redis::aio::MultiplexedConnection, Arc<RedisScripts>),
     Sqlite(Arc<std::sync::Mutex<rusqlite::Connection>>),
     Tikv(Arc<tikv_client::TransactionClient>),
+    Fdb(Arc<fdb::Db>),
 }
 
 /// TiKV keys: `r{id}` → version (8 bytes) ‖ value; `t{tenant}{id}` → empty;
@@ -151,6 +156,143 @@ mod tk {
     }
     pub fn ext(id: u64) -> Vec<u8> {
         format!("eext-{id}").into_bytes()
+    }
+}
+
+/// FoundationDB keys: `r{id}` → version (8 bytes) ‖ value; `t{tenant}{id}` →
+/// empty; `eext-{id}` → id (the same layout as the TiKV target, so the
+/// stores hold the same bytes). Every operation is one transaction retried by
+/// the client library's own retry loop, as FoundationDB applications are
+/// meant to be written: records and both index entries are written in the
+/// same transaction, so a commit is serializable and, once acknowledged,
+/// fsynced by the transaction log. A read is a snapshot read in a fresh
+/// transaction (one read-version round trip); W4 reads the index range, then
+/// issues all point reads at once.
+#[cfg(feature = "fdb")]
+mod fdb {
+    use super::{Op, PER_TENANT, tk};
+    use foundationdb::options::{DatabaseOption, StreamingMode};
+    use foundationdb::{Database, FdbBindingError, KeySelector, RangeOption};
+
+    pub struct Db(Database);
+
+    impl Db {
+        pub fn open(cluster_file: &str) -> Db {
+            let db = Database::from_path(cluster_file).expect("open foundationdb");
+            // Without a timeout the client retries an unreachable cluster
+            // forever; a transaction also cannot run past 5 s server-side.
+            db.set_option(DatabaseOption::TransactionTimeout(10_000))
+                .expect("transaction timeout");
+            Db(db)
+        }
+
+        /// Start from an empty database.
+        pub async fn clear(&self) {
+            self.0
+                .run(|trx, _| async move {
+                    trx.clear_range(b"", b"\xff");
+                    Ok::<_, FdbBindingError>(())
+                })
+                .await
+                .expect("clear foundationdb");
+        }
+
+        pub async fn run(&self, op: &Op, value: Vec<u8>) -> Result<(), String> {
+            let r: Result<(), FdbBindingError> = match *op {
+                Op::Read(id) => {
+                    async {
+                        let trx = self.0.create_trx()?;
+                        let v = trx.get(&tk::rec(id), true).await?;
+                        assert!(v.is_some(), "missing {id}");
+                        Ok(())
+                    }
+                    .await
+                }
+                Op::Insert(id) => {
+                    self.0
+                        .run(|trx, _| {
+                            let value = &value;
+                            async move {
+                                let (rec, ext) = (tk::rec(id), tk::ext(id));
+                                // Unique keys: read them (adding read conflict
+                                // ranges) before writing, like an INSERT does.
+                                let (a, b) = (trx.get(&rec, false), trx.get(&ext, false));
+                                let (a, b) = (a.await?, b.await?);
+                                assert!(a.is_none() && b.is_none(), "duplicate {id}");
+                                let mut v = 1u64.to_be_bytes().to_vec();
+                                v.extend_from_slice(value);
+                                trx.set(&rec, &v);
+                                trx.set(&ext, &id.to_be_bytes());
+                                trx.set(&tk::tenant(id / PER_TENANT, id), b"");
+                                Ok::<_, FdbBindingError>(())
+                            }
+                        })
+                        .await
+                }
+                Op::Update(id) => {
+                    self.0
+                        .run(|trx, _| {
+                            let value = &value;
+                            async move {
+                                let rec = tk::rec(id);
+                                let old = trx.get(&rec, false).await?.expect("record exists");
+                                let ver = u64::from_be_bytes(old[..8].try_into().expect("8 bytes"));
+                                let mut v = (ver + 1).to_be_bytes().to_vec();
+                                v.extend_from_slice(value);
+                                trx.set(&rec, &v);
+                                Ok::<_, FdbBindingError>(())
+                            }
+                        })
+                        .await
+                }
+                Op::Scan(tenant) => {
+                    async {
+                        let trx = self.0.create_trx()?;
+                        let (begin, end) = (tk::tenant(tenant, 0), tk::tenant(tenant + 1, 0));
+                        let mut opt = RangeOption::from((
+                            KeySelector::first_greater_or_equal(&begin[..]),
+                            KeySelector::first_greater_or_equal(&end[..]),
+                        ));
+                        opt.limit = Some(PER_TENANT as usize);
+                        opt.mode = StreamingMode::Exact;
+                        let kvs = trx.get_range(&opt, 1, true).await?;
+                        // Start every point read before waiting for any.
+                        let reads: Vec<_> = kvs
+                            .iter()
+                            .map(|kv| {
+                                let id = u64::from_be_bytes(
+                                    kv.key()[9..17].try_into().expect("8 bytes"),
+                                );
+                                trx.get(&tk::rec(id), true)
+                            })
+                            .collect();
+                        for r in reads {
+                            assert!(r.await?.is_some(), "dangling index entry");
+                        }
+                        Ok(())
+                    }
+                    .await
+                }
+            };
+            r.map_err(|e| e.to_string())
+        }
+    }
+}
+
+#[cfg(not(feature = "fdb"))]
+mod fdb {
+    use super::Op;
+
+    pub struct Db;
+
+    impl Db {
+        pub fn open(_: &str) -> Db {
+            panic!("zeta-bench was built without the `fdb` feature");
+        }
+        pub async fn clear(&self) {}
+        pub async fn run(&self, _: &Op, _: Vec<u8>) -> Result<(), String> {
+            unreachable!()
+        }
     }
 }
 
@@ -329,6 +471,7 @@ impl Driver {
                 .await;
                 r.map_err(|e| e.to_string())
             }
+            Driver::Fdb(db) => db.run(op, value).await,
             Driver::Sqlite(c) => {
                 let (c, id_or_t) = (
                     c.clone(),
@@ -448,6 +591,12 @@ async fn drivers(o: &Opts) -> Vec<Driver> {
             v.push(Driver::Tikv(Arc::new(c)));
         }
         v
+    } else if o.target == "fdb" {
+        // The client library has one network thread and multiplexes every
+        // transaction over it; each handle opens its own cluster connection.
+        (0..o.connections)
+            .map(|_| Driver::Fdb(Arc::new(fdb::Db::open(&o.fdb))))
+            .collect()
     } else if o.target == "sqlite" {
         // One connection per concurrent request; SQLite serializes writers.
         (0..o.concurrency)
@@ -487,6 +636,8 @@ async fn setup(o: &Opts) {
             .expect("flush redis");
     } else if o.target == "tikv" {
         // A fresh store needs no schema.
+    } else if o.target == "fdb" {
+        fdb::Db::open(&o.fdb).clear().await;
     } else if o.target == "sqlite" {
         let _ = std::fs::remove_file(&o.sqlite);
         open_sqlite(o)

@@ -54,7 +54,7 @@ read modes do not exist yet (see ROADMAP).
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. | zeta-replica, tokio |
 | `zeta-client` | Rust client: multiplexed requests over one connection to the leader; redirects and retries (R-API-5). | zeta-core, zeta-proto, tokio |
-| `zeta-bench` | Closed-loop load generator for W1–W5 against Zeta, Postgres, Redis, SQLite and TiKV. | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, hdrhistogram |
+| `zeta-bench` | Closed-loop load generator for W1–W5 against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
 
 Rule: the async runtime (tokio) and threads live only in shells
 (`zeta-server`, `zeta-client`, `zeta-bench`). Anything that must be
@@ -263,7 +263,7 @@ conversion into core types currently copies values once.
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes): agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence; tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost |
-| Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W5 vs Postgres, Redis, SQLite and TiKV in identical containers |
+| Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W5 vs Postgres, Redis, SQLite, TiKV and FoundationDB in identical containers |
 
 `SimDisk` implements the `File` trait: writes are volatile until
 `sync_data`; a crash keeps the durable image plus a random subset of

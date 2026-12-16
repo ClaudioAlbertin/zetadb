@@ -15,3 +15,10 @@ tokio-postgres.workspace = true
 redis.workspace = true
 rusqlite.workspace = true
 tikv-client.workspace = true
+foundationdb = { workspace = true, optional = true }
+
+[features]
+# FoundationDB target. Off by default: it links libfdb_c, which a plain
+# `cargo build` on a development machine does not have. scripts/build-linux.sh
+# turns it on.
+fdb = ["dep:foundationdb"]

@@ -6,32 +6,38 @@
 # Redis appendfsync always, SQLite WAL with synchronous=FULL. SQLite runs in
 # process, inside the load generator's container (4 CPUs). TiKV (one store,
 # plus PD on 1 CPU) syncs its Raft log on every write by default and is driven
-# through its transactional API, as TiDB uses it.
+# through its transactional API, as TiDB uses it. FoundationDB (one fdbserver
+# process, `single` redundancy, `ssd` storage engine) commits only after its
+# transaction log is fsynced, which is its default and cannot be switched off.
 #
 # Caveat: all containers share one host disk, so the 3 Zeta nodes' fsyncs
 # contend with each other in a way they would not on 3 machines.
 #
 # Usage: scripts/bench-stage2.sh [duration_s] [records] [concurrency] [targets]
 #   targets: comma-separated subset of zeta1,zeta3,postgres,redis,sqlite,
-#            tikv (default: all)
+#            tikv,fdb (default: all)
+# FDB_VERSION (default 7.4.11) picks the FoundationDB server image, and the
+# client library taken from it (scripts/build-linux.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 DURATION=${1:-20}
 RECORDS=${2:-200000}
 CONCURRENCY=${3:-64}
-TARGETS=${4:-zeta1,zeta3,postgres,redis,sqlite,tikv}
+TARGETS=${4:-zeta1,zeta3,postgres,redis,sqlite,tikv,fdb}
 CPUS=2
 MEM=2g
 NET=zeta-bench
 OUT="bench-results/stage2-$(date +%Y%m%d-%H%M%S).jsonl"
 BIN="$PWD/target/linux/release"
 IMG=debian:bookworm-slim
+export FDB_VERSION=${FDB_VERSION:-7.4.11}
 
 scripts/build-linux.sh
 
-NODES="zeta-n1 zeta-n2 zeta-n3 zeta-pg zeta-redis zeta-sqlite zeta-pd zeta-tikv"
+NODES="zeta-n1 zeta-n2 zeta-n3 zeta-pg zeta-redis zeta-sqlite zeta-pd zeta-tikv zeta-fdb"
 cleanup() {
   docker rm -f $NODES >/dev/null 2>&1 || true
+  [ -z "${FDB_DIR:-}" ] || rm -rf "$FDB_DIR"
   for n in $NODES; do docker volume rm -f "$n-data" >/dev/null 2>&1 || true; done
 }
 trap cleanup EXIT
@@ -41,7 +47,7 @@ docker network create $NET >/dev/null 2>&1 || true
 run_bench() { # target, label, extra args...
   local target=$1 label=$2; shift 2
   docker run --rm --network $NET --cpus 4 -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \
-    -v zeta-sqlite-data:/sqlite $IMG \
+    -v zeta-sqlite-data:/sqlite -v "${FDB_DIR:-$PWD/bench-results}":/fdb -e LD_LIBRARY_PATH=/bin/zeta $IMG \
     /bin/zeta/zeta-bench --target "$target" --records "$RECORDS" --duration "$DURATION" --warmup 5 \
     --concurrency "$CONCURRENCY" --out "/out/$(basename "$OUT")" --label "$label" "$@"
 }
@@ -110,6 +116,31 @@ if [[ ",$TARGETS," == *",tikv,"* ]]; then
     --pd=zeta-pd:2379 >/dev/null
   sleep 10
   run_bench tikv tikv-1store --pd zeta-pd:2379
+fi
+
+if [[ ",$TARGETS," == *",fdb,"* ]]; then
+  echo "== FoundationDB $FDB_VERSION, 1 process"
+  # One fdbserver (one core, like every FDB process) holding every role, 1 GiB
+  # of page cache (Zeta gets --cache-mb 1024) inside the 2 GiB limit. It has
+  # no replicas to keep, so redundancy is `single`; the `ssd` engine is the
+  # B-tree one meant for durable data. The image's own start script, minus
+  # its fixed memory defaults.
+  docker run -d --name zeta-fdb --network $NET --cpus $CPUS --memory $MEM -v zeta-fdb-data:/var/fdb/data \
+    --entrypoint bash "foundationdb/foundationdb:$FDB_VERSION" -c '
+      ip=$(hostname -i | awk "{print \$1}")
+      echo "docker:docker@$ip:4500" > /var/fdb/fdb.cluster
+      exec fdbserver --cluster-file /var/fdb/fdb.cluster --listen-address 0.0.0.0:4500 --public-address "$ip:4500" \
+        --datadir /var/fdb/data --logdir /var/fdb/logs --memory 2GiB --cache-memory 1GiB \
+        --knob_disable_posix_kernel_aio=1' >/dev/null
+  sleep 3
+  docker exec zeta-fdb fdbcli -C /var/fdb/fdb.cluster --exec "configure new single ssd" >/dev/null
+  for _ in $(seq 1 60); do
+    docker exec zeta-fdb fdbcli -C /var/fdb/fdb.cluster --exec status 2>/dev/null | grep -q "Replication health" && break
+    sleep 1
+  done
+  FDB_DIR=$(mktemp -d)
+  docker cp zeta-fdb:/var/fdb/fdb.cluster "$FDB_DIR/fdb.cluster"
+  run_bench fdb fdb-1process --fdb /fdb/fdb.cluster
 fi
 
 echo "results: $OUT"

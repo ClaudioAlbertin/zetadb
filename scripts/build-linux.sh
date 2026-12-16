@@ -1,13 +1,32 @@
 #!/usr/bin/env bash
 # Build Linux release binaries of zeta-server and zeta-bench inside Docker.
-# Output: target/linux/release/{zeta-server,zeta-bench}
+# Output: target/linux/release/{zeta-server,zeta-bench,libfdb_c.so}
+#
+# zeta-bench's FoundationDB target links FoundationDB's C client library. We
+# take it from the official server image of the version we benchmark, so
+# client and server match exactly and nothing is downloaded from elsewhere.
+# The cargo feature `fdb-7_4` of the `foundationdb` crate (workspace
+# Cargo.toml) must match the major.minor of FDB_VERSION. The library is left
+# next to the binaries; the benchmark containers load it from there.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+FDB_VERSION=${FDB_VERSION:-7.4.11}
 TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+
+mkdir -p target/linux/release
+if [[ ! -f target/linux/release/libfdb_c.so || "$(cat target/linux/release/libfdb_c.version 2>/dev/null)" != "$FDB_VERSION" ]]; then
+  cid=$(docker create "foundationdb/foundationdb:${FDB_VERSION}")
+  docker cp "$cid:/usr/lib/libfdb_c.so" target/linux/release/libfdb_c.so
+  docker rm "$cid" >/dev/null
+  echo "$FDB_VERSION" > target/linux/release/libfdb_c.version
+fi
+
 docker run --rm \
   -v "$PWD":/src -w /src \
   -v zeta-cargo-registry:/usr/local/cargo/registry \
   -e CARGO_TARGET_DIR=/src/target/linux \
+  -e FDB_CLIENT_LIB_PATH=/src/target/linux/release \
   "rust:${TOOLCHAIN}-bookworm" \
   bash -c "command -v protoc >/dev/null || (apt-get update -qq && apt-get install -y -qq protobuf-compiler >/dev/null); \
-           cargo build --release -p zeta-server -p zeta-bench"
+           ldconfig -p | grep -q libclang || apt-get install -y -qq libclang-dev >/dev/null; \
+           cargo build --release -p zeta-server -p zeta-bench --features zeta-bench/fdb"

@@ -24,6 +24,9 @@ tokio-postgres = "0.7"
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "script"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 tikv-client = { version = "0.4", default-features = false }
+# Needs libfdb_c at link time, so zeta-bench makes it optional (feature "fdb").
+# The API version must match the server image used by scripts/bench-stage2.sh.
+foundationdb = { version = "0.12", default-features = false, features = ["embedded-fdb-include", "fdb-7_4"] }
 # Raft (R-IMPL-5). Default features pull in a global logger; we pass our own.
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
 slog = "2"
