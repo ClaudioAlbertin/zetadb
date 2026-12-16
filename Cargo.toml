@@ -32,7 +32,7 @@ foundationdb = { version = "0.12", default-features = false, features = ["embedd
 # Raft (R-IMPL-5). Default features pull in a global logger; we pass our own.
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
 slog = "2"
-protobuf = "2"
+protobuf = "3"
 
 [profile.release]
 debug = 1
