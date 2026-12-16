@@ -1640,3 +1640,28 @@ R-DATA-10), which makes each indexed write a cross-range transaction when
 the entries live elsewhere. Recorded as an open question under R-DATA-10
 and on the roadmap; R-DATA-10 itself is unchanged, since a deferred index
 would be an explicit choice per index.
+
+## E-0061 · 2026-12-16 · Decision · The research proposals are approved
+
+Affects: SPEC §5, Q-21, R-STOR-2, R-REPL-2; the proposals in
+research/proposal-storage-engine.md and research/proposal-architecture.md.
+
+The owner approved both proposals written from the research survey, and
+is open to further ideas from it. In their terms:
+- **Storage engine:** Zeta keeps its own engine. A1-A8 go ahead in order:
+  arena memtable, narrow compactions, priorities in background work,
+  throttling above the engine (with its spec text), I/O classes, block
+  cache and index layout, paced compaction, benchmarks larger than memory.
+  The Raft log as the value log (B) is deferred until those measurements;
+  a value-addressable log record format is approved for when the log
+  format is next changed. C1 (append-only manifest) and C2 (misplaced-write
+  protection) are approved as one format change; C3 and C4 come later.
+- **Architecture:** idempotent writes (P6, closing Q-21) and checked
+  arithmetic (P7) are approved as directions, each to be drafted as spec
+  text first. Storage-fault-aware recovery and learners for replacement
+  nodes (P3, P4) are approved as consensus work. A pinned git dependency on
+  raft-rs's main branch (P1) is approved. Store liveness and log-only
+  replicas (P12, P13) wait for stage 3.
+
+Each piece still lands as its own change, with tests, and the gated ones
+(formats, consensus, dependencies) in their own commits.
