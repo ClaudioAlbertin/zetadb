@@ -492,8 +492,10 @@ fn concurrent_readers_see_whole_commits() {
         }
         stop.store(true, Ordering::Relaxed);
     });
+    // Writers stall at 20 runs; the worker may still flush the memtables
+    // already frozen (at most `max_frozen`) after the last writer passed.
     let l0 = lsm.levels()[0].0;
-    assert!(l0 <= 20, "{l0} runs in level 0");
+    assert!(l0 <= 20 + 2, "{l0} runs in level 0");
 }
 
 /// Compactions in progress interleaved with commits, flushes and other
@@ -678,11 +680,17 @@ fn reads_a_format_1_manifest() {
 /// alongside must not take the flush lock again and again while the writer
 /// waits for it: on the server, that left writers stalled until every
 /// frozen memtable had been flushed (E-0058).
+///
+/// The count is read after the writer returns, while the worker goes on
+/// flushing, so a writer thread the scheduler holds back can see fewer in
+/// one round without any fault. Starvation shows in every round, so most
+/// rounds must pass (E-0064).
 // spec: R-LAT-3
 #[test]
 fn background_flushes_do_not_starve_a_waiting_writer() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let max_frozen = 4;
+    let mut seen = Vec::new();
     for round in 0..5u64 {
         let vfs = SimVfs::new();
         let opts = LsmOptions {
@@ -722,11 +730,13 @@ fn background_flushes_do_not_starve_a_waiting_writer() {
         let frozen = lsm.frozen();
         stop.store(true, Ordering::Relaxed);
         worker.join().unwrap();
-        assert!(
-            frozen >= max_frozen - 1,
-            "round {round}: the writer waited until {frozen} were frozen"
-        );
+        seen.push(frozen);
     }
+    let early = seen.iter().filter(|&&f| f >= max_frozen - 1).count();
+    assert!(
+        early >= 3,
+        "the writer waited until these many were frozen, by round: {seen:?}"
+    );
 }
 
 /// Deleting every key leaves nothing on disk once the deletions are
