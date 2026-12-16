@@ -1,21 +1,21 @@
 # Updates arrive as pull requests and are auto-merged once CI passes (see
-# workflows/dependabot-automerge.yml). Major bumps are not grouped, so each one
-# is its own PR and a failing one does not block the others.
+# workflows/dependabot-automerge.yml). Monthly, to spare CI minutes on the
+# free GitHub plan; security updates are opened immediately regardless.
+# Minor and patch bumps share one pull request. Each major bump is its own, so
+# a failing one does not block the others.
 version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
     groups:
       actions:
         patterns: ["*"]

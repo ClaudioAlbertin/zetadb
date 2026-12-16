@@ -20,4 +20,8 @@ runs:
         rustup show active-toolchain || rustup toolchain install
         rustc --version
         cargo --version
+    # Only main saves the cache; pull requests read it. Saving from every
+    # branch would fill the free plan's 10 GB and evict main's cache.
     - uses: Swatinem/rust-cache@v2
+      with:
+        save-if: ${{ github.ref == 'refs/heads/main' }}
