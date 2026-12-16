@@ -1372,3 +1372,17 @@ done):
 - *Flush speed.* Writers still stall when flushing cannot keep up with
   about 500 MB/s of writes: a flush runs at 400–560 MB/s, half of it CRC.
   The server's write path is far below that rate today.
+
+## E-0055 · 2026-12-17 · Decision · CRC-32C in hardware, through the `crc32c` crate
+
+Affects: R-STOR-1. Follows E-0054. A new dependency, approved by the owner.
+
+Our CRC-32C was slicing-by-8 in safe Rust, about 1.3 GB/s. Every block a
+reader fetches from a run, every block a flush or merge writes, and every
+log record goes through it: skipping the read-side check lifted point reads
+by a third, and it was about half of a flush (E-0054). The CPU's CRC
+instructions (ARMv8 CRC, x86 SSE 4.2) are several times faster, but using
+them directly needs `unsafe`. The `crc32c` crate wraps them with runtime
+detection and a software fallback; nothing on disk changes, since the
+checksum is the same. The old implementation stays in the tests as an
+oracle, compared at every alignment.
