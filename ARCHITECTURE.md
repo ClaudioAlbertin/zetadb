@@ -75,18 +75,27 @@ tests check that the two agree.
 
 ### 3.2 Storage layout (`layout.rs`)
 
-Everything lives in **one ordered byte keyspace** (R-PART-1), so that later
-stages can split it into ranges without changing formats:
+Everything lives in **one ordered byte keyspace** (R-PART-1), cut into
+ranges by keyspace id (below):
 
 | Entry | Key | Value |
 |---|---|---|
 | Record | `ks_id(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte, version, key set, counters (format 2 only), value |
 | Unique index entry | `ks_id · idx_id(u16) · enc(key) · 0x02` | `enc(pk)` |
 | Non-unique index entry | `ks_id · idx_id · enc(key) · 0x02 · enc(pk)` | empty |
-| Catalog | `0u32 · 0u16 · name` | `KeyspaceDef` |
-| Metadata | `0u32 · 1u16 · name` | e.g. `last_version`, `session_clock` |
-| Session (R-API-6) | `0u32 · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
-| Remembered reply | `0u32 · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
+| Catalog | `sys · 0u16 · name` | `KeyspaceDef` |
+| Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock` |
+| Session (R-API-6) | `sys · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
+| Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
+
+Each range owns a block of 65,536 keyspace ids (E-0081): range `r` owns
+`[r << 16, (r + 1) << 16)`. The first id of the block, `sys = r << 16`,
+holds the range's system data above; its keyspaces take the ids after
+it. So all of a range's keys form one contiguous span
+(`layout::range_span`), which its snapshots copy and replace. Range 0 is
+`sys = 0` and keyspaces from 1: the layout from before ranges, so existing
+data is range 0 unchanged. Today a node runs range 0 alone; a `Db` opened
+with `Db::open_range` holds one range of an engine that others share.
 
 The `0x02` separator after a key makes exact lookups never match longer keys
 and sorts a tuple before its extensions. Tuple bounds map to byte bounds in

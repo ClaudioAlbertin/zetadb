@@ -2,7 +2,11 @@
 
 Date: 2026-12-17. Status: proposal. Steps M1 and M2 are being built
 provisionally, under the owner's standing approval for format and
-consensus changes. The open questions in §6 need the owner.
+consensus changes. M1 is done (E-0078). M2's storage half is done
+(E-0081), taking the proposed answers to questions 1, 2 and 3 (option
+b) provisionally, and for question 5 not the proposed range tombstones
+but deletions in the installed run; its replica and server half is not. The questions
+in §6 still need the owner.
 
 Zeta today replicates one range: every node holds the whole keyspace in
 one Raft group. The spec asks for many ranges, each its own Raft group
@@ -166,11 +170,11 @@ R-PART-3, P12).
      several ranges, so single-table workloads do not scale.
 
    Proposed: (b) for M2, (a) from M3.
+4. **R-STOR-5 versus an engine per range.** Keep the shared engine
+   (proposed), and revisit only with M2's measurements.
 5. **Installing one range's snapshot** into a shared engine must replace
    only that range's keys, atomically across a crash. Without range
    tombstones (E-0045) it needs either a delete of every old key in the
    span, with a marker so recovery can tell a half-done install, or
    range tombstones first. Proposed: range tombstones first, as part of
    M2.
-4. **R-STOR-5 versus an engine per range.** Keep the shared engine
-   (proposed), and revisit only with M2's measurements.

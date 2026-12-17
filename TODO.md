@@ -93,6 +93,12 @@ How to use it:
   `research/lsm-research-2015-2026.md`). First measure the real bytes per
   run, and settle how much data a node is meant to hold (the spec does not
   say), since that decides when this matters. Not urgent.
+- T-029 · 2026-12-17 · Range snapshots in a shared engine (E-0081):
+  before replicas use them, bound the receiver's memory (cut the run, or
+  install several level-0 runs), keep one cursor over the old state
+  instead of a scan per entry, budget deletions per chunk, crash-test
+  the install, and stop waiting for flushes and compactions under the
+  engine's write lock. M3 must move range identity out of keyspace ids.
 - T-028 · 2026-12-17 · Disk retention of the shared log (E-0078). A
   segment lives while any group still needs an entry in it, and a group
   with little traffic compacts only every 64 MiB applied, so one quiet

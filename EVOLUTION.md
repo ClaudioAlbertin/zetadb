@@ -2427,3 +2427,94 @@ server paths add no violation the simulator cannot see. It is not
 evidence that the replication logic is right. Stronger real-world
 checks need long runs with injected faults (T-024).
 
+## E-0081 · 2026-12-17 · Decision · A range's state in a shared engine
+
+**Context.** Step M2 of `research/proposal-multi-raft.md` runs several
+Raft groups on one node over one shared engine (R-STOR-5, [DECIDED]).
+Each range needs its own catalog, versions, sessions and applied index,
+and a snapshot of one range must replace that range's keys and nothing
+else. This change does that in the core alone. The replica and server
+still run one range.
+
+**Decision, provisional (owner questions 1 to 3 and 5 of the proposal).**
+- Each range owns a block of 65,536 keyspace ids. Its first id holds the
+  range's system data (catalog, metadata, sessions, remembered replies),
+  laid out as range 0's always was. Its keyspaces take the ids after it.
+  So all of a range's keys form one span, and the keyspace id alone says
+  which range a key belongs to. Range 0 is exactly the old layout:
+  existing data needs no migration.
+- So each keyspace lives wholly in one range (option (b) of question 3),
+  as do its versions and sessions (questions 1 and 2). Splitting inside a
+  keyspace needs M3's catalog and M5's cross-range writes.
+- A new limit follows: at most 65,535 keyspaces per range (SPEC §2.3).
+- `Db::open_range` opens one range of a shared engine. It never freezes
+  the memtable, since that is a decision for the engine's owner across
+  all ranges (the freeze rule of the proposal, §2). It skips the check
+  that the engine's durable tag matches its applied index, which only
+  holds with one range.
+- **No range tombstones** (question 5). A snapshot installs into one
+  span as a single new level-0 run, in one manifest commit. The run
+  holds the new state plus a deletion for each of the range's old keys
+  that the new state lacks. The deletions come from merging the incoming
+  chunks with the range's keys as they were when the transfer began. The
+  run must be newer than everything in the span, so the install is
+  refused while any memtable holds a key in the span; the caller flushes
+  first, and the range applies nothing until the install is done.
+  Writing deletions costs a scan of the range's old keys: the same order
+  of work as writing its new ones. Range tombstones remain an option for
+  bulk deletes (ROADMAP).
+
+**Evidence.** New tests with three ranges on one engine, created in
+different orders, so the same keyspace names get different ids:
+- interleaved random writes and flushes keep each range equal to its
+  own model, and each recovers its own state and applied index;
+- a range never freezes the shared engine;
+- a range-1 snapshot, fetched in random chunks while its sender writes
+  on, is refused while the receiver's memtable holds range-1 keys, and
+  after a flush replaces the stale range 1 exactly. Neighbours on both
+  sides stay unchanged, before and after a reopen.
+
+Three seeded bugs each fail the last test: no deletions for old keys, no
+memtable check (an invariant assertion stops the install), and snapshot
+chunks not bounded to the range.
+
+**Review.** A fresh-agent review found two bugs, now fixed:
+- The deletions are worked out from the range's state when the stage
+  begins. A range that wrote during the transfer, then flushed, kept
+  those writes under the new state. Now the install compares the range's
+  applied index, last version, session clock and catalog changes with
+  their values at the start, and refuses if any moved. A replica must
+  not apply entries of a range whose snapshot is arriving.
+- A refused install consumed the stage, so the whole snapshot had to be
+  fetched again. Now, while a memtable still holds keys of the range, the
+  install hands the stage back, and the caller flushes and retries.
+
+New tests cover both; skipping the comparison fails one. Range ids past
+the layout's limit are refused with `LimitExceeded`, not a panic.
+
+**What this layout costs later.** The spec's ranges are contiguous spans
+of one keyspace, split anywhere (R-PART-1, R-PART-2). Here a keyspace id
+names its range, so the same keyspace name has different ids in
+different ranges, and splitting inside a keyspace would mean rewriting
+keys. Range ids are capped at 65,536 for the life of a cluster (SPEC
+§2.3), too few once automatic splits run. Both are acceptable only for
+M2's fixed ranges; M3 (one catalog in a meta range) must move range
+identity out of keyspace ids, for example to range-local keys carrying a
+range id as CockroachDB does. Range 0, today's only range, keeps the old
+layout throughout.
+
+**Open (T-029).**
+- The replica and server run range 0 alone: M2's second half, a store
+  of several replicas with the freeze rule, is not built.
+- No crash test yet for a range install. It commits through the same
+  manifest path as a whole-state install, which is crash-tested.
+- Receiving a range snapshot holds one bloom hash per key in memory,
+  since the run is never cut; streamed snapshots were bounded in memory
+  (E-0077).
+- Each received entry starts a fresh scan of the old state for the
+  deletions before it: one seek per entry per source.
+- One chunk can carry an unbounded run of deletions, and the last chunk
+  deletes everything after it.
+- The install holds the engine's write lock while it waits for flushes
+  and compactions in progress, stalling every range's writes.
+
