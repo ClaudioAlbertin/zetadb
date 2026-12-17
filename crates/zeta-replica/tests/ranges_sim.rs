@@ -426,13 +426,13 @@ impl Sim {
                 RegOp::Put(v) => x.propose(Proposal::Write(vec![(
                     t,
                     None,
-                    WriteOp::Put {
+                    BatchOp::Write(WriteOp::Put {
                         keyspace: KS.into(),
                         pk: tuple![key],
                         value: v.to_be_bytes().to_vec(),
                         keys: None,
                         cond: None,
-                    },
+                    }),
                 )])),
                 RegOp::Get => x.read(t),
             }

@@ -53,7 +53,9 @@ use raft::{
 use zeta_core::lsm::pace::Debt;
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::Vfs;
-use zeta_core::{Db, DbOptions, Error, IndexDef, Origin, Txn, TxnOutcome, WriteOp, WriteOutcome};
+use zeta_core::{
+    BatchOp, BatchResult, Db, DbOptions, Error, IndexDef, Origin, TxnOutcome, WriteOutcome,
+};
 use zeta_proto::{self as wire, ipb};
 
 use crate::log::{InlineWriter, LogWriter, RaftLog};
@@ -109,13 +111,12 @@ pub struct ReplicaConfig {
 }
 
 pub enum Proposal {
-    /// Writes, each with its place in a client session if sent in one
-    /// (R-API-6).
-    Write(Vec<(Token, Option<Origin>, WriteOp)>),
+    /// Writes and transactions, in one log entry, each with its place in a
+    /// client session if sent in one (R-API-6). Each succeeds or fails on
+    /// its own; a transaction is all or nothing (R-TXN-1, R-TXN-3).
+    Write(Vec<(Token, Option<Origin>, BatchOp)>),
     CreateKeyspace(Token, String, Vec<IndexDef>),
     CreateIndex(Token, String, IndexDef),
-    /// A transaction, all or nothing in one log entry (R-TXN-1, R-TXN-3).
-    Txn(Token, Option<Origin>, Txn),
     /// Register a client session (R-API-6); answered with `Reply::Ok`.
     RegisterSession(Token, u128),
 }
@@ -183,7 +184,6 @@ struct Fetch {
 enum Waiting {
     Write(Vec<Token>),
     Admin(Token),
-    Txn(Token),
 }
 
 struct Pending {
@@ -920,13 +920,12 @@ impl Replica {
 
     /// Propose a command. Replies arrive in [`Output::replies`].
     pub fn propose(&mut self, p: Proposal) {
-        let mut origin = None;
         let (cmd, waiting) = match p {
             Proposal::Write(ops) => {
                 let batch = ipb::WriteBatch {
                     ops: ops
                         .iter()
-                        .map(|(_, o, op)| wire::log_op_from_origin_to_pb(op, *o))
+                        .map(|(_, o, op)| wire::batch_op_to_pb(op, *o))
                         .collect(),
                 };
                 let tokens = ops.into_iter().map(|(t, _, _)| t).collect();
@@ -946,13 +945,6 @@ impl Replica {
                 }),
                 Waiting::Admin(t),
             ),
-            Proposal::Txn(t, o, txn) => {
-                origin = o.map(wire::origin_to_pb);
-                (
-                    ipb::command::Cmd::Txn(wire::txn_to_pb(&txn)),
-                    Waiting::Txn(t),
-                )
-            }
             Proposal::RegisterSession(t, id) => (
                 ipb::command::Cmd::RegisterSession(wire::pb::RegisterSessionRequest {
                     // Each range's log holds only its own sessions.
@@ -968,7 +960,8 @@ impl Replica {
         }
         let data = ipb::Command {
             cmd: Some(cmd),
-            origin,
+            // Only older versions' single-transaction entries carry one.
+            origin: None,
         }
         .encode_to_vec();
         match self.node.propose(vec![], data) {
@@ -1019,7 +1012,7 @@ impl Replica {
                     self.out.replies.push((t, 0, Err(e.clone())));
                 }
             }
-            Waiting::Admin(t) | Waiting::Txn(t) => self.out.replies.push((t, 0, Err(e))),
+            Waiting::Admin(t) => self.out.replies.push((t, 0, Err(e))),
         }
     }
 
@@ -1338,14 +1331,15 @@ impl Replica {
             (Waiting::Write(tokens), Applied::Write(results)) => {
                 assert_eq!(tokens.len(), results.len(), "one result per op");
                 for (t, r) in tokens.into_iter().zip(results) {
-                    self.out.replies.push((t, index, r.map(Reply::Write)));
+                    let r = match r {
+                        BatchResult::Write(r) => r.map(Reply::Write),
+                        BatchResult::Txn(r) => r.map(Reply::Txn),
+                    };
+                    self.out.replies.push((t, index, r));
                 }
             }
             (Waiting::Admin(t), Applied::Admin(r)) => {
                 self.out.replies.push((t, index, r.map(|()| Reply::Ok)));
-            }
-            (Waiting::Txn(t), Applied::Txn(o)) => {
-                self.out.replies.push((t, index, o.map(Reply::Txn)));
             }
             _ => unreachable!("a proposal's entry holds the command it proposed"),
         }
@@ -1367,13 +1361,13 @@ impl Replica {
                         .map_err(|e| bad(format!("bad origin at {index}: {e}")))?;
                     origins.push(origin);
                     ops.push(
-                        wire::log_op_from_pb(op)
+                        wire::batch_op_from_pb(op)
                             .map_err(|e| bad(format!("bad op at {index}: {e}")))?,
                     );
                 }
                 let results = self
                     .db
-                    .write_batch_from_at(&ops, &origins, at)
+                    .apply_batch_from_at(&ops, &origins, at)
                     .map_err(io_err)?;
                 Applied::Write(results)
             }
@@ -1408,14 +1402,15 @@ impl Replica {
                 }
                 Applied::Admin(r)
             }
+            // Written by older versions: one transaction per entry.
             Some(ipb::command::Cmd::Txn(t)) => {
                 let txn = wire::txn_from_pb(t)
                     .map_err(|e| bad(format!("bad transaction at {index}: {e}")))?;
                 let origin = wire::origin_from_pb(cmd.origin)
                     .map_err(|e| bad(format!("bad origin at {index}: {e}")))?;
-                Applied::Txn(
+                Applied::Write(
                     self.db
-                        .write_txn_from_at(&txn, origin, at)
+                        .apply_batch_from_at(&[BatchOp::Txn(txn)], &[origin], at)
                         .map_err(io_err)?,
                 )
             }
@@ -1544,7 +1539,67 @@ struct Unpersisted {
 }
 
 enum Applied {
-    Write(Vec<Result<WriteOutcome, Error>>),
+    Write(Vec<BatchResult>),
     Admin(Result<(), Error>),
-    Txn(Result<TxnOutcome, Error>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeta_core::vfs::SimVfs;
+    use zeta_core::{Txn, WriteOp, tuple};
+
+    /// Logs written before transactions shared entries hold one
+    /// transaction per entry (`Command.txn`); a replica still applies them
+    /// (E-0092).
+    // spec: R-STOR-4, R-TXN-1
+    #[test]
+    fn an_entry_of_one_transaction_from_older_logs_still_applies() {
+        let cfg = ReplicaConfig {
+            id: 1,
+            voters: vec![1],
+            db: DbOptions::default(),
+            tuning: Tuning::default(),
+            seed: 1,
+            record_applied: false,
+        };
+        let mut r = Replica::open(cfg, Arc::new(SimVfs::new())).unwrap();
+        let settle = |r: &mut Replica| {
+            for _ in 0..5 {
+                r.handle_ready().unwrap();
+            }
+        };
+        for _ in 0..100 {
+            if r.is_leader() {
+                break;
+            }
+            r.tick();
+            settle(&mut r);
+        }
+        assert!(r.is_leader());
+        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![]));
+        settle(&mut r);
+        let put = |pk: u64, v: u8| WriteOp::Put {
+            keyspace: "k".into(),
+            pk: tuple![pk],
+            value: vec![v],
+            keys: None,
+            cond: None,
+        };
+        let txn = Txn {
+            conditions: vec![],
+            ops: vec![put(1, 7), put(2, 8)],
+        };
+        let data = ipb::Command {
+            cmd: Some(ipb::command::Cmd::Txn(wire::txn_to_pb(&txn))),
+            origin: None,
+        }
+        .encode_to_vec();
+        r.node.propose(vec![], data).unwrap();
+        settle(&mut r);
+        for (pk, v) in [(1u64, 7u8), (2, 8)] {
+            let rec = r.db().get("k", &tuple![pk]).unwrap();
+            assert_eq!(rec.map(|r| r.value), Some(vec![v]), "record {pk}");
+        }
+    }
 }

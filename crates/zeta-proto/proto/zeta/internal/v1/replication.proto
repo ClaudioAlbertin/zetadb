@@ -13,7 +13,9 @@ message Command {
     WriteBatch write = 1;
     zeta.v1.CreateKeyspaceRequest create_keyspace = 2;
     zeta.v1.CreateIndexRequest create_index = 3;
-    // A transaction, applied all or nothing (R-TXN-1).
+    // A transaction, applied all or nothing (R-TXN-1). No longer written:
+    // transactions go in a WriteBatch (E-0092). Still read, for logs
+    // written before.
     zeta.v1.TxnRequest txn = 4;
     // Register a client session (R-API-6).
     zeta.v1.RegisterSessionRequest register_session = 5;
@@ -22,8 +24,9 @@ message Command {
   zeta.v1.Origin origin = 10;
 }
 
-// Write operations from one or more clients, applied in order. Each op
-// succeeds or fails on its own (see Db::write_batch).
+// Writes and transactions from one or more clients, applied in order in
+// one commit. Each succeeds or fails on its own; a transaction is all or
+// nothing (see Db::apply_batch_from_at).
 message WriteBatch {
   repeated WriteOp ops = 1;
 }
@@ -35,6 +38,8 @@ message WriteOp {
     zeta.v1.RemoveKeysRequest remove_keys = 3;
     zeta.v1.DeleteRequest delete = 4;
     zeta.v1.AddRequest add = 6;
+    // A whole transaction (R-TXN-1).
+    zeta.v1.TxnRequest txn = 7;
   }
   // The op's place in its client session, if sent in one (R-API-6).
   zeta.v1.Origin origin = 5;

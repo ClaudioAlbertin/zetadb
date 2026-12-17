@@ -7,8 +7,8 @@ use std::ops::Bound;
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
 use zeta_core::{
-    Component, Condition, CounterChange, Counters, Error, IndexDef, IndexKey, Origin, Record,
-    ScanItem, Target, Tuple, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
+    BatchOp, Component, Condition, CounterChange, Counters, Error, IndexDef, IndexKey, Origin,
+    Record, ScanItem, Target, Tuple, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
 };
 
 mod generated {
@@ -397,6 +397,26 @@ pub fn log_op_to_pb(op: &WriteOp) -> ipb::WriteOp {
     log_op_from_origin_to_pb(op, None)
 }
 
+/// A write or a transaction sent, perhaps in a client session, as stored
+/// in the log.
+pub fn batch_op_to_pb(op: &BatchOp, origin: Option<Origin>) -> ipb::WriteOp {
+    match op {
+        BatchOp::Write(w) => log_op_from_origin_to_pb(w, origin),
+        BatchOp::Txn(t) => ipb::WriteOp {
+            origin: origin.map(origin_to_pb),
+            op: Some(ipb::write_op::Op::Txn(txn_to_pb(t))),
+        },
+    }
+}
+
+/// An op of a stored batch: a write or a transaction.
+pub fn batch_op_from_pb(op: ipb::WriteOp) -> Result<BatchOp, Error> {
+    match op.op {
+        Some(ipb::write_op::Op::Txn(t)) => Ok(BatchOp::Txn(txn_from_pb(t)?)),
+        _ => log_op_from_pb(op).map(BatchOp::Write),
+    }
+}
+
 /// A write operation sent in a client session, as stored in the log.
 pub fn log_op_from_origin_to_pb(op: &WriteOp, origin: Option<Origin>) -> ipb::WriteOp {
     use ipb::write_op::Op as L;
@@ -423,6 +443,7 @@ pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
         L::RemoveKeys(r) => Op::RemoveKeys(r),
         L::Delete(d) => Op::Delete(d),
         L::Add(a) => Op::Add(a),
+        L::Txn(_) => return Err(bad("a transaction where a write was expected")),
     })
 }
 

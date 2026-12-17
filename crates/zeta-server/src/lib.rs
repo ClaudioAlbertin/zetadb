@@ -48,7 +48,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use zeta_core::lsm::Lsm;
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{Db, DbOptions, Error, IndexDef, Origin, ScanRequest, Txn, WriteOp};
+use zeta_core::{BatchOp, Db, DbOptions, Error, IndexDef, Origin, ScanRequest, Txn, WriteOp};
 use zeta_proto::{
     self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_HELLO, MSG_PEER,
     MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, ipb, pb,
@@ -491,7 +491,7 @@ struct Driver {
 }
 
 /// Writes proposed together in one log entry.
-type Batch = Vec<(Token, Option<Origin>, WriteOp)>;
+type Batch = Vec<(Token, Option<Origin>, BatchOp)>;
 
 enum Waiter {
     Write(oneshot::Sender<Result<Reply, Error>>),
@@ -646,32 +646,21 @@ impl Driver {
                     let _ = reply.send(Err(Error::DeadlineExceeded));
                     return None;
                 }
-                let (batch, batch_bytes) = &self.batches[range as usize];
-                if batch.len() >= self.cfg.max_batch
-                    || batch_bytes + bytes > self.cfg.max_batch_bytes
-                {
-                    self.flush_batch(range);
-                }
-                let t = self.token(Waiter::Write(reply));
-                let (batch, batch_bytes) = &mut self.batches[range as usize];
-                batch.push((t, origin, op));
-                *batch_bytes += bytes;
+                self.batch(range, origin, BatchOp::Write(op), bytes, reply);
             }
             Input::Txn {
                 range,
                 txn,
                 origin,
+                bytes,
                 deadline,
                 reply,
-                ..
             } => {
                 if deadline <= Instant::now() {
                     let _ = reply.send(Err(Error::DeadlineExceeded));
                     return None;
                 }
-                // Writes queued before it go first.
-                let t = self.token(Waiter::Write(reply));
-                self.propose(range, Proposal::Txn(t, origin, txn));
+                self.batch(range, origin, BatchOp::Txn(txn), bytes, reply);
             }
             Input::CreateKeyspace(range, name, idx, reply) => {
                 let t = self.token(Waiter::Write(reply));
@@ -743,6 +732,26 @@ impl Driver {
         self.store
             .replica_mut(range)
             .expect("requests name ranges the store holds")
+    }
+
+    /// Queue a write or a transaction for the range's next entry, which
+    /// the pass proposes once it has drained its inputs (group commit).
+    fn batch(
+        &mut self,
+        range: u32,
+        origin: Option<Origin>,
+        op: BatchOp,
+        bytes: usize,
+        reply: oneshot::Sender<Result<Reply, Error>>,
+    ) {
+        let (batch, batch_bytes) = &self.batches[range as usize];
+        if batch.len() >= self.cfg.max_batch || batch_bytes + bytes > self.cfg.max_batch_bytes {
+            self.flush_batch(range);
+        }
+        let t = self.token(Waiter::Write(reply));
+        let (batch, batch_bytes) = &mut self.batches[range as usize];
+        batch.push((t, origin, op));
+        *batch_bytes += bytes;
     }
 
     fn flush_batch(&mut self, range: u32) {

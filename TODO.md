@@ -32,14 +32,6 @@ How to use it:
   Make the log record value-addressable (an op table with value offsets)
   in the same format change as T-034, which keeps the second option open.
   On-disk format: gated.
-- T-034 · 2026-12-17 · Put several transactions in one log entry, as
-  plain writes already share one (E-0091). Each W7 transfer is its own
-  Raft entry today; at 256 clients the replica thread spends most of its
-  time in Raft's per-entry work and caps transfers near 40 k/s with CPU
-  to spare elsewhere. Each transaction stays all or nothing and keeps its
-  own outcome (R-TXN-1 asks for one entry per transaction at most, not
-  one transaction per entry). Changes the replicated command format:
-  gated, its own commit.
 - T-035 · 2026-12-17 · Cut the hand-offs around a commit (E-0091): at 64
   clients a W7 transfer spends about 0.8 ms in the server outside Raft
   and the log (tokio task, input queue, replica thread, reply channel,

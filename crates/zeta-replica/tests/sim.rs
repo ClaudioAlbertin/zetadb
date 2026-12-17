@@ -204,10 +204,9 @@ struct Node {
     replica: Option<Replica>,
     /// While down: when it comes back.
     restart_at: u64,
-    /// Client writes waiting to be proposed as one batch.
-    batch: Vec<(Token, Option<Origin>, WriteOp)>,
-    /// Client transactions waiting to be proposed, one entry each.
-    txns: Vec<(Token, Option<Origin>, Txn)>,
+    /// Client writes and transactions waiting to be proposed as one
+    /// entry, in arrival order.
+    batch: Vec<(Token, Option<Origin>, BatchOp)>,
     /// While stalled (its thread blocked, say on a slow fsync): until when.
     /// A stalled node gets no ticks, messages or requests; they wait.
     stalled_until: u64,
@@ -418,7 +417,8 @@ struct Sim {
     /// Every client operation as its client saw it.
     history: Vec<linearize::Op<Req, Seen>>,
     /// Transactions the cluster answered: log index and outcome.
-    txn_acks: Vec<(u64, TxnOutcome)>,
+    /// Acknowledged transactions: the index and position of their entry.
+    txn_acks: Vec<((u64, usize), TxnOutcome)>,
     /// Where each request was proposed: the index and term of its entry,
     /// and its position in a batch.
     proposed: BTreeMap<Token, (u64, u64, usize)>,
@@ -479,7 +479,6 @@ impl Sim {
                     replica: Some(replica),
                     restart_at: 0,
                     batch: Vec::new(),
-                    txns: Vec::new(),
                     stalled_until: 0,
                     missed_ticks: 0,
                     deferred_reads: Vec::new(),
@@ -611,28 +610,18 @@ impl Sim {
             let n = &mut self.nodes[(id - 1) as usize];
             let stalled = n.stalled(now);
             if let Some(r) = n.replica.as_mut()
-                && !(n.batch.is_empty() && n.txns.is_empty())
+                && !n.batch.is_empty()
                 && !stalled
             {
-                if !n.batch.is_empty() {
-                    let tokens: Vec<Token> = n.batch.iter().map(|(t, _, _)| *t).collect();
-                    let before = r.last_entry();
-                    r.propose(Proposal::Write(std::mem::take(&mut n.batch)));
-                    // A refused proposal appends nothing: then the last
-                    // entry is someone else's.
-                    let (index, term) = r.last_entry();
-                    if (index, term) != before {
-                        for (pos, t) in tokens.into_iter().enumerate() {
-                            self.proposed.insert(t, (index, term, pos));
-                        }
-                    }
-                }
-                for (t, origin, txn) in std::mem::take(&mut n.txns) {
-                    let before = r.last_entry();
-                    r.propose(Proposal::Txn(t, origin, txn));
-                    let (index, term) = r.last_entry();
-                    if (index, term) != before {
-                        self.proposed.insert(t, (index, term, 0));
+                let tokens: Vec<Token> = n.batch.iter().map(|(t, _, _)| *t).collect();
+                let before = r.last_entry();
+                r.propose(Proposal::Write(std::mem::take(&mut n.batch)));
+                // A refused proposal appends nothing: then the last
+                // entry is someone else's.
+                let (index, term) = r.last_entry();
+                if (index, term) != before {
+                    for (pos, t) in tokens.into_iter().enumerate() {
+                        self.proposed.insert(t, (index, term, pos));
                     }
                 }
                 self.ready(id);
@@ -672,7 +661,6 @@ impl Sim {
             w.crash(&mut self.rng);
         }
         n.batch.clear();
-        n.txns.clear();
         n.stalled_until = 0;
         n.missed_ticks = 0;
         n.deferred_reads.clear();
@@ -898,7 +886,7 @@ impl Sim {
                         input: Req::Txn(txn),
                         output: Some(Seen::Txn(txn_seen(&Ok(outcome.clone())))),
                     });
-                    self.txn_acks.push((index, outcome));
+                    self.txn_acks.push(((index, pos), outcome));
                     if client.attempts.len() > 1 {
                         self.retried.push(std::mem::take(&mut client.attempts));
                     }
@@ -1231,11 +1219,11 @@ impl Sim {
             match req {
                 Req::Write(op) => {
                     self.tokens.insert(token, (c, n.batch.len()));
-                    n.batch.push((token, origin, op));
+                    n.batch.push((token, origin, BatchOp::Write(op)));
                 }
                 Req::Txn(txn) => {
-                    self.tokens.insert(token, (c, 0));
-                    n.txns.push((token, origin, txn));
+                    self.tokens.insert(token, (c, n.batch.len()));
+                    n.batch.push((token, origin, BatchOp::Txn(txn)));
                 }
                 Req::Read(_) => {
                     self.tokens.insert(token, (c, 0));
@@ -1323,7 +1311,7 @@ fn replay(
     Model,
     BTreeMap<(u64, usize), Result<WriteOutcome, Error>>,
     BTreeMap<Tuple, Vec<(u64, Option<u64>)>>,
-    BTreeMap<u64, Result<TxnOutcome, Error>>,
+    BTreeMap<(u64, usize), Result<TxnOutcome, Error>>,
 ) {
     let mut txn_results = BTreeMap::new();
     let mut model = Model::new();
@@ -1341,7 +1329,26 @@ fn replay(
             ipb::command::Cmd::Write(b) => {
                 for (pos, op) in b.ops.into_iter().enumerate() {
                     let origin = wire::origin_from_pb(op.origin.clone()).unwrap();
-                    let op = wire::log_op_from_pb(op).unwrap();
+                    let op = match wire::batch_op_from_pb(op).unwrap() {
+                        BatchOp::Write(op) => op,
+                        BatchOp::Txn(txn) => {
+                            txn_results.insert((i, pos), model.apply_txn_from(origin, &txn));
+                            for op in &txn.ops {
+                                let (WriteOp::Put { pk, .. }
+                                | WriteOp::Delete { pk, .. }
+                                | WriteOp::Add { pk, .. }) = op
+                                else {
+                                    unreachable!("the simulation only puts, deletes and adds");
+                                };
+                                let v = model.get(KS, pk).unwrap().map(|r| r.version);
+                                let h = history.entry(pk.clone()).or_default();
+                                if h.last().map(|(_, v)| *v) != Some(v) {
+                                    h.push((i, v));
+                                }
+                            }
+                            continue;
+                        }
+                    };
                     let r = model.apply_from(origin, &op);
                     let (WriteOp::Put { pk, .. }
                     | WriteOp::Delete { pk, .. }
@@ -1364,7 +1371,7 @@ fn replay(
             ipb::command::Cmd::Txn(t) => {
                 let txn = wire::txn_from_pb(t).unwrap();
                 let origin = wire::origin_from_pb(cmd.origin).unwrap();
-                txn_results.insert(i, model.apply_txn_from(origin, &txn));
+                txn_results.insert((i, 0), model.apply_txn_from(origin, &txn));
                 for op in &txn.ops {
                     let (WriteOp::Put { pk, .. }
                     | WriteOp::Delete { pk, .. }
@@ -1401,7 +1408,7 @@ fn resolve_unknown(
     sim: &Sim,
     upto: u64,
     results: &BTreeMap<(u64, usize), Result<WriteOutcome, Error>>,
-    txn_results: &BTreeMap<u64, Result<TxnOutcome, Error>>,
+    txn_results: &BTreeMap<(u64, usize), Result<TxnOutcome, Error>>,
 ) -> Vec<linearize::Op<Req, Seen>> {
     let mut out = Vec::with_capacity(sim.history.len());
     for (i, o) in sim.history.iter().enumerate() {
@@ -1424,7 +1431,7 @@ fn resolve_unknown(
             Req::Write(_) => {
                 Seen::Write(results[&(index, pos)].clone().map_err(|e| discriminant(&e)))
             }
-            Req::Txn(_) => Seen::Txn(txn_seen(&txn_results[&index])),
+            Req::Txn(_) => Seen::Txn(txn_seen(&txn_results[&(index, pos)])),
             Req::Read(_) => unreachable!("reads have no unknown outcomes"),
         };
         out.push(linearize::Op {
@@ -1490,12 +1497,12 @@ fn run(seed: u64, ms: u64) -> Stats {
         }
     }
     // Exactly, current versions of failed conditions included (R-TXN-8).
-    for (i, outcome) in &sim.txn_acks {
+    for ((i, pos), outcome) in &sim.txn_acks {
         assert!(
             *i <= upto && *i > 0,
             "{ctx}: transaction acked at index {i} is not in the final log"
         );
-        let want = &txn_results[i];
+        let want = &txn_results[&(*i, *pos)];
         assert!(
             want.as_ref() == Ok(outcome),
             "{ctx}: transaction at {i} acked {outcome:?}, model says {want:?}"
@@ -1696,13 +1703,13 @@ fn isolated_leader_never_serves_stale_reads() {
                     r.propose(Proposal::Write(vec![(
                         u64::MAX,
                         None,
-                        WriteOp::Put {
+                        BatchOp::Write(WriteOp::Put {
                             keyspace: KS.into(),
                             pk: pk.clone(),
                             value: vec![1],
                             keys: None,
                             cond: None,
-                        },
+                        }),
                     )]));
                     sim.ready(new);
                 }

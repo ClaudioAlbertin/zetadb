@@ -2984,3 +2984,42 @@ SplinterDB) would not help these workloads: the data fits in memory, and
 the cost is fsync latency and hand-offs, not lookups or write
 amplification.
 
+## E-0092 · 2026-12-18 · Decision · Transactions share log entries with writes
+
+**Change.** Each transaction used to be its own Raft entry, proposed at
+once, while plain writes waited for the end of the replica thread's pass
+and shared one entry. Now a pass proposes everything it drained for a
+range, writes and transactions in arrival order, as one entry. The
+replicated `WriteOp` gained a `txn` variant; `Command.txn`, the old
+one-transaction entry, is no longer written but is still applied, so
+existing logs stay readable. The database applies an entry in one storage
+commit (`Db::apply_batch_from_at`); each transaction opens a savepoint in
+the write view, and an abort rolls back to it, undoing only its own
+writes and its versions. Approved by the owner as T-034.
+
+**Why.** E-0091 found one entry per transfer under load, and guessed
+Raft's per-entry work capped the replica near 40 k/s. Batching also
+removes a special case: a transaction no longer flushes the writes queued
+before it.
+
+**Result.** No throughput change on the benchmark host: W7 on one node
+ran 24.2 k/s at 64 clients and 35.7 k/s at 256, against 24.6 k and
+37.0 k before (one run each; p99 at 256 went from 14 to 18 ms, within
+run-to-run spread so far). So per-entry work was not the ceiling; E-0093
+looks for it. The change stays for its simplicity and for up to six times
+fewer entries under load.
+
+**Consequences.**
+- A storage error or corruption met by any request in an entry fails the
+  whole entry's commit, as it already did for plain writes; before, it
+  failed only that transaction's entry. Either way the replica stops.
+- `max_batch` (1024) now counts transactions too, of up to 256 parts
+  each, so one apply can hold the writer lock longer than before. Watch
+  the p99 of mixed batches.
+- Older binaries cannot read the new entries, so a cluster cannot run
+  mixed versions across this change. Online upgrades are still open
+  (Q-23).
+- The simulator now proposes its transactions in the shared batch; in
+  the default run about 1,100 entries mixed transactions with other ops,
+  175 of them holding two or three transactions.
+

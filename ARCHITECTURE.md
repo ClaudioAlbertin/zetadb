@@ -125,9 +125,12 @@ remove stale index entries without the client listing them (R-DATA-3).
                          results to the waiting requests
 ```
 
-1. Writes queue in the bounded input queue. The replica thread drains all of
-   them and proposes them as **one log entry** (group commit). Expired writes
-   are dropped before proposing (R-API-3).
+1. Writes and transactions queue in the bounded input queue. The replica
+   thread drains all of them and proposes them, in arrival order, as **one
+   log entry** per range (group commit). Each succeeds or fails on its own;
+   a transaction is all or nothing, undone to a savepoint in the one storage
+   commit that applies the entry (E-0092). Expired requests are dropped
+   before proposing (R-API-3).
 2. Commands are **logical**: the operations themselves, not their effects.
    Every replica applies them deterministically, in log order, and computes
    the same results (versions, condition failures).
