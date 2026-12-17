@@ -4,6 +4,9 @@ pub const MAX_KEY_BYTES: usize = 1024;
 pub const MAX_VALUE_BYTES: usize = 1 << 20;
 pub const MAX_INDEXES_PER_KEYSPACE: usize = 32;
 pub const MAX_KEYS_PER_RECORD: usize = 64;
+/// Counters per record (R-DATA-2) and changes per `add` (R-API-7).
+pub const COUNTERS: usize = 8;
+pub const MAX_ADD_CHANGES: usize = 8;
 pub const MAX_SCAN_LIMIT: u32 = 1000;
 pub const MAX_SCAN_BYTES: usize = 4 << 20;
 pub const MAX_NAME_BYTES: usize = 128;
@@ -26,6 +29,7 @@ pub const LIMIT_NAMES: &[&str] = &[
     "name length",
     "transaction size",
     "snapshot size",
+    "changes per add",
 ];
 
 /// The static name of a limit given as text, so errors that crossed the

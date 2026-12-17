@@ -878,6 +878,7 @@ fn to_record(ks: &KeyspaceDef, pk: Tuple, s: StoredRecord) -> Result<Record> {
         value: s.value,
         version: s.version,
         keys,
+        counters: s.counters,
     })
 }
 
@@ -911,7 +912,8 @@ fn apply(
         WriteOp::Put { pk, cond, .. }
         | WriteOp::AddKeys { pk, cond, .. }
         | WriteOp::RemoveKeys { pk, cond, .. }
-        | WriteOp::Delete { pk, cond, .. } => (pk, cond),
+        | WriteOp::Delete { pk, cond, .. }
+        | WriteOp::Add { pk, cond, .. } => (pk, cond),
     };
     let pk_enc = encode_key(pk)?;
     // Stateless validation.
@@ -924,6 +926,10 @@ fn apply(
         }
         WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => {
             Some(resolve_keys(ks, keys)?)
+        }
+        WriteOp::Add { changes, .. } => {
+            check_changes(changes)?;
+            None
         }
         WriteOp::Delete { .. } => None,
     };
@@ -940,11 +946,32 @@ fn apply(
         return Err(Error::ConditionFailed { current_version });
     }
     let old_keys: KeySet = current.as_ref().map(|r| r.keys.clone()).unwrap_or_default();
-    let (new_keys, value) = match op {
+    let counters = current.as_ref().map(|r| r.counters).unwrap_or_default();
+    let (new_keys, value, counters) = match op {
         WriteOp::Put { value, .. } => (
             request_keys.unwrap_or_else(|| old_keys.clone()),
             value.clone(),
+            counters,
         ),
+        WriteOp::Add { changes, .. } => {
+            let cur = current.ok_or(Error::NotFound)?;
+            let counters = apply_changes(&cur.counters, changes)?;
+            *version += 1;
+            w.insert(
+                &rkey,
+                &StoredRecord {
+                    version: *version,
+                    keys: cur.keys,
+                    value: cur.value,
+                    counters,
+                }
+                .encode(),
+            )?;
+            return Ok(WriteOutcome::Added {
+                version: *version,
+                counters,
+            });
+        }
         WriteOp::AddKeys { .. } | WriteOp::RemoveKeys { .. } => {
             let cur = current.ok_or(Error::NotFound)?;
             let req = request_keys.expect("validated above");
@@ -962,7 +989,7 @@ fn apply(
             if merged.len() > MAX_KEYS_PER_RECORD {
                 return Err(Error::LimitExceeded("keys per record"));
             }
-            (merged, cur.value)
+            (merged, cur.value, counters)
         }
         WriteOp::Delete { .. } => {
             if current.is_none() {
@@ -981,6 +1008,7 @@ fn apply(
             version: *version,
             keys: new_keys,
             value,
+            counters,
         }
         .encode(),
     )?;

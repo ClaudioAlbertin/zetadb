@@ -222,6 +222,8 @@ pub fn record_from_pb(r: pb::Record) -> Result<Record, Error> {
         value: r.value.to_vec(),
         version: r.version,
         keys: keys_from_pb(r.keys)?,
+        // Counters are not on the wire yet.
+        counters: Default::default(),
     })
 }
 
@@ -276,6 +278,8 @@ pub fn write_op_to_pb(op: &WriteOp) -> pb::request::Op {
             pk: Some(tuple_to_pb(pk)),
             cond: cond_to_pb(cond),
         }),
+        // Invariant: no request decodes to an add until the wire carries it.
+        WriteOp::Add { .. } => unreachable!("adds are not on the wire yet"),
     }
 }
 
@@ -512,6 +516,8 @@ pub fn write_outcome_to_pb(o: WriteOutcome) -> pb::WriteResult {
             deleted: true,
             existed,
         },
+        // Invariant: only an add has this outcome, and none reaches here yet.
+        WriteOutcome::Added { .. } => unreachable!("adds are not on the wire yet"),
     }
 }
 
@@ -541,6 +547,8 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::Corruption(_) => (C::Corruption, None),
         Error::NotLeader { .. } => (C::NotLeader, None),
         Error::SessionExpired => (C::SessionExpired, None),
+        // Not on the wire yet: nothing sends an add.
+        Error::OutOfRange { .. } => (C::InvalidArgument, None),
     };
     // The detail carried in each variant travels in `message`.
     let message = match e {

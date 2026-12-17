@@ -103,7 +103,13 @@ pub fn write_op(rng: &mut SimRng) -> WriteOp {
     let keyspace = keyspace(rng);
     let pk = pk(rng);
     let cond = cond(rng);
-    match rng.below(10) {
+    match rng.below(13) {
+        10..=12 => WriteOp::Add {
+            keyspace,
+            pk,
+            changes: changes(rng),
+            cond,
+        },
         0..=3 => WriteOp::Put {
             keyspace,
             pk,
@@ -125,6 +131,40 @@ pub fn write_op(rng: &mut SimRng) -> WriteOp {
         },
         _ => WriteOp::Delete { keyspace, pk, cond },
     }
+}
+
+/// An `add`'s changes (R-API-7): mostly valid, sometimes too many, none,
+/// a counter that does not exist, bounds that cannot hold, or amounts near
+/// the ends of the 64-bit range.
+pub fn changes(rng: &mut SimRng) -> Vec<CounterChange> {
+    let n = if rng.chance(1, 20) {
+        rng.below(12)
+    } else {
+        rng.range(1, 4) as usize
+    };
+    (0..n)
+        .map(|_| {
+            // Mostly three counters, so changes collide; now and then any
+            // of the eight, or one that does not exist.
+            let counter = match rng.below(30) {
+                0 => 8,
+                1..=4 => rng.below(8) as u32,
+                _ => rng.below(3) as u32,
+            };
+            let delta = match rng.below(20) {
+                0 => i64::MAX - rng.below(3) as i64,
+                1 => i64::MIN + rng.below(3) as i64,
+                _ => rng.range(0, 21) as i64 - 10,
+            };
+            let bound = |rng: &mut SimRng| rng.chance(1, 3).then(|| rng.range(0, 31) as i64 - 15);
+            CounterChange {
+                counter,
+                delta,
+                min: bound(rng),
+                max: bound(rng),
+            }
+        })
+        .collect()
 }
 
 pub fn bound(rng: &mut SimRng) -> Bound<Tuple> {

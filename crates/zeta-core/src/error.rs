@@ -39,6 +39,12 @@ pub enum Error {
     /// The request's client session is unknown or was evicted, so it was
     /// not executed; register a new session (R-API-6).
     SessionExpired,
+    /// A change of an `add` would leave its bounds (R-API-7). Names the
+    /// first such change and the counter's value before it.
+    OutOfRange {
+        change: u32,
+        value: i64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -61,6 +67,9 @@ impl fmt::Display for Error {
             Error::Corruption(m) => write!(f, "corruption: {m}"),
             Error::NotLeader { leader } => write!(f, "not the leader (leader: {leader:?})"),
             Error::SessionExpired => write!(f, "session expired"),
+            Error::OutOfRange { change, value } => {
+                write!(f, "change {change} out of range: the counter is {value}")
+            }
         }
     }
 }

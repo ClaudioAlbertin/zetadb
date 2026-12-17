@@ -11,7 +11,7 @@ use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 
-// spec: R-VER-1, R-API-1, R-API-2, R-DATA-2..10, R-DATA-6, R-TXN-1, R-TXN-4, R-TXN-8
+// spec: R-VER-1, R-API-1, R-API-2, R-API-7, R-DATA-2..10, R-DATA-6, R-TXN-1, R-TXN-4, R-TXN-8
 #[test]
 fn engine_matches_model() {
     for seed in seeds(200) {

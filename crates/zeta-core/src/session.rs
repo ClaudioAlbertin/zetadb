@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{Error, Result};
 use crate::limits::limit_name;
 use crate::tuple::{Component, Tuple};
-use crate::types::{Origin, TxnOutcome, TxnPart, WriteOutcome};
+use crate::types::{Counters, Origin, TxnOutcome, TxnPart, WriteOutcome};
 
 /// A reply kept for a retry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,6 +211,11 @@ fn outcome(c: &mut Vec<Component>, o: &WriteOutcome) {
             c.push(Component::U64(1));
             c.push(Component::Bool(*existed));
         }
+        WriteOutcome::Added { version, counters } => {
+            c.push(Component::U64(2));
+            c.push(Component::U64(*version));
+            c.extend(counters.iter().map(|&v| Component::I64(v)));
+        }
     }
 }
 
@@ -245,6 +250,11 @@ fn error(c: &mut Vec<Component>, e: &Error) {
             );
         }
         Error::SessionExpired => c.push(Component::U64(15)),
+        Error::OutOfRange { change, value } => {
+            c.push(Component::U64(16));
+            c.push(Component::U64(*change as u64));
+            c.push(Component::I64(*value));
+        }
     }
 }
 
@@ -283,8 +293,23 @@ impl Reader {
                 Some(Component::Bool(existed)) => WriteOutcome::Deleted { existed },
                 _ => return Err(bad()),
             },
+            2 => {
+                let version = self.u64()?;
+                let mut counters = Counters::default();
+                for c in &mut counters {
+                    *c = self.i64()?;
+                }
+                WriteOutcome::Added { version, counters }
+            }
             _ => return Err(bad()),
         })
+    }
+
+    fn i64(&mut self) -> Result<i64> {
+        match self.0.next() {
+            Some(Component::I64(v)) => Ok(v),
+            _ => Err(bad()),
+        }
     }
 
     fn error(&mut self) -> Result<Error> {
@@ -318,6 +343,10 @@ impl Reader {
                 },
             },
             15 => Error::SessionExpired,
+            16 => Error::OutOfRange {
+                change: u32::try_from(self.u64()?).map_err(|_| bad())?,
+                value: self.i64()?,
+            },
             _ => return Err(bad()),
         })
     }
@@ -354,9 +383,17 @@ mod tests {
                 leader: Some("n1:7400".into()),
             },
             Error::SessionExpired,
+            Error::OutOfRange {
+                change: 7,
+                value: i64::MIN,
+            },
         ];
         let mut replies = vec![
             Remembered::Write(Ok(WriteOutcome::Written { version: 3 })),
+            Remembered::Write(Ok(WriteOutcome::Added {
+                version: 4,
+                counters: [i64::MIN, -1, 0, 1, 2, 3, 4, i64::MAX],
+            })),
             Remembered::Write(Ok(WriteOutcome::Deleted { existed: true })),
             Remembered::Txn(Ok(TxnOutcome::Committed(vec![
                 WriteOutcome::Written { version: 1 },

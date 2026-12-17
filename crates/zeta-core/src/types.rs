@@ -139,6 +139,104 @@ pub enum WriteOp {
         pk: Tuple,
         cond: Option<Condition>,
     },
+    /// Add to an existing record's counters, within bounds (R-API-7).
+    Add {
+        keyspace: String,
+        pk: Tuple,
+        changes: Vec<CounterChange>,
+        cond: Option<Condition>,
+    },
+}
+
+/// A record's counters (R-DATA-2).
+pub type Counters = [i64; crate::limits::COUNTERS];
+
+/// One change of an `add` (R-API-7): `delta` added to counter `counter`,
+/// whose new value must lie in `[min, max]`; a missing bound is the end of
+/// the 64-bit range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CounterChange {
+    pub counter: u32,
+    pub delta: i64,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+}
+
+impl CounterChange {
+    /// Add `delta` to `counter`, with no bounds but the 64-bit range.
+    pub fn new(counter: u32, delta: i64) -> CounterChange {
+        CounterChange {
+            counter,
+            delta,
+            min: None,
+            max: None,
+        }
+    }
+
+    pub fn min(self, min: i64) -> CounterChange {
+        CounterChange {
+            min: Some(min),
+            ..self
+        }
+    }
+
+    pub fn max(self, max: i64) -> CounterChange {
+        CounterChange {
+            max: Some(max),
+            ..self
+        }
+    }
+}
+
+/// Check an `add`'s changes without the record: how many, which counters,
+/// and bounds that can hold.
+pub fn check_changes(changes: &[CounterChange]) -> crate::error::Result<()> {
+    use crate::error::Error;
+    if changes.is_empty() {
+        return Err(Error::InvalidArgument("an add without changes".into()));
+    }
+    if changes.len() > crate::limits::MAX_ADD_CHANGES {
+        return Err(Error::LimitExceeded("changes per add"));
+    }
+    for c in changes {
+        if c.counter as usize >= crate::limits::COUNTERS {
+            return Err(Error::InvalidArgument(format!(
+                "no counter {}: counters are numbered 0 to {}",
+                c.counter,
+                crate::limits::COUNTERS - 1
+            )));
+        }
+        if c.min.unwrap_or(i64::MIN) > c.max.unwrap_or(i64::MAX) {
+            return Err(Error::InvalidArgument(
+                "a change's minimum exceeds its maximum".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Apply an `add`'s checked changes to `counters` (R-API-7), all or none.
+pub fn apply_changes(
+    counters: &Counters,
+    changes: &[CounterChange],
+) -> crate::error::Result<Counters> {
+    let mut out = *counters;
+    for (i, c) in changes.iter().enumerate() {
+        let slot = &mut out[c.counter as usize];
+        let value = *slot;
+        match value.checked_add(c.delta) {
+            Some(v) if v >= c.min.unwrap_or(i64::MIN) && v <= c.max.unwrap_or(i64::MAX) => {
+                *slot = v
+            }
+            _ => {
+                return Err(crate::error::Error::OutOfRange {
+                    change: i as u32,
+                    value,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl WriteOp {
@@ -147,7 +245,8 @@ impl WriteOp {
             WriteOp::Put { keyspace, .. }
             | WriteOp::AddKeys { keyspace, .. }
             | WriteOp::RemoveKeys { keyspace, .. }
-            | WriteOp::Delete { keyspace, .. } => keyspace,
+            | WriteOp::Delete { keyspace, .. }
+            | WriteOp::Add { keyspace, .. } => keyspace,
         }
     }
 }
@@ -158,6 +257,8 @@ pub enum WriteOutcome {
     Written { version: u64 },
     /// A delete completed; `existed` says whether there was a record.
     Deleted { existed: bool },
+    /// An `add` completed: the record's new version and counters.
+    Added { version: u64, counters: Counters },
 }
 
 /// A record as returned by reads. `keys` is sorted by (index name, key) and
@@ -168,6 +269,7 @@ pub struct Record {
     pub value: Vec<u8>,
     pub version: u64,
     pub keys: Vec<IndexKey>,
+    pub counters: Counters,
 }
 
 /// An ordered range over the primary key or a secondary index (R-DATA-6).

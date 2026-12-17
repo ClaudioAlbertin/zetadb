@@ -592,7 +592,7 @@ impl Client {
         };
         match self.write(&op).await? {
             WriteOutcome::Written { version } => Ok(version),
-            WriteOutcome::Deleted { .. } => Err(unavailable("unexpected response type")),
+            _ => Err(unavailable("unexpected response type")),
         }
     }
 
