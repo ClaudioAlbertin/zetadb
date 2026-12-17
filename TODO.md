@@ -93,8 +93,8 @@ How to use it:
   `research/lsm-research-2015-2026.md`). First measure the real bytes per
   run, and settle how much data a node is meant to hold (the spec does not
   say), since that decides when this matters. Not urgent.
-- T-033 · 2026-12-17 · Forwarding (E-0087): test a session write retried
-  through forwarding (applied once) and a forward to a node that lost
+- T-033 · 2026-12-17 · Forwarding (E-0087; a session write retried
+  through forwarding is tested): test a forward to a node that lost
   leadership; remember failed connects to a peer for a moment, so
   requests to an unreachable leader fail fast instead of each trying to
   connect. Forwarding runs on tokio sockets, outside the simulator.
@@ -110,8 +110,8 @@ How to use it:
   it rare in practice (R-HA-4).
 - T-031 · 2026-12-17 · Ranges in the server (E-0084; nodes check each
   other's range count since E-0088, and failover and graceful stops
-  with several ranges are tested). Test session expiry in one range
-  while another works, and unit-test the client's per-range state.
+  with several ranges are tested, as is a session evicted in one range).
+  Unit-test the client's per-range state.
 - T-030 · 2026-12-17 · Simulate crashes inside a pass (between a range
   install and its log reset) and uneven load across ranges (E-0082).
   Compactions no longer sync the log (E-0086).

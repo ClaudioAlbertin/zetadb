@@ -1371,3 +1371,135 @@ async fn ranges_survive_losing_their_leaders() {
         }
     }
 }
+
+/// A session write retried through other nodes, each forwarding it to the
+/// range's leader, is applied once: the retry gets the first answer.
+// spec: R-WIRE-2, R-API-6, R-PART-5
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_retry_is_applied_once() {
+    use zeta_proto::{self as wire, pb};
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        let cfg = Config {
+            ranges: 4,
+            ..node_config(id, &peers, &data)
+        };
+        nodes.insert(id, Server::start(cfg).await.unwrap());
+    }
+    range_leaders(&nodes, 4).await;
+    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
+    let ks = three_keyspaces_in_three_ranges(4).swap_remove(1);
+    let range = zeta_core::layout::keyspace_range(&ks, 4);
+    let create = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
+        name: ks.clone(),
+        indexes: vec![],
+    });
+    let r = raw_call_retrying(addr(1), None, create).await;
+    assert!(
+        matches!(r.result, Some(pb::response::Result::Ok(_))),
+        "{r:?}"
+    );
+    let session = 0x5eed_u128;
+    let register = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
+        range,
+        session: wire::session_to_pb(session),
+    });
+    let r = raw_call_retrying(addr(2), None, register).await;
+    assert!(
+        matches!(r.result, Some(pb::response::Result::Ok(_))),
+        "{r:?}"
+    );
+    let put = |v: u8| {
+        wire::write_op_to_pb(&WriteOp::Put {
+            keyspace: ks.clone(),
+            pk: tuple![1u64],
+            value: vec![v],
+            keys: None,
+            cond: None,
+        })
+    };
+    let o = Some(Origin { session, seq: 7 });
+    // Sent through every node in turn: whichever leads, the others forward.
+    let first = raw_call_retrying(addr(1), o, put(1)).await;
+    assert!(
+        matches!(first.result, Some(pb::response::Result::Write(_))),
+        "{first:?}"
+    );
+    for id in [2, 3] {
+        let retry = raw_call_retrying(addr(id), o, put(id as u8)).await;
+        assert_eq!(
+            first, retry,
+            "the retry through node {id} gets the first answer"
+        );
+    }
+    let get = pb::request::Op::Get(pb::GetRequest {
+        keyspace: ks.clone(),
+        pk: Some(wire::tuple_to_pb(&tuple![1u64])),
+    });
+    let r = raw_call_retrying(addr(3), None, get).await;
+    let Some(pb::response::Result::Get(g)) = r.result else {
+        panic!("{r:?}");
+    };
+    assert_eq!(g.record.map(|r| r.value.to_vec()), Some(vec![1]));
+}
+
+/// Sessions are per range: evicting a client's session in one range
+/// leaves its others alone, and the client registers again only where it
+/// must; its writes everywhere go through.
+// spec: R-API-6, R-PART-5
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_evicted_in_one_range_leaves_the_others() {
+    use zeta_proto::{self as wire, pb};
+    let server = Server::start(Config {
+        ranges: 4,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let names = three_keyspaces_in_three_ranges(4);
+    let (a, b) = (&names[0], &names[1]);
+    for ks in [a, b] {
+        c.create_keyspace(ks, &[]).await.unwrap();
+        c.put(ks, tuple![0u64], [0]).await.unwrap();
+    }
+    // Fill range a's session table with others, evicting the client's.
+    let range = zeta_core::layout::keyspace_range(a, 4);
+    let mut tasks = Vec::new();
+    let per = zeta_core::limits::MAX_SESSIONS as u128 / 64;
+    for t in 0..64u128 {
+        let addr = server.addr;
+        tasks.push(tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            for i in 0..per {
+                let op = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
+                    range,
+                    session: wire::session_to_pb((1 << 100) + t * per + i),
+                });
+                let r = raw_call_on(&mut s, None, op).await;
+                assert!(
+                    matches!(r.result, Some(pb::response::Result::Ok(_))),
+                    "{r:?}"
+                );
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    for i in 1..20u64 {
+        for ks in [a, b] {
+            c.put(ks, tuple![i], [i as u8]).await.unwrap();
+        }
+    }
+    for ks in [a, b] {
+        for i in 0..20u64 {
+            let v = c.get(ks, &tuple![i]).await.unwrap().unwrap().value;
+            assert_eq!(v, [i as u8], "{ks} record {i}");
+        }
+    }
+}
