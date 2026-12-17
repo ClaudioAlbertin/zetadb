@@ -885,7 +885,9 @@ fn replay(
                 let idx: Vec<_> = c.indexes.into_iter().map(wire::index_def_from_pb).collect();
                 let _ = model.create_keyspace(&c.name, &idx);
             }
-            ipb::command::Cmd::CreateIndex(_) => unreachable!("not used here"),
+            ipb::command::Cmd::CreateIndex(_) | ipb::command::Cmd::Txn(_) => {
+                unreachable!("not used here")
+            }
         }
     }
     (model, results, history, tags)

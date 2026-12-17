@@ -101,6 +101,37 @@ message DeleteRequest {
   Condition cond = 3;
 }
 
+// A non-interactive transaction (R-TXN-1): if every condition holds, the
+// operations are applied in order, all or nothing.
+message TxnRequest {
+  repeated TxnCondition conditions = 1;
+  repeated TxnOp ops = 2;
+}
+
+// A condition on any record, by primary key or by a unique index key.
+message TxnCondition {
+  string keyspace = 1;
+  oneof target {
+    Tuple pk = 2;
+    UniqueKey unique = 3;
+  }
+  Condition cond = 4;
+}
+
+message UniqueKey {
+  string index = 1;
+  Tuple key = 2;
+}
+
+message TxnOp {
+  oneof op {
+    PutRequest put = 1;
+    AddKeysRequest add_keys = 2;
+    RemoveKeysRequest remove_keys = 3;
+    DeleteRequest delete = 4;
+  }
+}
+
 message GetRequest {
   string keyspace = 1;
   Tuple pk = 2;
@@ -135,6 +166,7 @@ message Request {
     GetRequest get = 16;
     GetByRequest get_by = 17;
     ScanRequest scan = 18;
+    TxnRequest txn = 19;
   }
 }
 
@@ -149,6 +181,23 @@ message WriteResult {
   uint64 version = 1;  // the new version; 0 for deletes
   bool deleted = 2;    // true for deletes
   bool existed = 3;    // deletes only: whether a record existed
+}
+
+// Which part of a transaction failed: a condition or an operation, by its
+// position, and why.
+message TxnFailure {
+  bool is_condition = 1;
+  uint32 index = 2;
+  Error error = 3;
+}
+
+// A committed transaction carries each operation's result in order; an
+// aborted one every failed condition, or else the first failed operation
+// (R-TXN-4). Nothing of an aborted transaction was applied.
+message TxnResponse {
+  bool committed = 1;
+  repeated WriteResult results = 2;
+  repeated TxnFailure failed = 3;
 }
 
 message GetResponse {
@@ -200,5 +249,6 @@ message Response {
     WriteResult write = 3;
     GetResponse get = 4;
     ScanResponse scan = 5;
+    TxnResponse txn = 6;
   }
 }

@@ -788,6 +788,11 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
         .ok_or_else(|| Error::InvalidArgument("request without an operation".into()))?;
     let (tx, rx) = oneshot::channel();
     match op {
+        Op::Txn(_) => {
+            return Err(Error::InvalidArgument(
+                "transactions are not supported yet".into(),
+            ));
+        }
         Op::Get(g) => {
             let pk = wire::tuple_from_pb(g.pk)?;
             read_permit(ctx, deadline).await?;

@@ -7,7 +7,8 @@ use std::ops::Bound;
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
 use zeta_core::{
-    Component, Condition, Error, IndexDef, IndexKey, Record, ScanItem, Tuple, WriteOp, WriteOutcome,
+    Component, Condition, Error, IndexDef, IndexKey, Record, ScanItem, Target, Tuple, Txn,
+    TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
 };
 
 mod generated {
@@ -340,6 +341,132 @@ pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
     })
 }
 
+pub fn txn_to_pb(t: &Txn) -> pb::TxnRequest {
+    use pb::request::Op;
+    use pb::txn_op::Op as T;
+    pb::TxnRequest {
+        conditions: t
+            .conditions
+            .iter()
+            .map(|c| pb::TxnCondition {
+                keyspace: c.keyspace.clone(),
+                target: Some(match &c.target {
+                    Target::Pk(pk) => pb::txn_condition::Target::Pk(tuple_to_pb(pk)),
+                    Target::Unique { index, key } => {
+                        pb::txn_condition::Target::Unique(pb::UniqueKey {
+                            index: index.clone(),
+                            key: Some(tuple_to_pb(key)),
+                        })
+                    }
+                }),
+                cond: cond_to_pb(&Some(c.cond.clone())),
+            })
+            .collect(),
+        ops: t
+            .ops
+            .iter()
+            .map(|op| pb::TxnOp {
+                op: Some(match write_op_to_pb(op) {
+                    Op::Put(p) => T::Put(p),
+                    Op::AddKeys(a) => T::AddKeys(a),
+                    Op::RemoveKeys(r) => T::RemoveKeys(r),
+                    Op::Delete(d) => T::Delete(d),
+                    _ => unreachable!("write_op_to_pb returns write operations only"),
+                }),
+            })
+            .collect(),
+    }
+}
+
+pub fn txn_from_pb(t: pb::TxnRequest) -> Result<Txn, Error> {
+    use pb::request::Op;
+    use pb::txn_op::Op as T;
+    let conditions = t
+        .conditions
+        .into_iter()
+        .map(|c| {
+            Ok(TxnCondition {
+                keyspace: c.keyspace,
+                target: match c.target.ok_or_else(|| bad("condition without a target"))? {
+                    pb::txn_condition::Target::Pk(pk) => Target::Pk(tuple_from_pb(Some(pk))?),
+                    pb::txn_condition::Target::Unique(u) => Target::Unique {
+                        index: u.index,
+                        key: tuple_from_pb(u.key)?,
+                    },
+                },
+                cond: cond_from_pb(c.cond)?.ok_or_else(|| bad("condition without a check"))?,
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+    let ops = t
+        .ops
+        .into_iter()
+        .map(|o| {
+            write_op_from_pb(match o.op.ok_or_else(|| bad("empty transaction op"))? {
+                T::Put(p) => Op::Put(p),
+                T::AddKeys(a) => Op::AddKeys(a),
+                T::RemoveKeys(r) => Op::RemoveKeys(r),
+                T::Delete(d) => Op::Delete(d),
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+    Ok(Txn { conditions, ops })
+}
+
+pub fn txn_outcome_to_pb(o: TxnOutcome) -> pb::TxnResponse {
+    match o {
+        TxnOutcome::Committed(results) => pb::TxnResponse {
+            committed: true,
+            results: results.into_iter().map(write_outcome_to_pb).collect(),
+            failed: Vec::new(),
+        },
+        TxnOutcome::Aborted(failed) => pb::TxnResponse {
+            committed: false,
+            results: Vec::new(),
+            failed: failed
+                .iter()
+                .map(|(part, e)| {
+                    let (is_condition, index) = match part {
+                        TxnPart::Condition(i) => (true, *i),
+                        TxnPart::Op(i) => (false, *i),
+                    };
+                    pb::TxnFailure {
+                        is_condition,
+                        index: index as u32,
+                        error: Some(error_to_pb(e)),
+                    }
+                })
+                .collect(),
+        },
+    }
+}
+
+pub fn txn_outcome_from_pb(r: pb::TxnResponse) -> TxnOutcome {
+    if r.committed {
+        TxnOutcome::Committed(r.results.into_iter().map(write_outcome_from_pb).collect())
+    } else {
+        TxnOutcome::Aborted(
+            r.failed
+                .into_iter()
+                .map(|f| {
+                    let i = f.index as usize;
+                    let part = if f.is_condition {
+                        TxnPart::Condition(i)
+                    } else {
+                        TxnPart::Op(i)
+                    };
+                    (
+                        part,
+                        f.error.map(error_from_pb).unwrap_or(Error::Unavailable(
+                            "transaction failure without an error".into(),
+                        )),
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
 pub fn write_outcome_to_pb(o: WriteOutcome) -> pb::WriteResult {
     match o {
         WriteOutcome::Written { version } => pb::WriteResult {
@@ -410,6 +537,7 @@ fn limit_name(s: &str) -> &'static str {
         "keys per record",
         "scan limit",
         "name length",
+        "transaction size",
     ] {
         if s == known {
             return known;
@@ -463,6 +591,88 @@ mod tests {
             Component::Timestamp(-1),
         ]);
         assert_eq!(tuple_from_pb(Some(tuple_to_pb(&t))).unwrap(), t);
+    }
+
+    // spec: R-TXN-1, R-TXN-8
+    #[test]
+    fn txn_roundtrip() {
+        let txn = Txn {
+            conditions: vec![
+                TxnCondition {
+                    keyspace: "a".into(),
+                    target: Target::Pk(tuple![1u64]),
+                    cond: Condition::VersionIs(7),
+                },
+                TxnCondition {
+                    keyspace: "a".into(),
+                    target: Target::Unique {
+                        index: "u".into(),
+                        key: tuple!["x"],
+                    },
+                    cond: Condition::NotExists,
+                },
+            ],
+            ops: vec![
+                WriteOp::Put {
+                    keyspace: "a".into(),
+                    pk: tuple![1u64],
+                    value: vec![1, 2],
+                    keys: Some(vec![IndexKey::new("u", tuple!["y"])]),
+                    cond: Some(Condition::Exists),
+                },
+                WriteOp::Put {
+                    keyspace: "a".into(),
+                    pk: tuple![2u64],
+                    value: vec![],
+                    keys: None,
+                    cond: None,
+                },
+                WriteOp::AddKeys {
+                    keyspace: "a".into(),
+                    pk: tuple![1u64],
+                    keys: vec![IndexKey::new("t", tuple![3u64])],
+                    cond: None,
+                },
+                WriteOp::RemoveKeys {
+                    keyspace: "a".into(),
+                    pk: tuple![1u64],
+                    keys: vec![IndexKey::new("t", tuple![3u64])],
+                    cond: Some(Condition::VersionIs(9)),
+                },
+                WriteOp::Delete {
+                    keyspace: "a".into(),
+                    pk: tuple![2u64],
+                    cond: None,
+                },
+            ],
+        };
+        assert_eq!(txn_from_pb(txn_to_pb(&txn)).unwrap(), txn);
+        for o in [
+            TxnOutcome::Committed(vec![
+                WriteOutcome::Written { version: 3 },
+                WriteOutcome::Deleted { existed: false },
+            ]),
+            TxnOutcome::Aborted(vec![
+                (
+                    TxnPart::Condition(0),
+                    Error::ConditionFailed {
+                        current_version: Some(4),
+                    },
+                ),
+                (
+                    TxnPart::Condition(1),
+                    Error::ConditionFailed {
+                        current_version: None,
+                    },
+                ),
+            ]),
+            TxnOutcome::Aborted(vec![(
+                TxnPart::Op(2),
+                Error::UniqueViolation { index: "u".into() },
+            )]),
+        ] {
+            assert_eq!(txn_outcome_from_pb(txn_outcome_to_pb(o.clone())), o);
+        }
     }
 
     #[test]

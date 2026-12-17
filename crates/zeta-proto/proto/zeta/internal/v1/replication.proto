@@ -13,6 +13,8 @@ message Command {
     WriteBatch write = 1;
     zeta.v1.CreateKeyspaceRequest create_keyspace = 2;
     zeta.v1.CreateIndexRequest create_index = 3;
+    // A transaction, applied all or nothing (R-TXN-1).
+    zeta.v1.TxnRequest txn = 4;
   }
 }
 

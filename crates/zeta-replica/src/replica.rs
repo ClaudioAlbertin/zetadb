@@ -828,6 +828,10 @@ impl Replica {
                 }
                 Applied::Admin(r)
             }
+            // Nothing proposes transactions yet.
+            Some(ipb::command::Cmd::Txn(_)) => {
+                return Err(bad(format!("transaction at {index}: not supported yet")));
+            }
             None => return Err(bad(format!("empty command at {index}"))),
         })
     }
