@@ -97,6 +97,13 @@ How to use it:
   `research/lsm-research-2015-2026.md`). First measure the real bytes per
   run, and settle how much data a node is meant to hold (the spec does not
   say), since that decides when this matters. Not urgent.
+- T-028 · 2026-12-17 · Disk retention of the shared log (E-0078). A
+  segment lives while any group still needs an entry in it, and a group
+  with little traffic compacts only every 64 MiB applied, so one quiet
+  group can keep every segment alive. Before M2 runs many groups: force
+  a checkpoint and compaction of the groups pinning the oldest segments
+  once the log's files pass a size, or rewrite their live records into
+  the current segment, as TiKV's Raft Engine does.
 - T-027 · 2026-12-17 · Measure a large snapshot (E-0077): how long a
   follower takes to catch up from 10 GiB, what serving it does to the
   leader's write latency (a latency gate with a snapshot in progress,

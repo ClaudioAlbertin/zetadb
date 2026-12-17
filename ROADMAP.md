@@ -174,7 +174,9 @@ Still to do:
 ## Stage 3 — Multiple ranges, timestamps and transactions
 
 - **Ranges.** Ranges and the partition map (a meta range). Automatic splits
-  by size and by load (R-PART-1..2).
+  by size and by load (R-PART-1..2). The plan is in
+  `research/proposal-multi-raft.md`, steps M1 to M6. M1, one log shared by
+  every group on a node, is done (E-0078).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Timestamps.** HLC timestamps and MVCC in storage (R-TXN-7, R-STOR-4).
 - **Transactions.**

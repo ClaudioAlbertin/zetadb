@@ -2284,3 +2284,80 @@ as configuration (R-K8S-4), like the `db` options beside it.
   disk. While a follower receives a snapshot, it holds both the old state
   and the new one.
 - Shipping runs (T-026).
+
+## E-0078 · 2026-12-17 · Decision · One log shared by every Raft group
+
+**Context.** The spec asks for many ranges per node, each its own Raft
+group, sharing one write-ahead log so that one fsync covers every group
+(R-STOR-5, R-REPL-2). The log held exactly one group.
+`research/proposal-multi-raft.md` plans the way there in six steps; this
+is the first, M1.
+
+**Decision.** The log becomes a store shared by groups. Every record
+carries a group id after its kind byte (the kinds are the old ones plus
+10). Each group has its own hard state, compaction point and entries in
+memory, and reads and appends through a `RaftLog` handle, which is what
+raft-rs sees as its storage. A flush writes every group's pending
+records in one job, so a single fsync makes all of them durable: group
+commit across groups, as TiKV's raftstore does (research/tikv.md §1.1).
+Every new segment restates every group's hard state, compaction point
+and last index (a new STATE record). So a closed segment is needed only
+for entries above some group's compaction point, and it is deleted once
+it holds none, in any order. A snapshot reset of one group drops that
+group from older segments, after the reset record is durable.
+
+Why a group id in each record, not a segment per group: a segment per
+group would mean a file and an fsync per group, which R-STOR-5 rules out.
+Why entries stay in memory per group, as before: it keeps reads by
+raft-rs free of I/O. The memory bound per group is still the compaction
+policy; with thousands of groups, M6 will need a cap per node.
+
+**Format.** Records without a group id, written before this change, are
+read as group 1, so existing logs open unchanged. The log writes only
+the new kinds, plus STATE: compaction point, its term and the last index.
+Replay drops the group's entries outside them.
+
+Why STATE: a fresh-agent review found that a restated compaction point
+was not enough. A follower's truncated tail, or one group's entries
+replaced by a snapshot reset, came back on recovery whenever the segment
+holding the truncation or the reset had been deleted while an older one
+with the stale entries survived. The truncation case was already
+possible in the single-group log: compacting a follower up to its last
+index deleted the newer segment first. The reset case was new with
+groups, as another group can keep the older segment alive. Restating the
+last index makes deleting segments in any order safe. The log still has no format version of its own (R-STOR-2,
+ROADMAP).
+
+**Evidence.**
+- New tests: two groups appending, rotating and compacting in the same
+  segments each recover their own entries and hard state. Compacting one
+  group keeps the segments the other still needs. A snapshot reset of one
+  leaves the other alone.
+- A hand-written segment in the old format reads as group 1.
+- 300 seeds of random crashes (torn writes, failed syncs) with two
+  groups interleaved: both recover the same moment of the history, at
+  or after the last completed sync.
+- A deletion rule that looks at only one group per segment fails two of
+  these tests at once.
+- The crash test now also compacts up to the last index and applies
+  snapshot resets below existing entries. With replay ignoring the
+  restated last index, it fails, and so do two regression tests built
+  from the review's cases.
+- A restatement larger than a segment no longer rotates forever.
+- The simulator and all other tests run unchanged on group 1.
+- W7 on three nodes, back to back: 14.2 k transfers/s before, then
+  13.5 k and 14.9 k with the shared log. That is within this machine's
+  run-to-run spread; the lock a group takes on every storage call does
+  not show.
+
+**Open.**
+- Only one group runs yet: M2 puts several on a node.
+- Disk retention with many groups (T-028): a group with little traffic
+  compacts rarely and keeps old segments alive for every group.
+- After a restart, a segment holding a reset or truncated tail is kept
+  until that group's compaction passes the stale entries. This wastes
+  disk; nothing is lost.
+- Compaction, resets and rotation wait for an fsync while holding the
+  store's lock: fine on one replica thread, a stall once groups run on
+  several.
+

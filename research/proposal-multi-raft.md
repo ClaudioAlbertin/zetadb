@@ -87,6 +87,16 @@ are refused (cross-range transactions are M5). The simulator runs
 several ranges. This step proves the shared-storage design before any
 of the moving parts.
 
+M2 splits only at keyspace boundaries, so a range holds whole keyspaces
+with all their indexes. Indexes are global (R-PART-1): with a split
+inside a keyspace, a record and its index entries can land in different
+ranges, and an ordinary write to an indexed keyspace would then need a
+cross-range transaction. Splits inside a keyspace wait for M5, or apply
+earlier only to keyspaces without secondary indexes. Leaders of
+different ranges sit on different nodes (R-PART-3), so even this step
+should let write throughput grow with the number of nodes, which W6
+measures.
+
 **M3. The partition map and routing.** A meta range holds the range
 descriptors. Clients cache it and route by key (R-WIRE-2). A wrong guess
 returns the right range's descriptor. Any node forwards a request it

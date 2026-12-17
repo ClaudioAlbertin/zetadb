@@ -132,7 +132,12 @@ remove stale index entries without the client listing them (R-DATA-3).
    ahead of the log. The server's writer is a thread with a bounded queue;
    tests use an inline writer; the simulator completes writes at random
    moments and loses queued ones in crashes.
-5. The Raft log is the only fsynced WAL (E-0034). Every 64 MiB of applied
+5. The Raft log is the only fsynced WAL (E-0034). It is one store per
+   node shared by Raft groups (`LogStore`, E-0078): records carry a group
+   id, each group reads and appends through its own `RaftLog` handle, one
+   flush makes every group's appends durable, and a segment is deleted
+   once no group needs an entry in it. Today a node runs one group.
+   Every 64 MiB of applied
    log, a **checkpoint** makes the state durable, and the log is compacted
    up to the newest durable index (on the leader, also no further than what
    followers still need, unless the log exceeds 1 GiB). A checkpoint only
