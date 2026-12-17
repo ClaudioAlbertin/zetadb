@@ -11,6 +11,10 @@
 //! (100 records per tenant) and a unique external id. Workloads:
 //! W1 point read, W2 insert with 2 secondary keys, W3 value update,
 //! W4 100-record index range scan, W5 mixed (70% W1, 20% W3, 5% W2, 5% W4).
+//! W6 ledger transfer (Zeta and Postgres only): move a random amount
+//! between two of `records` accounts and record the transfer, all or
+//! nothing, never overdrawing; afterwards the money in all accounts must
+//! add up to what it started as.
 //!
 //! Note: a closed loop understates tail latency under overload (coordinated
 //! omission). Good enough to compare two systems under the same driver.
@@ -22,10 +26,21 @@ use std::time::{Duration, Instant};
 use hdrhistogram::Histogram;
 use zeta_client::Client;
 use zeta_core::rng::SimRng;
-use zeta_core::{Condition, IndexDef, IndexKey, ScanRequest, WriteOp, tuple};
+use zeta_core::{
+    Condition, IndexDef, IndexKey, ScanRequest, Target, Txn, TxnCondition, TxnOutcome, WriteOp,
+    tuple,
+};
 
 const PER_TENANT: u64 = 100;
 const KS: &str = "bench";
+/// W6: account id → balance (8 bytes, big-endian); transfer id → debit
+/// account, credit account and amount.
+const ACCOUNTS: &str = "accounts";
+const TRANSFERS: &str = "transfers";
+const OPENING_BALANCE: u64 = 1_000_000;
+/// W6 retries a transfer whose accounts changed between reading and
+/// committing (Zeta only; Postgres locks the rows instead).
+const MAX_ATTEMPTS: u32 = 50;
 
 #[derive(Clone)]
 struct Opts {
@@ -116,6 +131,94 @@ enum Op {
     Insert(u64),
     Update(u64),
     Scan(u64),
+    Transfer {
+        id: u64,
+        debit: u64,
+        credit: u64,
+        amount: u64,
+    },
+}
+
+fn balance(value: &[u8]) -> u64 {
+    u64::from_be_bytes(value.try_into().expect("an 8-byte balance"))
+}
+
+/// The transfer record: debit, credit, amount.
+fn transfer_value(debit: u64, credit: u64, amount: u64) -> Vec<u8> {
+    [debit, credit, amount]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect()
+}
+
+/// A W6 transfer on Zeta: read both balances with their versions, then
+/// commit both updates and the transfer record on the condition that
+/// neither account changed in between (R-TXN-4); on a conflict, read again.
+/// Two round trips, the reads in parallel. Returns the attempts it took.
+async fn zeta_transfer(
+    c: &Client,
+    id: u64,
+    debit: u64,
+    credit: u64,
+    amount: u64,
+) -> Result<u32, String> {
+    for attempt in 1..=MAX_ATTEMPTS {
+        let (dk, ck) = (tuple![debit], tuple![credit]);
+        let (d, cr) = tokio::join!(c.get(ACCOUNTS, &dk), c.get(ACCOUNTS, &ck));
+        let (d, cr) = (
+            d.map_err(|e| e.to_string())?.expect("account exists"),
+            cr.map_err(|e| e.to_string())?.expect("account exists"),
+        );
+        let (from, to) = (balance(&d.value), balance(&cr.value));
+        if from < amount {
+            // Insufficient funds: a valid outcome that changes nothing.
+            return Ok(attempt);
+        }
+        let when = |pk: u64, version: u64| TxnCondition {
+            keyspace: ACCOUNTS.into(),
+            target: Target::Pk(tuple![pk]),
+            cond: Condition::VersionIs(version),
+        };
+        let put = |ks: &str, pk: u64, value: Vec<u8>, cond| WriteOp::Put {
+            keyspace: ks.into(),
+            pk: tuple![pk],
+            value,
+            keys: None,
+            cond,
+        };
+        let txn = Txn {
+            conditions: vec![when(debit, d.version), when(credit, cr.version)],
+            ops: vec![
+                put(
+                    ACCOUNTS,
+                    debit,
+                    (from - amount).to_be_bytes().to_vec(),
+                    None,
+                ),
+                put(ACCOUNTS, credit, (to + amount).to_be_bytes().to_vec(), None),
+                put(
+                    TRANSFERS,
+                    id,
+                    transfer_value(debit, credit, amount),
+                    Some(Condition::NotExists),
+                ),
+            ],
+        };
+        match c.txn(&txn).await.map_err(|e| e.to_string())? {
+            TxnOutcome::Committed(_) => return Ok(attempt),
+            TxnOutcome::Aborted(failed) => {
+                if failed
+                    .iter()
+                    .any(|(p, _)| !matches!(p, zeta_core::TxnPart::Condition(_)))
+                {
+                    return Err(format!("transfer {id} failed: {failed:?}"));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "transfer {id} gave up after {MAX_ATTEMPTS} conflicts"
+    ))
 }
 
 fn pick(w: &str, rng: &mut SimRng, records: u64, next_id: &AtomicU64) -> Op {
@@ -134,6 +237,16 @@ fn pick(w: &str, rng: &mut SimRng, records: u64, next_id: &AtomicU64) -> Op {
         "w2" => Op::Insert(next_id.fetch_add(1, Ordering::Relaxed)),
         "w3" => Op::Update(rng.range(0, records)),
         "w4" => Op::Scan(rng.range(0, records / PER_TENANT)),
+        "w6" => {
+            let debit = rng.range(0, records);
+            let credit = (debit + rng.range(1, records)) % records;
+            Op::Transfer {
+                id: next_id.fetch_add(1, Ordering::Relaxed),
+                debit,
+                credit,
+                amount: rng.range(1, 101),
+            }
+        }
         _ => panic!("unknown workload {w}"),
     }
 }
@@ -286,6 +399,7 @@ mod fdb {
                     }
                     .await
                 }
+                Op::Transfer { .. } => unreachable!("W6 runs only on zeta and postgres"),
             };
             r.map_err(|e| e.to_string())
         }
@@ -351,6 +465,7 @@ struct PgStatements {
     insert: tokio_postgres::Statement,
     update: tokio_postgres::Statement,
     scan: tokio_postgres::Statement,
+    transfer: tokio_postgres::Statement,
 }
 
 impl Driver {
@@ -379,6 +494,16 @@ impl Driver {
                     .scan(&ScanRequest::prefix(KS, Some("by_tenant"), tuple![t], 100))
                     .await
                     .map(|_| ()),
+                Op::Transfer {
+                    id,
+                    debit,
+                    credit,
+                    amount,
+                } => {
+                    return zeta_transfer(c, id, debit, credit, amount)
+                        .await
+                        .map(|_| ());
+                }
             }
             .map_err(|e| e.to_string()),
             Driver::Pg(c, s) => match *op {
@@ -400,6 +525,32 @@ impl Driver {
                     .await
                     .map(|_| ()),
                 Op::Scan(t) => c.query(&s.scan, &[&(t as i64)]).await.map(|_| ()),
+                Op::Transfer {
+                    id,
+                    debit,
+                    credit,
+                    amount,
+                } => match c
+                    .execute(
+                        &s.transfer,
+                        &[
+                            &(debit as i64),
+                            &(credit as i64),
+                            &(amount as i64),
+                            &(id as i64),
+                        ],
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    // Insufficient funds: a valid outcome that changes nothing.
+                    Err(e)
+                        if e.code() == Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION) =>
+                    {
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
             }
             .map_err(|e| e.to_string()),
             Driver::Redis(c, s, waitaof) => {
@@ -433,6 +584,7 @@ impl Driver {
                         .invoke_async::<Vec<Vec<Vec<u8>>>>(&mut c)
                         .await
                         .map(|_| ()),
+                    Op::Transfer { .. } => unreachable!("W6 runs only on zeta and postgres"),
                 }
                 .map_err(|e| e.to_string());
                 // A write counts once it is durable on enough nodes. This
@@ -500,6 +652,7 @@ impl Driver {
                                 .collect();
                             let _ = s.batch_get(ids).await?.count();
                         }
+                        Op::Transfer { .. } => unreachable!("W6 runs only on zeta and postgres"),
                     }
                     Ok(())
                 }
@@ -512,6 +665,7 @@ impl Driver {
                     c.clone(),
                     match *op {
                         Op::Read(i) | Op::Insert(i) | Op::Update(i) | Op::Scan(i) => i as i64,
+                        Op::Transfer { .. } => unreachable!("W6 runs only on zeta and postgres"),
                     },
                 );
                 let kind = match op {
@@ -519,6 +673,7 @@ impl Driver {
                     Op::Insert(_) => 1,
                     Op::Update(_) => 2,
                     Op::Scan(_) => 3,
+                    Op::Transfer { .. } => unreachable!("W6 runs only on zeta and postgres"),
                 };
                 tokio::task::spawn_blocking(move || {
                     let c = c.lock().expect("sqlite lock");
@@ -586,6 +741,18 @@ async fn connect_pg(o: &Opts) -> Driver {
         update: client.prepare("UPDATE bench SET value = $2, version = version + 1 WHERE id = $1").await.unwrap(),
         scan: client
             .prepare("SELECT id, tenant, ext, version, value FROM bench WHERE tenant = $1 ORDER BY id LIMIT 100")
+            .await
+            .unwrap(),
+        // One round trip. Both rows are locked in index order, so opposite
+        // transfers cannot deadlock; the CHECK constraint refuses an
+        // overdraft, which aborts the whole statement.
+        transfer: client
+            .prepare(
+                "WITH u AS (UPDATE accounts SET balance = balance + CASE WHEN id = $1 THEN -$3::bigint ELSE $3::bigint END
+                            WHERE id IN ($1, $2) RETURNING id)
+                 INSERT INTO transfers (id, debit, credit, amount)
+                 SELECT $4, $1, $2, $3 WHERE (SELECT count(*) FROM u) = 2",
+            )
             .await
             .unwrap(),
     };
@@ -664,6 +831,12 @@ async fn setup(o: &Opts) {
         )
         .await
         .expect("create keyspace");
+        c.create_keyspace(ACCOUNTS, &[])
+            .await
+            .expect("create keyspace");
+        c.create_keyspace(TRANSFERS, &[])
+            .await
+            .expect("create keyspace");
     } else if o.target == "redis" {
         let client = redis::Client::open(o.redis.as_str()).expect("redis url");
         let mut c = client
@@ -694,10 +867,13 @@ async fn setup(o: &Opts) {
         tokio::spawn(conn);
         client
             .batch_execute(
-                "DROP TABLE IF EXISTS bench;
+                "DROP TABLE IF EXISTS bench, accounts, transfers;
                  CREATE TABLE bench (id bigint PRIMARY KEY, tenant bigint NOT NULL, ext text NOT NULL UNIQUE,
                                      version bigint NOT NULL, value bytea NOT NULL);
-                 CREATE INDEX bench_tenant ON bench (tenant, id);",
+                 CREATE INDEX bench_tenant ON bench (tenant, id);
+                 CREATE TABLE accounts (id bigint PRIMARY KEY, balance bigint NOT NULL CHECK (balance >= 0));
+                 CREATE TABLE transfers (id bigint PRIMARY KEY, debit bigint NOT NULL, credit bigint NOT NULL,
+                                         amount bigint NOT NULL);",
             )
             .await
             .expect("create table");
@@ -731,6 +907,131 @@ async fn load(o: &Opts, drivers: &Arc<Vec<Driver>>) {
         "loaded {} records in {:.1}s",
         o.records,
         t0.elapsed().as_secs_f64()
+    );
+}
+
+/// W6: open `records` accounts, each with the same balance.
+async fn load_accounts(o: &Opts) {
+    let t0 = Instant::now();
+    if o.target == "zeta" {
+        let c = Client::connect_cluster(&o.addrs).await.expect("connect");
+        let next = Arc::new(AtomicU64::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..o.concurrency.min(16) {
+            let (c, next, records) = (c.clone(), next.clone(), o.records);
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    // One transaction per 250 accounts, under the limit of 256.
+                    let from = next.fetch_add(250, Ordering::Relaxed);
+                    if from >= records {
+                        break;
+                    }
+                    let ops = (from..(from + 250).min(records))
+                        .map(|id| WriteOp::Put {
+                            keyspace: ACCOUNTS.into(),
+                            pk: tuple![id],
+                            value: OPENING_BALANCE.to_be_bytes().to_vec(),
+                            keys: None,
+                            cond: Some(Condition::NotExists),
+                        })
+                        .collect();
+                    let txn = Txn {
+                        conditions: vec![],
+                        ops,
+                    };
+                    match c.txn(&txn).await.expect("load accounts") {
+                        TxnOutcome::Committed(_) => {}
+                        TxnOutcome::Aborted(f) => panic!("loading accounts failed: {f:?}"),
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+    } else {
+        let (client, conn) = tokio_postgres::connect(&o.pg, tokio_postgres::NoTls)
+            .await
+            .expect("connect to postgres");
+        tokio::spawn(conn);
+        client
+            .execute(
+                "INSERT INTO accounts SELECT g, $2 FROM generate_series(0, $1 - 1) g",
+                &[&(o.records as i64), &(OPENING_BALANCE as i64)],
+            )
+            .await
+            .expect("load accounts");
+        client
+            .batch_execute("ANALYZE accounts")
+            .await
+            .expect("analyze");
+    }
+    eprintln!(
+        "opened {} accounts in {:.1}s",
+        o.records,
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+/// W6: no money was made or lost, and every transfer was recorded once.
+async fn check_ledger(o: &Opts) {
+    let (mut total, mut accounts) = (0u128, 0u64);
+    let transfers = if o.target == "zeta" {
+        let c = Client::connect_cluster(&o.addrs).await.expect("connect");
+        let all = |ks: &str| ScanRequest {
+            keyspace: ks.into(),
+            index: None,
+            start: std::ops::Bound::Unbounded,
+            end: std::ops::Bound::Unbounded,
+            reverse: false,
+            limit: 1000,
+            cursor: None,
+        };
+        let mut req = all(ACCOUNTS);
+        loop {
+            let page = c.scan(&req).await.expect("scan accounts");
+            for item in &page.items {
+                total += balance(&item.record.value) as u128;
+                accounts += 1;
+            }
+            match page.cursor {
+                Some(cur) => req.cursor = Some(cur),
+                None => break,
+            }
+        }
+        let mut req = all(TRANSFERS);
+        let mut n = 0u64;
+        loop {
+            let page = c.scan(&req).await.expect("scan transfers");
+            n += page.items.len() as u64;
+            match page.cursor {
+                Some(cur) => req.cursor = Some(cur),
+                None => break,
+            }
+        }
+        n
+    } else {
+        let (client, conn) = tokio_postgres::connect(&o.pg, tokio_postgres::NoTls)
+            .await
+            .expect("connect to postgres");
+        tokio::spawn(conn);
+        let row = client
+            .query_one("SELECT sum(balance)::bigint, count(*) FROM accounts", &[])
+            .await
+            .expect("sum balances");
+        total = row.get::<_, i64>(0) as u128;
+        accounts = row.get::<_, i64>(1) as u64;
+        let row = client
+            .query_one("SELECT count(*) FROM transfers", &[])
+            .await
+            .expect("count transfers");
+        row.get::<_, i64>(0) as u64
+    };
+    let want = o.records as u128 * OPENING_BALANCE as u128;
+    assert_eq!(accounts, o.records, "accounts lost or made");
+    assert_eq!(total, want, "money lost or made");
+    eprintln!(
+        "ledger: {accounts} accounts hold {total} as they should; {transfers} transfers recorded"
     );
 }
 
@@ -834,12 +1135,23 @@ fn main() {
             setup(&o).await;
         }
         let drivers = Arc::new(drivers(&o).await);
+        let ledger = o.workloads.iter().any(|w| w == "w6");
+        assert!(
+            !ledger || o.target == "zeta" || o.target == "postgres",
+            "W6 runs only on zeta and postgres"
+        );
         if o.load {
             load(&o, &drivers).await;
+            if ledger {
+                load_accounts(&o).await;
+            }
         }
         let next_id = Arc::new(AtomicU64::new(o.records + 1_000_000_000));
         for w in &o.workloads {
             run_workload(&o, w, &drivers, &next_id).await;
+            if w == "w6" {
+                check_ledger(&o).await;
+            }
         }
     });
 }
