@@ -675,73 +675,195 @@ fn reads_a_format_1_manifest() {
     assert_eq!(full(&lsm.read()), model);
 }
 
-/// A writer over the frozen-memtable limit waits for at most the flush in
-/// progress and then flushes only what makes room. Background work flushing
-/// alongside must not take the flush lock again and again while the writer
-/// waits for it: on the server, that left writers stalled until every
-/// frozen memtable had been flushed (E-0058).
+/// A directory whose syncs, once armed, wait for the test's permission,
+/// except on threads marked free. It holds background flushes in progress
+/// and lets them finish one at a time, so a test can drive the engine's
+/// threads step by step instead of timing them.
+#[derive(Clone)]
+struct Gated {
+    inner: SimVfs,
+    gate: Arc<Gate>,
+}
+
+#[derive(Default)]
+struct Gate {
+    state: std::sync::Mutex<GateState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    armed: bool,
+    permits: u64,
+    waiting: u64,
+}
+
+thread_local! {
+    static UNGATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Gate {
+    fn pass(&self) {
+        if UNGATED.with(|u| u.get()) {
+            return;
+        }
+        let mut s = self.state.lock().unwrap();
+        s.waiting += 1;
+        self.changed.notify_all();
+        while s.armed && s.permits == 0 {
+            s = self.changed.wait(s).unwrap();
+        }
+        s.waiting -= 1;
+        if s.armed {
+            s.permits -= 1;
+        }
+        self.changed.notify_all();
+    }
+
+    fn arm(&self, on: bool) {
+        self.state.lock().unwrap().armed = on;
+        self.changed.notify_all();
+    }
+
+    /// Let one waiting sync through, once the last permit is used. Returns
+    /// false if nobody came to wait in a while.
+    fn grant_one(&self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        while s.waiting == 0 || s.permits > 0 {
+            let (next, timeout) = self
+                .changed
+                .wait_timeout(s, std::time::Duration::from_millis(100))
+                .unwrap();
+            s = next;
+            if timeout.timed_out() {
+                return false;
+            }
+        }
+        s.permits += 1;
+        self.changed.notify_all();
+        true
+    }
+}
+
+struct GatedFile {
+    inner: zeta_core::vfs::VfsFile,
+    gate: Arc<Gate>,
+}
+
+impl zeta_core::vfs::File for GatedFile {
+    fn len(&self) -> std::io::Result<u64> {
+        self.inner.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read(offset, out)
+    }
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn sync_data(&self) -> std::io::Result<()> {
+        self.gate.pass();
+        self.inner.sync_data()
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.inner.write(offset, data)
+    }
+}
+
+impl zeta_core::vfs::Vfs for Gated {
+    fn open(&self, name: &str) -> std::io::Result<zeta_core::vfs::VfsFile> {
+        Ok(zeta_core::vfs::VfsFile(Arc::new(GatedFile {
+            inner: self.inner.open(name)?,
+            gate: self.gate.clone(),
+        })))
+    }
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn sync_dir(&self) -> std::io::Result<()> {
+        self.gate.pass();
+        self.inner.sync_dir()
+    }
+}
+
+/// A writer waiting for memory goes ahead as soon as the frozen memtables
+/// are back within the limit, even while background flushes keep going: on
+/// the server, writers once stalled until every frozen memtable had been
+/// flushed (E-0058).
 ///
-/// `make_room` reports the count it let the writer through at. A writer
-/// thread the scheduler holds back between waking and counting can still
-/// see fewer without any fault, so most rounds must pass, not all;
-/// starvation shows in every round (E-0064, E-0067).
+/// The background workers' syncs pass one at a time, by the test's leave,
+/// until the limit is met, and then no more: the writer must return while
+/// the workers are held. Earlier versions of this test timed real threads
+/// and failed now and then under load (E-0064, E-0067, E-0072).
 // spec: R-LAT-3
 #[test]
 fn background_flushes_do_not_starve_a_waiting_writer() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let max_frozen = 4;
-    let mut seen = Vec::new();
-    for round in 0..5u64 {
-        let vfs = SimVfs::new();
-        let opts = LsmOptions {
-            memtable_bytes: 1 << 20,
-            max_frozen,
-            ..LsmOptions::default()
-        };
-        let lsm = Arc::new(Lsm::open(Arc::new(vfs), "s", opts).unwrap());
-        // Freeze far more memtables than the limit, each worth a flush that
-        // takes a while.
-        for tag in 1..=16u64 {
-            lsm.write(|w| {
-                for i in 0..512u64 {
-                    w.insert(&(tag * 1000 + i).to_be_bytes(), &[round as u8; 1024])?;
-                }
-                Ok(())
-            })
-            .unwrap();
-            lsm.freeze(tag);
-        }
-        // Two workers, as flushes run on the server: one is nearly always
-        // in progress, so a writer that waited for none would starve.
-        let stop = Arc::new(AtomicBool::new(false));
-        let workers: Vec<_> = (0..2)
-            .map(|_| {
-                let (lsm, stop) = (lsm.clone(), stop.clone());
-                std::thread::spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        lsm.background_work().unwrap();
-                    }
-                })
-            })
-            .collect();
-        // Let the worker get going.
-        while lsm.frozen() > 14 {
-            std::thread::yield_now();
-        }
-        // The writer returns once the limit is met, while the worker still
-        // has memtables to flush.
-        let frozen = lsm.make_room().unwrap();
-        stop.store(true, Ordering::Relaxed);
-        for w in workers {
-            w.join().unwrap();
-        }
-        seen.push(frozen);
+    let gate = Arc::new(Gate::default());
+    let vfs = Gated {
+        inner: SimVfs::new(),
+        gate: gate.clone(),
+    };
+    let opts = LsmOptions {
+        memtable_bytes: 1 << 20,
+        max_frozen,
+        ..LsmOptions::default()
+    };
+    let lsm = Arc::new(Lsm::open(Arc::new(vfs), "s", opts).unwrap());
+    // Freeze far more memtables than the limit.
+    for tag in 1..=16u64 {
+        lsm.write(|w| {
+            for i in 0..512u64 {
+                w.insert(&(tag * 1000 + i).to_be_bytes(), &[1; 1024])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        lsm.freeze(tag);
     }
-    let early = seen.iter().filter(|&&f| f >= max_frozen - 1).count();
+    gate.arm(true);
+    // Two workers, as flushes run on the server: one is nearly always in
+    // progress, so a writer that waited for none would starve.
+    let stop = Arc::new(AtomicBool::new(false));
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let (lsm, stop) = (lsm.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    lsm.background_work().unwrap();
+                }
+            })
+        })
+        .collect();
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let writer = {
+        let lsm = lsm.clone();
+        std::thread::spawn(move || {
+            // The writer's own flushes, if it has to do one, are not held.
+            UNGATED.with(|u| u.set(true));
+            lsm.make_room().unwrap();
+            done_tx.send(()).unwrap();
+        })
+    };
+    while lsm.frozen() > max_frozen {
+        gate.grant_one();
+    }
+    let returned = done.recv_timeout(std::time::Duration::from_secs(30));
+    let frozen = lsm.frozen();
+    stop.store(true, Ordering::Relaxed);
+    gate.arm(false);
+    for w in workers {
+        w.join().unwrap();
+    }
+    writer.join().unwrap();
     assert!(
-        early >= 3,
-        "the writer waited until these many were frozen, by round: {seen:?}"
+        returned.is_ok(),
+        "the writer waited on with {frozen} memtables frozen, while flushes were held"
     );
+    assert!(frozen <= max_frozen && frozen > 0, "{frozen} frozen");
 }
 
 /// Deleting every key leaves nothing on disk once the deletions are

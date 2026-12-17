@@ -110,14 +110,6 @@ How to use it:
 
 - T-014 · 2026-12-17 · The memtable's per-entry overhead (128 bytes,
   E-0066) is an estimate; measure real memory against the counted size.
-- T-017 · 2026-12-17 · `Lsm::make_room` returns the number of frozen
-  memtables only so that the starvation test can read it (00d5f17, E-0067):
-  a public API shaped by one test. Give the engine a statistic or a test
-  hook instead, and let `make_room` return `()` again.
-  The starvation test itself still fails rarely: once in the quick tier
-  on 2026-12-17 (rounds `[4, 0, 3, 2, 0]`), against 21 passes alone or
-  with the other engine tests. It times threads, so the fix belongs with
-  the hook: drive the flush and the writer step by step instead.
 - T-023 · 2026-12-17 · Open points from the review of write pacing
   (E-0071):
   - writes waiting in `pace` hold their request bodies but are outside

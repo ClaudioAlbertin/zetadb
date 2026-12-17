@@ -1966,3 +1966,21 @@ pause).
 and to be walked back if a better approach appears. Throughput has to
 come back from cheaper compaction (TODO T-013) and from lowering what the
 level-0 cap costs. Leaders do not see followers' debt (TODO).
+
+## E-0072 · 2026-12-17 · Fix · The starvation test drives threads instead of timing them
+
+**Context.** The test that a writer waiting for memory is not starved by
+background flushes (E-0058) timed real threads, so it needed a count from
+`make_room` and a tolerance of failed rounds (E-0064, E-0067). It still
+failed under the load of the whole quick tier, twice in a row on
+2026-12-17, and never on its own.
+
+**Decision.** The test now holds the background workers' syncs at a gate
+in a test-only file system and lets them through one at a time until the
+frozen memtables are back within the limit, then no more; the writer's own
+syncs pass freely. The writer must return while the workers are held. The
+outcome no longer depends on scheduling, and `make_room` returns nothing
+again.
+
+**Evidence.** Ten runs pass. A writer that waits until nothing is frozen
+fails the test every time, after its 30-second wait.
