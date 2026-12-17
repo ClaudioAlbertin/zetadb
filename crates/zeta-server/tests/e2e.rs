@@ -707,3 +707,76 @@ async fn transfers_with_checked_arithmetic() {
         })
     );
 }
+
+async fn write_values(c: &Client, from: u64, to: u64) {
+    let mut tasks = Vec::new();
+    for i in from..to {
+        let c = c.clone();
+        tasks.push(tokio::spawn(async move {
+            c.put("k", tuple![i], vec![i as u8; 200]).await
+        }));
+    }
+    for t in tasks {
+        if let Err(e) = t.await.unwrap() {
+            panic!("writing {from}..{to}: {e}");
+        }
+    }
+}
+
+/// A follower that missed more than the leader's log still holds catches
+/// up from a snapshot, fetched over the network in many chunks, and ends up
+/// with exactly the leader's state.
+// spec: R-HA-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lagging_follower_catches_up_from_a_snapshot() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    // Small checkpoints and log, so the log is compacted past what the
+    // stopped follower has, and small chunks, so the snapshot takes many.
+    let config = |id| Config {
+        tuning: zeta_server::Tuning {
+            checkpoint_bytes: 32 << 10,
+            max_log_bytes: 64 << 10,
+            segment_bytes: 16 << 10,
+            snapshot_chunk_bytes: 8 << 10,
+            ..Default::default()
+        },
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        nodes.insert(id, Server::start(config(id)).await.unwrap());
+    }
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_values(&c, 0, 200).await;
+
+    // Stop a follower and write far more than the log keeps.
+    let leader = wait_for_leader(&nodes).await;
+    let lagging = (1..=3).find(|id| *id != leader).unwrap();
+    nodes.remove(&lagging).unwrap().kill();
+    for from in (200..3000).step_by(400) {
+        write_values(&c, from, from + 400).await;
+    }
+
+    // Restart it, then take away the leader: the group can only commit
+    // with the lagging node, so it must have caught up.
+    nodes.insert(lagging, Server::start(config(lagging)).await.unwrap());
+    let leader = wait_for_leader(&nodes).await;
+    nodes.remove(&leader).unwrap().kill();
+    write_values(&c, 3000, 3200).await;
+
+    // Bring the old leader back and take away the third node: the last
+    // writes now exist only on the lagging node, and every record must
+    // still read back as written.
+    let other = *nodes.keys().find(|id| **id != lagging).unwrap();
+    nodes.insert(leader, Server::start(config(leader)).await.unwrap());
+    nodes.remove(&other).unwrap().kill();
+    for i in 0..3200u64 {
+        let r = c.get("k", &tuple![i]).await.unwrap();
+        assert_eq!(r.map(|r| r.value), Some(vec![i as u8; 200]), "record {i}");
+    }
+}

@@ -272,9 +272,6 @@ impl Db {
     }
 }
 
-/// Snapshots larger than this are refused until streaming snapshots exist
-/// (ROADMAP: stage 3).
-pub const MAX_SNAPSHOT_BYTES: usize = 256 << 20;
 const SNAPSHOT_FORMAT: u8 = 1;
 const SNAPSHOT: &str = "snapshot";
 

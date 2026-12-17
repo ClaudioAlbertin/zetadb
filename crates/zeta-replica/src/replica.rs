@@ -71,12 +71,13 @@ pub struct Tuning {
     /// Checkpoint the state machine after this many bytes of applied entries.
     pub checkpoint_bytes: u64,
     /// Above this much retained log, compact to the checkpoint even if a
-    /// follower still needs older entries (it will need a snapshot, which
-    /// stage 2 does not have yet).
+    /// follower still needs older entries (it will then need a snapshot).
     pub max_log_bytes: u64,
     pub segment_bytes: u64,
     /// Largest append message, in entry bytes.
     pub max_msg_bytes: u64,
+    /// Bytes of entries per snapshot chunk (at least one entry).
+    pub snapshot_chunk_bytes: usize,
 }
 
 impl Default for Tuning {
@@ -88,6 +89,7 @@ impl Default for Tuning {
             max_log_bytes: 1 << 30,
             segment_bytes: crate::log::SEGMENT_BYTES,
             max_msg_bytes: 4 << 20,
+            snapshot_chunk_bytes: 1 << 20,
         }
     }
 }
@@ -144,6 +146,34 @@ pub struct Output {
     /// refused (`Err`, safe to retry elsewhere).
     pub reads: Vec<(Token, Result<(), Error>)>,
     pub applied: Vec<AppliedEntry>,
+    /// Snapshot fetch messages to send to other replicas.
+    pub snapshot_messages: Vec<ipb::SnapshotMessage>,
+}
+
+/// What a Raft snapshot message carries: only a marker. The state itself is
+/// fetched from the sender in chunks ([`Replica::step_snapshot`]).
+const STREAMED_SNAPSHOT: &[u8] = b"zeta-streamed-snapshot-1";
+/// A fetch request unanswered for this many ticks is sent again, and a
+/// fetch that made no progress in this many retries is abandoned (the
+/// leader sends the snapshot message again).
+const FETCH_RETRY_TICKS: u64 = 5;
+const FETCH_MAX_RETRIES: u32 = 10;
+/// A state pinned for a snapshot is released after this many ticks with no
+/// one fetching it.
+const PIN_IDLE_TICKS: u64 = 100;
+/// Snapshot chunks this replica serves per tick, at most (R-LAT-3): about
+/// 8 MiB, 80 MB/s at the server's 100 ms tick. Requests beyond it wait for
+/// the next tick, the latest one per peer.
+const CHUNKS_PER_TICK: u32 = 8;
+
+/// A snapshot being fetched in chunks.
+struct Fetch {
+    /// The Raft snapshot message, stepped into Raft once the state is here.
+    msg: Message,
+    stage: zeta_core::db::SnapshotStage,
+    /// When the last request was sent, and retries since the last chunk.
+    asked: u64,
+    retries: u32,
 }
 
 enum Waiting {
@@ -163,6 +193,7 @@ pub struct Replica {
     /// messages that must wait for them (E-0048).
     unpersisted: VecDeque<Unpersisted>,
     applied_ahead: u64,
+    snapshots_installed: u64,
     /// The last index the durable log holds as the log holds it now, by
     /// our own count: see [`Replica::persisted`].
     written: u64,
@@ -190,6 +221,17 @@ pub struct Replica {
     reads_by_index: VecDeque<(u64, Vec<Token>)>,
     was_leader: bool,
     snapshots_sent: Vec<u64>,
+    /// The snapshot this follower is fetching, if any.
+    fetch: Option<Fetch>,
+    /// A fetched snapshot stepped into Raft, installed when Raft hands it
+    /// back in a ready.
+    fetched: Option<zeta_core::db::SnapshotStage>,
+    /// When a peer last used this replica's pinned snapshot state.
+    pin_used: u64,
+    /// Chunks still to serve this tick, and requests waiting for the next
+    /// (one per peer).
+    chunk_budget: u32,
+    deferred_fetches: BTreeMap<u64, (u64, ipb::SnapshotFetch)>,
     applied: u64,
     applied_bytes: u64,
     out: Output,
@@ -241,7 +283,10 @@ impl Replica {
             log.apply_snapshot(si, st)?;
         }
         let snap_db = db.clone();
-        log.set_snapshotter(Arc::new(move || snap_db.export_snapshot().map_err(io_err)));
+        log.set_snapshotter(Arc::new(move |min| {
+            let index = snap_db.pin_snapshot(min).map_err(io_err)?;
+            Ok((index, STREAMED_SNAPSHOT.to_vec()))
+        }));
         // Invariants: the state machine becomes durable only up to what the
         // log holds durably, and the log is compacted only behind a
         // checkpoint.
@@ -281,6 +326,7 @@ impl Replica {
             node,
             unpersisted: VecDeque::new(),
             applied_ahead: 0,
+            snapshots_installed: 0,
             written,
             db,
             rng: SimRng::new(cfg.seed ^ cfg.id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
@@ -297,6 +343,11 @@ impl Replica {
             reads_by_index: VecDeque::new(),
             was_leader: false,
             snapshots_sent: Vec::new(),
+            fetch: None,
+            fetched: None,
+            pin_used: 0,
+            chunk_budget: CHUNKS_PER_TICK,
+            deferred_fetches: BTreeMap::new(),
             applied,
             applied_bytes: 0,
             out: Output::default(),
@@ -346,6 +397,11 @@ impl Replica {
         self.applied_ahead
     }
 
+    /// How many snapshots this replica has installed since it opened.
+    pub fn snapshots_installed(&self) -> u64 {
+        self.snapshots_installed
+    }
+
     /// raft-rs draws election timeouts from `thread_rng`, which would break
     /// determinism. Every timeout reset also zeroes `election_elapsed`, so
     /// whenever it is zero we replace the timeout with one from our seeded
@@ -373,6 +429,67 @@ impl Replica {
         self.ticks += periods;
         self.node.tick();
         self.fix_election_timeout();
+        if let Some(f) = &mut self.fetch
+            && self.ticks >= f.asked + FETCH_RETRY_TICKS
+        {
+            if f.retries >= FETCH_MAX_RETRIES {
+                self.fetch = None;
+            } else {
+                f.retries += 1;
+                self.ask_for_chunk();
+            }
+        }
+        if self.ticks > self.pin_used + PIN_IDLE_TICKS && self.db.pinned_snapshot().is_some() {
+            self.db.unpin_snapshot();
+        }
+        self.chunk_budget = CHUNKS_PER_TICK;
+        for (from, (index, f)) in std::mem::take(&mut self.deferred_fetches) {
+            self.serve_chunk(from, index, f);
+        }
+    }
+
+    /// The pinned snapshot state, if a follower is fetching it.
+    fn pin_in_use(&self) -> Option<u64> {
+        if self.ticks > self.pin_used + PIN_IDLE_TICKS {
+            return None;
+        }
+        self.db.pinned_snapshot()
+    }
+
+    /// Answer a chunk request, within this tick's budget; past it, the
+    /// request waits for the next tick.
+    fn serve_chunk(&mut self, from: u64, index: u64, f: ipb::SnapshotFetch) {
+        if self.chunk_budget == 0 {
+            self.deferred_fetches.insert(from, (index, f));
+            return;
+        }
+        self.chunk_budget -= 1;
+        self.pin_used = self.ticks;
+        let chunk = self
+            .db
+            .snapshot_chunk(index, f.after.as_deref(), self.tuning.snapshot_chunk_bytes)
+            .ok()
+            .flatten();
+        let reply = match chunk {
+            Some(c) => ipb::SnapshotChunk {
+                after: f.after,
+                data: c.data.into(),
+                last: c.last.map(Into::into),
+                done: c.done,
+                gone: false,
+            },
+            None => ipb::SnapshotChunk {
+                after: f.after,
+                gone: true,
+                ..Default::default()
+            },
+        };
+        self.out.snapshot_messages.push(ipb::SnapshotMessage {
+            from: self.node.raft.id,
+            to: from,
+            index,
+            kind: Some(ipb::snapshot_message::Kind::Chunk(reply)),
+        });
     }
 
     /// Whether this replica may serve a strong read locally right now.
@@ -406,10 +523,111 @@ impl Replica {
             // depends on our vote. Dropping is like losing the message.
             return;
         }
+        if t == MessageType::MsgSnapshot {
+            self.receive_snapshot(msg);
+            return;
+        }
         // Errors here are messages from unknown peers or stale ones; Raft
         // tolerates losing them.
         let _ = self.node.step(msg);
         self.fix_election_timeout();
+    }
+
+    /// A Raft snapshot message: fetch the state it names before Raft sees
+    /// it. Raft then hands it back in a ready, and the fetched state is
+    /// installed.
+    fn receive_snapshot(&mut self, msg: Message) {
+        let index = msg.get_snapshot().get_metadata().index;
+        if msg.term < self.term() || msg.get_snapshot().get_data() != STREAMED_SNAPSHOT {
+            return; // stale, or not ours: as if lost
+        }
+        let term = msg.get_snapshot().get_metadata().term;
+        if index <= self.node.raft.raft_log.committed
+            || self.node.raft.raft_log.match_term(index, term)
+        {
+            // Raft needs no data for it: it refuses it, or moves its commit
+            // index up to it, and tells the leader where this log is.
+            let _ = self.node.step(msg);
+            self.fix_election_timeout();
+            return;
+        }
+        if self.fetched.is_some() {
+            return; // one is being installed already
+        }
+        if let Some(f) = &mut self.fetch
+            && f.msg.from == msg.from
+            && f.stage.index() == index
+        {
+            // The same snapshot, asked for again: go on fetching it.
+            f.msg = msg;
+            return;
+        }
+        let stage = self.db.begin_snapshot_stage(index, term);
+        self.fetch = Some(Fetch {
+            msg,
+            stage,
+            asked: 0,
+            retries: 0,
+        });
+        self.ask_for_chunk();
+    }
+
+    fn ask_for_chunk(&mut self) {
+        let Some(f) = &mut self.fetch else { return };
+        f.asked = self.ticks;
+        self.out.snapshot_messages.push(ipb::SnapshotMessage {
+            from: self.node.raft.id,
+            to: f.msg.from,
+            index: f.stage.index(),
+            kind: Some(ipb::snapshot_message::Kind::Fetch(ipb::SnapshotFetch {
+                after: f.stage.after().map(|a| a.to_vec().into()),
+            })),
+        });
+    }
+
+    /// A snapshot fetch message from another replica: a request for a
+    /// chunk of this replica's pinned state, or a chunk of the state this
+    /// replica is fetching.
+    pub fn step_snapshot(&mut self, m: ipb::SnapshotMessage) {
+        if m.to != self.node.raft.id {
+            return;
+        }
+        match m.kind {
+            Some(ipb::snapshot_message::Kind::Fetch(f)) => self.serve_chunk(m.from, m.index, f),
+            Some(ipb::snapshot_message::Kind::Chunk(c)) => {
+                let db = &self.db;
+                let Some(f) = &mut self.fetch else { return };
+                // Only the answer to the request outstanding counts: others
+                // are duplicates or stale.
+                if f.msg.from != m.from
+                    || f.stage.index() != m.index
+                    || f.stage.after() != c.after.as_deref()
+                {
+                    return;
+                }
+                if c.gone
+                    || db
+                        .append_snapshot_chunk(&mut f.stage, &c.data, c.done)
+                        .is_err()
+                {
+                    // The sender moved on, the chunk was bad or could not
+                    // be written: drop the fetch (and what it wrote); the
+                    // leader sends the snapshot message again.
+                    self.fetch = None;
+                    return;
+                }
+                f.retries = 0;
+                if !c.done {
+                    self.ask_for_chunk();
+                    return;
+                }
+                let f = self.fetch.take().expect("matched above");
+                self.fetched = Some(f.stage);
+                let _ = self.node.step(f.msg);
+                self.fix_election_timeout();
+            }
+            None => {}
+        }
     }
 
     pub fn campaign(&mut self) {
@@ -601,9 +819,18 @@ impl Replica {
             if has_snapshot {
                 let s = rd.snapshot();
                 let (index, term) = (s.get_metadata().index, s.get_metadata().term);
-                self.db
-                    .import_snapshot(s.get_data(), index, term)
-                    .map_err(io_err)?;
+                // Invariant: Raft hands back only a snapshot this replica
+                // fetched in full and stepped in itself (step_snapshot), in
+                // the same call: raft-rs puts a snapshot in a ready only
+                // from a snapshot message it accepted.
+                let stage = self.fetched.take();
+                assert!(
+                    stage.as_ref().is_some_and(|f| f.index() == index),
+                    "Raft restored a snapshot at {index} (term {term}) that was not fetched"
+                );
+                let stage = stage.expect("checked just above");
+                self.db.install_snapshot_stage(stage).map_err(io_err)?;
+                self.snapshots_installed += 1;
                 self.node.mut_store().apply_snapshot(index, term)?;
                 // The log now durably holds nothing past the snapshot.
                 self.truncate_written(index);
@@ -685,6 +912,8 @@ impl Replica {
             self.poll_persisted()?;
             self.node.advance_apply();
         }
+        // A fetched snapshot Raft did not hand back was refused.
+        self.fetched = None;
         self.apply_committed()?;
         // A snapshot handed to the transport counts as sent: the follower is
         // probed again and gets another if it lost this one.
@@ -902,6 +1131,7 @@ impl Replica {
         for m in msgs {
             if m.get_msg_type() == MessageType::MsgSnapshot {
                 self.snapshots_sent.push(m.to);
+                self.pin_used = self.ticks;
             }
         }
     }
@@ -941,7 +1171,16 @@ impl Replica {
     fn maybe_checkpoint(&mut self) -> io::Result<()> {
         let t = &self.tuning;
         let log_bytes = self.node.store().entry_bytes();
-        if self.applied_bytes < t.checkpoint_bytes && log_bytes < t.max_log_bytes {
+        // A follower fetching a snapshot needs the entries after it once it
+        // has installed it; the leader keeps them, up to twice the usual
+        // log size (E-0077).
+        let pin = self.pin_in_use().filter(|_| self.is_leader());
+        let max_log = if pin.is_some() {
+            t.max_log_bytes.saturating_mul(2)
+        } else {
+            t.max_log_bytes
+        };
+        if self.applied_bytes < t.checkpoint_bytes && log_bytes < max_log {
             return Ok(());
         }
         self.db.limit_freezes_to(self.persisted());
@@ -949,13 +1188,19 @@ impl Replica {
         self.applied_bytes = 0;
         let mut target = durable;
         if self.is_leader() && log_bytes < t.max_log_bytes {
-            // Keep what lagging followers still need (no snapshots yet).
+            // Keep what lagging followers still need, so they catch up
+            // without a snapshot.
             let me = self.id();
             for (id, pr) in self.node.raft.prs().iter() {
                 if *id != me {
                     target = target.min(pr.matched);
                 }
             }
+        }
+        if let Some(p) = pin
+            && log_bytes < max_log
+        {
+            target = target.min(p);
         }
         self.node.mut_store().compact(target)
     }

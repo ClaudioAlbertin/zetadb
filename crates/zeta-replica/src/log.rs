@@ -50,8 +50,9 @@ const KIND_HARD: u8 = 2;
 const KIND_COMPACT: u8 = 3;
 const KIND_RESET: u8 = 4;
 
-/// Produces a snapshot of the state machine: (applied index, data).
-pub type Snapshotter = Arc<dyn Fn() -> io::Result<(u64, Vec<u8>)> + Send + Sync>;
+/// Produces a snapshot of the state machine as of an index at or after the
+/// one given: (that index, the data the Raft snapshot carries).
+pub type Snapshotter = Arc<dyn Fn(u64) -> io::Result<(u64, Vec<u8>)> + Send + Sync>;
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
@@ -617,10 +618,12 @@ impl Storage for RaftLog {
     fn snapshot(&self, request_index: u64, _to: u64) -> raft::Result<raft::prelude::Snapshot> {
         let unavailable = || raft::Error::Store(StorageError::SnapshotTemporarilyUnavailable);
         let make = self.snapshotter.as_ref().ok_or_else(unavailable)?;
-        // A failure (e.g. a snapshot over the size limit) leaves the
-        // follower waiting; raft-rs asks again later.
-        let (index, data) = make().map_err(|_| unavailable())?;
-        if index < request_index {
+        // The follower needs the entries after the snapshot, so it must be
+        // at or past the start of this log. A failure leaves the follower
+        // waiting; raft-rs asks again later.
+        let min = request_index.max(self.snap_index());
+        let (index, data) = make(min).map_err(|_| unavailable())?;
+        if index < min {
             return Err(unavailable());
         }
         let mut s = raft::prelude::Snapshot::default();

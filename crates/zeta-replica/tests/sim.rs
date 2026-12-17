@@ -75,6 +75,30 @@ fn tuning() -> Tuning {
         max_log_bytes: 1 << 20,
         segment_bytes: 4 << 10,
         max_msg_bytes: 2 << 10,
+        // Snapshots come in many chunks.
+        snapshot_chunk_bytes: 4 << 10,
+    }
+}
+
+/// A message between nodes.
+#[derive(Clone)]
+enum NetMsg {
+    Raft(Message),
+    Snapshot(ipb::SnapshotMessage),
+}
+
+impl NetMsg {
+    fn from(&self) -> u64 {
+        match self {
+            NetMsg::Raft(m) => m.from,
+            NetMsg::Snapshot(m) => m.from,
+        }
+    }
+    fn to(&self) -> u64 {
+        match self {
+            NetMsg::Raft(m) => m.to,
+            NetMsg::Snapshot(m) => m.to,
+        }
     }
 }
 
@@ -174,6 +198,7 @@ struct Node {
     writer: Option<Arc<QueueWriter>>,
     /// The replica's `applied_ahead` when last read.
     ahead_seen: u64,
+    installs_seen: u64,
     /// A slow disk: until then, no log write completes.
     disk_slow_until: u64,
     replica: Option<Replica>,
@@ -375,7 +400,7 @@ struct Sim {
     now: u64,
     nodes: Vec<Node>,
     /// In flight: (delivery time, sequence, message).
-    net: Vec<(u64, u64, Message)>,
+    net: Vec<(u64, u64, NetMsg)>,
     seq: u64,
     /// Pairs that cannot talk, and when the partition heals.
     isolated: Option<(u64, u64)>,
@@ -417,6 +442,9 @@ struct Stats {
     not_leader: u64,
     timeouts: u64,
     snapshots: u64,
+    /// Snapshot chunks delivered, and snapshots installed.
+    snapshot_chunks: u64,
+    snapshot_installs: u64,
     stalls: u64,
     transfers: u64,
     /// Entries applied before the node's own copy was durable.
@@ -446,6 +474,7 @@ impl Sim {
                     vfs,
                     writer,
                     ahead_seen: 0,
+                    installs_seen: 0,
                     disk_slow_until: 0,
                     replica: Some(replica),
                     restart_at: 0,
@@ -532,19 +561,32 @@ impl Sim {
         let mut waiting = Vec::new();
         while self.net.first().is_some_and(|(t, _, _)| *t <= self.now) {
             let (at, seq, m) = self.net.remove(0);
-            let to = m.to;
-            if !self.connected(m.from, to) {
+            let to = m.to();
+            if !self.connected(m.from(), to) {
                 continue;
             }
             if self.nodes[(to - 1) as usize].stalled(self.now) {
                 waiting.push((at.max(self.nodes[(to - 1) as usize].stalled_until), seq, m));
                 continue;
             }
-            if m.get_msg_type() == zeta_replica::raft::prelude::MessageType::MsgSnapshot {
-                self.stats.snapshots += 1;
+            match &m {
+                NetMsg::Raft(m)
+                    if m.get_msg_type()
+                        == zeta_replica::raft::prelude::MessageType::MsgSnapshot =>
+                {
+                    self.stats.snapshots += 1;
+                }
+                NetMsg::Snapshot(ipb::SnapshotMessage {
+                    kind: Some(ipb::snapshot_message::Kind::Chunk(_)),
+                    ..
+                }) => self.stats.snapshot_chunks += 1,
+                _ => {}
             }
             if let Some(r) = self.nodes[(to - 1) as usize].replica.as_mut() {
-                r.step(m);
+                match m {
+                    NetMsg::Raft(m) => r.step(m),
+                    NetMsg::Snapshot(m) => r.step_snapshot(m),
+                }
                 self.ready(to);
             }
         }
@@ -720,6 +762,7 @@ impl Sim {
                 n.replica = Some(r);
                 n.writer = w;
                 n.ahead_seen = 0;
+                n.installs_seen = 0;
             }
         }
     }
@@ -760,9 +803,12 @@ impl Sim {
         let db = r.db().clone();
         let applied_here = r.applied();
         let ahead = r.applied_ahead();
+        let installs = r.snapshots_installed();
         let n = &mut self.nodes[(id - 1) as usize];
         self.stats.applied_ahead += ahead - n.ahead_seen;
         n.ahead_seen = ahead;
+        self.stats.snapshot_installs += installs - n.installs_seen;
+        n.installs_seen = installs;
         for e in out.applied {
             match self.log.get(&e.index) {
                 Some((t, d)) => assert!(
@@ -777,7 +823,12 @@ impl Sim {
             }
         }
         self.max_applied = self.max_applied.max(applied_here);
-        for m in out.messages {
+        let msgs = out
+            .messages
+            .into_iter()
+            .map(NetMsg::Raft)
+            .chain(out.snapshot_messages.into_iter().map(NetMsg::Snapshot));
+        for m in msgs {
             if self.rng.chance(1, 100) {
                 continue; // lost
             }
@@ -1220,9 +1271,12 @@ impl Sim {
             self.net.sort_by_key(|(t, s, _)| (*t, *s));
             while self.net.first().is_some_and(|(t, _, _)| *t <= self.now) {
                 let (_, _, m) = self.net.remove(0);
-                let to = m.to;
+                let to = m.to();
                 if let Some(r) = self.nodes[(to - 1) as usize].replica.as_mut() {
-                    r.step(m);
+                    match m {
+                        NetMsg::Raft(m) => r.step(m),
+                        NetMsg::Snapshot(m) => r.step_snapshot(m),
+                    }
                     self.ready(to);
                 }
             }
@@ -1539,6 +1593,8 @@ fn replicated_group_is_consistent_under_faults() {
         total.not_leader += s.not_leader;
         total.timeouts += s.timeouts;
         total.snapshots += s.snapshots;
+        total.snapshot_chunks += s.snapshot_chunks;
+        total.snapshot_installs += s.snapshot_installs;
         total.stalls += s.stalls;
         total.transfers += s.transfers;
         total.applied_ahead += s.applied_ahead;
@@ -1570,6 +1626,12 @@ fn replicated_group_is_consistent_under_faults() {
         total.applied_ahead > 0,
         "no entry was applied ahead of its own fsync"
     );
+    if std::env::var("ZETA_SEED").is_err() {
+        assert!(
+            total.snapshot_installs > 0 && total.snapshot_chunks > 2 * total.snapshot_installs,
+            "followers should catch up from snapshots fetched in several chunks"
+        );
+    }
 }
 
 /// Regression (E-0036): a partitioned leader must not serve a strong read

@@ -9,7 +9,8 @@
 //!   R-HA-2), then run on the request's own task against a snapshot,
 //!   concurrently with everything else.
 //! - **Peers** use the same port as clients: frames of type `MSG_RAFT` carry
-//!   Raft messages. Each peer has one outgoing connection with a bounded
+//!   Raft messages, and `MSG_SNAPSHOT` frames the chunks of a snapshot
+//!   being fetched. Each peer has one outgoing connection with a bounded
 //!   queue; when it is full, messages are dropped (Raft tolerates loss).
 //! - Every queue is bounded. Client requests are admitted into the input
 //!   queue only up to a count and a byte budget, and are otherwise rejected
@@ -42,13 +43,25 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use zeta_core::lsm::pace::Pacer;
 use zeta_core::{Db, DbOptions, Error, IndexDef, Origin, ScanRequest, Txn, WriteOp};
 use zeta_proto::{
-    self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, pb,
+    self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE,
+    MSG_SNAPSHOT, ipb, pb,
 };
+pub use zeta_replica::Tuning;
 use zeta_replica::raft::prelude::Message as RaftMessage;
-use zeta_replica::{Proposal, Replica, ReplicaConfig, Reply, Token, Tuning};
+use zeta_replica::{Proposal, Replica, ReplicaConfig, Reply, Token};
 
-/// Raft frames may carry snapshots, which are larger than client frames.
-const MAX_RAFT_FRAME: usize = zeta_core::db::MAX_SNAPSHOT_BYTES + (1 << 20);
+/// Largest frame between nodes. An append carries up to `max_msg_bytes`
+/// (4 MiB) of entries plus at least one entry, itself at most one batch
+/// (`max_batch_bytes`, 4 MiB) plus one client request (`MAX_FRAME_BODY`);
+/// a snapshot chunk carries about 1 MiB plus at least one record.
+/// `Server::start` refuses settings that would exceed it.
+const MAX_PEER_FRAME: usize = 4 * MAX_FRAME_BODY;
+
+/// A message to another node.
+enum PeerMsg {
+    Raft(RaftMessage),
+    Snapshot(ipb::SnapshotMessage),
+}
 /// Room in the input queue that only Raft messages can use.
 const RAFT_HEADROOM: usize = 4096;
 /// Most bytes of client requests waiting in the input queue.
@@ -101,6 +114,9 @@ pub struct Config {
     pub default_timeout: Duration,
     /// Raft tick. Elections take 10 to 20 ticks.
     pub tick: Duration,
+    /// Internal sizes (not configuration, R-K8S-4): tests shrink them to
+    /// exercise checkpoints and snapshots.
+    pub tuning: Tuning,
 }
 
 impl Default for Config {
@@ -117,12 +133,14 @@ impl Default for Config {
             max_inflight_per_conn: 1024,
             default_timeout: Duration::from_secs(5),
             tick: Duration::from_millis(100),
+            tuning: Tuning::default(),
         }
     }
 }
 
 enum Input {
     Raft(RaftMessage),
+    Snapshot(ipb::SnapshotMessage),
     Write {
         op: WriteOp,
         origin: Option<Origin>,
@@ -160,7 +178,11 @@ impl Input {
             | Input::CreateIndex(..)
             | Input::RegisterSession(..)
             | Input::Read(_) => Some(SMALL_REQUEST),
-            Input::Raft(_) | Input::Shutdown(_) | Input::Kill | Input::Persisted => None,
+            Input::Raft(_)
+            | Input::Snapshot(_)
+            | Input::Shutdown(_)
+            | Input::Kill
+            | Input::Persisted => None,
         }
     }
 }
@@ -200,6 +222,18 @@ impl Server {
     /// Open the node's data, start the replica thread and accept
     /// connections.
     pub async fn start(cfg: Config) -> Result<Server, Error> {
+        // The largest frame this node sends must fit what its peers accept:
+        // an append of up to `max_msg_bytes` of entries plus one more entry
+        // (a batch, plus the request that overflowed it), or a snapshot
+        // chunk plus one record.
+        let append = cfg.tuning.max_msg_bytes as usize + cfg.max_batch_bytes + MAX_FRAME_BODY;
+        let chunk = cfg.tuning.snapshot_chunk_bytes + MAX_FRAME_BODY;
+        if append.max(chunk) + (1 << 20) > MAX_PEER_FRAME {
+            return Err(Error::InvalidArgument(format!(
+                "peer frames of up to {} bytes would exceed the {MAX_PEER_FRAME}-byte limit",
+                append.max(chunk)
+            )));
+        }
         let vfs = Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
         let voters: Vec<u64> = if cfg.peers.is_empty() {
             vec![cfg.id]
@@ -239,7 +273,7 @@ impl Server {
                 id: cfg.id,
                 voters: voters.clone(),
                 db: cfg.db.clone(),
-                tuning: Tuning::default(),
+                tuning: cfg.tuning.clone(),
                 seed,
                 record_applied: false,
             },
@@ -343,7 +377,7 @@ struct Driver {
     /// When the next tick period ends.
     next_tick: Instant,
     replica: Replica,
-    peers: BTreeMap<u64, mpsc::Sender<RaftMessage>>,
+    peers: BTreeMap<u64, mpsc::Sender<PeerMsg>>,
     addrs: BTreeMap<u64, String>,
     single: bool,
     cfg: Config,
@@ -475,6 +509,7 @@ impl Driver {
         }
         match i {
             Input::Raft(m) => self.replica.step(m),
+            Input::Snapshot(m) => self.replica.step_snapshot(m),
             Input::Write {
                 op,
                 origin,
@@ -583,7 +618,7 @@ impl Driver {
         let mut send = |msgs: Vec<RaftMessage>| {
             for m in msgs {
                 if let Some(tx) = peers.get(&m.to) {
-                    let _ = tx.try_send(m);
+                    let _ = tx.try_send(PeerMsg::Raft(m));
                 }
             }
         };
@@ -598,7 +633,12 @@ impl Driver {
         let out = self.replica.take_output();
         for m in out.messages {
             if let Some(tx) = self.peers.get(&m.to) {
-                let _ = tx.try_send(m);
+                let _ = tx.try_send(PeerMsg::Raft(m));
+            }
+        }
+        for m in out.snapshot_messages {
+            if let Some(tx) = self.peers.get(&m.to) {
+                let _ = tx.try_send(PeerMsg::Snapshot(m));
             }
         }
         for (t, _, r) in out.replies {
@@ -615,8 +655,8 @@ impl Driver {
 }
 
 /// An outgoing connection to one peer, reconnecting as needed.
-fn spawn_peer(addr: String) -> mpsc::Sender<RaftMessage> {
-    let (tx, mut rx) = mpsc::channel::<RaftMessage>(4096);
+fn spawn_peer(addr: String) -> mpsc::Sender<PeerMsg> {
+    let (tx, mut rx) = mpsc::channel::<PeerMsg>(4096);
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(20);
         let mut buf = BytesMut::with_capacity(256 << 10);
@@ -637,10 +677,10 @@ fn spawn_peer(addr: String) -> mpsc::Sender<RaftMessage> {
             };
             loop {
                 let Some(m) = rx.recv().await else { return };
-                encode_raft(&mut buf, &m);
+                encode_peer(&mut buf, &m);
                 while buf.len() < (1 << 20) {
                     match rx.try_recv() {
-                        Ok(m) => encode_raft(&mut buf, &m),
+                        Ok(m) => encode_peer(&mut buf, &m),
                         Err(_) => break,
                     }
                 }
@@ -655,14 +695,19 @@ fn spawn_peer(addr: String) -> mpsc::Sender<RaftMessage> {
     tx
 }
 
-fn encode_raft(buf: &mut BytesMut, m: &RaftMessage) {
+fn encode_peer(buf: &mut BytesMut, m: &PeerMsg) {
     use bytes::BufMut;
-    let body = m
-        .write_to_bytes()
-        .expect("encoding a raft message into memory cannot fail");
+    let (kind, body) = match m {
+        PeerMsg::Raft(m) => (
+            MSG_RAFT,
+            m.write_to_bytes()
+                .expect("encoding a raft message into memory cannot fail"),
+        ),
+        PeerMsg::Snapshot(m) => (MSG_SNAPSHOT, prost::Message::encode_to_vec(m)),
+    };
     buf.put_u32(body.len() as u32);
     buf.put_u64(0);
-    buf.put_u16(MSG_RAFT);
+    buf.put_u16(kind);
     buf.put_u16(0);
     buf.extend_from_slice(&body);
 }
@@ -699,7 +744,7 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
         let h = Header::decode(&hdr);
         let limit = match h.msg_type {
             MSG_REQUEST => MAX_FRAME_BODY,
-            MSG_RAFT => MAX_RAFT_FRAME,
+            MSG_RAFT | MSG_SNAPSHOT => MAX_PEER_FRAME,
             _ => break, // protocol violation: drop the connection
         };
         if h.len as usize > limit {
@@ -712,16 +757,23 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
             Ok(n) if n == h.len as usize => {}
             _ => break,
         }
-        if h.msg_type == MSG_RAFT {
-            match RaftMessage::parse_from_bytes(&body) {
-                Ok(m) => match ctx.input.try_send(Input::Raft(m)) {
+        if h.msg_type == MSG_RAFT || h.msg_type == MSG_SNAPSHOT {
+            let input = if h.msg_type == MSG_RAFT {
+                RaftMessage::parse_from_bytes(&body).map(Input::Raft).ok()
+            } else {
+                <ipb::SnapshotMessage as prost::Message>::decode(body.as_slice())
+                    .map(Input::Snapshot)
+                    .ok()
+            };
+            match input {
+                Some(i) => match ctx.input.try_send(i) {
                     // A full queue drops the message; Raft retransmits.
                     Ok(()) | Err(smpsc::TrySendError::Full(_)) => {}
                     // This node stopped: close, so the peer reconnects to
                     // whatever replaces it.
                     Err(smpsc::TrySendError::Disconnected(_)) => break,
                 },
-                Err(_) => break,
+                None => break,
             }
             continue;
         }

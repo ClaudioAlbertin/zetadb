@@ -39,3 +39,34 @@ message WriteOp {
   // The op's place in its client session, if sent in one (R-API-6).
   zeta.v1.Origin origin = 5;
 }
+
+// Node to node, in MSG_SNAPSHOT frames: a snapshot fetched in chunks. The
+// Raft snapshot message names only the log index; the receiver then asks
+// the sender for the state as of that index, one chunk at a time
+// (ARCHITECTURE §3.3, item 7).
+message SnapshotMessage {
+  uint64 from = 1;
+  uint64 to = 2;
+  // The log index the snapshot was taken at.
+  uint64 index = 3;
+  oneof kind {
+    SnapshotFetch fetch = 4;
+    SnapshotChunk chunk = 5;
+  }
+}
+
+// Ask for the entries after key `after` (from the start if unset).
+message SnapshotFetch {
+  optional bytes after = 1;
+}
+
+// The answer to a fetch: the entries after `after` (as asked), the last key
+// they hold, and whether the snapshot ends here. `gone` says the sender no
+// longer holds that state; the receiver waits for a new snapshot.
+message SnapshotChunk {
+  optional bytes after = 1;
+  bytes data = 2;
+  optional bytes last = 3;
+  bool done = 4;
+  bool gone = 5;
+}
