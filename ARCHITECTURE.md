@@ -405,7 +405,9 @@ blocking apply (E-0037).
   admitted rate starts at 80% of the arriving rate, then every 100 ms
   falls by 20% while debt grows and rises by 25% while it shrinks, never
   below 1 MiB/s. The pacer takes the time as an argument, so it is
-  deterministic (E-0071).
+  deterministic (E-0071). A write waiting in the pacer holds its bytes of
+  the node's queued-bytes budget (256 MiB) but no place in the input
+  queue, so its body counts against memory while reads still get in.
 - Followers report their debt to the leader once per heartbeat interval
   (a `PeerStatus` peer message). A commit waits for a quorum, so the
   leader paces by the worst debt among the healthiest followers that make

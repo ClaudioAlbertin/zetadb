@@ -145,9 +145,6 @@ How to use it:
   E-0066) is an estimate; measure real memory against the counted size.
 - T-023 · 2026-12-17 · Open points from the review of write pacing
   (E-0071):
-  - writes waiting in `pace` hold their request bodies but are outside
-    the queued-bytes budget, bounded only by in-flight requests per
-    connection; count them in admission;
   - `Overloaded` carries no retry hint, though the pacer knows the wait
     (R-LAT-2 asks for one; a wire change, so gated);
   - nothing checks the server's pacing end to end (refusal before the

@@ -99,6 +99,49 @@ impl Admission {
         self.count.fetch_sub(1, Ordering::AcqRel);
         self.bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
+
+    /// Hold `bytes` of the budget for a write still waiting in the pacer,
+    /// whose body counts against memory before it is queued (T-023).
+    fn reserve(&self, bytes: usize) -> bool {
+        let b = self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        if b + bytes > MAX_QUEUED_BYTES {
+            self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    /// Queue a write whose bytes are reserved: take a place in the queue.
+    fn admit_reserved(&self, max_count: usize) -> bool {
+        if self.count.fetch_add(1, Ordering::AcqRel) >= max_count {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+}
+
+/// Bytes a write holds of the admission budget while it waits in the
+/// pacer; given back on drop unless the write was queued.
+struct Reserved<'a> {
+    admission: &'a Admission,
+    bytes: usize,
+}
+
+impl<'a> Reserved<'a> {
+    fn new(admission: &'a Admission, bytes: usize) -> Result<Reserved<'a>, Error> {
+        if admission.reserve(bytes) {
+            Ok(Reserved { admission, bytes })
+        } else {
+            Err(Error::Overloaded)
+        }
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.admission.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1058,6 +1101,26 @@ fn submit(ctx: &Ctx, i: Input) -> Result<(), Error> {
     if !ctx.admission.admit(ctx.cfg.input_queue, bytes) {
         return Err(Error::Overloaded);
     }
+    send_admitted(ctx, i, bytes)
+}
+
+/// Queue a paced write whose bytes `r` holds already.
+fn submit_reserved(ctx: &Ctx, i: Input, r: Reserved<'_>) -> Result<(), Error> {
+    debug_assert_eq!(i.admitted_bytes(), Some(r.bytes));
+    if !ctx.admission.admit_reserved(ctx.cfg.input_queue) {
+        return Err(Error::Overloaded);
+    }
+    // Queued or not, `send_admitted` owns the bytes now.
+    std::mem::forget(r);
+    let bytes = i
+        .admitted_bytes()
+        .expect("only client requests are submitted");
+    send_admitted(ctx, i, bytes)
+}
+
+/// Send an admitted request to the replica thread, which releases its
+/// admission once it takes it; released here if it cannot be sent.
+fn send_admitted(ctx: &Ctx, i: Input, bytes: usize) -> Result<(), Error> {
     ctx.input.try_send(i).map_err(|e| {
         ctx.admission.release(bytes);
         match e {
@@ -1234,8 +1297,9 @@ async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Err
             let bytes = t.encoded_len() + 64;
             let txn = wire::txn_from_pb(t)?;
             zeta_core::model::check_txn(&txn)?;
+            let held = Reserved::new(&ctx.admission, bytes)?;
             pace(ctx, range, bytes, deadline).await?;
-            submit(
+            submit_reserved(
                 ctx,
                 Input::Txn {
                     range,
@@ -1245,6 +1309,7 @@ async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Err
                     deadline,
                     reply: tx,
                 },
+                held,
             )?;
         }
         write => {
@@ -1252,8 +1317,9 @@ async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Err
             // cost per write.
             let bytes = write.encoded_len() + 64;
             let op = wire::write_op_from_pb(write)?;
+            let held = Reserved::new(&ctx.admission, bytes)?;
             pace(ctx, range, bytes, deadline).await?;
-            submit(
+            submit_reserved(
                 ctx,
                 Input::Write {
                     range,
@@ -1263,6 +1329,7 @@ async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Err
                     deadline,
                     reply: tx,
                 },
+                held,
             )?;
         }
     }
@@ -1282,4 +1349,34 @@ async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Err
             Reply::Txn(o) => R::Txn(wire::txn_outcome_to_pb(o)),
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes waiting in the pacer hold their bytes of the budget but no
+    /// place in the queue; the bytes come back whether the write is queued
+    /// and then taken, or given up.
+    // spec: R-LAT-2, R-LAT-4
+    #[test]
+    fn paced_writes_count_against_the_queued_bytes() {
+        let a = Admission {
+            count: Default::default(),
+            bytes: Default::default(),
+        };
+        let half = MAX_QUEUED_BYTES / 2;
+        let one = Reserved::new(&a, half).unwrap();
+        let two = Reserved::new(&a, half).unwrap();
+        assert!(Reserved::new(&a, 1).is_err(), "the budget is full");
+        assert!(!a.admit(10, 1), "nor can a read get in");
+        assert_eq!(a.count.load(Ordering::Relaxed), 0, "no queue places held");
+        drop(one);
+        // The other is queued, and the replica thread takes it.
+        assert!(a.admit_reserved(10));
+        std::mem::forget(two);
+        a.release(half);
+        assert_eq!(a.bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(a.count.load(Ordering::Relaxed), 0);
+    }
 }
