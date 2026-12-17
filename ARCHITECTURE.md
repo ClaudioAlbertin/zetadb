@@ -227,6 +227,16 @@ blocking apply (E-0037).
   in their output level, so several can run at once without sharing a run
   or writing overlapping runs into one level. At 20 runs in level 0,
   writers stall and compact.
+- Writes are paced before they are queued (R-LAT-4, `lsm/pace.rs`): the
+  leader asks a `Pacer` how long a write must wait, given the engine's
+  debt (frozen memtables, level-0 runs), and waits on the request's own
+  task. A write may wait at most half the time left before its deadline;
+  otherwise it is answered `Overloaded` at once and reserves nothing.
+  Past the soft limit (8 level-0 runs, or the frozen-memtable limit) the
+  admitted rate starts at 80% of the arriving rate, then every 100 ms
+  falls by 20% while debt grows and rises by 25% while it shrinks, never
+  below 1 MiB/s. The pacer takes the time as an argument, so it is
+  deterministic (E-0071).
 - Backpressure runs before a commit (`make_room`), never after, so a write
   that returns an error was not applied. A checkpoint does not freeze again
   while an earlier frozen memtable still waits for its flush.

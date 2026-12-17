@@ -14,7 +14,10 @@
 //! - Every queue is bounded. Client requests are admitted into the input
 //!   queue only up to a count and a byte budget, and are otherwise rejected
 //!   with `Overloaded` immediately (R-LAT-2). Raft messages have reserved
-//!   room, so client overload cannot starve heartbeats and cause elections. Each request carries a deadline;
+//!   room, so client overload cannot starve heartbeats and cause elections.
+//!   Writes are paced first to what storage absorbs (R-LAT-4): a write
+//!   waits on its own task, never on the replica thread. Each request
+//!   carries a deadline;
 //!   writes whose deadline has passed are dropped, not proposed (R-API-3).
 //! - A node that is not the leader answers `NotLeader` with the leader's
 //!   address, and the client retries there.
@@ -36,6 +39,7 @@ use protobuf::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
+use zeta_core::lsm::pace::Pacer;
 use zeta_core::{Db, DbOptions, Error, IndexDef, ScanRequest, WriteOp};
 use zeta_proto::{
     self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, pb,
@@ -153,6 +157,11 @@ struct Ctx {
     db: Arc<Db>,
     input: smpsc::SyncSender<Input>,
     admission: Arc<Admission>,
+    /// Paces writes to what storage absorbs (R-LAT-4), from `epoch`.
+    pacer: std::sync::Mutex<Pacer>,
+    epoch: Instant,
+    /// The leader this node knows of, so that only the leader paces.
+    leader: Arc<AtomicU64>,
     cfg: Config,
 }
 
@@ -264,6 +273,9 @@ impl Server {
             db,
             input: input.clone(),
             admission,
+            pacer: std::sync::Mutex::new(Pacer::new()),
+            epoch: Instant::now(),
+            leader: leader.clone(),
             cfg,
         });
         let accept = tokio::spawn(async move {
@@ -699,6 +711,35 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
     let _ = writer.await;
 }
 
+/// Wait until storage can take a write of `bytes` (R-LAT-4). A write may
+/// wait at most half the time left before its deadline, leaving the other
+/// half for its commit; one that would have to wait longer is rejected at
+/// once with `Overloaded`, unexecuted, and takes no share of the rate.
+/// Only the leader paces: a follower forwards nothing and answers
+/// `NotLeader` without delay.
+async fn pace(ctx: &Ctx, bytes: usize, deadline: Instant) -> Result<(), Error> {
+    if ctx.leader.load(Ordering::Relaxed) != ctx.cfg.id {
+        return Ok(());
+    }
+    let debt = ctx.db.storage_debt();
+    let now = Instant::now();
+    let left = deadline.saturating_duration_since(now).as_nanos() as u64;
+    let wait = {
+        let since = now.duration_since(ctx.epoch).as_nanos() as u64;
+        // Invariant: no code panics while holding this lock.
+        let mut pacer = ctx.pacer.lock().expect("pacer lock poisoned");
+        pacer.admit(since, bytes as u64, debt, left / 2)
+    };
+    match wait {
+        None => Err(Error::Overloaded),
+        Some(0) => Ok(()),
+        Some(w) => {
+            tokio::time::sleep_until((now + Duration::from_nanos(w)).into()).await;
+            Ok(())
+        }
+    }
+}
+
 /// Queue a client request for the replica thread, if admission allows.
 fn submit(ctx: &Ctx, i: Input) -> Result<(), Error> {
     let bytes = i
@@ -822,11 +863,11 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
             ),
         )?,
         write => {
+            // What the write carries (value, keys, names), plus a fixed
+            // cost per write.
+            let bytes = write.encoded_len() + 64;
             let op = wire::write_op_from_pb(write)?;
-            let bytes = match &op {
-                WriteOp::Put { value, .. } => value.len() + 64,
-                _ => 64,
-            };
+            pace(ctx, bytes, deadline).await?;
             submit(
                 ctx,
                 Input::Write {

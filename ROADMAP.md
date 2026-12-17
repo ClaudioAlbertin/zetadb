@@ -159,8 +159,10 @@ E-0043), measured against redb (E-0044: the stall is gone, write tails drop
 use the file system directly, which the simulator cannot drive (R-EXEC-3).
 Still to do:
 - split merges into bounded steps (today one merge can rewrite all data);
-- shed writes at admission when storage falls behind, instead of stalling
-  apply (R-LAT-2);
+- ~~shed writes at admission when storage falls behind, instead of
+  stalling apply (R-LAT-2)~~: done, writes are paced at admission
+  (R-LAT-4, E-0071), provisionally; followers' debt is not yet seen
+  (TODO T-022);
 - make the simulator's directory sync per entry, to check POSIX ordering;
 - make the adopted format ready for stage 3 (E-0045): a per-entry
   timestamp for MVCC, range tombstones for range-scoped snapshot installs,

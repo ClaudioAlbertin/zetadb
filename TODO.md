@@ -17,16 +17,19 @@ How to use it:
 
 ## Now
 
-- T-002 · 2026-12-17 · Gradual write throttling (storage proposal A4,
-  architecture P9; approved). Compaction cannot keep up with ingest at 5 M
-  keys, and writers then stop dead instead of slowing down. Plan: the
-  engine reports its debt (frozen memtables, level-0 runs, compaction bytes
-  owed); a deterministic pacer turns it into a wait per write, the admitted
-  rate falling as debt grows and recovering as it shrinks, as RocksDB's
-  delayed writes do. Needs spec text first (§4.2's promise that compaction
-  "can never fall behind far enough to stall"). Then paced compaction (A7),
-  and revisit level-0 merges and priorities, which did not help without it
-  (E-0069).
+- T-021 · 2026-12-17 · Win back the throughput write pacing costs
+  (E-0071, R-LAT-4, committed provisionally: walk it back if something
+  better turns up). Paced overwrites run at about 200 k/s at 1 M keys
+  where an unpaced run that keeps up does 528 k/s, and pacing raises write
+  amplification. Make compaction cheaper (T-013), then try paced
+  compaction (A7), merging level 0 into itself while level 1 is busy, and
+  a soft limit that follows compaction's measured rate. Judge each on at
+  least three runs.
+- T-022 · 2026-12-17 · A leader paces writes by its own storage debt
+  only. A follower that falls behind is not seen, and is caught only by
+  its own hard limits on the replica thread (T-015). Report followers'
+  debt to the leader, for example with heartbeat responses (replication:
+  gated).
 
 ## Next
 
@@ -111,6 +114,22 @@ How to use it:
   memtables only so that the starvation test can read it (00d5f17, E-0067):
   a public API shaped by one test. Give the engine a statistic or a test
   hook instead, and let `make_room` return `()` again.
+  The starvation test itself still fails rarely: once in the quick tier
+  on 2026-12-17 (rounds `[4, 0, 3, 2, 0]`), against 21 passes alone or
+  with the other engine tests. It times threads, so the fix belongs with
+  the hook: drive the flush and the writer step by step instead.
+- T-023 · 2026-12-17 · Open points from the review of write pacing
+  (E-0071):
+  - writes waiting in `pace` hold their request bodies but are outside
+    the queued-bytes budget, bounded only by in-flight requests per
+    connection; count them in admission;
+  - `Overloaded` carries no retry hint, though the pacer knows the wait
+    (R-LAT-2 asks for one; a wire change, so gated);
+  - nothing checks the server's pacing end to end (refusal before the
+    deadline, nothing executed, debt held below the hard limits under
+    sustained overload), and the server loop is not under the simulator;
+  - the pacer is one mutex shared by every connection, which R-EXEC-1
+    rules out once execution is per core.
 - T-015 · 2026-12-17 · `make_room` runs on the replica thread, so a write
   stall there also stops Raft ticks (A4 moves throttling above the
   engine).
