@@ -695,7 +695,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::UniqueViolation { .. } => (C::UniqueViolation, None),
         Error::LimitExceeded(_) => (C::LimitExceeded, None),
         Error::InvalidArgument(_) => (C::InvalidArgument, None),
-        Error::Overloaded => (C::Overloaded, None),
+        Error::Overloaded { .. } => (C::Overloaded, None),
         Error::DeadlineExceeded => (C::DeadlineExceeded, None),
         Error::Unavailable(_) => (C::Unavailable, None),
         Error::Storage(_) => (C::Storage, None),
@@ -720,12 +720,17 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::OutOfRange { change, value } => (Some(*change), Some(*value)),
         _ => (None, None),
     };
+    let retry_after_ms = match e {
+        Error::Overloaded { retry_after_ms } => *retry_after_ms,
+        _ => None,
+    };
     pb::Error {
         code: code as i32,
         message,
         current_version,
         change,
         counter_value,
+        retry_after_ms,
     }
 }
 
@@ -749,7 +754,9 @@ pub fn error_from_pb(e: pb::Error) -> Error {
         C::UniqueViolation => Error::UniqueViolation { index: m },
         C::LimitExceeded => Error::LimitExceeded(limit_name(&m)),
         C::InvalidArgument => Error::InvalidArgument(m),
-        C::Overloaded => Error::Overloaded,
+        C::Overloaded => Error::Overloaded {
+            retry_after_ms: e.retry_after_ms,
+        },
         C::DeadlineExceeded => Error::DeadlineExceeded,
         C::Unavailable => Error::Unavailable(m),
         C::Storage => Error::Storage(m),
@@ -905,7 +912,12 @@ mod tests {
             },
             Error::LimitExceeded("key size"),
             Error::UniqueViolation { index: "u".into() },
-            Error::Overloaded,
+            Error::Overloaded {
+                retry_after_ms: None,
+            },
+            Error::Overloaded {
+                retry_after_ms: Some(40),
+            },
             Error::NotLeader { leader: None },
             Error::SessionExpired,
             Error::OutOfRange {

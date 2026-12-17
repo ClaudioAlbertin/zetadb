@@ -29,6 +29,8 @@ pub use zeta_core::{Component, Condition, IndexKey, ScanItem, tuple};
 
 /// Pause before retrying when no leader is known or a node is unreachable.
 const RETRY_PAUSE: Duration = Duration::from_millis(20);
+/// The longest pause a server's retry hint makes the client take.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(1);
 /// Longest wait for a connection, so a node that drops packets costs a
 /// retry elsewhere rather than the whole deadline.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -675,9 +677,14 @@ impl Client {
                 // Overloaded: this attempt never ran, but an earlier one may
                 // have, and only a retry can tell.
                 Err(CallError {
-                    err: Error::Overloaded,
+                    err: Error::Overloaded { retry_after_ms },
                     ..
-                }) if *maybe_executed => tokio::time::sleep(RETRY_PAUSE).await,
+                }) if *maybe_executed => {
+                    // As long as the server asks, within reason: the
+                    // deadline still bounds the whole call.
+                    let hint = retry_after_ms.map(|ms| Duration::from_millis(u64::from(ms)));
+                    tokio::time::sleep(hint.unwrap_or(RETRY_PAUSE).min(MAX_RETRY_WAIT)).await;
+                }
                 // A server that refused it for its deadline never ran this
                 // attempt, but an earlier one may have.
                 Err(CallError {

@@ -145,6 +145,15 @@ impl Pacer {
         self.window_bytes += bytes;
         Some(wait)
     }
+
+    /// How long a write arriving at `now` would wait, in nanoseconds: the
+    /// retry hint for one refused (R-LAT-2).
+    pub fn backlog(&self, now: u64) -> u64 {
+        match self.rate {
+            Some(_) => self.next.saturating_sub(now),
+            None => 0,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +168,29 @@ mod tests {
             max_frozen: 4,
             l0_runs,
         }
+    }
+
+    /// A refused write's hint is the wait it would have had.
+    // spec: R-LAT-2, R-LAT-4
+    #[test]
+    fn a_refusal_knows_the_wait() {
+        let mut p = Pacer::new();
+        for i in 0..200 {
+            p.admit(i * MS, 100_000, debt(4), 0);
+        }
+        let now = 200 * MS;
+        let mut refused = None;
+        for i in 0..10_000 {
+            let t = now + i * 10_000;
+            if p.admit(t, 100_000, debt(8), 5 * MS).is_none() {
+                refused = Some(t);
+                break;
+            }
+        }
+        let t = refused.expect("a write was refused");
+        let wait = p.backlog(t);
+        assert!(wait > 5 * MS, "the hint {wait} ns exceeds the allowed wait");
+        assert_eq!(p.backlog(t + wait), 0, "the backlog drains by then");
     }
 
     // spec: R-LAT-4

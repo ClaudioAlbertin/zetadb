@@ -236,7 +236,8 @@ fn error(c: &mut Vec<Component>, e: &Error) {
         Error::UniqueViolation { index } => s(c, 6, index),
         Error::LimitExceeded(m) => s(c, 7, m),
         Error::InvalidArgument(m) => s(c, 8, m),
-        Error::Overloaded => c.push(Component::U64(9)),
+        // The hint is for the moment it was given: not remembered.
+        Error::Overloaded { .. } => c.push(Component::U64(9)),
         Error::DeadlineExceeded => c.push(Component::U64(10)),
         Error::Unavailable(m) => s(c, 11, m),
         Error::Storage(m) => s(c, 12, m),
@@ -330,7 +331,9 @@ impl Reader {
             },
             7 => Error::LimitExceeded(limit_name(&self.string()?)),
             8 => Error::InvalidArgument(self.string()?),
-            9 => Error::Overloaded,
+            9 => Error::Overloaded {
+                retry_after_ms: None,
+            },
             10 => Error::DeadlineExceeded,
             11 => Error::Unavailable(self.string()?),
             12 => Error::Storage(self.string()?),
@@ -373,7 +376,9 @@ mod tests {
             Error::UniqueViolation { index: "u".into() },
             Error::LimitExceeded("transaction size"),
             Error::InvalidArgument("x".into()),
-            Error::Overloaded,
+            Error::Overloaded {
+                retry_after_ms: None,
+            },
             Error::DeadlineExceeded,
             Error::Unavailable("u".into()),
             Error::Storage("s".into()),

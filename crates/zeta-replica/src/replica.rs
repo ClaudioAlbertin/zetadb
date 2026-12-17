@@ -987,7 +987,9 @@ impl Replica {
             // when too much is uncommitted (overload).
             Err(_) => {
                 let e = if self.is_leader() && self.node.raft.lead_transferee.is_none() {
-                    Error::Overloaded
+                    Error::Overloaded {
+                        retry_after_ms: None,
+                    }
                 } else {
                     not_leader()
                 };

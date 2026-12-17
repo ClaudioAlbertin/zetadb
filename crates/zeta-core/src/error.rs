@@ -22,8 +22,11 @@ pub enum Error {
     /// A hard limit (R-DATA-8) was exceeded. Names the limit.
     LimitExceeded(&'static str),
     InvalidArgument(String),
-    /// The server is over capacity; retry later (R-LAT-2).
-    Overloaded,
+    /// The server is over capacity; retry later (R-LAT-2), after about
+    /// `retry_after_ms` if the server could tell.
+    Overloaded {
+        retry_after_ms: Option<u32>,
+    },
     /// The request's deadline passed before it was executed (R-API-3).
     DeadlineExceeded,
     /// The server could not be reached or the connection failed.
@@ -60,7 +63,10 @@ impl fmt::Display for Error {
             Error::UniqueViolation { index } => write!(f, "unique index violation: {index}"),
             Error::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
             Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
-            Error::Overloaded => write!(f, "overloaded"),
+            Error::Overloaded {
+                retry_after_ms: Some(ms),
+            } => write!(f, "overloaded; retry after {ms} ms"),
+            Error::Overloaded { .. } => write!(f, "overloaded"),
             Error::DeadlineExceeded => write!(f, "deadline exceeded"),
             Error::Unavailable(m) => write!(f, "unavailable: {m}"),
             Error::Storage(m) => write!(f, "storage error: {m}"),

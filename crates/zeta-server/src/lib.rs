@@ -133,7 +133,9 @@ impl<'a> Reserved<'a> {
         if admission.reserve(bytes) {
             Ok(Reserved { admission, bytes })
         } else {
-            Err(Error::Overloaded)
+            Err(Error::Overloaded {
+                retry_after_ms: None,
+            })
         }
     }
 }
@@ -1077,14 +1079,18 @@ async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<
     }
     let now = Instant::now();
     let left = deadline.saturating_duration_since(now).as_nanos() as u64;
-    let wait = {
+    let (wait, backlog) = {
         let since = now.duration_since(ctx.epoch).as_nanos() as u64;
         // Invariant: no code panics while holding this lock.
         let mut pacer = ctx.pacer.lock().expect("pacer lock poisoned");
-        pacer.admit(since, bytes as u64, debt, left / 2)
+        let wait = pacer.admit(since, bytes as u64, debt, left / 2);
+        (wait, pacer.backlog(since))
     };
     match wait {
-        None => Err(Error::Overloaded),
+        // The hint: when the writes admitted so far will have gone.
+        None => Err(Error::Overloaded {
+            retry_after_ms: Some(backlog.div_ceil(1_000_000).clamp(1, u32::MAX as u64) as u32),
+        }),
         Some(0) => Ok(()),
         Some(w) => {
             tokio::time::sleep_until((now + Duration::from_nanos(w)).into()).await;
@@ -1099,7 +1105,9 @@ fn submit(ctx: &Ctx, i: Input) -> Result<(), Error> {
         .admitted_bytes()
         .expect("only client requests are submitted");
     if !ctx.admission.admit(ctx.cfg.input_queue, bytes) {
-        return Err(Error::Overloaded);
+        return Err(Error::Overloaded {
+            retry_after_ms: None,
+        });
     }
     send_admitted(ctx, i, bytes)
 }
@@ -1108,7 +1116,9 @@ fn submit(ctx: &Ctx, i: Input) -> Result<(), Error> {
 fn submit_reserved(ctx: &Ctx, i: Input, r: Reserved<'_>) -> Result<(), Error> {
     debug_assert_eq!(i.admitted_bytes(), Some(r.bytes));
     if !ctx.admission.admit_reserved(ctx.cfg.input_queue) {
-        return Err(Error::Overloaded);
+        return Err(Error::Overloaded {
+            retry_after_ms: None,
+        });
     }
     // Queued or not, `send_admitted` owns the bytes now.
     std::mem::forget(r);
@@ -1126,7 +1136,9 @@ fn send_admitted(ctx: &Ctx, i: Input, bytes: usize) -> Result<(), Error> {
         match e {
             // Cannot happen while admission holds (Raft has its own room),
             // but overload is the honest answer if it does.
-            smpsc::TrySendError::Full(_) => Error::Overloaded,
+            smpsc::TrySendError::Full(_) => Error::Overloaded {
+                retry_after_ms: None,
+            },
             // The node is stopping: nothing was executed, so retrying
             // elsewhere is safe.
             smpsc::TrySendError::Disconnected(_) => Error::NotLeader { leader: None },

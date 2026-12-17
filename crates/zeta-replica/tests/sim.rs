@@ -856,7 +856,7 @@ impl Sim {
                 // Rejected before execution under load: this attempt never
                 // happened. If an earlier one may have, the outcome is
                 // still unknown, so it is retried like one.
-                Err(Error::Overloaded) => {
+                Err(Error::Overloaded { .. }) => {
                     self.stats.timeouts += 1;
                     if client.attempts.len() <= 1 {
                         client.req = None;

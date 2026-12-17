@@ -215,7 +215,9 @@ impl Forwarder {
                 m.remove(&id);
             }
             return Err(match e {
-                mpsc::error::TrySendError::Full(_) => Error::Overloaded,
+                mpsc::error::TrySendError::Full(_) => Error::Overloaded {
+                    retry_after_ms: None,
+                },
                 mpsc::error::TrySendError::Closed(_) => {
                     self.drop_conn(addr, &c);
                     not_sent()

@@ -308,6 +308,9 @@ message Error {
   // counter's value before it.
   optional uint32 change = 4;
   optional sint64 counter_value = 5;
+  // OVERLOADED only: about how long to wait before retrying, when the
+  // server can tell (R-LAT-2).
+  optional uint32 retry_after_ms = 6;
 }
 
 message Response {

@@ -145,8 +145,6 @@ How to use it:
   E-0066) is an estimate; measure real memory against the counted size.
 - T-023 · 2026-12-17 · Open points from the review of write pacing
   (E-0071):
-  - `Overloaded` carries no retry hint, though the pacer knows the wait
-    (R-LAT-2 asks for one; a wire change, so gated);
   - nothing checks the server's pacing end to end (refusal before the
     deadline, nothing executed, debt held below the hard limits under
     sustained overload), and the server loop is not under the simulator;

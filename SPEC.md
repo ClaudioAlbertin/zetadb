@@ -562,7 +562,9 @@ Latency targets, measured at the server and excluding the client's network hop:
   exception is node or zone failure, which is covered by R-HA-3.
 - **R-LAT-2** Above capacity, the server MUST **shed load with a fast error**
   (`Overloaded`, with a retry hint) instead of queueing without bound. Every
-  queue is bounded.
+  queue is bounded. The hint, `retry_after_ms`, is given when the server
+  knows the wait: a write refused by pacing (R-LAT-4) is told when the
+  writes admitted before it will have gone. A full queue gives no hint.
 
 ### 4.2 Eliminated latency hazards [DECIDED in principle]
 

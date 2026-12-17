@@ -193,7 +193,7 @@ async fn expired_requests_are_not_executed() {
         match r {
             Ok(_) => assert!(stored.is_some(), "acknowledged write {i} missing"),
             // These promise the write was never executed (R-API-5).
-            Err(Error::DeadlineExceeded) | Err(Error::Overloaded) => {
+            Err(Error::DeadlineExceeded) | Err(Error::Overloaded { .. }) => {
                 assert!(
                     stored.is_none(),
                     "write {i} reported as not executed was applied"
