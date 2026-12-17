@@ -882,13 +882,14 @@ impl Lsm {
             sink.done.push(Arc::new(w.finish(self.cache.clone())?));
         }
         let new = std::mem::take(&mut sink.done);
-        let _w = self.write.lock().expect("write lock poisoned");
+        // The same lock order as `install_range`: merge, flushing, write.
+        let _m = self.merge.write().expect("merge lock poisoned");
         // No flush in progress, and none starts while this holds the lock.
         let mut _f = self.flushing.lock().expect("flush lock poisoned");
         while !_f.is_empty() {
             _f = self.flushed.wait(_f).expect("flush lock poisoned");
         }
-        let _m = self.merge.write().expect("merge lock poisoned");
+        let _w = self.write.lock().expect("write lock poisoned");
         let old: Vec<Arc<Run>> = self.version().runs().cloned().collect();
         // On failure, the sink's drop removes the new runs.
         self.commit(|_| Version {
@@ -946,14 +947,18 @@ impl Lsm {
         {
             return Err(Error::InvalidArgument("keys outside the span".into()));
         }
-        let _w = self.write.lock().expect("write lock poisoned");
+        // Wait for merges and flushes in progress before taking the write
+        // lock, so writers (other ranges') never wait on them (T-029).
+        // Lock order: merge, flushing, write; writers take only the last.
+        let _m = self.merge.write().expect("merge lock poisoned");
         // No flush in progress, and none starts while this holds the lock:
         // a flush would put its run above the new one.
         let mut _f = self.flushing.lock().expect("flush lock poisoned");
         while !_f.is_empty() {
             _f = self.flushed.wait(_f).expect("flush lock poisoned");
         }
-        let _m = self.merge.write().expect("merge lock poisoned");
+        // Held only to check the memtables and commit.
+        let _w = self.write.lock().expect("write lock poisoned");
         if self.span_in_memtables(lo, hi) {
             return Err(Error::InvalidArgument(
                 "a memtable holds keys in the span; flush it first".into(),

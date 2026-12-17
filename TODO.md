@@ -106,9 +106,9 @@ How to use it:
 - T-029 · 2026-12-17 · Range snapshots in a shared engine (E-0081):
   before replicas use them, bound the receiver's memory (cut the run, or
   install several level-0 runs), keep one cursor over the old state
-  instead of a scan per entry, budget deletions per chunk, crash-test
-  the install, and stop waiting for flushes and compactions under the
-  engine's write lock. M3 must move range identity out of keyspace ids.
+  instead of a scan per entry, budget deletions per chunk, and
+  crash-test the install. M3 must move range identity out of keyspace
+  ids. (Installs no longer wait for merges under the write lock.)
 - T-028 · 2026-12-17 · Shared-log retention (E-0085): a range that pins
   the oldest segment past the log limit now compacts. Still open: the
   log's size is bounded by ranges times their limit, not by one limit

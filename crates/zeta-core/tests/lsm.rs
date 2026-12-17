@@ -1044,3 +1044,43 @@ fn memtables_count_everything_they_hold() {
     drop(lsm);
     check(&open());
 }
+
+/// A range snapshot install waits for merges in progress without holding
+/// up writers meanwhile: other ranges share the engine (T-029).
+// spec: R-LAT-1, R-STOR-5
+#[test]
+fn a_range_install_waiting_for_a_merge_lets_writes_through() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let lsm = Arc::new(Lsm::open(Arc::new(SimVfs::new()), "t", LsmOptions::default()).unwrap());
+    // Level-0 runs until a merge is due (each unit of background work
+    // flushes one frozen memtable first), then hold one open.
+    for tag in 1..=8u8 {
+        lsm.write(|w| w.insert(&[b'a', tag], b"v")).unwrap();
+        lsm.freeze(u64::from(tag));
+    }
+    while lsm.frozen() > 0 {
+        lsm.background_work().unwrap();
+    }
+    let job = lsm.start_compaction().unwrap().expect("a merge is due");
+    let mut sink = lsm.range_sink();
+    lsm.sink_put(&mut sink, b"z1", b"v").unwrap();
+    let installer = lsm.clone();
+    let install = std::thread::spawn(move || installer.install_range(b"z", None, sink));
+    std::thread::sleep(Duration::from_millis(100));
+    let (tx, rx) = mpsc::channel();
+    let writer = lsm.clone();
+    let write = std::thread::spawn(move || {
+        writer.write(|w| w.insert(b"b", b"v")).unwrap();
+        tx.send(()).unwrap();
+    });
+    let wrote = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    job.finish().unwrap();
+    install.join().unwrap().unwrap();
+    write.join().unwrap();
+    assert!(
+        wrote,
+        "a write waited for an install that waited for a merge"
+    );
+    assert_eq!(lsm.read().get(b"z1").unwrap(), Some(b"v".to_vec()));
+}
