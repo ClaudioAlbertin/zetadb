@@ -437,6 +437,15 @@ async fn raw_call_on(
     origin: Option<Origin>,
     op: zeta_proto::pb::request::Op,
 ) -> zeta_proto::pb::Response {
+    raw_call_flags(s, origin, op, 0).await
+}
+
+async fn raw_call_flags(
+    s: &mut tokio::net::TcpStream,
+    origin: Option<Origin>,
+    op: zeta_proto::pb::request::Op,
+    flags: u16,
+) -> zeta_proto::pb::Response {
     use prost::Message;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zeta_proto::{self as wire, pb};
@@ -446,7 +455,7 @@ async fn raw_call_on(
         origin: origin.map(wire::origin_to_pb),
         op: Some(op),
     };
-    wire::encode_frame(&mut out, 1, wire::MSG_REQUEST, &req);
+    wire::encode_frame_with(&mut out, 1, wire::MSG_REQUEST, flags, &req);
     s.write_all(&out).await.unwrap();
     let mut h = [0u8; wire::HEADER_LEN];
     s.read_exact(&mut h).await.unwrap();
@@ -1126,5 +1135,91 @@ async fn a_range_count_is_recorded_once() {
             .unwrap()
             .trim(),
         "4"
+    );
+}
+
+/// A client that does not follow leaders is served by any node: each
+/// forwards a request to its range's leader once. One that asks for
+/// redirects gets them.
+// spec: R-WIRE-2, R-PART-5
+#[tokio::test(flavor = "multi_thread")]
+async fn any_node_forwards_to_the_range_leader() {
+    use zeta_proto::{self as wire, pb};
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        let cfg = Config {
+            ranges: 4,
+            ..node_config(id, &peers, &data)
+        };
+        nodes.insert(id, Server::start(cfg).await.unwrap());
+    }
+    let leaders = range_leaders(&nodes, 4).await;
+    let names = three_keyspaces_in_three_ranges(4);
+    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
+    // Each keyspace is created through a node that does not lead its range.
+    for ks in &names {
+        let range = zeta_core::layout::keyspace_range(ks, 4);
+        let other = (1..=3).find(|id| *id != leaders[range as usize]).unwrap();
+        let op = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
+            name: ks.clone(),
+            indexes: vec![],
+        });
+        let r = raw_call(addr(other), None, op).await;
+        assert!(
+            matches!(r.result, Some(pb::response::Result::Ok(_))),
+            "{r:?}"
+        );
+    }
+    // Every node takes writes and strong reads for every range.
+    for (i, ks) in names.iter().enumerate() {
+        for id in 1..=3u64 {
+            let v = vec![i as u8, id as u8];
+            let put = wire::write_op_to_pb(&WriteOp::Put {
+                keyspace: ks.clone(),
+                pk: tuple![1u64],
+                value: v.clone(),
+                keys: None,
+                cond: None,
+            });
+            let r = raw_call(addr(id), None, put).await;
+            assert!(
+                matches!(r.result, Some(pb::response::Result::Write(_))),
+                "{r:?}"
+            );
+            for reader in 1..=3u64 {
+                let get = pb::request::Op::Get(pb::GetRequest {
+                    keyspace: ks.clone(),
+                    pk: Some(wire::tuple_to_pb(&tuple![1u64])),
+                });
+                let r = raw_call(addr(reader), None, get).await;
+                let Some(pb::response::Result::Get(g)) = r.result else {
+                    panic!("{r:?}");
+                };
+                assert_eq!(g.record.map(|r| r.value.to_vec()), Some(v.clone()));
+            }
+        }
+    }
+    // Asking for a redirect gets one, naming the leader.
+    let range = zeta_core::layout::keyspace_range(&names[0], 4);
+    let leader = leaders[range as usize];
+    let other = (1..=3).find(|id| *id != leader).unwrap();
+    let mut s = tokio::net::TcpStream::connect(addr(other)).await.unwrap();
+    let get = pb::request::Op::Get(pb::GetRequest {
+        keyspace: names[0].clone(),
+        pk: Some(wire::tuple_to_pb(&tuple![1u64])),
+    });
+    let r = raw_call_flags(&mut s, None, get, wire::FLAG_NO_FORWARD).await;
+    let Some(pb::response::Result::Error(e)) = r.result else {
+        panic!("{r:?}");
+    };
+    assert_eq!(
+        wire::error_from_pb(e),
+        Error::NotLeader {
+            leader: Some(peers[&leader].clone())
+        }
     );
 }

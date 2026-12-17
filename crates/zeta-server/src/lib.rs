@@ -23,10 +23,12 @@
 //!   carries a deadline;
 //!   writes whose deadline has passed are dropped, not proposed (R-API-3).
 //! - Each request goes to the range holding its keyspace
-//!   (`wire::request_range`). A node that does not lead that range answers
-//!   `NotLeader` with the range leader's address, and the client retries
-//!   there.
+//!   (`wire::request_range`). A node that does not lead that range forwards
+//!   the request to the range's leader (R-WIRE-2), or, if the request asks
+//!   for it with `FLAG_NO_FORWARD` (smart clients do), answers `NotLeader`
+//!   with the leader's address, and the client retries there.
 
+mod forward;
 mod logwriter;
 pub mod vfs;
 
@@ -48,8 +50,8 @@ use zeta_core::lsm::Lsm;
 use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{Db, DbOptions, Error, IndexDef, Origin, ScanRequest, Txn, WriteOp};
 use zeta_proto::{
-    self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_PEER, MSG_RAFT, MSG_REQUEST,
-    MSG_RESPONSE, ipb, pb,
+    self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_PEER, MSG_RAFT,
+    MSG_REQUEST, MSG_RESPONSE, ipb, pb,
 };
 pub use zeta_replica::Tuning;
 use zeta_replica::raft::prelude::Message as RaftMessage;
@@ -222,6 +224,8 @@ struct Ctx {
     /// the ranges this node leads. One value for the node, as there is one
     /// engine and one pacer.
     quorum_debt: Arc<std::sync::Mutex<Option<Debt>>>,
+    /// Connections to peers for requests this node forwards.
+    forwarder: forward::Forwarder,
     cfg: Config,
 }
 
@@ -366,6 +370,7 @@ impl Server {
             epoch: Instant::now(),
             leaders: leaders.clone(),
             quorum_debt,
+            forwarder: forward::Forwarder::default(),
             cfg,
         });
         let accept = tokio::spawn(async move {
@@ -964,7 +969,7 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
         let ctx = ctx.clone();
         let resp_tx = resp_tx.clone();
         tokio::spawn(async move {
-            let resp = match execute(&ctx, Bytes::from(body)).await {
+            let resp = match execute(&ctx, Bytes::from(body), h.flags).await {
                 Ok(r) => r,
                 Err(e) => pb::Response {
                     result: Some(pb::response::Result::Error(wire::error_to_pb(&e))),
@@ -1048,7 +1053,7 @@ async fn read_permit(ctx: &Ctx, range: u32, deadline: Instant) -> Result<(), Err
     }
 }
 
-async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
+async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Error> {
     use pb::request::Op;
     use pb::response::Result as R;
     let req = pb::Request::decode(body)
@@ -1059,6 +1064,20 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
         Duration::from_millis(req.timeout_ms as u64)
     };
     let deadline = Instant::now() + timeout;
+    // A range another node leads: forward the request there, unless it
+    // asks for a redirect (R-WIRE-2). With no leader known, it runs here
+    // and is answered `NotLeader`.
+    if flags & FLAG_NO_FORWARD == 0
+        && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
+    {
+        let range = wire::request_range(op, ctx.cfg.ranges)?;
+        let leader = ctx.leaders[range as usize].load(Ordering::Relaxed);
+        if leader != ctx.cfg.id
+            && let Some(addr) = ctx.cfg.peers.get(&leader)
+        {
+            return ctx.forwarder.forward(addr, req, deadline).await;
+        }
+    }
     let origin = wire::origin_from_pb(req.origin)?;
     let op = req
         .op

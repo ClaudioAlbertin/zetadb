@@ -240,6 +240,14 @@ request id names the range. A client asks any node for the topology
 (range count and known leaders) on connecting, then keeps a leader hint
 and a session per range and one connection per node.
 
+A node that does not lead a request's range forwards it to the leader it
+knows of (`forward.rs`, R-WIRE-2), over one multiplexed connection per
+peer, keeping the request's deadline and origin; with no leader known it
+answers `NotLeader`. A request with `FLAG_NO_FORWARD` in its frame header
+is never forwarded but redirected: the Rust client sets the flag, since
+it follows leaders itself, and so does a forwarding node, so a request
+is forwarded at most once.
+
 ### 3.3a Transactions (R-TXN-1..4, one range)
 
 A transaction is one log entry (`Command::txn`), so it commits in one

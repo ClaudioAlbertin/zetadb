@@ -139,7 +139,8 @@ Not done, carried forward:
     chunked fetches (E-0077).
   - **Peers are not authenticated**, and Raft frames arrive on the client
     port (Q-8, E-0041).
-  - **R-WIRE-2:** non-leaders redirect rather than forward (stage 3).
+  - ~~**R-WIRE-2:** non-leaders redirect rather than forward~~: nodes
+    forward since E-0087.
   - **R-STOR-2:** log segments carry no format version yet.
 
 ### Storage decision (before or early in stage 3)
@@ -182,8 +183,9 @@ Still to do:
   now run on a node over the shared engine and log, under simulation
   (E-0082). The server runs a fixed set of ranges, created with the
   cluster, and the client routes each request to its keyspace's range
-  leader (E-0084): M2 is done, short of its benchmark. Next: the meta
-  range and forwarding (M3).
+  leader (E-0084): M2 is done, short of its benchmark. Any node now
+  forwards a request to its range's leader (E-0087). Next: the meta range
+  (M3).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Timestamps.** HLC timestamps and MVCC in storage (R-TXN-7, R-STOR-4).
 - **Transactions.**

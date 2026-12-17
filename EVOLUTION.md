@@ -2778,3 +2778,39 @@ range simulation (seed 36: after a crash, a group's log has a gap). The
 change passes 160 seeds: 235,000 operations, 277 crashes and 641
 snapshot installs.
 
+## E-0087 · 2026-12-17 · Decision · Nodes forward requests to range leaders
+
+**Context.** R-WIRE-2 says any node accepts any request and forwards it,
+so a client that does not follow leaders still works. Until now a node
+that did not lead a request's range answered `NotLeader`, which only the
+Rust client handles. With several ranges (E-0084) a simple client, one
+connection to one node, would fail for most keyspaces.
+
+**Decision.**
+- A request for a range another node leads is forwarded to that node
+  over one multiplexed connection per peer, opened on first use. It
+  keeps what is left of its deadline and its origin (session and
+  sequence number), so a retry after a lost answer is still recognised.
+- A frame flag, `NO_FORWARD` (a wire change, header flag bit 0), asks
+  for the redirect instead. The Rust client sets it: it learns leaders
+  from redirects and saves the hop. A forwarding node sets it too, so a
+  request is forwarded at most once, and a stale leader answers with a
+  redirect that goes back to the client.
+- A request that fails before it is sent is answered `NotLeader` naming
+  the leader, so the client may go there itself. After it is sent, a
+  lost connection or a missed deadline makes the outcome unknown,
+  answered `Unavailable`, as for any request (R-API-5).
+- Forwarded requests need no queue limit of their own: the in-flight
+  limit of the connection they arrived on bounds them.
+
+**Evidence.** An end-to-end test on three nodes with four ranges sends
+keyspace creation, writes and strong reads through every node with no
+flag, and each succeeds and reads back what every other node wrote. The
+same read with the flag, sent to a node that does not lead, gets
+`NotLeader` naming the leader.
+
+**Open.** Forwarding uses the client port and is not authenticated
+(Q-8). A forwarded request crosses the network twice; smart clients
+avoid that. Scans that span pages are forwarded page by page, each a
+request of its own.
+

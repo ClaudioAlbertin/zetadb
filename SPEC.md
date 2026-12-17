@@ -703,8 +703,8 @@ The system tolerates, with no data loss:
     (R-API-6): a client registers a session in each range it writes to.
     Versions are unique and increasing per record (R-DATA-2), counted per
     range, and not comparable across ranges.
-  - **Not yet.** Nodes do not forward requests (R-WIRE-2); leaders spread
-    over nodes only as elections place them (R-PART-3).
+  - **Not yet.** Leaders spread over nodes only as elections place them
+    (R-PART-3).
 
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 
