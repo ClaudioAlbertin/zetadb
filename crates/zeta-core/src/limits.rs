@@ -9,3 +9,31 @@ pub const MAX_SCAN_BYTES: usize = 4 << 20;
 pub const MAX_NAME_BYTES: usize = 128;
 /// Conditions plus operations in one transaction (R-TXN-1, SPEC §2.3).
 pub const MAX_TXN_PARTS: usize = 256;
+
+/// Client sessions remembered at once (R-API-6, SPEC §2.3).
+pub const MAX_SESSIONS: usize = 16_384;
+/// Replies remembered per session, and so requests a client may have in
+/// flight in one session (R-API-6).
+pub const SESSION_WINDOW: u64 = 1024;
+
+/// Every limit's name, as `Error::LimitExceeded` carries it.
+pub const LIMIT_NAMES: &[&str] = &[
+    "key size",
+    "value size",
+    "indexes per keyspace",
+    "keys per record",
+    "scan limit",
+    "name length",
+    "transaction size",
+    "snapshot size",
+];
+
+/// The static name of a limit given as text, so errors that crossed the
+/// wire or were stored round-trip exactly.
+pub fn limit_name(s: &str) -> &'static str {
+    LIMIT_NAMES
+        .iter()
+        .find(|n| **n == s)
+        .copied()
+        .unwrap_or("unknown limit")
+}

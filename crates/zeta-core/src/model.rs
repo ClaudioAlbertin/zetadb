@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
 use crate::limits::*;
+use crate::session::Remembered;
 use crate::tuple::Tuple;
 use crate::types::*;
 
@@ -17,6 +18,16 @@ use crate::types::*;
 pub struct Model {
     keyspaces: BTreeMap<String, Keyspace>,
     version: u64,
+    /// Client sessions (R-API-6) and the clock that orders their use.
+    sessions: BTreeMap<u128, Session>,
+    session_clock: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Session {
+    last_used: u64,
+    /// Slot → the sequence number answered and its reply.
+    replies: BTreeMap<u64, (u64, Remembered)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,6 +113,85 @@ impl Model {
 
     pub fn last_version(&self) -> u64 {
         self.version
+    }
+
+    /// Register a client session (R-API-6); when the table is full, evict
+    /// the session used least recently.
+    pub fn register_session(&mut self, id: u128) {
+        self.session_clock += 1;
+        if !self.sessions.contains_key(&id) && self.sessions.len() >= MAX_SESSIONS {
+            let oldest = self
+                .sessions
+                .iter()
+                .map(|(id, s)| (s.last_used, *id))
+                .min()
+                .map(|(_, id)| id);
+            if let Some(oldest) = oldest {
+                self.sessions.remove(&oldest);
+            }
+        }
+        self.sessions.entry(id).or_default().last_used = self.session_clock;
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// What a request in a session gets before it is executed: `Some` if
+    /// it is not to be executed.
+    fn admit(&mut self, o: Origin) -> Option<Result<Remembered>> {
+        let Some(s) = self.sessions.get_mut(&o.session) else {
+            return Some(Err(Error::SessionExpired));
+        };
+        self.session_clock += 1;
+        s.last_used = self.session_clock;
+        match s.replies.get(&(o.seq % SESSION_WINDOW)) {
+            Some((seq, r)) if *seq == o.seq => Some(Ok(r.clone())),
+            Some((seq, _)) if *seq > o.seq => {
+                Some(Err(Error::Unavailable("reply forgotten".into())))
+            }
+            _ => None,
+        }
+    }
+
+    fn remember(&mut self, o: Origin, r: Remembered) {
+        if let Some(s) = self.sessions.get_mut(&o.session) {
+            s.replies.insert(o.seq % SESSION_WINDOW, (o.seq, r));
+        }
+    }
+
+    /// [`Model::apply`] for a write sent in a session: executed once.
+    pub fn apply_from(&mut self, origin: Option<Origin>, op: &WriteOp) -> Result<WriteOutcome> {
+        let Some(o) = origin else {
+            return self.apply(op);
+        };
+        match self.admit(o) {
+            Some(Ok(Remembered::Write(r))) => r,
+            Some(Ok(Remembered::Txn(_))) => Err(Error::InvalidArgument("reused".into())),
+            Some(Err(e)) => Err(e),
+            None => {
+                let r = self.apply(op);
+                self.remember(o, Remembered::Write(r.clone()));
+                r
+            }
+        }
+    }
+
+    /// [`Model::apply_txn`] for a transaction sent in a session.
+    pub fn apply_txn_from(&mut self, origin: Option<Origin>, txn: &Txn) -> Result<TxnOutcome> {
+        let Some(o) = origin else {
+            return self.apply_txn(txn);
+        };
+        match self.admit(o) {
+            Some(Ok(Remembered::Txn(r))) => r,
+            Some(Ok(Remembered::Write(_))) => Err(Error::InvalidArgument("reused".into())),
+            Some(Err(e)) => Err(e),
+            None => {
+                let r = self.apply_txn(txn);
+                self.remember(o, Remembered::Txn(r.clone()));
+                r
+            }
+        }
     }
 
     pub fn keyspace_names(&self) -> Vec<String> {

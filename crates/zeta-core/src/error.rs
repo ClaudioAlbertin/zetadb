@@ -36,6 +36,9 @@ pub enum Error {
     NotLeader {
         leader: Option<String>,
     },
+    /// The request's client session is unknown or was evicted, so it was
+    /// not executed; register a new session (R-API-6).
+    SessionExpired,
 }
 
 impl fmt::Display for Error {
@@ -57,6 +60,7 @@ impl fmt::Display for Error {
             Error::Storage(m) => write!(f, "storage error: {m}"),
             Error::Corruption(m) => write!(f, "corruption: {m}"),
             Error::NotLeader { leader } => write!(f, "not the leader (leader: {leader:?})"),
+            Error::SessionExpired => write!(f, "session expired"),
         }
     }
 }

@@ -129,3 +129,210 @@ fn reopen_preserves_everything() {
     };
     assert!(same(&db.write(op.clone()), &model.apply(&op)));
 }
+
+/// Writes and transactions sent in client sessions, with retries, stale
+/// retries past the reply window and unknown sessions, interleaved with
+/// reopening the database and moving it by snapshot: the engine answers
+/// exactly as the model does.
+// spec: R-API-6, R-VER-1
+#[test]
+fn sessions_match_model() {
+    for seed in seeds(60) {
+        run_sessions(seed, 400);
+    }
+}
+
+/// A request sent in a session, kept so it can be retried unchanged.
+#[derive(Clone)]
+enum Sent {
+    Write(WriteOp),
+    Txn(Txn),
+}
+
+fn run_sessions(seed: u64, steps: usize) {
+    use std::collections::BTreeMap;
+    use zeta_core::limits::SESSION_WINDOW;
+    let mut rng = SimRng::new(seed);
+    let mut vfs = SimVfs::new();
+    let mut db = Db::open(Arc::new(vfs.clone()), "state", DbOptions::default()).unwrap();
+    let mut model = Model::new();
+    setup(&db, &mut model);
+    // Sessions 1..=4 get registered at some point; 9 never does.
+    let mut next_seq: BTreeMap<u128, u64> = BTreeMap::new();
+    let mut sent: BTreeMap<(u128, u64), Sent> = BTreeMap::new();
+    for step in 0..steps {
+        let ctx = format!("seed {seed} step {step}");
+        let session = if rng.chance(1, 20) {
+            9
+        } else {
+            rng.range(1, 5) as u128
+        };
+        // A new request, a retry of one already sent, or one so old its
+        // reply slot has moved on.
+        let next = *next_seq.get(&session).unwrap_or(&0);
+        let seq = match rng.below(10) {
+            0..=5 => {
+                // Jump ahead now and then, so slots wrap around.
+                let s = next
+                    + if rng.chance(1, 10) {
+                        rng.range(1, 2000)
+                    } else {
+                        0
+                    };
+                next_seq.insert(session, s + 1);
+                s
+            }
+            6..=8 if next > 0 => next - 1 - rng.range(0, next.min(5)),
+            _ => next.saturating_sub(1024 + rng.range(0, 3)),
+        };
+        let origin = Some(Origin { session, seq });
+        match rng.below(12) {
+            0 => {
+                let id = if session == 9 { 1 } else { session };
+                db.register_session_at(id, None).unwrap();
+                model.register_session(id);
+            }
+            1..=6 => {
+                // A batch as the server builds one from many clients: the
+                // same request twice (an original and its retry), other
+                // sessions, writes in no session, and a request in the
+                // same reply slot as another.
+                let mut origins = Vec::new();
+                for _ in 0..rng.range(1, 5) {
+                    origins.push(match rng.below(5) {
+                        0 | 1 => origin,
+                        2 => None,
+                        3 => Some(Origin {
+                            session: rng.range(1, 5) as u128,
+                            seq: rng.range(0, 3000),
+                        }),
+                        _ => Some(Origin {
+                            session,
+                            seq: seq + SESSION_WINDOW,
+                        }),
+                    });
+                }
+                let ops: Vec<WriteOp> = origins
+                    .iter()
+                    .map(|o| match o.and_then(|o| sent.get(&(o.session, o.seq))) {
+                        Some(Sent::Write(op)) => op.clone(),
+                        _ => write_op(&mut rng),
+                    })
+                    .collect();
+                let got = db.write_batch_from_at(&ops, &origins, None).unwrap();
+                for ((op, g), &origin) in ops.iter().zip(&got).zip(&origins) {
+                    if let Some(o) = origin {
+                        sent.entry((o.session, o.seq))
+                            .or_insert(Sent::Write(op.clone()));
+                    }
+                    let want = model.apply_from(origin, op);
+                    assert!(
+                        same(g, &want),
+                        "{ctx}: {origin:?} {op:?}\n engine: {g:?}\n model:  {want:?}"
+                    );
+                }
+            }
+            7..=9 => {
+                let t = match sent.get(&(session, seq)) {
+                    Some(Sent::Txn(t)) => t.clone(),
+                    _ => txn(&mut rng),
+                };
+                sent.entry((session, seq)).or_insert(Sent::Txn(t.clone()));
+                let a = db.write_txn_from_at(&t, origin, None).unwrap();
+                let b = model.apply_txn_from(origin, &t);
+                assert!(
+                    same_txn(&a, &b),
+                    "{ctx}: {origin:?} txn {t:?}\n engine: {a:?}\n model:  {b:?}"
+                );
+            }
+            10 => {
+                // Reopen: the sessions and their replies come back.
+                db.checkpoint().unwrap();
+                while db.background_work().unwrap() {}
+                drop(db);
+                db = Db::open(Arc::new(vfs.clone()), "state", DbOptions::default()).unwrap();
+            }
+            _ => {
+                // Move to another replica by snapshot.
+                let (at, data) = db.export_snapshot().unwrap();
+                vfs = SimVfs::new();
+                db = Db::open(Arc::new(vfs.clone()), "state", DbOptions::default()).unwrap();
+                db.import_snapshot(&data, at, 1).unwrap();
+            }
+        }
+        assert_eq!(db.sessions(), model.session_count(), "{ctx}: sessions");
+    }
+    assert_same_state(&db, &model, &format!("seed {seed} end"));
+}
+
+/// Registering one session more than the limit evicts the one used least
+/// recently, with its replies; its requests are then refused unexecuted.
+/// The table survives a reopen.
+// spec: R-API-6, R-DATA-8
+#[test]
+fn sessions_are_bounded_and_evicted_least_recently_used() {
+    let vfs = SimVfs::new();
+    let mut db = Db::open(Arc::new(vfs.clone()), "state", DbOptions::default()).unwrap();
+    let mut model = Model::new();
+    setup(&db, &mut model);
+    let max = zeta_core::limits::MAX_SESSIONS as u128;
+    for id in 0..max {
+        db.register_session_at(id, None).unwrap();
+        model.register_session(id);
+    }
+    let put = |pk: u64| WriteOp::Put {
+        keyspace: "b".into(),
+        pk: tuple![pk],
+        value: vec![1],
+        keys: None,
+        cond: None,
+    };
+    // Session 1 writes, then every other session is used after it, so
+    // session 1 becomes the least recently used, with replies to forget.
+    let o1 = Some(Origin { session: 1, seq: 5 });
+    let first = db.write_batch_from_at(&[put(7)], &[o1], None).unwrap();
+    assert!(same(&first[0], &model.apply_from(o1, &put(7))));
+    for id in (0..max).filter(|&id| id != 1) {
+        db.register_session_at(id, None).unwrap();
+        model.register_session(id);
+    }
+    let o = Some(Origin { session: 0, seq: 0 });
+    let a = db.write_batch_from_at(&[put(1)], &[o], None).unwrap();
+    assert!(same(&a[0], &model.apply_from(o, &put(1))));
+    db.register_session_at(max, None).unwrap();
+    model.register_session(max);
+    assert_eq!(db.sessions(), max as usize);
+    for (session, expired) in [(1, true), (0, false), (2, false), (max, false)] {
+        let o = Some(Origin { session, seq: 0 });
+        let got = db.write_batch_from_at(&[put(2)], &[o], None).unwrap();
+        let want = model.apply_from(o, &put(2));
+        assert!(
+            same(&got[0], &want),
+            "session {session}: {got:?} vs {want:?}"
+        );
+        assert_eq!(matches!(got[0], Err(Error::SessionExpired)), expired);
+    }
+    // Session 0's first reply is still remembered after a reopen.
+    db.checkpoint().unwrap();
+    while db.background_work().unwrap() {}
+    drop(db);
+    db = Db::open(Arc::new(vfs), "state", DbOptions::default()).unwrap();
+    assert_eq!(db.sessions(), max as usize);
+    let o = Some(Origin { session: 0, seq: 0 });
+    let got = db.write_batch_from_at(&[put(99)], &[o], None).unwrap();
+    assert_eq!(got, a, "the retry gets the first reply");
+    assert!(same(&got[0], &model.apply_from(o, &put(99))));
+
+    // Moved by snapshot, then session 1 comes back: its old reply is gone,
+    // so its old request runs again as new, and changes the record.
+    let (at, data) = db.export_snapshot().unwrap();
+    db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+    db.import_snapshot(&data, at, 1).unwrap();
+    assert_eq!(db.sessions(), max as usize);
+    db.register_session_at(1, None).unwrap();
+    model.register_session(1);
+    let again = db.write_batch_from_at(&[put(7)], &[o1], None).unwrap();
+    assert!(same(&again[0], &model.apply_from(o1, &put(7))));
+    assert_ne!(again, first, "a new version, not the forgotten reply");
+    assert_same_state(&db, &model, "end");
+}

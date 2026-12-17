@@ -1144,6 +1144,11 @@ impl WriteView {
         Ok(())
     }
 
+    /// The state this write started from, without its own writes.
+    pub fn base(&self) -> &ReadView {
+        &self.base
+    }
+
     /// Forget every write made so far in this view. What they copied stays
     /// in the chunk, counted by the next commit, as for an aborted write.
     pub fn discard(&mut self) {

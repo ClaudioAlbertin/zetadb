@@ -87,6 +87,14 @@ pub enum TxnPart {
     Op(usize),
 }
 
+/// A request's place in its client's session (R-API-6): the session's id
+/// and the request's sequence number in it. A retry carries the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Origin {
+    pub session: u128,
+    pub seq: u64,
+}
+
 /// What a transaction did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TxnOutcome {

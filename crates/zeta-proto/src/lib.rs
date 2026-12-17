@@ -507,6 +507,8 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::Storage(_) => (C::Storage, None),
         Error::Corruption(_) => (C::Corruption, None),
         Error::NotLeader { .. } => (C::NotLeader, None),
+        // Not on the wire yet: nothing sends a request in a session.
+        Error::SessionExpired => (C::Unavailable, None),
     };
     // The detail carried in each variant travels in `message`.
     let message = match e {

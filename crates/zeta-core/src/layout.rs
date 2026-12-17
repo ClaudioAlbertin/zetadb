@@ -24,6 +24,12 @@ pub const PREFIX_LEN: usize = 6;
 pub const SYSTEM_KS: u32 = 0;
 pub const CATALOG_INDEX: u16 = 0;
 pub const META_INDEX: u16 = 1;
+/// Client sessions (R-API-6): one header per session, `id` (16 bytes,
+/// big-endian) → when it was last used.
+pub const SESSION_INDEX: u16 = 2;
+/// Remembered replies: `id · slot` (u16, big-endian) → sequence number
+/// and reply.
+pub const REPLY_INDEX: u16 = 3;
 pub const PRIMARY_INDEX: u16 = 0;
 
 pub fn prefix(ks: u32, index: u16) -> Vec<u8> {
@@ -56,6 +62,19 @@ pub fn nonunique_entry_key(ks: u32, index: u16, key_enc: &[u8], pk_enc: &[u8]) -
 pub fn catalog_key(name: &str) -> Vec<u8> {
     let mut k = prefix(SYSTEM_KS, CATALOG_INDEX);
     k.extend_from_slice(name.as_bytes());
+    k
+}
+
+pub fn session_key(id: u128) -> Vec<u8> {
+    let mut k = prefix(SYSTEM_KS, SESSION_INDEX);
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+pub fn reply_key(id: u128, slot: u16) -> Vec<u8> {
+    let mut k = prefix(SYSTEM_KS, REPLY_INDEX);
+    k.extend_from_slice(&id.to_be_bytes());
+    k.extend_from_slice(&slot.to_be_bytes());
     k
 }
 

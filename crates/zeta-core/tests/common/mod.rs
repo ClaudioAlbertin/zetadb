@@ -169,6 +169,7 @@ pub fn same<T: PartialEq + std::fmt::Debug>(a: &Result<T>, b: &Result<T>) -> boo
     match (a, b) {
         (Ok(x), Ok(y)) => x == y,
         (Err(Error::InvalidArgument(_)), Err(Error::InvalidArgument(_))) => true,
+        (Err(Error::Unavailable(_)), Err(Error::Unavailable(_))) => true,
         (Err(Error::UniqueViolation { .. }), Err(Error::UniqueViolation { .. })) => true,
         (Err(x), Err(y)) => x == y,
         _ => false,

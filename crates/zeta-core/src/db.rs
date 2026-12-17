@@ -19,6 +19,7 @@ use crate::layout::{self, PREFIX_LEN, PRIMARY_INDEX, SEP};
 use crate::limits::*;
 use crate::lsm::{Lsm, LsmOptions, ReadView, WriteView};
 use crate::record::StoredRecord;
+use crate::session::{self, Admission, Remembered, Sessions};
 use crate::tuple::Tuple;
 use crate::types::*;
 use crate::vfs::Vfs;
@@ -36,6 +37,8 @@ pub struct Db {
 }
 
 struct WriterState {
+    /// Client sessions (R-API-6), indexed from their headers.
+    sessions: Sessions,
     /// The last version assigned.
     last_version: u64,
     /// The last replicated log index applied (0 outside replication).
@@ -43,6 +46,7 @@ struct WriterState {
 }
 
 const LAST_VERSION: &str = "last_version";
+const SESSION_CLOCK: &str = "session_clock";
 const APPLIED_INDEX: &str = "applied_index";
 
 impl Db {
@@ -176,7 +180,21 @@ fn load_state(store: &Lsm) -> Result<(Catalog, WriterState)> {
                 None => Ok(0),
             }
         };
+        let mut sessions = Sessions::default();
+        sessions.clock = meta_u64(SESSION_CLOCK)?;
+        let p = layout::prefix(layout::SYSTEM_KS, layout::SESSION_INDEX);
+        let mut end = p.clone();
+        end.push(0xFF);
+        view.scan(Bound::Included(&p), Bound::Excluded(&end), false, |k, v| {
+            let id = k[PREFIX_LEN..]
+                .try_into()
+                .map(u128::from_be_bytes)
+                .map_err(|_| Error::Corruption("bad session key".into()))?;
+            sessions.touch(id, session::decode_header(v)?);
+            Ok(true)
+        })?;
         let state = WriterState {
+            sessions,
             last_version: meta_u64(LAST_VERSION)?,
             applied: meta_u64(APPLIED_INDEX)?,
         };
@@ -381,14 +399,58 @@ impl Db {
         ops: &[WriteOp],
         at: Option<u64>,
     ) -> Result<Vec<Result<WriteOutcome>>> {
+        self.write_batch_from_at(ops, &[], at)
+    }
+
+    /// [`Db::write_batch_at`] for requests sent in client sessions
+    /// (R-API-6): `origins` holds one entry per op, or none at all. An op in
+    /// a session is executed once; a retry gets the reply it had.
+    pub fn write_batch_from_at(
+        &self,
+        ops: &[WriteOp],
+        origins: &[Option<Origin>],
+        at: Option<u64>,
+    ) -> Result<Vec<Result<WriteOutcome>>> {
+        assert!(
+            origins.is_empty() || origins.len() == ops.len(),
+            "one origin per op, or none"
+        );
         let mut guard = self.lock_writer();
         let cat = self.catalog();
         let mut version = guard.last_version;
+        let mut clock = guard.sessions.clock;
+        let mut touched = Vec::new();
         self.store.make_room()?;
         let results = self.store.write(|w| {
             let results: Vec<_> = ops
                 .iter()
-                .map(|op| apply(w, &cat, op, &mut version))
+                .enumerate()
+                .map(|(i, op)| {
+                    let Some(o) = origins.get(i).copied().flatten() else {
+                        return apply(w, &cat, op, &mut version);
+                    };
+                    if !guard.sessions.contains(o.session) {
+                        return Err(Error::SessionExpired);
+                    }
+                    clock += 1;
+                    touched.push((o.session, clock));
+                    w.insert(
+                        &layout::session_key(o.session),
+                        &session::encode_header(clock),
+                    )?;
+                    match session::admit(true, o, read_slot(w, o)?) {
+                        Admission::Answer(Remembered::Write(r)) => r,
+                        Admission::Answer(Remembered::Txn(_)) => Err(reused()),
+                        Admission::Refuse(e) => Err(e),
+                        Admission::Execute => {
+                            let r = apply(w, &cat, op, &mut version);
+                            if !r.as_ref().is_err_and(fatal) {
+                                remember(w, o, &Remembered::Write(r.clone()))?;
+                            }
+                            r
+                        }
+                    }
+                })
                 .collect();
             // A storage error inside an op poisons the whole batch.
             if let Some(Err(e @ (Error::Storage(_) | Error::Corruption(_)))) = results
@@ -400,10 +462,17 @@ impl Db {
             if version != guard.last_version {
                 w.insert(&layout::meta_key(LAST_VERSION), &version.to_be_bytes())?;
             }
+            if clock != guard.sessions.clock {
+                w.insert(&layout::meta_key(SESSION_CLOCK), &clock.to_be_bytes())?;
+            }
             record_applied(w, at)?;
             Ok(results)
         })?;
         guard.last_version = version;
+        guard.sessions.clock = clock;
+        for (id, at) in touched {
+            guard.sessions.touch(id, at);
+        }
         if let Some(i) = at {
             guard.applied = i;
             self.written(i);
@@ -423,36 +492,123 @@ impl Db {
     /// A transaction that is aborted, or malformed (empty or over the size
     /// limit), still records `at`.
     pub fn write_txn_at(&self, txn: &Txn, at: Option<u64>) -> Result<Result<TxnOutcome>> {
+        self.write_txn_from_at(txn, None, at)
+    }
+
+    /// [`Db::write_txn_at`] for a transaction sent in a client session
+    /// (R-API-6): executed once; a retry gets the reply it had.
+    pub fn write_txn_from_at(
+        &self,
+        txn: &Txn,
+        origin: Option<Origin>,
+        at: Option<u64>,
+    ) -> Result<Result<TxnOutcome>> {
         let mut guard = self.lock_writer();
         let cat = self.catalog();
         let mut version = guard.last_version;
+        let mut clock = guard.sessions.clock;
         self.store.make_room()?;
-        if let Err(e) = crate::model::check_txn(txn) {
-            if let Some(i) = at {
-                self.store.write(|w| record_applied(w, Some(i)))?;
-                guard.applied = i;
-                self.written(i);
-            }
-            return Ok(Err(e));
-        }
-        let outcome = self.store.write(|w| {
-            let outcome = txn_in(w, &cat, txn, &mut version)?;
-            if let TxnOutcome::Aborted(_) = outcome {
-                w.discard();
-                version = guard.last_version;
+        let result = self.store.write(|w| {
+            let admission = match origin {
+                None => Admission::Execute,
+                Some(o) if !guard.sessions.contains(o.session) => {
+                    Admission::Refuse(Error::SessionExpired)
+                }
+                Some(o) => session::admit(true, o, read_slot(w, o)?),
+            };
+            let result = match admission {
+                Admission::Answer(Remembered::Txn(r)) => r,
+                Admission::Answer(Remembered::Write(_)) => Err(reused()),
+                Admission::Refuse(e) => Err(e),
+                Admission::Execute => {
+                    let r = match crate::model::check_txn(txn) {
+                        Err(e) => Err(e),
+                        Ok(()) => Ok(txn_in(w, &cat, txn, &mut version)?),
+                    };
+                    if let Ok(TxnOutcome::Aborted(_)) = r {
+                        w.discard();
+                        version = guard.last_version;
+                    }
+                    if let Some(o) = origin {
+                        remember(w, o, &Remembered::Txn(r.clone()))?;
+                    }
+                    r
+                }
+            };
+            if let Some(o) = origin.filter(|o| guard.sessions.contains(o.session)) {
+                clock += 1;
+                w.insert(
+                    &layout::session_key(o.session),
+                    &session::encode_header(clock),
+                )?;
+                w.insert(&layout::meta_key(SESSION_CLOCK), &clock.to_be_bytes())?;
             }
             if version != guard.last_version {
                 w.insert(&layout::meta_key(LAST_VERSION), &version.to_be_bytes())?;
             }
             record_applied(w, at)?;
-            Ok(outcome)
+            Ok(result)
         })?;
         guard.last_version = version;
+        if clock != guard.sessions.clock {
+            let id = origin
+                .expect("the clock moves only for a request in a session")
+                .session;
+            guard.sessions.clock = clock;
+            guard.sessions.touch(id, clock);
+        }
         if let Some(i) = at {
             guard.applied = i;
             self.written(i);
         }
-        Ok(Ok(outcome))
+        Ok(result)
+    }
+
+    /// Register a client session (R-API-6), as the command at log index
+    /// `at`. Registering a known session only marks it used. When the table
+    /// is full, the session used least recently is evicted with its replies.
+    pub fn register_session_at(&self, id: u128, at: Option<u64>) -> Result<()> {
+        let mut guard = self.lock_writer();
+        let clock = guard.sessions.clock + 1;
+        let evict = if !guard.sessions.contains(id) && guard.sessions.len() >= MAX_SESSIONS {
+            guard.sessions.oldest()
+        } else {
+            None
+        };
+        self.store.make_room()?;
+        self.store.write(|w| {
+            if let Some(old) = evict {
+                w.remove(&layout::session_key(old))?;
+                let (lo, hi) = (layout::reply_key(old, 0), layout::reply_key(old, u16::MAX));
+                let mut slots = Vec::new();
+                w.base()
+                    .scan(Bound::Included(&lo), Bound::Included(&hi), false, |k, _| {
+                        slots.push(k.to_vec());
+                        Ok(true)
+                    })?;
+                for k in slots {
+                    w.remove(&k)?;
+                }
+            }
+            w.insert(&layout::session_key(id), &session::encode_header(clock))?;
+            w.insert(&layout::meta_key(SESSION_CLOCK), &clock.to_be_bytes())?;
+            record_applied(w, at)
+        })?;
+        if let Some(old) = evict {
+            guard.sessions.remove(old);
+        }
+        guard.sessions.clock = clock;
+        guard.sessions.touch(id, clock);
+        if let Some(i) = at {
+            guard.applied = i;
+            self.written(i);
+        }
+        Ok(())
+    }
+
+    /// How many client sessions are registered.
+    pub fn sessions(&self) -> usize {
+        self.lock_writer().sessions.len()
     }
 
     /// Convenience: one op in its own commit.
@@ -571,6 +727,28 @@ fn as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
         Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
         Bound::Unbounded => Bound::Unbounded,
     }
+}
+
+fn fatal(e: &Error) -> bool {
+    matches!(e, Error::Storage(_) | Error::Corruption(_))
+}
+
+fn reused() -> Error {
+    Error::InvalidArgument("sequence number already used by another kind of request".into())
+}
+
+/// The reply in `o`'s slot, with the sequence number it answered.
+fn read_slot(w: &WriteView, o: Origin) -> Result<Option<(u64, Remembered)>> {
+    w.get(&layout::reply_key(o.session, session::slot(o.seq)))?
+        .map(|v| session::decode_reply(&v))
+        .transpose()
+}
+
+fn remember(w: &mut WriteView, o: Origin, r: &Remembered) -> Result<()> {
+    w.insert(
+        &layout::reply_key(o.session, session::slot(o.seq)),
+        &session::encode_reply(o.seq, r),
+    )
 }
 
 /// A well-formed transaction within one write. Storage errors are `Err`;

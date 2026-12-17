@@ -216,6 +216,8 @@ possible (§4.3).
 | Max keys per record (all indexes together) | 64 *(tbd)* |
 | Max conditions plus operations per transaction | 256 *(tbd)* |
 | Max scan page size | 1000 records or 4 MiB, whichever comes first *(tbd)* |
+| Max client sessions (R-API-6) | 16,384 *(tbd)* |
+| Sequence numbers in flight per session | 1,024 *(tbd)* |
 
 - **R-DATA-8** Requests over any limit are rejected with an error, never
   truncated.
@@ -273,7 +275,42 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   anywhere. Clients follow redirects within the request deadline. They retry
   reads after any connection failure, but a write whose connection failed
   after it was sent has an **unknown outcome** and is reported as
-  `UNAVAILABLE`, never retried silently (see Q-21 for idempotency keys).
+  `UNAVAILABLE`, never retried silently, unless it belongs to a session
+  (R-API-6), which makes the retry safe.
+- **R-API-6** [PROPOSED] **Idempotent writes** (closes Q-21, E-0075).
+  - **Sessions.** A client may open a session: a 128-bit id it draws at
+    random and registers once. Registering is idempotent. Reads need no
+    session.
+  - **Sequence numbers.** Every write and transaction sent in a session
+    carries the session id and a sequence number, new for each request
+    and reused only to retry that same request, unchanged.
+  - **Remembered replies.** The replicated state keeps the reply to each
+    of the last 1,024 sequence numbers of a session, in slot `seq mod
+    1024`, written in the same commit as the request's effects. A request
+    whose reply is remembered is not executed again; the remembered reply
+    is returned, whatever the retry contains, except that a write numbered
+    like a remembered transaction, or the reverse, is refused as an invalid
+    argument, since that reply cannot answer it. So a client may retry a
+    write with an unknown outcome, within its deadline, and it takes
+    effect exactly once. Only writes and transactions carry an origin; any
+    other request that carries one is refused as an invalid argument.
+    Remembered replies are replicated state like records: at most sessions
+    times 1,024 of them, each no larger than the reply it holds.
+  - **In flight.** A client never sends sequence number `s + 1024` while
+    it may still retry `s`, so the reply to a request it may still retry
+    is never overwritten. A retry whose slot holds a newer request is
+    answered `UNAVAILABLE`: its outcome is unknown.
+  - **Eviction.** The number of sessions is bounded (§2.3). Registering
+    one more evicts the session used least recently, by a counter in the
+    replicated state, so every replica evicts the same one. A request in
+    an unknown or evicted session is refused with `SESSION_EXPIRED` and
+    not executed. The client then registers a new session; requests it
+    sent in the old one keep an unknown outcome.
+  - **Retries.** A client retries reads, registrations and writes in a
+    session after a failure whose outcome is unknown. Any other write it
+    does not retry after it may have been sent: its outcome is reported
+    unknown (R-API-5). If its deadline passes after any attempt may have
+    run, a write's outcome is reported unknown, never `DEADLINE_EXCEEDED`.
 
 ### 3.2 Consistency [PROPOSED]
 
@@ -868,7 +905,7 @@ tiers by how long they take. Every check below belongs to exactly one tier.
 | Q-17 | Should CDC events include the previous value? | §3.5 | Open |
 | Q-19 | Backups and point-in-time recovery: required before anyone runs ledgers or payments on Zeta | — | Open |
 | Q-20 | Multi-tenancy, isolation, quotas and metering for managed offerings | §1.3 | Open, later; must not be ruled out |
-| Q-21 | Idempotent requests, so that a retry after a timeout never applies a write twice | §3.1 | Open, high priority |
+| Q-21 | Idempotent requests, so that a retry after a timeout never applies a write twice | §3.1 | Proposed: sessions with remembered replies, R-API-6 (E-0075) |
 | Q-22 | Licence: permissive or source-available. This affects whether cloud providers adopt Zeta. The owner decides. | — | Open |
 | Q-23 | Online upgrades and compatibility of the on-disk and wire formats across versions | §5, §3.4 | Open |
 | Q-24 | Across regions: how standby regions replicate (per range or per node, log shipping or learners), how failover is decided, and when it ships | §6.4 | Open: R-HA-6 sets the targets |
