@@ -27,20 +27,18 @@ use hdrhistogram::Histogram;
 use zeta_client::Client;
 use zeta_core::rng::SimRng;
 use zeta_core::{
-    Condition, IndexDef, IndexKey, ScanRequest, Target, Txn, TxnCondition, TxnOutcome, WriteOp,
+    Condition, CounterChange, IndexDef, IndexKey, ScanRequest, Txn, TxnOutcome, TxnPart, WriteOp,
     tuple,
 };
 
 const PER_TENANT: u64 = 100;
 const KS: &str = "bench";
-/// W7: account id → balance (8 bytes, big-endian); transfer id → debit
-/// account, credit account and amount.
+/// W7: account id → balance in counter `BALANCE` (R-API-7), with an empty
+/// value; transfer id → debit account, credit account and amount.
 const ACCOUNTS: &str = "accounts";
 const TRANSFERS: &str = "transfers";
 const OPENING_BALANCE: u64 = 1_000_000;
-/// W7 retries a transfer whose accounts changed between reading and
-/// committing (Zeta only; Postgres locks the rows instead).
-const MAX_ATTEMPTS: u32 = 50;
+const BALANCE: u32 = 0;
 
 #[derive(Clone)]
 struct Opts {
@@ -139,10 +137,6 @@ enum Op {
     },
 }
 
-fn balance(value: &[u8]) -> u64 {
-    u64::from_be_bytes(value.try_into().expect("an 8-byte balance"))
-}
-
 /// The transfer record: debit, credit, amount.
 fn transfer_value(debit: u64, credit: u64, amount: u64) -> Vec<u8> {
     [debit, credit, amount]
@@ -151,74 +145,52 @@ fn transfer_value(debit: u64, credit: u64, amount: u64) -> Vec<u8> {
         .collect()
 }
 
-/// A W7 transfer on Zeta: read both balances with their versions, then
-/// commit both updates and the transfer record on the condition that
-/// neither account changed in between (R-TXN-4); on a conflict, read again.
-/// Two round trips, the reads in parallel. Returns the attempts it took.
+/// A W7 transfer on Zeta: one transaction of two checked adds and the
+/// transfer record (R-API-7). The debit may not go below zero; if it
+/// would, the transaction aborts and nothing changes, which is a valid
+/// outcome. No read and no version condition, so concurrent transfers on
+/// the same account never conflict and nothing is retried: one round trip.
 async fn zeta_transfer(
     c: &Client,
     id: u64,
     debit: u64,
     credit: u64,
     amount: u64,
-) -> Result<u32, String> {
-    for attempt in 1..=MAX_ATTEMPTS {
-        let (dk, ck) = (tuple![debit], tuple![credit]);
-        let (d, cr) = tokio::join!(c.get(ACCOUNTS, &dk), c.get(ACCOUNTS, &ck));
-        let (d, cr) = (
-            d.map_err(|e| e.to_string())?.expect("account exists"),
-            cr.map_err(|e| e.to_string())?.expect("account exists"),
-        );
-        let (from, to) = (balance(&d.value), balance(&cr.value));
-        if from < amount {
-            // Insufficient funds: a valid outcome that changes nothing.
-            return Ok(attempt);
+) -> Result<(), String> {
+    let amount = amount as i64;
+    let add = |pk: u64, change: CounterChange| WriteOp::Add {
+        keyspace: ACCOUNTS.into(),
+        pk: tuple![pk],
+        changes: vec![change],
+        cond: None,
+    };
+    let txn = Txn {
+        conditions: vec![],
+        ops: vec![
+            add(debit, CounterChange::new(BALANCE, -amount).min(0)),
+            add(credit, CounterChange::new(BALANCE, amount)),
+            WriteOp::Put {
+                keyspace: TRANSFERS.into(),
+                pk: tuple![id],
+                value: transfer_value(debit, credit, amount as u64),
+                keys: None,
+                cond: Some(Condition::NotExists),
+            },
+        ],
+    };
+    match c.txn(&txn).await.map_err(|e| e.to_string())? {
+        TxnOutcome::Committed(_) => Ok(()),
+        // Insufficient funds.
+        TxnOutcome::Aborted(failed)
+            if matches!(
+                failed.as_slice(),
+                [(TxnPart::Op(0), zeta_core::Error::OutOfRange { .. })]
+            ) =>
+        {
+            Ok(())
         }
-        let when = |pk: u64, version: u64| TxnCondition {
-            keyspace: ACCOUNTS.into(),
-            target: Target::Pk(tuple![pk]),
-            cond: Condition::VersionIs(version),
-        };
-        let put = |ks: &str, pk: u64, value: Vec<u8>, cond| WriteOp::Put {
-            keyspace: ks.into(),
-            pk: tuple![pk],
-            value,
-            keys: None,
-            cond,
-        };
-        let txn = Txn {
-            conditions: vec![when(debit, d.version), when(credit, cr.version)],
-            ops: vec![
-                put(
-                    ACCOUNTS,
-                    debit,
-                    (from - amount).to_be_bytes().to_vec(),
-                    None,
-                ),
-                put(ACCOUNTS, credit, (to + amount).to_be_bytes().to_vec(), None),
-                put(
-                    TRANSFERS,
-                    id,
-                    transfer_value(debit, credit, amount),
-                    Some(Condition::NotExists),
-                ),
-            ],
-        };
-        match c.txn(&txn).await.map_err(|e| e.to_string())? {
-            TxnOutcome::Committed(_) => return Ok(attempt),
-            TxnOutcome::Aborted(failed) => {
-                if failed
-                    .iter()
-                    .any(|(p, _)| !matches!(p, zeta_core::TxnPart::Condition(_)))
-                {
-                    return Err(format!("transfer {id} failed: {failed:?}"));
-                }
-            }
-        }
+        TxnOutcome::Aborted(failed) => Err(format!("transfer {id} failed: {failed:?}")),
     }
-    Err(format!(
-        "transfer {id} gave up after {MAX_ATTEMPTS} conflicts"
-    ))
 }
 
 fn pick(w: &str, rng: &mut SimRng, records: u64, next_id: &AtomicU64) -> Op {
@@ -500,9 +472,7 @@ impl Driver {
                     credit,
                     amount,
                 } => {
-                    return zeta_transfer(c, id, debit, credit, amount)
-                        .await
-                        .map(|_| ());
+                    return zeta_transfer(c, id, debit, credit, amount).await;
                 }
             }
             .map_err(|e| e.to_string()),
@@ -921,18 +891,32 @@ async fn load_accounts(o: &Opts) {
             let (c, next, records) = (c.clone(), next.clone(), o.records);
             tasks.push(tokio::spawn(async move {
                 loop {
-                    // One transaction per 250 accounts, under the limit of 256.
-                    let from = next.fetch_add(250, Ordering::Relaxed);
+                    // One transaction per 125 accounts, two operations
+                    // each, under the limit of 256.
+                    let from = next.fetch_add(125, Ordering::Relaxed);
                     if from >= records {
                         break;
                     }
-                    let ops = (from..(from + 250).min(records))
-                        .map(|id| WriteOp::Put {
-                            keyspace: ACCOUNTS.into(),
-                            pk: tuple![id],
-                            value: OPENING_BALANCE.to_be_bytes().to_vec(),
-                            keys: None,
-                            cond: Some(Condition::NotExists),
+                    let ops = (from..(from + 125).min(records))
+                        .flat_map(|id| {
+                            [
+                                WriteOp::Put {
+                                    keyspace: ACCOUNTS.into(),
+                                    pk: tuple![id],
+                                    value: Vec::new(),
+                                    keys: None,
+                                    cond: Some(Condition::NotExists),
+                                },
+                                WriteOp::Add {
+                                    keyspace: ACCOUNTS.into(),
+                                    pk: tuple![id],
+                                    changes: vec![CounterChange::new(
+                                        BALANCE,
+                                        OPENING_BALANCE as i64,
+                                    )],
+                                    cond: None,
+                                },
+                            ]
                         })
                         .collect();
                     let txn = Txn {
@@ -991,7 +975,8 @@ async fn check_ledger(o: &Opts) {
         loop {
             let page = c.scan(&req).await.expect("scan accounts");
             for item in &page.items {
-                total += balance(&item.record.value) as u128;
+                total += u128::try_from(item.record.counters[BALANCE as usize])
+                    .expect("a balance never goes below zero");
                 accounts += 1;
             }
             match page.cursor {

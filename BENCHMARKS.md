@@ -60,26 +60,30 @@ that much is not yet known.
 
 ## Ledger transfers (W7, 2026-12-17)
 
-Each system does a transfer the way an expert would. Zeta reads both
-balances with their versions, in parallel, then commits one transaction
-conditioned on those versions, retrying on a conflict: two round trips.
-Postgres runs one statement that updates both rows, locked in key order,
-under a `CHECK (balance >= 0)`, and inserts the transfer: one round trip.
-After each run the balances added up to what they started as.
+Each system does a transfer the way an expert would. Zeta commits one
+transaction of two checked adds on the balance counters, the debit bounded
+at zero, plus the transfer record (R-API-7, E-0076): one round trip, no
+read, no version condition. Postgres runs one statement that updates both
+rows, locked in key order, under a `CHECK (balance >= 0)`, and inserts the
+transfer: one round trip. After each run the balances added up to what
+they started as. All four rows were run back to back.
 
 | 64 clients, 20 s | transfers/s | p50 | p99 | p99.9 | max |
 |---|---|---|---|---|---|
-| Zeta, 1 node | 19.9 k | 2.9 ms | **9.5 ms** | **37 ms** | 331 ms |
-| Postgres 17, 1 node | 19.5 k | **1.8 ms** | 46 ms | 55 ms | **64 ms** |
-| Zeta, 3 nodes | 13.3 k | 4.4 ms | **10.8 ms** | 74 ms | 893 ms |
-| Postgres 17, quorum of 3 | 13.1 k | 4.4 ms | 13.4 ms | **66 ms** | **238 ms** |
+| Zeta, 1 node | **24.4 k** | 2.4 ms | **7.8 ms** | **37 ms** | 200 ms |
+| Postgres 17, 1 node | 20.7 k | **2.1 ms** | 38 ms | 49 ms | **60 ms** |
+| Zeta, 3 nodes | **14.5 k** | **3.8 ms** | **14 ms** | **60 ms** | **172 ms** |
+| Postgres 17, quorum of 3 | 12.3 k | 4.3 ms | 22 ms | 137 ms | 538 ms |
 
-Level on throughput. Zeta's extra round trip shows in its one-node
-median, and its worst transfers are slower. Accounts are drawn
-uniformly, so conflicts are rare; a hot account would hurt Zeta's
-optimistic retries more than Postgres's row locks. Server-side checked
-arithmetic (TODO T-011) would make a transfer one round trip with no
-conflicts, and it needs idempotent retries first.
+Zeta now leads on throughput and on the tail up to p99.9 in both setups;
+Postgres keeps a slightly better one-node median and worst case. Accounts
+are drawn uniformly, so conflicts were rare even before; the gain is the
+saved round trip. A hot-account (Zipf) run, where Zeta's old optimistic
+retries would have suffered most, is still to do.
+
+Earlier the same morning Zeta read both balances first and committed on
+their versions, two round trips: 19.9 k transfers/s on one node (p99
+9.5 ms, max 331 ms) and 13.3 k on three (p99 10.8 ms, max 893 ms).
 
 ## Storage engine against fjall and RocksDB (2026-12-17)
 
