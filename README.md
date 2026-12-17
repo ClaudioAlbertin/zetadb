@@ -87,6 +87,7 @@ and approve a short list of high-stakes changes.
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the code is built today. |
 | [EVOLUTION.md](EVOLUTION.md) | Why things are as they are: every decision, discovery and dead end, append-only. |
 | [ROADMAP.md](ROADMAP.md) | The stages and where we are. |
+| [TODO.md](TODO.md) | Concrete next steps, deferred work and known issues. |
 | [CLAUDE.md](CLAUDE.md) | The rules agents follow. |
 
 Testing is the backbone:

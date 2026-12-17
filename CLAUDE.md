@@ -15,6 +15,9 @@ Humans own the **intent** (the spec) and approve the changes listed in
 5. **[ARCHITECTURE.md](ARCHITECTURE.md)** says how the code is built today.
    Update it in the same change as any structural code change.
 6. **[ROADMAP.md](ROADMAP.md)** lists the stages and their status.
+   **[TODO.md](TODO.md)** lists the concrete next steps, deferred work and
+   issues noticed in passing. Read it at the start of a session; add to it
+   instead of dropping anything you defer or notice.
 7. **[research/](research/README.md)** records what we learned from other
    systems and from components we might adopt. It informs decisions and
    never overrides the spec.
