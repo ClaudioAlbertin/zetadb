@@ -1,0 +1,4 @@
+{"label":"zeta-1node","target":"zeta","workload":"w2","concurrency":256,"records":200000,"duration_s":20,"ops_per_s":36979,"p50_ms":6.015,"p95_ms":12.375,"p99_ms":17.663,"p999_ms":61.599,"max_ms":275.199,"errors":0}
+{"label":"zeta-1node","target":"zeta","workload":"w7","concurrency":256,"records":200000,"duration_s":20,"ops_per_s":37037,"p50_ms":6.679,"p95_ms":10.159,"p99_ms":14.183,"p999_ms":20.543,"max_ms":97.407,"errors":0}
+{"label":"postgres-1node","target":"postgres","workload":"w2","concurrency":256,"records":200000,"duration_s":20,"ops_per_s":19251,"p50_ms":5.551,"p95_ms":62.655,"p99_ms":73.535,"p999_ms":165.119,"max_ms":477.439,"errors":0}
+{"label":"postgres-1node","target":"postgres","workload":"w7","concurrency":256,"records":200000,"duration_s":20,"ops_per_s":15768,"p50_ms":6.095,"p95_ms":70.527,"p99_ms":79.935,"p999_ms":91.327,"max_ms":119.615,"errors":0}

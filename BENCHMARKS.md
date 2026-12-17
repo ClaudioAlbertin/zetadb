@@ -96,6 +96,18 @@ Earlier the same morning Zeta read both balances first and committed on
 their versions, two round trips: 19.9 k transfers/s on one node (p99
 9.5 ms, max 331 ms) and 13.3 k on three (p99 10.8 ms, max 893 ms).
 
+## More clients (2026-12-17)
+
+One node, W2 and W7 only, the same build and containers, 20 s each
+(`WORKLOADS=w2,w7 scripts/bench-stage2.sh 20 200000 <clients> zeta1,postgres`).
+At 64 clients both systems wait on their commits: Zeta used half of its
+2 CPUs, Postgres all of them (E-0091).
+
+| ops/s (p99) | Zeta, 64 | Postgres, 64 | Zeta, 256 | Postgres, 256 |
+|---|---|---|---|---|
+| W2 insert | 14.9 k (14 ms) | **24.5 k** (25 ms) | **37.0 k** (18 ms) | 19.3 k (74 ms) |
+| W7 transfer | **24.6 k** (6.7 ms) | 20.9 k (32 ms) | **37.0 k** (14 ms) | 15.8 k (80 ms) |
+
 ## One range against six (2026-12-17)
 
 Three Zeta nodes, the dataset spread over 12 keyspaces, run as one range

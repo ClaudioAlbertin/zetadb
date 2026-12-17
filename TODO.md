@@ -17,6 +17,26 @@ How to use it:
 
 ## Now
 
+- T-034 · 2026-12-17 · Put several transactions in one log entry, as
+  plain writes already share one (E-0091). Each W7 transfer is its own
+  Raft entry today; at 256 clients the replica thread spends most of its
+  time in Raft's per-entry work and caps transfers near 40 k/s with CPU
+  to spare elsewhere. Each transaction stays all or nothing and keeps its
+  own outcome (R-TXN-1 asks for one entry per transaction at most, not
+  one transaction per entry). Changes the replicated command format:
+  gated, its own commit.
+- T-035 · 2026-12-17 · Cut the hand-offs around a commit (E-0091): at 64
+  clients a W7 transfer spends about 0.8 ms in the server outside Raft
+  and the log (tokio task, input queue, replica thread, reply channel,
+  writer task) and about 0.8 ms between client and server, against 1.2 ms
+  waiting for its fsync. Measure each hop, then remove the costly ones.
+- T-036 · 2026-12-17 · Benchmark at more than one concurrency, and long
+  enough for Postgres to checkpoint (E-0091). At 64 clients both systems
+  are latency-bound, so the table compares commit latency, not capacity;
+  at 256 the order flips (W7: Zeta 37 k/s, Postgres 15.8 k/s). A 20 s run
+  also ends before Postgres writes its table pages, which Zeta pays for
+  every few seconds.
+
 - T-021 · 2026-12-17 · Win back the throughput write pacing costs
   (E-0071, R-LAT-4, committed provisionally: walk it back if something
   better turns up). Paced overwrites run at about 200 k/s at 1 M keys
@@ -35,7 +55,12 @@ How to use it:
   writers stall and bytes written (A8). Report run-to-run spread: two runs
   of the same build gave 443 k and 147 k overwrites/s.
 - T-005 · 2026-12-17 · I/O classes in the `Vfs`: bounded queue depth with
-  priority for log fsyncs, reads, flushes, compaction (A5).
+  priority for log fsyncs, reads, flushes, compaction (A5). Measured
+  need (E-0091): on the benchmark host, 50 MB/s of other writes on the
+  same disk slow a small log fsync from 0.7 to 2.4 ms, synced in steps or
+  not, and W2's fsyncs take 1.4-3.2 ms against W7's 0.7 ms for that
+  reason. Also consider a longer checkpoint interval than 64 MiB of log,
+  and document a separate log volume for Kubernetes.
 - T-006 · 2026-12-17 · Append-only manifest and misplaced-write protection
   (C1, C2). On-disk format change, approved; its own commit.
 - T-007 · 2026-12-17 · raft-rs: pin to a git revision (P1), and add

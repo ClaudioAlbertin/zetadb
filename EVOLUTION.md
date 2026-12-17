@@ -2941,3 +2941,46 @@ known) and passes after.
   drew an id starting with 0xFF. Whole-node simulation with many clients
   would have found it in a few seeds.
 
+## E-0091 · 2026-12-17 · Discovery · Where a commit's time goes at 64 clients
+
+**Question.** Why does Postgres win W2 (insert with two secondary keys)
+and only tie W7 (ledger transfer) in the standard benchmark, although
+Zeta's transfer is one blind round trip and Postgres's locks two rows?
+
+**Findings** (one node, 2 CPUs; temporary counters in the server, since
+removed):
+- **The benchmark measured latency, not capacity.** Its 64 clients each
+  wait for their reply, so throughput is 64 divided by commit latency.
+  Zeta used 50-75% of its 2 CPUs; Postgres used all of them. At 256
+  clients Zeta reached 37 k/s on both W2 and W7 while Postgres fell to
+  19.3 k (W2) and 15.8 k (W7), with p99 73-80 ms against Zeta's 14-18 ms.
+- **A W7 transfer at 64 clients takes about 2.8 ms:**
+  - about 1.2 ms waiting for the log fsync (fsyncs take about 0.72 ms,
+    the log writer is busy about 95% of the time, and each fsync carries
+    about 23 transfers: close to group commit's 1.5-cycle minimum);
+  - 8 us from durable to applied;
+  - about 0.8 ms in the server outside Raft and the log;
+  - about 0.8 ms between client and server.
+- **Every transaction is its own log entry.** Plain writes share one
+  entry per replica pass; transactions do not. At 256 clients the replica
+  thread was 60-70% busy, mostly in Raft's per-entry work, which is the
+  likely ceiling near 40 k/s.
+- **W2's fsyncs are slow because Zeta's own background writes share the
+  disk.** W2's log fsyncs took 1.4-3.2 ms against W7's 0.7 ms. A probe on
+  the same volume (btrfs on the host's one disk) showed 50 MB/s of other
+  writes slowing a small fsync from 0.7 to 2.4 ms, whether those writes
+  were synced as they went or not, so this is disk contention, not
+  ext4-style fsync entanglement. Both systems wrote about 4.5-4.8 KB per
+  insert overall, but Postgres writes only its WAL during a 20 s run and
+  defers table pages to a checkpoint minutes later, while Zeta flushes
+  and compacts every 64 MiB of log, every few seconds under W2.
+
+**What follows** (T-034, T-035, T-036, T-005): batch transactions into
+shared entries; cut the hand-offs around a commit; benchmark at several
+concurrencies and for long enough to include Postgres's checkpoints; give
+log fsyncs priority over background I/O, and run the log on its own
+volume in production. Changing the storage structure (B-epsilon trees,
+SplinterDB) would not help these workloads: the data fits in memory, and
+the cost is fsync latency and hand-offs, not lookups or write
+amplification.
+
