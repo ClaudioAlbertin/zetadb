@@ -180,12 +180,10 @@ Still to do:
 - **Verification.** A checker for the full guarantee in R-CONS-1, including the
   permitted R-CONS-7 anomaly, with large clock skew injected.
 - **Benchmarks.** W6, and how throughput scales with node count.
-  And a ledger workload run on Zeta, Postgres and TigerBeetle alike
+  And a ledger workload run on Zeta and Postgres alike
   (`research/ledgers-on-databases.md`): transfers between accounts with
   uniform and Zipf skew, a no-overdraft condition and an idempotency key,
-  batch sizes reported. It needs Zeta's transactions, and a TigerBeetle
-  client to drive it (a new crate, so human-gated). Until then TigerBeetle
-  runs only its own benchmark (`bench-stage2.sh ... tigerbeetle`).
+  batch sizes reported. It needs Zeta's transactions.
 
 ## Stage 4 — Read modes and CDC
 
@@ -266,6 +264,13 @@ Still to do:
   other databases in their own relaxed settings: Postgres with
   `synchronous_commit = off`, Redis with `appendfsync everysec`, RocksDB
   without a WAL sync, so the comparison stays fair.
+
+- **TigerBeetle comparison**, deferred to the far future by the owner.
+  `bench-stage2.sh ... tigerbeetle` still runs TigerBeetle's own benchmark
+  on request, but not by default. Comparing like for like would need the
+  ledger workload above and a TigerBeetle client crate (a new dependency,
+  human-gated). What we learned from TigerBeetle stays in
+  `research/tigerbeetle.md`.
 
 - **Go client.** The owner wants one; it is not started. It follows the Rust
   client's behaviour: multiplexing, deadlines, redirects, and retrying only

@@ -47,16 +47,19 @@ How to use it:
   ([raft-rs.md](research/raft-rs.md)).
 - T-008 · 2026-12-17 · BENCHMARKS.md still shows results from before
   leveled compaction. Refresh it from a full stage-2 run, including the
-  3-node Postgres quorum (`pgsync`) and TigerBeetle.
+  3-node Postgres quorum (`pgsync`) and the 3-node Redis shard (`redis3`).
 
 ## Later
 
 - T-009 · 2026-12-17 · Relaxed durability (R-STOR-3, Q-26, E-0070): a
   majority in memory or the leader alone, the bound on disk lag, how it is
-  chosen. Benchmark it against the others' relaxed modes.
-- T-010 · 2026-12-17 · Ledger workload on Zeta, Postgres and TigerBeetle
-  alike (ROADMAP stage 3). Needs Zeta transactions and a TigerBeetle client
-  crate (a new dependency: needs the owner's approval).
+  chosen. Benchmark it like for like against the others' relaxed modes:
+  Postgres with `synchronous_commit = off` (3 nodes too), Redis's 3-node
+  shard with `WAIT 1` and `appendfsync everysec` (`redis3` today waits
+  for fsyncs with `WAITAOF`), RocksDB without a log sync.
+- T-010 · 2026-12-17 · Ledger workload on Zeta and Postgres alike
+  (ROADMAP stage 3). Needs Zeta transactions. TigerBeetle is deferred to
+  the far future (ROADMAP, Later).
 - T-011 · 2026-12-17 · Idempotent writes (P6, Q-21) and server-side
   checked arithmetic (P7): spec drafts first; wire and format changes are
   gated.
@@ -70,8 +73,10 @@ How to use it:
 
 - T-014 · 2026-12-17 · The memtable's per-entry overhead (128 bytes,
   E-0066) is an estimate; measure real memory against the counted size.
+- T-017 · 2026-12-17 · `Lsm::make_room` returns the number of frozen
+  memtables only so that the starvation test can read it (00d5f17, E-0067):
+  a public API shaped by one test. Give the engine a statistic or a test
+  hook instead, and let `make_room` return `()` again.
 - T-015 · 2026-12-17 · `make_room` runs on the replica thread, so a write
   stall there also stops Raft ticks (A4 moves throttling above the
   engine).
-- T-016 · 2026-12-17 · Local commits are not pushed to GitHub; only the
-  owner pushes.
