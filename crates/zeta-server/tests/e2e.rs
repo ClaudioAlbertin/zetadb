@@ -1223,3 +1223,37 @@ async fn any_node_forwards_to_the_range_leader() {
         }
     );
 }
+
+/// A node started with another range count is refused by its peers, and
+/// refuses them: it would place keyspaces in other ranges. The others,
+/// a quorum, run without it.
+// spec: R-PART-5, R-WIRE-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_another_range_count_is_kept_out() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        let cfg = Config {
+            ranges: if id == 3 { 2 } else { 4 },
+            ..node_config(id, &peers, &data)
+        };
+        nodes.insert(id, Server::start(cfg).await.unwrap());
+    }
+    let leaders = range_leaders(&nodes, 4).await;
+    assert!(leaders.iter().all(|l| *l != 3), "{leaders:?}");
+    // Long enough for many heartbeats: node 3 hears none of them.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for r in 0..2 {
+        assert_eq!(
+            nodes[&3].leader_of(r),
+            0,
+            "node 3 learned range {r}'s leader"
+        );
+    }
+    let c = Client::connect(peers[&1].parse().unwrap()).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
+}

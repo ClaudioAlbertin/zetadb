@@ -50,8 +50,8 @@ use zeta_core::lsm::Lsm;
 use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{Db, DbOptions, Error, IndexDef, Origin, ScanRequest, Txn, WriteOp};
 use zeta_proto::{
-    self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_PEER, MSG_RAFT,
-    MSG_REQUEST, MSG_RESPONSE, ipb, pb,
+    self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_HELLO, MSG_PEER,
+    MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, ipb, pb,
 };
 pub use zeta_replica::Tuning;
 use zeta_replica::raft::prelude::Message as RaftMessage;
@@ -332,7 +332,7 @@ impl Server {
         let mut peer_tx = BTreeMap::new();
         for (&id, a) in &cfg.peers {
             if id != cfg.id {
-                peer_tx.insert(id, spawn_peer(a.clone()));
+                peer_tx.insert(id, spawn_peer(a.clone(), cfg.ranges));
             }
         }
         let admission = Arc::new(Admission::default());
@@ -823,8 +823,9 @@ fn check_ranges(cfg: &Config) -> Result<(), Error> {
     }
 }
 
-/// An outgoing connection to one peer, reconnecting as needed.
-fn spawn_peer(addr: String) -> mpsc::Sender<PeerMsg> {
+/// An outgoing connection to one peer, reconnecting as needed. Each
+/// connection starts with a hello naming this node's range count.
+fn spawn_peer(addr: String, ranges: u32) -> mpsc::Sender<PeerMsg> {
     let (tx, mut rx) = mpsc::channel::<PeerMsg>(4096);
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(20);
@@ -844,6 +845,7 @@ fn spawn_peer(addr: String) -> mpsc::Sender<PeerMsg> {
                     continue;
                 }
             };
+            wire::encode_frame(&mut buf, 0, MSG_HELLO, &ipb::PeerHello { ranges });
             loop {
                 let Some(m) = rx.recv().await else { return };
                 encode_peer(&mut buf, &m);
@@ -907,6 +909,8 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
         }
     });
     let inflight = Arc::new(Semaphore::new(ctx.cfg.max_inflight_per_conn));
+    // Whether the peer on this connection said hello with our range count.
+    let mut hello_ok = false;
     let mut hdr = [0u8; HEADER_LEN];
     loop {
         if rd.read_exact(&mut hdr).await.is_err() {
@@ -915,7 +919,7 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
         let h = Header::decode(&hdr);
         let limit = match h.msg_type {
             MSG_REQUEST => MAX_FRAME_BODY,
-            MSG_RAFT | MSG_PEER => MAX_PEER_FRAME,
+            MSG_RAFT | MSG_PEER | MSG_HELLO => MAX_PEER_FRAME,
             _ => break, // protocol violation: drop the connection
         };
         if h.len as usize > limit {
@@ -928,18 +932,29 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
             Ok(n) if n == h.len as usize => {}
             _ => break,
         }
+        if h.msg_type == MSG_HELLO {
+            let Ok(hello) = <ipb::PeerHello as prost::Message>::decode(body.as_slice()) else {
+                break;
+            };
+            if hello.ranges != ctx.cfg.ranges {
+                // A configuration error, which no retry repairs: refuse the
+                // peer rather than let the two place keyspaces differently.
+                eprintln!(
+                    "a peer has {} ranges, but this node has {}: every node of a cluster \
+                     needs the same --ranges",
+                    hello.ranges, ctx.cfg.ranges
+                );
+                break;
+            }
+            hello_ok = true;
+            continue;
+        }
         if h.msg_type == MSG_RAFT || h.msg_type == MSG_PEER {
             let Ok(range) = u32::try_from(h.request_id) else {
                 break;
             };
-            if range >= ctx.cfg.ranges {
-                // A peer started with another range count: a configuration
-                // error, which no retry repairs.
-                eprintln!(
-                    "a peer sent a message for range {range}, but this node has {} ranges: \
-                     every node of a cluster needs the same --ranges",
-                    ctx.cfg.ranges
-                );
+            // Only after a matching hello, so every range number is ours.
+            if !hello_ok || range >= ctx.cfg.ranges {
                 break;
             }
             let input = if h.msg_type == MSG_RAFT {

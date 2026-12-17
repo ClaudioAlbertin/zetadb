@@ -456,7 +456,11 @@ keeps the guarantee of R-CONS-1.
     are never reused, and unknown fields are ignored.
   - **Between nodes.** Nodes use the same framing for Raft messages and
     their own replication messages; there the header's request id names
-    the range the message is for.
+    the range the message is for. A node opens each connection to a peer
+    with a hello naming its range count; the peer closes a connection
+    whose count differs from its own, or that sends Raft or replication
+    messages before a hello, since nodes with different counts would place
+    keyspaces in different ranges.
 - **R-WIRE-5** **gRPC gateway.** Each node also exposes the same `.proto`
   services over gRPC. It is for tooling (`grpcurl`, Postman, service meshes)
   and for languages that have no native client yet. It has the same semantics

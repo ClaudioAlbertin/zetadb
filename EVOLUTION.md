@@ -2814,3 +2814,32 @@ same read with the flag, sent to a node that does not lead, gets
 avoid that. Scans that span pages are forwarded page by page, each a
 request of its own.
 
+## E-0088 · 2026-12-17 · Decision · Peers check each other's range count
+
+**Context.** Every node maps a keyspace to a range with its own range
+count (E-0084). A node started with the wrong `--ranges` was caught only
+when it received a message for a range it did not have. One with fewer
+ranges than its peers still took part in the ranges they shared: it
+voted, could lead, and placed keyspaces in other ranges than its peers,
+so the same keyspace could be written in two ranges and reads could miss
+writes.
+
+**Decision.** A node opens each connection to a peer with a hello frame
+(`MSG_HELLO`, a wire change) carrying its range count. The receiver
+closes the connection if the count differs, or if Raft or replication
+frames arrive before a hello, and logs why. A node with the wrong count
+is therefore cut off from Raft entirely: it never learns a leader,
+cannot vote, and its clients get `NotLeader` with no hint, while the
+other nodes run without it if they are a quorum. Every node already
+refuses a data directory with another count (E-0084), so the count
+cannot drift once a cluster runs.
+
+**Evidence.** An end-to-end test starts two nodes with four ranges and
+one with two. The two elect leaders for all four ranges and take writes,
+and the third learns no leader in 1.5 seconds of heartbeats. Accepting
+any count fails the test: the third node learns range 0's leader.
+
+**Open.** The hello carries no cluster identity, so nodes of two
+clusters with the same range count would still talk (Q-8, peer
+authentication).
+

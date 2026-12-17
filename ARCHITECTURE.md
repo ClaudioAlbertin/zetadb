@@ -236,7 +236,9 @@ for both server and client, and refuses a transaction across ranges. The
 replica thread's inputs carry their range; each range has its own write
 batch, leader, read permits and quorum debt, and the ranges share one
 pacer, as they share the engine. Between nodes, the frame header's
-request id names the range. A client asks any node for the topology
+request id names the range, and each connection opens with a hello
+carrying the sender's range count; a node refuses a peer whose count
+differs. A client asks any node for the topology
 (range count and known leaders) on connecting, then keeps a leader hint
 and a session per range and one connection per node.
 

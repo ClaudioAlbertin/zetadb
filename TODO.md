@@ -93,9 +93,8 @@ How to use it:
   `research/lsm-research-2015-2026.md`). First measure the real bytes per
   run, and settle how much data a node is meant to hold (the spec does not
   say), since that decides when this matters. Not urgent.
-- T-031 · 2026-12-17 · Ranges in the server (E-0084): nodes should
-  check each other's range count on connecting, rather than drop
-  messages for unknown ranges. Test a graceful hand-off with several
+- T-031 · 2026-12-17 · Ranges in the server (E-0084; nodes check each
+  other's range count since E-0088). Test a graceful hand-off with several
   ranges (a refused transfer is not retried), session expiry in one
   range while another works, and a node leading some ranges while
   following others under failover. Unit-test the client's per-range

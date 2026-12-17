@@ -42,6 +42,9 @@ pub const MSG_RAFT: u16 = 3;
 /// Node to node: Zeta's own messages between replicas (`ipb::PeerMessage`):
 /// snapshot fetches and storage debt.
 pub const MSG_PEER: u16 = 4;
+/// Node to node: the first frame on a connection (`ipb::PeerHello`), which
+/// the receiver checks before it accepts `MSG_RAFT` or `MSG_PEER` frames.
+pub const MSG_HELLO: u16 = 5;
 
 /// Request flag: answer `NOT_LEADER` with the leader's address rather than
 /// forward the request to it (R-WIRE-2). Smart clients set it, since they
