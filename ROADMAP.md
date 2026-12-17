@@ -189,8 +189,8 @@ Still to do:
   And a ledger workload run on Zeta and Postgres alike
   (`research/ledgers-on-databases.md`): transfers between accounts with
   uniform and Zipf skew, a no-overdraft condition and an idempotency key,
-  batch sizes reported. W7 runs it with uniform accounts (E-0076); Zipf
-  skew and batches are still to do.
+  batch sizes reported. W7 runs it with uniform accounts and W7z with
+  Zipf skew (E-0076, BENCHMARKS.md); client-side batches are still to do.
 
 ## Stage 4 — Read modes and CDC
 

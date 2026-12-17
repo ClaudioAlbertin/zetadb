@@ -14,7 +14,8 @@
 //! W7 ledger transfer (Zeta and Postgres only): move a random amount
 //! between two of `records` accounts and record the transfer, all or
 //! nothing, never overdrawing; afterwards the money in all accounts must
-//! add up to what it started as.
+//! add up to what it started as. W7z is W7 with both accounts drawn from
+//! a Zipf distribution (theta 0.99), so a few accounts are hot.
 //!
 //! Note: a closed loop understates tail latency under overload (coordinated
 //! omission). Good enough to compare two systems under the same driver.
@@ -193,6 +194,32 @@ async fn zeta_transfer(
     }
 }
 
+/// Zipf's exponent for W7z: YCSB's default, under which the hottest of
+/// 200,000 accounts takes about 8% of the draws.
+const ZIPF_THETA: f64 = 0.99;
+
+/// An account drawn from a Zipf distribution over `0..n`, account 0 the
+/// hottest. The cumulative weights are computed once per `n`.
+fn zipf(rng: &mut SimRng, n: u64) -> u64 {
+    static CDF: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    let cdf = CDF.get_or_init(|| {
+        let mut acc = 0.0;
+        let mut cdf: Vec<f64> = (0..n)
+            .map(|i| {
+                acc += 1.0 / ((i + 1) as f64).powf(ZIPF_THETA);
+                acc
+            })
+            .collect();
+        for c in &mut cdf {
+            *c /= acc;
+        }
+        cdf
+    });
+    assert_eq!(cdf.len() as u64, n, "one account count per run");
+    let u = rng.below(1 << 53) as f64 / (1u64 << 53) as f64;
+    cdf.partition_point(|&c| c < u).min(cdf.len() - 1) as u64
+}
+
 fn pick(w: &str, rng: &mut SimRng, records: u64, next_id: &AtomicU64) -> Op {
     let w = if w == "w5" {
         match rng.below(100) {
@@ -209,9 +236,20 @@ fn pick(w: &str, rng: &mut SimRng, records: u64, next_id: &AtomicU64) -> Op {
         "w2" => Op::Insert(next_id.fetch_add(1, Ordering::Relaxed)),
         "w3" => Op::Update(rng.range(0, records)),
         "w4" => Op::Scan(rng.range(0, records / PER_TENANT)),
-        "w7" => {
-            let debit = rng.range(0, records);
-            let credit = (debit + rng.range(1, records)) % records;
+        "w7" | "w7z" => {
+            let (debit, credit) = if w == "w7z" {
+                // Hot accounts: both ends drawn from a Zipf distribution,
+                // as payments to and from popular merchants are.
+                let debit = zipf(rng, records);
+                let mut credit = zipf(rng, records);
+                while credit == debit {
+                    credit = zipf(rng, records);
+                }
+                (debit, credit)
+            } else {
+                let debit = rng.range(0, records);
+                (debit, (debit + rng.range(1, records)) % records)
+            };
             Op::Transfer {
                 id: next_id.fetch_add(1, Ordering::Relaxed),
                 debit,
@@ -1120,7 +1158,7 @@ fn main() {
             setup(&o).await;
         }
         let drivers = Arc::new(drivers(&o).await);
-        let ledger = o.workloads.iter().any(|w| w == "w7");
+        let ledger = o.workloads.iter().any(|w| w == "w7" || w == "w7z");
         assert!(
             !ledger || o.target == "zeta" || o.target == "postgres",
             "W7 runs only on zeta and postgres"
@@ -1134,7 +1172,7 @@ fn main() {
         let next_id = Arc::new(AtomicU64::new(o.records + 1_000_000_000));
         for w in &o.workloads {
             run_workload(&o, w, &drivers, &next_id).await;
-            if w == "w7" {
+            if w == "w7" || w == "w7z" {
                 check_ledger(&o).await;
             }
         }

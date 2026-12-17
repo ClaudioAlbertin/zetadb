@@ -60,9 +60,6 @@ How to use it:
   Postgres with `synchronous_commit = off` (3 nodes too), Redis's 3-node
   shard with `WAIT 1` and `appendfsync everysec` (`redis3` today waits
   for fsyncs with `WAITAOF`), RocksDB without a log sync.
-- T-010 · 2026-12-17 · Ledger workload on Zeta and Postgres alike
-  (ROADMAP stage 3). Needs Zeta transactions. TigerBeetle is deferred to
-  the far future (ROADMAP, Later).
 - T-024 · 2026-12-17 · Check histories from real clusters for
   linearizability: record them in the benchmark driver, with the Rust
   client's sessions settling unknown outcomes (E-0074, E-0075).

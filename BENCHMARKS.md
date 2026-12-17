@@ -78,8 +78,19 @@ they started as. All four rows were run back to back.
 Zeta now leads on throughput and on the tail up to p99.9 in both setups;
 Postgres keeps a slightly better one-node median and worst case. Accounts
 are drawn uniformly, so conflicts were rare even before; the gain is the
-saved round trip. A hot-account (Zipf) run, where Zeta's old optimistic
-retries would have suffered most, is still to do.
+saved round trip.
+
+With hot accounts (W7z: both accounts drawn from a Zipf distribution,
+theta 0.99, so the busiest account is in about 8% of transfers), Postgres's
+row locks queue up behind the hot rows, while Zeta's adds do not wait for
+each other: they apply in log order.
+
+| W7z, 64 clients, 20 s | transfers/s | p50 | p99 | p99.9 | max |
+|---|---|---|---|---|---|
+| Zeta, 1 node | **26.5 k** | 2.2 ms | **7.7 ms** | **25 ms** | **130 ms** |
+| Postgres 17, 1 node | 4.4 k | **1.4 ms** | 291 ms | 653 ms | 2.2 s |
+| Zeta, 3 nodes | **14.9 k** | **3.7 ms** | **15 ms** | **30 ms** | **89 ms** |
+| Postgres 17, quorum of 3 | 1.8 k | 3.9 ms | 698 ms | 1.4 s | 2.9 s |
 
 Earlier the same morning Zeta read both balances first and committed on
 their versions, two round trips: 19.9 k transfers/s on one node (p99

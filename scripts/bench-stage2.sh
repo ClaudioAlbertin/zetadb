@@ -39,8 +39,8 @@
 #            sqlite,tikv,fdb (default), and tigerbeetle (only on request:
 #            deferred, see ROADMAP)
 # WORKLOADS (default w1,w2,w3,w4,w5,w7) picks the workloads; W7, the
-# ledger transfer, runs only on Zeta and Postgres and is left out for the
-# rest.
+# ledger transfer, and W7z, the same with hot accounts, run only on Zeta
+# and Postgres and are left out for the rest.
 # FDB_VERSION (default 7.4.11) picks the FoundationDB server image, and the
 # client library taken from it (scripts/build-linux.sh).
 set -euo pipefail
@@ -76,7 +76,7 @@ run_bench() { # target, label, extra args...
   local target=$1 label=$2 w=$WORKLOADS; shift 2
   case $target in
     zeta|postgres) ;;
-    *) w=$(echo "$w" | tr ',' '\n' | grep -v '^w7$' | paste -sd, - || true) ;;
+    *) w=$(echo "$w" | tr ',' '\n' | grep -v '^w7z*$' | paste -sd, - || true) ;;
   esac
   [ -n "$w" ] || return 0
   docker run --rm --network $NET --cpus 4 -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \
