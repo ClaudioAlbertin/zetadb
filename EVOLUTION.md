@@ -2606,3 +2606,26 @@ operations, 300 crashes and 71 range snapshot installs.
   memory and work bounds) and T-030 (one sync for many compactions) now
   matter.
 
+## E-0083 · 2026-12-17 · Dead end · Sharing read buffers between merged blocks
+
+**Context.** T-013: compaction takes 63% of a write's CPU, and the
+E-0065 profile put 11% of it in memmove. One copy is easy to remove: a
+merge reads many blocks in one read, then copies each block out of the
+read buffer before checking it.
+
+**Experiment.** Blocks became `Bytes`. A merge's blocks, which are not
+cached, shared the read buffer instead of copying it. Cached blocks kept
+their own copy, so the cache's byte count stayed true.
+
+**Result** (engine benchmark, 1 M keys, 2 CPUs and 2 GiB, three runs
+each):
+
+| | load | overwrite | scan 100 |
+|---|---|---|---|
+| Copy (as committed) | 440–453 k | 196–227 k | 11.3–11.8 k |
+| Shared buffer | 391–454 k | 218–235 k | 10.9–11.3 k |
+
+No difference beyond the machine's run-to-run spread, so the change was
+dropped. The copy is not what limits compaction. The other T-013
+candidates (fewer copies inside the merge itself, larger reads) remain.
+
