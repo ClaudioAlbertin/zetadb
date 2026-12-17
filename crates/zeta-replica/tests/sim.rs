@@ -46,18 +46,10 @@ const TICK_MS: u64 = 10;
 const CLIENTS: usize = 4;
 const KS: &str = "k";
 const UNIQ: &str = "u";
-/// Every put's value ends with `TAG` then a unique attempt number.
+/// Every put's value ends with `TAG` then a number unique to its request,
+/// so reads tell requests apart.
 const TAG: u64 = 0x7a65_7461_7461_6721;
 const TAG_LEN: usize = 16;
-
-fn put_tag(op: &WriteOp) -> Option<u64> {
-    let WriteOp::Put { value, .. } = op else {
-        return None;
-    };
-    let n = value.len();
-    (n >= TAG_LEN && value[n - TAG_LEN..n - 8] == TAG.to_be_bytes())
-        .then(|| u64::from_be_bytes(value[n - 8..].try_into().expect("8 bytes")))
-}
 
 fn scale() -> u64 {
     std::env::var("ZETA_TEST_SCALE")
@@ -227,10 +219,25 @@ enum ClientState {
 struct Client {
     state: ClientState,
     req: Option<Req>,
+    /// The current write's place in this client's session (R-API-6): every
+    /// attempt carries it, so the write takes effect at most once.
+    origin: Option<Origin>,
+    /// The current request's attempts.
+    attempts: Vec<Token>,
+    next_seq: u64,
     invoked: u64,
     /// The node this client believes leads.
     guess: u64,
 }
+
+/// Client `c`'s session id.
+fn session_of(c: usize) -> u128 {
+    c as u128 + 1
+}
+
+/// How long a client retries a write whose outcome is unknown before it
+/// gives up and reports it unknown.
+const GIVE_UP_MS: u64 = 2000;
 
 /// A write the cluster acknowledged.
 struct Ack {
@@ -263,15 +270,6 @@ fn txn_seen(r: &Result<TxnOutcome, Error>) -> TxnSeen {
             Ok(Err(f.iter().map(|(p, e)| (*p, discriminant(e))).collect()))
         }
         Err(e) => Err(discriminant(e)),
-    }
-}
-
-/// The tags of the puts a request carries.
-fn req_tags(req: &Req) -> Vec<u64> {
-    match req {
-        Req::Write(op) => put_tag(op).into_iter().collect(),
-        Req::Txn(t) => t.ops.iter().filter_map(put_tag).collect(),
-        Req::Read(_) => Vec::new(),
     }
 }
 
@@ -386,8 +384,8 @@ struct Sim {
     max_applied: u64,
     acks: Vec<Ack>,
     reads: Vec<Read>,
-    /// Tags of put attempts answered `NotLeader`.
-    rejected: Vec<u64>,
+    /// Attempts answered `NotLeader`.
+    rejected: Vec<Token>,
     /// Every client operation as its client saw it.
     history: Vec<linearize::Op<Req, Seen>>,
     /// Transactions the cluster answered: log index and outcome.
@@ -395,8 +393,10 @@ struct Sim {
     /// Where each request was proposed: the index and term of its entry,
     /// and its position in a batch.
     proposed: BTreeMap<Token, (u64, u64, usize)>,
-    /// The request behind each history entry whose outcome is unknown.
-    unknown_token: BTreeMap<usize, Token>,
+    /// The attempts of each answered request that was sent more than once.
+    retried: Vec<Vec<Token>>,
+    /// The attempts behind each history entry whose outcome is unknown.
+    unknown_attempts: BTreeMap<usize, Vec<Token>>,
     next_tag: u64,
     faults: bool,
     /// Whether clients start new requests.
@@ -425,6 +425,11 @@ struct Stats {
     undecided: u64,
     txns_acked: u64,
     txns_committed: u64,
+    /// Writes sent again after an unknown outcome, in the same session.
+    retries: u64,
+    /// Answered requests with two attempts or more in the agreed log: the
+    /// later ones were answered from the remembered reply (R-API-6).
+    deduplicated: u64,
 }
 
 impl Sim {
@@ -460,6 +465,9 @@ impl Sim {
                 .map(|i| Client {
                     state: ClientState::Idle { at: 50 + i as u64 },
                     req: None,
+                    origin: None,
+                    attempts: Vec::new(),
+                    next_seq: 0,
                     invoked: 0,
                     guess: 1,
                 })
@@ -474,7 +482,8 @@ impl Sim {
             history: Vec::new(),
             txn_acks: Vec::new(),
             proposed: BTreeMap::new(),
-            unknown_token: BTreeMap::new(),
+            unknown_attempts: BTreeMap::new(),
+            retried: Vec::new(),
             next_tag: 1,
             faults: true,
             clients_on: true,
@@ -783,24 +792,33 @@ impl Sim {
             match result {
                 Err(Error::NotLeader { .. }) => {
                     self.stats.not_leader += 1;
-                    if let Some(req) = &client.req {
-                        self.rejected.extend(req_tags(req));
+                    if matches!(client.req, Some(Req::Write(_) | Req::Txn(_))) {
+                        self.rejected.push(token);
                     }
                     client.guess = client.guess % NODES + 1;
                     client.state = ClientState::Idle { at: self.now + 1 };
                 }
-                // Rejected before execution under load: it never happened.
+                // Rejected before execution under load: this attempt never
+                // happened. If an earlier one may have, the outcome is
+                // still unknown, so it is retried like one.
                 Err(Error::Overloaded) => {
                     self.stats.timeouts += 1;
-                    client.req = None;
+                    if client.attempts.len() <= 1 {
+                        client.req = None;
+                        client.attempts.clear();
+                    }
                     client.guess = client.guess % NODES + 1;
                     client.state = ClientState::Idle { at: self.now + 1 };
                 }
-                // Outcome unknown: it may still take effect.
+                // Outcome unknown: it may still take effect. Retry it in
+                // the session, or give up.
                 Err(Error::Unavailable(_)) => {
                     self.stats.timeouts += 1;
-                    if let Some(req @ (Req::Write(_) | Req::Txn(_))) = client.req.take() {
-                        self.unknown_token.insert(self.history.len(), token);
+                    let give_up = self.now >= client.invoked + GIVE_UP_MS;
+                    if give_up && let Some(req @ (Req::Write(_) | Req::Txn(_))) = client.req.take()
+                    {
+                        self.unknown_attempts
+                            .insert(self.history.len(), std::mem::take(&mut client.attempts));
                         self.history.push(linearize::Op {
                             call: client.invoked,
                             ret: None,
@@ -826,6 +844,10 @@ impl Sim {
                         output: Some(Seen::Txn(txn_seen(&Ok(outcome.clone())))),
                     });
                     self.txn_acks.push((index, outcome));
+                    if client.attempts.len() > 1 {
+                        self.retried.push(std::mem::take(&mut client.attempts));
+                    }
+                    client.attempts.clear();
                     client.state = ClientState::Idle {
                         at: self.now + self.rng.range(0, 20),
                     };
@@ -840,6 +862,10 @@ impl Sim {
                         input: Req::Txn(txn),
                         output: Some(Seen::Txn(txn_seen(&Err(e)))),
                     });
+                    if client.attempts.len() > 1 {
+                        self.retried.push(std::mem::take(&mut client.attempts));
+                    }
+                    client.attempts.clear();
                     client.state = ClientState::Idle {
                         at: self.now + self.rng.range(0, 20),
                     };
@@ -869,6 +895,10 @@ impl Sim {
                         result,
                         op,
                     });
+                    if client.attempts.len() > 1 {
+                        self.retried.push(std::mem::take(&mut client.attempts));
+                    }
+                    client.attempts.clear();
                     client.state = ClientState::Idle {
                         at: self.now + self.rng.range(0, 20),
                     };
@@ -1015,11 +1045,15 @@ impl Sim {
                     let node_down = self.nodes[(node - 1) as usize].replica.is_none();
                     if deadline <= self.now || node_down {
                         // Outcome unknown: the request may still be applied.
+                        // Retry it in the session, or give up.
                         self.tokens.remove(&token);
-                        if let Some(req @ (Req::Write(_) | Req::Txn(_))) =
-                            self.clients[c].req.take()
+                        let give_up = self.now >= self.clients[c].invoked + GIVE_UP_MS;
+                        if give_up
+                            && let Some(req @ (Req::Write(_) | Req::Txn(_))) =
+                                self.clients[c].req.take()
                         {
-                            self.unknown_token.insert(self.history.len(), token);
+                            let attempts = std::mem::take(&mut self.clients[c].attempts);
+                            self.unknown_attempts.insert(self.history.len(), attempts);
                             self.history.push(linearize::Op {
                                 call: self.clients[c].invoked,
                                 ret: None,
@@ -1038,33 +1072,51 @@ impl Sim {
             if !ready || (!self.clients_on && self.clients[c].req.is_none()) {
                 continue;
             }
-            let mut req = match self.clients[c].req.clone() {
-                Some(r) => r, // retry after NotLeader
+            let req = match self.clients[c].req.clone() {
+                // A retry, after NotLeader or an unknown outcome: unchanged,
+                // in the same place in the session.
+                Some(r) => {
+                    if matches!(r, Req::Write(_) | Req::Txn(_)) {
+                        self.stats.retries += 1;
+                    }
+                    r
+                }
                 None => {
-                    let r = self.new_request();
+                    let mut r = self.new_request();
                     self.clients[c].invoked = self.now;
+                    // Every request gets its own tag, kept by its retries.
+                    let ops: Vec<&mut WriteOp> = match &mut r {
+                        Req::Write(op) => vec![op],
+                        Req::Txn(t) => t.ops.iter_mut().collect(),
+                        Req::Read(_) => Vec::new(),
+                    };
+                    for op in ops {
+                        if let WriteOp::Put { value, .. } = op {
+                            value.truncate(value.len().saturating_sub(TAG_LEN));
+                            value.extend_from_slice(&TAG.to_be_bytes());
+                            value.extend_from_slice(&self.next_tag.to_be_bytes());
+                            self.next_tag += 1;
+                        }
+                    }
+                    let client = &mut self.clients[c];
+                    client.origin = matches!(r, Req::Write(_) | Req::Txn(_)).then(|| {
+                        client.next_seq += 1;
+                        Origin {
+                            session: session_of(c),
+                            seq: client.next_seq - 1,
+                        }
+                    });
                     r
                 }
             };
-            // Every attempt gets a fresh tag, so the checker can tell
-            // attempts apart in the log.
-            let ops: Vec<&mut WriteOp> = match &mut req {
-                Req::Write(op) => vec![op],
-                Req::Txn(t) => t.ops.iter_mut().collect(),
-                Req::Read(_) => Vec::new(),
-            };
-            for op in ops {
-                if let WriteOp::Put { value, .. } = op {
-                    value.truncate(value.len().saturating_sub(TAG_LEN));
-                    value.extend_from_slice(&TAG.to_be_bytes());
-                    value.extend_from_slice(&self.next_tag.to_be_bytes());
-                    self.next_tag += 1;
-                }
-            }
             let node = self.clients[c].guess;
             let token = self.next_token;
             self.next_token += 1;
             self.clients[c].req = Some(req.clone());
+            let origin = self.clients[c].origin;
+            if !matches!(req, Req::Read(_)) {
+                self.clients[c].attempts.push(token);
+            }
             self.clients[c].state = ClientState::Waiting {
                 token,
                 node,
@@ -1078,11 +1130,11 @@ impl Sim {
             match req {
                 Req::Write(op) => {
                     self.tokens.insert(token, (c, n.batch.len()));
-                    n.batch.push((token, None, op));
+                    n.batch.push((token, origin, op));
                 }
                 Req::Txn(txn) => {
                     self.tokens.insert(token, (c, 0));
-                    n.txns.push((token, None, txn));
+                    n.txns.push((token, origin, txn));
                 }
                 Req::Read(_) => {
                     self.tokens.insert(token, (c, 0));
@@ -1100,12 +1152,18 @@ impl Sim {
     /// Propose the schema and run until it is applied.
     fn create_schema(&mut self) {
         for _ in 0..20_000 {
-            if self.log.values().any(|(_, d)| {
-                matches!(
-                    ipb::Command::decode(&d[..]).ok().and_then(|c| c.cmd),
-                    Some(ipb::command::Cmd::CreateKeyspace(_))
-                )
-            }) {
+            let mut schema = false;
+            let mut sessions = std::collections::BTreeSet::new();
+            for (_, d) in self.log.values() {
+                match ipb::Command::decode(&d[..]).ok().and_then(|c| c.cmd) {
+                    Some(ipb::command::Cmd::CreateKeyspace(_)) => schema = true,
+                    Some(ipb::command::Cmd::RegisterSession(r)) => {
+                        sessions.insert(r.session);
+                    }
+                    _ => {}
+                }
+            }
+            if schema && sessions.len() == CLIENTS {
                 return;
             }
             self.now += 1;
@@ -1138,6 +1196,10 @@ impl Sim {
                             KS.into(),
                             vec![IndexDef::new(UNIQ, true)],
                         ));
+                        // Each client's session (R-API-6).
+                        for c in 0..CLIENTS {
+                            r.propose(Proposal::RegisterSession(0, session_of(c)));
+                        }
                         self.ready(id);
                     }
                 }
@@ -1157,11 +1219,9 @@ fn replay(
     Model,
     BTreeMap<(u64, usize), Result<WriteOutcome, Error>>,
     BTreeMap<Tuple, Vec<(u64, Option<u64>)>>,
-    std::collections::BTreeSet<u64>,
     BTreeMap<u64, Result<TxnOutcome, Error>>,
 ) {
     let mut txn_results = BTreeMap::new();
-    let mut tags = std::collections::BTreeSet::new();
     let mut model = Model::new();
     let mut results = BTreeMap::new();
     let mut history: BTreeMap<Tuple, Vec<(u64, Option<u64>)>> = BTreeMap::new();
@@ -1172,14 +1232,13 @@ fn replay(
         if data.is_empty() {
             continue;
         }
-        match ipb::Command::decode(&data[..]).unwrap().cmd.unwrap() {
+        let cmd = ipb::Command::decode(&data[..]).unwrap();
+        match cmd.cmd.unwrap() {
             ipb::command::Cmd::Write(b) => {
                 for (pos, op) in b.ops.into_iter().enumerate() {
+                    let origin = wire::origin_from_pb(op.origin.clone()).unwrap();
                     let op = wire::log_op_from_pb(op).unwrap();
-                    if let Some(t) = put_tag(&op) {
-                        tags.insert(t);
-                    }
-                    let r = model.apply(&op);
+                    let r = model.apply_from(origin, &op);
                     let (WriteOp::Put { pk, .. } | WriteOp::Delete { pk, .. }) = &op else {
                         unreachable!("the simulation only puts and deletes");
                     };
@@ -1197,8 +1256,8 @@ fn replay(
             }
             ipb::command::Cmd::Txn(t) => {
                 let txn = wire::txn_from_pb(t).unwrap();
-                tags.extend(txn.ops.iter().filter_map(put_tag));
-                txn_results.insert(i, model.apply_txn(&txn));
+                let origin = wire::origin_from_pb(cmd.origin).unwrap();
+                txn_results.insert(i, model.apply_txn_from(origin, &txn));
                 for op in &txn.ops {
                     let (WriteOp::Put { pk, .. } | WriteOp::Delete { pk, .. }) = op else {
                         unreachable!("the simulation only puts and deletes");
@@ -1210,12 +1269,13 @@ fn replay(
                     }
                 }
             }
-            ipb::command::Cmd::CreateIndex(_) | ipb::command::Cmd::RegisterSession(_) => {
-                unreachable!("not used here")
+            ipb::command::Cmd::RegisterSession(r) => {
+                model.register_session(wire::session_from_pb(&r.session).unwrap());
             }
+            ipb::command::Cmd::CreateIndex(_) => unreachable!("not used here"),
         }
     }
-    (model, results, history, tags, txn_results)
+    (model, results, history, txn_results)
 }
 
 /// The history with each unknown outcome settled as a retry with an
@@ -1239,13 +1299,17 @@ fn resolve_unknown(
             out.push(o.clone());
             continue;
         }
-        let Some(&(index, term, pos)) = sim.unknown_token.get(&i).and_then(|t| sim.proposed.get(t))
+        // Any attempt in the agreed log gives the request's result: a
+        // later one gets the first one's reply (R-API-6).
+        let Some(&(index, _, pos)) = sim.unknown_attempts[&i]
+            .iter()
+            .filter_map(|t| sim.proposed.get(t))
+            .find(|&&(index, term, _)| {
+                index <= upto && sim.log.get(&index).is_some_and(|(t, _)| *t == term)
+            })
         else {
             continue;
         };
-        if index > upto || sim.log.get(&index).is_none_or(|(t, _)| *t != term) {
-            continue;
-        }
         let seen = match &o.input {
             Req::Write(_) => {
                 Seen::Write(results[&(index, pos)].clone().map_err(|e| discriminant(&e)))
@@ -1304,12 +1368,16 @@ fn run(seed: u64, ms: u64) -> Stats {
         .map(|n| n.replica.as_ref().unwrap().applied())
         .collect();
     let upto = sim.max_applied;
-    let (model, results, history, tags, txn_results) = replay(&sim.log, upto);
+    let (model, results, history, txn_results) = replay(&sim.log, upto);
+    // NotLeader promises the attempt was not executed (R-API-5): its entry,
+    // if it was appended at all, is not in the agreed log.
     for t in &sim.rejected {
-        assert!(
-            !tags.contains(t),
-            "{ctx}: a put answered NotLeader was executed (attempt {t})"
-        );
+        if let Some(&(index, term, _)) = sim.proposed.get(t) {
+            assert!(
+                sim.log.get(&index).is_none_or(|(lt, _)| *lt != term),
+                "{ctx}: an attempt answered NotLeader is at index {index} of the agreed log"
+            );
+        }
     }
     // Exactly, current versions of failed conditions included (R-TXN-8).
     for (i, outcome) in &sim.txn_acks {
@@ -1369,10 +1437,26 @@ fn run(seed: u64, ms: u64) -> Stats {
             );
         }
     }
+    let in_log = |t: &Token| {
+        sim.proposed.get(t).is_some_and(|&(index, term, _)| {
+            index <= upto && sim.log.get(&index).is_some_and(|(lt, _)| *lt == term)
+        })
+    };
+    sim.stats.deduplicated = sim
+        .retried
+        .iter()
+        .filter(|a| a.iter().filter(|t| in_log(t)).count() > 1)
+        .count() as u64;
     // Convergence: every replica holds the model's state.
     for (i, n) in sim.nodes.iter().enumerate() {
         let r = n.replica.as_ref().unwrap();
         assert_eq!(r.applied(), upto, "{ctx}: node {} did not catch up", i + 1);
+        assert_eq!(
+            r.db().sessions(),
+            model.session_count(),
+            "{ctx}: node {} has other sessions",
+            i + 1
+        );
         for k in 0..5u64 {
             let pk = Tuple(vec![Component::U64(k)]);
             assert_eq!(
@@ -1386,7 +1470,7 @@ fn run(seed: u64, ms: u64) -> Stats {
     sim.stats
 }
 
-// spec: R-VER-2, R-VER-3, R-HA-1, R-HA-2, R-HA-3, R-CONS-1, R-STOR-3, R-TXN-1, R-TXN-3
+// spec: R-VER-2, R-VER-3, R-HA-1, R-HA-2, R-HA-3, R-CONS-1, R-STOR-3, R-TXN-1, R-TXN-3, R-API-5, R-API-6
 #[test]
 fn replicated_group_is_consistent_under_faults() {
     let mut total = Stats::default();
@@ -1408,12 +1492,18 @@ fn replicated_group_is_consistent_under_faults() {
         total.undecided += s.undecided;
         total.txns_acked += s.txns_acked;
         total.txns_committed += s.txns_committed;
+        total.retries += s.retries;
+        total.deduplicated += s.deduplicated;
     }
     eprintln!("simulation: {total:?}");
     assert!(total.writes_acked > 0 && total.reads_ok > 0);
     assert!(
         total.txns_committed > 0 && total.txns_committed < total.txns_acked,
         "transactions should both commit and abort"
+    );
+    assert!(
+        total.deduplicated > 0,
+        "no request had two attempts applied, so none was answered from a remembered reply"
     );
     // Every history must be decided: an undecided one checks nothing.
     assert_eq!(
