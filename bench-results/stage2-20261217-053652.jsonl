@@ -1,0 +1,2 @@
+{"label":"postgres-1node","target":"postgres","workload":"w6","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":19516,"p50_ms":1.814,"p95_ms":3.193,"p99_ms":45.599,"p999_ms":55.167,"max_ms":64.287,"errors":0}
+{"label":"postgres-3node","target":"postgres","workload":"w6","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":13082,"p50_ms":4.363,"p95_ms":6.023,"p99_ms":13.415,"p999_ms":66.431,"max_ms":237.567,"errors":0}

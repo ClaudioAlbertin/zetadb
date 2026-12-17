@@ -31,6 +31,7 @@ Workloads:
 | W3 | update a value |
 | W4 | scan of 100 records via the secondary index |
 | W5 | mix: 70% W1, 20% W3, 5% W2, 5% W4 |
+| W6 | ledger transfer: move 1–100 between two random accounts of 200,000 and record the transfer, all or nothing, never overdrawing (Zeta and Postgres only) |
 
 ## Results (2026-12-17, stage 2)
 
@@ -56,6 +57,29 @@ doubled on one node and nearly quadrupled on three.
 The script runs W1 to W5 one after another on one cluster. Run alone on a
 fresh one-node cluster, W2 reaches 18–26 k (E-0048); why the order costs
 that much is not yet known.
+
+## Ledger transfers (W6, 2026-12-17)
+
+Each system does a transfer the way an expert would. Zeta reads both
+balances with their versions, in parallel, then commits one transaction
+conditioned on those versions, retrying on a conflict: two round trips.
+Postgres runs one statement that updates both rows, locked in key order,
+under a `CHECK (balance >= 0)`, and inserts the transfer: one round trip.
+After each run the balances added up to what they started as.
+
+| 64 clients, 20 s | transfers/s | p50 | p99 | p99.9 | max |
+|---|---|---|---|---|---|
+| Zeta, 1 node | 19.9 k | 2.9 ms | **9.5 ms** | **37 ms** | 331 ms |
+| Postgres 17, 1 node | 19.5 k | **1.8 ms** | 46 ms | 55 ms | **64 ms** |
+| Zeta, 3 nodes | 13.3 k | 4.4 ms | **10.8 ms** | 74 ms | 893 ms |
+| Postgres 17, quorum of 3 | 13.1 k | 4.4 ms | 13.4 ms | **66 ms** | **238 ms** |
+
+Level on throughput. Zeta's extra round trip shows in its one-node
+median, and its worst transfers are slower. Accounts are drawn
+uniformly, so conflicts are rare; a hot account would hurt Zeta's
+optimistic retries more than Postgres's row locks. Server-side checked
+arithmetic (TODO T-011) would make a transfer one round trip with no
+conflicts, and it needs idempotent retries first.
 
 ## Storage engine against fjall and RocksDB (2026-12-17)
 

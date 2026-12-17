@@ -956,7 +956,7 @@ async fn load_accounts(o: &Opts) {
         tokio::spawn(conn);
         client
             .execute(
-                "INSERT INTO accounts SELECT g, $2 FROM generate_series(0, $1 - 1) g",
+                "INSERT INTO accounts SELECT g, $2::bigint FROM generate_series(0::bigint, $1::bigint - 1) g",
                 &[&(o.records as i64), &(OPENING_BALANCE as i64)],
             )
             .await
