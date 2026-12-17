@@ -2629,3 +2629,92 @@ No difference beyond the machine's run-to-run spread, so the change was
 dropped. The copy is not what limits compaction. The other T-013
 candidates (fewer copies inside the merge itself, larger reads) remain.
 
+## E-0084 · 2026-12-17 · Decision · A cluster of fixed ranges, routed by keyspace
+
+**Context.** M2 of `research/proposal-multi-raft.md`: the storage and
+replica halves (E-0081, E-0082) let several Raft groups share a node,
+but the server still ran one. The proposal's questions 1 to 3 (sessions,
+versions, the catalog) needed answers to run more; the owner approved
+the proposal, and this takes its proposed answers.
+
+**Decision** (R-PART-5).
+- A cluster's range count is fixed when it is created: a server setting,
+  `--ranges`, default 1, kept in the data directory so that a node
+  refuses to start with another. It is a new configuration knob
+  (R-K8S-4), justified only until splits (M4) replace it: without
+  splits, nothing else can create ranges.
+- A keyspace lives wholly in range FNV-1a-64(name) mod the count
+  (question 3, option b). Each range keeps the catalog of its own
+  keyspaces, so no schema change crosses ranges, and records and their
+  index entries stay together, so no write spans ranges because of an
+  index. The cost: one keyspace never spreads over ranges.
+- A transaction across ranges is refused as an invalid argument until
+  R-TXN-6.
+- Sessions are per range (question 1): a client registers one in each
+  range it writes to. Versions count per range (question 2).
+- The client asks any node for the topology (range count and the
+  leaders it knows) on connecting, and keeps a leader hint and a session
+  per range, and a connection per node. A node that does not lead a
+  range answers `NOT_LEADER` with that range's leader. Nodes do not
+  forward requests (R-WIRE-2 waits for M3).
+- Between nodes, the frame header's request id, unused until now, names
+  the range. A one-range node's frames, files and behaviour are as
+  before: it runs its replica standalone, not through the shared-engine
+  freeze rule.
+
+**Discovery.** The real-cluster history test of E-0080 chose the key
+from the same bits as the operation, so every write went to key 0 and
+every read to keys 1 and 2: no read was ever compared with a write.
+That is why the seeded bugs passed it. Fixed, and the test now requires
+every key to be read back. With four ranges and failovers that rotate
+through the ranges' leaders, the seeded follower-read bug fails it in
+two runs of three; with one range it still passes, since the client
+only talks to the leader.
+
+**Verified.** A three-node cluster of four ranges, keyspaces in three of
+them, three failovers of different ranges' leaders: linearizable
+histories of about 1,500 operations. Leaders often sit on two or three
+nodes, but elections can also put every range on one; the test does
+not assert a spread, since nothing yet balances leaders. A transaction
+across ranges is refused by the client and, sent raw, by the server; a
+node refuses data written with another range count.
+
+**Review.** A fresh-agent review found no way to execute a write twice,
+and the one-range mode unchanged. It found, now fixed:
+- One registration lock served every range, so a range electing a
+  leader held up the first write to every other range, past its
+  deadline. Now one per range, waited for within the deadline.
+- The replica thread held the quorum-debt lock while every range
+  applied, and writers' pacing takes that lock on runtime threads. It
+  also kept a debt per range, so writes to different ranges fed the one
+  pacer different debts, and near the threshold pacing switched on and
+  off with each. Now the node reports one debt, the worst over the
+  ranges it leads, set once per pass.
+- The range count check took any file as old data, so a fresh volume's
+  `lost+found`, or a first start that crashed while writing the count,
+  made a node with several ranges refuse to start forever. Now only log
+  segments and engine files count.
+- A redirect without a leader dropped the node's connection and every
+  range's hint to that node; now only that range's hint goes.
+- The client trusted the topology's range count (now at most 65,536),
+  and waited for a connection without a limit (now 1 s).
+- Sessions are bounded per range (§2.3), so remembered replies grow
+  with the range count.
+- A peer with another range count dropped the whole connection
+  silently; it is now logged. Nodes do not yet check each other's count
+  on connecting (T-031).
+- The wire's peer frame change, the `RANGES` file and the `ranges`
+  setting landed with the server code rather than in their own commit.
+
+
+**Open.**
+- The benchmark of M2 (does write throughput grow with ranges?) is
+  `bench-stage2.sh zeta3r`.
+- Leaders land where elections put them; nothing balances them
+  (R-PART-3, M6).
+- The ledger workload's two keyspaces may lie in different ranges, so
+  W7 needs keyspaces placed together, or cross-range transactions.
+- Untested: a graceful hand-off with several ranges, one range's session
+  expiring while another's works, and a node that leads some ranges
+  while following others under failover (T-031).
+

@@ -180,8 +180,10 @@ Still to do:
   each range has its own span of keys and state in the shared engine,
   and a snapshot replaces one range alone (E-0081). Several Raft groups
   now run on a node over the shared engine and log, under simulation
-  (E-0082). Still to do in M2: the server running them, with request
-  routing by keyspace and range ids on the wire.
+  (E-0082). The server runs a fixed set of ranges, created with the
+  cluster, and the client routes each request to its keyspace's range
+  leader (E-0084): M2 is done, short of its benchmark. Next: the meta
+  range and forwarding (M3).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Timestamps.** HLC timestamps and MVCC in storage (R-TXN-7, R-STOR-4).
 - **Transactions.**

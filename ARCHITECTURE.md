@@ -15,8 +15,9 @@ read modes do not exist yet (see ROADMAP).
 
 ```
              client application
-                    │  zeta-client: one multiplexed connection to the leader;
-                    │  follows NOT_LEADER redirects, retries what is safe
+                    │  zeta-client: one multiplexed connection per node; sends
+                    │  each request to its range's leader, follows NOT_LEADER
+                    │  redirects, retries what is safe
                     ▼
    ┌───────────────────────────── zeta-server (one node) ──────────────────────────┐
    │ connection task: read frames ─► per-request task (≤1024 in flight)           │
@@ -26,8 +27,9 @@ read modes do not exist yet (see ROADMAP).
    │      ▼                             ▼                        ▼                  │
    │   bounded input queue (16384) ───────────────────────────────────────────┐    │
    │                                                                          ▼    │
-   │   replica thread: drain inputs ─► batch writes (≤1024 ops / 4 MiB) into one   │
-   │   proposal ─► Raft tick/step ─► handle_ready ─► route the output:             │
+   │   replica thread: drain inputs ─► batch each range's writes (≤1024 ops /      │
+   │   4 MiB) into one proposal ─► Raft tick/step ─► handle_ready per range ─►     │
+   │   the store's freeze rule ─► route the output:                               │
    │   messages to peer queues, results and read permits to waiting requests      │
    │      │                                                                        │
    │      ▼                                                                        │
@@ -36,6 +38,7 @@ read modes do not exist yet (see ROADMAP).
    └──────┬────────────────────────────────────────────────────────────────────────┘
           ▼
    ┌──────────────────────────── zeta-replica ───────────────────────────────────┐
+   │ Store: one Replica per range (range 0 alone: a standalone replica)           │
    │ Replica: raft-rs RawNode + our read lease + proposal bookkeeping + apply     │
    │ RaftLog: segmented, CRC-checked log; the node's ONLY fsynced WAL             │
    └──────┬───────────────────────────────────────┬──────────────────────────────┘
@@ -200,8 +203,7 @@ remove stale index entries without the client listing them (R-DATA-3).
 durable tag, which is the applied index it records. The log replays
 everything after that.
 
-**Several ranges on a node** (`store.rs`, E-0082; not yet used by the
-server). A `Store` drives one `Replica` per range over one shared engine
+**Several ranges on a node** (`store.rs`, E-0082, E-0084). A `Store` drives one `Replica` per range over one shared engine
 and one shared log, range `r` being log group `r + 1`:
 
 ```
@@ -222,6 +224,21 @@ and one shared log, range `r` being log group `r + 1`:
   fetched, the snapshot waits until the store has flushed the range's
   keys, then goes to Raft. Entries committed during the pause are
   applied afterwards from the log, unless the snapshot covers them.
+- A node with range 0 alone runs it as a standalone replica, which
+  freezes its own engine: the files and behaviour of a node from before
+  ranges.
+
+**Ranges in the server** (R-PART-5, E-0084). A cluster's range count is
+fixed when it is created (`Config::ranges`, kept in the data directory's
+`RANGES` file). A keyspace lives in range `keyspace_range(name)`, an
+FNV-1a hash; `zeta_proto::request_range` maps each request to its range
+for both server and client, and refuses a transaction across ranges. The
+replica thread's inputs carry their range; each range has its own write
+batch, leader, read permits and quorum debt, and the ranges share one
+pacer, as they share the engine. Between nodes, the frame header's
+request id names the range. A client asks any node for the topology
+(range count and known leaders) on connecting, then keeps a leader hint
+and a session per range and one connection per node.
 
 ### 3.3a Transactions (R-TXN-1..4, one range)
 
@@ -414,7 +431,8 @@ protobuf message. Requests are multiplexed and may complete out of order.
 Bytes fields decode to `bytes::Bytes` (no copy out of the receive buffer); the
 conversion into core types currently copies values once. A write or
 transaction may carry an `Origin` (R-API-6), which the server passes into
-the log entry with the operation.
+the log entry with the operation. Between nodes, `MSG_RAFT` and `MSG_PEER`
+frames use the same header, its request id naming the range.
 
 ## 5. Bounding and overload (R-LAT-2, R-API-3)
 

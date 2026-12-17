@@ -6,8 +6,9 @@ consensus changes. M1 is done (E-0078). M2's storage half is done
 (E-0081), taking the proposed answers to questions 1, 2 and 3 (option
 b) provisionally, and for question 5 not the proposed range tombstones
 but deletions in the installed run. Several groups run on a node under
-simulation (E-0082); the server does not run them yet. The questions
-in §6 still need the owner.
+simulation (E-0082), and the server runs a fixed set of ranges with
+clients routing by keyspace (E-0084, R-PART-5): M2 is done, short of its
+benchmark. The questions in §6 still need the owner.
 
 Zeta today replicates one range: every node holds the whole keyspace in
 one Raft group. The spec asks for many ranges, each its own Raft group
