@@ -293,6 +293,11 @@ impl LogStore {
             // The next segment is created only once this one is wholly
             // durable, so only the last segment can end in a torn record.
             self.writer.wait_all()?;
+            // Every compaction record is durable now: delete what they
+            // freed, even if newer compactions kept `compacted_in` from
+            // ever being durable when checked.
+            self.compacted_in = None;
+            self.remove_dead_segments()?;
             self.rotate()?;
         }
         Ok(job)
