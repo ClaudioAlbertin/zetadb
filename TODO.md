@@ -68,6 +68,16 @@ How to use it:
 - T-013 · 2026-12-17 · Compaction is 63% of a write's CPU (E-0065
   profile): CRC 14%, memmove 11%, read syscalls 10%. Candidates: verify
   each block's CRC once, fewer copies in the merge, larger reads.
+- T-018 · 2026-12-17 · Runs keep only the newest version of each key. The
+  memtable keeps every version, tagged with its commit sequence number,
+  but flushes (`Memtable::for_each_latest`) and compactions write one, and
+  a run entry's `ts` field is always 0 (`lsm/run.rs`, E-0045, E-0047).
+  Stage 3 needs snapshot reads at a timestamp (R-STOR-4, R-CONS-2,
+  R-CONS-3, R-CDC-5), so flushes and merges must keep every version newer
+  than a retention horizon, plus the newest one older than it, stamped
+  with replicated HLC timestamps rather than local sequence numbers.
+  Revisit when stage 3 starts, and before any change to what flushes or
+  merges write.
 
 ## Issues
 
