@@ -350,6 +350,8 @@ impl Lsm {
             base: self.read(),
             writes: BTreeMap::new(),
             chunk: std::mem::take(&mut *w),
+            undo: Vec::new(),
+            undoing: false,
         };
         let out = f(&mut view);
         // What an aborted write copied stays in the chunk, counted by the
@@ -802,6 +804,8 @@ impl Lsm {
             },
             writes: BTreeMap::new(),
             chunk: memtable::Chunk::default(),
+            undo: Vec::new(),
+            undoing: false,
         };
         f(&mut view)?;
         let mut sink = self.run_sink();
@@ -1286,7 +1290,16 @@ pub struct WriteView {
     writes: BTreeMap<Bytes, Option<Bytes>>,
     /// Where keys and values are copied; the memtable keeps them there.
     chunk: memtable::Chunk,
+    /// While a savepoint is open (`undoing`): each write's key with what
+    /// `writes` held for it before (`None`: nothing), newest last. Kept
+    /// between savepoints, so a batch of transactions allocates it once.
+    undo: Vec<(Bytes, Option<Option<Bytes>>)>,
+    undoing: bool,
 }
+
+/// A point in a [`WriteView`] that later writes can be rolled back to.
+#[must_use]
+pub struct Savepoint(());
 
 impl WriteView {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -1299,13 +1312,54 @@ impl WriteView {
     pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         let k = self.chunk.copy(key);
         let v = self.chunk.copy(value);
-        self.writes.insert(k, Some(v));
+        self.put(k, Some(v));
         Ok(())
+    }
+
+    fn put(&mut self, k: Bytes, v: Option<Bytes>) {
+        if self.undoing {
+            let before = self.writes.insert(k.clone(), v);
+            self.undo.push((k, before));
+        } else {
+            self.writes.insert(k, v);
+        }
+    }
+
+    /// Open a savepoint: writes from here on can be undone with
+    /// [`WriteView::rollback`], or kept with [`WriteView::release`]. One
+    /// savepoint is open at a time.
+    pub fn savepoint(&mut self) -> Savepoint {
+        assert!(!self.undoing, "one savepoint at a time");
+        self.undoing = true;
+        self.undo.clear();
+        Savepoint(())
+    }
+
+    /// Undo every write made since the savepoint, and close it.
+    pub fn rollback(&mut self, _: Savepoint) {
+        assert!(self.undoing, "a savepoint is open");
+        self.undoing = false;
+        while let Some((k, before)) = self.undo.pop() {
+            match before {
+                Some(v) => {
+                    self.writes.insert(k, v);
+                }
+                None => {
+                    self.writes.remove(&k);
+                }
+            }
+        }
+    }
+
+    /// Keep the writes made since the savepoint, and close it.
+    pub fn release(&mut self, _: Savepoint) {
+        self.undoing = false;
+        self.undo.clear();
     }
 
     pub fn remove(&mut self, key: &[u8]) -> Result<()> {
         let k = self.chunk.copy(key);
-        self.writes.insert(k, None);
+        self.put(k, None);
         Ok(())
     }
 

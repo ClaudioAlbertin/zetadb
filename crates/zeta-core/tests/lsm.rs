@@ -1090,3 +1090,49 @@ fn a_range_install_waiting_for_a_merge_lets_writes_through() {
     );
     assert_eq!(lsm.read().get(b"z1").unwrap(), Some(b"v".to_vec()));
 }
+
+/// A rollback to a savepoint undoes exactly the writes made since: a key
+/// written before the savepoint gets back its earlier value or its earlier
+/// deletion, a key first written after it is gone, and writes after the
+/// savepoint closes stay. This is how one transaction in a batch aborts
+/// without touching the others (E-0092).
+// spec: R-TXN-1
+#[test]
+fn a_rollback_restores_what_the_write_held_at_its_savepoint() {
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "t", LsmOptions::default()).unwrap();
+    lsm.write(|w| {
+        w.insert(b"stored", b"old")?;
+        w.insert(b"gone", b"old")?;
+        Ok(())
+    })
+    .unwrap();
+    lsm.write(|w| {
+        w.insert(b"a", b"1")?;
+        w.remove(b"gone")?;
+        let sp = w.savepoint();
+        w.insert(b"a", b"2")?;
+        w.insert(b"a", b"3")?;
+        w.insert(b"gone", b"back")?;
+        w.insert(b"new", b"x")?;
+        w.remove(b"stored")?;
+        w.rollback(sp);
+        assert_eq!(w.get(b"a")?, Some(b"1".to_vec()));
+        assert_eq!(w.get(b"gone")?, None);
+        assert_eq!(w.get(b"new")?, None);
+        assert_eq!(w.get(b"stored")?, Some(b"old".to_vec()));
+        // A released savepoint keeps its writes; later ones need none.
+        let sp = w.savepoint();
+        w.insert(b"kept", b"y")?;
+        w.release(sp);
+        w.insert(b"after", b"z")?;
+        Ok(())
+    })
+    .unwrap();
+    let r = lsm.read();
+    assert_eq!(r.get(b"a").unwrap(), Some(b"1".to_vec()));
+    assert_eq!(r.get(b"gone").unwrap(), None);
+    assert_eq!(r.get(b"new").unwrap(), None);
+    assert_eq!(r.get(b"stored").unwrap(), Some(b"old".to_vec()));
+    assert_eq!(r.get(b"kept").unwrap(), Some(b"y".to_vec()));
+    assert_eq!(r.get(b"after").unwrap(), Some(b"z".to_vec()));
+}

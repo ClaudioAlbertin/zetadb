@@ -801,6 +801,60 @@ impl Db {
         origins: &[Option<Origin>],
         at: Option<u64>,
     ) -> Result<Vec<Result<WriteOutcome>>> {
+        let ops: Vec<_> = ops.iter().cloned().map(BatchOp::Write).collect();
+        Ok(self
+            .apply_batch_from_at(&ops, origins, at)?
+            .into_iter()
+            .map(|r| match r {
+                BatchResult::Write(r) => r,
+                BatchResult::Txn(_) => unreachable!("a write's result is a write's"),
+            })
+            .collect())
+    }
+
+    /// Apply a transaction (R-TXN-1) in one durable commit: if every
+    /// condition holds, its operations in order, all or nothing. The outer
+    /// `Err` means the commit itself failed.
+    pub fn write_txn(&self, txn: &Txn) -> Result<TxnOutcome> {
+        self.write_txn_at(txn, None)?
+    }
+
+    /// [`Db::write_txn`] as the command at replicated log index `at`. The
+    /// outer error is a storage failure; the inner result is the request's.
+    /// A transaction that is aborted, or malformed (empty or over the size
+    /// limit), still records `at`.
+    pub fn write_txn_at(&self, txn: &Txn, at: Option<u64>) -> Result<Result<TxnOutcome>> {
+        self.write_txn_from_at(txn, None, at)
+    }
+
+    /// [`Db::write_txn_at`] for a transaction sent in a client session
+    /// (R-API-6): executed once; a retry gets the reply it had.
+    pub fn write_txn_from_at(
+        &self,
+        txn: &Txn,
+        origin: Option<Origin>,
+        at: Option<u64>,
+    ) -> Result<Result<TxnOutcome>> {
+        let ops = [BatchOp::Txn(txn.clone())];
+        match self.apply_batch_from_at(&ops, &[origin], at)?.pop() {
+            Some(BatchResult::Txn(r)) => Ok(r),
+            _ => unreachable!("one transaction's result"),
+        }
+    }
+
+    /// Apply writes and transactions in order, in one durable commit, as
+    /// the command at replicated log index `at` (R-TXN-1, R-REPL-3). Each
+    /// succeeds or fails on its own and sees the effects of those before
+    /// it; a transaction is all or nothing. `origins` holds one entry per
+    /// op, or none at all: an op in a client session is executed once, and
+    /// a retry gets the reply it had (R-API-6). The outer `Err` means the
+    /// commit itself failed and nothing was applied.
+    pub fn apply_batch_from_at(
+        &self,
+        ops: &[BatchOp],
+        origins: &[Option<Origin>],
+        at: Option<u64>,
+    ) -> Result<Vec<BatchResult>> {
         assert!(
             origins.is_empty() || origins.len() == ops.len(),
             "one origin per op, or none"
@@ -812,42 +866,74 @@ impl Db {
         let mut touched = Vec::new();
         self.store.make_room()?;
         let results = self.store.write(|w| {
-            let results: Vec<_> = ops
-                .iter()
-                .enumerate()
-                .map(|(i, op)| {
-                    let Some(o) = origins.get(i).copied().flatten() else {
-                        return apply(w, &cat, op, &mut version);
-                    };
-                    if !guard.sessions.contains(o.session) {
-                        return Err(Error::SessionExpired);
+            let mut results = Vec::with_capacity(ops.len());
+            for (i, op) in ops.iter().enumerate() {
+                let origin = origins.get(i).copied().flatten();
+                let admission = match origin {
+                    None => Admission::Execute,
+                    Some(o) if !guard.sessions.contains(o.session) => {
+                        Admission::Refuse(Error::SessionExpired)
                     }
-                    clock += 1;
-                    touched.push((o.session, clock));
-                    w.insert(
-                        &layout::session_key(self.sys, o.session),
-                        &session::encode_header(clock),
-                    )?;
-                    match session::admit(true, o, read_slot(self.sys, w, o)?) {
-                        Admission::Answer(Remembered::Write(r)) => r,
-                        Admission::Answer(Remembered::Txn(_)) => Err(reused()),
-                        Admission::Refuse(e) => Err(e),
-                        Admission::Execute => {
-                            let r = apply(w, &cat, op, &mut version);
-                            if !r.as_ref().is_err_and(fatal) {
-                                remember(self.sys, w, o, &Remembered::Write(r.clone()))?;
-                            }
-                            r
+                    Some(o) => {
+                        clock += 1;
+                        touched.push((o.session, clock));
+                        w.insert(
+                            &layout::session_key(self.sys, o.session),
+                            &session::encode_header(clock),
+                        )?;
+                        session::admit(true, o, read_slot(self.sys, w, o)?)
+                    }
+                };
+                let result = match (op, admission) {
+                    (BatchOp::Write(_), Admission::Answer(Remembered::Write(r))) => {
+                        BatchResult::Write(r)
+                    }
+                    (BatchOp::Txn(_), Admission::Answer(Remembered::Txn(r))) => BatchResult::Txn(r),
+                    (BatchOp::Write(_), Admission::Answer(Remembered::Txn(_))) => {
+                        BatchResult::Write(Err(reused()))
+                    }
+                    (BatchOp::Txn(_), Admission::Answer(Remembered::Write(_))) => {
+                        BatchResult::Txn(Err(reused()))
+                    }
+                    (BatchOp::Write(_), Admission::Refuse(e)) => BatchResult::Write(Err(e)),
+                    (BatchOp::Txn(_), Admission::Refuse(e)) => BatchResult::Txn(Err(e)),
+                    (BatchOp::Write(op), Admission::Execute) => {
+                        let r = apply(w, &cat, op, &mut version);
+                        // A storage error inside an op poisons the whole
+                        // batch: nothing is committed.
+                        if let Err(e) = &r
+                            && fatal(e)
+                        {
+                            return Err(e.clone());
                         }
+                        if let Some(o) = origin {
+                            remember(self.sys, w, o, &Remembered::Write(r.clone()))?;
+                        }
+                        BatchResult::Write(r)
                     }
-                })
-                .collect();
-            // A storage error inside an op poisons the whole batch.
-            if let Some(Err(e @ (Error::Storage(_) | Error::Corruption(_)))) = results
-                .iter()
-                .find(|r| matches!(r, Err(Error::Storage(_) | Error::Corruption(_))))
-            {
-                return Err(e.clone());
+                    (BatchOp::Txn(txn), Admission::Execute) => {
+                        let r = match crate::model::check_txn(txn) {
+                            Err(e) => Err(e),
+                            Ok(()) => {
+                                let before = version;
+                                let sp = w.savepoint();
+                                let r = txn_in(w, &cat, txn, &mut version)?;
+                                if let TxnOutcome::Aborted(_) = r {
+                                    w.rollback(sp);
+                                    version = before;
+                                } else {
+                                    w.release(sp);
+                                }
+                                Ok(r)
+                            }
+                        };
+                        if let Some(o) = origin {
+                            remember(self.sys, w, o, &Remembered::Txn(r.clone()))?;
+                        }
+                        BatchResult::Txn(r)
+                    }
+                };
+                results.push(result);
             }
             if version != guard.last_version {
                 w.insert(
@@ -874,96 +960,6 @@ impl Db {
             self.written(i);
         }
         Ok(results)
-    }
-
-    /// Apply a transaction (R-TXN-1) in one durable commit: if every
-    /// condition holds, its operations in order, all or nothing. The outer
-    /// `Err` means the commit itself failed.
-    pub fn write_txn(&self, txn: &Txn) -> Result<TxnOutcome> {
-        self.write_txn_at(txn, None)?
-    }
-
-    /// [`Db::write_txn`] as the command at replicated log index `at`. The
-    /// outer error is a storage failure; the inner result is the request's.
-    /// A transaction that is aborted, or malformed (empty or over the size
-    /// limit), still records `at`.
-    pub fn write_txn_at(&self, txn: &Txn, at: Option<u64>) -> Result<Result<TxnOutcome>> {
-        self.write_txn_from_at(txn, None, at)
-    }
-
-    /// [`Db::write_txn_at`] for a transaction sent in a client session
-    /// (R-API-6): executed once; a retry gets the reply it had.
-    pub fn write_txn_from_at(
-        &self,
-        txn: &Txn,
-        origin: Option<Origin>,
-        at: Option<u64>,
-    ) -> Result<Result<TxnOutcome>> {
-        let mut guard = self.lock_writer();
-        let cat = self.catalog();
-        let mut version = guard.last_version;
-        let mut clock = guard.sessions.clock;
-        self.store.make_room()?;
-        let result = self.store.write(|w| {
-            let admission = match origin {
-                None => Admission::Execute,
-                Some(o) if !guard.sessions.contains(o.session) => {
-                    Admission::Refuse(Error::SessionExpired)
-                }
-                Some(o) => session::admit(true, o, read_slot(self.sys, w, o)?),
-            };
-            let result = match admission {
-                Admission::Answer(Remembered::Txn(r)) => r,
-                Admission::Answer(Remembered::Write(_)) => Err(reused()),
-                Admission::Refuse(e) => Err(e),
-                Admission::Execute => {
-                    let r = match crate::model::check_txn(txn) {
-                        Err(e) => Err(e),
-                        Ok(()) => Ok(txn_in(w, &cat, txn, &mut version)?),
-                    };
-                    if let Ok(TxnOutcome::Aborted(_)) = r {
-                        w.discard();
-                        version = guard.last_version;
-                    }
-                    if let Some(o) = origin {
-                        remember(self.sys, w, o, &Remembered::Txn(r.clone()))?;
-                    }
-                    r
-                }
-            };
-            if let Some(o) = origin.filter(|o| guard.sessions.contains(o.session)) {
-                clock += 1;
-                w.insert(
-                    &layout::session_key(self.sys, o.session),
-                    &session::encode_header(clock),
-                )?;
-                w.insert(
-                    &layout::meta_key(self.sys, SESSION_CLOCK),
-                    &clock.to_be_bytes(),
-                )?;
-            }
-            if version != guard.last_version {
-                w.insert(
-                    &layout::meta_key(self.sys, LAST_VERSION),
-                    &version.to_be_bytes(),
-                )?;
-            }
-            record_applied(self.sys, w, at)?;
-            Ok(result)
-        })?;
-        guard.last_version = version;
-        if clock != guard.sessions.clock {
-            let id = origin
-                .expect("the clock moves only for a request in a session")
-                .session;
-            guard.sessions.clock = clock;
-            guard.sessions.touch(id, clock);
-        }
-        if let Some(i) = at {
-            guard.applied = i;
-            self.written(i);
-        }
-        Ok(result)
     }
 
     /// Register a client session (R-API-6), as the command at log index

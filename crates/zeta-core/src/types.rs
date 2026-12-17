@@ -80,6 +80,21 @@ pub struct Txn {
     pub ops: Vec<WriteOp>,
 }
 
+/// One request in a replicated batch (see `Db::apply_batch_from_at`): a
+/// single write, or a transaction.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BatchOp {
+    Write(WriteOp),
+    Txn(Txn),
+}
+
+/// What became of a [`BatchOp`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchResult {
+    Write(Result<WriteOutcome, Error>),
+    Txn(Result<TxnOutcome, Error>),
+}
+
 /// Which part of a transaction failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnPart {

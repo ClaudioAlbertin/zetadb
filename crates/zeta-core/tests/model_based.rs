@@ -212,24 +212,45 @@ fn run_sessions(seed: u64, steps: usize) {
                         }),
                     });
                 }
-                let ops: Vec<WriteOp> = origins
+                // Transactions share the batch with writes, as in one
+                // replicated entry (R-TXN-1): an aborted one must undo only
+                // its own writes.
+                let ops: Vec<BatchOp> = origins
                     .iter()
                     .map(|o| match o.and_then(|o| sent.get(&(o.session, o.seq))) {
-                        Some(Sent::Write(op)) => op.clone(),
-                        _ => write_op(&mut rng),
+                        Some(Sent::Write(op)) => BatchOp::Write(op.clone()),
+                        Some(Sent::Txn(t)) => BatchOp::Txn(t.clone()),
+                        None if rng.chance(1, 3) => BatchOp::Txn(txn(&mut rng)),
+                        None => BatchOp::Write(write_op(&mut rng)),
                     })
                     .collect();
-                let got = db.write_batch_from_at(&ops, &origins, None).unwrap();
+                let got = db.apply_batch_from_at(&ops, &origins, None).unwrap();
                 for ((op, g), &origin) in ops.iter().zip(&got).zip(&origins) {
-                    if let Some(o) = origin {
-                        sent.entry((o.session, o.seq))
-                            .or_insert(Sent::Write(op.clone()));
+                    match (op, g) {
+                        (BatchOp::Write(op), BatchResult::Write(g)) => {
+                            if let Some(o) = origin {
+                                sent.entry((o.session, o.seq))
+                                    .or_insert(Sent::Write(op.clone()));
+                            }
+                            let want = model.apply_from(origin, op);
+                            assert!(
+                                same(g, &want),
+                                "{ctx}: {origin:?} {op:?}\n engine: {g:?}\n model:  {want:?}"
+                            );
+                        }
+                        (BatchOp::Txn(t), BatchResult::Txn(g)) => {
+                            if let Some(o) = origin {
+                                sent.entry((o.session, o.seq))
+                                    .or_insert(Sent::Txn(t.clone()));
+                            }
+                            let want = model.apply_txn_from(origin, t);
+                            assert!(
+                                same_txn(g, &want),
+                                "{ctx}: {origin:?} txn {t:?}\n engine: {g:?}\n model:  {want:?}"
+                            );
+                        }
+                        _ => panic!("{ctx}: a result of the wrong kind: {g:?}"),
                     }
-                    let want = model.apply_from(origin, op);
-                    assert!(
-                        same(g, &want),
-                        "{ctx}: {origin:?} {op:?}\n engine: {g:?}\n model:  {want:?}"
-                    );
                 }
             }
             7..=9 => {
