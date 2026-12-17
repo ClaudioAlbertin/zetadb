@@ -1,13 +1,15 @@
 //! Rust client for Zeta's native protocol (SPEC R-WIRE-1).
 //!
-//! A [`Client`] holds one multiplexed TCP connection to the cluster's
-//! leader. It is cheap to clone, and any number of tasks can issue requests
-//! concurrently; responses are matched to requests by id and may complete
-//! out of order.
+//! A [`Client`] holds one multiplexed TCP connection to each node it talks
+//! to. The cluster is split into ranges, each led by some node; the client
+//! learns how many on connecting, and sends each request to the leader of
+//! the range holding its keyspace (`zeta_proto::request_range`). It is
+//! cheap to clone, and any number of tasks can issue requests concurrently;
+//! responses are matched to requests by id and may complete out of order.
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,12 +33,12 @@ const RETRY_PAUSE: Duration = Duration::from_millis(20);
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
 
 /// A handle to a Zeta cluster. Cheap to clone; any number of tasks can issue
-/// requests concurrently over one multiplexed connection to the current
-/// leader.
+/// requests concurrently over one multiplexed connection per node.
 ///
 /// Requests follow `NotLeader` redirects and survive failover within their
 /// deadline (R-HA-3). Reads are retried freely. Writes and transactions are
-/// sent in a client session (R-API-6), registered on the first write, so a
+/// sent in a client session (R-API-6), one per range, registered on the
+/// range's first write, so a
 /// write whose outcome is unknown is retried too, and takes effect exactly
 /// once. Only if no answer comes before the deadline, or the session
 /// expires after a send, does a write fail with `Unavailable`: it may or
@@ -50,9 +52,14 @@ pub struct Client {
 struct Shared {
     seeds: Vec<String>,
     next_seed: AtomicUsize,
-    current: Mutex<Option<Conn>>,
-    /// The client session, once registered.
-    session: Mutex<Option<Session>>,
+    /// The cluster's ranges, learned on connecting.
+    ranges: AtomicU32,
+    /// Open connections, by node address.
+    conns: Mutex<HashMap<String, Conn>>,
+    /// Each range's leader, as last heard.
+    leaders: Mutex<Vec<Option<String>>>,
+    /// The client session in each range, once registered.
+    sessions: Mutex<HashMap<u32, Session>>,
     /// One registration at a time.
     registering: tokio::sync::Mutex<()>,
     /// A sequence number was released.
@@ -86,13 +93,19 @@ impl Session {
 /// A sequence number in flight, released when dropped.
 struct HeldSeq<'a> {
     shared: &'a Shared,
+    range: u32,
     session: u128,
     seq: u64,
 }
 
 impl Drop for HeldSeq<'_> {
     fn drop(&mut self) {
-        if let Some(s) = self.shared.session.lock().expect("session lock").as_mut()
+        if let Some(s) = self
+            .shared
+            .sessions
+            .lock()
+            .expect("session lock")
+            .get_mut(&self.range)
             && s.id == self.session
         {
             s.in_flight.remove(&self.seq);
@@ -203,6 +216,10 @@ impl Conn {
         })
     }
 
+    fn is_same(&self, other: &Conn) -> bool {
+        Arc::ptr_eq(&self.pending, &other.pending)
+    }
+
     fn is_closed(&self) -> bool {
         self.pending.lock().expect("pending lock").is_none() || self.frames.is_closed()
     }
@@ -279,22 +296,55 @@ impl Client {
             shared: Arc::new(Shared {
                 seeds: seeds.to_vec(),
                 next_seed: AtomicUsize::new(0),
-                current: Mutex::new(None),
-                session: Mutex::new(None),
+                ranges: AtomicU32::new(1),
+                conns: Mutex::new(HashMap::new()),
+                leaders: Mutex::new(vec![None]),
+                sessions: Mutex::new(HashMap::new()),
                 registering: tokio::sync::Mutex::new(()),
                 seq_freed: Notify::new(),
             }),
             timeout: Duration::from_secs(5),
         };
-        // Fail fast if no seed is reachable at all.
+        // Learn the ranges, and fail fast if no seed is reachable at all.
         let mut last = None;
         for _ in 0..seeds.len() {
-            match client.conn(None).await {
-                Ok(_) => return Ok(client),
+            match client.topology().await {
+                Ok(()) => return Ok(client),
                 Err(e) => last = Some(e),
             }
         }
         Err(last.expect("at least one seed was tried"))
+    }
+
+    /// Ask the next seed how many ranges the cluster has, and who leads
+    /// them.
+    async fn topology(&self) -> Result<(), Error> {
+        let c = self.conn(0, None).await?;
+        let op = pb::request::Op::Topology(pb::TopologyRequest {});
+        let t = match c.call(op, None, self.timeout).await {
+            Ok(pb::response::Result::Topology(t)) => t,
+            Ok(_) => return Err(unavailable("unexpected response to a topology request")),
+            Err(e) => {
+                if !e.answered {
+                    self.forget(&c);
+                }
+                return Err(e.err);
+            }
+        };
+        if t.ranges == 0 {
+            return Err(unavailable("a cluster without ranges"));
+        }
+        let leaders = (0..t.ranges as usize)
+            .map(|r| t.leaders.get(r).filter(|a| !a.is_empty()).cloned())
+            .collect();
+        *self.shared.leaders.lock().expect("client lock") = leaders;
+        self.shared.ranges.store(t.ranges, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The range a request goes to.
+    fn range(&self, op: &pb::request::Op) -> Result<u32, Error> {
+        wire::request_range(op, self.shared.ranges.load(Ordering::Relaxed))
     }
 
     /// A handle with a different request deadline (R-API-3).
@@ -305,43 +355,97 @@ impl Client {
         }
     }
 
-    /// The current connection, or a new one to `to` (a leader hint) or to
+    /// A connection for `range`: to `to` (a leader hint), else to the
+    /// range's known leader, else to any node already connected, else to
     /// the next seed.
-    async fn conn(&self, to: Option<String>) -> Result<Conn, Error> {
-        if to.is_none()
-            && let Some(c) = self.shared.current.lock().expect("client lock").as_ref()
-            && !c.is_closed()
+    async fn conn(&self, range: u32, to: Option<String>) -> Result<Conn, Error> {
+        let addr = to.or_else(|| {
+            self.shared
+                .leaders
+                .lock()
+                .expect("client lock")
+                .get(range as usize)
+                .cloned()
+                .flatten()
+        });
         {
-            return Ok(c.clone());
+            let conns = self.shared.conns.lock().expect("client lock");
+            let open = match &addr {
+                Some(a) => conns.get(a).filter(|c| !c.is_closed()),
+                None => conns.values().find(|c| !c.is_closed()),
+            };
+            if let Some(c) = open {
+                return Ok(c.clone());
+            }
         }
-        let addr = to.unwrap_or_else(|| {
+        let addr = addr.unwrap_or_else(|| {
             let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
             self.shared.seeds[i % self.shared.seeds.len()].clone()
         });
-        let c = Conn::open(&addr).await?;
-        *self.shared.current.lock().expect("client lock") = Some(c.clone());
+        let c = match Conn::open(&addr).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.forget_leader(&addr);
+                return Err(e);
+            }
+        };
+        let mut conns = self.shared.conns.lock().expect("client lock");
+        // Another task may have connected meanwhile: keep one.
+        let c = match conns.get(&addr) {
+            Some(x) if !x.is_closed() => x.clone(),
+            _ => {
+                conns.insert(addr, c.clone());
+                c
+            }
+        };
         Ok(c)
     }
 
+    /// Drop a connection that failed, and forget it led anything.
     fn forget(&self, c: &Conn) {
-        let mut cur = self.shared.current.lock().expect("client lock");
-        if cur.as_ref().is_some_and(|x| x.addr == c.addr) {
-            *cur = None;
+        let mut conns = self.shared.conns.lock().expect("client lock");
+        if conns.get(&c.addr).is_some_and(|x| x.is_same(c)) {
+            conns.remove(&c.addr);
+        }
+        drop(conns);
+        self.forget_leader(&c.addr);
+    }
+
+    /// Forget that the node at `addr` leads anything.
+    fn forget_leader(&self, addr: &str) {
+        for l in self.shared.leaders.lock().expect("client lock").iter_mut() {
+            if l.as_deref() == Some(addr) {
+                *l = None;
+            }
+        }
+    }
+
+    /// Note a range's leader as a node reported it.
+    fn set_leader(&self, range: u32, leader: Option<String>) {
+        if let Some(l) = self
+            .shared
+            .leaders
+            .lock()
+            .expect("client lock")
+            .get_mut(range as usize)
+        {
+            *l = leader;
         }
     }
 
     async fn call(&self, op: pb::request::Op) -> Result<pb::response::Result, Error> {
         use pb::request::Op;
         let deadline = Instant::now() + self.timeout;
+        let range = self.range(&op)?;
         match op {
             Op::Put(_)
             | Op::AddKeys(_)
             | Op::RemoveKeys(_)
             | Op::Delete(_)
             | Op::Add(_)
-            | Op::Txn(_) => self.call_in_session(op, deadline).await,
+            | Op::Txn(_) => self.call_in_session(op, range, deadline).await,
             // Reads, and the idempotent admin requests (SPEC §3.1).
-            _ => self.send(op, None, deadline, &mut false).await,
+            _ => self.send(op, range, None, deadline, &mut false).await,
         }
     }
 
@@ -350,14 +454,16 @@ impl Client {
     async fn call_in_session(
         &self,
         op: pb::request::Op,
+        range: u32,
         deadline: Instant,
     ) -> Result<pb::response::Result, Error> {
         loop {
-            let (session, seq) = self.take_seq(deadline).await?;
+            let (session, seq) = self.take_seq(range, deadline).await?;
             // Released however this ends, the caller dropping the future
             // included, so the window never fills with abandoned numbers.
             let _held = HeldSeq {
                 shared: &self.shared,
+                range,
                 session,
                 seq,
             };
@@ -365,6 +471,7 @@ impl Client {
             let r = self
                 .send(
                     op.clone(),
+                    range,
                     Some(Origin { session, seq }),
                     deadline,
                     &mut maybe_executed,
@@ -372,7 +479,7 @@ impl Client {
                 .await;
             match r {
                 Err(Error::SessionExpired) => {
-                    self.expire(session);
+                    self.expire(range, session);
                     if maybe_executed {
                         return Err(Error::Unavailable(
                             "the session expired before an answer came; the write may or \
@@ -387,17 +494,17 @@ impl Client {
         }
     }
 
-    /// A sequence number in the current session, registering one first if
+    /// A sequence number in the range's session, registering one first if
     /// there is none.
-    async fn take_seq(&self, deadline: Instant) -> Result<(u128, u64), Error> {
+    async fn take_seq(&self, range: u32, deadline: Instant) -> Result<(u128, u64), Error> {
         loop {
             let freed = self.shared.seq_freed.notified();
             tokio::pin!(freed);
             // Listen before looking, so a release in between is not missed.
             freed.as_mut().enable();
             let registered = {
-                let mut s = self.shared.session.lock().expect("session lock");
-                match s.as_mut() {
+                let mut s = self.shared.sessions.lock().expect("session lock");
+                match s.get_mut(&range) {
                     Some(s) => match s.take_seq() {
                         Some(seq) => return Ok((s.id, seq)),
                         None => true,
@@ -411,36 +518,45 @@ impl Client {
                     .await
                     .map_err(|_| Error::DeadlineExceeded)?;
             } else {
-                self.register(deadline).await?;
+                self.register(range, deadline).await?;
             }
         }
     }
 
-    async fn register(&self, deadline: Instant) -> Result<(), Error> {
+    async fn register(&self, range: u32, deadline: Instant) -> Result<(), Error> {
         let _one = self.shared.registering.lock().await;
-        if self.shared.session.lock().expect("session lock").is_some() {
+        if self
+            .shared
+            .sessions
+            .lock()
+            .expect("session lock")
+            .contains_key(&range)
+        {
             return Ok(());
         }
         let id = random_session_id();
         let op = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
-            range: 0,
             session: wire::session_to_pb(id),
+            range,
         });
         // Registering is idempotent, so it is retried freely.
-        self.send(op, None, deadline, &mut false).await?;
-        *self.shared.session.lock().expect("session lock") = Some(Session {
-            id,
-            next_seq: 0,
-            in_flight: BTreeSet::new(),
-        });
+        self.send(op, range, None, deadline, &mut false).await?;
+        self.shared.sessions.lock().expect("session lock").insert(
+            range,
+            Session {
+                id,
+                next_seq: 0,
+                in_flight: BTreeSet::new(),
+            },
+        );
         Ok(())
     }
 
     /// Forget an expired session; the next write registers a new one.
-    fn expire(&self, session: u128) {
-        let mut s = self.shared.session.lock().expect("session lock");
-        if s.as_ref().is_some_and(|s| s.id == session) {
-            *s = None;
+    fn expire(&self, range: u32, session: u128) {
+        let mut s = self.shared.sessions.lock().expect("session lock");
+        if s.get(&range).is_some_and(|s| s.id == session) {
+            s.remove(&range);
         }
         drop(s);
         self.shared.seq_freed.notify_waiters();
@@ -454,6 +570,7 @@ impl Client {
     async fn send(
         &self,
         op: pb::request::Op,
+        range: u32,
         origin: Option<Origin>,
         deadline: Instant,
         maybe_executed: &mut bool,
@@ -477,7 +594,7 @@ impl Client {
             if left.is_zero() {
                 return Err(gave_up(*maybe_executed));
             }
-            let c = match self.conn(hint.take()).await {
+            let c = match self.conn(range, hint.take()).await {
                 Ok(c) => c,
                 Err(e) => {
                     if Instant::now() + RETRY_PAUSE >= deadline {
@@ -493,12 +610,18 @@ impl Client {
                     err: Error::NotLeader { leader },
                     ..
                 }) => {
-                    self.forget(&c);
                     hint = leader.filter(|l| *l != c.addr);
+                    // The node is healthy; it just does not lead this range.
+                    self.set_leader(range, hint.clone());
                     if hint.is_none() {
                         // An election or a leadership hand-off is in
-                        // progress: give it a moment instead of spinning.
+                        // progress, or this node is cut off or stopping:
+                        // drop the connection, give it a moment, then ask
+                        // the next seed.
+                        self.forget(&c);
                         tokio::time::sleep(RETRY_PAUSE).await;
+                        let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
+                        hint = Some(self.shared.seeds[i % self.shared.seeds.len()].clone());
                     }
                 }
                 Err(CallError {

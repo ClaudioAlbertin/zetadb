@@ -309,6 +309,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     it may still retry `s`, so the reply to a request it may still retry
     is never overwritten. A retry whose slot holds a newer request is
     answered `UNAVAILABLE`: its outcome is unknown.
+  - **Per range.** With several ranges, each keeps its own sessions, and a
+    client registers one in each range it writes to (R-PART-5).
   - **Eviction.** The number of sessions is bounded (§2.3). Registering
     one more evicts the session used least recently, by a counter in the
     replicated state, so every replica evicts the same one. A request in
@@ -451,6 +453,9 @@ keeps the guarantee of R-CONS-1.
     exactly the protobuf wire format (R-EXEC-2).
   - **Evolution.** The protocol evolves by protobuf's own rules: field numbers
     are never reused, and unknown fields are ignored.
+  - **Between nodes.** Nodes use the same framing for Raft messages and
+    their own replication messages; there the header's request id names
+    the range the message is for.
 - **R-WIRE-5** **gRPC gateway.** Each node also exposes the same `.proto`
   services over gRPC. It is for tooling (`grpcurl`, Postman, service meshes)
   and for languages that have no native client yet. It has the same semantics
@@ -669,6 +674,29 @@ The system tolerates, with no data loss:
   (e.g. by tenant). Writes then stay in a single partition, at the cost of a
   hot tenant being unable to split past its prefix. Revisit after the W6
   benchmarks.
+- **R-PART-5** [PROPOSED] **Fixed ranges, until splits exist** (step M2 of
+  `research/proposal-multi-raft.md`, E-0084). Until R-PART-2:
+  - **Count.** A cluster has a fixed number of ranges, set when it is
+    created (default 1). Every node holds a replica of every range, each
+    range its own Raft group. A node refuses to start on data written with
+    another count.
+  - **Placement.** A keyspace lives wholly in one range: range
+    FNV-1a-64(name) mod the count. Its records, index entries and catalog
+    entry are in that range, so a write never spans ranges because of an
+    index.
+  - **Routing.** A request goes to the leader of its keyspace's range. A
+    node that does not lead that range answers `NOT_LEADER` with that
+    range's leader. A client learns the count, and the leaders a node
+    knows of, with a topology request.
+  - **Transactions.** A transaction whose keyspaces lie in different
+    ranges is refused as an invalid argument, until cross-range commits
+    exist (R-TXN-6).
+  - **Sessions and versions.** Each range keeps its own client sessions
+    (R-API-6): a client registers a session in each range it writes to.
+    Versions are unique and increasing per record (R-DATA-2), counted per
+    range, and not comparable across ranges.
+  - **Not yet.** Nodes do not forward requests (R-WIRE-2); leaders spread
+    over nodes only as elections place them (R-PART-3).
 
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 

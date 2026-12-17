@@ -627,6 +627,11 @@ impl Db {
         self.freeze_limit.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The storage engine under this database.
+    pub fn engine(&self) -> &Arc<Lsm> {
+        &self.store
+    }
+
     /// One unit of the storage engine's background work (flushing and
     /// merging). Returns whether there was any. Callers run it on a thread
     /// of their own, or in the simulator at chosen moments.

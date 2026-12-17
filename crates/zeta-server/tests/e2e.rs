@@ -17,14 +17,17 @@ fn temp_path() -> std::path::PathBuf {
     ))
 }
 
-async fn start() -> (Server, Client) {
-    let cfg = Config {
+fn single_node_config() -> Config {
+    Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         data: temp_path(),
         tick: Duration::from_millis(10),
         ..Config::default()
-    };
-    let server = Server::start(cfg).await.unwrap();
+    }
+}
+
+async fn start() -> (Server, Client) {
+    let server = Server::start(single_node_config()).await.unwrap();
     let client = Client::connect(server.addr).await.unwrap();
     (server, client)
 }
@@ -223,9 +226,13 @@ fn node_config(id: u64, peers: &BTreeMap<u64, String>, data: &std::path::Path) -
 }
 
 async fn wait_for_leader(nodes: &BTreeMap<u64, Server>) -> u64 {
+    wait_for_leader_of(nodes, 0).await
+}
+
+async fn wait_for_leader_of(nodes: &BTreeMap<u64, Server>, range: u32) -> u64 {
     for _ in 0..500 {
         for (id, s) in nodes {
-            if s.leader_id() == *id {
+            if s.leader_of(range) == *id {
                 return *id;
             }
         }
@@ -815,22 +822,69 @@ impl zeta_core::linearize::Model for Register {
 // spec: R-VER-3, R-HA-1, R-API-6
 #[tokio::test(flavor = "multi_thread")]
 async fn a_real_cluster_history_is_linearizable() {
+    real_cluster_history(1, &["r"]).await;
+}
+
+/// The same with four ranges and keyspaces in three of them: each range
+/// elects its own leader, and clients follow each range's leader and keep
+/// a session in each.
+// spec: R-VER-3, R-HA-1, R-API-6, R-PART-3
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_cluster_of_ranges_history_is_linearizable() {
+    let names = three_keyspaces_in_three_ranges(4);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    real_cluster_history(4, &names).await;
+}
+
+/// A register: its keyspace and key.
+type RegKey = (String, u64);
+type RegHistOp = zeta_core::linearize::Op<RegOp, Option<u64>>;
+
+/// Each range's leader, once every range has one.
+async fn range_leaders(nodes: &BTreeMap<u64, Server>, ranges: u32) -> Vec<u64> {
+    let mut v = Vec::new();
+    for r in 0..ranges {
+        v.push(wait_for_leader_of(nodes, r).await);
+    }
+    v
+}
+
+/// Keyspace names that land in three different ranges of `ranges`.
+fn three_keyspaces_in_three_ranges(ranges: u32) -> Vec<String> {
+    let mut by_range = BTreeMap::new();
+    for i in 0.. {
+        let name = format!("ks{i}");
+        by_range
+            .entry(zeta_core::layout::keyspace_range(&name, ranges))
+            .or_insert(name);
+        if by_range.len() == 3 {
+            break;
+        }
+    }
+    by_range.into_values().collect()
+}
+
+async fn real_cluster_history(ranges: u32, keyspaces: &[&str]) {
     use zeta_core::linearize::{Op, Verdict, check};
     const KEYS: u64 = 3;
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
+    let config = |id| Config {
+        ranges,
+        ..node_config(id, &peers, &data)
+    };
     let mut nodes = BTreeMap::new();
     for id in 1..=3 {
-        nodes.insert(
-            id,
-            Server::start(node_config(id, &peers, &data)).await.unwrap(),
-        );
+        nodes.insert(id, Server::start(config(id)).await.unwrap());
     }
     let seeds: Vec<String> = peers.values().cloned().collect();
     let admin = Client::connect_cluster(&seeds).await.unwrap();
-    admin.create_keyspace("r", &[]).await.unwrap();
+    for ks in keyspaces {
+        admin.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let keyspaces: Vec<String> = keyspaces.iter().map(|s| s.to_string()).collect();
     let epoch = std::time::Instant::now();
     let now = move || epoch.elapsed().as_nanos() as u64;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -838,25 +892,29 @@ async fn a_real_cluster_history_is_linearizable() {
     for t in 0..8u64 {
         let seeds = seeds.clone();
         let stop = stop.clone();
+        let keyspaces = keyspaces.clone();
         tasks.push(tokio::spawn(async move {
             let c = Client::connect_cluster(&seeds)
                 .await
                 .unwrap()
                 .with_timeout(Duration::from_secs(3));
-            let mut h: Vec<(u64, Op<RegOp, Option<u64>>)> = Vec::new();
+            let mut h: Vec<(RegKey, RegHistOp)> = Vec::new();
             let mut x = t.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             let mut n = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 x ^= x << 13;
                 x ^= x >> 7;
                 x ^= x << 17;
-                let key = x % KEYS;
+                // Key, keyspace and operation from separate bits, so that
+                // every key is both written and read.
+                let key = (x >> 16) % KEYS;
+                let ks = keyspaces[((x >> 8) % keyspaces.len() as u64) as usize].clone();
                 let call = now();
                 if x % 3 == 0 {
                     n += 1;
                     let v = t << 32 | n;
                     let op = WriteOp::Put {
-                        keyspace: "r".into(),
+                        keyspace: ks.clone(),
                         pk: tuple![key],
                         value: v.to_be_bytes().to_vec(),
                         keys: None,
@@ -864,7 +922,7 @@ async fn a_real_cluster_history_is_linearizable() {
                     };
                     let ok = c.write(&op).await.is_ok();
                     h.push((
-                        key,
+                        (ks, key),
                         Op {
                             call,
                             ret: ok.then(now),
@@ -872,10 +930,10 @@ async fn a_real_cluster_history_is_linearizable() {
                             output: ok.then_some(None),
                         },
                     ));
-                } else if let Ok(r) = c.get("r", &tuple![key]).await {
+                } else if let Ok(r) = c.get(&ks, &tuple![key]).await {
                     let seen = r.map(|r| u64::from_be_bytes(r.value[..8].try_into().unwrap()));
                     h.push((
-                        key,
+                        (ks, key),
                         Op {
                             call,
                             ret: Some(now()),
@@ -888,24 +946,23 @@ async fn a_real_cluster_history_is_linearizable() {
             h
         }));
     }
-    // Three failovers: kill the leader, and restart it once a new one
-    // leads, so that every round has a quorum and writes in flight.
-    for _ in 0..3 {
+    // Three failovers: kill a range's leader (each round another range),
+    // and restart it once a new one leads, so that every round has a
+    // quorum and writes in flight.
+    for round in 0..3u32 {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let leader = wait_for_leader(&nodes).await;
+        let range = round % ranges;
+        let leaders: Vec<u64> = range_leaders(&nodes, ranges).await;
+        eprintln!("round {round}: range leaders {leaders:?}");
+        let leader = leaders[range as usize];
         nodes.remove(&leader).unwrap().kill();
-        wait_for_leader(&nodes).await;
+        wait_for_leader_of(&nodes, range).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        nodes.insert(
-            leader,
-            Server::start(node_config(leader, &peers, &data))
-                .await
-                .unwrap(),
-        );
+        nodes.insert(leader, Server::start(config(leader)).await.unwrap());
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     stop.store(true, Ordering::Relaxed);
-    let mut by_key: BTreeMap<u64, Vec<Op<RegOp, Option<u64>>>> = BTreeMap::new();
+    let mut by_key: BTreeMap<RegKey, Vec<RegHistOp>> = BTreeMap::new();
     for t in tasks {
         for (k, op) in t.await.unwrap() {
             by_key.entry(k).or_default().push(op);
@@ -915,7 +972,12 @@ async fn a_real_cluster_history_is_linearizable() {
     for (k, h) in &by_key {
         total += h.len();
         let v = check(&Register, None, h, 50_000_000);
-        assert_eq!(v, Verdict::Linearizable, "key {k}: {} operations", h.len());
+        assert_eq!(
+            v,
+            Verdict::Linearizable,
+            "key {k:?}: {} operations",
+            h.len()
+        );
     }
     let after = by_key
         .values()
@@ -924,4 +986,87 @@ async fn a_real_cluster_history_is_linearizable() {
         .count();
     eprintln!("checked {total} operations, {after} completed after the failovers began");
     assert!(after > 0, "nothing completed after the failovers began");
+    for (k, h) in &by_key {
+        let read = |o: &&Op<RegOp, Option<u64>>| {
+            matches!(o.input, RegOp::Get) && matches!(o.output, Some(Some(_)))
+        };
+        assert!(h.iter().any(|o| read(&o)), "key {k:?} was never read back");
+    }
+    assert_eq!(
+        by_key.len(),
+        keyspaces.len() * KEYS as usize,
+        "every key was used"
+    );
+}
+
+/// A transaction stays within one range until cross-range transactions
+/// exist (M5), and a node refuses data written with another range count.
+// spec: R-TXN-1
+#[tokio::test(flavor = "multi_thread")]
+async fn ranges_bound_transactions_and_are_fixed() {
+    let names = three_keyspaces_in_three_ranges(4);
+    let cfg = Config {
+        ranges: 4,
+        ..single_node_config()
+    };
+    let data = cfg.data.clone();
+    let server = Server::start(cfg.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let put = |ks: &str, v: u8| WriteOp::Put {
+        keyspace: ks.into(),
+        pk: tuple![1u64],
+        value: vec![v],
+        keys: None,
+        cond: None,
+    };
+    let one = zeta_core::Txn {
+        conditions: vec![],
+        ops: vec![put(&names[0], 1), put(&names[0], 2)],
+    };
+    assert!(matches!(
+        c.txn(&one).await.unwrap(),
+        zeta_core::TxnOutcome::Committed(_)
+    ));
+    let across = zeta_core::Txn {
+        conditions: vec![],
+        ops: vec![put(&names[0], 3), put(&names[1], 3)],
+    };
+    assert!(matches!(
+        c.txn(&across).await,
+        Err(zeta_core::Error::InvalidArgument(_))
+    ));
+    for ks in &names {
+        let want = (ks == &names[0]).then(|| vec![2u8]);
+        let got = c.get(ks, &tuple![1u64]).await.unwrap().map(|r| r.value);
+        assert_eq!(got, want, "{ks}");
+    }
+    server.stop().await;
+    let other = Config {
+        ranges: 2,
+        data: data.clone(),
+        ..single_node_config()
+    };
+    assert!(matches!(
+        Server::start(other).await,
+        Err(zeta_core::Error::InvalidArgument(_))
+    ));
+    // The same count reopens the data.
+    let again = Server::start(Config {
+        ranges: 4,
+        data,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(again.addr).await.unwrap();
+    assert_eq!(
+        c.get(&names[0], &tuple![1u64])
+            .await
+            .unwrap()
+            .map(|r| r.value),
+        Some(vec![2u8])
+    );
 }
