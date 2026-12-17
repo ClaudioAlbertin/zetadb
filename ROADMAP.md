@@ -118,8 +118,9 @@ Not done, carried forward:
   through too many runs. Flush independently of merges, merge in bounded
   paced steps, keep fewer runs on the read path, then profile scans.
   The server's write maxima and W4 depend on it.
-- **Snapshots** are one message, ≤ 256 MiB. They need streaming in chunks,
-  with flow control.
+- ~~**Snapshots** are one message, ≤ 256 MiB~~: fetched in chunks of about
+  1 MiB with one in flight, from a pinned read view, written into runs
+  as they arrive and installed in one commit (E-0077).
 - ~~A **linearizability checker** (R-VER-3)~~: done for the simulator
   (E-0074), black-box. Still to do: record histories from real clusters
   (TODO T-024); client sessions now settle unknown outcomes (E-0075).
@@ -133,8 +134,9 @@ Not done, carried forward:
     or a vote is lost. TiKV's raft-engine makes the same trade-off. A fix
     needs a way to tell a torn write from a corrupted one, for example by
     flagging a sync with a commit marker.
-  - **Snapshots** are rebuilt on the replica thread every time a follower
-    needs one, and are held whole in a peer queue.
+  - ~~**Snapshots** are rebuilt on the replica thread every time a
+    follower needs one, and are held whole in a peer queue~~: fixed by
+    chunked fetches (E-0077).
   - **Peers are not authenticated**, and Raft frames arrive on the client
     port (Q-8, E-0041).
   - **R-WIRE-2:** non-leaders redirect rather than forward (stage 3).

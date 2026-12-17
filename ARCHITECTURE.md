@@ -141,9 +141,46 @@ remove stale index entries without the client listing them (R-DATA-3).
 6. A proposal is keyed by (log index, term). If another term's entry ends up
    at that index, the proposal was lost and the client gets `NOT_LEADER`,
    which means "not executed": safe to retry.
-7. **Snapshots** are a full dump of `Db` (≤ 256 MiB for now), sent when a
-   follower needs entries that were compacted away. Installing one replaces
-   the whole state and resets the log.
+7. **Snapshots** are sent when a follower needs entries that were
+   compacted away, and fetched in chunks (E-0077):
+
+   ```
+   leader                                  follower
+     │ Raft MsgSnapshot (index, term; no data)  │
+     │ ───────────────────────────────────────> │ held back from Raft
+     │ SnapshotFetch(index, after = none)       │
+     │ <─────────────────────────────────────── │
+     │ SnapshotChunk(entries, last key, done?)  │ checked, written into
+     │ ───────────────────────────────────────> │ new runs at once
+     │            ... one chunk in flight ...   │
+     │ SnapshotChunk(done)                      │ MsgSnapshot stepped into
+     │ ───────────────────────────────────────> │ Raft; the ready installs
+   ```
+
+   - The leader **pins** a read view at its applied index: no copy, and
+     the runs it reads stay alive until it is released. One state is
+     pinned at a time and reused for every follower while it is at or
+     past the start of the log; it is released after 100 ticks unused.
+   - A chunk is the entries after the requested key, about 1 MiB
+     (`Tuning::snapshot_chunk_bytes`), read from the pinned view on the
+     replica thread, at most 8 chunks per tick; requests past that wait
+     for the next tick. The follower asks for the next chunk only once
+     the last arrived (flow control), asks again after 5 ticks without an
+     answer, and gives up after 10 tries; the leader then sends the Raft
+     message again. A chunk out of order, malformed or answered `gone`
+     ends the fetch.
+   - The follower writes each chunk straight into new runs (`RunSink`),
+     replacing the applied index and the snapshot marker with the
+     snapshot's own as their keys come by. Install is then one manifest
+     commit that swaps those runs in as level 1. Memory stays bounded,
+     and no step costs more than a chunk. Runs of an abandoned fetch are
+     removed with it, and after a crash on open, as no manifest names
+     them. The log is reset to the snapshot after the install.
+   - While a follower fetches, the leader keeps its log from the pinned
+     index, up to twice `max_log_bytes`, so the follower can continue
+     from the log once installed instead of needing another snapshot.
+   - A snapshot Raft would not need (the follower already has its entry,
+     or committed past it) goes straight to Raft without a fetch.
 
 **Recovery.** On open, the engine holds exactly the state as of its
 durable tag, which is the applied index it records. The log replays
@@ -323,6 +360,8 @@ blocking apply (E-0037).
 - Graceful stop transfers leadership to another voter first (R-HA-4); a
   stopped node closes incoming peer connections, so peers reconnect to
   whatever replaces it.
+- Peer frames are `MSG_RAFT` (a raft-rs message) and `MSG_SNAPSHOT` (an
+  `ipb::SnapshotMessage`: a chunk request or a chunk, item 7 of §3.3).
 
 ## 4. Wire protocol
 
@@ -338,11 +377,12 @@ the log entry with the operation.
 
 | Resource | Bound | When exceeded |
 |---|---|---|
-| Frame size | 8 MiB (Raft frames: 257 MiB, for snapshots) | connection closed |
+| Frame size | 8 MiB (between nodes: 32 MiB, an append of 4 MiB plus one entry, or a snapshot chunk) | connection closed |
 | Requests in flight per connection | 1024 | server stops reading the socket (TCP backpressure) |
 | Replica input queue | 16384 | `Overloaded`, immediately; Raft messages are dropped |
 | Writes per proposal | 1024 ops or 4 MiB | the rest go in the next proposal |
 | Peer send queue | 4096 messages | dropped; Raft retransmits |
+| Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |
 | Raft in flight | 256 appends, 256 MiB uncommitted | proposals rejected |
 | Log size | 1 GiB | leader compacts even if a follower then needs a snapshot |
 | Request deadline | client-set, default 5 s | `DeadlineExceeded`; expired writes are never applied |

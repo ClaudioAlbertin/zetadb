@@ -2191,3 +2191,96 @@ replies (R-API-6) encode the new outcome and error.
 **Open.** A Zipf-skewed W7. Rolling upgrades: an old replica reads a
 format-2 record or an `add` entry as corruption or an unknown operation;
 that is Q-23's problem for every format change.
+
+## E-0077 · 2026-12-17 · Decision · Snapshots fetched in chunks
+
+**Context.** A Raft snapshot was the whole database in one message: the
+leader dumped every key into memory on the replica thread each time a
+follower needed one, and the follower parsed it into a map before
+installing it. That capped a node's state at 256 MiB, the frame limit,
+and stalled ticks and writes on both sides while a large snapshot was
+built, sent or installed (T-020, and the stage-2 review).
+
+**Decision.** The Raft snapshot message carries only a marker; the
+follower holds it back from Raft and fetches the state itself:
+- The leader pins a read view at its applied index, which costs nothing
+  but keeping the runs it reads. One state is pinned at a time and reused
+  for every follower while it is at or past the start of the log, so
+  several followers catching up at once share it. It is released after
+  100 ticks with no fetch.
+- The follower asks for the entries after the last key it has, and gets
+  about 1 MiB of them per answer. One request is in flight, so the
+  receiver sets the pace: flow control with no window to tune. A lost
+  request or answer is asked for again; a sender that no longer holds
+  the state says `gone`, and the fetch starts over when the leader sends
+  the snapshot message again.
+- The leader serves at most 8 chunks per tick (R-LAT-3); later requests
+  wait for the next tick, one per peer.
+- The follower checks each chunk (well formed, keys strictly increasing
+  across chunks) and writes it straight into new runs. When the last
+  arrives, the held message goes to Raft, and the ready that hands it
+  back installs the runs in one manifest commit. Memory is bounded on
+  both sides whatever the state's size, and no step on either replica
+  thread costs more than a chunk.
+- While a follower fetches, the leader keeps its log from the pinned
+  index, up to twice the usual limit. Otherwise, under steady writes, a
+  transfer that outlasts the log would end with the follower needing a
+  newer snapshot, and the next one again.
+
+Why a pull, not the leader pushing chunks: the follower knows what it
+has, so retries and restarts need no state on the leader beyond the
+pinned view, and a slow follower cannot fill the leader's peer queue.
+Why runs written as chunks arrive rather than a staging file: the install
+becomes a commit, the data is written once, and cleanup after an
+abandoned fetch or a crash is what the engine already does for runs no
+manifest names. An earlier version of this change staged chunks in a file
+and rewrote them at the end, which the review showed was one unbudgeted
+step as long as the whole state (R-LAT-1).
+
+Why entries and not files: shipping the pinned view's runs would avoid
+decoding and re-encoding every record, but needs installing foreign runs
+and, for a single range, range tombstones. Entries reuse the existing
+scan and run writer; T-026 records the alternative.
+
+**Format and protocol.** New peer frame `MSG_SNAPSHOT` carrying
+`ipb::SnapshotMessage` (a fetch or a chunk). Peer frames are limited to
+32 MiB instead of 257 MiB, and the server refuses to start with batch or
+chunk sizes whose frames could exceed that. No new files on disk. Nodes
+of the previous version cannot exchange snapshots with this one (Q-23).
+The server's `Config` gains `tuning`, the replica's internal sizes, so
+tests can shrink them; it is not on the command line and is not meant
+as configuration (R-K8S-4), like the `db` options beside it.
+
+**Evidence.**
+- Core tests: a pinned state, cut into chunks of random sizes while the
+  sender keeps writing, installs exactly the state at the pin over a
+  database that held other data (replacing the sender's own snapshot
+  marker), and survives a reopen. Out-of-order, truncated and incomplete
+  chunks are refused and leave nothing behind; a fetch abandoned part way
+  removes its runs, and one cut short by a crash leaves none after
+  reopening and is not installed.
+- Simulator, chunks of 4 KiB: 16 seeds linearizable, 49 snapshots
+  installed from 1,228 chunks under loss, duplication, crashes and
+  partitions, and the run now fails if none is; 64 seeds pass. With a
+  chunk server that skips one entry per chunk, a seed fails at once.
+  Chunks of 256 bytes are correct but too slow for some followers to
+  catch up within a run: one chunk in flight trades throughput for
+  simplicity, which at 1 MiB per round trip is far from a limit.
+- End to end over TCP: a follower stopped while 2,800 records were
+  written past a 64 KiB log catches up from a snapshot in 8 KiB chunks,
+  and then holds the only copy of later writes, which all read back.
+  Dropping `MSG_SNAPSHOT` frames makes the test fail.
+- A fresh-agent review found no safety bug. It found the staging-file
+  install, the unpaced serving and the transfer-outlasts-the-log loop,
+  all fixed as above.
+
+**Open.**
+- A large-state measurement: how long a 10 GiB snapshot takes, and what
+  serving it costs the leader's latency (R-VER-4 has no gate for it).
+- Twice the log only widens the window for the loop above: a transfer
+  slower than writing 2 GiB of log still restarts.
+- The peer queue counts messages, not bytes. Chunks carry no checksum of
+  their own beyond TCP's; the runs written from them are checksummed on
+  disk. While a follower receives a snapshot, it holds both the old state
+  and the new one.
+- Shipping runs (T-026).

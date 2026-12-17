@@ -97,18 +97,18 @@ How to use it:
   `research/lsm-research-2015-2026.md`). First measure the real bytes per
   run, and settle how much data a node is meant to hold (the spec does not
   say), since that decides when this matters. Not urgent.
-- T-020 · 2026-12-17 · Snapshots cap a node's state at 256 MiB. A snapshot
-  is one message of at most 256 MiB (ARCHITECTURE §3.3 item 7), so a
-  follower that falls behind the compacted Raft log cannot catch up once
-  a node holds more. Each snapshot is also rebuilt on the replica thread
-  and held whole in a peer queue, which stalls ticks and writes, like
-  T-015. Both are on the ROADMAP's stage-2 list. Needed: stream snapshots
-  in chunks with flow control, and build them off the replica thread.
-  Consider shipping the manifest's immutable runs instead of a dump of
-  every key; that needs a way to install runs alongside `replace_all`, and
-  installing only a range needs range tombstones (E-0045). Related to
-  T-012. Replication logic: gated. Must be done before a node may hold
-  more than 256 MiB.
+- T-027 · 2026-12-17 · Measure a large snapshot (E-0077): how long a
+  follower takes to catch up from 10 GiB, what serving it does to the
+  leader's write latency (a latency gate with a snapshot in progress,
+  R-VER-4), and whether twice `max_log_bytes` is enough to avoid restarts
+  under steady writes. Count snapshot bytes in the peer queues while at
+  it: they are bounded in messages, not bytes.
+- T-026 · 2026-12-17 · Snapshots send every key (E-0077), so a large
+  state costs a full scan on the leader and a full rewrite on the
+  follower. Shipping the pinned view's immutable runs instead would copy
+  files without decoding them; it needs a way to install runs alongside
+  `replace_all_sorted`, and installing only a range needs range
+  tombstones (E-0045). Related to T-012. Measure a large snapshot first.
 
 ## Issues
 
