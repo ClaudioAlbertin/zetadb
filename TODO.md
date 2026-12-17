@@ -54,9 +54,11 @@ How to use it:
   Postgres with `synchronous_commit = off` (3 nodes too), Redis's 3-node
   shard with `WAIT 1` and `appendfsync everysec` (`redis3` today waits
   for fsyncs with `WAITAOF`), RocksDB without a log sync.
-- T-024 · 2026-12-17 · Check histories from real clusters for
-  linearizability: record them in the benchmark driver, with the Rust
-  client's sessions settling unknown outcomes (E-0074, E-0075).
+- T-024 · 2026-12-17 · Real-cluster histories are now checked by an
+  end-to-end test (E-0080), but it is weak: seeded bugs that the
+  simulator catches pass it. Record histories in the benchmark driver
+  too, over long runs with faults injected (partitions with a proxy,
+  paused processes), where the rare windows actually occur.
 - T-025 · 2026-12-17 · Sessions (R-API-6): the client registers a session
   on its first write, one extra round trip per client. A server could
   register implicitly on first use, at the cost of letting an evicted

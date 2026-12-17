@@ -780,3 +780,146 @@ async fn a_lagging_follower_catches_up_from_a_snapshot() {
         assert_eq!(r.map(|r| r.value), Some(vec![i as u8; 200]), "record {i}");
     }
 }
+
+/// A register per key, for checking real histories (R-VER-3).
+struct Register;
+
+#[derive(Clone, Debug)]
+enum RegOp {
+    Put(u64),
+    Get,
+}
+
+impl zeta_core::linearize::Model for Register {
+    type State = Option<u64>;
+    type Input = RegOp;
+    type Output = Option<u64>;
+
+    fn step(&self, s: &Option<u64>, i: &RegOp, o: Option<&Option<u64>>) -> Option<Option<u64>> {
+        match i {
+            RegOp::Put(v) => Some(Some(*v)),
+            RegOp::Get => match o {
+                Some(seen) if seen != s => None,
+                _ => Some(*s),
+            },
+        }
+    }
+}
+
+/// Clients with their own sessions read and overwrite a few keys on a real
+/// three-node cluster while its leader is killed. What the clients saw must
+/// be linearizable, key by key (T-024). A write that returned an error may
+/// or may not have happened; a read that failed is left out.
+// spec: R-VER-3, R-HA-1, R-API-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_cluster_history_is_linearizable() {
+    use zeta_core::linearize::{Op, Verdict, check};
+    const KEYS: u64 = 3;
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        nodes.insert(
+            id,
+            Server::start(node_config(id, &peers, &data)).await.unwrap(),
+        );
+    }
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let admin = Client::connect_cluster(&seeds).await.unwrap();
+    admin.create_keyspace("r", &[]).await.unwrap();
+    let epoch = std::time::Instant::now();
+    let now = move || epoch.elapsed().as_nanos() as u64;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut tasks = Vec::new();
+    for t in 0..8u64 {
+        let seeds = seeds.clone();
+        let stop = stop.clone();
+        tasks.push(tokio::spawn(async move {
+            let c = Client::connect_cluster(&seeds)
+                .await
+                .unwrap()
+                .with_timeout(Duration::from_secs(3));
+            let mut h: Vec<(u64, Op<RegOp, Option<u64>>)> = Vec::new();
+            let mut x = t.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let key = x % KEYS;
+                let call = now();
+                if x % 3 == 0 {
+                    n += 1;
+                    let v = t << 32 | n;
+                    let op = WriteOp::Put {
+                        keyspace: "r".into(),
+                        pk: tuple![key],
+                        value: v.to_be_bytes().to_vec(),
+                        keys: None,
+                        cond: None,
+                    };
+                    let ok = c.write(&op).await.is_ok();
+                    h.push((
+                        key,
+                        Op {
+                            call,
+                            ret: ok.then(now),
+                            input: RegOp::Put(v),
+                            output: ok.then_some(None),
+                        },
+                    ));
+                } else if let Ok(r) = c.get("r", &tuple![key]).await {
+                    let seen = r.map(|r| u64::from_be_bytes(r.value[..8].try_into().unwrap()));
+                    h.push((
+                        key,
+                        Op {
+                            call,
+                            ret: Some(now()),
+                            input: RegOp::Get,
+                            output: Some(seen),
+                        },
+                    ));
+                }
+            }
+            h
+        }));
+    }
+    // Three failovers: kill the leader, and restart it once a new one
+    // leads, so that every round has a quorum and writes in flight.
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let leader = wait_for_leader(&nodes).await;
+        nodes.remove(&leader).unwrap().kill();
+        wait_for_leader(&nodes).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        nodes.insert(
+            leader,
+            Server::start(node_config(leader, &peers, &data))
+                .await
+                .unwrap(),
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.store(true, Ordering::Relaxed);
+    let mut by_key: BTreeMap<u64, Vec<Op<RegOp, Option<u64>>>> = BTreeMap::new();
+    for t in tasks {
+        for (k, op) in t.await.unwrap() {
+            by_key.entry(k).or_default().push(op);
+        }
+    }
+    let mut total = 0;
+    for (k, h) in &by_key {
+        total += h.len();
+        let v = check(&Register, None, h, 50_000_000);
+        assert_eq!(v, Verdict::Linearizable, "key {k}: {} operations", h.len());
+    }
+    let after = by_key
+        .values()
+        .flatten()
+        .filter(|o| o.call > 1_000_000_000 && o.ret.is_some())
+        .count();
+    eprintln!("checked {total} operations, {after} completed after the failovers began");
+    assert!(after > 0, "nothing completed after the failovers began");
+}

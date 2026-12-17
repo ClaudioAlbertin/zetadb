@@ -2401,3 +2401,29 @@ simulator and the end-to-end tests run unchanged. Not measured yet: a
 benchmark with one deliberately slow follower disk; the shared disk on
 the benchmark machine does not allow one.
 
+## E-0080 · 2026-12-17 · Discovery · A short real-cluster history check catches little
+
+**Context.** The linearizability checker had only seen simulator
+histories. T-024 asked for histories from real clusters: real sockets,
+threads, files and the real client with its sessions.
+
+**What was done.** An end-to-end test runs eight clients, each with its
+own session, reading and overwriting three keys on a three-node cluster
+while the leader is killed and restarted three times. It checks the
+history key by key. A write that failed counts as unknown; a read that
+failed is left out. About 2,000 operations in 2.5 seconds, all
+linearizable.
+
+**Discovery.** Two seeded bugs pass it in every run tried: retried
+writes executed again instead of answered from the session, and
+followers serving reads from their own state. Failovers leave very few
+writes whose first attempt committed and whose reply was lost. Clients
+also send reads to the leader, so the follower bug never runs. The
+simulator catches both, because it controls the timing and runs
+thousands of failovers.
+
+**So.** The test stays, as a check that the real network, client and
+server paths add no violation the simulator cannot see. It is not
+evidence that the replication logic is right. Stronger real-world
+checks need long runs with injected faults (T-024).
+
