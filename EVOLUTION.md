@@ -2809,8 +2809,21 @@ flag, and each succeeds and reads back what every other node wrote. The
 same read with the flag, sent to a node that does not lead, gets
 `NotLeader` naming the leader.
 
+**Review.** A fresh review found that the leader was given the deadline
+left before the connect and before the request waited for room in the
+queue, so it could execute a request after the client gave up, and that
+a half-open connection to a peer was never dropped. The deadline is now
+taken just before sending, a full queue refuses the request as
+`Overloaded` instead of waiting, and a request that times out while its
+connection received no answer at all closes that connection. Unit tests
+against fake peers cover both. The routing text of R-PART-5 and the
+normative `zeta.proto` now describe forwarding and the flag.
+
 **Open.** Forwarding uses the client port and is not authenticated
-(Q-8). A forwarded request crosses the network twice; smart clients
+(Q-8). Failed connects are not remembered, so each request to an
+unreachable leader tries its own connect, bounded by its deadline.
+Untested: a session write retried through forwarding, and a forward to
+a node that lost leadership. A forwarded request crosses the network twice; smart clients
 avoid that. Scans that span pages are forwarded page by page, each a
 request of its own.
 

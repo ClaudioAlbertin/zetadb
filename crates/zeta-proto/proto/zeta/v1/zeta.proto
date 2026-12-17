@@ -6,6 +6,10 @@
 // Requests are multiplexed: responses carry the request id and may arrive in
 // any order.
 //
+// Request flags: bit 0 (value 1) is NO_FORWARD. A node that does not lead
+// the request's range answers NOT_LEADER with the leader's address instead
+// of forwarding the request there (R-WIRE-2). Other bits must be zero.
+//
 // Evolution rules: never reuse or renumber a field; unknown fields are ignored.
 
 syntax = "proto3";

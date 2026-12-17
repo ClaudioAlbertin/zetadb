@@ -475,7 +475,9 @@ keeps the guarantee of R-CONS-1.
     request is forwarded at most once.
   - A forwarded request keeps its deadline and its origin (R-API-6). If
     the forwarding node loses its connection to the leader after sending,
-    the outcome is unknown, as for any request (R-API-5).
+    the outcome is unknown, as for any request (R-API-5). One that cannot
+    be queued for the leader at once is refused as `OVERLOADED`
+    (R-LAT-2).
 - **R-WIRE-3** There is a small HTTP endpoint for admin, health and metrics.
   It is never on the data path.
 - **R-WIRE-4** [OPEN] Which client languages, and in what order. Rust first;
@@ -697,9 +699,10 @@ The system tolerates, with no data loss:
     entry are in that range, so a write never spans ranges because of an
     index.
   - **Routing.** A request goes to the leader of its keyspace's range. A
-    node that does not lead that range answers `NOT_LEADER` with that
-    range's leader. A client learns the count, and the leaders a node
-    knows of, with a topology request.
+    node that does not lead that range forwards the request there, or
+    answers `NOT_LEADER` with that range's leader if the request asks
+    not to be forwarded (R-WIRE-2). A client learns the count, and the
+    leaders a node knows of, with a topology request.
   - **Transactions.** A transaction whose keyspaces lie in different
     ranges is refused as an invalid argument, until cross-range commits
     exist (R-TXN-6).
