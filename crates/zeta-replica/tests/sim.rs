@@ -253,7 +253,7 @@ struct Ack {
 #[derive(Clone, Debug)]
 enum Seen {
     Write(Result<WriteOutcome, std::mem::Discriminant<Error>>),
-    Read(Option<(u64, Vec<u8>)>),
+    Read(Option<(u64, Vec<u8>, Counters)>),
     Txn(TxnSeen),
 }
 
@@ -346,7 +346,11 @@ impl linearize::Model for Spec {
                 Some(SpecState::new(m))
             }
             Req::Read(pk) => {
-                let r = s.model.get(KS, pk).unwrap().map(|r| (r.version, r.value));
+                let r = s
+                    .model
+                    .get(KS, pk)
+                    .unwrap()
+                    .map(|r| (r.version, r.value, r.counters));
                 match seen {
                     Some(Seen::Read(v)) if *v != r => None,
                     _ => Some(s.clone()),
@@ -922,7 +926,8 @@ impl Sim {
                         ret: Some(self.now),
                         input: Req::Read(pk.clone()),
                         output: Some(Seen::Read(
-                            rec.as_ref().map(|r| (r.version, r.value.clone())),
+                            rec.as_ref()
+                                .map(|r| (r.version, r.value.clone(), r.counters)),
                         )),
                     });
                     self.reads.push(Read {
@@ -972,10 +977,41 @@ impl Sim {
                     },
                 })
                 .collect();
+            if rng.chance(1, 3) {
+                // A transfer by checked arithmetic (R-API-7): no read, no
+                // version condition; it aborts if the debit would go
+                // below zero or either record is missing.
+                let amount = rng.range(1, 6) as i64;
+                let (from, to) = (key(rng), key(rng));
+                return Req::Txn(Txn {
+                    conditions: Vec::new(),
+                    ops: vec![
+                        WriteOp::Add {
+                            keyspace: KS.into(),
+                            pk: from,
+                            changes: vec![CounterChange::new(0, -amount).min(0)],
+                            cond: None,
+                        },
+                        WriteOp::Add {
+                            keyspace: KS.into(),
+                            pk: to,
+                            changes: vec![CounterChange::new(0, amount)],
+                            cond: None,
+                        },
+                    ],
+                });
+            }
             let ops = (0..rng.range(1, 4))
                 .map(|_| {
                     let pk = key(rng);
                     if rng.chance(1, 5) {
+                        WriteOp::Add {
+                            keyspace: KS.into(),
+                            pk,
+                            changes: vec![CounterChange::new(rng.below(2) as u32, 3)],
+                            cond: None,
+                        }
+                    } else if rng.chance(1, 5) {
                         WriteOp::Delete {
                             keyspace: KS.into(),
                             pk,
@@ -1012,6 +1048,20 @@ impl Sim {
         let mut value = rng.bytes(vlen);
         value.extend_from_slice(&[0; TAG_LEN]);
         Req::Write(if rng.chance(1, 5) {
+            // Deposits and withdrawals, some bounded.
+            let delta = rng.range(0, 11) as i64 - 5;
+            let change = CounterChange::new(rng.below(2) as u32, delta);
+            WriteOp::Add {
+                keyspace: KS.into(),
+                pk,
+                changes: vec![if rng.chance(1, 2) {
+                    change.min(0).max(20)
+                } else {
+                    change
+                }],
+                cond,
+            }
+        } else if rng.chance(1, 5) {
             WriteOp::Delete {
                 keyspace: KS.into(),
                 pk,
@@ -1239,8 +1289,11 @@ fn replay(
                     let origin = wire::origin_from_pb(op.origin.clone()).unwrap();
                     let op = wire::log_op_from_pb(op).unwrap();
                     let r = model.apply_from(origin, &op);
-                    let (WriteOp::Put { pk, .. } | WriteOp::Delete { pk, .. }) = &op else {
-                        unreachable!("the simulation only puts and deletes");
+                    let (WriteOp::Put { pk, .. }
+                    | WriteOp::Delete { pk, .. }
+                    | WriteOp::Add { pk, .. }) = &op
+                    else {
+                        unreachable!("the simulation only puts, deletes and adds");
                     };
                     let v = model.get(KS, pk).unwrap().map(|r| r.version);
                     let h = history.entry(pk.clone()).or_default();
@@ -1259,8 +1312,11 @@ fn replay(
                 let origin = wire::origin_from_pb(cmd.origin).unwrap();
                 txn_results.insert(i, model.apply_txn_from(origin, &txn));
                 for op in &txn.ops {
-                    let (WriteOp::Put { pk, .. } | WriteOp::Delete { pk, .. }) = op else {
-                        unreachable!("the simulation only puts and deletes");
+                    let (WriteOp::Put { pk, .. }
+                    | WriteOp::Delete { pk, .. }
+                    | WriteOp::Add { pk, .. }) = op
+                    else {
+                        unreachable!("the simulation only puts, deletes and adds");
                     };
                     let v = model.get(KS, pk).unwrap().map(|r| r.version);
                     let h = history.entry(pk.clone()).or_default();
