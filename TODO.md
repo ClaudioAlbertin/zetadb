@@ -78,6 +78,18 @@ How to use it:
   with replicated HLC timestamps rather than local sequence numbers.
   Revisit when stage 3 starts, and before any change to what flushes or
   merges write.
+- T-019 · 2026-12-17 · Memory grows with the data. Every open run keeps
+  its bloom filter (10 bits per key) and its block index in memory
+  (`lsm/run.rs`, ARCHITECTURE §3.5). An index entry is a heap-allocated key
+  plus offset and length, about 80 bytes per 4 KiB block [analysis], so
+  with 1 KiB values the two come to roughly 1–2% of the data: 1–2 GB per
+  100 GB stored. That conflicts with a fixed memory budget (R-EXEC-2,
+  R-K8S-4) once nodes hold a lot of data. Options: partitioned indexes and
+  filters paged through the block cache, as RocksDB does
+  (`research/rocksdb.md` §2.3); filter bits budgeted per level (Monkey,
+  `research/lsm-research-2015-2026.md`). First measure the real bytes per
+  run, and settle how much data a node is meant to hold (the spec does not
+  say), since that decides when this matters. Not urgent.
 
 ## Issues
 
