@@ -90,6 +90,18 @@ How to use it:
   `research/lsm-research-2015-2026.md`). First measure the real bytes per
   run, and settle how much data a node is meant to hold (the spec does not
   say), since that decides when this matters. Not urgent.
+- T-020 · 2026-12-17 · Snapshots cap a node's state at 256 MiB. A snapshot
+  is one message of at most 256 MiB (ARCHITECTURE §3.3 item 7), so a
+  follower that falls behind the compacted Raft log cannot catch up once
+  a node holds more. Each snapshot is also rebuilt on the replica thread
+  and held whole in a peer queue, which stalls ticks and writes, like
+  T-015. Both are on the ROADMAP's stage-2 list. Needed: stream snapshots
+  in chunks with flow control, and build them off the replica thread.
+  Consider shipping the manifest's immutable runs instead of a dump of
+  every key; that needs a way to install runs alongside `replace_all`, and
+  installing only a range needs range tombstones (E-0045). Related to
+  T-012. Replication logic: gated. Must be done before a node may hold
+  more than 256 MiB.
 
 ## Issues
 
