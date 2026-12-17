@@ -115,6 +115,21 @@ their reads, where one leader served them all. Writes do not gain: the
 nodes share one host disk here, so spreading leaders leaves the total
 fsync work the same. Write scaling needs nodes on their own disks.
 
+That first run left leaders where elections put them. Rerun after leaders
+were spread by preference (E-0089), so each node led two of the six:
+
+| ops/s | 1 range | 6 ranges, leaders spread |
+|---|---|---|
+| W1 point read | 154 k | **206 k** |
+| W2 insert | 9.8 k | 9.3 k |
+| W3 update | 8.8 k | 8.0 k |
+| W4 index scan | 6.7 k | **9.9 k** |
+| W5 mixed | 27.0 k | 27.3 k |
+
+Writes stay flat with three leaders writing at once, which supports the
+shared disk as their limit. The two runs differ by up to a fifth on the
+same build (W4), so single runs only show large effects.
+
 ## Storage engine against fjall and RocksDB (2026-12-17)
 
 In process on macOS, 1 M keys with 1 KiB values, same memory budget, no
