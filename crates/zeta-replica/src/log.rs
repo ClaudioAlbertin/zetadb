@@ -199,6 +199,10 @@ pub struct LogStore {
     writer: Arc<dyn LogWriter>,
     /// The number of the last job submitted.
     submitted: u64,
+    /// The job holding the latest compaction record, if segments may be
+    /// dead once it is durable: a segment is deleted only after the record
+    /// that makes its entries unneeded is on disk.
+    compacted_in: Option<u64>,
 }
 
 /// A [`LogStore`] shared by the groups of one node.
@@ -252,6 +256,7 @@ impl LogStore {
             pending: Vec::with_capacity(1 << 20),
             groups,
             submitted: writer.completed()?,
+            compacted_in: None,
             writer,
         };
         // Start every run in a fresh segment that restates the state, so
@@ -282,6 +287,7 @@ impl LogStore {
     /// reaches it once it is durable); with nothing to write, the last job
     /// submitted.
     pub fn flush(&mut self) -> io::Result<u64> {
+        self.remove_compacted()?;
         let job = self.submit()?;
         if self.file_len >= self.segment_bytes {
             // The next segment is created only once this one is wholly
@@ -361,6 +367,18 @@ impl LogStore {
         }
         let snap = self.groups.get(&g).map_or(u64::MAX, |gr| gr.snap_index);
         oldest.max_index.get(&g).is_some_and(|m| *m > snap)
+    }
+
+    /// Once the latest compaction record is durable, delete the segments it
+    /// left with nothing anyone needs.
+    fn remove_compacted(&mut self) -> io::Result<()> {
+        if let Some(job) = self.compacted_in
+            && self.writer.completed()? >= job
+        {
+            self.compacted_in = None;
+            self.remove_dead_segments()?;
+        }
+        Ok(())
     }
 
     /// Delete closed segments that hold nothing any group still needs: no
@@ -627,8 +645,12 @@ impl RaftLog {
             gr.snap_index += 1;
         }
         l.push_compact(g);
-        l.sync()?;
-        l.remove_dead_segments()
+        // No fsync of its own: the record goes with the writer's next one,
+        // shared with every other range's appends and compactions (T-030),
+        // and the segments it frees are deleted once it is durable.
+        let job = l.submit()?;
+        l.compacted_in = Some(job);
+        l.remove_compacted()
     }
 
     pub fn term(&self, idx: u64) -> raft::Result<u64> {

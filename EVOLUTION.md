@@ -2758,3 +2758,23 @@ seeds without the fix, nodes reached 28 segments (median 17); with it,
 constantly. With the default 64 MiB segments and a 1 GiB limit, they
 pin it rarely.
 
+## E-0086 · 2026-12-17 · Decision · Compaction rides the next group commit
+
+**Context.** Each range compacting its part of the shared log synced
+the log and waited for it, on the replica thread (T-030). With many
+ranges, every flush of the shared engine could set off one fsync per
+range; with E-0085, ranges that pin the log compact more often still.
+R-STOR-5 rules out per-range fsyncs.
+
+**Decision.** `compact` hands its record to the log writer without
+waiting, so it shares the writer's next fsync with every other append
+and compaction. Segments it leaves unneeded are deleted only once that
+record is durable (checked on each flush): deleting them earlier would
+let a crash find a group's entries missing while the log on disk still
+says it holds them. A snapshot install's reset still syncs, as before.
+
+**Evidence.** Deleting segments without waiting for the record fails the
+range simulation (seed 36: after a crash, a group's log has a gap). The
+change passes 160 seeds: 235,000 operations, 277 crashes and 641
+snapshot installs.
+

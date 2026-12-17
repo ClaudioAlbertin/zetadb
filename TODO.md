@@ -100,11 +100,9 @@ How to use it:
   range while another works, and a node leading some ranges while
   following others under failover. Unit-test the client's per-range
   state.
-- T-030 · 2026-12-17 · Shared-log compaction (E-0082): each range's
-  `compact` syncs the shared log. Let compaction records ride the next
-  group commit and delete segments after it, so many ranges compacting
-  cost one fsync. Also simulate crashes inside a pass (between a range
-  install and its log reset) and uneven load across ranges.
+- T-030 · 2026-12-17 · Simulate crashes inside a pass (between a range
+  install and its log reset) and uneven load across ranges (E-0082).
+  Compactions no longer sync the log (E-0086).
 - T-029 · 2026-12-17 · Range snapshots in a shared engine (E-0081):
   before replicas use them, bound the receiver's memory (cut the run, or
   install several level-0 runs), keep one cursor over the old state
