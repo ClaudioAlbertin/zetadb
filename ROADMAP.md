@@ -222,7 +222,8 @@ Still to do:
 - **Deployment.** The Helm chart, with bootstrap through DNS and zone
   detection (R-K8S-1..5).
 - **Operations.**
-  - Rebalancing and leader balancing.
+  - Rebalancing, and leader balancing by zone and load (leaders already
+    spread over nodes by a fixed preference, E-0089).
   - `zeta zone evacuate` (R-HA-5).
   - Graceful drains.
 - **Interfaces.** Metrics, the status endpoint and the gRPC gateway (R-OBS-*,

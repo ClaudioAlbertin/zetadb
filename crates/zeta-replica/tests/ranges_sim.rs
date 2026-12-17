@@ -205,6 +205,8 @@ struct Sim {
     faults: bool,
     clients_on: bool,
     crashes: u64,
+    /// Leadership transfers started to spread leaders (R-PART-3).
+    transfers: u64,
 }
 
 impl Sim {
@@ -257,6 +259,7 @@ impl Sim {
             faults: true,
             clients_on: false,
             crashes: 0,
+            transfers: 0,
         }
     }
 
@@ -298,6 +301,7 @@ impl Sim {
         store
             .maintain()
             .unwrap_or_else(|e| panic!("seed {seed}: node {id}: {e}"));
+        let transfers = store.balance() as u64;
         // The freeze rule must not let the shared memtable grow without
         // bound (one pass's writes past twice its size, at most).
         let e = store.engine();
@@ -306,6 +310,7 @@ impl Sim {
             "seed {seed}: node {id}: memtable at {} bytes",
             e.active_bytes()
         );
+        self.transfers += transfers;
         for (r, out) in outs {
             for m in out.messages {
                 self.send(r, NetMsg::Raft(m));
@@ -555,7 +560,7 @@ impl Sim {
     }
 }
 
-fn run(seed: u64) -> (u64, u64, usize) {
+fn run(seed: u64) -> (u64, u64, usize, u64) {
     let mut sim = Sim::new(seed);
     sim.create_schema();
     sim.clients_on = true;
@@ -570,6 +575,13 @@ fn run(seed: u64) -> (u64, u64, usize) {
         sim.step();
     }
     let ctx = format!("seed {seed}");
+    // Settled, every range is led by its preferred node: voter r mod 3 in
+    // id order (R-PART-3).
+    for r in ALL_RANGES {
+        let want = 1 + u64::from(r) % NODES;
+        let led = sim.store(want).unwrap().replica(r).unwrap().is_leader();
+        assert!(led, "{ctx}: range {r} is not led by node {want}");
+    }
     // The shared log stays bounded, the quiet range included: the ranges
     // keep at most their limits' worth of entries (twice, for snapshot
     // fetches and lagging followers), in a few segments.
@@ -637,20 +649,24 @@ fn run(seed: u64) -> (u64, u64, usize) {
             "{ctx}: range {r} key {k} is not linearizable: {v:?}"
         );
     }
-    (installs, sim.crashes, ops)
+    (installs, sim.crashes, ops, sim.transfers)
 }
 
 // spec: R-STOR-5, R-VER-2, R-VER-3, R-HA-1
 #[test]
 fn ranges_sharing_nodes_stay_consistent_under_faults() {
-    let (mut installs, mut crashes, mut ops) = (0, 0, 0);
+    let (mut installs, mut crashes, mut ops, mut transfers) = (0, 0, 0, 0);
     for seed in seeds(16) {
-        let (i, c, o) = run(seed);
+        let (i, c, o, t) = run(seed);
         installs += i;
         crashes += c;
         ops += o;
+        transfers += t;
     }
-    eprintln!("operations checked: {ops}, crashes: {crashes}, snapshot installs: {installs}");
+    eprintln!(
+        "operations checked: {ops}, crashes: {crashes}, snapshot installs: {installs}, \
+         leader transfers: {transfers}"
+    );
     if std::env::var("ZETA_SEED").is_err() {
         assert!(installs > 0, "no range caught up from a snapshot");
     }

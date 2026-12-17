@@ -710,8 +710,11 @@ The system tolerates, with no data loss:
     (R-API-6): a client registers a session in each range it writes to.
     Versions are unique and increasing per record (R-DATA-2), counted per
     range, and not comparable across ranges.
-  - **Not yet.** Leaders spread over nodes only as elections place them
-    (R-PART-3).
+  - **Leaders.** Range r's preferred leader is voter r modulo the voter
+    count, in id order, so leaders spread evenly over nodes (R-PART-3).
+    A leader that has held a range for three election timeouts hands it
+    to the preferred node once that node is active and has the whole
+    log. Zones are not considered yet.
 
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 

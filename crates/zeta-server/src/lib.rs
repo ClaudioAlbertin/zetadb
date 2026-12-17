@@ -545,6 +545,9 @@ impl Driver {
             self.catch_up_clock();
             if shutdown.is_some() {
                 self.hand_off();
+            } else {
+                // Spread range leaders over the nodes (R-PART-3).
+                self.store.balance();
             }
             self.ready();
             if let Some((ack, until)) = &shutdown

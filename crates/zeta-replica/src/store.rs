@@ -103,6 +103,16 @@ impl Store {
         self.replicas.iter_mut().map(|(r, x)| (*r, x))
     }
 
+    /// Hand each range this node leads to its preferred leader once that
+    /// is safe ([`Replica::balance`]): range `r`'s is voter `r` modulo the
+    /// voter count, so leaders spread evenly over nodes (R-PART-3). Cheap;
+    /// call it once per pass. Returns the number of transfers started.
+    pub fn balance(&mut self) -> usize {
+        self.replicas_mut()
+            .filter_map(|(r, x)| x.balance(u64::from(r)).then_some(()))
+            .count()
+    }
+
     pub fn engine(&self) -> &Arc<Lsm> {
         &self.engine
     }

@@ -250,6 +250,13 @@ is never forwarded but redirected: the Rust client sets the flag, since
 it follows leaders itself, and so does a forwarding node, so a request
 is forwarded at most once.
 
+Leaders spread over nodes by a fixed preference (`Store::balance`, called
+on every pass of the replica thread, R-PART-3): range r prefers voter
+r mod n in id order, and its leader hands it over once it has led for
+three election timeouts and the preferred node is active and caught up.
+A node that is stopping hands off instead (`hand_off`), retrying until it
+leads nothing.
+
 ### 3.3a Transactions (R-TXN-1..4, one range)
 
 A transaction is one log entry (`Command::txn`), so it commits in one

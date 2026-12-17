@@ -153,6 +153,9 @@ pub struct Output {
 
 /// What a Raft snapshot message carries: only a marker. The state itself is
 /// fetched from the sender in chunks ([`Replica::step_peer`]).
+/// Election timeouts a leader holds a range before it hands the range to
+/// its preferred leader ([`Replica::balance`]).
+const BALANCE_AFTER_ELECTIONS: u64 = 3;
 const STREAMED_SNAPSHOT: &[u8] = b"zeta-streamed-snapshot-1";
 /// A fetch request unanswered for this many ticks is sent again, and a
 /// fetch that made no progress in this many retries is abandoned (the
@@ -211,6 +214,8 @@ pub struct Replica {
     reads_by_ctx: BTreeMap<u64, (u64, u64, Vec<Token>)>,
     /// Ticks since this replica started.
     ticks: u64,
+    /// Ticks since this replica last became leader, 0 when it is not.
+    led_ticks: u64,
     /// The lease: (term, valid before this tick).
     lease: (u64, u64),
     /// The last term in which a leadership transfer was started: no lease
@@ -376,6 +381,7 @@ impl Replica {
             new_reads: Vec::new(),
             reads_by_ctx: BTreeMap::new(),
             ticks: 0,
+            led_ticks: 0,
             lease: (0, 0),
             transfer_term: 0,
             renewing: false,
@@ -471,6 +477,11 @@ impl Replica {
     pub fn tick_elapsed(&mut self, periods: u64) {
         assert!(periods >= 1, "a tick is at least one period");
         self.ticks += periods;
+        self.led_ticks = if self.is_leader() {
+            self.led_ticks + periods
+        } else {
+            0
+        };
         self.node.tick();
         self.fix_election_timeout();
         self.try_install();
@@ -851,6 +862,42 @@ impl Replica {
     pub fn campaign(&mut self) {
         let _ = self.node.campaign();
         self.fix_election_timeout();
+    }
+
+    /// Hand leadership to this range's preferred leader, the voter at
+    /// `slot` modulo the voter count in id order, so that leaders spread
+    /// evenly over nodes (R-PART-3). Every node computes the same choice,
+    /// so leadership never moves back and forth. Only a leader of some
+    /// standing does it (`BALANCE_AFTER_ELECTIONS` election timeouts), and
+    /// only to a voter that is active and holds the whole log: one that
+    /// just stopped has stopped counting as active by then, and a
+    /// caught-up one takes over at once, so writes pause only briefly.
+    /// Returns whether a transfer started.
+    pub fn balance(&mut self, slot: u64) -> bool {
+        if !self.is_leader()
+            || self.transferring()
+            || self.led_ticks < BALANCE_AFTER_ELECTIONS * self.tuning.election_ticks as u64
+        {
+            return false;
+        }
+        let mut voters: Vec<u64> = self.node.raft.prs().conf().voters().ids().iter().collect();
+        if voters.len() < 2 {
+            return false;
+        }
+        voters.sort_unstable();
+        let to = voters[(slot % voters.len() as u64) as usize];
+        let last = self.node.raft.raft_log.last_index();
+        let ready = self
+            .node
+            .raft
+            .prs()
+            .get(to)
+            .is_some_and(|pr| pr.recent_active && pr.matched == last);
+        if to == self.id() || !ready {
+            return false;
+        }
+        self.transfer_leader(to);
+        true
     }
 
     /// Whether a leadership transfer is in progress. Raft drops one that

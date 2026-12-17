@@ -2856,3 +2856,48 @@ any count fails the test: the third node learns range 0's leader.
 clusters with the same range count would still talk (Q-8, peer
 authentication).
 
+## E-0089 · 2026-12-17 · Decision · Leaders spread over nodes by preference
+
+**Context.** R-PART-3 asks that write coordination be spread evenly
+over nodes. With ranges (E-0084), elections placed every leader, and
+one node often led them all; in a test run one node led all four ranges.
+Then extra ranges add no write capacity, and losing that node stalls
+every range.
+
+**Decision.** Each range has a preferred leader: range r prefers voter
+r mod n among the voters in id order. Every node computes the same
+answer from the configuration, so leadership never moves back and
+forth. A leader hands a range to its preferred node (Raft's leadership
+transfer, which already revokes the lease) only if:
+- it has led the range for three election timeouts. A node that just
+  stopped has by then lost Raft's "recently active" mark, so leadership
+  is not handed back to it;
+- the preferred node is recently active and has the whole log, so it
+  takes over at once and writes pause only for the transfer (Raft
+  refuses proposals meanwhile, which clients retry as `NotLeader`).
+
+The rule lives in the replica crate (`Replica::balance`,
+`Store::balance`), so the simulator drives it under faults. A node that
+is stopping hands off to its most caught-up follower instead. A node
+that crashes loses its ranges to elections and gets them back once it
+has caught up after a restart.
+
+Zones, load and replica placement are not considered. Those wait for
+stage 5's rebalancing, which needs membership changes.
+
+**Evidence.** The range simulation now calls `balance` on every pass:
+160 seeds made 871 leadership transfers amid crashes, partitions and
+snapshot installs, every history stayed linearizable, and once faults
+stop every range is led by its preferred node. Without balancing, that
+last check fails on the first seed. The end-to-end suite passed 14 runs
+in a row with balancing on. Two of its tests had assumed that leaders
+stay put: the forwarding test now retries any `NotLeader`, as a simple
+client must, and checks redirects only once leadership has settled.
+
+**Open.** Under a constant stream of writes a follower may rarely hold
+the whole log at the moment of the check, which delays the move; the
+check runs on every pass, so it succeeds at the first quiet moment. A
+transfer to a node that has just restarted works: such a node refuses
+to vote for others for an election timeout (T-032), but stands for
+election itself, and the old leader votes for it.
+

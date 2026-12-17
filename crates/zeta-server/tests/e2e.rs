@@ -1138,8 +1138,9 @@ async fn a_range_count_is_recorded_once() {
     );
 }
 
-/// `raw_call`, retried while no node knows the range's leader (an
-/// election under way): a simple client's only duty (R-WIRE-2).
+/// `raw_call`, retried on `NOT_LEADER`: the request was not executed, and
+/// the node asked will know the new leader shortly (an election, or a
+/// leader moved by balancing). A simple client's only duty (R-WIRE-2).
 async fn raw_call_retrying(
     addr: std::net::SocketAddr,
     origin: Option<Origin>,
@@ -1149,9 +1150,7 @@ async fn raw_call_retrying(
     for _ in 0..100 {
         let r = raw_call(addr, origin, op.clone()).await;
         match &r.result {
-            Some(pb::response::Result::Error(e))
-                if e.code == pb::ErrorCode::NotLeader as i32 && e.message.is_empty() =>
-            {
+            Some(pb::response::Result::Error(e)) if e.code == pb::ErrorCode::NotLeader as i32 => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             _ => return r,
@@ -1225,10 +1224,18 @@ async fn any_node_forwards_to_the_range_leader() {
             }
         }
     }
-    // Asking for a redirect gets one, naming the leader.
+    // Asking for a redirect gets one, naming the leader. Leaders move
+    // until each range has its preferred one (R-PART-3), node r mod 3 + 1;
+    // wait for that, and for another node to know it.
     let range = zeta_core::layout::keyspace_range(&names[0], 4);
-    let leader = leaders[range as usize];
+    let leader = 1 + u64::from(range) % 3;
     let other = (1..=3).find(|id| *id != leader).unwrap();
+    for _ in 0..500 {
+        if nodes[&leader].leader_of(range) == leader && nodes[&other].leader_of(range) == leader {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let mut s = tokio::net::TcpStream::connect(addr(other)).await.unwrap();
     let get = pb::request::Op::Get(pb::GetRequest {
         keyspace: names[0].clone(),
