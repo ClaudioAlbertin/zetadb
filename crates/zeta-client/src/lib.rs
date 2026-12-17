@@ -5,7 +5,7 @@
 //! concurrently; responses are matched to requests by id and may complete
 //! out of order.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,9 +15,11 @@ use bytes::BytesMut;
 use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
+use zeta_core::limits::SESSION_WINDOW;
 use zeta_core::{
-    Error, IndexDef, Record, ScanPage, ScanRequest, Tuple, Txn, TxnOutcome, WriteOp, WriteOutcome,
+    Error, IndexDef, Origin, Record, ScanPage, ScanRequest, Tuple, Txn, TxnOutcome, WriteOp,
+    WriteOutcome,
 };
 use zeta_proto::{self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_REQUEST, MSG_RESPONSE, pb};
 
@@ -33,10 +35,12 @@ type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
 /// leader.
 ///
 /// Requests follow `NotLeader` redirects and survive failover within their
-/// deadline (R-HA-3): reads are retried freely, and writes only when the
-/// server certainly did not execute them (`NotLeader`, or the request was
-/// never sent). A write whose connection died after it was sent fails with
-/// `Unavailable`: it may or may not have been applied.
+/// deadline (R-HA-3). Reads are retried freely. Writes and transactions are
+/// sent in a client session (R-API-6), registered on the first write, so a
+/// write whose outcome is unknown is retried too, and takes effect exactly
+/// once. Only if no answer comes before the deadline, or the session
+/// expires after a send, does a write fail with `Unavailable`: it may or
+/// may not have been applied.
 #[derive(Clone)]
 pub struct Client {
     shared: Arc<Shared>,
@@ -47,6 +51,72 @@ struct Shared {
     seeds: Vec<String>,
     next_seed: AtomicUsize,
     current: Mutex<Option<Conn>>,
+    /// The client session, once registered.
+    session: Mutex<Option<Session>>,
+    /// One registration at a time.
+    registering: tokio::sync::Mutex<()>,
+    /// A sequence number was released.
+    seq_freed: Notify,
+}
+
+/// A client session (R-API-6) and the sequence numbers in flight in it.
+struct Session {
+    id: u128,
+    next_seq: u64,
+    /// Requests that may still be retried. A new sequence number is never
+    /// `SESSION_WINDOW` or more past the oldest of them, so its reply slot
+    /// is never reused while it may be retried.
+    in_flight: BTreeSet<u64>,
+}
+
+impl Session {
+    fn take_seq(&mut self) -> Option<u64> {
+        if let Some(&oldest) = self.in_flight.first()
+            && self.next_seq >= oldest + SESSION_WINDOW
+        {
+            return None;
+        }
+        let s = self.next_seq;
+        self.next_seq += 1;
+        self.in_flight.insert(s);
+        Some(s)
+    }
+}
+
+/// A sequence number in flight, released when dropped.
+struct HeldSeq<'a> {
+    shared: &'a Shared,
+    session: u128,
+    seq: u64,
+}
+
+impl Drop for HeldSeq<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = self.shared.session.lock().expect("session lock").as_mut()
+            && s.id == self.session
+        {
+            s.in_flight.remove(&self.seq);
+        }
+        self.shared.seq_freed.notify_waiters();
+    }
+}
+
+/// A session id drawn at random: 128 bits from the standard library's
+/// randomly keyed hasher, so two clients never share one in practice.
+fn random_session_id() -> u128 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut id = 0u128;
+    for i in 0..2u64 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(i);
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        id = (id << 64) | h.finish() as u128;
+    }
+    id
 }
 
 /// One multiplexed connection to one server.
@@ -61,6 +131,9 @@ struct Conn {
 struct CallError {
     /// Whether the request may have reached the server.
     sent: bool,
+    /// Whether the server itself answered with the error, so the
+    /// connection is healthy.
+    answered: bool,
     err: Error,
 }
 
@@ -137,12 +210,14 @@ impl Conn {
     async fn call(
         &self,
         op: pb::request::Op,
+        origin: Option<Origin>,
         timeout: Duration,
     ) -> Result<pb::response::Result, CallError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         let not_sent = |e| CallError {
             sent: false,
+            answered: false,
             err: unavailable(e),
         };
         match self.pending.lock().expect("pending lock").as_mut() {
@@ -151,7 +226,7 @@ impl Conn {
         };
         let req = pb::Request {
             timeout_ms: timeout.as_millis().clamp(1, u32::MAX as u128) as u32,
-            origin: None,
+            origin: origin.map(wire::origin_to_pb),
             op: Some(op),
         };
         let mut frame = BytesMut::new();
@@ -159,11 +234,19 @@ impl Conn {
         if self.frames.send(frame).await.is_err() {
             return Err(not_sent("connection closed"));
         }
-        let sent = |err| CallError { sent: true, err };
+        let sent = |err| CallError {
+            sent: true,
+            answered: false,
+            err,
+        };
         // Allow a little slack beyond the server-side deadline for the trip back.
         match tokio::time::timeout(timeout + Duration::from_millis(250), rx).await {
             Ok(Ok(resp)) => match resp.result {
-                Some(pb::response::Result::Error(e)) => Err(sent(wire::error_from_pb(e))),
+                Some(pb::response::Result::Error(e)) => Err(CallError {
+                    sent: true,
+                    answered: true,
+                    err: wire::error_from_pb(e),
+                }),
                 Some(r) => Ok(r),
                 None => Err(sent(unavailable("empty response"))),
             },
@@ -197,6 +280,9 @@ impl Client {
                 seeds: seeds.to_vec(),
                 next_seed: AtomicUsize::new(0),
                 current: Mutex::new(None),
+                session: Mutex::new(None),
+                registering: tokio::sync::Mutex::new(()),
+                seq_freed: Notify::new(),
             }),
             timeout: Duration::from_secs(5),
         };
@@ -246,25 +332,158 @@ impl Client {
 
     async fn call(&self, op: pb::request::Op) -> Result<pb::response::Result, Error> {
         use pb::request::Op;
-        let idempotent = matches!(op, Op::Get(_) | Op::GetBy(_) | Op::Scan(_));
         let deadline = Instant::now() + self.timeout;
+        match op {
+            Op::Put(_) | Op::AddKeys(_) | Op::RemoveKeys(_) | Op::Delete(_) | Op::Txn(_) => {
+                self.call_in_session(op, deadline).await
+            }
+            // Reads, and the idempotent admin requests (SPEC §3.1).
+            _ => self.send(op, None, deadline, &mut false).await,
+        }
+    }
+
+    /// Send a write in the client session (R-API-6): retried until it is
+    /// answered or the deadline passes, and executed at most once.
+    async fn call_in_session(
+        &self,
+        op: pb::request::Op,
+        deadline: Instant,
+    ) -> Result<pb::response::Result, Error> {
+        loop {
+            let (session, seq) = self.take_seq(deadline).await?;
+            // Released however this ends, the caller dropping the future
+            // included, so the window never fills with abandoned numbers.
+            let _held = HeldSeq {
+                shared: &self.shared,
+                session,
+                seq,
+            };
+            let mut maybe_executed = false;
+            let r = self
+                .send(
+                    op.clone(),
+                    Some(Origin { session, seq }),
+                    deadline,
+                    &mut maybe_executed,
+                )
+                .await;
+            match r {
+                Err(Error::SessionExpired) => {
+                    self.expire(session);
+                    if maybe_executed {
+                        return Err(Error::Unavailable(
+                            "the session expired before an answer came; the write may or \
+                             may not have been applied"
+                                .into(),
+                        ));
+                    }
+                    // Never executed: send it again in a new session.
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// A sequence number in the current session, registering one first if
+    /// there is none.
+    async fn take_seq(&self, deadline: Instant) -> Result<(u128, u64), Error> {
+        loop {
+            let freed = self.shared.seq_freed.notified();
+            tokio::pin!(freed);
+            // Listen before looking, so a release in between is not missed.
+            freed.as_mut().enable();
+            let registered = {
+                let mut s = self.shared.session.lock().expect("session lock");
+                match s.as_mut() {
+                    Some(s) => match s.take_seq() {
+                        Some(seq) => return Ok((s.id, seq)),
+                        None => true,
+                    },
+                    None => false,
+                }
+            };
+            if registered {
+                // The window is full: wait for the oldest request to finish.
+                tokio::time::timeout_at(deadline.into(), freed)
+                    .await
+                    .map_err(|_| Error::DeadlineExceeded)?;
+            } else {
+                self.register(deadline).await?;
+            }
+        }
+    }
+
+    async fn register(&self, deadline: Instant) -> Result<(), Error> {
+        let _one = self.shared.registering.lock().await;
+        if self.shared.session.lock().expect("session lock").is_some() {
+            return Ok(());
+        }
+        let id = random_session_id();
+        let op = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
+            session: wire::session_to_pb(id),
+        });
+        // Registering is idempotent, so it is retried freely.
+        self.send(op, None, deadline, &mut false).await?;
+        *self.shared.session.lock().expect("session lock") = Some(Session {
+            id,
+            next_seq: 0,
+            in_flight: BTreeSet::new(),
+        });
+        Ok(())
+    }
+
+    /// Forget an expired session; the next write registers a new one.
+    fn expire(&self, session: u128) {
+        let mut s = self.shared.session.lock().expect("session lock");
+        if s.as_ref().is_some_and(|s| s.id == session) {
+            *s = None;
+        }
+        drop(s);
+        self.shared.seq_freed.notify_waiters();
+    }
+
+    /// Send one request, following redirects and retrying until the
+    /// deadline. A read, a registration or a write with an `origin` is
+    /// retried even after a send whose outcome is unknown, and
+    /// `maybe_executed` notes that one was. Any other write is not: its
+    /// unknown outcome is returned (R-API-5).
+    async fn send(
+        &self,
+        op: pb::request::Op,
+        origin: Option<Origin>,
+        deadline: Instant,
+        maybe_executed: &mut bool,
+    ) -> Result<pb::response::Result, Error> {
+        use pb::request::Op;
+        let read = matches!(op, Op::Get(_) | Op::GetBy(_) | Op::Scan(_));
+        let retry_after_send = read || origin.is_some() || matches!(op, Op::RegisterSession(_));
         let mut hint: Option<String> = None;
+        let gave_up = |maybe_executed: bool| {
+            if maybe_executed && !read {
+                Error::Unavailable(
+                    "no answer within the deadline; the write may or may not have been applied"
+                        .into(),
+                )
+            } else {
+                Error::DeadlineExceeded
+            }
+        };
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(Error::DeadlineExceeded);
+                return Err(gave_up(*maybe_executed));
             }
             let c = match self.conn(hint.take()).await {
                 Ok(c) => c,
                 Err(e) => {
                     if Instant::now() + RETRY_PAUSE >= deadline {
-                        return Err(e);
+                        return Err(if *maybe_executed { gave_up(true) } else { e });
                     }
                     tokio::time::sleep(RETRY_PAUSE).await;
                     continue;
                 }
             };
-            match c.call(op.clone(), left).await {
+            match c.call(op.clone(), origin, left).await {
                 Ok(r) => return Ok(r),
                 Err(CallError {
                     err: Error::NotLeader { leader },
@@ -280,16 +499,36 @@ impl Client {
                 }
                 Err(CallError {
                     sent,
+                    answered,
                     err: Error::Unavailable(m),
                 }) => {
-                    self.forget(&c);
-                    if sent && !idempotent {
-                        return Err(Error::Unavailable(format!(
-                            "{m}; the write may or may not have been applied"
-                        )));
+                    if !answered {
+                        self.forget(&c);
+                    }
+                    if sent {
+                        if !retry_after_send {
+                            return Err(Error::Unavailable(if answered {
+                                m
+                            } else {
+                                format!("{m}; the write may or may not have been applied")
+                            }));
+                        }
+                        *maybe_executed = true;
                     }
                     tokio::time::sleep(RETRY_PAUSE).await;
                 }
+                // Overloaded: this attempt never ran, but an earlier one may
+                // have, and only a retry can tell.
+                Err(CallError {
+                    err: Error::Overloaded,
+                    ..
+                }) if *maybe_executed => tokio::time::sleep(RETRY_PAUSE).await,
+                // A server that refused it for its deadline never ran this
+                // attempt, but an earlier one may have.
+                Err(CallError {
+                    err: Error::DeadlineExceeded,
+                    ..
+                }) => return Err(gave_up(*maybe_executed)),
                 Err(CallError { err, .. }) => return Err(err),
             }
         }

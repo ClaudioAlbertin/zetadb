@@ -501,3 +501,117 @@ async fn a_retried_write_is_applied_once() {
         vec![3]
     );
 }
+
+/// Writes in flight while the leader crashes: the client retries each one
+/// in its session, so every write succeeds, and none runs twice. A write
+/// that ran twice would fail its `NotExists` condition on the second run.
+// spec: R-API-6, R-API-5, R-HA-3
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_in_flight_survive_a_leader_crash_exactly_once() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        nodes.insert(
+            id,
+            Server::start(node_config(id, &peers, &data)).await.unwrap(),
+        );
+    }
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds)
+        .await
+        .unwrap()
+        .with_timeout(Duration::from_secs(10));
+    c.create_keyspace("k", &[]).await.unwrap();
+    let mut tasks = Vec::new();
+    for t in 0..32u64 {
+        let c = c.clone();
+        tasks.push(tokio::spawn(async move {
+            for i in 0..40u64 {
+                let op = WriteOp::Put {
+                    keyspace: "k".into(),
+                    pk: tuple![t, i],
+                    value: vec![1],
+                    keys: None,
+                    cond: Some(Condition::NotExists),
+                };
+                c.write(&op).await.map_err(|e| format!("{t}/{i}: {e}"))?;
+            }
+            Ok::<_, String>(())
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let leader = wait_for_leader(&nodes).await;
+    nodes.remove(&leader).unwrap().kill();
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    for t in 0..32u64 {
+        for i in 0..40u64 {
+            assert!(c.get("k", &tuple![t, i]).await.unwrap().is_some());
+        }
+    }
+}
+
+/// More writes in flight on one client than a session's reply window: the
+/// client holds back the newest until the oldest are answered, and all of
+/// them succeed.
+// spec: R-API-6
+#[tokio::test(flavor = "multi_thread")]
+async fn more_writes_in_flight_than_the_window() {
+    let (_server, c) = start().await;
+    let c = c.with_timeout(Duration::from_secs(30));
+    c.create_keyspace("k", &[]).await.unwrap();
+    let n = 3 * zeta_core::limits::SESSION_WINDOW;
+    let mut tasks = Vec::new();
+    for i in 0..n {
+        let c = c.clone();
+        tasks.push(tokio::spawn(async move {
+            c.put("k", tuple![i], i.to_be_bytes()).await
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    for i in 0..n {
+        let r = c.get("k", &tuple![i]).await.unwrap().unwrap();
+        assert_eq!(r.value, i.to_be_bytes());
+    }
+}
+
+/// A client whose session was evicted registers a new one by itself and
+/// its write goes through, since the refused attempt never ran.
+// spec: R-API-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_recovers_from_an_evicted_session() {
+    use zeta_proto::{self as wire, pb};
+    let (server, c) = start().await;
+    c.create_keyspace("k", &[]).await.unwrap();
+    c.put("k", tuple![0u64], [0]).await.unwrap();
+    // Register enough other sessions to evict the client's.
+    let mut tasks = Vec::new();
+    let per = zeta_core::limits::MAX_SESSIONS as u128 / 64;
+    for t in 0..64u128 {
+        let addr = server.addr;
+        tasks.push(tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            for i in 0..per {
+                let op = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
+                    session: wire::session_to_pb((1 << 100) + t * per + i),
+                });
+                let r = raw_call_on(&mut s, None, op).await;
+                assert!(
+                    matches!(r.result, Some(pb::response::Result::Ok(_))),
+                    "{r:?}"
+                );
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    c.put("k", tuple![1u64], [1]).await.unwrap();
+    assert_eq!(c.get("k", &tuple![1u64]).await.unwrap().unwrap().value, [1]);
+}
