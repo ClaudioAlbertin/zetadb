@@ -1862,3 +1862,46 @@ majority in memory (a single node failing then loses nothing) or the
 leader alone; the bound on the lag; and how the mode is chosen, given
 the aim of almost no configuration (R-K8S-4). The reasons for E-0051's
 default stand: ledgers and payments need every acknowledged write.
+
+## E-0069 · 2026-12-17 · Dead end · Reordering compaction work does not end the stalls at 5 M keys
+
+Affects: `Lsm::make_room`, `background_work`, the compaction planner;
+storage proposals A2, A3; TODO T-001, T-002.
+
+**Problem.** At 5 M keys of 1 KiB (about 2.5 times a node's 2 GiB),
+level 0 grew to 60-87 runs and writers stalled for 4-22 s. A long
+compaction from level 1 or 2 held the only compaction slot, or the
+level-1 runs a compaction from level 0 needed. Writers at the 20-run
+stall found nothing they could compact and went on. Point reads fell to
+about 21 k/s through all those runs.
+
+**What was tried** (engine benchmark, Zeta alone, one run each unless
+noted; before: 1 M overwrite 510-576 k/s with 26-58 ms worst, scans
+12.9-13.7 k/s; 5 M load 359-373 k/s with 4.2-4.4 s worst, overwrite
+146-147 k/s with 11.2-11.7 s worst, point reads 21-23 k/s):
+
+| Variant | 1 M overwrite (worst) | 1 M scan | 5 M load (worst) | 5 M overwrite (worst) | 5 M get |
+|---|---|---|---|---|---|
+| Writers wait at 20 runs + level-0 merges + a slot for level 0 | 222 k (2.1 s) | 11.6 k | 221 k (5.0 s) | 109 k (10.7 s) | 55 k |
+| Writers wait at 20 runs only | 233 k (1.9 s) | 7.2 k | | | |
+| Wait + level-0 merges | 364 k (0.7 s) | 10.9 k | | | |
+| Wait + slot | 218 k (2.4 s) | 9.2 k | | | |
+| Level-0 merges + slot, no wait | 515 k (50 ms) | 9.5 k | 462 k (149 ms) | 130 k (22.6 s) | 35 k |
+| ... and merges beside a compaction from level 0 | 493 k (80 ms) | 3.3 k | 306 k (2.2 s) | 113 k (8.9 s) | 20 k |
+
+- Making writers wait at the 20-run stall bounds level 0 and lifts point
+  reads, but halves write throughput.
+- Merging level 0 into itself while level 1 is busy (RocksDB's intra-L0)
+  helps loading, but leaves large runs in level 0 that slow scans, and
+  costs write amplification (5.0x at 5 M keys).
+- Letting level-0 work run beside a long compaction leaves fewer CPU and
+  disk for flushes on 2 CPUs.
+
+**Conclusion.** At 5 M keys compaction does less work per second than
+the writes demand, so any reordering moves the stall rather than ending
+it. Writers have to slow down smoothly to what compaction sustains
+before reordering can help: throttling (A4, TODO T-002) comes first.
+The code was reverted; the patch is not kept. The engine benchmark now
+reports runs per level at each stall. Also seen: run-to-run spread is
+large at 5 M keys (one run of the same build overwrote 443 k/s), so
+single runs settle nothing finer than these differences.

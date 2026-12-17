@@ -17,11 +17,6 @@ How to use it:
 
 ## Now
 
-- T-001 · 2026-12-17 · Level 0 under heavy ingest. At 5 M keys (2.5x
-  memory) level 0 grew to 73 runs and writers stalled up to 11-22 s,
-  because a long compaction elsewhere blocked compactions from level 0.
-  In progress: compactions from level 0 always get a slot, and level 0
-  merges its own runs while level 1 is busy (E-0069, uncommitted).
 - T-002 · 2026-12-17 · Gradual write throttling (storage proposal A4,
   architecture P9; approved). Compaction cannot keep up with ingest at 5 M
   keys, and writers then stop dead instead of slowing down. Plan: the
@@ -29,7 +24,9 @@ How to use it:
   owed); a deterministic pacer turns it into a wait per write, the admitted
   rate falling as debt grows and recovering as it shrinks, as RocksDB's
   delayed writes do. Needs spec text first (§4.2's promise that compaction
-  "can never fall behind far enough to stall"). Then paced compaction (A7).
+  "can never fall behind far enough to stall"). Then paced compaction (A7),
+  and revisit level-0 merges and priorities, which did not help without it
+  (E-0069).
 
 ## Next
 

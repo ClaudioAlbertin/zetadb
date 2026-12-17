@@ -110,12 +110,13 @@ impl Engine for Zeta {
     fn write_batch(&self, kvs: &[(Vec<u8>, Vec<u8>)]) {
         let mut tag = self.tag.lock().unwrap();
         *tag += 1;
-        let (frozen, runs) = (self.lsm.frozen(), self.lsm.shape().1);
+        let (frozen, levels) = (self.lsm.frozen(), self.lsm.levels());
         let t = Instant::now();
         self.lsm.make_room().unwrap();
         let el = t.elapsed();
         if el > Duration::from_millis(20) {
-            eprintln!("stall {el:?} in make_room: {frozen} frozen, {runs} runs");
+            let levels: Vec<usize> = levels.iter().map(|l| l.0).collect();
+            eprintln!("stall {el:?} in make_room: {frozen} frozen, runs by level {levels:?}");
         }
         self.lsm
             .write(|w| {
