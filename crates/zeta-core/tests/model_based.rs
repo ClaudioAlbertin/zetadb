@@ -11,7 +11,7 @@ use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 
-// spec: R-VER-1, R-API-1, R-API-2, R-DATA-2..10, R-DATA-6
+// spec: R-VER-1, R-API-1, R-API-2, R-DATA-2..10, R-DATA-6, R-TXN-1, R-TXN-4, R-TXN-8
 #[test]
 fn engine_matches_model() {
     for seed in seeds(200) {
@@ -28,7 +28,7 @@ fn run(seed: u64, steps: usize) {
     while step < steps {
         step += 1;
         let ctx = format!("seed {seed} step {step}");
-        match rng.below(20) {
+        match rng.below(23) {
             0 => {
                 // Indexes can be added at any time and start empty.
                 let def = IndexDef::new("late", rng.chance(1, 4));
@@ -64,6 +64,15 @@ fn run(seed: u64, steps: usize) {
                 assert!(
                     same(&a, &b),
                     "{ctx}: get_by {idx} {key}\n engine: {a:?}\n model:  {b:?}"
+                );
+            }
+            20..=22 => {
+                let t = txn(&mut rng);
+                let a = db.write_txn(&t);
+                let b = model.apply_txn(&t);
+                assert!(
+                    same_txn(&a, &b),
+                    "{ctx}: txn {t:?}\n engine: {a:?}\n model:  {b:?}"
                 );
             }
             _ => {

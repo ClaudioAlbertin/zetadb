@@ -214,7 +214,7 @@ possible (§4.3).
 | Max value size | 1 MiB *(tbd)* |
 | Max indexes per keyspace | 32 *(tbd)* |
 | Max keys per record (all indexes together) | 64 *(tbd)* |
-| Max records touched per transaction | 256 *(tbd)* |
+| Max conditions plus operations per transaction | 256 *(tbd)* |
 | Max scan page size | 1000 records or 4 MiB, whichever comes first *(tbd)* |
 
 - **R-DATA-8** Requests over any limit are rejected with an error, never
@@ -350,6 +350,17 @@ keeps the guarantee of R-CONS-1.
 - **R-TXN-4** Read-modify-write patterns are done optimistically. The client
   reads the records with their versions, then sends a `txn` whose conditions
   are those versions. If a condition fails, the result says which ones.
+- **R-TXN-8** [PROPOSED] **Outcome.** The conditions are checked first,
+  against the state before the transaction. If any fails, the result lists
+  every failed condition with the record's current version, and nothing is
+  applied. Otherwise the operations apply in order, each seeing the effects
+  of those before it, and each with its own conditions; if one fails, the
+  result names that operation and its error, and nothing is applied. An
+  aborted transaction is a result, not a request error. A committed one
+  returns the outcome of each operation. A transaction must not be empty,
+  and its conditions plus operations count against one limit (§2.3); one
+  that breaks either rule is refused as a request error. A transaction of
+  conditions alone checks several records at once.
 - **R-TXN-5** [OPEN, later] Optimistic interactive transactions, in the style
   of FoundationDB: read at a snapshot, buffer writes, and validate the read set
   at commit, with a bounded duration. They are not needed for v1.

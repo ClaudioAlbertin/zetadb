@@ -3,6 +3,7 @@
 
 use std::ops::Bound;
 
+use crate::error::Error;
 use crate::tuple::Tuple;
 
 /// An index definition (R-DATA-7).
@@ -53,6 +54,48 @@ impl Condition {
             Condition::NotExists => current_version.is_none(),
         }
     }
+}
+
+/// The record a transaction condition checks: by primary key, or by a key
+/// of a unique index (R-TXN-1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Pk(Tuple),
+    Unique { index: String, key: Tuple },
+}
+
+/// A condition of a transaction on any record (R-API-1, R-TXN-1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxnCondition {
+    pub keyspace: String,
+    pub target: Target,
+    pub cond: Condition,
+}
+
+/// A non-interactive transaction (R-TXN-1): if every condition holds, the
+/// operations are applied in order, all or nothing.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Txn {
+    pub conditions: Vec<TxnCondition>,
+    pub ops: Vec<WriteOp>,
+}
+
+/// Which part of a transaction failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxnPart {
+    Condition(usize),
+    Op(usize),
+}
+
+/// What a transaction did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxnOutcome {
+    /// Every operation was applied; their outcomes, in order.
+    Committed(Vec<WriteOutcome>),
+    /// Nothing was applied. Lists every condition that failed (each as
+    /// `ConditionFailed` with the record's current version); if they all
+    /// held, the operation that failed first, with its error (R-TXN-4).
+    Aborted(Vec<(TxnPart, Error)>),
 }
 
 /// A single write operation. Each is atomic, including all of its index entry

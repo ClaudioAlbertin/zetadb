@@ -7,3 +7,5 @@ pub const MAX_KEYS_PER_RECORD: usize = 64;
 pub const MAX_SCAN_LIMIT: u32 = 1000;
 pub const MAX_SCAN_BYTES: usize = 4 << 20;
 pub const MAX_NAME_BYTES: usize = 128;
+/// Conditions plus operations in one transaction (R-TXN-1, SPEC §2.3).
+pub const MAX_TXN_PARTS: usize = 256;

@@ -411,6 +411,50 @@ impl Db {
         Ok(results)
     }
 
+    /// Apply a transaction (R-TXN-1) in one durable commit: if every
+    /// condition holds, its operations in order, all or nothing. The outer
+    /// `Err` means the commit itself failed.
+    pub fn write_txn(&self, txn: &Txn) -> Result<TxnOutcome> {
+        self.write_txn_at(txn, None)?
+    }
+
+    /// [`Db::write_txn`] as the command at replicated log index `at`. The
+    /// outer error is a storage failure; the inner result is the request's.
+    /// A transaction that is aborted, or malformed (empty or over the size
+    /// limit), still records `at`.
+    pub fn write_txn_at(&self, txn: &Txn, at: Option<u64>) -> Result<Result<TxnOutcome>> {
+        let mut guard = self.lock_writer();
+        let cat = self.catalog();
+        let mut version = guard.last_version;
+        self.store.make_room()?;
+        if let Err(e) = crate::model::check_txn(txn) {
+            if let Some(i) = at {
+                self.store.write(|w| record_applied(w, Some(i)))?;
+                guard.applied = i;
+                self.written(i);
+            }
+            return Ok(Err(e));
+        }
+        let outcome = self.store.write(|w| {
+            let outcome = txn_in(w, &cat, txn, &mut version)?;
+            if let TxnOutcome::Aborted(_) = outcome {
+                w.discard();
+                version = guard.last_version;
+            }
+            if version != guard.last_version {
+                w.insert(&layout::meta_key(LAST_VERSION), &version.to_be_bytes())?;
+            }
+            record_applied(w, at)?;
+            Ok(outcome)
+        })?;
+        guard.last_version = version;
+        if let Some(i) = at {
+            guard.applied = i;
+            self.written(i);
+        }
+        Ok(Ok(outcome))
+    }
+
     /// Convenience: one op in its own commit.
     pub fn write(&self, op: WriteOp) -> Result<WriteOutcome> {
         self.write_batch(std::slice::from_ref(&op))?
@@ -526,6 +570,71 @@ fn as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
         Bound::Included(v) => Bound::Included(v.as_slice()),
         Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
         Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+/// A well-formed transaction within one write. Storage errors are `Err`;
+/// everything else is an outcome, and an aborted one leaves writes in `w`
+/// for the caller to discard.
+fn txn_in(w: &mut WriteView, cat: &Catalog, txn: &Txn, version: &mut u64) -> Result<TxnOutcome> {
+    let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
+    let mut failed = Vec::new();
+    for (i, c) in txn.conditions.iter().enumerate() {
+        match condition_version(w, cat, c) {
+            Ok(current_version) => {
+                if !c.cond.holds(current_version) {
+                    failed.push((
+                        TxnPart::Condition(i),
+                        Error::ConditionFailed { current_version },
+                    ));
+                }
+            }
+            Err(e) if fatal(&e) => return Err(e),
+            Err(e) => failed.push((TxnPart::Condition(i), e)),
+        }
+    }
+    if !failed.is_empty() {
+        return Ok(TxnOutcome::Aborted(failed));
+    }
+    let mut outcomes = Vec::with_capacity(txn.ops.len());
+    for (i, op) in txn.ops.iter().enumerate() {
+        match apply(w, cat, op, version) {
+            Ok(o) => outcomes.push(o),
+            Err(e) if fatal(&e) => return Err(e),
+            Err(e) => return Ok(TxnOutcome::Aborted(vec![(TxnPart::Op(i), e)])),
+        }
+    }
+    Ok(TxnOutcome::Committed(outcomes))
+}
+
+/// The current version of the record a transaction condition names.
+fn condition_version(w: &WriteView, cat: &Catalog, c: &TxnCondition) -> Result<Option<u64>> {
+    let ks = cat.get(&c.keyspace)?;
+    let pk_enc = match &c.target {
+        Target::Pk(pk) => encode_key(pk)?,
+        Target::Unique { index, key } => {
+            let idx = ks.index(index)?;
+            if !idx.unique {
+                return Err(Error::InvalidArgument(format!(
+                    "a condition by index needs a unique index; {index} is not unique"
+                )));
+            }
+            let key_enc = key.encode();
+            if key_enc.len() > MAX_KEY_BYTES {
+                return Err(Error::LimitExceeded("key size"));
+            }
+            match w.get(&layout::unique_entry_key(ks.id, idx.id, &key_enc))? {
+                None => return Ok(None),
+                Some(pk) => pk,
+            }
+        }
+    };
+    match w.get(&layout::record_key(ks.id, &pk_enc))? {
+        Some(b) => Ok(Some(StoredRecord::decode(&b)?.version)),
+        None if matches!(c.target, Target::Unique { .. }) => Err(Error::Corruption(
+            "a unique index entry points to a missing record".into(),
+        )),
+        None => Ok(None),
     }
 }
 

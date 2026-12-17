@@ -32,6 +32,18 @@ struct Rec {
     keys: BTreeSet<IndexKey>,
 }
 
+/// A transaction's shape: within the size limit, and with at least one
+/// operation or condition.
+pub fn check_txn(txn: &Txn) -> Result<()> {
+    if txn.conditions.len() + txn.ops.len() > MAX_TXN_PARTS {
+        return Err(Error::LimitExceeded("transaction size"));
+    }
+    if txn.conditions.is_empty() && txn.ops.is_empty() {
+        return Err(Error::InvalidArgument("empty transaction".into()));
+    }
+    Ok(())
+}
+
 fn check_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(Error::InvalidArgument("empty name".into()));
@@ -243,6 +255,47 @@ impl Model {
             },
         );
         Ok(WriteOutcome::Written { version })
+    }
+
+    /// Apply a transaction (R-TXN-1): check every condition, then apply the
+    /// operations in order, all or nothing. A malformed transaction aborts
+    /// with its error against its first part.
+    pub fn apply_txn(&mut self, txn: &Txn) -> Result<TxnOutcome> {
+        check_txn(txn)?;
+        let mut failed = Vec::new();
+        for (i, c) in txn.conditions.iter().enumerate() {
+            let rec = match &c.target {
+                Target::Pk(pk) => self.get(&c.keyspace, pk),
+                Target::Unique { index, key } => self.get_by(&c.keyspace, index, key),
+            };
+            match rec {
+                Ok(r) => {
+                    let current_version = r.map(|r| r.version);
+                    if !c.cond.holds(current_version) {
+                        failed.push((
+                            TxnPart::Condition(i),
+                            Error::ConditionFailed { current_version },
+                        ));
+                    }
+                }
+                Err(e) => failed.push((TxnPart::Condition(i), e)),
+            }
+        }
+        if !failed.is_empty() {
+            return Ok(TxnOutcome::Aborted(failed));
+        }
+        let before = self.clone();
+        let mut outcomes = Vec::with_capacity(txn.ops.len());
+        for (i, op) in txn.ops.iter().enumerate() {
+            match self.apply(op) {
+                Ok(o) => outcomes.push(o),
+                Err(e) => {
+                    *self = before;
+                    return Ok(TxnOutcome::Aborted(vec![(TxnPart::Op(i), e)]));
+                }
+            }
+        }
+        Ok(TxnOutcome::Committed(outcomes))
     }
 
     pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {

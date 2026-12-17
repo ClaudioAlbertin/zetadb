@@ -1143,6 +1143,12 @@ impl WriteView {
         self.writes.insert(k, None);
         Ok(())
     }
+
+    /// Forget every write made so far in this view. What they copied stays
+    /// in the chunk, counted by the next commit, as for an aborted write.
+    pub fn discard(&mut self) {
+        self.writes.clear();
+    }
 }
 
 /// Reads a memtable a chunk at a time, so no lock is held between chunks.

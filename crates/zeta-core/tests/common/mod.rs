@@ -175,6 +175,49 @@ pub fn same<T: PartialEq + std::fmt::Debug>(a: &Result<T>, b: &Result<T>) -> boo
     }
 }
 
+/// A random transaction: up to 4 conditions on any record, by primary key
+/// or unique key, and up to 6 operations, sometimes none.
+pub fn txn(rng: &mut SimRng) -> Txn {
+    let conditions = (0..rng.below(5))
+        .map(|_| TxnCondition {
+            keyspace: keyspace(rng),
+            target: if rng.chance(3, 4) {
+                Target::Pk(pk(rng))
+            } else {
+                Target::Unique {
+                    index: rng.choose(&["uniq", "by_t", "nope"]).to_string(),
+                    key: small_tuple(rng, 0, 2),
+                }
+            },
+            cond: cond(rng).unwrap_or(Condition::Exists),
+        })
+        .collect::<Vec<_>>();
+    // Now and then one part over the size limit (R-DATA-8).
+    let n = if rng.chance(1, 40) {
+        zeta_core::limits::MAX_TXN_PARTS + 1 - conditions.len()
+    } else {
+        rng.below(7)
+    };
+    let ops = (0..n).map(|_| write_op(rng)).collect();
+    Txn { conditions, ops }
+}
+
+/// Transaction outcomes must be identical, except for the free-text detail
+/// of errors (see [`same`]).
+pub fn same_txn(a: &Result<TxnOutcome>, b: &Result<TxnOutcome>) -> bool {
+    match (a, b) {
+        (Ok(TxnOutcome::Aborted(x)), Ok(TxnOutcome::Aborted(y))) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|((p, e), (q, f))| p == q && same::<()>(&Err(e.clone()), &Err(f.clone())))
+        }
+        (Ok(x), Ok(y)) => x == y,
+        (Err(_), Err(_)) => same::<()>(&a.clone().map(|_| ()), &b.clone().map(|_| ())),
+        _ => false,
+    }
+}
+
 /// Scan through the engine page by page and return everything.
 pub fn scan_paged(db: &Db, req: &ScanRequest) -> Result<Vec<ScanItem>> {
     let mut req = req.clone();
