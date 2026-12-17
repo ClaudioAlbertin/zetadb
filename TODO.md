@@ -63,9 +63,6 @@ How to use it:
 - T-010 · 2026-12-17 · Ledger workload on Zeta and Postgres alike
   (ROADMAP stage 3). Needs Zeta transactions. TigerBeetle is deferred to
   the far future (ROADMAP, Later).
-- T-011 · 2026-12-17 · Server-side checked arithmetic (P7): spec draft
-  first; wire and format changes are gated. Idempotent writes (P6) are
-  done (R-API-6, E-0075).
 - T-024 · 2026-12-17 · Check histories from real clusters for
   linearizability: record them in the benchmark driver, with the Rust
   client's sessions settling unknown outcomes (E-0074, E-0075).

@@ -121,8 +121,8 @@ Not done, carried forward:
 - **Snapshots** are one message, ≤ 256 MiB. They need streaming in chunks,
   with flow control.
 - ~~A **linearizability checker** (R-VER-3)~~: done for the simulator
-  (E-0074), black-box. Still to do: record histories from real clusters,
-  which needs idempotent retries to settle unknown outcomes (TODO T-011).
+  (E-0074), black-box. Still to do: record histories from real clusters
+  (TODO T-024); client sessions now settle unknown outcomes (E-0075).
 - **Failover benchmark** with injected latency between zones; zone-aware
   placement (R-HA-1).
 - The real-directory `Vfs` and the server loop are covered only by e2e
@@ -178,6 +178,9 @@ Still to do:
 - **Transactions.**
   - Cross-range parallel commit (R-TXN-6).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
+  - Idempotent writes through client sessions (R-API-6): done (E-0075).
+  - Checked arithmetic on counters (R-API-7), so a transfer is one round
+    trip with no conflicts: done (E-0076).
   - Global secondary indexes that stay consistent across ranges (R-DATA-10).
 - **Reads.** Multi-range strong reads, with at most one extra round.
 - **Verification.** A checker for the full guarantee in R-CONS-1, including the
@@ -186,7 +189,8 @@ Still to do:
   And a ledger workload run on Zeta and Postgres alike
   (`research/ledgers-on-databases.md`): transfers between accounts with
   uniform and Zipf skew, a no-overdraft condition and an idempotency key,
-  batch sizes reported. It needs Zeta's transactions.
+  batch sizes reported. W7 runs it with uniform accounts (E-0076); Zipf
+  skew and batches are still to do.
 
 ## Stage 4 — Read modes and CDC
 

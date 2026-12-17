@@ -2130,3 +2130,64 @@ an earlier attempt may have run.
   serve as an independent oracle.
 - Real clusters' histories can now settle unknown outcomes, so the
   checker can run on them (T-024).
+
+## E-0076 · 2026-12-17 · Decision · Counters with checked arithmetic
+
+**Context.** A ledger transfer on Zeta took two round trips: read both
+balances with their versions, then commit a transaction conditioned on
+them, retrying when another transfer touched either account in between.
+On a hot account those retries grow without bound. TigerBeetle avoids
+this by computing balances in the state machine, in log order. This was
+P7 of the architecture proposals, which the owner approved as a direction.
+
+**Decision.** R-API-7: every record has eight signed 64-bit counters
+beside its value, and an `add` operation changes them by signed amounts,
+each with optional bounds, never wrapping. A change that would leave its
+bounds fails the operation with `OUT_OF_RANGE`, naming the change and the
+counter's value before it. A transfer is a transaction of two adds with
+`min: 0` on the debit: one round trip, no read, no version condition, and
+so no conflicts however hot the account.
+
+Why counters beside the value, not arithmetic on the value: values are
+opaque (§1.3), and parsing them would mean a schema. Eight fixed slots
+keep the record format and every limit simple; a ledger needs one or two
+(balance, and perhaps a pending amount). Why `i64`: amounts in minor
+units fit, and checked 64-bit arithmetic is one instruction. Wider
+amounts (TigerBeetle uses 128 bits) can come later as a new change kind.
+`put` leaves counters alone, so a client that only writes values never
+clobbers a balance, and `delete` discards them with the record.
+
+**Format and protocol.** Records with a non-zero counter are stored in
+format 2 (format 1 plus eight `i64`); all others stay format 1, byte for
+byte, so existing data and records that never use counters are
+unchanged. New on the wire and in the log: `AddRequest`, counters on
+records and write results, `OUT_OF_RANGE` with its two fields. Remembered
+replies (R-API-6) encode the new outcome and error.
+
+**Evidence.**
+- The reference model has its own arithmetic (128-bit, then a range
+  check), and the model-based tests now generate adds with collisions,
+  invalid counters, impossible bounds and amounts near the 64-bit limits.
+  Wrapping arithmetic, a strict lower bound and counters not stored each
+  fail them.
+- The simulator sends deposits, withdrawals and two-add transfers, and
+  its reads observe counters: all seeds linearizable. With the lower
+  bound ignored, the black-box checker alone fails seed 0.
+- W7, 64 clients, 20 s, 200,000 accounts drawn uniformly, against the
+  read-then-conditional-commit transfer of the same morning:
+
+  | | transfers/s | p50 | p99 | p99.9 | max |
+  |---|---|---|---|---|---|
+  | Zeta, 1 node, before | 19.9 k | 2.91 ms | 9.49 ms | 36.8 ms | 331 ms |
+  | Zeta, 1 node, adds | 24.4 k | 2.37 ms | 7.83 ms | 36.6 ms | 200 ms |
+  | Zeta, 3 nodes, before | 13.3 k | 4.36 ms | 10.8 ms | 74 ms | 893 ms |
+  | Zeta, 3 nodes, adds | 14.5 k | 3.76 ms | 14.2 ms | 60 ms | 172 ms |
+
+  Run back to back with them, Postgres did 20.7 k (p99 38 ms) on one
+  node and 12.3 k (p99 22 ms, max 538 ms) with quorum commit over three.
+  Uniform accounts rarely conflict, so this measures the saved round
+  trip, not the saved retries; a hot-account (Zipf) run is still to do.
+
+**Open.** A Zipf-skewed W7. Rolling upgrades: an old replica reads a
+format-2 record or an `add` entry as corruption or an unknown operation;
+that is Q-23's problem for every format change.

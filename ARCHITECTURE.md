@@ -80,7 +80,7 @@ stages can split it into ranges without changing formats:
 
 | Entry | Key | Value |
 |---|---|---|
-| Record | `ks_id(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte, version, key set, value |
+| Record | `ks_id(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte, version, key set, counters (format 2 only), value |
 | Unique index entry | `ks_id · idx_id(u16) · enc(key) · 0x02` | `enc(pk)` |
 | Non-unique index entry | `ks_id · idx_id · enc(key) · 0x02 · enc(pk)` | empty |
 | Catalog | `0u32 · 0u16 · name` | `KeyspaceDef` |
@@ -194,6 +194,19 @@ retry. On `SessionExpired` it registers a new session, and resends the
 write only if no earlier attempt may have run; otherwise, as at the
 deadline, the outcome is reported unknown. The server refuses an origin on
 anything but a write or transaction.
+
+### 3.3c Counters and checked arithmetic (R-API-7)
+
+Each record has eight `i64` counters beside its value. The stored record
+carries them only when one is non-zero (format 2), so records that never
+use counters keep format 1, byte for byte. `add` reads the record, applies
+its changes in order with checked arithmetic (`types::apply_changes`), and
+fails with `OutOfRange` before writing anything if a result leaves its
+bounds; otherwise it writes the record back with a new version and the
+same value and keys. The reference model has its own version of the
+arithmetic, in 128-bit integers, so a shared bug cannot hide. A transfer
+is a transaction of two adds, which aborts as a whole if the debit would
+overdraw.
 
 ### 3.4 Read path
 
