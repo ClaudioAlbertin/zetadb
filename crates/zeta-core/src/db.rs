@@ -335,6 +335,24 @@ impl Db {
         )
     }
 
+    /// Whether a fully received `stage` can be installed now: always with
+    /// an engine of its own; with a shared one, once no memtable holds keys
+    /// of the range. An error if the range wrote since the stage began, as
+    /// it then never can be.
+    pub fn can_install(&self, stage: &SnapshotStage) -> Result<bool> {
+        if !self.shared {
+            return Ok(true);
+        }
+        let w = self.lock_writer();
+        if stage.begun != Some(self.mark_of(&w)) {
+            return Err(Error::InvalidArgument(
+                "the range wrote while its snapshot arrived".into(),
+            ));
+        }
+        let (lo, hi) = self.span();
+        Ok(!self.store.span_in_memtables(&lo, hi.as_deref()))
+    }
+
     /// Replace the database with a fully received snapshot, durably. With
     /// a shared engine only this range's keys are replaced, and only if the
     /// range wrote nothing since the stage began (the deletions of its old

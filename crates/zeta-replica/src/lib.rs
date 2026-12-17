@@ -1,8 +1,11 @@
-//! Replication (SPEC §6.3): one Raft group whose log is the node's durable
-//! write-ahead log, and a state machine on top of `zeta_core::Db`.
+//! Replication (SPEC §6.3): Raft groups whose log is the node's durable
+//! write-ahead log, and a state machine on top of `zeta_core::Db`. A node
+//! runs one group today; [`store::Store`] runs several over one shared
+//! engine and log (step M2 of research/proposal-multi-raft.md).
 
 pub mod log;
 pub mod replica;
+pub mod store;
 
 pub use replica::{Output, Proposal, Replica, ReplicaConfig, Reply, Token, Tuning};
 

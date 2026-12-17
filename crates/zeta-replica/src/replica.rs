@@ -222,6 +222,17 @@ pub struct Replica {
     reads_by_index: VecDeque<(u64, Vec<Token>)>,
     was_leader: bool,
     snapshots_sent: Vec<u64>,
+    /// Whether this replica holds one range of an engine and log that
+    /// other ranges share ([`crate::store::Store`]). The store then decides
+    /// when the engine freezes, and this replica stops applying while a
+    /// snapshot of its range arrives (E-0081).
+    shared: bool,
+    /// With a shared engine: the applied index the store has made durable
+    /// for this range, which bounds log compaction.
+    durable_applied: u64,
+    /// With a shared engine: a fully fetched snapshot waiting until no
+    /// memtable holds keys of the range, before Raft sees it.
+    installing: Option<Fetch>,
     /// The snapshot this follower is fetching, if any.
     fetch: Option<Fetch>,
     /// A fetched snapshot stepped into Raft, installed when Raft hands it
@@ -276,7 +287,32 @@ impl Replica {
         let db = Db::open(vfs.clone(), "state", cfg.db.clone());
         let db = Arc::new(db.map_err(io_err)?);
         let conf = ConfState::from((cfg.voters.clone(), vec![]));
-        let mut log = RaftLog::open_with(vfs, conf, cfg.tuning.segment_bytes, writer)?;
+        let log = RaftLog::open_with(vfs, conf, cfg.tuning.segment_bytes, writer)?;
+        Self::open_parts(cfg, db, log, false)
+    }
+
+    /// Range `range`'s replica on an engine and a log that other ranges
+    /// share (R-STOR-5): its state is the range's part of `engine`, its log
+    /// Raft group `range + 1` of `log` (group 1 is range 0, the only range
+    /// before there were several).
+    pub fn open_range(
+        cfg: ReplicaConfig,
+        range: u32,
+        engine: Arc<zeta_core::lsm::Lsm>,
+        log: crate::log::SharedLog,
+    ) -> io::Result<Replica> {
+        let db = Arc::new(Db::open_range(engine, range).map_err(io_err)?);
+        let conf = ConfState::from((cfg.voters.clone(), vec![]));
+        let log = RaftLog::group(log, u64::from(range) + 1, conf)?;
+        Self::open_parts(cfg, db, log, true)
+    }
+
+    fn open_parts(
+        cfg: ReplicaConfig,
+        db: Arc<Db>,
+        mut log: RaftLog,
+        shared: bool,
+    ) -> io::Result<Replica> {
         let applied = db.applied_index();
         // A crash after a snapshot was imported but before the log was reset:
         // finish the reset.
@@ -347,6 +383,9 @@ impl Replica {
             reads_by_index: VecDeque::new(),
             was_leader: false,
             snapshots_sent: Vec::new(),
+            shared,
+            durable_applied: applied,
+            installing: None,
             fetch: None,
             fetched: None,
             pin_used: 0,
@@ -434,6 +473,7 @@ impl Replica {
         self.ticks += periods;
         self.node.tick();
         self.fix_election_timeout();
+        self.try_install();
         if let Some(f) = &mut self.fetch
             && self.ticks >= f.asked + FETCH_RETRY_TICKS
         {
@@ -694,12 +734,75 @@ impl Replica {
                     return;
                 }
                 let f = self.fetch.take().expect("matched above");
+                if self.shared {
+                    // Installed once the range's keys are out of the
+                    // memtables: the store flushes them.
+                    self.installing = Some(f);
+                    self.try_install();
+                } else {
+                    self.fetched = Some(f.stage);
+                    let _ = self.node.step(f.msg);
+                    self.fix_election_timeout();
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// With a shared engine: hand a fully fetched snapshot to Raft once it
+    /// can be installed. Raft gives it back in the next ready, which
+    /// installs it.
+    fn try_install(&mut self) {
+        let Some(f) = &self.installing else { return };
+        match self.db.can_install(&f.stage) {
+            Ok(false) => {}
+            Ok(true) => {
+                let f = self.installing.take().expect("checked above");
                 self.fetched = Some(f.stage);
                 let _ = self.node.step(f.msg);
                 self.fix_election_timeout();
             }
-            None => {}
+            // The range wrote since the snapshot began to arrive (it should
+            // not have): drop it; the leader sends the snapshot again.
+            Err(_) => self.installing = None,
         }
+    }
+
+    /// With a shared engine: whether this range waits for the engine's
+    /// memtables to be flushed, to install a snapshot.
+    pub fn needs_flush(&self) -> bool {
+        self.installing.is_some()
+    }
+
+    /// Whether every entry this replica applied is durable in its log: the
+    /// engine may then freeze its writes (E-0048).
+    pub fn applied_is_logged(&self) -> bool {
+        self.applied <= self.persisted()
+    }
+
+    /// With a shared engine: whether this range's log or applied bytes
+    /// call for a checkpoint.
+    pub fn wants_checkpoint(&self) -> bool {
+        self.applied_bytes >= self.tuning.checkpoint_bytes
+            || self.node.store().entry_bytes() >= self.tuning.max_log_bytes
+    }
+
+    /// With a shared engine: the store froze the engine with this range's
+    /// writes up to its applied index in it.
+    pub fn note_frozen(&mut self) {
+        self.applied_bytes = 0;
+    }
+
+    /// With a shared engine: this range's state is durable up to `applied`.
+    pub fn set_durable(&mut self, applied: u64) {
+        self.durable_applied = self.durable_applied.max(applied);
+    }
+
+    /// Whether applying is paused: a snapshot of this shared-engine range
+    /// is arriving, and its install requires that the range writes
+    /// nothing meanwhile.
+    fn paused(&self) -> bool {
+        self.shared && (self.fetch.is_some() || self.installing.is_some())
     }
 
     pub fn campaign(&mut self) {
@@ -855,6 +958,7 @@ impl Replica {
         }
         // raft-rs silently drops ReadIndex requests until the leader has
         // committed an entry in its own term: wait for that.
+        self.try_install();
         let can_read = self.is_leader() && self.node.raft.commit_to_current_term();
         if self.node.raft.lead_transferee.is_some() {
             self.revoke_lease_for_transfer();
@@ -902,9 +1006,12 @@ impl Replica {
                 );
                 let stage = stage.expect("checked just above");
                 let back = self.db.install_snapshot_stage(stage).map_err(io_err)?;
-                // Invariant: a replica owns its engine (one range per node
-                // for now), and such an install never waits for a flush.
-                assert!(back.is_none(), "a whole-engine install came back");
+                // Invariant: a whole-engine install never waits for a
+                // flush, and a shared-engine range hands a snapshot to Raft
+                // only once it can be installed (`try_install`); nothing
+                // has written the range since, as applying is paused.
+                assert!(back.is_none(), "a snapshot install came back");
+                self.durable_applied = self.durable_applied.max(index);
                 self.snapshots_installed += 1;
                 self.node.mut_store().apply_snapshot(index, term)?;
                 // The log now durably holds nothing past the snapshot.
@@ -1003,6 +1110,11 @@ impl Replica {
     }
 
     fn apply(&mut self, entries: Vec<Entry>) -> io::Result<()> {
+        // Paused: these are applied later from the log, or covered by the
+        // snapshot.
+        if self.paused() {
+            return Ok(());
+        }
         let persisted = self.persisted();
         self.db.limit_freezes_to(persisted);
         for e in entries {
@@ -1011,6 +1123,12 @@ impl Replica {
                 // Applied already, as soon as it was committed, before this
                 // node's own copy was durable.
                 continue;
+            }
+            if self.shared && index > self.applied + 1 {
+                // Entries skipped while applying was paused (a snapshot
+                // that then did not arrive) come first, from the log
+                // (`apply_committed`); these follow them.
+                break;
             }
             assert_eq!(index, self.applied + 1, "entries are applied in order");
             if index > persisted {
@@ -1087,6 +1205,9 @@ impl Replica {
     /// can answer once two followers hold it, without waiting for its own
     /// disk (Raft thesis §10.2.1). raft-rs alone would wait for it.
     fn apply_committed(&mut self) -> io::Result<()> {
+        if self.paused() {
+            return Ok(());
+        }
         let raft_log = &self.node.raft.raft_log;
         // Invariant: every entry Raft knows of is in our log (the ready loop
         // above drained them), so the committed prefix there is the one
@@ -1258,12 +1379,22 @@ impl Replica {
         } else {
             t.max_log_bytes
         };
-        if self.applied_bytes < t.checkpoint_bytes && log_bytes < max_log {
+        if self.applied_bytes < t.checkpoint_bytes && log_bytes < max_log && !self.shared {
             return Ok(());
         }
-        self.db.limit_freezes_to(self.persisted());
-        let durable = self.db.checkpoint().map_err(io_err)?;
-        self.applied_bytes = 0;
+        let durable = if self.shared {
+            // The store freezes the shared engine; compact behind what it
+            // made durable.
+            self.durable_applied
+        } else {
+            self.db.limit_freezes_to(self.persisted());
+            let d = self.db.checkpoint().map_err(io_err)?;
+            self.applied_bytes = 0;
+            d
+        };
+        if durable <= self.node.store().snap_index() {
+            return Ok(());
+        }
         let mut target = durable;
         if self.is_leader() && log_bytes < t.max_log_bytes {
             // Keep what lagging followers still need, so they catch up
