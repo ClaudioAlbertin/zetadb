@@ -190,7 +190,22 @@ message Request {
     TxnRequest txn = 19;
     RegisterSessionRequest register_session = 20;
     AddRequest add = 21;
+    TopologyRequest topology = 22;
   }
+}
+
+// How the cluster's keyspaces are split into ranges, and which node leads
+// each, as far as the answering node knows. Answered with `topology`.
+message TopologyRequest {}
+
+message TopologyResponse {
+  // The cluster's ranges, fixed when it was created. A keyspace lives
+  // wholly in range FNV-1a-64(name) mod `ranges`. Every request about a
+  // keyspace (and every operation of one transaction) goes to its range's
+  // leader; a transaction over keyspaces of different ranges is refused.
+  uint32 ranges = 1;
+  // Each range's leader's client address; empty if unknown.
+  repeated string leaders = 2;
 }
 
 // A request's place in its client session (R-API-6).
@@ -199,9 +214,12 @@ message Origin {
   uint64 seq = 2;
 }
 
-// Register a client session; idempotent. Answered with `ok`.
+// Register a client session in one range; idempotent. Answered with `ok`.
+// Each range keeps its own sessions: a client registers one in every range
+// it writes to (R-API-6).
 message RegisterSessionRequest {
   bytes session = 1; // 16 bytes, big-endian
+  uint32 range = 2;
 }
 
 message Record {
@@ -296,5 +314,6 @@ message Response {
     GetResponse get = 4;
     ScanResponse scan = 5;
     TxnResponse txn = 6;
+    TopologyResponse topology = 7;
   }
 }

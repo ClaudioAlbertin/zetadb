@@ -477,6 +477,7 @@ async fn a_retried_write_is_applied_once() {
     assert_eq!(c.get("k", &tuple![1u64]).await.unwrap(), None);
 
     let register = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
+        range: 0,
         session: wire::session_to_pb(session),
     });
     for _ in 0..2 {
@@ -599,6 +600,7 @@ async fn a_client_recovers_from_an_evicted_session() {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
             for i in 0..per {
                 let op = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
+                    range: 0,
                     session: wire::session_to_pb((1 << 100) + t * per + i),
                 });
                 let r = raw_call_on(&mut s, None, op).await;

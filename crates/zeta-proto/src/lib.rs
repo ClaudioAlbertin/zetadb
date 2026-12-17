@@ -36,7 +36,8 @@ pub const HEADER_LEN: usize = 16;
 pub const MAX_FRAME_BODY: usize = 8 << 20;
 pub const MSG_REQUEST: u16 = 1;
 pub const MSG_RESPONSE: u16 = 2;
-/// Node to node: a Raft message (raft-rs `eraftpb::Message`).
+/// Node to node: a Raft message (raft-rs `eraftpb::Message`). In node to
+/// node frames the header's request id is the range the message is for.
 pub const MSG_RAFT: u16 = 3;
 /// Node to node: Zeta's own messages between replicas (`ipb::PeerMessage`):
 /// snapshot fetches and storage debt.
@@ -402,6 +403,64 @@ pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
         L::RemoveKeys(r) => Op::RemoveKeys(r),
         L::Delete(d) => Op::Delete(d),
         L::Add(a) => Op::Add(a),
+    })
+}
+
+/// The range a request goes to in a cluster of `ranges` ranges: its
+/// keyspace's (`layout::keyspace_range`), or for a registration the one
+/// it names. A transaction's operations and conditions must all be in one
+/// range; a topology request goes anywhere (range 0).
+pub fn request_range(op: &pb::request::Op, ranges: u32) -> Result<u32, Error> {
+    use pb::request::Op;
+    let ks = |name: &str| zeta_core::layout::keyspace_range(name, ranges);
+    Ok(match op {
+        Op::CreateKeyspace(c) => ks(&c.name),
+        Op::CreateIndex(c) => ks(&c.keyspace),
+        Op::Put(p) => ks(&p.keyspace),
+        Op::AddKeys(p) => ks(&p.keyspace),
+        Op::RemoveKeys(p) => ks(&p.keyspace),
+        Op::Delete(p) => ks(&p.keyspace),
+        Op::Add(p) => ks(&p.keyspace),
+        Op::Get(g) => ks(&g.keyspace),
+        Op::GetBy(g) => ks(&g.keyspace),
+        Op::Scan(s) => ks(&s.keyspace),
+        Op::Topology(_) => 0,
+        Op::RegisterSession(r) => {
+            if r.range >= ranges {
+                return Err(Error::InvalidArgument(format!(
+                    "range {} does not exist; the cluster has {ranges}",
+                    r.range
+                )));
+            }
+            r.range
+        }
+        Op::Txn(t) => {
+            use pb::txn_op::Op as T;
+            let names =
+                t.conditions
+                    .iter()
+                    .map(|c| c.keyspace.as_str())
+                    .chain(t.ops.iter().filter_map(|o| {
+                        Some(match o.op.as_ref()? {
+                            T::Put(p) => p.keyspace.as_str(),
+                            T::AddKeys(p) => p.keyspace.as_str(),
+                            T::RemoveKeys(p) => p.keyspace.as_str(),
+                            T::Delete(p) => p.keyspace.as_str(),
+                            T::Add(p) => p.keyspace.as_str(),
+                        })
+                    }));
+            let mut range = None;
+            for n in names {
+                let r = ks(n);
+                if range.is_some_and(|x| x != r) {
+                    return Err(Error::InvalidArgument(
+                        "a transaction's keyspaces must all be in one range".into(),
+                    ));
+                }
+                range = Some(r);
+            }
+            range.unwrap_or(0)
+        }
     })
 }
 

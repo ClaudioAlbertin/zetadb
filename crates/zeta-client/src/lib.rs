@@ -423,6 +423,7 @@ impl Client {
         }
         let id = random_session_id();
         let op = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
+            range: 0,
             session: wire::session_to_pb(id),
         });
         // Registering is idempotent, so it is retried freely.

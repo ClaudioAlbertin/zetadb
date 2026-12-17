@@ -887,6 +887,8 @@ impl Replica {
             }
             Proposal::RegisterSession(t, id) => (
                 ipb::command::Cmd::RegisterSession(wire::pb::RegisterSessionRequest {
+                    // Each range's log holds only its own sessions.
+                    range: 0,
                     session: wire::session_to_pb(id),
                 }),
                 Waiting::Admin(t),
