@@ -1,0 +1,273 @@
+//! Several ranges sharing one storage engine (R-STOR-5, step M2 of
+//! research/proposal-multi-raft.md): each keeps its own catalog, versions,
+//! sessions and applied index in its own span of keys, recovers apart, and
+//! a snapshot of one replaces that range's keys and nothing else.
+
+mod common;
+
+use common::*;
+use std::sync::Arc;
+use zeta_core::lsm::Lsm;
+use zeta_core::model::Model;
+use zeta_core::rng::SimRng;
+use zeta_core::vfs::SimVfs;
+use zeta_core::*;
+
+fn engine(vfs: &SimVfs) -> Arc<Lsm> {
+    let opts = DbOptions {
+        // Small memtables, so that freezes and flushes happen often.
+        memtable_bytes: 16 << 10,
+        ..DbOptions::default()
+    };
+    Arc::new(Lsm::open(Arc::new(vfs.clone()), "state", opts).unwrap())
+}
+
+/// Apply `n` random writes and transactions at log indexes from `*at`.
+fn churn(rng: &mut SimRng, db: &Db, model: &mut Model, n: usize, at: &mut u64) {
+    for _ in 0..n {
+        *at += 1;
+        if rng.chance(1, 4) {
+            let t = txn(rng);
+            let a = db.write_txn_at(&t, Some(*at)).unwrap();
+            let b = model.apply_txn(&t);
+            assert!(same_txn(&a, &b));
+        } else {
+            let ops: Vec<WriteOp> = (0..rng.range(1, 4)).map(|_| write_op(rng)).collect();
+            for (g, op) in db.write_batch_at(&ops, Some(*at)).unwrap().iter().zip(&ops) {
+                assert!(same(g, &model.apply(op)));
+            }
+        }
+    }
+}
+
+/// Make everything written so far durable, as the engine's owner does.
+fn flush(store: &Lsm) {
+    store.freeze(store.durable_tag() + 1);
+    while store.frozen() > 0 {
+        store.background_work().unwrap();
+    }
+}
+
+/// Create the schema in a range, in an order of its own, so that the same
+/// keyspace names get different ids in different ranges.
+fn setup_shuffled(rng: &mut SimRng, db: &Db, model: &mut Model) {
+    let mut schema = schema();
+    for i in (1..schema.len()).rev() {
+        schema.swap(i, rng.below(i + 1));
+    }
+    for (name, indexes) in schema {
+        db.create_keyspace(name, &indexes).unwrap();
+        model.create_keyspace(name, &indexes).unwrap();
+    }
+}
+
+// spec: R-STOR-5, R-PART-1
+#[test]
+fn ranges_share_an_engine_and_recover_apart() {
+    for seed in seeds(20) {
+        let mut rng = SimRng::new(seed);
+        let ctx = format!("seed {seed}");
+        let vfs = SimVfs::new();
+        let store = engine(&vfs);
+        let ids = [1u32, 2, 7];
+        let dbs: Vec<Db> = ids
+            .iter()
+            .map(|r| Db::open_range(store.clone(), *r).unwrap())
+            .collect();
+        let mut models: Vec<Model> = ids.iter().map(|_| Model::new()).collect();
+        let mut at = vec![0u64; ids.len()];
+        for (db, m) in dbs.iter().zip(models.iter_mut()) {
+            setup_shuffled(&mut rng, db, m);
+        }
+        for _ in 0..30 {
+            let i = rng.below(ids.len());
+            churn(&mut rng, &dbs[i], &mut models[i], 10, &mut at[i]);
+            if rng.chance(1, 4) {
+                flush(&store);
+            }
+        }
+        for (i, db) in dbs.iter().enumerate() {
+            assert_same_state(db, &models[i], &format!("{ctx}, range {}", ids[i]));
+            assert_eq!(db.applied_index(), at[i], "{ctx}");
+            for def in db.catalog().by_name.values() {
+                assert_eq!(layout::range_of(def.id), ids[i], "{ctx}: keyspace ids");
+            }
+        }
+        flush(&store);
+        drop(dbs);
+        drop(store);
+        let store = engine(&vfs);
+        for (i, r) in ids.iter().enumerate() {
+            let db = Db::open_range(store.clone(), *r).unwrap();
+            assert_same_state(&db, &models[i], &format!("{ctx}, range {r} reopened"));
+            assert_eq!(db.applied_index(), at[i], "{ctx}");
+        }
+    }
+}
+
+/// A shared engine's memtable is frozen by its owner, never by a range.
+// spec: R-STOR-5
+#[test]
+fn a_range_never_freezes_the_shared_engine() {
+    let vfs = SimVfs::new();
+    let store = engine(&vfs);
+    let db = Db::open_range(store.clone(), 1).unwrap();
+    let mut model = Model::new();
+    let mut rng = SimRng::new(1);
+    setup(&db, &mut model);
+    let mut at = 0;
+    churn(&mut rng, &db, &mut model, 200, &mut at);
+    assert!(store.active_bytes() > store.memtable_bytes());
+    assert_eq!(store.frozen(), 0);
+    assert!(db.checkpoint().is_err());
+}
+
+// spec: R-HA-1, R-STOR-5
+#[test]
+fn a_range_snapshot_replaces_that_range_alone() {
+    for seed in seeds(20) {
+        let mut rng = SimRng::new(seed);
+        let ctx = format!("seed {seed}");
+        // The sender holds range 1 beside range 3.
+        let src_vfs = SimVfs::new();
+        let src_store = engine(&src_vfs);
+        let src = Db::open_range(src_store.clone(), 1).unwrap();
+        let src3 = Db::open_range(src_store.clone(), 3).unwrap();
+        let (mut m1, mut m3) = (Model::new(), Model::new());
+        setup_shuffled(&mut rng, &src, &mut m1);
+        setup_shuffled(&mut rng, &src3, &mut m3);
+        let (mut at1, mut at3) = (0, 0);
+        churn(&mut rng, &src, &mut m1, 120, &mut at1);
+        churn(&mut rng, &src3, &mut m3, 40, &mut at3);
+        // The receiver holds a stale range 1 beside ranges 0 and 2.
+        let vfs = SimVfs::new();
+        let store = engine(&vfs);
+        let dst = Db::open_range(store.clone(), 1).unwrap();
+        let others = [
+            Db::open_range(store.clone(), 0).unwrap(),
+            Db::open_range(store.clone(), 2).unwrap(),
+        ];
+        let mut stale = Model::new();
+        let mut om = [Model::new(), Model::new()];
+        let mut oat = [0u64; 2];
+        setup_shuffled(&mut rng, &dst, &mut stale);
+        let mut sat = 0;
+        let n = rng.range(0, 80) as usize;
+        churn(&mut rng, &dst, &mut stale, n, &mut sat);
+        for (i, db) in others.iter().enumerate() {
+            setup_shuffled(&mut rng, db, &mut om[i]);
+            churn(&mut rng, db, &mut om[i], 60, &mut oat[i]);
+        }
+        // Fetch range 1 in chunks of random sizes, while the sender writes
+        // on.
+        let index = src.pin_snapshot(0).unwrap();
+        assert_eq!(index, at1);
+        let pinned = m1.clone();
+        let mut stage = dst.begin_snapshot_stage(index, 4);
+        let mut after: Option<Vec<u8>> = None;
+        let mut chunks = 0;
+        loop {
+            let max = rng.range(1, 300) as usize;
+            let c = src
+                .snapshot_chunk(index, after.as_deref(), max)
+                .unwrap()
+                .expect("still pinned");
+            dst.append_snapshot_chunk(&mut stage, &c.data, c.done)
+                .unwrap();
+            chunks += 1;
+            if rng.chance(1, 3) {
+                churn(&mut rng, &src, &mut m1, 3, &mut at1);
+            }
+            if c.done {
+                break;
+            }
+            after = c.last;
+        }
+        assert!(chunks > 2, "{ctx}: cut into chunks");
+        // Installing over keys still in a memtable hands the stage back.
+        let stage = dst
+            .install_snapshot_stage(stage)
+            .unwrap()
+            .expect("installed over unflushed keys");
+        assert_same_state(&dst, &stale, &format!("{ctx}: refused install"));
+        // Again, after a flush.
+        flush(&store);
+        assert!(dst.install_snapshot_stage(stage).unwrap().is_none());
+        src.unpin_snapshot();
+        assert_same_state(&dst, &pinned, &format!("{ctx}: installed range"));
+        assert_eq!(dst.applied_index(), index, "{ctx}");
+        assert_eq!(dst.last_snapshot().unwrap(), Some((index, 4)), "{ctx}");
+        for (i, db) in others.iter().enumerate() {
+            assert_same_state(db, &om[i], &format!("{ctx}: neighbour {i}"));
+        }
+        // Every range goes on from its own state, and recovers it.
+        let mut m = pinned;
+        let mut at = index;
+        churn(&mut rng, &dst, &mut m, 30, &mut at);
+        for (i, db) in others.iter().enumerate() {
+            churn(&mut rng, db, &mut om[i], 10, &mut oat[i]);
+        }
+        flush(&store);
+        drop((dst, others));
+        drop(store);
+        let store = engine(&vfs);
+        let dst = Db::open_range(store.clone(), 1).unwrap();
+        assert_same_state(&dst, &m, &format!("{ctx}: reopened"));
+        assert_eq!(dst.applied_index(), at, "{ctx}");
+        for (i, r) in [0u32, 2].iter().enumerate() {
+            let db = Db::open_range(store.clone(), *r).unwrap();
+            assert_same_state(&db, &om[i], &format!("{ctx}: neighbour {r} reopened"));
+        }
+    }
+}
+
+/// The deletions of a range's old keys are worked out when its snapshot
+/// begins to arrive, so a range that writes meanwhile must not install it:
+/// what it wrote would survive under the new state.
+// spec: R-HA-1, R-STOR-5
+#[test]
+fn a_range_that_writes_during_its_snapshot_does_not_install_it() {
+    let mut rng = SimRng::new(7);
+    let src_store = engine(&SimVfs::new());
+    let src = Db::open_range(src_store, 1).unwrap();
+    let mut m = Model::new();
+    setup(&src, &mut m);
+    let mut at = 0;
+    churn(&mut rng, &src, &mut m, 50, &mut at);
+    let index = src.pin_snapshot(0).unwrap();
+    let c = src
+        .snapshot_chunk(index, None, usize::MAX)
+        .unwrap()
+        .unwrap();
+    assert!(c.done);
+    let store = engine(&SimVfs::new());
+    let dst = Db::open_range(store.clone(), 1).unwrap();
+    let mut stale = Model::new();
+    setup(&dst, &mut stale);
+    let mut sat = 0;
+    churn(&mut rng, &dst, &mut stale, 20, &mut sat);
+    let mut stage = dst.begin_snapshot_stage(index, 2);
+    dst.append_snapshot_chunk(&mut stage, &c.data, true)
+        .unwrap();
+    churn(&mut rng, &dst, &mut stale, 1, &mut sat);
+    flush(&store);
+    assert!(dst.install_snapshot_stage(stage).is_err());
+    assert_same_state(&dst, &stale, "refused install");
+    // A stage begun now installs.
+    let mut stage = dst.begin_snapshot_stage(index, 2);
+    dst.append_snapshot_chunk(&mut stage, &c.data, true)
+        .unwrap();
+    assert!(dst.install_snapshot_stage(stage).unwrap().is_none());
+    assert_same_state(&dst, &m, "installed");
+}
+
+// spec: R-DATA-8
+#[test]
+fn range_ids_are_bounded() {
+    let store = engine(&SimVfs::new());
+    assert!(Db::open_range(store.clone(), layout::MAX_RANGES - 1).is_ok());
+    assert!(matches!(
+        Db::open_range(store, layout::MAX_RANGES),
+        Err(Error::LimitExceeded(_))
+    ));
+}

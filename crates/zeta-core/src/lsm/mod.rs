@@ -824,12 +824,32 @@ impl Lsm {
             done: Vec::new(),
             created: Vec::new(),
             last: None,
+            split: true,
         }
+    }
+
+    /// Start writing one run that will replace the keys of one span
+    /// ([`Lsm::install_range`]). Unlike [`Lsm::run_sink`] it is never cut,
+    /// so the span's new state adds one run to level 0.
+    pub fn range_sink(&self) -> RunSink {
+        let mut sink = self.run_sink();
+        sink.split = false;
+        sink
     }
 
     /// Add a live entry to `sink`; keys must come in strictly increasing
     /// order.
     pub fn sink_put(&self, sink: &mut RunSink, key: &[u8], value: &[u8]) -> Result<()> {
+        self.sink_add(sink, key, Some(value))
+    }
+
+    /// Add a deletion to `sink` (for [`Lsm::install_range`]: a key the
+    /// span no longer has); keys must come in strictly increasing order.
+    pub fn sink_delete(&self, sink: &mut RunSink, key: &[u8]) -> Result<()> {
+        self.sink_add(sink, key, None)
+    }
+
+    fn sink_add(&self, sink: &mut RunSink, key: &[u8], value: Option<&[u8]>) -> Result<()> {
         if sink.last.as_deref().is_some_and(|l| l >= key) {
             return Err(Error::Corruption("entries out of order".into()));
         }
@@ -840,8 +860,8 @@ impl Lsm {
             sink.open = Some(RunWriter::new(file, num)?);
         }
         let w = sink.open.as_mut().expect("a run is open");
-        w.add(key, Some(value))?;
-        if w.bytes() >= self.file_bytes() {
+        w.add(key, value)?;
+        if sink.split && w.bytes() >= self.file_bytes() {
             let w = sink.open.take().expect("a run is open");
             sink.done.push(Arc::new(w.finish(self.cache.clone())?));
         }
@@ -889,6 +909,62 @@ impl Lsm {
                 .remove(&run_name(&self.prefix, r.num))
                 .map_err(se)?;
         }
+        Ok(())
+    }
+
+    /// Whether a memtable, active or frozen, holds a key (or a deletion)
+    /// in `[lo, hi)`, to the end if `hi` is `None`.
+    pub fn span_in_memtables(&self, lo: &[u8], hi: Option<&[u8]>) -> bool {
+        let v = self.version();
+        let hi = hi.map_or(Bound::Unbounded, Bound::Excluded);
+        std::iter::once(&v.mem)
+            .chain(v.frozen.iter().map(|(m, _)| m))
+            .any(|m| {
+                !m.chunk(Bound::Included(lo), hi, false, u64::MAX, 1)
+                    .is_empty()
+            })
+    }
+
+    /// Replace the keys in `[lo, hi)` (to the end if `hi` is `None`) with
+    /// what `sink` holds ([`Lsm::range_sink`]), durably and atomically:
+    /// puts for the span's new state, and deletes for every key it no
+    /// longer has. Keys outside the span are untouched. The new run goes on
+    /// top of level 0, so it hides everything older in the span. That is
+    /// right only if nothing newer exists: no memtable may hold a key in
+    /// the span (freeze and flush first), and the caller writes nothing in
+    /// the span until this returns. If a memtable does hold one, this
+    /// fails and changes nothing.
+    pub fn install_range(&self, lo: &[u8], hi: Option<&[u8]>, mut sink: RunSink) -> Result<()> {
+        if let Some(w) = sink.open.take() {
+            sink.done.push(Arc::new(w.finish(self.cache.clone())?));
+        }
+        let new = std::mem::take(&mut sink.done);
+        let in_span = |k: &[u8]| k >= lo && hi.is_none_or(|h| k < h);
+        if new
+            .iter()
+            .any(|r| !in_span(r.first_key()) || !in_span(r.last_key()))
+        {
+            return Err(Error::InvalidArgument("keys outside the span".into()));
+        }
+        let _w = self.write.lock().expect("write lock poisoned");
+        // No flush in progress, and none starts while this holds the lock:
+        // a flush would put its run above the new one.
+        let mut _f = self.flushing.lock().expect("flush lock poisoned");
+        while !_f.is_empty() {
+            _f = self.flushed.wait(_f).expect("flush lock poisoned");
+        }
+        let _m = self.merge.write().expect("merge lock poisoned");
+        if self.span_in_memtables(lo, hi) {
+            return Err(Error::InvalidArgument(
+                "a memtable holds keys in the span; flush it first".into(),
+            ));
+        }
+        // On failure, the sink's drop removes the new runs.
+        self.commit(|v| {
+            let l0 = new.iter().chain(v.l0.iter()).cloned().collect();
+            v.with_runs(l0, v.levels.clone())
+        })?;
+        sink.created.clear();
         Ok(())
     }
 
@@ -950,6 +1026,8 @@ pub struct RunSink {
     done: Vec<Arc<Run>>,
     created: Vec<u64>,
     last: Option<Vec<u8>>,
+    /// Whether to cut runs at the engine's file size.
+    split: bool,
 }
 
 impl RunSink {

@@ -27,7 +27,14 @@ use crate::vfs::Vfs;
 pub type DbOptions = LsmOptions;
 
 pub struct Db {
-    store: Lsm,
+    store: Arc<Lsm>,
+    /// Whether other ranges share the engine ([`Db::open_range`]). Then the
+    /// engine's owner decides when memtables freeze, and a snapshot
+    /// replaces only this range's keys.
+    shared: bool,
+    /// The system keyspace of the range this database holds
+    /// (`layout::system_ks`); its keyspaces take the ids after it.
+    sys: u32,
     /// The state pinned for a snapshot being sent, and its applied index.
     pinned: Mutex<Option<(u64, ReadView)>>,
     /// The memtable is frozen (so later made durable) only at applied
@@ -39,6 +46,8 @@ pub struct Db {
 }
 
 struct WriterState {
+    /// Catalog changes since opened (none are undone without a reload).
+    catalog_changes: u64,
     /// Client sessions (R-API-6), indexed from their headers.
     sessions: Sessions,
     /// The last version assigned.
@@ -61,8 +70,9 @@ impl Db {
     /// it holds the state as of [`Db::applied_index`]: the caller replays
     /// the log from there.
     pub fn open(vfs: Arc<dyn Vfs>, prefix: &str, opts: DbOptions) -> Result<Db> {
-        let store = Lsm::open(vfs, prefix, opts)?;
-        let (catalog, state) = load_state(&store)?;
+        let store = Arc::new(Lsm::open(vfs, prefix, opts)?);
+        let sys = layout::system_ks(0);
+        let (catalog, state) = load_state(sys, &store)?;
         // Each flushed memtable ends with the write that recorded its tag.
         let t = store.durable_tag();
         if t != state.applied {
@@ -73,11 +83,58 @@ impl Db {
         }
         Ok(Db {
             store,
+            shared: false,
+            sys,
             pinned: Mutex::new(None),
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             catalog: RwLock::new(Arc::new(catalog)),
             writer: Mutex::new(state),
         })
+    }
+
+    /// Open range `range` of an engine that other ranges share (R-STOR-5).
+    /// Its state is what the engine holds durably for it: the caller
+    /// replays the range's log from [`Db::applied_index`]. Freezing the
+    /// shared memtable is the caller's: it must never make a range's state
+    /// durable ahead of that range's log ([`Db::limit_freezes_to`]
+    /// explains why), so this database never freezes it.
+    pub fn open_range(store: Arc<Lsm>, range: u32) -> Result<Db> {
+        if range >= layout::MAX_RANGES {
+            return Err(Error::LimitExceeded("ranges"));
+        }
+        let sys = layout::system_ks(range);
+        let (catalog, state) = load_state(sys, &store)?;
+        Ok(Db {
+            store,
+            shared: true,
+            sys,
+            pinned: Mutex::new(None),
+            freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
+            catalog: RwLock::new(Arc::new(catalog)),
+            writer: Mutex::new(state),
+        })
+    }
+
+    /// This range's keys in the engine: `[lo, hi)`, or to the end.
+    fn span(&self) -> (Vec<u8>, Option<Vec<u8>>) {
+        layout::range_span(layout::range_of(self.sys))
+    }
+
+    /// Scan this range's keys in `view` after `after`, in order.
+    fn scan_span(
+        &self,
+        view: &ReadView,
+        after: Option<&[u8]>,
+        f: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let (lo, hi) = self.span();
+        // `after` may come from a peer: never below the range.
+        let lo = match after {
+            Some(a) if a >= lo.as_slice() => Bound::Excluded(a),
+            _ => Bound::Included(lo.as_slice()),
+        };
+        let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        view.scan(lo, hi, false, f)
     }
 
     /// Pin the state as of the last applied index for a snapshot that
@@ -94,7 +151,7 @@ impl Db {
             return Ok(*index);
         }
         let view = self.store.read();
-        let index = view_applied(&view)?;
+        let index = view_applied(self.sys, &view)?;
         *pinned = Some((index, view));
         Ok(index)
     }
@@ -132,8 +189,7 @@ impl Db {
         let mut data = Vec::new();
         let mut last: Option<Vec<u8>> = None;
         let mut done = true;
-        let lo = after.map_or(Bound::Unbounded, Bound::Excluded);
-        view.scan(lo, Bound::Unbounded, false, |k, v| {
+        self.scan_span(&view, after, |k, v| {
             if !data.is_empty() && data.len() >= max_bytes {
                 done = false;
                 return Ok(false);
@@ -153,21 +209,55 @@ impl Db {
         // sender's own values.
         let mut overrides = vec![
             (
-                layout::meta_key(APPLIED_INDEX),
+                layout::meta_key(self.sys, APPLIED_INDEX),
                 index.to_be_bytes().to_vec(),
             ),
             (
-                layout::meta_key(SNAPSHOT),
+                layout::meta_key(self.sys, SNAPSHOT),
                 [index.to_be_bytes(), term.to_be_bytes()].concat(),
             ),
         ];
         overrides.sort();
         SnapshotStage {
             index,
-            sink: self.store.run_sink(),
+            // A shared engine keeps the other ranges' keys: the snapshot
+            // replaces only this range's, deleting those it no longer has.
+            sink: if self.shared {
+                self.store.range_sink()
+            } else {
+                self.store.run_sink()
+            },
+            old: self.shared.then(|| self.store.read()),
+            begun: self.shared.then(|| self.write_mark()),
             overrides,
             bytes: 0,
             done: false,
+        }
+    }
+
+    /// Add a snapshot entry to the stage's sink. With a shared engine, it
+    /// first deletes this range's old keys between the previous entry and
+    /// `key`, or up to the end of the range if `key` is `None`.
+    fn stage_put(&self, stage: &mut SnapshotStage, key: Option<&[u8]>, v: &[u8]) -> Result<()> {
+        if let Some(old) = &stage.old {
+            let (lo, hi) = self.span();
+            let from = stage.sink.last().map(<[u8]>::to_vec);
+            let lo = from
+                .as_deref()
+                .map_or(Bound::Included(lo.as_slice()), Bound::Excluded);
+            let hi = match key {
+                Some(k) => Bound::Excluded(k),
+                None => hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            };
+            let sink = &mut stage.sink;
+            old.scan(lo, hi, false, |ok, _| {
+                self.store.sink_delete(sink, ok)?;
+                Ok(true)
+            })?;
+        }
+        match key {
+            Some(k) => self.store.sink_put(&mut stage.sink, k, v),
+            None => Ok(()),
         }
     }
 
@@ -185,52 +275,98 @@ impl Db {
             return Err(Error::InvalidArgument("the snapshot is complete".into()));
         }
         let mut prev: Option<&[u8]> = stage.after();
+        let (lo, hi) = self.span();
         for_each_pair(data, |k, _| {
             if prev.is_some_and(|p| p >= k) {
                 return Err(Error::Corruption("snapshot entries out of order".into()));
+            }
+            if k < lo.as_slice() || hi.as_ref().is_some_and(|h| k >= h.as_slice()) {
+                return Err(Error::Corruption("snapshot entry outside the range".into()));
             }
             prev = Some(k);
             Ok(())
         })?;
         // Once checked, a write failure leaves the stage unusable: the
         // caller drops it and starts over.
-        let sink = &mut stage.sink;
-        let overrides = &mut stage.overrides;
         for_each_pair(data, |k, v| {
-            while overrides.first().is_some_and(|(ok, _)| ok.as_slice() < k) {
-                let (ok, ov) = overrides.remove(0);
-                self.store.sink_put(sink, &ok, &ov)?;
+            while stage
+                .overrides
+                .first()
+                .is_some_and(|(ok, _)| ok.as_slice() < k)
+            {
+                let (ok, ov) = stage.overrides.remove(0);
+                self.stage_put(stage, Some(&ok), &ov)?;
             }
-            if overrides.first().is_some_and(|(ok, _)| ok.as_slice() == k) {
-                let (ok, ov) = overrides.remove(0);
-                self.store.sink_put(sink, &ok, &ov)
+            if stage
+                .overrides
+                .first()
+                .is_some_and(|(ok, _)| ok.as_slice() == k)
+            {
+                let (ok, ov) = stage.overrides.remove(0);
+                self.stage_put(stage, Some(&ok), &ov)
             } else {
-                self.store.sink_put(sink, k, v)
+                self.stage_put(stage, Some(k), v)
             }
         })?;
         if last {
-            for (ok, ov) in std::mem::take(overrides) {
-                self.store.sink_put(sink, &ok, &ov)?;
+            for (ok, ov) in std::mem::take(&mut stage.overrides) {
+                self.stage_put(stage, Some(&ok), &ov)?;
             }
+            self.stage_put(stage, None, &[])?;
         }
         stage.bytes += data.len() as u64;
         stage.done = last;
         Ok(())
     }
 
-    /// Replace the whole database with a fully received snapshot, durably.
-    pub fn install_snapshot_stage(&self, stage: SnapshotStage) -> Result<()> {
+    /// What changes whenever this range writes: its applied index, last
+    /// version, session clock and catalog.
+    fn write_mark(&self) -> (u64, u64, u64, u64) {
+        let w = self.lock_writer();
+        self.mark_of(&w)
+    }
+
+    fn mark_of(&self, w: &WriterState) -> (u64, u64, u64, u64) {
+        (
+            w.applied,
+            w.last_version,
+            w.sessions.clock,
+            w.catalog_changes,
+        )
+    }
+
+    /// Replace the database with a fully received snapshot, durably. With
+    /// a shared engine only this range's keys are replaced, and only if the
+    /// range wrote nothing since the stage began (the deletions of its old
+    /// keys were worked out from its state then): otherwise this fails. If
+    /// a memtable still holds keys of the range, nothing is installed and
+    /// the stage comes back: flush the engine, then try again.
+    pub fn install_snapshot_stage(&self, stage: SnapshotStage) -> Result<Option<SnapshotStage>> {
         if !stage.done {
             return Err(Error::InvalidArgument("the snapshot is incomplete".into()));
         }
         let index = stage.index;
         let mut w = self.lock_writer();
-        self.store.install_sink(index, stage.sink)?;
-        let (catalog, state) = load_state(&self.store)?;
+        if self.shared {
+            if stage.begun != Some(self.mark_of(&w)) {
+                return Err(Error::InvalidArgument(
+                    "the range wrote while its snapshot arrived".into(),
+                ));
+            }
+            let (lo, hi) = self.span();
+            // Holding the writer lock: nothing writes in the span meanwhile.
+            if self.store.span_in_memtables(&lo, hi.as_deref()) {
+                return Ok(Some(stage));
+            }
+            self.store.install_range(&lo, hi.as_deref(), stage.sink)?;
+        } else {
+            self.store.install_sink(index, stage.sink)?;
+        }
+        let (catalog, state) = load_state(self.sys, &self.store)?;
         assert_eq!(state.applied, index, "snapshot install records its index");
         *self.catalog.write().expect("catalog lock poisoned") = Arc::new(catalog);
         *w = state;
-        Ok(())
+        Ok(None)
     }
 
     /// The whole database as of the last applied index, in one piece: the
@@ -238,9 +374,9 @@ impl Db {
     /// chunks.
     pub fn export_snapshot(&self) -> Result<(u64, Vec<u8>)> {
         let view = self.store.read();
-        let applied = view_applied(&view)?;
+        let applied = view_applied(self.sys, &view)?;
         let mut out = vec![SNAPSHOT_FORMAT];
-        view.scan(Bound::Unbounded, Bound::Unbounded, false, |k, v| {
+        self.scan_span(&view, None, |k, v| {
             push_pair(&mut out, k, v);
             Ok(true)
         })?;
@@ -255,13 +391,18 @@ impl Db {
         }
         let mut stage = self.begin_snapshot_stage(index, term);
         self.append_snapshot_chunk(&mut stage, &data[1..], true)?;
-        self.install_snapshot_stage(stage)
+        match self.install_snapshot_stage(stage)? {
+            None => Ok(()),
+            Some(_) => Err(Error::InvalidArgument(
+                "a memtable holds keys of the range; flush it first".into(),
+            )),
+        }
     }
 
     /// The (index, term) of the last snapshot imported, if any.
     pub fn last_snapshot(&self) -> Result<Option<(u64, u64)>> {
         let view = self.store.read();
-        Ok(match view.get(&layout::meta_key(SNAPSHOT))? {
+        Ok(match view.get(&layout::meta_key(self.sys, SNAPSHOT))? {
             Some(b) if b.len() == 16 => Some((
                 u64::from_be_bytes(b[..8].try_into().expect("8 bytes")),
                 u64::from_be_bytes(b[8..].try_into().expect("8 bytes")),
@@ -291,6 +432,11 @@ pub struct SnapshotChunk {
 pub struct SnapshotStage {
     index: u64,
     sink: crate::lsm::RunSink,
+    /// With a shared engine, this range's state when the stage began: its
+    /// keys that the snapshot lacks are deleted.
+    old: Option<ReadView>,
+    /// With a shared engine, the range's write mark when the stage began.
+    begun: Option<(u64, u64, u64, u64)>,
     /// Meta entries the installed state takes from the snapshot's own index
     /// and term, in key order, not yet written.
     overrides: Vec<(Vec<u8>, Vec<u8>)>,
@@ -305,7 +451,8 @@ impl SnapshotStage {
     }
 
     /// The last key received: the next chunk starts after it. (An override
-    /// written in its place has the same key.)
+    /// written in its place has the same key; deletions of old keys are
+    /// only ever written before a received key, until the last chunk.)
     pub fn after(&self) -> Option<&[u8]> {
         self.sink.last()
     }
@@ -351,8 +498,8 @@ fn for_each_pair<'a>(
 }
 
 /// The applied index a read view holds.
-fn view_applied(view: &ReadView) -> Result<u64> {
-    Ok(match view.get(&layout::meta_key(APPLIED_INDEX))? {
+fn view_applied(sys: u32, view: &ReadView) -> Result<u64> {
+    Ok(match view.get(&layout::meta_key(sys, APPLIED_INDEX))? {
         Some(b) => u64::from_be_bytes(
             b.try_into()
                 .map_err(|_| Error::Corruption("bad applied_index".into()))?,
@@ -361,11 +508,11 @@ fn view_applied(view: &ReadView) -> Result<u64> {
     })
 }
 
-fn load_state(store: &Lsm) -> Result<(Catalog, WriterState)> {
+fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
     {
         let view = store.read();
         let mut catalog = Catalog::default();
-        let p = layout::prefix(layout::SYSTEM_KS, layout::CATALOG_INDEX);
+        let p = layout::prefix(sys, layout::CATALOG_INDEX);
         let mut end = p.clone();
         end.push(0xFF);
         view.scan(Bound::Included(&p), Bound::Excluded(&end), false, |_, v| {
@@ -374,7 +521,7 @@ fn load_state(store: &Lsm) -> Result<(Catalog, WriterState)> {
             Ok(true)
         })?;
         let meta_u64 = |name: &str| -> Result<u64> {
-            match view.get(&layout::meta_key(name))? {
+            match view.get(&layout::meta_key(sys, name))? {
                 Some(b) => Ok(u64::from_be_bytes(
                     b.try_into()
                         .map_err(|_| Error::Corruption(format!("bad {name}")))?,
@@ -384,7 +531,7 @@ fn load_state(store: &Lsm) -> Result<(Catalog, WriterState)> {
         };
         let mut sessions = Sessions::default();
         sessions.clock = meta_u64(SESSION_CLOCK)?;
-        let p = layout::prefix(layout::SYSTEM_KS, layout::SESSION_INDEX);
+        let p = layout::prefix(sys, layout::SESSION_INDEX);
         let mut end = p.clone();
         end.push(0xFF);
         view.scan(Bound::Included(&p), Bound::Excluded(&end), false, |k, v| {
@@ -396,6 +543,7 @@ fn load_state(store: &Lsm) -> Result<(Catalog, WriterState)> {
             Ok(true)
         })?;
         let state = WriterState {
+            catalog_changes: 0,
             sessions,
             last_version: meta_u64(LAST_VERSION)?,
             applied: meta_u64(APPLIED_INDEX)?,
@@ -421,6 +569,11 @@ impl Db {
     /// the newest applied index that is already durable: a crash never
     /// loses state up to it.
     pub fn checkpoint(&self) -> Result<u64> {
+        if self.shared {
+            return Err(Error::InvalidArgument(
+                "a shared engine is checkpointed by its owner".into(),
+            ));
+        }
         let w = self.lock_writer();
         // While an earlier freeze still waits for its flush, another would
         // only add a small memtable: let the flush finish.
@@ -434,7 +587,10 @@ impl Db {
     /// once it is full. Infallible, so a write that succeeded is never
     /// reported as failed.
     fn written(&self, i: u64) {
-        if self.store.active_bytes() >= self.store.memtable_bytes() && i <= self.freeze_limit() {
+        if !self.shared
+            && self.store.active_bytes() >= self.store.memtable_bytes()
+            && i <= self.freeze_limit()
+        {
             self.store.freeze(i);
         }
     }
@@ -512,7 +668,7 @@ impl Db {
             };
         }
         let def = KeyspaceDef {
-            id: cat.next_keyspace_id(),
+            id: cat.next_keyspace_id(self.sys)?,
             name: name.to_string(),
             indexes: indexes
                 .iter()
@@ -526,13 +682,14 @@ impl Db {
         };
         self.store.make_room()?;
         self.store.write(|tx| {
-            tx.insert(&layout::catalog_key(name), &def.encode())?;
-            record_applied(tx, at)
+            tx.insert(&layout::catalog_key(self.sys, name), &def.encode())?;
+            record_applied(self.sys, tx, at)
         })?;
         if let Some(i) = at {
             w.applied = i;
             self.written(i);
         }
+        w.catalog_changes += 1;
         self.publish(cat, def);
         Ok(())
     }
@@ -569,13 +726,14 @@ impl Db {
         });
         self.store.make_room()?;
         self.store.write(|tx| {
-            tx.insert(&layout::catalog_key(keyspace), &def.encode())?;
-            record_applied(tx, at)
+            tx.insert(&layout::catalog_key(self.sys, keyspace), &def.encode())?;
+            record_applied(self.sys, tx, at)
         })?;
         if let Some(i) = at {
             w.applied = i;
             self.written(i);
         }
+        w.catalog_changes += 1;
         self.publish(cat, def);
         Ok(())
     }
@@ -637,17 +795,17 @@ impl Db {
                     clock += 1;
                     touched.push((o.session, clock));
                     w.insert(
-                        &layout::session_key(o.session),
+                        &layout::session_key(self.sys, o.session),
                         &session::encode_header(clock),
                     )?;
-                    match session::admit(true, o, read_slot(w, o)?) {
+                    match session::admit(true, o, read_slot(self.sys, w, o)?) {
                         Admission::Answer(Remembered::Write(r)) => r,
                         Admission::Answer(Remembered::Txn(_)) => Err(reused()),
                         Admission::Refuse(e) => Err(e),
                         Admission::Execute => {
                             let r = apply(w, &cat, op, &mut version);
                             if !r.as_ref().is_err_and(fatal) {
-                                remember(w, o, &Remembered::Write(r.clone()))?;
+                                remember(self.sys, w, o, &Remembered::Write(r.clone()))?;
                             }
                             r
                         }
@@ -662,12 +820,18 @@ impl Db {
                 return Err(e.clone());
             }
             if version != guard.last_version {
-                w.insert(&layout::meta_key(LAST_VERSION), &version.to_be_bytes())?;
+                w.insert(
+                    &layout::meta_key(self.sys, LAST_VERSION),
+                    &version.to_be_bytes(),
+                )?;
             }
             if clock != guard.sessions.clock {
-                w.insert(&layout::meta_key(SESSION_CLOCK), &clock.to_be_bytes())?;
+                w.insert(
+                    &layout::meta_key(self.sys, SESSION_CLOCK),
+                    &clock.to_be_bytes(),
+                )?;
             }
-            record_applied(w, at)?;
+            record_applied(self.sys, w, at)?;
             Ok(results)
         })?;
         guard.last_version = version;
@@ -716,7 +880,7 @@ impl Db {
                 Some(o) if !guard.sessions.contains(o.session) => {
                     Admission::Refuse(Error::SessionExpired)
                 }
-                Some(o) => session::admit(true, o, read_slot(w, o)?),
+                Some(o) => session::admit(true, o, read_slot(self.sys, w, o)?),
             };
             let result = match admission {
                 Admission::Answer(Remembered::Txn(r)) => r,
@@ -732,7 +896,7 @@ impl Db {
                         version = guard.last_version;
                     }
                     if let Some(o) = origin {
-                        remember(w, o, &Remembered::Txn(r.clone()))?;
+                        remember(self.sys, w, o, &Remembered::Txn(r.clone()))?;
                     }
                     r
                 }
@@ -740,15 +904,21 @@ impl Db {
             if let Some(o) = origin.filter(|o| guard.sessions.contains(o.session)) {
                 clock += 1;
                 w.insert(
-                    &layout::session_key(o.session),
+                    &layout::session_key(self.sys, o.session),
                     &session::encode_header(clock),
                 )?;
-                w.insert(&layout::meta_key(SESSION_CLOCK), &clock.to_be_bytes())?;
+                w.insert(
+                    &layout::meta_key(self.sys, SESSION_CLOCK),
+                    &clock.to_be_bytes(),
+                )?;
             }
             if version != guard.last_version {
-                w.insert(&layout::meta_key(LAST_VERSION), &version.to_be_bytes())?;
+                w.insert(
+                    &layout::meta_key(self.sys, LAST_VERSION),
+                    &version.to_be_bytes(),
+                )?;
             }
-            record_applied(w, at)?;
+            record_applied(self.sys, w, at)?;
             Ok(result)
         })?;
         guard.last_version = version;
@@ -780,8 +950,11 @@ impl Db {
         self.store.make_room()?;
         self.store.write(|w| {
             if let Some(old) = evict {
-                w.remove(&layout::session_key(old))?;
-                let (lo, hi) = (layout::reply_key(old, 0), layout::reply_key(old, u16::MAX));
+                w.remove(&layout::session_key(self.sys, old))?;
+                let (lo, hi) = (
+                    layout::reply_key(self.sys, old, 0),
+                    layout::reply_key(self.sys, old, u16::MAX),
+                );
                 let mut slots = Vec::new();
                 w.base()
                     .scan(Bound::Included(&lo), Bound::Included(&hi), false, |k, _| {
@@ -792,9 +965,15 @@ impl Db {
                     w.remove(&k)?;
                 }
             }
-            w.insert(&layout::session_key(id), &session::encode_header(clock))?;
-            w.insert(&layout::meta_key(SESSION_CLOCK), &clock.to_be_bytes())?;
-            record_applied(w, at)
+            w.insert(
+                &layout::session_key(self.sys, id),
+                &session::encode_header(clock),
+            )?;
+            w.insert(
+                &layout::meta_key(self.sys, SESSION_CLOCK),
+                &clock.to_be_bytes(),
+            )?;
+            record_applied(self.sys, w, at)
         })?;
         if let Some(old) = evict {
             guard.sessions.remove(old);
@@ -940,15 +1119,15 @@ fn reused() -> Error {
 }
 
 /// The reply in `o`'s slot, with the sequence number it answered.
-fn read_slot(w: &WriteView, o: Origin) -> Result<Option<(u64, Remembered)>> {
-    w.get(&layout::reply_key(o.session, session::slot(o.seq)))?
+fn read_slot(sys: u32, w: &WriteView, o: Origin) -> Result<Option<(u64, Remembered)>> {
+    w.get(&layout::reply_key(sys, o.session, session::slot(o.seq)))?
         .map(|v| session::decode_reply(&v))
         .transpose()
 }
 
-fn remember(w: &mut WriteView, o: Origin, r: &Remembered) -> Result<()> {
+fn remember(sys: u32, w: &mut WriteView, o: Origin, r: &Remembered) -> Result<()> {
     w.insert(
-        &layout::reply_key(o.session, session::slot(o.seq)),
+        &layout::reply_key(sys, o.session, session::slot(o.seq)),
         &session::encode_reply(o.seq, r),
     )
 }
@@ -1018,9 +1197,9 @@ fn condition_version(w: &WriteView, cat: &Catalog, c: &TxnCondition) -> Result<O
     }
 }
 
-fn record_applied(w: &mut WriteView, at: Option<u64>) -> Result<()> {
+fn record_applied(sys: u32, w: &mut WriteView, at: Option<u64>) -> Result<()> {
     match at {
-        Some(i) => w.insert(&layout::meta_key(APPLIED_INDEX), &i.to_be_bytes()),
+        Some(i) => w.insert(&layout::meta_key(sys, APPLIED_INDEX), &i.to_be_bytes()),
         None => Ok(()),
     }
 }

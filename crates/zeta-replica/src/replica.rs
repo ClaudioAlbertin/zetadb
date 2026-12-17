@@ -901,7 +901,10 @@ impl Replica {
                     "Raft restored a snapshot at {index} (term {term}) that was not fetched"
                 );
                 let stage = stage.expect("checked just above");
-                self.db.install_snapshot_stage(stage).map_err(io_err)?;
+                let back = self.db.install_snapshot_stage(stage).map_err(io_err)?;
+                // Invariant: a replica owns its engine (one range per node
+                // for now), and such an install never waits for a flush.
+                assert!(back.is_none(), "a whole-engine install came back");
                 self.snapshots_installed += 1;
                 self.node.mut_store().apply_snapshot(index, term)?;
                 // The log now durably holds nothing past the snapshot.

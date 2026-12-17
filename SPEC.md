@@ -218,6 +218,8 @@ possible (§4.3).
 | Max encoded key size (primary or index) | 1 KiB *(tbd)* |
 | Max value size | 1 MiB *(tbd)* |
 | Max indexes per keyspace | 32 *(tbd)* |
+| Max keyspaces per range | 65,535 *(tbd)*: each range owns a block of keyspace ids (E-0081) |
+| Max range ids in a cluster | 65,536 *(tbd)*, for the same reason; provisional until splits (E-0081) |
 | Max keys per record (all indexes together) | 64 *(tbd)* |
 | Max conditions plus operations per transaction | 256 *(tbd)* |
 | Max scan page size | 1000 records or 4 MiB, whichever comes first *(tbd)* |
