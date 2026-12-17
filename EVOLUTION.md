@@ -2048,3 +2048,85 @@ checker alone (white-box checks disabled) fails seed 0.
 **Open.** On a real cluster, unknown outcomes stay unknown until clients
 retry with idempotency keys; until then a long faulty run may not decide.
 Recording histories from the benchmark driver is the next step.
+
+## E-0075 · 2026-12-17 · Decision · Idempotent writes through sessions
+
+**Context.** A client that loses its connection after sending a write
+cannot know whether the write ran; R-API-5 made it report the outcome as
+unknown. For ledgers and payments that is not good enough: the client
+must be able to retry, and the write must take effect once. This was
+Q-21, and P6 of the architecture proposals, which the owner approved.
+
+**Decision.** R-API-6: client sessions with remembered replies, the
+scheme of the Raft dissertation (§6.3), bounded:
+- A session is a random 128-bit id, registered once through the log.
+  Every write or transaction in it carries `(session, seq)`.
+- The reply is remembered in slot `seq mod 1024`, written in the same
+  commit as the write's effects. A retry gets the remembered reply,
+  whatever it contains. Comparing the retry with the original would need
+  the original kept, for no benefit: a client that reuses a number for
+  another request is broken either way. The one exception is a retry of
+  another kind (a write numbered like a transaction), which is refused as
+  invalid, since its remembered reply cannot be given as an answer.
+- Slots, not a log of replies: memory per session is fixed, and a client
+  keeps at most 1,024 numbers it may still retry, which a busy pipelined
+  client does not reach.
+- At most 16,384 sessions; registering one more evicts the least
+  recently used, by a clock in the replicated state, so every replica
+  evicts the same one. A request in an unknown session is refused with
+  `SESSION_EXPIRED` and not executed, rather than run without protection:
+  running it could apply a retry twice.
+
+Rejected: a client-chosen idempotency key per request, kept for a time
+window. It needs time in the state machine, and an unbounded number of
+keys in a window, and a retry after the window runs again silently.
+
+**Format and protocol.** The session header and reply slots are two new
+entry kinds in the system keyspace, with the clock in the metadata; they
+travel in snapshots with everything else. `Request.origin`,
+`RegisterSession` and `SESSION_EXPIRED` are new on the wire; the log's
+write ops and transaction commands carry the origin, and registration is
+a new command. Old entries without an origin apply as before.
+
+**Evidence.**
+- The model implements the same rules, and the model-based test drives
+  both through retries, stale retries, repeated numbers in one batch,
+  transactions, eviction, reopen and a move by snapshot. Three mutations
+  (no reply remembered, sessions not reloaded on open, the newest session
+  evicted) each fail it.
+  A fourth (an evicted session's replies kept) fails the eviction test,
+  which re-registers the session after a move by snapshot and retries.
+- The simulator's clients now each have a session and retry a write with
+  an unknown outcome until 2 s have passed: 166,267 retries in the
+  default 16 seeds, 301 requests with two attempts in the agreed log, all
+  linearizable, none undecided, and every replica with the same sessions.
+  With a remembered write executed again instead of answered, the
+  black-box checker alone fails seed 0.
+- End-to-end: the same origin twice over a raw connection, with different
+  values, gets the first answer and keeps the first value; 1,280 writes
+  with `NotExists` all succeed while the leader of three nodes crashes
+  (without retries in the session they fail as unknown); 3,072 writes in
+  flight on one client pass through its window; and a client whose
+  session was evicted registers again by itself.
+
+**Found in review.** The fresh-agent review found the client retrying
+`create_keyspace` after an unknown outcome and then reporting
+`DEADLINE_EXCEEDED`, which promises it never ran; abandoned requests
+holding window slots forever; and `OVERLOADED` after an earlier unknown
+attempt reported as if nothing ran, in the client and in the simulator.
+All fixed: only reads, registrations and writes in a session are retried
+after a send, a slot is released on drop, and `OVERLOADED` is retried once
+an earlier attempt may have run.
+
+**Open.**
+- Remembered replies are state no user can delete: in the worst case
+  16,384 sessions of 1,024 large transaction replies each, gigabytes.
+  Sessions are evicted only when others register. Today any state over
+  256 MiB cannot be sent as a snapshot (T-020); streaming snapshots fix
+  both, and the limits may need to come down (T-025).
+- What remembering costs per write is not yet measured (T-025).
+- The simulator's NotLeader check now uses the noted (index, term) of
+  each attempt, since retries keep their value tags; the tags no longer
+  serve as an independent oracle.
+- Real clusters' histories can now settle unknown outcomes, so the
+  checker can run on them (T-024).

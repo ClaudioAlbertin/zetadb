@@ -84,7 +84,9 @@ stages can split it into ranges without changing formats:
 | Unique index entry | `ks_id · idx_id(u16) · enc(key) · 0x02` | `enc(pk)` |
 | Non-unique index entry | `ks_id · idx_id · enc(key) · 0x02 · enc(pk)` | empty |
 | Catalog | `0u32 · 0u16 · name` | `KeyspaceDef` |
-| Metadata | `0u32 · 1u16 · name` | e.g. `last_version` |
+| Metadata | `0u32 · 1u16 · name` | e.g. `last_version`, `session_clock` |
+| Session (R-API-6) | `0u32 · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
+| Remembered reply | `0u32 · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
 
 The `0x02` separator after a key makes exact lookups never match longer keys
 and sorts a tuple before its extensions. Tuple bounds map to byte bounds in
@@ -160,6 +162,38 @@ records its log index. The server proposes a transaction in its own entry,
 after the writes queued before it, and paces it like a write. Every range
 is one Raft group today, so this is the single-partition case; R-TXN-6
 (cross-range commit) waits for ranges.
+
+### 3.3b Sessions and remembered replies (R-API-6)
+
+A request may carry an origin, `(session, seq)`. Applying it
+(`Db::write_batch_from_at`, `Db::write_txn_from_at`) first admits it
+(`session::admit`): a request in an unknown session is refused with
+`SessionExpired`; one whose slot, `seq mod 1024`, holds the same sequence
+number gets the remembered reply instead of running; one whose slot holds
+a newer number is answered `Unavailable`. Otherwise it runs, and its reply
+is written to the slot in the same engine write as its effects, so a
+crash keeps both or neither. A storage failure is not remembered: it
+stops the replica rather than answering.
+
+Every registration and every request in a known session ticks the
+replicated `session_clock` and stamps the session with it. Registering the
+16,385th session evicts the one with the oldest stamp, header and reply
+slots together. The writer keeps the stamps in memory (`Sessions`, two
+ordered maps) and rebuilds them from the session headers on open, so
+eviction needs no scan of the stamps. A batch of writes ticks the clock
+once per request, and its in-memory stamps change only after the batch
+commits.
+
+The client registers a random session on its first write and gives each
+write a new sequence number. It retries a write with an unknown outcome
+(a dropped connection, a failover) with the same origin until its
+deadline, `Overloaded` included once an earlier attempt may have run. A
+number is released when its request ends, even if the caller drops it, and
+the client never takes one 1,024 or more past the oldest it may still
+retry. On `SessionExpired` it registers a new session, and resends the
+write only if no earlier attempt may have run; otherwise, as at the
+deadline, the outcome is reported unknown. The server refuses an origin on
+anything but a write or transaction.
 
 ### 3.4 Read path
 
@@ -283,7 +317,9 @@ Defined in `crates/zeta-proto/proto/zeta/v1/zeta.proto`. Frames: 16-byte
 header (`u32 length · u64 request id · u16 type · u16 flags`) plus one
 protobuf message. Requests are multiplexed and may complete out of order.
 Bytes fields decode to `bytes::Bytes` (no copy out of the receive buffer); the
-conversion into core types currently copies values once.
+conversion into core types currently copies values once. A write or
+transaction may carry an `Origin` (R-API-6), which the server passes into
+the log entry with the operation.
 
 ## 5. Bounding and overload (R-LAT-2, R-API-3)
 
@@ -308,7 +344,7 @@ conversion into core types currently copies values once.
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
-| Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes), clients writing, reading and sending transactions: agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence, and linearizability of the clients' own history, checked black-box (below); tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
+| Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes), clients writing, reading and sending transactions, each client in its own session and retrying writes with unknown outcomes (R-API-6): agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence, and linearizability of the clients' own history, checked black-box (below); tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost |
 | Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W5 vs Postgres, Redis, SQLite, TiKV and FoundationDB in identical containers |
