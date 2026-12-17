@@ -1,0 +1,1 @@
+{"label":"zeta-3node","target":"zeta","workload":"w7","concurrency":64,"records":200000,"duration_s":20,"ops_per_s":14217,"p50_ms":4.175,"p95_ms":6.947,"p99_ms":12.615,"p999_ms":23.903,"max_ms":69.951,"errors":0}
