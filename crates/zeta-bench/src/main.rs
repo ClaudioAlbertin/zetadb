@@ -34,6 +34,18 @@ use zeta_core::{
 
 const PER_TENANT: u64 = 100;
 const KS: &str = "bench";
+/// Zeta only: how many keyspaces the dataset is spread over (`--keyspaces`),
+/// so that a cluster of several ranges spreads its load (R-PART-5).
+static KEYSPACES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// The keyspace holding tenant `t`: `bench` with one keyspace, otherwise
+/// `bench{t mod keyspaces}`, so a tenant's scan stays in one keyspace.
+fn ks(tenant: u64) -> String {
+    match KEYSPACES.get().copied().unwrap_or(1) {
+        1 => KS.to_string(),
+        n => format!("{KS}{}", tenant % n),
+    }
+}
 /// W7: account id → balance in counter `BALANCE` (R-API-7), with an empty
 /// value; transfer id → debit account, credit account and amount.
 const ACCOUNTS: &str = "accounts";
@@ -59,6 +71,7 @@ struct Opts {
     warmup: Duration,
     concurrency: usize,
     connections: usize,
+    keyspaces: u64,
     records: u64,
     value_size: usize,
     load: bool,
@@ -87,6 +100,7 @@ fn parse() -> Opts {
         warmup: Duration::from_secs(5),
         concurrency: 64,
         connections: 8,
+        keyspaces: 1,
         records: 100_000,
         value_size: 1024,
         load: true,
@@ -115,6 +129,7 @@ fn parse() -> Opts {
             "--concurrency" => o.concurrency = v().parse().expect("--concurrency"),
             "--connections" => o.connections = v().parse().expect("--connections"),
             "--records" => o.records = v().parse().expect("--records"),
+            "--keyspaces" => o.keyspaces = v().parse().expect("--keyspaces"),
             "--value-size" => o.value_size = v().parse().expect("--value-size"),
             "--no-load" => o.load = false,
             "--out" => o.out = Some(v()),
@@ -483,12 +498,12 @@ impl Driver {
         match self {
             Driver::Zeta(c) => match *op {
                 Op::Read(id) => c
-                    .get(KS, &tuple![id])
+                    .get(&ks(id / PER_TENANT), &tuple![id])
                     .await
                     .map(|r| assert!(r.is_some(), "missing {id}")),
                 Op::Insert(id) => c
                     .write(&WriteOp::Put {
-                        keyspace: KS.into(),
+                        keyspace: ks(id / PER_TENANT),
                         pk: tuple![id],
                         value,
                         keys: Some(vec![
@@ -499,9 +514,17 @@ impl Driver {
                     })
                     .await
                     .map(|_| ()),
-                Op::Update(id) => c.put(KS, tuple![id], value).await.map(|_| ()),
+                Op::Update(id) => c
+                    .put(&ks(id / PER_TENANT), tuple![id], value)
+                    .await
+                    .map(|_| ()),
                 Op::Scan(t) => c
-                    .scan(&ScanRequest::prefix(KS, Some("by_tenant"), tuple![t], 100))
+                    .scan(&ScanRequest::prefix(
+                        ks(t),
+                        Some("by_tenant"),
+                        tuple![t],
+                        100,
+                    ))
                     .await
                     .map(|_| ()),
                 Op::Transfer {
@@ -830,15 +853,17 @@ async fn drivers(o: &Opts) -> Vec<Driver> {
 async fn setup(o: &Opts) {
     if o.target == "zeta" {
         let c = Client::connect_cluster(&o.addrs).await.expect("connect");
-        c.create_keyspace(
-            KS,
-            &[
-                IndexDef::new("by_tenant", false),
-                IndexDef::new("by_ext", true),
-            ],
-        )
-        .await
-        .expect("create keyspace");
+        for t in 0..o.keyspaces {
+            c.create_keyspace(
+                &ks(t),
+                &[
+                    IndexDef::new("by_tenant", false),
+                    IndexDef::new("by_ext", true),
+                ],
+            )
+            .await
+            .expect("create keyspace");
+        }
         c.create_keyspace(ACCOUNTS, &[])
             .await
             .expect("create keyspace");
@@ -1149,6 +1174,12 @@ async fn run_workload(o: &Opts, w: &str, drivers: &Arc<Vec<Driver>>, next_id: &A
 
 fn main() {
     let o = parse();
+    assert!(o.keyspaces >= 1, "--keyspaces is at least 1");
+    assert!(
+        o.keyspaces == 1 || o.target == "zeta",
+        "--keyspaces applies to zeta only"
+    );
+    KEYSPACES.set(o.keyspaces).expect("set once");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

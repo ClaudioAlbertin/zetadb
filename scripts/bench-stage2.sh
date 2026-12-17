@@ -34,10 +34,15 @@
 # replicas' fsyncs contend with each other in a way they would not on
 # separate machines, and the network between them has almost no latency.
 #
+# `zeta3r` (run only when named) is 3 Zeta nodes with the data spread over
+# 12 keyspaces, run twice: as one range, then as RANGES ranges (default 6),
+# whose leaders spread over the nodes (R-PART-5). Only the range count
+# differs. W7 is left out: its keyspaces may lie in different ranges.
+#
 # Usage: scripts/bench-stage2.sh [duration_s] [records] [concurrency] [targets]
 #   targets: comma-separated subset of zeta1,zeta3,postgres,pgsync,redis,redis3,
-#            sqlite,tikv,fdb (default), and tigerbeetle (only on request:
-#            deferred, see ROADMAP)
+#            sqlite,tikv,fdb (default), and zeta3r and tigerbeetle (only on
+#            request; tigerbeetle is deferred, see ROADMAP)
 # WORKLOADS (default w1,w2,w3,w4,w5,w7) picks the workloads; W7, the
 # ledger transfer, and W7z, the same with hot accounts, run only on Zeta
 # and Postgres and are left out for the rest.
@@ -113,6 +118,17 @@ if [[ ",$TARGETS," == *",zeta3,"* ]]; then
   start_zeta 3
   run_bench zeta zeta-3node --addr zeta-n1:7400,zeta-n2:7400,zeta-n3:7400
   stop_zeta
+fi
+
+if [[ ",$TARGETS," == *",zeta3r,"* ]]; then
+  ranged=$(echo "$WORKLOADS" | tr ',' '\n' | grep -v '^w7z*$' | paste -sd, - || true)
+  for r in 1 "${RANGES:-6}"; do
+    echo "== Zeta, 3 nodes, 12 keyspaces, $r range(s)"
+    start_zeta 3 --ranges "$r"
+    WORKLOADS=$ranged run_bench zeta "zeta-3node-${r}ranges" \
+      --addr zeta-n1:7400,zeta-n2:7400,zeta-n3:7400 --keyspaces 12
+    stop_zeta
+  done
 fi
 
 if [[ ",$TARGETS," == *",postgres,"* ]]; then
