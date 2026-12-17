@@ -2518,3 +2518,62 @@ layout throughout.
 - The install holds the engine's write lock while it waits for flushes
   and compactions in progress, stalling every range's writes.
 
+## E-0082 · 2026-12-17 · Decision · Several Raft groups on a node
+
+**Context.** Step M2's second half: run several ranges, each its own
+Raft group, on one node over the shared log (E-0078) and the shared
+engine (E-0081).
+
+**Decision.** A `Store` in `zeta-replica` opens the engine and the log
+once and one `Replica` per range: range `r` is log group `r + 1`, so
+range 0 is group 1, the only group before. The replica itself changes
+little:
+- **The freeze rule** (proposal §2) lives in the store. It freezes the
+  shared memtable only when every range's applied entries are durable in
+  the log, and records each range's applied index with the freeze. A
+  range compacts its log only up to what a completed freeze made durable
+  for it. The store freezes when the memtable is full, when a range's log
+  or applied bytes call for a checkpoint, or when a range waits to
+  install a snapshot. If the memtable is empty, everything is durable
+  already.
+- **Snapshots.** A range stops applying while its snapshot arrives,
+  because the install deletes its old keys as they were when the
+  transfer began (E-0081). Once fetched, the snapshot waits for the
+  store to flush the range's keys out of the memtables, and only then
+  goes to Raft, which hands it back to be installed in the same pass.
+  Entries committed during the pause are applied afterwards from the
+  log, unless the snapshot covers them.
+
+**Evidence.** A new simulation: 3 nodes, each a store of 3 ranges with
+the same keyspace name, under message loss, duplication and delay,
+partitions, and crashes that lose or tear queued log writes. Logs are
+small, so lagging ranges catch up from snapshots of their own span.
+Every key's history, ending with a final read, is checked for
+linearizability, and every range's replicas must converge. 160 seeds:
+248,000 operations, 328 crashes and 109 range snapshot installs.
+
+It found two bugs while being written:
+- The store first recorded the replica's applied count with a freeze.
+  An empty entry, such as a new leader's, advances that count but writes
+  nothing to the range's state. So the log was compacted one entry past
+  what the state recorded, and a restart failed the replica's check
+  that its state lies within its log. The store now records the index
+  the state itself holds.
+- A range whose snapshot fetch was abandoned resumed applying with the
+  next ready's committed entries, which start after the ones skipped
+  while paused. It now leaves those to `apply_committed`, which applies
+  from the log in order.
+
+Two seeded bugs each fail the simulation: a freeze that ignores whether
+the log is durable, and compaction up to the applied index instead of
+the durable one. The single-range simulator passes 64 seeds unchanged.
+
+**Open.**
+- The server still runs one range. Running several needs range ids on
+  the peer wire, routing of client requests to the range that holds the
+  keyspace, and the catalog rule of E-0081.
+- The new simulation has no client sessions, transactions or reads by
+  lease checks of its own; the single-range simulator covers those.
+- T-028 (log retention with quiet ranges) and T-029 (range snapshot
+  memory and work bounds) now matter.
+

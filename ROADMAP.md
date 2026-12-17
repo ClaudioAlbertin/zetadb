@@ -178,8 +178,10 @@ Still to do:
   `research/proposal-multi-raft.md`, steps M1 to M6. M1, one log shared by
   every group on a node, is done (E-0078). M2's storage half is done:
   each range has its own span of keys and state in the shared engine,
-  and a snapshot replaces one range alone (E-0081). Still to do in M2:
-  several groups per node in the replica and server.
+  and a snapshot replaces one range alone (E-0081). Several Raft groups
+  now run on a node over the shared engine and log, under simulation
+  (E-0082). Still to do in M2: the server running them, with request
+  routing by keyspace and range ids on the wire.
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Timestamps.** HLC timestamps and MVCC in storage (R-TXN-7, R-STOR-4).
 - **Transactions.**

@@ -5,7 +5,8 @@ provisionally, under the owner's standing approval for format and
 consensus changes. M1 is done (E-0078). M2's storage half is done
 (E-0081), taking the proposed answers to questions 1, 2 and 3 (option
 b) provisionally, and for question 5 not the proposed range tombstones
-but deletions in the installed run; its replica and server half is not. The questions
+but deletions in the installed run. Several groups run on a node under
+simulation (E-0082); the server does not run them yet. The questions
 in §6 still need the owner.
 
 Zeta today replicates one range: every node holds the whole keyspace in

@@ -200,6 +200,29 @@ remove stale index entries without the client listing them (R-DATA-3).
 durable tag, which is the applied index it records. The log replays
 everything after that.
 
+**Several ranges on a node** (`store.rs`, E-0082; not yet used by the
+server). A `Store` drives one `Replica` per range over one shared engine
+and one shared log, range `r` being log group `r + 1`:
+
+```
+   Store ── replicas: range 0, range 1, range 5, ...  (one Raft group each)
+     │        each: Db::open_range (its span of keys), RaftLog::group
+     ├── engine (one Lsm): freezes only when the store says so
+     └── log (one LogStore): one flush job covers every group's appends
+```
+
+- The store freezes the shared memtable only when every range's applied
+  entries are durable in the log (the freeze rule), and only when the
+  memtable is full, a range's log or applied bytes call for a
+  checkpoint, or a range waits to install a snapshot. With the freeze
+  it records each range's applied index, as its state records it. Once
+  that freeze is flushed, each range may compact its log up to it.
+- A range receiving a snapshot stops applying until it is installed:
+  the install is refused if the range wrote meanwhile (E-0081). Once
+  fetched, the snapshot waits until the store has flushed the range's
+  keys, then goes to Raft. Entries committed during the pause are
+  applied afterwards from the log, unless the snapshot covers them.
+
 ### 3.3a Transactions (R-TXN-1..4, one range)
 
 A transaction is one log entry (`Command::txn`), so it commits in one
@@ -417,6 +440,7 @@ the log entry with the operation.
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
+| Range simulation | `zeta-replica/tests/ranges_sim.rs` | 3 nodes, each a `Store` of 3 ranges with the same keyspace name, under loss, duplication, delay, partitions and crashes with lost and torn log writes; small logs, so lagging ranges install snapshots of their own span: every key's history linearizable, every range's replicas converge (E-0082) |
 | Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes), clients writing, reading and sending transactions, each client in its own session and retrying writes with unknown outcomes (R-API-6): agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence, and linearizability of the clients' own history, checked black-box (below); tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost |
