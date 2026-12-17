@@ -1905,3 +1905,64 @@ The code was reverted; the patch is not kept. The engine benchmark now
 reports runs per level at each stall. Also seen: run-to-run spread is
 large at 5 M keys (one run of the same build overwrote 443 k/s), so
 single runs settle nothing finer than these differences.
+
+## E-0071 · 2026-12-17 · Decision · Pace writes to what storage absorbs
+
+**Context.** At 5 M keys of 1 KiB in 2 GiB, compaction does less work per
+second than the writes demand (E-0069), level 0 grows to the 20-run stall
+and writers stop for seconds. Reordering compaction moved the stall
+instead of ending it.
+
+**Decision** (R-LAT-4, provisional). The engine reports its debt: frozen
+memtables and level-0 runs. A `Pacer` (`lsm/pace.rs`) turns the debt and
+the time into a wait per write, in the style of RocksDB's delayed writes.
+Below the soft limit (8 level-0 runs, or the frozen-memtable limit)
+writes are not paced. Past it, the admitted rate starts at 80% of the
+rate writes arrived at, then every 100 ms falls by 20% while debt grows
+and rises by 25% while it shrinks, never below 1 MiB/s. Only the leader
+paces. It waits before it queues a write, on the request's own task,
+never on the replica thread. A write may wait at most half the time left
+before its deadline, keeping the rest for its commit; otherwise it is
+answered `Overloaded` at once, unexecuted. The engine's hard limits stay
+as a backstop. The pacer takes the time as an argument and is
+deterministic.
+
+The independent review caught three flaws in the first version, fixed
+before commit, each now with a test that fails without its fix:
+- a refused write still reserved its share of the rate, so under
+  sustained overload the reservations ran ahead of the deadline and
+  every write was refused until the debt cleared: on/off, not smooth;
+- with no measured rate (a restart with level-0 runs on disk, or after
+  an idle gap) pacing started at the 1 MiB/s floor; it now starts from
+  the writes it sees;
+- a write admitted just before its deadline had no time to commit and
+  got an unknown outcome instead of `Overloaded`.
+The measurements below predate those fixes, which change only paths the
+engine benchmark does not reach (it has no deadlines and writes without
+pause).
+
+**Evidence** (engine benchmark, Zeta alone, 2 CPUs and 2 GiB):
+
+| | 1 M overwrite | worst | 5 M overwrite | worst | 5 M get |
+|---|---|---|---|---|---|
+| No pacing, run 1 | 190 k | 3.2 s | 146-147 k (earlier) | 11.2-11.7 s | 21-23 k |
+| No pacing, run 2 | 528 k | 35 ms | | | |
+| Soft limit 8, frozen or level 0 | 204 k | 40 ms | 83 k | 178 ms | 50 k |
+| Soft limit 8, level 0 only (2 runs) | 197-237 k | 26-34 ms | 82 k | 102 ms | 37 k |
+| Soft limit 12 | 201 k | 25 ms | 95 k | 1.8 s | 28 k |
+| Soft limit 16 | 238 k | 27 ms | 81 k | 11.1 s | 33 k |
+
+- Without pacing, the same build at 1 M keys either keeps up (528 k/s)
+  or falls behind and stalls for seconds (190 k/s): a coin toss, which
+  the earlier "510-576 k" baseline hid.
+- Pacing at 8 runs gives the slow outcome's throughput without its stall
+  at both sizes, and keeps level 0 small enough to double point reads at
+  5 M. Later soft limits bring the stalls back.
+- Pacing costs write amplification (overwrite 3.1x against 1.6-2.6x):
+  when level 0 may pile up, one large merge into level 1 replaces many
+  small ones. That saving is what the cap gives up.
+
+**Status.** Committed as a floor on predictability, not as the answer,
+and to be walked back if a better approach appears. Throughput has to
+come back from cheaper compaction (TODO T-013) and from lowering what the
+level-0 cap costs. Leaders do not see followers' debt (TODO).

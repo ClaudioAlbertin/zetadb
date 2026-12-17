@@ -33,6 +33,7 @@
 //!   behind.
 
 mod memtable;
+pub mod pace;
 mod run;
 
 use std::collections::BTreeMap;
@@ -434,6 +435,17 @@ impl Lsm {
             }
         }
         Ok(frozen)
+    }
+
+    /// How far behind flushes and compactions are, for write pacing
+    /// (R-LAT-4).
+    pub fn debt(&self) -> pace::Debt {
+        let v = self.version();
+        pace::Debt {
+            frozen: v.frozen.len(),
+            max_frozen: self.opts.max_frozen,
+            l0_runs: v.l0.len(),
+        }
     }
 
     /// The tag of the newest state that survives a crash.

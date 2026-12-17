@@ -474,7 +474,7 @@ Latency targets, measured at the server and excluding the client's network hop:
 | Queries without an index | Impossible: every read goes through the primary key or a declared index. |
 | Autovacuum / GC debt | Old versions are reclaimed by **paced** work tied to the write rate. Debt cannot build up silently. |
 | Checkpoint I/O storms | Flushes and compaction run on a fixed I/O and CPU budget per unit of foreground work. |
-| LSM write stalls | Compaction is paced deterministically, so it can never fall behind far enough to stall (see §5). |
+| LSM write stalls | Writes are slowed smoothly to the rate storage absorbs (R-LAT-4), and compaction is paced deterministically, so it never falls behind far enough to stall (see §5). |
 | Lock waits behind slow clients | Transactions are non-interactive (R-TXN-2). |
 | Lock contention | Partitions use a single writer, and threads are pinned per core with shared-nothing state (§4.3). |
 | GC pauses | Rust; no runtime garbage collection. |
@@ -485,6 +485,17 @@ Latency targets, measured at the server and excluding the client's network hop:
 - **R-LAT-3** Every background activity MUST have an explicit, bounded budget
   and MUST be scheduled on the same deterministic scheduler as foreground work.
   "Run when idle, catch up when behind" is forbidden.
+- **R-LAT-4** [PROPOSED] Writes are not admitted faster than storage
+  absorbs them for long. When the storage engine falls behind (frozen
+  memtables or level-0 runs past a soft limit), the leader slows the
+  writes it admits smoothly: the admitted rate starts below the rate
+  writes were arriving at, falls while the debt grows and rises while it
+  shrinks, rather than letting the debt reach the hard limit where writes
+  stop. A write that cannot be admitted in time to commit before its
+  deadline is rejected at once with `Overloaded`, unexecuted (R-LAT-2,
+  R-API-5), and a rejected write does not delay later ones. The hard
+  limits remain only as a backstop. The pacing is deterministic: it
+  depends only on the debts, times and write sizes it is given (E-0071).
 
 ### 4.3 Execution model [PROPOSED]
 

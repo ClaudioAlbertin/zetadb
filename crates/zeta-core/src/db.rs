@@ -46,6 +46,11 @@ const LAST_VERSION: &str = "last_version";
 const APPLIED_INDEX: &str = "applied_index";
 
 impl Db {
+    /// How far behind the storage engine is, for write pacing (R-LAT-4).
+    pub fn storage_debt(&self) -> crate::lsm::pace::Debt {
+        self.store.debt()
+    }
+
     /// Open the database on files named `prefix-*` in `vfs`. After a crash
     /// it holds the state as of [`Db::applied_index`]: the caller replays
     /// the log from there.

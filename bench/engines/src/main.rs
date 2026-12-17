@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
+use zeta_core::lsm::pace::Pacer;
 use zeta_core::lsm::{Lsm, LsmOptions};
 use zeta_core::rng::SimRng;
 use zeta_server::vfs::DirVfs;
@@ -61,6 +62,10 @@ fn value(rng: &mut SimRng) -> Vec<u8> {
 struct Zeta {
     lsm: Arc<Lsm>,
     tag: std::sync::Mutex<u64>,
+    /// Paces writes to what the engine absorbs, as the server does
+    /// (R-LAT-4).
+    pacer: std::sync::Mutex<Pacer>,
+    epoch: Instant,
     stop: Arc<AtomicBool>,
     bg: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
@@ -91,6 +96,8 @@ impl Zeta {
         Zeta {
             lsm,
             tag: std::sync::Mutex::new(0),
+            pacer: std::sync::Mutex::new(Pacer::new()),
+            epoch: Instant::now(),
             stop,
             bg: std::sync::Mutex::new(bg),
         }
@@ -108,6 +115,14 @@ impl Drop for Zeta {
 
 impl Engine for Zeta {
     fn write_batch(&self, kvs: &[(Vec<u8>, Vec<u8>)]) {
+        let bytes = kvs.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() as u64;
+        let now = self.epoch.elapsed().as_nanos() as u64;
+        let debt = self.lsm.debt();
+        // No deadline here: a write always waits its turn.
+        let wait = self.pacer.lock().unwrap().admit(now, bytes, debt, u64::MAX).unwrap_or(0);
+        if wait > 0 {
+            std::thread::sleep(Duration::from_nanos(wait));
+        }
         let mut tag = self.tag.lock().unwrap();
         *tag += 1;
         let (frozen, levels) = (self.lsm.frozen(), self.lsm.levels());
