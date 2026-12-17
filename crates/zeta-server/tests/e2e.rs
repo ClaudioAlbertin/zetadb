@@ -1138,6 +1138,28 @@ async fn a_range_count_is_recorded_once() {
     );
 }
 
+/// `raw_call`, retried while no node knows the range's leader (an
+/// election under way): a simple client's only duty (R-WIRE-2).
+async fn raw_call_retrying(
+    addr: std::net::SocketAddr,
+    origin: Option<Origin>,
+    op: zeta_proto::pb::request::Op,
+) -> zeta_proto::pb::Response {
+    use zeta_proto::pb;
+    for _ in 0..100 {
+        let r = raw_call(addr, origin, op.clone()).await;
+        match &r.result {
+            Some(pb::response::Result::Error(e))
+                if e.code == pb::ErrorCode::NotLeader as i32 && e.message.is_empty() =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            _ => return r,
+        }
+    }
+    panic!("no leader for 2 s");
+}
+
 /// A client that does not follow leaders is served by any node: each
 /// forwards a request to its range's leader once. One that asks for
 /// redirects gets them.
@@ -1168,7 +1190,7 @@ async fn any_node_forwards_to_the_range_leader() {
             name: ks.clone(),
             indexes: vec![],
         });
-        let r = raw_call(addr(other), None, op).await;
+        let r = raw_call_retrying(addr(other), None, op).await;
         assert!(
             matches!(r.result, Some(pb::response::Result::Ok(_))),
             "{r:?}"
@@ -1185,7 +1207,7 @@ async fn any_node_forwards_to_the_range_leader() {
                 keys: None,
                 cond: None,
             });
-            let r = raw_call(addr(id), None, put).await;
+            let r = raw_call_retrying(addr(id), None, put).await;
             assert!(
                 matches!(r.result, Some(pb::response::Result::Write(_))),
                 "{r:?}"
@@ -1195,7 +1217,7 @@ async fn any_node_forwards_to_the_range_leader() {
                     keyspace: ks.clone(),
                     pk: Some(wire::tuple_to_pb(&tuple![1u64])),
                 });
-                let r = raw_call(addr(reader), None, get).await;
+                let r = raw_call_retrying(addr(reader), None, get).await;
                 let Some(pb::response::Result::Get(g)) = r.result else {
                     panic!("{r:?}");
                 };
@@ -1256,4 +1278,89 @@ async fn a_node_with_another_range_count_is_kept_out() {
     let c = Client::connect(peers[&1].parse().unwrap()).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
     c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
+}
+
+/// Losing a node that leads some ranges and follows others, by a crash and
+/// then by a graceful stop, leaves every range writable, and no
+/// acknowledged write in any range is lost.
+// spec: R-PART-5, R-HA-3, R-HA-4, R-API-5
+#[tokio::test(flavor = "multi_thread")]
+async fn ranges_survive_losing_their_leaders() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        ranges: 4,
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        nodes.insert(id, Server::start(cfg(id)).await.unwrap());
+    }
+    let names = three_keyspaces_in_three_ranges(4);
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let write = |from: u64, to: u64| {
+        let c = c.clone();
+        let names = names.clone();
+        async move {
+            let mut tasks = Vec::new();
+            for ks in names {
+                for i in from..to {
+                    let c = c.clone();
+                    let ks = ks.clone();
+                    tasks.push(tokio::spawn(async move {
+                        c.put(&ks, tuple![i], i.to_be_bytes().to_vec()).await
+                    }));
+                }
+            }
+            for t in tasks {
+                t.await.unwrap().unwrap();
+            }
+        }
+    };
+    write(0, 100).await;
+
+    // Crash the node that leads the most ranges.
+    let leaders = range_leaders(&nodes, 4).await;
+    let busiest = (1..=3u64)
+        .max_by_key(|id| leaders.iter().filter(|l| *l == id).count())
+        .unwrap();
+    nodes.remove(&busiest).unwrap().kill();
+    write(100, 200).await;
+    nodes.insert(busiest, Server::start(cfg(busiest)).await.unwrap());
+    write(200, 300).await;
+    // A node refuses votes for its first election timeout (lease safety),
+    // so a hand-off to a peer right after its restart needs an election.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Stop a node that leads a range gracefully: it hands its ranges off,
+    // and returns early only once it leads none. Waiting out its time
+    // limit (3 s) means a hand-off failed.
+    let leaders = range_leaders(&nodes, 4).await;
+    let leaving = leaders[zeta_core::layout::keyspace_range(&names[0], 4) as usize];
+    let started = std::time::Instant::now();
+    nodes.remove(&leaving).unwrap().stop().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the stop took {:?}: a range was not handed off",
+        started.elapsed()
+    );
+    range_leaders(&nodes, 4).await;
+    write(300, 400).await;
+
+    for ks in &names {
+        for i in 0..400u64 {
+            let r = c.get(ks, &tuple![i]).await.unwrap();
+            assert_eq!(
+                r.map(|r| r.value),
+                Some(i.to_be_bytes().to_vec()),
+                "{ks} record {i}"
+            );
+        }
+    }
 }

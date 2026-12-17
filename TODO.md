@@ -93,12 +93,20 @@ How to use it:
   `research/lsm-research-2015-2026.md`). First measure the real bytes per
   run, and settle how much data a node is meant to hold (the spec does not
   say), since that decides when this matters. Not urgent.
+- T-032 · 2026-12-17 · A graceful stop within one election timeout of a
+  peer's restart leaves its ranges without a leader for an election
+  (about 150 ms in tests): the restarted peer refuses every vote for its
+  first election timeout, so its lease promises hold (replica.rs), and
+  that includes a hand-off candidate's. Granting a vote whose request
+  carries Raft's transfer context looks lease-safe: such a candidate
+  holds a term only the current leader could have sent it, and that
+  leader revoked its lease before sending. It is a consensus change, so
+  it needs a simulation case first. Kubernetes readiness gating may make
+  it rare in practice (R-HA-4).
 - T-031 · 2026-12-17 · Ranges in the server (E-0084; nodes check each
-  other's range count since E-0088). Test a graceful hand-off with several
-  ranges (a refused transfer is not retried), session expiry in one
-  range while another works, and a node leading some ranges while
-  following others under failover. Unit-test the client's per-range
-  state.
+  other's range count since E-0088, and failover and graceful stops
+  with several ranges are tested). Test session expiry in one range
+  while another works, and unit-test the client's per-range state.
 - T-030 · 2026-12-17 · Simulate crashes inside a pass (between a range
   install and its log reset) and uneven load across ranges (E-0082).
   Compactions no longer sync the log (E-0086).

@@ -543,6 +543,9 @@ impl Driver {
             }
             self.flush_batches();
             self.catch_up_clock();
+            if shutdown.is_some() {
+                self.hand_off();
+            }
             self.ready();
             if let Some((ack, until)) = &shutdown
                 && (self.single || !self.leads_any() || Instant::now() >= *until)
@@ -645,21 +648,29 @@ impl Driver {
             // Handled by the ready that follows every input.
             Input::Persisted => self.wake_queued.store(false, Ordering::Release),
             Input::Shutdown(ack) => {
-                if !self.single {
-                    for (_, x) in self.store.replicas_mut() {
-                        // Hand off to the most caught-up live follower; Raft
-                        // completes the transfer once it has everything.
-                        if x.is_leader()
-                            && let Some(to) = x.transfer_target()
-                        {
-                            x.transfer_leader(to);
-                        }
-                    }
-                }
+                self.hand_off();
                 return Some(ack);
             }
         }
         None
+    }
+
+    /// Hand each range this node leads to its most caught-up live
+    /// follower; Raft completes a transfer once the follower has
+    /// everything. Called on every pass while stopping, so a transfer Raft
+    /// dropped (it gives up after an election timeout) is tried again.
+    fn hand_off(&mut self) {
+        if self.single {
+            return;
+        }
+        for (_, x) in self.store.replicas_mut() {
+            if x.is_leader()
+                && !x.transferring()
+                && let Some(to) = x.transfer_target()
+            {
+                x.transfer_leader(to);
+            }
+        }
     }
 
     fn token(&mut self, w: Waiter) -> Token {

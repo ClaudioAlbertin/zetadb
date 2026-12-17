@@ -853,6 +853,12 @@ impl Replica {
         self.fix_election_timeout();
     }
 
+    /// Whether a leadership transfer is in progress. Raft drops one that
+    /// has not completed within an election timeout.
+    pub fn transferring(&self) -> bool {
+        self.node.raft.lead_transferee.is_some()
+    }
+
     /// Hand leadership to `to` (graceful shutdown, R-HA-4).
     pub fn transfer_leader(&mut self, to: u64) {
         self.revoke_lease_for_transfer();
