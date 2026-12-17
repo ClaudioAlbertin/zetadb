@@ -96,6 +96,25 @@ Earlier the same morning Zeta read both balances first and committed on
 their versions, two round trips: 19.9 k transfers/s on one node (p99
 9.5 ms, max 331 ms) and 13.3 k on three (p99 10.8 ms, max 893 ms).
 
+## One range against six (2026-12-17)
+
+Three Zeta nodes, the dataset spread over 12 keyspaces, run as one range
+and as six (`scripts/bench-stage2.sh 20 200000 64 zeta3r`, E-0084). Only
+the range count differs. One run each.
+
+| ops/s | 1 range | 6 ranges |
+|---|---|---|
+| W1 point read | 162 k | **212 k** |
+| W2 insert | 9.0 k | 9.3 k |
+| W3 update | 8.8 k | 8.6 k |
+| W4 index scan | 6.2 k | **12.1 k** |
+| W5 mixed | 26.3 k | 27.9 k |
+
+Reads and scans gain because each node now leads some ranges and serves
+their reads, where one leader served them all. Writes do not gain: the
+nodes share one host disk here, so spreading leaders leaves the total
+fsync work the same. Write scaling needs nodes on their own disks.
+
 ## Storage engine against fjall and RocksDB (2026-12-17)
 
 In process on macOS, 1 M keys with 1 KiB values, same memory budget, no

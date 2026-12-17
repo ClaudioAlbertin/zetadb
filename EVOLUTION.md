@@ -2708,8 +2708,11 @@ and the one-range mode unchanged. It found, now fixed:
 
 
 **Open.**
-- The benchmark of M2 (does write throughput grow with ranges?) is
-  `bench-stage2.sh zeta3r`.
+- M2's benchmark (`bench-stage2.sh zeta3r`, one run, BENCHMARKS.md):
+  with six ranges instead of one, point reads rise from 162 k to 212 k
+  per second and index scans double, but writes stay at about 9 k. The
+  nodes share one host disk, so spreading leaders does not spread fsync
+  work. Whether writes scale needs separate disks.
 - Leaders land where elections put them; nothing balances them
   (R-PART-3, M6).
 - The ledger workload's two keyspaces may lie in different ranges, so
