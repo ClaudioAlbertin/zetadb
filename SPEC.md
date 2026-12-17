@@ -842,3 +842,4 @@ tiers by how long they take. Every check below belongs to exactly one tier.
 | Q-23 | Online upgrades and compatibility of the on-disk and wire formats across versions | §5, §3.4 | Open |
 | Q-24 | Across regions: how standby regions replicate (per range or per node, log shipping or learners), how failover is decided, and when it ships | §6.4 | Open: R-HA-6 sets the targets |
 | Q-25 | Deferred indexes, filled in after the write is acknowledged | §2.1 | Open (idea) |
+| Q-26 | An opt-in durability mode that acknowledges a write held in memory and syncs it in the background; needs R-STOR-3 changed | §5 | Open (wanted by the owner; see ROADMAP) |

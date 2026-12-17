@@ -1828,3 +1828,19 @@ does, so a flush is nearly always in progress: the starving writer then
 sees no frozen memtables left in 4 tries of 5, and the test passed 40
 runs of 40 as it is. Rounds that see fewer only through scheduling stay
 tolerated, three rounds of five must pass.
+
+## E-0068 · 2026-12-17 · Decision · Durability is to become configurable
+
+Affects: R-STOR-3, E-0051, Q-26, ROADMAP.
+
+The owner wants Zeta to be able to run in a mode where a write is
+acknowledged once it is in memory, with the disk write done in the
+background, and wants benchmarks to cover that mode. This reverses part
+of E-0051, which ruled out any such mode; R-STOR-3 still says so and
+changes only once the mode is designed and its loss window stated, as a
+human-gated change. The default stays: acknowledged only once on disk on
+a majority. Recorded as Q-26 and on the roadmap, with the questions to
+settle first: a majority in memory or the leader alone, how far the disk
+may lag, and how the mode is chosen without adding configuration. In the
+relaxed mode, the other databases are benchmarked in their relaxed modes
+too (Postgres `synchronous_commit = off`, Redis `appendfsync everysec`).

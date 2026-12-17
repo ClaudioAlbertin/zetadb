@@ -243,6 +243,26 @@ Still to do:
   pollers. Needs the semantics settled in SPEC §2.1 first; likely built on
   the CDC stream (stage 4).
 
+- **Configurable durability (Q-26).** An opt-in mode in which a write is
+  acknowledged once it is in memory, with the fsync done in the background,
+  for workloads that prefer lower write latency to surviving every power
+  loss. The default stays as R-STOR-3 requires: acknowledged only once on
+  disk on a majority. Before it is built:
+  - R-STOR-3 and E-0051 rule out any such mode today, so the spec must
+    change first (a human-gated change), saying exactly what can be lost:
+    for example, writes from the last few milliseconds if a majority of
+    replicas lose power at once.
+  - Decide whether "in memory" means on a majority of replicas (one node
+    failing loses nothing) or on the leader alone, and how far the disk may
+    lag (a bound in time or bytes).
+  - Decide how it is chosen (per cluster, per keyspace or per request),
+    keeping R-K8S-4's goal of almost no configuration.
+
+  Benchmarks then report both modes. The relaxed mode is compared with the
+  other databases in their own relaxed settings: Postgres with
+  `synchronous_commit = off`, Redis with `appendfsync everysec`, RocksDB
+  without a WAL sync, so the comparison stays fair.
+
 - **Go client.** The owner wants one; it is not started. It follows the Rust
   client's behaviour: multiplexing, deadlines, redirects, and retrying only
   what is safe (R-API-5).
