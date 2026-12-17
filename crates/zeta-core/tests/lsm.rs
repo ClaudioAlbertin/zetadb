@@ -1075,6 +1075,12 @@ fn a_range_install_waiting_for_a_merge_lets_writes_through() {
         tx.send(()).unwrap();
     });
     let wrote = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    // The install still waits for the merge: the write did not merely
+    // come first.
+    assert!(
+        !install.is_finished(),
+        "the install did not wait for the merge"
+    );
     job.finish().unwrap();
     install.join().unwrap().unwrap();
     write.join().unwrap();
