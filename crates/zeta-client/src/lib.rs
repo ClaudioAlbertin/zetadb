@@ -29,6 +29,9 @@ pub use zeta_core::{Component, Condition, IndexKey, ScanItem, tuple};
 
 /// Pause before retrying when no leader is known or a node is unreachable.
 const RETRY_PAUSE: Duration = Duration::from_millis(20);
+/// Longest wait for a connection, so a node that drops packets costs a
+/// retry elsewhere rather than the whole deadline.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
 
@@ -61,7 +64,7 @@ struct Shared {
     /// The client session in each range, once registered.
     sessions: Mutex<HashMap<u32, Session>>,
     /// One registration at a time.
-    registering: tokio::sync::Mutex<()>,
+    registering: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
     /// A sequence number was released.
     seq_freed: Notify,
 }
@@ -300,7 +303,7 @@ impl Client {
                 conns: Mutex::new(HashMap::new()),
                 leaders: Mutex::new(vec![None]),
                 sessions: Mutex::new(HashMap::new()),
-                registering: tokio::sync::Mutex::new(()),
+                registering: Mutex::new(HashMap::new()),
                 seq_freed: Notify::new(),
             }),
             timeout: Duration::from_secs(5),
@@ -331,8 +334,11 @@ impl Client {
                 return Err(e.err);
             }
         };
-        if t.ranges == 0 {
-            return Err(unavailable("a cluster without ranges"));
+        if t.ranges == 0 || t.ranges > zeta_core::layout::MAX_RANGES {
+            return Err(unavailable(format!(
+                "a topology of {} ranges cannot be right",
+                t.ranges
+            )));
         }
         let leaders = (0..t.ranges as usize)
             .map(|r| t.leaders.get(r).filter(|a| !a.is_empty()).cloned())
@@ -382,7 +388,10 @@ impl Client {
             let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
             self.shared.seeds[i % self.shared.seeds.len()].clone()
         });
-        let c = match Conn::open(&addr).await {
+        let opened = tokio::time::timeout(CONNECT_TIMEOUT, Conn::open(&addr))
+            .await
+            .unwrap_or_else(|_| Err(unavailable(format!("connecting to {addr} timed out"))));
+        let c = match opened {
             Ok(c) => c,
             Err(e) => {
                 self.forget_leader(&addr);
@@ -403,12 +412,16 @@ impl Client {
 
     /// Drop a connection that failed, and forget it led anything.
     fn forget(&self, c: &Conn) {
+        self.drop_conn(c);
+        self.forget_leader(&c.addr);
+    }
+
+    /// Close a connection: the next request to its node opens another.
+    fn drop_conn(&self, c: &Conn) {
         let mut conns = self.shared.conns.lock().expect("client lock");
         if conns.get(&c.addr).is_some_and(|x| x.is_same(c)) {
             conns.remove(&c.addr);
         }
-        drop(conns);
-        self.forget_leader(&c.addr);
     }
 
     /// Forget that the node at `addr` leads anything.
@@ -524,7 +537,19 @@ impl Client {
     }
 
     async fn register(&self, range: u32, deadline: Instant) -> Result<(), Error> {
-        let _one = self.shared.registering.lock().await;
+        // One registration at a time per range; a range that elects a
+        // leader holds up no other range's.
+        let one = self
+            .shared
+            .registering
+            .lock()
+            .expect("client lock")
+            .entry(range)
+            .or_default()
+            .clone();
+        let _one = tokio::time::timeout_at(deadline.into(), one.lock())
+            .await
+            .map_err(|_| Error::DeadlineExceeded)?;
         if self
             .shared
             .sessions
@@ -616,9 +641,11 @@ impl Client {
                     if hint.is_none() {
                         // An election or a leadership hand-off is in
                         // progress, or this node is cut off or stopping:
-                        // drop the connection, give it a moment, then ask
-                        // the next seed.
-                        self.forget(&c);
+                        // give it a moment, then ask the next seed. A
+                        // stopping node keeps answering this way, so its
+                        // connection is closed; the other ranges it leads
+                        // keep their hints, and only reconnect.
+                        self.drop_conn(&c);
                         tokio::time::sleep(RETRY_PAUSE).await;
                         let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
                         hint = Some(self.shared.seeds[i % self.shared.seeds.len()].clone());

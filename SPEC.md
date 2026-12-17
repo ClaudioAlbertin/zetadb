@@ -224,7 +224,7 @@ possible (§4.3).
 | Max conditions plus operations per transaction | 256 *(tbd)* |
 | Max scan page size | 1000 records or 4 MiB, whichever comes first *(tbd)* |
 | Max changes per `add` (R-API-7) | 8 *(tbd)* |
-| Max client sessions (R-API-6) | 16,384 *(tbd)* |
+| Max client sessions (R-API-6), per range | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
 
 - **R-DATA-8** Requests over any limit are rejected with an error, never
@@ -309,8 +309,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     it may still retry `s`, so the reply to a request it may still retry
     is never overwritten. A retry whose slot holds a newer request is
     answered `UNAVAILABLE`: its outcome is unknown.
-  - **Per range.** With several ranges, each keeps its own sessions, and a
-    client registers one in each range it writes to (R-PART-5).
+  - **Per range.** With several ranges, each keeps its own sessions, up to
+    the limit, and a client registers one in each range it writes to
+    (R-PART-5).
   - **Eviction.** The number of sessions is bounded (§2.3). Registering
     one more evicts the session used least recently, by a counter in the
     replicated state, so every replica evicts the same one. A request in

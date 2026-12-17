@@ -828,7 +828,7 @@ async fn a_real_cluster_history_is_linearizable() {
 /// The same with four ranges and keyspaces in three of them: each range
 /// elects its own leader, and clients follow each range's leader and keep
 /// a session in each.
-// spec: R-VER-3, R-HA-1, R-API-6, R-PART-3
+// spec: R-VER-3, R-HA-1, R-API-6, R-PART-5
 #[tokio::test(flavor = "multi_thread")]
 async fn a_real_cluster_of_ranges_history_is_linearizable() {
     let names = three_keyspaces_in_three_ranges(4);
@@ -1001,9 +1001,10 @@ async fn real_cluster_history(ranges: u32, keyspaces: &[&str]) {
 
 /// A transaction stays within one range until cross-range transactions
 /// exist (M5), and a node refuses data written with another range count.
-// spec: R-TXN-1
+// spec: R-PART-5, R-TXN-1
 #[tokio::test(flavor = "multi_thread")]
 async fn ranges_bound_transactions_and_are_fixed() {
+    use zeta_proto::{self as wire, pb};
     let names = three_keyspaces_in_three_ranges(4);
     let cfg = Config {
         ranges: 4,
@@ -1038,21 +1039,34 @@ async fn ranges_bound_transactions_and_are_fixed() {
         c.txn(&across).await,
         Err(zeta_core::Error::InvalidArgument(_))
     ));
+    // The server refuses it too, from a client that does not check.
+    let raw = raw_call(
+        server.addr,
+        None,
+        pb::request::Op::Txn(wire::txn_to_pb(&across)),
+    )
+    .await;
+    let Some(pb::response::Result::Error(e)) = raw.result else {
+        panic!("{raw:?}");
+    };
+    assert!(matches!(wire::error_from_pb(e), Error::InvalidArgument(_)));
     for ks in &names {
         let want = (ks == &names[0]).then(|| vec![2u8]);
         let got = c.get(ks, &tuple![1u64]).await.unwrap().map(|r| r.value);
         assert_eq!(got, want, "{ks}");
     }
     server.stop().await;
-    let other = Config {
-        ranges: 2,
-        data: data.clone(),
-        ..single_node_config()
-    };
-    assert!(matches!(
-        Server::start(other).await,
-        Err(zeta_core::Error::InvalidArgument(_))
-    ));
+    for ranges in [1, 2] {
+        let other = Config {
+            ranges,
+            data: data.clone(),
+            ..single_node_config()
+        };
+        assert!(matches!(
+            Server::start(other).await,
+            Err(zeta_core::Error::InvalidArgument(_))
+        ));
+    }
     // The same count reopens the data.
     let again = Server::start(Config {
         ranges: 4,
@@ -1068,5 +1082,49 @@ async fn ranges_bound_transactions_and_are_fixed() {
             .unwrap()
             .map(|r| r.value),
         Some(vec![2u8])
+    );
+}
+
+/// Data from before ranges has one range; a fresh volume, or a first
+/// start that crashed before recording its count, has none yet.
+// spec: R-PART-5, R-STOR-2
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_count_is_recorded_once() {
+    // A one-range node's data, as written before the count was recorded.
+    let old = single_node_config();
+    let server = Server::start(old.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    c.put("k", tuple![1u64], vec![1]).await.unwrap();
+    server.stop().await;
+    std::fs::remove_file(old.data.join("RANGES")).unwrap();
+    let four = |data: &std::path::Path| Config {
+        ranges: 4,
+        data: data.to_path_buf(),
+        ..single_node_config()
+    };
+    assert!(matches!(
+        Server::start(four(&old.data)).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    let again = Server::start(old.clone()).await.unwrap();
+    let c = Client::connect(again.addr).await.unwrap();
+    assert_eq!(
+        c.get("k", &tuple![1u64]).await.unwrap().map(|r| r.value),
+        Some(vec![1])
+    );
+    again.stop().await;
+
+    // A fresh volume's root, after a first start that died mid-write.
+    let fresh = temp_path();
+    std::fs::create_dir_all(fresh.join("lost+found")).unwrap();
+    std::fs::write(fresh.join("RANGES.tmp"), "").unwrap();
+    let server = Server::start(four(&fresh)).await.unwrap();
+    server.stop().await;
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("RANGES"))
+            .unwrap()
+            .trim(),
+        "4"
     );
 }

@@ -218,9 +218,10 @@ struct Ctx {
     /// Each range's leader as this node knows it, so that only the
     /// leader paces.
     leaders: Arc<Vec<AtomicU64>>,
-    /// As each range's leader, the storage debt of the followers a commit
-    /// waits for.
-    quorum_debt: Arc<std::sync::Mutex<Vec<Option<Debt>>>>,
+    /// The storage debt of the followers commits wait for: the worst over
+    /// the ranges this node leads. One value for the node, as there is one
+    /// engine and one pacer.
+    quorum_debt: Arc<std::sync::Mutex<Option<Debt>>>,
     cfg: Config,
 }
 
@@ -334,7 +335,7 @@ impl Server {
         let rt = tokio::runtime::Handle::current();
         let leaders: Arc<Vec<AtomicU64>> =
             Arc::new(ranges.iter().map(|_| AtomicU64::new(0)).collect());
-        let quorum_debt = Arc::new(std::sync::Mutex::new(vec![None; ranges.len()]));
+        let quorum_debt = Arc::new(std::sync::Mutex::new(None));
         let driver = Driver {
             leaders: leaders.clone(),
             quorum_debt: quorum_debt.clone(),
@@ -421,7 +422,7 @@ impl Server {
 /// Owns the node's ranges; runs on its own thread.
 struct Driver {
     leaders: Arc<Vec<AtomicU64>>,
-    quorum_debt: Arc<std::sync::Mutex<Vec<Option<Debt>>>>,
+    quorum_debt: Arc<std::sync::Mutex<Option<Debt>>>,
     /// A wake-up from the log writer is queued.
     wake_queued: Arc<AtomicBool>,
     admission: Arc<Admission>,
@@ -633,9 +634,7 @@ impl Driver {
                 // the current time.
                 self.catch_up_clock();
                 let t = self.token(Waiter::Read(reply));
-                if let Some(x) = self.store.replica_mut(range) {
-                    x.read(t);
-                }
+                self.replica(range).read(t);
             }
             Input::Kill => unreachable!("handled by the loop"),
             // Handled by the ready that follows every input.
@@ -669,9 +668,17 @@ impl Driver {
     /// the range's writes queued before it.
     fn propose(&mut self, range: u32, p: Proposal) {
         self.flush_batch(range);
-        if let Some(x) = self.store.replica_mut(range) {
-            x.propose(p);
-        }
+        self.replica(range).propose(p);
+    }
+
+    /// A range of a client request: `request_range` bounds it by the
+    /// node's range count.
+    fn replica(&mut self, range: u32) -> &mut zeta_replica::Replica {
+        // Invariant: every request's range is below the count, and the
+        // store opened them all.
+        self.store
+            .replica_mut(range)
+            .expect("requests name ranges the store holds")
     }
 
     fn flush_batch(&mut self, range: u32) {
@@ -679,9 +686,7 @@ impl Driver {
         if !batch.is_empty() {
             *bytes = 0;
             let p = Proposal::Write(std::mem::take(batch));
-            if let Some(x) = self.store.replica_mut(range) {
-                x.propose(p);
-            }
+            self.replica(range).propose(p);
         }
     }
 
@@ -707,8 +712,7 @@ impl Driver {
             quorum_debt,
             ..
         } = self;
-        // Invariant: no code panics while holding this lock.
-        let mut debts = quorum_debt.lock().expect("debt lock poisoned");
+        let mut debt: Option<Debt> = None;
         for (range, x) in store.replicas_mut() {
             let mut send = |msgs: Vec<RaftMessage>| {
                 for m in msgs {
@@ -724,7 +728,11 @@ impl Driver {
                 std::process::abort();
             }
             leaders[range as usize].store(x.leader_id(), Ordering::Relaxed);
-            debts[range as usize] = x.quorum_debt();
+            if let Some(q) = x.quorum_debt()
+                && debt.is_none_or(|d| q.pressure() > d.pressure())
+            {
+                debt = Some(q);
+            }
             let hint = addrs.get(&x.leader_id()).cloned();
             let fix = |e: Error| match e {
                 Error::NotLeader { leader: None } => Error::NotLeader {
@@ -754,7 +762,8 @@ impl Driver {
                 }
             }
         }
-        drop(debts);
+        // Invariant: no code panics while holding this lock.
+        *quorum_debt.lock().expect("debt lock poisoned") = debt;
         if let Err(e) = store.maintain() {
             // Invariant: as above, a failed log or engine is fatal.
             eprintln!("fatal storage error: {e}");
@@ -773,7 +782,16 @@ fn check_ranges(cfg: &Config) -> Result<(), Error> {
             Error::Corruption(format!("{} does not hold a range count", path.display()))
         })?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let old = std::fs::read_dir(&cfg.data).is_ok_and(|mut d| d.next().is_some());
+            // Data from before ranges, if any log segment or engine file
+            // is there. Anything else (`lost+found` on a fresh volume, a
+            // `RANGES.tmp` from a crash during the first start) is not.
+            let old = std::fs::read_dir(&cfg.data).is_ok_and(|d| {
+                d.flatten().any(|e| {
+                    let n = e.file_name();
+                    let n = n.to_string_lossy();
+                    n.starts_with("raft-") || n.starts_with("state-")
+                })
+            });
             old.then_some(1)
         }
         Err(e) => return Err(unavailable(e)),
@@ -910,7 +928,13 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
                 break;
             };
             if range >= ctx.cfg.ranges {
-                // A node configured with other ranges: a protocol violation.
+                // A peer started with another range count: a configuration
+                // error, which no retry repairs.
+                eprintln!(
+                    "a peer sent a message for range {range}, but this node has {} ranges: \
+                     every node of a cluster needs the same --ranges",
+                    ctx.cfg.ranges
+                );
                 break;
             }
             let input = if h.msg_type == MSG_RAFT {
@@ -966,10 +990,10 @@ async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<
     }
     // A commit waits for a quorum, so writes go no faster than the slower
     // of this node's storage and the quorum's (T-022). The ranges share
-    // the node's engine, and so one pacer.
+    // the node's engine, and so one pacer, fed one debt for the node.
     let mut debt = ctx.dbs[range as usize].storage_debt();
     // Invariant: no code panics while holding this lock.
-    if let Some(q) = ctx.quorum_debt.lock().expect("debt lock poisoned")[range as usize]
+    if let Some(q) = *ctx.quorum_debt.lock().expect("debt lock poisoned")
         && q.pressure() > debt.pressure()
     {
         debt = q;

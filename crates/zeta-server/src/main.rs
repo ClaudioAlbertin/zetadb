@@ -1,7 +1,10 @@
 //! `zeta-server --listen ADDR --data DIR [--id N --peers 1=HOST:PORT,2=...]`
 //!
-//! Without `--peers` the node is a single-node group. SIGTERM or SIGINT
-//! stops it gracefully, handing leadership to a peer first (R-HA-4).
+//! Without `--peers` the node is a single-node group. With `--ranges` the
+//! cluster is created with that many ranges (default 1); every node must
+//! be given the same count, and it cannot change afterwards (R-PART-5).
+//! SIGTERM or SIGINT stops it gracefully, handing leadership to a peer
+//! first (R-HA-4).
 
 use zeta_server::{Config, Server};
 
@@ -33,6 +36,7 @@ fn main() {
                     .unwrap_or_else(|_| usage("bad --cache-mb"))
                     << 20
             }
+            "--ranges" => cfg.ranges = val().parse().unwrap_or_else(|_| usage("bad --ranges")),
             "--max-batch" => {
                 cfg.max_batch = val().parse().unwrap_or_else(|_| usage("bad --max-batch"))
             }
@@ -66,7 +70,7 @@ fn main() {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--id N --peers 1=HOST:PORT,...] [--cache-mb N] [--max-batch N]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--id N --peers 1=HOST:PORT,...] [--ranges N] [--cache-mb N] [--max-batch N]"
     );
     std::process::exit(2)
 }
