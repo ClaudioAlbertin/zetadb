@@ -826,7 +826,12 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
     if origin.is_some()
         && !matches!(
             op,
-            Op::Put(_) | Op::AddKeys(_) | Op::RemoveKeys(_) | Op::Delete(_) | Op::Txn(_)
+            Op::Put(_)
+                | Op::AddKeys(_)
+                | Op::RemoveKeys(_)
+                | Op::Delete(_)
+                | Op::Add(_)
+                | Op::Txn(_)
         )
     {
         return Err(Error::InvalidArgument(

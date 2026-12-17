@@ -81,6 +81,23 @@ message PutRequest {
   Condition cond = 6;
 }
 
+// Add to an existing record's counters, within bounds (SPEC R-API-7).
+message AddRequest {
+  string keyspace = 1;
+  Tuple pk = 2;
+  repeated CounterChange changes = 3;
+  Condition cond = 4;
+}
+
+// `delta` added to counter `counter` (0 to 7); the result must lie in
+// [min, max], a missing bound being the end of the 64-bit range.
+message CounterChange {
+  uint32 counter = 1;
+  sint64 delta = 2;
+  optional sint64 min = 3;
+  optional sint64 max = 4;
+}
+
 message AddKeysRequest {
   string keyspace = 1;
   Tuple pk = 2;
@@ -129,6 +146,7 @@ message TxnOp {
     AddKeysRequest add_keys = 2;
     RemoveKeysRequest remove_keys = 3;
     DeleteRequest delete = 4;
+    AddRequest add = 5;
   }
 }
 
@@ -171,6 +189,7 @@ message Request {
     ScanRequest scan = 18;
     TxnRequest txn = 19;
     RegisterSessionRequest register_session = 20;
+    AddRequest add = 21;
   }
 }
 
@@ -190,12 +209,16 @@ message Record {
   bytes value = 2;
   uint64 version = 3;
   repeated IndexKey keys = 4;
+  // The eight counters, or none when all are zero.
+  repeated sint64 counters = 5;
 }
 
 message WriteResult {
   uint64 version = 1;  // the new version; 0 for deletes
   bool deleted = 2;    // true for deletes
   bool existed = 3;    // deletes only: whether a record existed
+  bool added = 4;      // true for adds
+  repeated sint64 counters = 5; // adds only: all eight counters after it
 }
 
 // Which part of a transaction failed: a condition or an operation, by its
@@ -251,6 +274,7 @@ enum ErrorCode {
   // The request's session is unknown or was evicted; it was not executed.
   // Register a new session (R-API-6).
   SESSION_EXPIRED = 15;
+  OUT_OF_RANGE = 16;
 }
 
 message Error {
@@ -258,6 +282,10 @@ message Error {
   string message = 2;
   // CONDITION_FAILED only.
   optional uint64 current_version = 3;
+  // OUT_OF_RANGE only: the first change out of its bounds, and the
+  // counter's value before it.
+  optional uint32 change = 4;
+  optional sint64 counter_value = 5;
 }
 
 message Response {

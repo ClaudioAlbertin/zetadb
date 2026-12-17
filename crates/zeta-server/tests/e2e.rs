@@ -615,3 +615,95 @@ async fn a_client_recovers_from_an_evicted_session() {
     c.put("k", tuple![1u64], [1]).await.unwrap();
     assert_eq!(c.get("k", &tuple![1u64]).await.unwrap().unwrap().value, [1]);
 }
+
+/// Balances as counters: a deposit, then transfers as transactions of two
+/// adds with no read and no version condition. The transfer that would
+/// overdraw aborts with the balance it found, and changes nothing.
+// spec: R-API-7, R-DATA-2, R-TXN-8
+#[tokio::test(flavor = "multi_thread")]
+async fn transfers_with_checked_arithmetic() {
+    let (_server, c) = start().await;
+    c.create_keyspace("accounts", &[]).await.unwrap();
+    for pk in [1u64, 2] {
+        c.put("accounts", tuple![pk], b"meta".to_vec())
+            .await
+            .unwrap();
+    }
+    let (_, counters) = c
+        .add("accounts", tuple![1u64], &[CounterChange::new(0, 100)])
+        .await
+        .unwrap();
+    assert_eq!(counters[0], 100);
+    let transfer = |amount: i64| Txn {
+        conditions: vec![],
+        ops: vec![
+            WriteOp::Add {
+                keyspace: "accounts".into(),
+                pk: tuple![1u64],
+                changes: vec![CounterChange::new(0, -amount).min(0)],
+                cond: None,
+            },
+            WriteOp::Add {
+                keyspace: "accounts".into(),
+                pk: tuple![2u64],
+                changes: vec![CounterChange::new(0, amount)],
+                cond: None,
+            },
+        ],
+    };
+    let TxnOutcome::Committed(out) = c.txn(&transfer(70)).await.unwrap() else {
+        panic!("the transfer should commit");
+    };
+    assert!(matches!(out[1], WriteOutcome::Added { counters, .. } if counters[0] == 70));
+    match c.txn(&transfer(70)).await.unwrap() {
+        TxnOutcome::Aborted(failed) => assert_eq!(
+            failed,
+            vec![(
+                TxnPart::Op(0),
+                Error::OutOfRange {
+                    change: 0,
+                    value: 30
+                }
+            )]
+        ),
+        o => panic!("expected an abort, got {o:?}"),
+    }
+    let a = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();
+    let b = c.get("accounts", &tuple![2u64]).await.unwrap().unwrap();
+    assert_eq!((a.counters[0], b.counters[0]), (30, 70));
+    assert_eq!(a.value, b"meta", "the value is untouched");
+    // Put keeps the counters; delete discards them, so a record created
+    // again starts from zero.
+    let v = c
+        .put("accounts", tuple![1u64], b"new".to_vec())
+        .await
+        .unwrap();
+    let a = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();
+    assert_eq!((a.version, a.counters[0]), (v, 30));
+    c.write(&WriteOp::Delete {
+        keyspace: "accounts".into(),
+        pk: tuple![1u64],
+        cond: None,
+    })
+    .await
+    .unwrap();
+    c.put("accounts", tuple![1u64], b"again".to_vec())
+        .await
+        .unwrap();
+    let a = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();
+    assert_eq!(a.counters, [0; 8]);
+    // An add on a missing record, and one past the 64-bit range.
+    assert_eq!(
+        c.add("accounts", tuple![9u64], &[CounterChange::new(0, 1)])
+            .await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        c.add("accounts", tuple![2u64], &[CounterChange::new(0, i64::MAX)])
+            .await,
+        Err(Error::OutOfRange {
+            change: 0,
+            value: 70
+        })
+    );
+}

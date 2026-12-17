@@ -34,6 +34,7 @@ message WriteOp {
     zeta.v1.AddKeysRequest add_keys = 2;
     zeta.v1.RemoveKeysRequest remove_keys = 3;
     zeta.v1.DeleteRequest delete = 4;
+    zeta.v1.AddRequest add = 6;
   }
   // The op's place in its client session, if sent in one (R-API-6).
   zeta.v1.Origin origin = 5;

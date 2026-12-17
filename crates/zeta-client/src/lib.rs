@@ -18,8 +18,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 use zeta_core::limits::SESSION_WINDOW;
 use zeta_core::{
-    Error, IndexDef, Origin, Record, ScanPage, ScanRequest, Tuple, Txn, TxnOutcome, WriteOp,
-    WriteOutcome,
+    CounterChange, Counters, Error, IndexDef, Origin, Record, ScanPage, ScanRequest, Tuple, Txn,
+    TxnOutcome, WriteOp, WriteOutcome,
 };
 use zeta_proto::{self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_REQUEST, MSG_RESPONSE, pb};
 
@@ -334,9 +334,12 @@ impl Client {
         use pb::request::Op;
         let deadline = Instant::now() + self.timeout;
         match op {
-            Op::Put(_) | Op::AddKeys(_) | Op::RemoveKeys(_) | Op::Delete(_) | Op::Txn(_) => {
-                self.call_in_session(op, deadline).await
-            }
+            Op::Put(_)
+            | Op::AddKeys(_)
+            | Op::RemoveKeys(_)
+            | Op::Delete(_)
+            | Op::Add(_)
+            | Op::Txn(_) => self.call_in_session(op, deadline).await,
             // Reads, and the idempotent admin requests (SPEC §3.1).
             _ => self.send(op, None, deadline, &mut false).await,
         }
@@ -558,7 +561,7 @@ impl Client {
     /// Any single write operation.
     pub async fn write(&self, op: &WriteOp) -> Result<WriteOutcome, Error> {
         match self.call(wire::write_op_to_pb(op)).await? {
-            pb::response::Result::Write(w) => Ok(wire::write_outcome_from_pb(w)),
+            pb::response::Result::Write(w) => wire::write_outcome_from_pb(w),
             _ => Err(unavailable("unexpected response type")),
         }
     }
@@ -571,7 +574,7 @@ impl Client {
             .call(pb::request::Op::Txn(wire::txn_to_pb(txn)))
             .await?
         {
-            pb::response::Result::Txn(t) => Ok(wire::txn_outcome_from_pb(t)),
+            pb::response::Result::Txn(t) => wire::txn_outcome_from_pb(t),
             _ => Err(unavailable("unexpected response type")),
         }
     }
@@ -592,6 +595,26 @@ impl Client {
         };
         match self.write(&op).await? {
             WriteOutcome::Written { version } => Ok(version),
+            _ => Err(unavailable("unexpected response type")),
+        }
+    }
+
+    /// Add to an existing record's counters, each change within its bounds
+    /// (R-API-7). Returns the record's new version and all its counters.
+    pub async fn add(
+        &self,
+        keyspace: &str,
+        pk: Tuple,
+        changes: &[CounterChange],
+    ) -> Result<(u64, Counters), Error> {
+        let op = WriteOp::Add {
+            keyspace: keyspace.into(),
+            pk,
+            changes: changes.to_vec(),
+            cond: None,
+        };
+        match self.write(&op).await? {
+            WriteOutcome::Added { version, counters } => Ok((version, counters)),
             _ => Err(unavailable("unexpected response type")),
         }
     }
