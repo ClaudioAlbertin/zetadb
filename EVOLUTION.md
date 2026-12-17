@@ -2721,3 +2721,40 @@ and the one-range mode unchanged. It found, now fixed:
   expiring while another's works, and a node that leads some ranges
   while following others under failover (T-031).
 
+## E-0085 · 2026-12-17 · Discovery · A quiet range kept the whole shared log
+
+**Context.** T-028 predicted that one quiet group could keep every
+segment of the shared log on disk (E-0078). With the server running
+several ranges (E-0084), that became real: a range compacts its log
+only once its own entries pass half its limit, so a range with no
+traffic never compacts, and a segment is deleted only once no group
+needs anything in it.
+
+**Discovery.** Telling such a range to compact was not enough. Its
+entries are mostly empty ones, which each new leader appends. Applying
+one moves the replica's applied index but not the index the range's
+state records, and the log is never compacted past the latter (the
+state must not be behind the log's start after a restart). So a quiet
+range could not compact past its own leaders' empty entries. The
+simulation showed it: the same segment counts with and without the
+first fix.
+
+**Decision.** Once the shared log's closed segments pass the log limit,
+a range with an entry in the oldest one counts as pinning the log
+(`LogStore::pins_oldest`). Such a range:
+- records its applied index in its state with an empty write, if empty
+  entries left that behind (not while paused for a snapshot);
+- asks the store for a freeze, if anything it applied is not yet
+  durable;
+- compacts to its durable index, however small its log, and without
+  keeping entries for lagging followers, which then catch up from a
+  snapshot.
+
+**Evidence.** The range simulation has a quiet fourth range and 1 KiB
+segments, and asserts that no node holds more than 12 segments. Over 16
+seeds without the fix, nodes reached 28 segments (median 17); with it,
+4 at most, over 160 seeds as well. Snapshot installs rose from 71 to
+646 over 160 seeds: with segments this small, ranges pin the log
+constantly. With the default 64 MiB segments and a 1 GiB limit, they
+pin it rarely.
+

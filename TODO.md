@@ -111,13 +111,11 @@ How to use it:
   instead of a scan per entry, budget deletions per chunk, crash-test
   the install, and stop waiting for flushes and compactions under the
   engine's write lock. M3 must move range identity out of keyspace ids.
-- T-028 · 2026-12-17 · Disk retention of the shared log (E-0078). A
-  segment lives while any group still needs an entry in it, and a group
-  with little traffic compacts only every 64 MiB applied, so one quiet
-  group can keep every segment alive. Before M2 runs many groups: force
-  a checkpoint and compaction of the groups pinning the oldest segments
-  once the log's files pass a size, or rewrite their live records into
-  the current segment, as TiKV's Raft Engine does.
+- T-028 · 2026-12-17 · Shared-log retention (E-0085): a range that pins
+  the oldest segment past the log limit now compacts. Still open: the
+  log's size is bounded by ranges times their limit, not by one limit
+  per node; rewriting a pinning group's few live records forward (Raft
+  Engine) would avoid snapshots for lagging followers.
 - T-027 · 2026-12-17 · Measure a large snapshot (E-0077): how long a
   follower takes to catch up from 10 GiB, what serving it does to the
   leader's write latency (a latency gate with a snapshot in progress,

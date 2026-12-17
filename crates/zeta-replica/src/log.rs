@@ -349,6 +349,20 @@ impl LogStore {
         }
     }
 
+    /// Whether group `g` has an entry in the oldest closed segment while
+    /// the closed segments hold more than `limit` bytes: that segment, and
+    /// so every later one, stays on disk for its sake (T-028).
+    fn pins_oldest(&self, g: u64, limit: u64) -> bool {
+        let Some(oldest) = self.closed.first() else {
+            return false;
+        };
+        if (self.closed.len() as u64).saturating_mul(self.segment_bytes) <= limit {
+            return false;
+        }
+        let snap = self.groups.get(&g).map_or(u64::MAX, |gr| gr.snap_index);
+        oldest.max_index.get(&g).is_some_and(|m| *m > snap)
+    }
+
     /// Delete closed segments that hold nothing any group still needs: no
     /// entry above its compaction point. Every segment restates each
     /// group's hard state, so only entries keep a segment alive.
@@ -619,6 +633,12 @@ impl RaftLog {
 
     pub fn term(&self, idx: u64) -> raft::Result<u64> {
         self.lock().group(self.group).term(idx)
+    }
+
+    /// Whether this group keeps the shared log's oldest segment alive
+    /// while the log holds more than `limit` bytes of closed segments.
+    pub fn pins_oldest_segment(&self, limit: u64) -> bool {
+        self.lock().pins_oldest(self.group, limit)
     }
 }
 

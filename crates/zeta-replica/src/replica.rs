@@ -798,6 +798,21 @@ impl Replica {
     pub fn wants_checkpoint(&self) -> bool {
         self.applied_bytes >= self.tuning.checkpoint_bytes
             || self.node.store().entry_bytes() >= self.max_log()
+            // Only if a freeze would let it compact: else every flush
+            // would freeze again.
+            || (self.pins_log() && self.applied > self.durable_applied)
+    }
+
+    /// This range keeps the shared log's oldest segment, and so every
+    /// later one, on disk while the log is past its limit: a quiet range
+    /// with a small log of its own, or one keeping entries for a lagging
+    /// follower. It compacts anyway (T-028).
+    fn pins_log(&self) -> bool {
+        self.shared
+            && self
+                .node
+                .store()
+                .pins_oldest_segment(self.tuning.max_log_bytes)
     }
 
     /// The log size past which a checkpoint compacts it: twice the usual
@@ -1412,8 +1427,19 @@ impl Replica {
         // A range of a shared log compacts only once its log has grown:
         // each compaction syncs the shared log, and thousands of ranges
         // compacting after every flush would each cost an fsync.
+        let pins_log = self.pins_log();
+        if pins_log && !self.paused() && self.db.applied_index() < self.applied {
+            // The state records the index of commands only, and the log
+            // is never compacted past it, so a range whose last entries
+            // are a new leader's empty ones would keep them, and every
+            // segment after them, for good. Record that they were applied
+            // (they change nothing else).
+            self.db
+                .write_batch_at(&[], Some(self.applied))
+                .map_err(io_err)?;
+        }
         let small = if self.shared {
-            log_bytes < max_log / 2
+            log_bytes < max_log / 2 && !pins_log
         } else {
             self.applied_bytes < t.checkpoint_bytes && log_bytes < max_log
         };
@@ -1434,7 +1460,7 @@ impl Replica {
             return Ok(());
         }
         let mut target = durable;
-        if self.is_leader() && log_bytes < t.max_log_bytes {
+        if self.is_leader() && log_bytes < t.max_log_bytes && !pins_log {
             // Keep what lagging followers still need, so they catch up
             // without a snapshot.
             let me = self.id();

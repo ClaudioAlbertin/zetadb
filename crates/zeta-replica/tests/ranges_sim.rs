@@ -36,6 +36,10 @@ use zeta_replica::*;
 
 const NODES: u64 = 3;
 const RANGES: [u32; 3] = [0, 1, 5];
+/// A range with no clients: its few entries (each new leader's) must not
+/// keep the shared log's segments on disk (T-028).
+const QUIET: u32 = 9;
+const ALL_RANGES: [u32; 4] = [0, 1, 5, QUIET];
 const KEYS: u64 = 3;
 const CLIENTS_PER_RANGE: usize = 2;
 const TICK_MS: u64 = 10;
@@ -69,7 +73,7 @@ fn config(id: u64, seed: u64) -> ReplicaConfig {
             checkpoint_bytes: 1 << 10,
             // A small log, so lagging replicas need snapshots.
             max_log_bytes: 3 << 10,
-            segment_bytes: 4 << 10,
+            segment_bytes: 1 << 10,
             max_msg_bytes: 2 << 10,
             snapshot_chunk_bytes: 1 << 10,
         },
@@ -211,7 +215,7 @@ impl Sim {
                 let writer = Arc::new(QueueWriter::default());
                 let store = Store::open(
                     &config(id, seed),
-                    &RANGES,
+                    &ALL_RANGES,
                     Arc::new(vfs.clone()),
                     writer.clone(),
                 )
@@ -462,7 +466,7 @@ impl Sim {
                 n.writer = Arc::new(QueueWriter::default());
                 let cfg = config(i as u64 + 1, self.seed ^ (n.boots << 48));
                 n.store = Some(
-                    Store::open(&cfg, &RANGES, Arc::new(n.vfs.clone()), n.writer.clone())
+                    Store::open(&cfg, &ALL_RANGES, Arc::new(n.vfs.clone()), n.writer.clone())
                         .unwrap_or_else(|e| panic!("seed {}: reopen of {}: {e}", self.seed, i + 1)),
                 );
             }
@@ -566,6 +570,21 @@ fn run(seed: u64) -> (u64, u64, usize) {
         sim.step();
     }
     let ctx = format!("seed {seed}");
+    // The shared log stays bounded, the quiet range included: the ranges
+    // keep at most their limits' worth of entries (twice, for snapshot
+    // fetches and lagging followers), in a few segments.
+    for id in 1..=NODES {
+        use zeta_core::vfs::Vfs;
+        let segments = sim.nodes[(id - 1) as usize]
+            .vfs
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|n| n.starts_with("raft-"))
+            .count();
+        eprintln!("{ctx}: node {id}: {segments} log segments");
+        assert!(segments <= 12, "{ctx}: node {id}: {segments} log segments");
+    }
     let mut installs = 0;
     for r in RANGES {
         let mut first: Option<(u64, Vec<Option<u64>>)> = None;
