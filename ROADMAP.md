@@ -246,12 +246,10 @@ Still to do:
 - **Configurable durability (Q-26).** An opt-in mode in which a write is
   acknowledged once it is in memory, with the fsync done in the background,
   for workloads that prefer lower write latency to surviving every power
-  loss. The default stays as R-STOR-3 requires: acknowledged only once on
-  disk on a majority. Before it is built:
-  - R-STOR-3 and E-0051 rule out any such mode today, so the spec must
-    change first (a human-gated change), saying exactly what can be lost:
-    for example, writes from the last few milliseconds if a majority of
-    replicas lose power at once.
+  loss. The default stays acknowledged only once on disk on a majority.
+  R-STOR-3 allows the mode (E-0070); before it is built:
+  - State exactly what it can lose: for example, writes from the last few
+    milliseconds if a majority of replicas lose power at once.
   - Decide whether "in memory" means on a majority of replicas (one node
     failing loses nothing) or on the leader alone, and how far the disk may
     lag (a bound in time or bytes).

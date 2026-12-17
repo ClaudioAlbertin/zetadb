@@ -509,9 +509,16 @@ Requirements, whatever the design:
 - **R-STOR-2** The on-disk format is versioned. A new version reads data
   written by version N-1.
 - **R-STOR-3** Writes are durable once they are acknowledged: fsync or
-  O_DIRECT+FUA, with group commit. An acknowledged write is on stable
-  storage on a majority of replicas; no mode acknowledges a write held only
-  in memory, whatever it would gain in speed (E-0051).
+  O_DIRECT+FUA, with group commit. By default an acknowledged write is on
+  stable storage on a majority of replicas (E-0051).
+  - [PROPOSED; design OPEN, Q-26] **Relaxed durability**, by explicit
+    choice only: a write is acknowledged once it is held in memory, and
+    reaches the disk in the background within a stated bound. It MUST
+    state exactly what a crash can lose (for example, the writes of the
+    last few milliseconds if a majority of replicas lose power at once),
+    report how far the disk lags, and never be the default. Open: a
+    majority in memory or the leader alone, the bound on the lag, and how
+    the mode is chosen without adding configuration (R-K8S-4) (E-0070).
 - **R-STOR-4** It supports snapshot reads at a timestamp (MVCC), as R-CONS-2,
   R-CONS-3 and R-CDC-5 require.
 - **R-STOR-5** One node hosts thousands of partition replicas. They share one
@@ -577,7 +584,8 @@ The system tolerates, with no data loss:
 - **R-HA-1** Replication factor 3 by default, placed so that **every zone
   holds at most one replica** of each range. A write is acknowledged only after
   a majority of replicas has made it durable. Losing one zone therefore loses
-  no acknowledged write: **RPO = 0**.
+  no acknowledged write: **RPO = 0**. (The opt-in relaxed durability of
+  R-STOR-3 states its own loss window.)
 - **R-REPL-2** **Multi-Raft.** Each range is its own Raft group. Pre-vote and
   check-quorum are enabled. Leaders are spread evenly across nodes and zones
   (R-PART-3). Heartbeats are coalesced per node pair rather than sent per
@@ -842,4 +850,4 @@ tiers by how long they take. Every check below belongs to exactly one tier.
 | Q-23 | Online upgrades and compatibility of the on-disk and wire formats across versions | §5, §3.4 | Open |
 | Q-24 | Across regions: how standby regions replicate (per range or per node, log shipping or learners), how failover is decided, and when it ships | §6.4 | Open: R-HA-6 sets the targets |
 | Q-25 | Deferred indexes, filled in after the write is acknowledged | §2.1 | Open (idea) |
-| Q-26 | An opt-in durability mode that acknowledges a write held in memory and syncs it in the background; needs R-STOR-3 changed | §5 | Open (wanted by the owner; see ROADMAP) |
+| Q-26 | Relaxed durability (R-STOR-3): a majority in memory or the leader alone, the bound on how far the disk lags, and how the mode is chosen | §5 | Open; the mode itself is allowed (E-0070) |

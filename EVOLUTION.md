@@ -1844,3 +1844,21 @@ settle first: a majority in memory or the leader alone, how far the disk
 may lag, and how the mode is chosen without adding configuration. In the
 relaxed mode, the other databases are benchmarked in their relaxed modes
 too (Postgres `synchronous_commit = off`, Redis `appendfsync everysec`).
+
+## E-0070 · 2026-12-17 · Reversal · Durability may be relaxed by choice
+
+Affects: R-STOR-3, R-HA-1, Q-26. Reverses part of E-0051.
+
+E-0051 ruled out any mode that acknowledges a write held only in memory.
+The owner has reversed that: R-STOR-3 now allows a relaxed durability
+mode, chosen explicitly and never the default, in which a write is
+acknowledged once in memory and reaches the disk in the background
+within a stated bound. The default is unchanged: acknowledged only once
+on stable storage on a majority, so RPO 0 when a zone is lost.
+
+The mode is [PROPOSED] with its design open (Q-26). It must state its
+loss window exactly and report how far the disk lags. Still to decide: a
+majority in memory (a single node failing then loses nothing) or the
+leader alone; the bound on the lag; and how the mode is chosen, given
+the aim of almost no configuration (R-K8S-4). The reasons for E-0051's
+default stand: ledgers and payments need every acknowledged write.
