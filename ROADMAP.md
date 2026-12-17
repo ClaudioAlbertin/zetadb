@@ -180,6 +180,12 @@ Still to do:
 - **Verification.** A checker for the full guarantee in R-CONS-1, including the
   permitted R-CONS-7 anomaly, with large clock skew injected.
 - **Benchmarks.** W6, and how throughput scales with node count.
+  And a ledger workload run on Zeta, Postgres and TigerBeetle alike
+  (`research/ledgers-on-databases.md`): transfers between accounts with
+  uniform and Zipf skew, a no-overdraft condition and an idempotency key,
+  batch sizes reported. It needs Zeta's transactions, and a TigerBeetle
+  client to drive it (a new crate, so human-gated). Until then TigerBeetle
+  runs only its own benchmark (`bench-stage2.sh ... tigerbeetle`).
 
 ## Stage 4 — Read modes and CDC
 

@@ -16,13 +16,22 @@
 # the three copies are flushed, as a Raft majority. Losing a machine loses
 # no acknowledged write, and both pay the same price for sharing one disk.
 #
+# `tigerbeetle` is a 3-replica TigerBeetle cluster (2 CPUs each) running
+# its own `benchmark` command: accounts, then transfers in batches of 8,189,
+# each transfer one record and two balance updates, committed once a
+# replication quorum has it durable. It is a ledger, not a key-value store,
+# so it cannot run W1-W5, and its numbers (transfers/s, latency per batch)
+# are not comparable with theirs until both run a common ledger workload
+# (ROADMAP). It gets 3 GiB per replica: it allocates about 2.3 GiB up front
+# even with the smallest grid cache, and 2 GiB is killed for lack of memory.
+#
 # Caveat: all containers share one host disk and the host's CPUs, so the
 # replicas' fsyncs contend with each other in a way they would not on
 # separate machines, and the network between them has almost no latency.
 #
 # Usage: scripts/bench-stage2.sh [duration_s] [records] [concurrency] [targets]
 #   targets: comma-separated subset of zeta1,zeta3,postgres,pgsync,redis,
-#            sqlite,tikv,fdb (default: all)
+#            sqlite,tikv,fdb,tigerbeetle (default: all)
 # FDB_VERSION (default 7.4.11) picks the FoundationDB server image, and the
 # client library taken from it (scripts/build-linux.sh).
 set -euo pipefail
@@ -30,7 +39,7 @@ cd "$(dirname "$0")/.."
 DURATION=${1:-20}
 RECORDS=${2:-200000}
 CONCURRENCY=${3:-64}
-TARGETS=${4:-zeta1,zeta3,postgres,pgsync,redis,sqlite,tikv,fdb}
+TARGETS=${4:-zeta1,zeta3,postgres,pgsync,redis,sqlite,tikv,fdb,tigerbeetle}
 CPUS=2
 MEM=2g
 NET=zeta-bench
@@ -38,10 +47,12 @@ OUT="bench-results/stage2-$(date +%Y%m%d-%H%M%S).jsonl"
 BIN="$PWD/target/linux/release"
 IMG=debian:bookworm-slim
 export FDB_VERSION=${FDB_VERSION:-7.4.11}
+TB_IMG=ghcr.io/tigerbeetle/tigerbeetle:${TB_VERSION:-0.18.1}
+TB_TRANSFERS=${TB_TRANSFERS:-2000000}
 
 scripts/build-linux.sh
 
-NODES="zeta-n1 zeta-n2 zeta-n3 zeta-pg zeta-pg2 zeta-pg3 zeta-redis zeta-sqlite zeta-pd zeta-tikv zeta-fdb"
+NODES="zeta-n1 zeta-n2 zeta-n3 zeta-pg zeta-pg2 zeta-pg3 zeta-redis zeta-sqlite zeta-pd zeta-tikv zeta-fdb zeta-tb1 zeta-tb2 zeta-tb3"
 cleanup() {
   docker rm -f $NODES >/dev/null 2>&1 || true
   [ -z "${FDB_DIR:-}" ] || rm -rf "$FDB_DIR"
@@ -181,6 +192,53 @@ if [[ ",$TARGETS," == *",fdb,"* ]]; then
   FDB_DIR=$(mktemp -d)
   docker cp zeta-fdb:/var/fdb/fdb.cluster "$FDB_DIR/fdb.cluster"
   run_bench fdb fdb-1process --fdb /fdb/fdb.cluster
+fi
+
+if [[ ",$TARGETS," == *",tigerbeetle,"* ]]; then
+  echo "== TigerBeetle ${TB_VERSION:-0.18.1}, 3 replicas"
+  # io_uring needs seccomp off; IPC_LOCK lets it lock its memory. Started
+  # idle first, since every replica needs every replica's address.
+  for i in 1 2 3; do
+    docker run -d --name zeta-tb$i --network $NET --cpus $CPUS --memory 3g --security-opt seccomp=unconfined \
+      --cap-add IPC_LOCK -v zeta-tb$i-data:/data --entrypoint sleep $TB_IMG infinity >/dev/null
+  done
+  TB_ADDR=$(for i in 1 2 3; do
+    echo -n "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' zeta-tb$i):3000,"
+  done)
+  TB_ADDR=${TB_ADDR%,}
+  for i in 0 1 2; do
+    docker exec zeta-tb$((i + 1)) /tigerbeetle format --cluster=0 --replica=$i --replica-count=3 \
+      /data/0_$i.tigerbeetle >/dev/null 2>&1
+    docker exec -d zeta-tb$((i + 1)) sh -c "/tigerbeetle start --cache-grid=256MiB --addresses=$TB_ADDR \
+      /data/0_$i.tigerbeetle > /data/log 2>&1"
+  done
+  sleep 5
+  # Uniform accounts, then hot ones (Zipf), where per-key contention shows.
+  # Accounts persist across runs, so the second creates its own.
+  for dist in uniform zipfian; do
+    log=$(docker run --rm --network $NET --cpus 4 --security-opt seccomp=unconfined --cap-add IPC_LOCK $TB_IMG \
+      benchmark --addresses="$TB_ADDR" --account-count="$RECORDS" --account-distribution=$dist \
+      --transfer-count="$TB_TRANSFERS" 2>&1)
+    echo "$log" | grep -E "load accepted|batch latency"
+    for i in 1 2 3; do
+      if docker exec zeta-tb$i grep -q "oom_kill [1-9]" /sys/fs/cgroup/memory.events; then
+        echo "TigerBeetle replica $i ran out of memory" >&2
+        exit 1
+      fi
+    done
+    echo "$log" | awk -v label=tigerbeetle-3node -v dist=$dist -v records="$RECORDS" '
+      /load accepted/ { ops = $4 }
+      /batch latency p50 / { p50 = $5 }
+      /batch latency p99 / { p99 = $5 }
+      /batch latency p100 / { max = $5 }
+      /transfer batch size/ { batch = $5 }
+      END {
+        if (ops == "") exit 1
+        printf "{\"label\":\"%s\",\"target\":\"tigerbeetle\",\"workload\":\"tb-transfers-%s\",", label, dist
+        printf "\"records\":%s,\"batch\":%s,\"ops_per_s\":%s,", records, batch, ops
+        printf "\"p50_ms\":%s,\"p99_ms\":%s,\"max_ms\":%s,\"latency_of\":\"batch\"}\n", p50, p99, max
+      }' >> "$OUT"
+  done
 fi
 
 echo "results: $OUT"

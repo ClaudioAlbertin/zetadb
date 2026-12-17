@@ -142,6 +142,40 @@ With hotspot skew and more client concurrency TigerBeetle held the offered rate 
 
 **How Zeta could benchmark it.** TigerBeetle is a Zig binary with official clients (Rust client crate `tigerbeetle-unofficial` on crates.io, which builds the Zig client and needs the Zig toolchain; check the current version/licence before use; the main project is Apache-2.0). Simpler: run the official release binary in a Linux Docker container (needs `seccomp=unconfined` or equivalent for io_uring, as SoftwareMill did) with `tigerbeetle format` then `tigerbeetle start --addresses=...` for a 3-replica cluster, and drive it with the project's own `tigerbeetle benchmark` command for a vendor-style baseline and with a Rust client for a hot-account workload. Fair comparison with Zeta: same 3 nodes, fsync on, same account distribution (Zipf 1.0 and 2.0), batch sizes reported (1, 100, 8,189), and note that TigerBeetle has no compression or secondary-index cost beyond its indexed fields. Compare *per-account* hot-key throughput, since that is where designs differ. All of this is analysis, I have not run it.
 
+### 7.1 Measured by us (2026-12-17)
+
+TigerBeetle 0.18.1, the official image, three replicas on one OrbStack VM
+(one shared host disk, near-zero network latency), 2 CPUs each, driven by
+its own `tigerbeetle benchmark` from a 4-CPU container
+(`scripts/bench-stage2.sh ... tigerbeetle`). Transfers in batches of 8,189;
+latency is per batch, not per transfer.
+
+| Accounts, distribution | Transfers | Transfers/s | Batch p50 | p99 | max |
+|---|---|---|---|---|---|
+| 10,000 uniform (default) | 1 M | 112,777 | 35 ms | 203 ms | 266 ms |
+| 200,000 uniform | 2 M | 73,717 | 42 ms | 501 ms | 666 ms |
+| 200,000 Zipf | 2 M | 44,359 | 74 ms | 601 ms | 732 ms |
+
+Findings:
+- **It does not fit in 2 GiB.** A replica logs "Allocated 2332MiB during
+  replica init" even with `--cache-grid=256MiB`, the smallest it accepts
+  without warning, and with `--experimental --memory=512MiB`. With a 2 GiB
+  limit the kernel killed replicas as soon as load began (and at start-up
+  without `IPC_LOCK`, which otherwise locks all of it). It runs at 3 GiB.
+  Static allocation buys predictability at a fixed price in memory,
+  whatever the dataset. **[analysis]** Zeta's R-K8S-4 and its principle of
+  a small footprint argue against copying that whole.
+- Docker needs `--security-opt seccomp=unconfined` for io_uring; `start`
+  needs every replica's IP address, not a host name.
+- More accounts cost it a third of its throughput (113k to 74k), and hot
+  accounts (Zipf) another 40%: its single-threaded state machine applies
+  transfers in order, so contention costs time, not aborts.
+- Its throughput comes from batching: one request of 8,189 transfers is
+  one replication round and one fsync. Per-batch latency of 35-74 ms at
+  p50 is the price; a single transfer alone would wait for a whole round.
+  **[analysis]** Zeta's comparable path is a batched write request, not
+  W2 at concurrency 64.
+
 ## 8. What Zeta should take (ranked)
 
 1. **Server-side atomic arithmetic with limits, in a batch (API).** Add an atomic `add(ks, pk, field, delta, min?, max?)`-style operation (or a small expression language: "debit A and credit B unless A < amount", with a per-op result code), which a leader can fold, in order, into a single Raft entry together with all other pending writes to the same partition. Evidence: Section 6 and the SoftwareMill table (hot account 753 vs 4,461 TPS). Effect: hot-key throughput goes from one consensus round per update to thousands of updates per round; removes read-modify-write retries. Effort: medium (state machine op + model + simulation). Changes wire protocol and the Raft log entry format: human approval needed. See `research/ledgers-on-databases.md` for the CAS-only baseline.

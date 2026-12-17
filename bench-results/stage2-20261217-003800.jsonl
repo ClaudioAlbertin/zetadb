@@ -1,0 +1,2 @@
+{"label":"tigerbeetle-3node","target":"tigerbeetle","workload":"tb-transfers-uniform","records":200000,"batch":8189,"ops_per_s":73717,"p50_ms":42,"p99_ms":501,"max_ms":666,"latency_of":"batch"}
+{"label":"tigerbeetle-3node","target":"tigerbeetle","workload":"tb-transfers-zipfian","records":200000,"batch":8189,"ops_per_s":44359,"p50_ms":74,"p99_ms":601,"max_ms":732,"latency_of":"batch"}
