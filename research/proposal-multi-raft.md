@@ -150,8 +150,27 @@ R-PART-3, P12).
    record and increasing, as the spec asks, but are no longer comparable
    across ranges.
 3. **The catalog.** Keyspace and index definitions are needed by every
-   range. Proposed: the catalog lives in the meta range, and every node
-   applies catalog changes to a local cache before any range uses them.
-   Until M3, M2 applies a schema change to every range.
+   range, and every replica of a range must apply a write against the
+   same definitions. Proposing a schema change to every range on its own
+   does not work: two concurrent changes can be ordered differently in
+   different groups, and keyspace ids would diverge. Two options:
+   - (a) The catalog lives in the meta range, which assigns ids. A change
+     committed there is then proposed into every other range as a
+     catalog update carrying the full definition, applied in each
+     range's log order. A write to a keyspace a range has not yet heard
+     of fails as retryable.
+   - (b) For M2 only: each keyspace lives wholly in one range, chosen by
+     a hash of its name over a fixed range count, with ids from a block
+     per range, so each range keeps the definitions of its own
+     keyspaces. Simple and consistent, but one table cannot spread over
+     several ranges, so single-table workloads do not scale.
+
+   Proposed: (b) for M2, (a) from M3.
+5. **Installing one range's snapshot** into a shared engine must replace
+   only that range's keys, atomically across a crash. Without range
+   tombstones (E-0045) it needs either a delete of every old key in the
+   span, with a marker so recovery can tell a half-done install, or
+   range tombstones first. Proposed: range tombstones first, as part of
+   M2.
 4. **R-STOR-5 versus an engine per range.** Keep the shared engine
    (proposed), and revisit only with M2's measurements.
