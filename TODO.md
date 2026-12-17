@@ -93,6 +93,11 @@ How to use it:
   `research/lsm-research-2015-2026.md`). First measure the real bytes per
   run, and settle how much data a node is meant to hold (the spec does not
   say), since that decides when this matters. Not urgent.
+- T-033 · 2026-12-17 · Forwarding (E-0087): test a session write retried
+  through forwarding (applied once) and a forward to a node that lost
+  leadership; remember failed connects to a peer for a moment, so
+  requests to an unreachable leader fail fast instead of each trying to
+  connect. Forwarding runs on tokio sockets, outside the simulator.
 - T-032 · 2026-12-17 · A graceful stop within one election timeout of a
   peer's restart leaves its ranges without a leader for an election
   (about 150 ms in tests): the restarted peer refuses every vote for its
