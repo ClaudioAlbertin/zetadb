@@ -308,9 +308,19 @@ conversion into core types currently copies values once.
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
-| Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes): agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence; tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
+| Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes), clients writing, reading and sending transactions: agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence, and linearizability of the clients' own history, checked black-box (below); tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
+| Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost |
 | Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W5 vs Postgres, Redis, SQLite, TiKV and FoundationDB in identical containers |
+
+The linearizability checker itself reads only client-side records, so it
+can check real clusters too. Its search places known outcomes first and
+unknown ones only when needed, and places any operation that leaves the
+state unchanged as early as it can, without backtracking over that choice
+(E-0074). In the simulator, a request whose client never learned the
+outcome is settled as an idempotent retry would settle it: dropped if its
+entry (noted by index and term when proposed) is not in the agreed log,
+otherwise given the result it had, with its return time still unknown.
 
 `SimDisk` implements the `File` trait: writes are volatile until
 `sync_data`; a crash keeps the durable image plus a random subset of

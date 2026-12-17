@@ -65,7 +65,9 @@ How to use it:
   the far future (ROADMAP, Later).
 - T-011 · 2026-12-17 · Idempotent writes (P6, Q-21) and server-side
   checked arithmetic (P7): spec drafts first; wire and format changes are
-  gated.
+  gated. Idempotency keys also let a client settle a write whose outcome it
+  never learned, which the linearizability checker needs before it can
+  check histories from real clusters (E-0074).
 - T-012 · 2026-12-17 · Storage-fault recovery in the log (P3) and
   replacement nodes joining as learners (P4). Consensus changes: gated.
 - T-013 · 2026-12-17 · Compaction is 63% of a write's CPU (E-0065

@@ -10,6 +10,7 @@ pub mod db;
 pub mod error;
 pub mod layout;
 pub mod limits;
+pub mod linearize;
 pub mod lsm;
 pub mod model;
 pub mod record;

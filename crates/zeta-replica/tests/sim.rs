@@ -18,12 +18,21 @@
 //! - **`NotLeader` means not executed** (R-API-5). Every put attempt carries
 //!   a unique tag; an attempt answered `NotLeader` never appears in the log.
 //! - **Convergence.** After faults stop, all replicas hold the model's state.
+//!
+//! And, from what the clients saw (call and return times and results):
+//! - **Linearizability** (R-VER-3). Some order of every client operation
+//!   respects real time and gives each client exactly its result under
+//!   the reference model. The checker itself sees only the clients'
+//!   history, so it can check real clusters too. Here, the outcomes
+//!   clients never learned are first settled from the agreed log, as an
+//!   idempotent retry would settle them.
 
 use std::collections::BTreeMap;
 use std::mem::discriminant;
 use std::sync::Arc;
 
 use prost::Message as _;
+use zeta_core::linearize;
 use zeta_core::model::Model;
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
@@ -180,6 +189,8 @@ struct Node {
     restart_at: u64,
     /// Client writes waiting to be proposed as one batch.
     batch: Vec<(Token, WriteOp)>,
+    /// Client transactions waiting to be proposed, one entry each.
+    txns: Vec<(Token, Txn)>,
     /// While stalled (its thread blocked, say on a slow fsync): until when.
     /// A stalled node gets no ticks, messages or requests; they wait.
     stalled_until: u64,
@@ -199,6 +210,7 @@ impl Node {
 enum Req {
     Write(WriteOp),
     Read(Tuple),
+    Txn(Txn),
 }
 
 enum ClientState {
@@ -227,6 +239,123 @@ struct Ack {
     pos: usize,
     result: Result<Reply, Error>,
     op: WriteOp,
+}
+
+/// What a client saw: a write's result (errors by kind), or a read's
+/// version and value.
+#[derive(Clone, Debug)]
+enum Seen {
+    Write(Result<WriteOutcome, std::mem::Discriminant<Error>>),
+    Read(Option<(u64, Vec<u8>)>),
+    Txn(TxnSeen),
+}
+
+/// A transaction's result with errors by kind.
+type TxnSeen = Result<
+    Result<Vec<WriteOutcome>, Vec<(TxnPart, std::mem::Discriminant<Error>)>>,
+    std::mem::Discriminant<Error>,
+>;
+
+fn txn_seen(r: &Result<TxnOutcome, Error>) -> TxnSeen {
+    match r {
+        Ok(TxnOutcome::Committed(o)) => Ok(Ok(o.clone())),
+        Ok(TxnOutcome::Aborted(f)) => {
+            Ok(Err(f.iter().map(|(p, e)| (*p, discriminant(e))).collect()))
+        }
+        Err(e) => Err(discriminant(e)),
+    }
+}
+
+/// The tags of the puts a request carries.
+fn req_tags(req: &Req) -> Vec<u64> {
+    match req {
+        Req::Write(op) => put_tag(op).into_iter().collect(),
+        Req::Txn(t) => t.ops.iter().filter_map(put_tag).collect(),
+        Req::Read(_) => Vec::new(),
+    }
+}
+
+/// The reference model as the linearizability checker's sequential
+/// specification. A state is compared by its records and version counter.
+struct Spec;
+
+#[derive(Clone)]
+struct SpecState {
+    model: Model,
+    key: Vec<u8>,
+}
+
+impl SpecState {
+    fn new(model: Model) -> SpecState {
+        use std::hash::{Hash, Hasher};
+        let mut key = model.last_version().to_be_bytes().to_vec();
+        for k in 0..5u64 {
+            match model.get(KS, &Tuple(vec![Component::U64(k)])).unwrap() {
+                None => key.push(0),
+                Some(r) => {
+                    // Versions alone could match on different paths that
+                    // gave one version to different writes; the content
+                    // tells them apart.
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    r.value.hash(&mut h);
+                    format!("{:?}", r.keys).hash(&mut h);
+                    key.push(1);
+                    key.extend_from_slice(&r.version.to_be_bytes());
+                    key.extend_from_slice(&h.finish().to_be_bytes());
+                }
+            }
+        }
+        SpecState { model, key }
+    }
+}
+
+impl PartialEq for SpecState {
+    fn eq(&self, o: &Self) -> bool {
+        self.key == o.key
+    }
+}
+impl Eq for SpecState {}
+impl std::hash::Hash for SpecState {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.key.hash(h)
+    }
+}
+
+impl linearize::Model for Spec {
+    type State = SpecState;
+    type Input = Req;
+    type Output = Seen;
+    fn step(&self, s: &SpecState, input: &Req, seen: Option<&Seen>) -> Option<SpecState> {
+        match input {
+            Req::Write(op) => {
+                let mut m = s.model.clone();
+                let r = m.apply(op).map_err(|e| discriminant(&e));
+                match seen {
+                    None => {}
+                    Some(Seen::Write(w)) if *w == r => {}
+                    Some(_) => return None,
+                }
+                Some(SpecState::new(m))
+            }
+            Req::Txn(txn) => {
+                let mut m = s.model.clone();
+                let r = txn_seen(&m.apply_txn(txn));
+                match seen {
+                    None => {}
+                    Some(Seen::Txn(t)) if *t == r => {}
+                    Some(_) => return None,
+                }
+                Some(SpecState::new(m))
+            }
+            Req::Read(pk) => {
+                let r = s.model.get(KS, pk).unwrap().map(|r| (r.version, r.value));
+                match seen {
+                    Some(Seen::Read(v)) if *v != r => None,
+                    _ => Some(s.clone()),
+                }
+            }
+        }
+    }
 }
 
 /// A strong read the cluster answered.
@@ -259,6 +388,15 @@ struct Sim {
     reads: Vec<Read>,
     /// Tags of put attempts answered `NotLeader`.
     rejected: Vec<u64>,
+    /// Every client operation as its client saw it.
+    history: Vec<linearize::Op<Req, Seen>>,
+    /// Transactions the cluster answered: log index and outcome.
+    txn_acks: Vec<(u64, TxnOutcome)>,
+    /// Where each request was proposed: the index and term of its entry,
+    /// and its position in a batch.
+    proposed: BTreeMap<Token, (u64, u64, usize)>,
+    /// The request behind each history entry whose outcome is unknown.
+    unknown_token: BTreeMap<usize, Token>,
     next_tag: u64,
     faults: bool,
     /// Whether clients start new requests.
@@ -281,6 +419,12 @@ struct Stats {
     applied_ahead: u64,
     slow_disks: u64,
     process_crashes: u64,
+    /// Runs the linearizability checker passed, or could not decide
+    /// within its budget.
+    linearized: u64,
+    undecided: u64,
+    txns_acked: u64,
+    txns_committed: u64,
 }
 
 impl Sim {
@@ -297,6 +441,7 @@ impl Sim {
                     replica: Some(replica),
                     restart_at: 0,
                     batch: Vec::new(),
+                    txns: Vec::new(),
                     stalled_until: 0,
                     missed_ticks: 0,
                     deferred_reads: Vec::new(),
@@ -326,6 +471,10 @@ impl Sim {
             acks: Vec::new(),
             reads: Vec::new(),
             rejected: Vec::new(),
+            history: Vec::new(),
+            txn_acks: Vec::new(),
+            proposed: BTreeMap::new(),
+            unknown_token: BTreeMap::new(),
             next_tag: 1,
             faults: true,
             clients_on: true,
@@ -407,10 +556,30 @@ impl Sim {
             let n = &mut self.nodes[(id - 1) as usize];
             let stalled = n.stalled(now);
             if let Some(r) = n.replica.as_mut()
-                && !n.batch.is_empty()
+                && !(n.batch.is_empty() && n.txns.is_empty())
                 && !stalled
             {
-                r.propose(Proposal::Write(std::mem::take(&mut n.batch)));
+                if !n.batch.is_empty() {
+                    let tokens: Vec<Token> = n.batch.iter().map(|(t, _)| *t).collect();
+                    let before = r.last_entry();
+                    r.propose(Proposal::Write(std::mem::take(&mut n.batch)));
+                    // A refused proposal appends nothing: then the last
+                    // entry is someone else's.
+                    let (index, term) = r.last_entry();
+                    if (index, term) != before {
+                        for (pos, t) in tokens.into_iter().enumerate() {
+                            self.proposed.insert(t, (index, term, pos));
+                        }
+                    }
+                }
+                for (t, txn) in std::mem::take(&mut n.txns) {
+                    let before = r.last_entry();
+                    r.propose(Proposal::Txn(t, txn));
+                    let (index, term) = r.last_entry();
+                    if (index, term) != before {
+                        self.proposed.insert(t, (index, term, 0));
+                    }
+                }
                 self.ready(id);
             }
         }
@@ -448,6 +617,7 @@ impl Sim {
             w.crash(&mut self.rng);
         }
         n.batch.clear();
+        n.txns.clear();
         n.stalled_until = 0;
         n.missed_ticks = 0;
         n.deferred_reads.clear();
@@ -613,27 +783,85 @@ impl Sim {
             match result {
                 Err(Error::NotLeader { .. }) => {
                     self.stats.not_leader += 1;
-                    if let Some(Req::Write(op)) = &client.req
-                        && let Some(tag) = put_tag(op)
-                    {
-                        self.rejected.push(tag);
+                    if let Some(req) = &client.req {
+                        self.rejected.extend(req_tags(req));
                     }
                     client.guess = client.guess % NODES + 1;
                     client.state = ClientState::Idle { at: self.now + 1 };
                 }
-                // Outcome unknown, or rejected before execution under load:
-                // the checker relies on the log, so drop the request.
-                Err(Error::Unavailable(_) | Error::Overloaded) => {
+                // Rejected before execution under load: it never happened.
+                Err(Error::Overloaded) => {
                     self.stats.timeouts += 1;
                     client.req = None;
                     client.guess = client.guess % NODES + 1;
                     client.state = ClientState::Idle { at: self.now + 1 };
+                }
+                // Outcome unknown: it may still take effect.
+                Err(Error::Unavailable(_)) => {
+                    self.stats.timeouts += 1;
+                    if let Some(req @ (Req::Write(_) | Req::Txn(_))) = client.req.take() {
+                        self.unknown_token.insert(self.history.len(), token);
+                        self.history.push(linearize::Op {
+                            call: client.invoked,
+                            ret: None,
+                            input: req,
+                            output: None,
+                        });
+                    }
+                    client.guess = client.guess % NODES + 1;
+                    client.state = ClientState::Idle { at: self.now + 1 };
+                }
+                Ok(Reply::Txn(outcome)) => {
+                    let Some(Req::Txn(txn)) = client.req.take() else {
+                        panic!("a transaction reply for a client not sending one");
+                    };
+                    self.stats.txns_acked += 1;
+                    if matches!(outcome, TxnOutcome::Committed(_)) {
+                        self.stats.txns_committed += 1;
+                    }
+                    self.history.push(linearize::Op {
+                        call: client.invoked,
+                        ret: Some(self.now),
+                        input: Req::Txn(txn),
+                        output: Some(Seen::Txn(txn_seen(&Ok(outcome.clone())))),
+                    });
+                    self.txn_acks.push((index, outcome));
+                    client.state = ClientState::Idle {
+                        at: self.now + self.rng.range(0, 20),
+                    };
+                }
+                Err(e) if matches!(client.req, Some(Req::Txn(_))) => {
+                    let Some(Req::Txn(txn)) = client.req.take() else {
+                        unreachable!("matched above");
+                    };
+                    self.history.push(linearize::Op {
+                        call: client.invoked,
+                        ret: Some(self.now),
+                        input: Req::Txn(txn),
+                        output: Some(Seen::Txn(txn_seen(&Err(e)))),
+                    });
+                    client.state = ClientState::Idle {
+                        at: self.now + self.rng.range(0, 20),
+                    };
                 }
                 result => {
                     let Some(Req::Write(op)) = client.req.take() else {
                         panic!("a write reply for a client not writing");
                     };
                     self.stats.writes_acked += 1;
+                    let seen = match &result {
+                        Ok(Reply::Write(w)) => Ok(w.clone()),
+                        Ok(Reply::Ok | Reply::Txn(_)) => {
+                            panic!("a write answered without an outcome")
+                        }
+                        Err(e) => Err(discriminant(e)),
+                    };
+                    self.history.push(linearize::Op {
+                        call: client.invoked,
+                        ret: Some(self.now),
+                        input: Req::Write(op.clone()),
+                        output: Some(Seen::Write(seen)),
+                    });
                     self.acks.push(Ack {
                         at: self.now,
                         index,
@@ -659,6 +887,14 @@ impl Sim {
                     };
                     let rec = db.get(KS, &pk).expect("strong read");
                     self.stats.reads_ok += 1;
+                    self.history.push(linearize::Op {
+                        call: client.invoked,
+                        ret: Some(self.now),
+                        input: Req::Read(pk.clone()),
+                        output: Some(Seen::Read(
+                            rec.as_ref().map(|r| (r.version, r.value.clone())),
+                        )),
+                    });
                     self.reads.push(Read {
                         invoked: client.invoked,
                         pk,
@@ -683,6 +919,58 @@ impl Sim {
         let pk = Tuple(vec![Component::U64(rng.range(0, 5))]);
         if rng.chance(2, 5) {
             return Req::Read(pk);
+        }
+        if rng.chance(1, 4) {
+            // A transfer between two records, guarded by conditions on
+            // them or others, sometimes by unique key: all or nothing.
+            let key = |rng: &mut SimRng| Tuple(vec![Component::U64(rng.range(0, 5))]);
+            let conditions = (0..rng.below(3))
+                .map(|_| TxnCondition {
+                    keyspace: KS.into(),
+                    target: if rng.chance(1, 4) {
+                        Target::Unique {
+                            index: UNIQ.into(),
+                            key: Tuple(vec![Component::U64(rng.range(0, 4))]),
+                        }
+                    } else {
+                        Target::Pk(key(rng))
+                    },
+                    cond: match rng.below(3) {
+                        0 => Condition::Exists,
+                        1 => Condition::NotExists,
+                        _ => Condition::VersionIs(rng.range(1, 40)),
+                    },
+                })
+                .collect();
+            let ops = (0..rng.range(1, 4))
+                .map(|_| {
+                    let pk = key(rng);
+                    if rng.chance(1, 5) {
+                        WriteOp::Delete {
+                            keyspace: KS.into(),
+                            pk,
+                            cond: None,
+                        }
+                    } else {
+                        let n = rng.below(20);
+                        let mut value = rng.bytes(n);
+                        value.extend_from_slice(&[0; TAG_LEN]);
+                        WriteOp::Put {
+                            keyspace: KS.into(),
+                            pk,
+                            value,
+                            keys: rng.chance(1, 3).then(|| {
+                                vec![IndexKey {
+                                    index: UNIQ.into(),
+                                    key: Tuple(vec![Component::U64(rng.range(0, 4))]),
+                                }]
+                            }),
+                            cond: rng.chance(1, 4).then_some(Condition::Exists),
+                        }
+                    }
+                })
+                .collect();
+            return Req::Txn(Txn { conditions, ops });
         }
         let cond = match rng.below(4) {
             0 => Some(Condition::NotExists),
@@ -727,9 +1015,18 @@ impl Sim {
                     let node_down = self.nodes[(node - 1) as usize].replica.is_none();
                     if deadline <= self.now || node_down {
                         // Outcome unknown: the request may still be applied.
-                        // The checker uses the log, not this client's view.
                         self.tokens.remove(&token);
-                        self.clients[c].req = None;
+                        if let Some(req @ (Req::Write(_) | Req::Txn(_))) =
+                            self.clients[c].req.take()
+                        {
+                            self.unknown_token.insert(self.history.len(), token);
+                            self.history.push(linearize::Op {
+                                call: self.clients[c].invoked,
+                                ret: None,
+                                input: req,
+                                output: None,
+                            });
+                        }
                         self.stats.timeouts += 1;
                         self.clients[c].guess = self.clients[c].guess % NODES + 1;
                         true
@@ -751,11 +1048,18 @@ impl Sim {
             };
             // Every attempt gets a fresh tag, so the checker can tell
             // attempts apart in the log.
-            if let Req::Write(WriteOp::Put { value, .. }) = &mut req {
-                value.truncate(value.len().saturating_sub(TAG_LEN));
-                value.extend_from_slice(&TAG.to_be_bytes());
-                value.extend_from_slice(&self.next_tag.to_be_bytes());
-                self.next_tag += 1;
+            let ops: Vec<&mut WriteOp> = match &mut req {
+                Req::Write(op) => vec![op],
+                Req::Txn(t) => t.ops.iter_mut().collect(),
+                Req::Read(_) => Vec::new(),
+            };
+            for op in ops {
+                if let WriteOp::Put { value, .. } = op {
+                    value.truncate(value.len().saturating_sub(TAG_LEN));
+                    value.extend_from_slice(&TAG.to_be_bytes());
+                    value.extend_from_slice(&self.next_tag.to_be_bytes());
+                    self.next_tag += 1;
+                }
             }
             let node = self.clients[c].guess;
             let token = self.next_token;
@@ -775,6 +1079,10 @@ impl Sim {
                 Req::Write(op) => {
                     self.tokens.insert(token, (c, n.batch.len()));
                     n.batch.push((token, op));
+                }
+                Req::Txn(txn) => {
+                    self.tokens.insert(token, (c, 0));
+                    n.txns.push((token, txn));
                 }
                 Req::Read(_) => {
                     self.tokens.insert(token, (c, 0));
@@ -850,7 +1158,9 @@ fn replay(
     BTreeMap<(u64, usize), Result<WriteOutcome, Error>>,
     BTreeMap<Tuple, Vec<(u64, Option<u64>)>>,
     std::collections::BTreeSet<u64>,
+    BTreeMap<u64, Result<TxnOutcome, Error>>,
 ) {
+    let mut txn_results = BTreeMap::new();
     let mut tags = std::collections::BTreeSet::new();
     let mut model = Model::new();
     let mut results = BTreeMap::new();
@@ -885,12 +1195,68 @@ fn replay(
                 let idx: Vec<_> = c.indexes.into_iter().map(wire::index_def_from_pb).collect();
                 let _ = model.create_keyspace(&c.name, &idx);
             }
-            ipb::command::Cmd::CreateIndex(_) | ipb::command::Cmd::Txn(_) => {
-                unreachable!("not used here")
+            ipb::command::Cmd::Txn(t) => {
+                let txn = wire::txn_from_pb(t).unwrap();
+                tags.extend(txn.ops.iter().filter_map(put_tag));
+                txn_results.insert(i, model.apply_txn(&txn));
+                for op in &txn.ops {
+                    let (WriteOp::Put { pk, .. } | WriteOp::Delete { pk, .. }) = op else {
+                        unreachable!("the simulation only puts and deletes");
+                    };
+                    let v = model.get(KS, pk).unwrap().map(|r| r.version);
+                    let h = history.entry(pk.clone()).or_default();
+                    if h.last().map(|(_, v)| *v) != Some(v) {
+                        h.push((i, v));
+                    }
+                }
             }
+            ipb::command::Cmd::CreateIndex(_) => unreachable!("not used here"),
         }
     }
-    (model, results, history, tags)
+    (model, results, history, tags, txn_results)
+}
+
+/// The history with each unknown outcome settled as a retry with an
+/// idempotency key would settle it (TODO T-011): a request whose client
+/// never learned its outcome is dropped if it never took effect, and
+/// otherwise gets the result it had. The simulator noted where each request
+/// was proposed; by Raft's log matching its entry is in the agreed log
+/// exactly if the log holds the same term at that index, and replaying the
+/// log gives its result. Its return time stays unknown, so the checker
+/// still has to find where it fits. Without this, every timed-out write
+/// stays a candidate for the whole run and the search cannot finish.
+fn resolve_unknown(
+    sim: &Sim,
+    upto: u64,
+    results: &BTreeMap<(u64, usize), Result<WriteOutcome, Error>>,
+    txn_results: &BTreeMap<u64, Result<TxnOutcome, Error>>,
+) -> Vec<linearize::Op<Req, Seen>> {
+    let mut out = Vec::with_capacity(sim.history.len());
+    for (i, o) in sim.history.iter().enumerate() {
+        if o.ret.is_some() {
+            out.push(o.clone());
+            continue;
+        }
+        let Some(&(index, term, pos)) = sim.unknown_token.get(&i).and_then(|t| sim.proposed.get(t))
+        else {
+            continue;
+        };
+        if index > upto || sim.log.get(&index).is_none_or(|(t, _)| *t != term) {
+            continue;
+        }
+        let seen = match &o.input {
+            Req::Write(_) => {
+                Seen::Write(results[&(index, pos)].clone().map_err(|e| discriminant(&e)))
+            }
+            Req::Txn(_) => Seen::Txn(txn_seen(&txn_results[&index])),
+            Req::Read(_) => unreachable!("reads have no unknown outcomes"),
+        };
+        out.push(linearize::Op {
+            output: Some(seen),
+            ..o.clone()
+        });
+    }
+    out
 }
 
 fn version_at(h: &[(u64, Option<u64>)], index: u64) -> Option<u64> {
@@ -936,11 +1302,23 @@ fn run(seed: u64, ms: u64) -> Stats {
         .map(|n| n.replica.as_ref().unwrap().applied())
         .collect();
     let upto = sim.max_applied;
-    let (model, results, history, tags) = replay(&sim.log, upto);
+    let (model, results, history, tags, txn_results) = replay(&sim.log, upto);
     for t in &sim.rejected {
         assert!(
             !tags.contains(t),
             "{ctx}: a put answered NotLeader was executed (attempt {t})"
+        );
+    }
+    // Exactly, current versions of failed conditions included (R-TXN-8).
+    for (i, outcome) in &sim.txn_acks {
+        assert!(
+            *i <= upto && *i > 0,
+            "{ctx}: transaction acked at index {i} is not in the final log"
+        );
+        let want = &txn_results[i];
+        assert!(
+            want.as_ref() == Ok(outcome),
+            "{ctx}: transaction at {i} acked {outcome:?}, model says {want:?}"
         );
     }
     for a in &sim.acks {
@@ -973,6 +1351,22 @@ fn run(seed: u64, ms: u64) -> Stats {
             r.pk, r.version, r.hi
         );
     }
+    // Linearizability, from the clients' view alone (R-VER-3).
+    let mut init = Model::new();
+    init.create_keyspace(KS, &[IndexDef::new(UNIQ, true)])
+        .expect("schema");
+    let history = resolve_unknown(&sim, upto, &results, &txn_results);
+    match linearize::check(&Spec, SpecState::new(init), &history, 2_000_000) {
+        linearize::Verdict::Linearizable => sim.stats.linearized += 1,
+        linearize::Verdict::Unknown => sim.stats.undecided += 1,
+        linearize::Verdict::Violation { stuck } => {
+            let ops: Vec<_> = stuck.iter().map(|&i| &history[i]).collect();
+            panic!(
+                "{ctx}: not linearizable ({} operations); no order can place any of these next: {ops:#?}",
+                history.len()
+            );
+        }
+    }
     // Convergence: every replica holds the model's state.
     for (i, n) in sim.nodes.iter().enumerate() {
         let r = n.replica.as_ref().unwrap();
@@ -990,7 +1384,7 @@ fn run(seed: u64, ms: u64) -> Stats {
     sim.stats
 }
 
-// spec: R-VER-2, R-VER-3, R-HA-1, R-HA-2, R-HA-3, R-CONS-1, R-STOR-3
+// spec: R-VER-2, R-VER-3, R-HA-1, R-HA-2, R-HA-3, R-CONS-1, R-STOR-3, R-TXN-1, R-TXN-3
 #[test]
 fn replicated_group_is_consistent_under_faults() {
     let mut total = Stats::default();
@@ -1008,9 +1402,22 @@ fn replicated_group_is_consistent_under_faults() {
         total.applied_ahead += s.applied_ahead;
         total.slow_disks += s.slow_disks;
         total.process_crashes += s.process_crashes;
+        total.linearized += s.linearized;
+        total.undecided += s.undecided;
+        total.txns_acked += s.txns_acked;
+        total.txns_committed += s.txns_committed;
     }
     eprintln!("simulation: {total:?}");
     assert!(total.writes_acked > 0 && total.reads_ok > 0);
+    assert!(
+        total.txns_committed > 0 && total.txns_committed < total.txns_acked,
+        "transactions should both commit and abort"
+    );
+    // Every history must be decided: an undecided one checks nothing.
+    assert_eq!(
+        total.undecided, 0,
+        "the linearizability checker ran out of budget"
+    );
     assert!(
         total.applied_ahead > 0,
         "no entry was applied ahead of its own fsync"

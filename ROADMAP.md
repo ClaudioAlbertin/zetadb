@@ -120,8 +120,9 @@ Not done, carried forward:
   The server's write maxima and W4 depend on it.
 - **Snapshots** are one message, ≤ 256 MiB. They need streaming in chunks,
   with flow control.
-- A **linearizability checker** (R-VER-3). The simulator's checker covers
-  stale reads and model equivalence, not full linearizability.
+- ~~A **linearizability checker** (R-VER-3)~~: done for the simulator
+  (E-0074), black-box. Still to do: record histories from real clusters,
+  which needs idempotent retries to settle unknown outcomes (TODO T-011).
 - **Failover benchmark** with injected latency between zones; zone-aware
   placement (R-HA-1).
 - The real-directory `Vfs` and the server loop are covered only by e2e

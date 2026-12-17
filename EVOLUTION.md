@@ -2004,3 +2004,47 @@ plus operations, 256, as SPEC §2.3 now says.
 engine and the model; dropping the abort's discard fails it at once. The
 simulator sends transfers among its other requests and checks them for
 linearizability. An end-to-end test runs a transfer over a real socket.
+
+## E-0074 · 2026-12-17 · Decision · A black-box linearizability checker
+
+**Context.** R-VER-3 asks for histories checked in the style of Porcupine
+or Elle, under the simulator and on real clusters. The simulator checked
+reads against the agreed log, which only a simulation can see.
+
+**Decision.** `zeta_core::linearize` is a Wing–Gong search with Lowe's
+memoization (the algorithm of Porcupine), generic over a sequential
+model. It sees only what clients saw: call and return times, results, and
+which outcomes they never learned. The simulator checks every run with
+the reference model as the specification; the state is the whole
+database, because versions come from one counter (R-DATA-11) and unique
+indexes couple records, so histories cannot be split per key.
+
+**What it took.** The first version did not finish on simulator histories:
+a seed has about 6,000 operations, and 2,000 of them have unknown
+outcomes, since faults make clients time out constantly. Three changes
+made every seed decide in about 0.1 s:
+- Known outcomes are tried before unknown ones, which wait in a list of
+  their own.
+- In the simulator, an unknown outcome is settled as a retry with an
+  idempotency key would settle it (TODO T-011): the simulator notes the
+  index and term of each proposal, so by Raft's log matching it knows
+  whether the request is in the agreed log; if it is, the operation gets
+  the result it had, with its return time still unknown, and otherwise it
+  is dropped. Matching requests to the log by content was tried first:
+  identical deletes made the choice of copy matter, and keeping the
+  earliest or the latest copy either stalled the search or produced a
+  false violation.
+- An operation that leaves the state unchanged (a read, a write whose
+  condition failed) is placed as soon as it can be, and the choice is
+  never revisited. That is safe: it can move to that point in any valid
+  order, since it changes nothing and all it must follow is placed. Before
+  this, each such operation doubled the cost of every backtrack across it.
+
+**Evidence.** 160 seeds of 20 s, with 90,607 transactions among the
+operations: all linearizable, none undecided; the default 16 seeds add
+under a second to the test. With an abort that keeps its writes, the
+checker alone (white-box checks disabled) fails seed 0.
+
+**Open.** On a real cluster, unknown outcomes stay unknown until clients
+retry with idempotency keys; until then a long faulty run may not decide.
+Recording histories from the benchmark driver is the next step.
