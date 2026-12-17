@@ -1,0 +1,5 @@
+{"label":"redis-3node","target":"redis","workload":"w1","concurrency":64,"records":100000,"duration_s":30,"ops_per_s":165170,"p50_ms":0.320,"p95_ms":0.777,"p99_ms":1.020,"p999_ms":1.706,"max_ms":9.023,"errors":0}
+{"label":"redis-3node","target":"redis","workload":"w2","concurrency":64,"records":100000,"duration_s":30,"ops_per_s":3756,"p50_ms":16.311,"p95_ms":27.567,"p99_ms":37.759,"p999_ms":66.751,"max_ms":466.431,"errors":16}
+{"label":"redis-3node","target":"redis","workload":"w3","concurrency":64,"records":100000,"duration_s":30,"ops_per_s":3892,"p50_ms":14.719,"p95_ms":28.303,"p99_ms":46.271,"p999_ms":286.463,"max_ms":449.791,"errors":0}
+{"label":"redis-3node","target":"redis","workload":"w4","concurrency":64,"records":100000,"duration_s":30,"ops_per_s":2049,"p50_ms":31.007,"p95_ms":34.463,"p99_ms":44.031,"p999_ms":52.447,"max_ms":64.191,"errors":0}
+{"label":"redis-3node","target":"redis","workload":"w5","concurrency":64,"records":100000,"duration_s":30,"ops_per_s":7527,"p50_ms":5.883,"p95_ms":20.751,"p99_ms":26.191,"p999_ms":50.399,"max_ms":229.759,"errors":0}

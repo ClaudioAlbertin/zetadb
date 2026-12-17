@@ -34,6 +34,9 @@ struct Opts {
     addrs: Vec<String>,
     pg: String,
     redis: String,
+    /// After each Redis write, wait until it is in the append-only file on
+    /// this many nodes: the primary and this many replicas (WAITAOF).
+    redis_waitaof: Option<(u32, u32)>,
     sqlite: String,
     pd: String,
     fdb: String,
@@ -55,6 +58,7 @@ fn parse() -> Opts {
         addrs: vec!["127.0.0.1:7400".into()],
         pg: "host=127.0.0.1 user=postgres password=postgres dbname=postgres".into(),
         redis: "redis://127.0.0.1:6379".into(),
+        redis_waitaof: None,
         sqlite: "bench.sqlite".into(),
         pd: "127.0.0.1:2379".into(),
         fdb: "/etc/foundationdb/fdb.cluster".into(),
@@ -83,6 +87,11 @@ fn parse() -> Opts {
             "--addr" => o.addrs = v().split(',').map(str::to_string).collect(),
             "--pg" => o.pg = v(),
             "--redis" => o.redis = v(),
+            "--redis-waitaof" => {
+                let v = v();
+                let (l, r) = v.split_once(',').expect("--redis-waitaof LOCAL,REPLICAS");
+                o.redis_waitaof = Some((l.parse().expect("local"), r.parse().expect("replicas")));
+            }
             "--sqlite" => o.sqlite = v(),
             "--pd" => o.pd = v(),
             "--fdb" => o.fdb = v(),
@@ -133,7 +142,11 @@ fn pick(w: &str, rng: &mut SimRng, records: u64, next_id: &AtomicU64) -> Op {
 enum Driver {
     Zeta(Client),
     Pg(Arc<tokio_postgres::Client>, Arc<PgStatements>),
-    Redis(redis::aio::MultiplexedConnection, Arc<RedisScripts>),
+    Redis(
+        redis::aio::MultiplexedConnection,
+        Arc<RedisScripts>,
+        Option<(u32, u32)>,
+    ),
     Sqlite(Arc<std::sync::Mutex<rusqlite::Connection>>),
     Tikv(Arc<tikv_client::TransactionClient>),
     Fdb(Arc<fdb::Db>),
@@ -389,9 +402,9 @@ impl Driver {
                 Op::Scan(t) => c.query(&s.scan, &[&(t as i64)]).await.map(|_| ()),
             }
             .map_err(|e| e.to_string()),
-            Driver::Redis(c, s) => {
+            Driver::Redis(c, s, waitaof) => {
                 let mut c = c.clone();
-                match *op {
+                let r = match *op {
                     Op::Read(id) => redis::cmd("HGETALL")
                         .arg(format!("r:{id}"))
                         .query_async::<Vec<Vec<u8>>>(&mut c)
@@ -421,7 +434,29 @@ impl Driver {
                         .await
                         .map(|_| ()),
                 }
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string());
+                // A write counts once it is durable on enough nodes. This
+                // connection serves one client at a time, so WAITAOF waits
+                // for exactly this write.
+                match (r, waitaof, op) {
+                    (Ok(()), Some((local, replicas)), Op::Insert(_) | Op::Update(_)) => {
+                        redis::cmd("WAITAOF")
+                            .arg(*local)
+                            .arg(*replicas)
+                            .arg(5000)
+                            .query_async::<(u32, u32)>(&mut c)
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|(l, r)| {
+                                if l >= *local && r >= *replicas {
+                                    Ok(())
+                                } else {
+                                    Err(format!("WAITAOF: {l} local, {r} replicas"))
+                                }
+                            })
+                    }
+                    (r, ..) => r,
+                }
             }
             Driver::Tikv(c) => {
                 use tikv_client::TransactionOptions;
@@ -574,11 +609,16 @@ async fn drivers(o: &Opts) -> Vec<Driver> {
         let scripts = Arc::new(RedisScripts::new());
         let mut v = Vec::new();
         for _ in 0..o.connections {
+            // The client's own 500 ms response timeout would fail writes
+            // that WAITAOF holds for fsyncs on two nodes; allow what the
+            // latency histogram can record.
+            let cfg = redis::AsyncConnectionConfig::new()
+                .set_response_timeout(Some(Duration::from_secs(60)));
             let c = client
-                .get_multiplexed_async_connection()
+                .get_multiplexed_async_connection_with_config(&cfg)
                 .await
                 .expect("connect to redis");
-            v.push(Driver::Redis(c, scripts.clone()));
+            v.push(Driver::Redis(c, scripts.clone(), o.redis_waitaof));
         }
         v
     } else if o.target == "tikv" {

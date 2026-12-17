@@ -16,7 +16,7 @@
 # the three copies are flushed, as a Raft majority. Losing a machine loses
 # no acknowledged write, and both pay the same price for sharing one disk.
 #
-# `tigerbeetle` is a 3-replica TigerBeetle cluster (2 CPUs each) running
+# `tigerbeetle` (run only when named) is a 3-replica TigerBeetle cluster (2 CPUs each) running
 # its own `benchmark` command: accounts, then transfers in batches of 8,189,
 # each transfer one record and two balance updates, committed once a
 # replication quorum has it durable. It is a ledger, not a key-value store,
@@ -25,13 +25,19 @@
 # (ROADMAP). It gets 3 GiB per replica: it allocates about 2.3 GiB up front
 # even with the smallest grid cache, and 2 GiB is killed for lack of memory.
 #
+# `redis3` is one Redis Cluster shard, a primary and two replicas, each
+# fsyncing every write, with WAITAOF making a write wait until two of the
+# three have it on disk: Zeta's guarantee, though Redis's failover can still
+# lose acknowledged writes (it is not consensus).
+#
 # Caveat: all containers share one host disk and the host's CPUs, so the
 # replicas' fsyncs contend with each other in a way they would not on
 # separate machines, and the network between them has almost no latency.
 #
 # Usage: scripts/bench-stage2.sh [duration_s] [records] [concurrency] [targets]
-#   targets: comma-separated subset of zeta1,zeta3,postgres,pgsync,redis,
-#            sqlite,tikv,fdb,tigerbeetle (default: all)
+#   targets: comma-separated subset of zeta1,zeta3,postgres,pgsync,redis,redis3,
+#            sqlite,tikv,fdb (default), and tigerbeetle (only on request:
+#            deferred, see ROADMAP)
 # FDB_VERSION (default 7.4.11) picks the FoundationDB server image, and the
 # client library taken from it (scripts/build-linux.sh).
 set -euo pipefail
@@ -39,7 +45,7 @@ cd "$(dirname "$0")/.."
 DURATION=${1:-20}
 RECORDS=${2:-200000}
 CONCURRENCY=${3:-64}
-TARGETS=${4:-zeta1,zeta3,postgres,pgsync,redis,sqlite,tikv,fdb,tigerbeetle}
+TARGETS=${4:-zeta1,zeta3,postgres,pgsync,redis,redis3,sqlite,tikv,fdb}
 CPUS=2
 MEM=2g
 NET=zeta-bench
@@ -52,7 +58,7 @@ TB_TRANSFERS=${TB_TRANSFERS:-2000000}
 
 scripts/build-linux.sh
 
-NODES="zeta-n1 zeta-n2 zeta-n3 zeta-pg zeta-pg2 zeta-pg3 zeta-redis zeta-sqlite zeta-pd zeta-tikv zeta-fdb zeta-tb1 zeta-tb2 zeta-tb3"
+NODES="zeta-n1 zeta-n2 zeta-n3 zeta-pg zeta-pg2 zeta-pg3 zeta-redis zeta-redis2 zeta-redis3 zeta-sqlite zeta-pd zeta-tikv zeta-fdb zeta-tb1 zeta-tb2 zeta-tb3"
 cleanup() {
   docker rm -f $NODES >/dev/null 2>&1 || true
   [ -z "${FDB_DIR:-}" ] || rm -rf "$FDB_DIR"
@@ -148,6 +154,31 @@ if [[ ",$TARGETS," == *",redis,"* ]]; then
     redis:7 redis-server --appendonly yes --appendfsync always --save "" >/dev/null
   sleep 2
   run_bench redis redis-1node --redis redis://zeta-redis:6379
+  docker rm -f zeta-redis >/dev/null
+  docker volume rm -f zeta-redis-data >/dev/null
+fi
+
+if [[ ",$TARGETS," == *",redis3,"* ]]; then
+  echo "== Redis, primary and 2 replicas, WAITAOF 1 1"
+  # One Redis Cluster shard. Every node appends and fsyncs each write; the
+  # driver follows each write with WAITAOF 1 1, which returns once it is
+  # fsynced on the primary and on one replica: a majority, as Raft. One
+  # connection per client, so WAITAOF waits for that client's write only;
+  # it costs one more round trip on this network than a pipeline would.
+  for n in zeta-redis zeta-redis2 zeta-redis3; do
+    if [ $n = zeta-redis ]; then of=(); else of=(--replicaof zeta-redis 6379); fi
+    docker run -d --name $n --network $NET --cpus $CPUS --memory $MEM -v $n-data:/data \
+      redis:7 redis-server --appendonly yes --appendfsync always --save "" ${of[@]+"${of[@]}"} >/dev/null
+  done
+  for _ in $(seq 1 30); do
+    [ "$(docker exec zeta-redis redis-cli info replication | grep -c 'state=online')" = 2 ] && break
+    sleep 1
+  done
+  if [ "$(docker exec zeta-redis redis-cli info replication | grep -c 'state=online')" != 2 ]; then
+    echo "the replicas did not come online" >&2
+    exit 1
+  fi
+  run_bench redis redis-3node --redis redis://zeta-redis:6379 --redis-waitaof 1,1 --connections "$CONCURRENCY"
 fi
 
 if [[ ",$TARGETS," == *",sqlite,"* ]]; then
