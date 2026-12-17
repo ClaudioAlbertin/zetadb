@@ -465,6 +465,13 @@ keeps the guarantee of R-CONS-1.
   each request straight to a node that can serve it, which saves a network
   hop. Any node also accepts any request and forwards it, so a simple client
   works too, and a stale map costs a redirect, never a wrong answer.
+  - A request whose frame sets the `NO_FORWARD` flag is answered
+    `NOT_LEADER` with the leader's address instead, so a smart client
+    learns where to go. A node forwarding a request sets the flag, so a
+    request is forwarded at most once.
+  - A forwarded request keeps its deadline and its origin (R-API-6). If
+    the forwarding node loses its connection to the leader after sending,
+    the outcome is unknown, as for any request (R-API-5).
 - **R-WIRE-3** There is a small HTTP endpoint for admin, health and metrics.
   It is never on the data path.
 - **R-WIRE-4** [OPEN] Which client languages, and in what order. Rust first;

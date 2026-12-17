@@ -250,7 +250,8 @@ impl Conn {
             op: Some(op),
         };
         let mut frame = BytesMut::new();
-        wire::encode_frame(&mut frame, id, MSG_REQUEST, &req);
+        // This client follows leaders itself: redirect it, never forward.
+        wire::encode_frame_with(&mut frame, id, MSG_REQUEST, wire::FLAG_NO_FORWARD, &req);
         if self.frames.send(frame).await.is_err() {
             return Err(not_sent("connection closed"));
         }

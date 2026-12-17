@@ -43,6 +43,12 @@ pub const MSG_RAFT: u16 = 3;
 /// snapshot fetches and storage debt.
 pub const MSG_PEER: u16 = 4;
 
+/// Request flag: answer `NOT_LEADER` with the leader's address rather than
+/// forward the request to it (R-WIRE-2). Smart clients set it, since they
+/// learn leaders from the answer, and so does a node forwarding a request,
+/// so a request is forwarded at most once.
+pub const FLAG_NO_FORWARD: u16 = 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub len: u32,
@@ -64,12 +70,23 @@ impl Header {
 
 /// Append a complete frame (header and body) to `out`.
 pub fn encode_frame(out: &mut BytesMut, request_id: u64, msg_type: u16, msg: &impl Message) {
+    encode_frame_with(out, request_id, msg_type, 0, msg);
+}
+
+/// [`encode_frame`] with header flags (`FLAG_*`).
+pub fn encode_frame_with(
+    out: &mut BytesMut,
+    request_id: u64,
+    msg_type: u16,
+    flags: u16,
+    msg: &impl Message,
+) {
     let len = msg.encoded_len();
     out.reserve(HEADER_LEN + len);
     out.put_u32(len as u32);
     out.put_u64(request_id);
     out.put_u16(msg_type);
-    out.put_u16(0);
+    out.put_u16(flags);
     msg.encode(out).expect("BytesMut grows as needed");
 }
 
