@@ -413,3 +413,91 @@ async fn malformed_transactions_are_refused() {
     ));
     assert_eq!(c.get("k", &tuple![1000u64]).await.unwrap(), None);
 }
+
+/// One request over a raw connection, as a client that controls its own
+/// session and sequence numbers would send it.
+async fn raw_call(
+    addr: std::net::SocketAddr,
+    origin: Option<Origin>,
+    op: zeta_proto::pb::request::Op,
+) -> zeta_proto::pb::Response {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    raw_call_on(&mut s, origin, op).await
+}
+
+async fn raw_call_on(
+    s: &mut tokio::net::TcpStream,
+    origin: Option<Origin>,
+    op: zeta_proto::pb::request::Op,
+) -> zeta_proto::pb::Response {
+    use prost::Message;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zeta_proto::{self as wire, pb};
+    let mut out = bytes::BytesMut::new();
+    let req = pb::Request {
+        timeout_ms: 5000,
+        origin: origin.map(wire::origin_to_pb),
+        op: Some(op),
+    };
+    wire::encode_frame(&mut out, 1, wire::MSG_REQUEST, &req);
+    s.write_all(&out).await.unwrap();
+    let mut h = [0u8; wire::HEADER_LEN];
+    s.read_exact(&mut h).await.unwrap();
+    let h = wire::Header::decode(&h);
+    let mut body = vec![0u8; h.len as usize];
+    s.read_exact(&mut body).await.unwrap();
+    pb::Response::decode(&body[..]).unwrap()
+}
+
+/// A write sent twice in a session with the same sequence number, as a
+/// retry after a lost answer would be, is applied once: the retry gets the
+/// first answer, even though it carries another value. A write in a session
+/// never registered is refused unexecuted.
+// spec: R-API-6, R-API-5
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_write_is_applied_once() {
+    use zeta_proto::{self as wire, pb};
+    let (server, c) = start().await;
+    c.create_keyspace("k", &[]).await.unwrap();
+    let session = 0x5eed_u128;
+    let put = |v: u8| {
+        wire::write_op_to_pb(&WriteOp::Put {
+            keyspace: "k".into(),
+            pk: tuple![1u64],
+            value: vec![v],
+            keys: None,
+            cond: None,
+        })
+    };
+    let unregistered = raw_call(server.addr, Some(Origin { session, seq: 0 }), put(1)).await;
+    let Some(pb::response::Result::Error(e)) = unregistered.result else {
+        panic!("{unregistered:?}");
+    };
+    assert_eq!(wire::error_from_pb(e), Error::SessionExpired);
+    assert_eq!(c.get("k", &tuple![1u64]).await.unwrap(), None);
+
+    let register = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
+        session: wire::session_to_pb(session),
+    });
+    for _ in 0..2 {
+        let r = raw_call(server.addr, None, register.clone()).await;
+        assert!(
+            matches!(r.result, Some(pb::response::Result::Ok(_))),
+            "{r:?}"
+        );
+    }
+    let o = Some(Origin { session, seq: 7 });
+    let first = raw_call(server.addr, o, put(1)).await;
+    let retry = raw_call(server.addr, o, put(2)).await;
+    assert!(matches!(first.result, Some(pb::response::Result::Write(_))));
+    assert_eq!(first, retry, "the retry gets the first answer");
+    let rec = c.get("k", &tuple![1u64]).await.unwrap().unwrap();
+    assert_eq!(rec.value, vec![1]);
+    // The next sequence number is a new request.
+    let next = raw_call(server.addr, Some(Origin { session, seq: 8 }), put(3)).await;
+    assert_ne!(next, first);
+    assert_eq!(
+        c.get("k", &tuple![1u64]).await.unwrap().unwrap().value,
+        vec![3]
+    );
+}

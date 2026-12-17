@@ -40,7 +40,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use zeta_core::lsm::pace::Pacer;
-use zeta_core::{Db, DbOptions, Error, IndexDef, ScanRequest, Txn, WriteOp};
+use zeta_core::{Db, DbOptions, Error, IndexDef, Origin, ScanRequest, Txn, WriteOp};
 use zeta_proto::{
     self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, pb,
 };
@@ -125,6 +125,7 @@ enum Input {
     Raft(RaftMessage),
     Write {
         op: WriteOp,
+        origin: Option<Origin>,
         bytes: usize,
         deadline: Instant,
         reply: oneshot::Sender<Result<Reply, Error>>,
@@ -132,12 +133,15 @@ enum Input {
     /// A transaction, proposed in its own log entry (R-TXN-3).
     Txn {
         txn: Txn,
+        origin: Option<Origin>,
         bytes: usize,
         deadline: Instant,
         reply: oneshot::Sender<Result<Reply, Error>>,
     },
     CreateKeyspace(String, Vec<IndexDef>, oneshot::Sender<Result<Reply, Error>>),
     CreateIndex(String, IndexDef, oneshot::Sender<Result<Reply, Error>>),
+    /// Register a client session (R-API-6).
+    RegisterSession(u128, oneshot::Sender<Result<Reply, Error>>),
     Read(oneshot::Sender<Result<(), Error>>),
     /// Hand off leadership (R-HA-4), then stop; acknowledged when done.
     Shutdown(smpsc::Sender<()>),
@@ -152,9 +156,10 @@ impl Input {
     fn admitted_bytes(&self) -> Option<usize> {
         match self {
             Input::Write { bytes, .. } | Input::Txn { bytes, .. } => Some(*bytes),
-            Input::CreateKeyspace(..) | Input::CreateIndex(..) | Input::Read(_) => {
-                Some(SMALL_REQUEST)
-            }
+            Input::CreateKeyspace(..)
+            | Input::CreateIndex(..)
+            | Input::RegisterSession(..)
+            | Input::Read(_) => Some(SMALL_REQUEST),
             Input::Raft(_) | Input::Shutdown(_) | Input::Kill | Input::Persisted => None,
         }
     }
@@ -344,7 +349,7 @@ struct Driver {
     cfg: Config,
     waiting: HashMap<Token, Waiter>,
     next_token: Token,
-    batch: Vec<(Token, WriteOp)>,
+    batch: Vec<(Token, Option<Origin>, WriteOp)>,
     batch_bytes: usize,
 }
 
@@ -472,6 +477,7 @@ impl Driver {
             Input::Raft(m) => self.replica.step(m),
             Input::Write {
                 op,
+                origin,
                 bytes,
                 deadline,
                 reply,
@@ -486,11 +492,12 @@ impl Driver {
                     self.flush_batch();
                 }
                 let t = self.token(Waiter::Write(reply));
-                self.batch.push((t, op));
+                self.batch.push((t, origin, op));
                 self.batch_bytes += bytes;
             }
             Input::Txn {
                 txn,
+                origin,
                 deadline,
                 reply,
                 ..
@@ -502,7 +509,7 @@ impl Driver {
                 // Writes queued before it go first.
                 self.flush_batch();
                 let t = self.token(Waiter::Write(reply));
-                self.replica.propose(Proposal::Txn(t, txn));
+                self.replica.propose(Proposal::Txn(t, origin, txn));
             }
             Input::CreateKeyspace(name, idx, reply) => {
                 self.flush_batch();
@@ -513,6 +520,11 @@ impl Driver {
                 self.flush_batch();
                 let t = self.token(Waiter::Write(reply));
                 self.replica.propose(Proposal::CreateIndex(t, ks, idx));
+            }
+            Input::RegisterSession(id, reply) => {
+                self.flush_batch();
+                let t = self.token(Waiter::Write(reply));
+                self.replica.propose(Proposal::RegisterSession(t, id));
             }
             Input::Read(reply) => {
                 // Draining a long queue takes time: the lease check must see
@@ -805,9 +817,22 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
         Duration::from_millis(req.timeout_ms as u64)
     };
     let deadline = Instant::now() + timeout;
+    let origin = wire::origin_from_pb(req.origin)?;
     let op = req
         .op
         .ok_or_else(|| Error::InvalidArgument("request without an operation".into()))?;
+    // Only writes run in a session (R-API-6); an origin anywhere else would
+    // promise a deduplication that does not happen.
+    if origin.is_some()
+        && !matches!(
+            op,
+            Op::Put(_) | Op::AddKeys(_) | Op::RemoveKeys(_) | Op::Delete(_) | Op::Txn(_)
+        )
+    {
+        return Err(Error::InvalidArgument(
+            "only writes and transactions carry an origin".into(),
+        ));
+    }
     let (tx, rx) = oneshot::channel();
     match op {
         Op::Get(g) => {
@@ -884,6 +909,10 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
                 tx,
             ),
         )?,
+        Op::RegisterSession(r) => submit(
+            ctx,
+            Input::RegisterSession(wire::session_from_pb(&r.session)?, tx),
+        )?,
         Op::Txn(t) => {
             let bytes = t.encoded_len() + 64;
             let txn = wire::txn_from_pb(t)?;
@@ -893,6 +922,7 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
                 ctx,
                 Input::Txn {
                     txn,
+                    origin,
                     bytes,
                     deadline,
                     reply: tx,
@@ -909,6 +939,7 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
                 ctx,
                 Input::Write {
                     op,
+                    origin,
                     bytes,
                     deadline,
                     reply: tx,

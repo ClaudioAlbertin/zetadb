@@ -52,7 +52,7 @@ use raft::{
 };
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::Vfs;
-use zeta_core::{Db, DbOptions, Error, IndexDef, Txn, TxnOutcome, WriteOp, WriteOutcome};
+use zeta_core::{Db, DbOptions, Error, IndexDef, Origin, Txn, TxnOutcome, WriteOp, WriteOutcome};
 use zeta_proto::{self as wire, ipb};
 
 use crate::log::{InlineWriter, LogWriter, RaftLog};
@@ -106,11 +106,15 @@ pub struct ReplicaConfig {
 }
 
 pub enum Proposal {
-    Write(Vec<(Token, WriteOp)>),
+    /// Writes, each with its place in a client session if sent in one
+    /// (R-API-6).
+    Write(Vec<(Token, Option<Origin>, WriteOp)>),
     CreateKeyspace(Token, String, Vec<IndexDef>),
     CreateIndex(Token, String, IndexDef),
     /// A transaction, all or nothing in one log entry (R-TXN-1, R-TXN-3).
-    Txn(Token, Txn),
+    Txn(Token, Option<Origin>, Txn),
+    /// Register a client session (R-API-6); answered with `Reply::Ok`.
+    RegisterSession(Token, u128),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -427,12 +431,16 @@ impl Replica {
 
     /// Propose a command. Replies arrive in [`Output::replies`].
     pub fn propose(&mut self, p: Proposal) {
+        let mut origin = None;
         let (cmd, waiting) = match p {
             Proposal::Write(ops) => {
                 let batch = ipb::WriteBatch {
-                    ops: ops.iter().map(|(_, op)| wire::log_op_to_pb(op)).collect(),
+                    ops: ops
+                        .iter()
+                        .map(|(_, o, op)| wire::log_op_from_origin_to_pb(op, *o))
+                        .collect(),
                 };
-                let tokens = ops.into_iter().map(|(t, _)| t).collect();
+                let tokens = ops.into_iter().map(|(t, _, _)| t).collect();
                 (ipb::command::Cmd::Write(batch), Waiting::Write(tokens))
             }
             Proposal::CreateKeyspace(t, name, idx) => (
@@ -449,16 +457,29 @@ impl Replica {
                 }),
                 Waiting::Admin(t),
             ),
-            Proposal::Txn(t, txn) => (
-                ipb::command::Cmd::Txn(wire::txn_to_pb(&txn)),
-                Waiting::Txn(t),
+            Proposal::Txn(t, o, txn) => {
+                origin = o.map(wire::origin_to_pb);
+                (
+                    ipb::command::Cmd::Txn(wire::txn_to_pb(&txn)),
+                    Waiting::Txn(t),
+                )
+            }
+            Proposal::RegisterSession(t, id) => (
+                ipb::command::Cmd::RegisterSession(wire::pb::RegisterSessionRequest {
+                    session: wire::session_to_pb(id),
+                }),
+                Waiting::Admin(t),
             ),
         };
         if !self.is_leader() {
             self.fail(waiting, not_leader());
             return;
         }
-        let data = ipb::Command { cmd: Some(cmd) }.encode_to_vec();
+        let data = ipb::Command {
+            cmd: Some(cmd),
+            origin,
+        }
+        .encode_to_vec();
         match self.node.propose(vec![], data) {
             Ok(()) => {
                 let index = self.node.raft.raft_log.last_index();
@@ -815,14 +836,27 @@ impl Replica {
         let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
         Ok(match cmd.cmd {
             Some(ipb::command::Cmd::Write(b)) => {
-                let ops = b
-                    .ops
-                    .into_iter()
-                    .map(wire::log_op_from_pb)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| bad(format!("bad op at {index}: {e}")))?;
-                let results = self.db.write_batch_at(&ops, at).map_err(io_err)?;
+                let (mut ops, mut origins) = (Vec::new(), Vec::new());
+                for op in b.ops {
+                    let origin = wire::origin_from_pb(op.origin.clone())
+                        .map_err(|e| bad(format!("bad origin at {index}: {e}")))?;
+                    origins.push(origin);
+                    ops.push(
+                        wire::log_op_from_pb(op)
+                            .map_err(|e| bad(format!("bad op at {index}: {e}")))?,
+                    );
+                }
+                let results = self
+                    .db
+                    .write_batch_from_at(&ops, &origins, at)
+                    .map_err(io_err)?;
                 Applied::Write(results)
+            }
+            Some(ipb::command::Cmd::RegisterSession(r)) => {
+                let id = wire::session_from_pb(&r.session)
+                    .map_err(|e| bad(format!("bad session at {index}: {e}")))?;
+                self.db.register_session_at(id, at).map_err(io_err)?;
+                Applied::Admin(Ok(()))
             }
             Some(ipb::command::Cmd::CreateKeyspace(c)) => {
                 let idx: Vec<_> = c.indexes.into_iter().map(wire::index_def_from_pb).collect();
@@ -852,7 +886,13 @@ impl Replica {
             Some(ipb::command::Cmd::Txn(t)) => {
                 let txn = wire::txn_from_pb(t)
                     .map_err(|e| bad(format!("bad transaction at {index}: {e}")))?;
-                Applied::Txn(self.db.write_txn_at(&txn, at).map_err(io_err)?)
+                let origin = wire::origin_from_pb(cmd.origin)
+                    .map_err(|e| bad(format!("bad origin at {index}: {e}")))?;
+                Applied::Txn(
+                    self.db
+                        .write_txn_from_at(&txn, origin, at)
+                        .map_err(io_err)?,
+                )
             }
             None => return Err(bad(format!("empty command at {index}"))),
         })

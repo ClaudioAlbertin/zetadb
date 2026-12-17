@@ -156,6 +156,9 @@ message ScanRequest {
 message Request {
   // Relative deadline in milliseconds; 0 means the server default (R-API-3).
   uint32 timeout_ms = 1;
+  // For a write or transaction sent in a client session (R-API-6): a retry
+  // carries the same and is executed at most once.
+  Origin origin = 2;
   oneof op {
     CreateKeyspaceRequest create_keyspace = 10;
     CreateIndexRequest create_index = 11;
@@ -167,7 +170,19 @@ message Request {
     GetByRequest get_by = 17;
     ScanRequest scan = 18;
     TxnRequest txn = 19;
+    RegisterSessionRequest register_session = 20;
   }
+}
+
+// A request's place in its client session (R-API-6).
+message Origin {
+  bytes session = 1; // 16 bytes, big-endian
+  uint64 seq = 2;
+}
+
+// Register a client session; idempotent. Answered with `ok`.
+message RegisterSessionRequest {
+  bytes session = 1; // 16 bytes, big-endian
 }
 
 message Record {
@@ -233,6 +248,9 @@ enum ErrorCode {
   // request was not executed; retrying elsewhere is safe. `message` holds
   // the leader's client address if known, otherwise it is empty.
   NOT_LEADER = 14;
+  // The request's session is unknown or was evicted; it was not executed.
+  // Register a new session (R-API-6).
+  SESSION_EXPIRED = 15;
 }
 
 message Error {

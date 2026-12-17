@@ -7,7 +7,7 @@ use std::ops::Bound;
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
 use zeta_core::{
-    Component, Condition, Error, IndexDef, IndexKey, Record, ScanItem, Target, Tuple, Txn,
+    Component, Condition, Error, IndexDef, IndexKey, Origin, Record, ScanItem, Target, Tuple, Txn,
     TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
 };
 
@@ -317,9 +317,15 @@ pub fn write_op_from_pb(op: pb::request::Op) -> Result<WriteOp, Error> {
 
 /// A write operation as stored in the replicated log.
 pub fn log_op_to_pb(op: &WriteOp) -> ipb::WriteOp {
+    log_op_from_origin_to_pb(op, None)
+}
+
+/// A write operation sent in a client session, as stored in the log.
+pub fn log_op_from_origin_to_pb(op: &WriteOp, origin: Option<Origin>) -> ipb::WriteOp {
     use ipb::write_op::Op as L;
     use pb::request::Op;
     ipb::WriteOp {
+        origin: origin.map(origin_to_pb),
         op: Some(match write_op_to_pb(op) {
             Op::Put(p) => L::Put(p),
             Op::AddKeys(a) => L::AddKeys(a),
@@ -339,6 +345,33 @@ pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
         L::RemoveKeys(r) => Op::RemoveKeys(r),
         L::Delete(d) => Op::Delete(d),
     })
+}
+
+pub fn session_to_pb(id: u128) -> bytes::Bytes {
+    bytes::Bytes::copy_from_slice(&id.to_be_bytes())
+}
+
+pub fn session_from_pb(b: &[u8]) -> Result<u128, Error> {
+    b.try_into()
+        .map(u128::from_be_bytes)
+        .map_err(|_| Error::InvalidArgument("a session id is 16 bytes".into()))
+}
+
+pub fn origin_to_pb(o: Origin) -> pb::Origin {
+    pb::Origin {
+        session: session_to_pb(o.session),
+        seq: o.seq,
+    }
+}
+
+pub fn origin_from_pb(o: Option<pb::Origin>) -> Result<Option<Origin>, Error> {
+    o.map(|o| {
+        Ok(Origin {
+            session: session_from_pb(&o.session)?,
+            seq: o.seq,
+        })
+    })
+    .transpose()
 }
 
 pub fn txn_to_pb(t: &Txn) -> pb::TxnRequest {
@@ -507,8 +540,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::Storage(_) => (C::Storage, None),
         Error::Corruption(_) => (C::Corruption, None),
         Error::NotLeader { .. } => (C::NotLeader, None),
-        // Not on the wire yet: nothing sends a request in a session.
-        Error::SessionExpired => (C::Unavailable, None),
+        Error::SessionExpired => (C::SessionExpired, None),
     };
     // The detail carried in each variant travels in `message`.
     let message = match e {
@@ -532,20 +564,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
 /// Limit names travel as text; map them back to the static names the core
 /// uses so errors round-trip exactly.
 fn limit_name(s: &str) -> &'static str {
-    for known in [
-        "key size",
-        "value size",
-        "indexes per keyspace",
-        "keys per record",
-        "scan limit",
-        "name length",
-        "transaction size",
-    ] {
-        if s == known {
-            return known;
-        }
-    }
-    "unknown limit"
+    zeta_core::limits::limit_name(s)
 }
 
 pub fn error_from_pb(e: pb::Error) -> Error {
@@ -570,6 +589,7 @@ pub fn error_from_pb(e: pb::Error) -> Error {
         C::NotLeader => Error::NotLeader {
             leader: if m.is_empty() { None } else { Some(m) },
         },
+        C::SessionExpired => Error::SessionExpired,
         C::Unspecified => Error::Unavailable(format!("unknown error code {}: {m}", e.code)),
     }
 }
@@ -691,6 +711,7 @@ mod tests {
             Error::UniqueViolation { index: "u".into() },
             Error::Overloaded,
             Error::NotLeader { leader: None },
+            Error::SessionExpired,
             Error::NotLeader {
                 leader: Some("10.0.0.1:7400".into()),
             },
@@ -703,6 +724,7 @@ mod tests {
     fn frame_header() {
         let mut out = BytesMut::new();
         let msg = pb::Request {
+            origin: None,
             timeout_ms: 5,
             op: Some(pb::request::Op::Get(pb::GetRequest {
                 keyspace: "a".into(),

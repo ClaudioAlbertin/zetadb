@@ -188,9 +188,9 @@ struct Node {
     /// While down: when it comes back.
     restart_at: u64,
     /// Client writes waiting to be proposed as one batch.
-    batch: Vec<(Token, WriteOp)>,
+    batch: Vec<(Token, Option<Origin>, WriteOp)>,
     /// Client transactions waiting to be proposed, one entry each.
-    txns: Vec<(Token, Txn)>,
+    txns: Vec<(Token, Option<Origin>, Txn)>,
     /// While stalled (its thread blocked, say on a slow fsync): until when.
     /// A stalled node gets no ticks, messages or requests; they wait.
     stalled_until: u64,
@@ -560,7 +560,7 @@ impl Sim {
                 && !stalled
             {
                 if !n.batch.is_empty() {
-                    let tokens: Vec<Token> = n.batch.iter().map(|(t, _)| *t).collect();
+                    let tokens: Vec<Token> = n.batch.iter().map(|(t, _, _)| *t).collect();
                     let before = r.last_entry();
                     r.propose(Proposal::Write(std::mem::take(&mut n.batch)));
                     // A refused proposal appends nothing: then the last
@@ -572,9 +572,9 @@ impl Sim {
                         }
                     }
                 }
-                for (t, txn) in std::mem::take(&mut n.txns) {
+                for (t, origin, txn) in std::mem::take(&mut n.txns) {
                     let before = r.last_entry();
-                    r.propose(Proposal::Txn(t, txn));
+                    r.propose(Proposal::Txn(t, origin, txn));
                     let (index, term) = r.last_entry();
                     if (index, term) != before {
                         self.proposed.insert(t, (index, term, 0));
@@ -1078,11 +1078,11 @@ impl Sim {
             match req {
                 Req::Write(op) => {
                     self.tokens.insert(token, (c, n.batch.len()));
-                    n.batch.push((token, op));
+                    n.batch.push((token, None, op));
                 }
                 Req::Txn(txn) => {
                     self.tokens.insert(token, (c, 0));
-                    n.txns.push((token, txn));
+                    n.txns.push((token, None, txn));
                 }
                 Req::Read(_) => {
                     self.tokens.insert(token, (c, 0));
@@ -1210,7 +1210,9 @@ fn replay(
                     }
                 }
             }
-            ipb::command::Cmd::CreateIndex(_) => unreachable!("not used here"),
+            ipb::command::Cmd::CreateIndex(_) | ipb::command::Cmd::RegisterSession(_) => {
+                unreachable!("not used here")
+            }
         }
     }
     (model, results, history, tags, txn_results)
@@ -1485,6 +1487,7 @@ fn isolated_leader_never_serves_stale_reads() {
                 } else if sim.now.is_multiple_of(5) {
                     r.propose(Proposal::Write(vec![(
                         u64::MAX,
+                        None,
                         WriteOp::Put {
                             keyspace: KS.into(),
                             pk: pk.clone(),

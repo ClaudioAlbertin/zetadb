@@ -15,7 +15,11 @@ message Command {
     zeta.v1.CreateIndexRequest create_index = 3;
     // A transaction, applied all or nothing (R-TXN-1).
     zeta.v1.TxnRequest txn = 4;
+    // Register a client session (R-API-6).
+    zeta.v1.RegisterSessionRequest register_session = 5;
   }
+  // The transaction's place in its client session, if sent in one.
+  zeta.v1.Origin origin = 10;
 }
 
 // Write operations from one or more clients, applied in order. Each op
@@ -31,4 +35,6 @@ message WriteOp {
     zeta.v1.RemoveKeysRequest remove_keys = 3;
     zeta.v1.DeleteRequest delete = 4;
   }
+  // The op's place in its client session, if sent in one (R-API-6).
+  zeta.v1.Origin origin = 5;
 }
