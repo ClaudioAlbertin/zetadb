@@ -28,6 +28,8 @@ pub type DbOptions = LsmOptions;
 
 pub struct Db {
     store: Lsm,
+    /// The state pinned for a snapshot being sent, and its applied index.
+    pinned: Mutex<Option<(u64, ReadView)>>,
     /// The memtable is frozen (so later made durable) only at applied
     /// indexes up to here: see [`Db::limit_freezes_to`].
     freeze_limit: std::sync::atomic::AtomicU64,
@@ -71,72 +73,189 @@ impl Db {
         }
         Ok(Db {
             store,
+            pinned: Mutex::new(None),
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             catalog: RwLock::new(Arc::new(catalog)),
             writer: Mutex::new(state),
         })
     }
 
-    /// The whole database as of the last applied index, for a Raft snapshot.
-    /// Returns that index and the data.
+    /// Pin the state as of the last applied index for a snapshot that
+    /// followers fetch in chunks ([`Db::snapshot_chunk`]), and return that
+    /// index. A pinned state at `min_index` or later is reused, so a
+    /// follower part way through fetching it can go on. One state is
+    /// pinned at a time; it keeps the runs and memtables it reads alive
+    /// until [`Db::unpin_snapshot`].
+    pub fn pin_snapshot(&self, min_index: u64) -> Result<u64> {
+        let mut pinned = self.pinned.lock().expect("pinned lock poisoned");
+        if let Some((index, _)) = pinned.as_ref()
+            && *index >= min_index
+        {
+            return Ok(*index);
+        }
+        let view = self.store.read();
+        let index = view_applied(&view)?;
+        *pinned = Some((index, view));
+        Ok(index)
+    }
+
+    /// Release the pinned snapshot state, if any.
+    pub fn unpin_snapshot(&self) {
+        *self.pinned.lock().expect("pinned lock poisoned") = None;
+    }
+
+    /// The index of the pinned snapshot state, if any.
+    pub fn pinned_snapshot(&self) -> Option<u64> {
+        self.pinned
+            .lock()
+            .expect("pinned lock poisoned")
+            .as_ref()
+            .map(|(i, _)| *i)
+    }
+
+    /// The next chunk of the snapshot pinned at `index`: the entries after
+    /// key `after` (from the start if `None`), at least one and about
+    /// `max_bytes` in all. `None` if that state is no longer pinned.
+    pub fn snapshot_chunk(
+        &self,
+        index: u64,
+        after: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> Result<Option<SnapshotChunk>> {
+        let view = {
+            let pinned = self.pinned.lock().expect("pinned lock poisoned");
+            match pinned.as_ref() {
+                Some((i, v)) if *i == index => v.clone(),
+                _ => return Ok(None),
+            }
+        };
+        let mut data = Vec::new();
+        let mut last: Option<Vec<u8>> = None;
+        let mut done = true;
+        let lo = after.map_or(Bound::Unbounded, Bound::Excluded);
+        view.scan(lo, Bound::Unbounded, false, |k, v| {
+            if !data.is_empty() && data.len() >= max_bytes {
+                done = false;
+                return Ok(false);
+            }
+            push_pair(&mut data, k, v);
+            last = Some(k.to_vec());
+            Ok(true)
+        })?;
+        Ok(Some(SnapshotChunk { data, last, done }))
+    }
+
+    /// Start receiving a snapshot taken at log index `index` (term `term`).
+    /// Its entries go straight into new runs as they arrive, so memory
+    /// stays bounded and installing it is one cheap commit.
+    pub fn begin_snapshot_stage(&self, index: u64, term: u64) -> SnapshotStage {
+        // The installed state records where it came from; these replace the
+        // sender's own values.
+        let mut overrides = vec![
+            (
+                layout::meta_key(APPLIED_INDEX),
+                index.to_be_bytes().to_vec(),
+            ),
+            (
+                layout::meta_key(SNAPSHOT),
+                [index.to_be_bytes(), term.to_be_bytes()].concat(),
+            ),
+        ];
+        overrides.sort();
+        SnapshotStage {
+            index,
+            sink: self.store.run_sink(),
+            overrides,
+            bytes: 0,
+            done: false,
+        }
+    }
+
+    /// Append the next chunk of a snapshot to `stage`; `last` says the
+    /// snapshot ends with it. Malformed entries, or keys not strictly after
+    /// those already received, are refused as corruption before anything
+    /// is written.
+    pub fn append_snapshot_chunk(
+        &self,
+        stage: &mut SnapshotStage,
+        data: &[u8],
+        last: bool,
+    ) -> Result<()> {
+        if stage.done {
+            return Err(Error::InvalidArgument("the snapshot is complete".into()));
+        }
+        let mut prev: Option<&[u8]> = stage.after();
+        for_each_pair(data, |k, _| {
+            if prev.is_some_and(|p| p >= k) {
+                return Err(Error::Corruption("snapshot entries out of order".into()));
+            }
+            prev = Some(k);
+            Ok(())
+        })?;
+        // Once checked, a write failure leaves the stage unusable: the
+        // caller drops it and starts over.
+        let sink = &mut stage.sink;
+        let overrides = &mut stage.overrides;
+        for_each_pair(data, |k, v| {
+            while overrides.first().is_some_and(|(ok, _)| ok.as_slice() < k) {
+                let (ok, ov) = overrides.remove(0);
+                self.store.sink_put(sink, &ok, &ov)?;
+            }
+            if overrides.first().is_some_and(|(ok, _)| ok.as_slice() == k) {
+                let (ok, ov) = overrides.remove(0);
+                self.store.sink_put(sink, &ok, &ov)
+            } else {
+                self.store.sink_put(sink, k, v)
+            }
+        })?;
+        if last {
+            for (ok, ov) in std::mem::take(overrides) {
+                self.store.sink_put(sink, &ok, &ov)?;
+            }
+        }
+        stage.bytes += data.len() as u64;
+        stage.done = last;
+        Ok(())
+    }
+
+    /// Replace the whole database with a fully received snapshot, durably.
+    pub fn install_snapshot_stage(&self, stage: SnapshotStage) -> Result<()> {
+        if !stage.done {
+            return Err(Error::InvalidArgument("the snapshot is incomplete".into()));
+        }
+        let index = stage.index;
+        let mut w = self.lock_writer();
+        self.store.install_sink(index, stage.sink)?;
+        let (catalog, state) = load_state(&self.store)?;
+        assert_eq!(state.applied, index, "snapshot install records its index");
+        *self.catalog.write().expect("catalog lock poisoned") = Arc::new(catalog);
+        *w = state;
+        Ok(())
+    }
+
+    /// The whole database as of the last applied index, in one piece: the
+    /// index and the data. For tests and tools; replicas send snapshots in
+    /// chunks.
     pub fn export_snapshot(&self) -> Result<(u64, Vec<u8>)> {
         let view = self.store.read();
-        let applied = match view.get(&layout::meta_key(APPLIED_INDEX))? {
-            Some(b) => u64::from_be_bytes(
-                b.try_into()
-                    .map_err(|_| Error::Corruption("bad applied_index".into()))?,
-            ),
-            None => 0,
-        };
+        let applied = view_applied(&view)?;
         let mut out = vec![SNAPSHOT_FORMAT];
         view.scan(Bound::Unbounded, Bound::Unbounded, false, |k, v| {
-            if out.len() + k.len() + v.len() + 8 > MAX_SNAPSHOT_BYTES {
-                return Err(Error::LimitExceeded("snapshot size"));
-            }
-            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
-            out.extend_from_slice(k);
-            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
-            out.extend_from_slice(v);
+            push_pair(&mut out, k, v);
             Ok(true)
         })?;
         Ok((applied, out))
     }
 
-    /// Replace the whole database with a snapshot taken at log index
-    /// `index` (term `term`), durably.
+    /// Replace the whole database with an [`Db::export_snapshot`] taken at
+    /// log index `index` (term `term`), durably.
     pub fn import_snapshot(&self, data: &[u8], index: u64, term: u64) -> Result<()> {
-        let mut w = self.lock_writer();
-        let bad = || Error::Corruption("malformed snapshot".into());
         if data.first() != Some(&SNAPSHOT_FORMAT) {
-            return Err(bad());
+            return Err(Error::Corruption("malformed snapshot".into()));
         }
-        let mut pairs = Vec::new();
-        let mut rest = &data[1..];
-        while !rest.is_empty() {
-            let mut take = || -> Result<&[u8]> {
-                let (l, r) = rest.split_at_checked(4).ok_or_else(bad)?;
-                let l = u32::from_le_bytes(l.try_into().map_err(|_| bad())?) as usize;
-                let (v, r) = r.split_at_checked(l).ok_or_else(bad)?;
-                rest = r;
-                Ok(v)
-            };
-            let k = take()?;
-            let v = take()?;
-            pairs.push((k, v));
-        }
-        let snap = [index.to_be_bytes(), term.to_be_bytes()].concat();
-        self.store.replace_all(index, |tx| {
-            for (k, v) in &pairs {
-                tx.insert(k, v)?;
-            }
-            tx.insert(&layout::meta_key(APPLIED_INDEX), &index.to_be_bytes())?;
-            tx.insert(&layout::meta_key(SNAPSHOT), &snap)
-        })?;
-        let (catalog, state) = load_state(&self.store)?;
-        assert_eq!(state.applied, index, "snapshot import records its index");
-        *self.catalog.write().expect("catalog lock poisoned") = Arc::new(catalog);
-        *w = state;
-        Ok(())
+        let mut stage = self.begin_snapshot_stage(index, term);
+        self.append_snapshot_chunk(&mut stage, &data[1..], true)?;
+        self.install_snapshot_stage(stage)
     }
 
     /// The (index, term) of the last snapshot imported, if any.
@@ -158,6 +277,92 @@ impl Db {
 pub const MAX_SNAPSHOT_BYTES: usize = 256 << 20;
 const SNAPSHOT_FORMAT: u8 = 1;
 const SNAPSHOT: &str = "snapshot";
+
+/// Part of a snapshot ([`Db::snapshot_chunk`]): entries in key order,
+/// encoded as `u32` length and key, then `u32` length and value, the last
+/// key, and whether the snapshot ends here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotChunk {
+    pub data: Vec<u8>,
+    pub last: Option<Vec<u8>>,
+    pub done: bool,
+}
+
+/// A snapshot being received ([`Db::begin_snapshot_stage`]): chunks are
+/// checked and written into new runs until the last one. Dropped before
+/// it is installed, it removes what it wrote.
+pub struct SnapshotStage {
+    index: u64,
+    sink: crate::lsm::RunSink,
+    /// Meta entries the installed state takes from the snapshot's own index
+    /// and term, in key order, not yet written.
+    overrides: Vec<(Vec<u8>, Vec<u8>)>,
+    bytes: u64,
+    done: bool,
+}
+
+impl SnapshotStage {
+    /// The log index the snapshot was taken at.
+    pub fn index(&self) -> u64 {
+        self.index
+    }
+
+    /// The last key received: the next chunk starts after it. (An override
+    /// written in its place has the same key.)
+    pub fn after(&self) -> Option<&[u8]> {
+        self.sink.last()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Bytes of entries received so far.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+fn push_pair(out: &mut Vec<u8>, k: &[u8], v: &[u8]) {
+    out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+    out.extend_from_slice(k);
+    out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+    out.extend_from_slice(v);
+}
+
+/// Call `f` on each (key, value) of snapshot data, refusing malformed data.
+fn for_each_pair<'a>(
+    mut data: &'a [u8],
+    mut f: impl FnMut(&'a [u8], &'a [u8]) -> Result<()>,
+) -> Result<()> {
+    fn bad() -> Error {
+        Error::Corruption("malformed snapshot".into())
+    }
+    fn take<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
+        let (l, r) = data.split_at_checked(4).ok_or_else(bad)?;
+        let l = u32::from_le_bytes(l.try_into().map_err(|_| bad())?) as usize;
+        let (v, r) = r.split_at_checked(l).ok_or_else(bad)?;
+        *data = r;
+        Ok(v)
+    }
+    while !data.is_empty() {
+        let k = take(&mut data)?;
+        let v = take(&mut data)?;
+        f(k, v)?;
+    }
+    Ok(())
+}
+
+/// The applied index a read view holds.
+fn view_applied(view: &ReadView) -> Result<u64> {
+    Ok(match view.get(&layout::meta_key(APPLIED_INDEX))? {
+        Some(b) => u64::from_be_bytes(
+            b.try_into()
+                .map_err(|_| Error::Corruption("bad applied_index".into()))?,
+        ),
+        None => 0,
+    })
+}
 
 fn load_state(store: &Lsm) -> Result<(Catalog, WriterState)> {
     {

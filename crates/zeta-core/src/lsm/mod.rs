@@ -789,13 +789,6 @@ impl Lsm {
         tag: u64,
         f: impl FnOnce(&mut WriteView) -> Result<()>,
     ) -> Result<()> {
-        let _w = self.write.lock().expect("write lock poisoned");
-        // No flush in progress, and none starts while this holds the lock.
-        let mut _f = self.flushing.lock().expect("flush lock poisoned");
-        while !_f.is_empty() {
-            _f = self.flushed.wait(_f).expect("flush lock poisoned");
-        }
-        let _m = self.merge.write().expect("merge lock poisoned");
         let mut view = WriteView {
             base: ReadView {
                 version: Arc::new(Version {
@@ -811,16 +804,74 @@ impl Lsm {
             chunk: memtable::Chunk::default(),
         };
         f(&mut view)?;
-        let new = self.write_runs(self.file_bytes(), |s| {
-            for (k, v) in &view.writes {
-                if let Some(v) = v {
-                    s.add(k, Some(v))?;
-                }
+        let mut sink = self.run_sink();
+        for (k, v) in &view.writes {
+            if let Some(v) = v {
+                self.sink_put(&mut sink, k, v)?;
             }
-            Ok(())
-        })?;
+        }
+        self.install_sink(tag, sink)
+    }
+
+    /// Start writing runs that will replace everything ([`Lsm::install_sink`]):
+    /// a whole state arriving in key order, a piece at a time, with memory
+    /// bounded however large it is (streamed snapshots).
+    pub fn run_sink(&self) -> RunSink {
+        RunSink {
+            vfs: self.vfs.clone(),
+            prefix: self.prefix.clone(),
+            open: None,
+            done: Vec::new(),
+            created: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// Add a live entry to `sink`; keys must come in strictly increasing
+    /// order.
+    pub fn sink_put(&self, sink: &mut RunSink, key: &[u8], value: &[u8]) -> Result<()> {
+        if sink.last.as_deref().is_some_and(|l| l >= key) {
+            return Err(Error::Corruption("entries out of order".into()));
+        }
+        if sink.open.is_none() {
+            let num = self.new_file();
+            sink.created.push(num);
+            let file = self.vfs.open(&run_name(&self.prefix, num)).map_err(se)?;
+            sink.open = Some(RunWriter::new(file, num)?);
+        }
+        let w = sink.open.as_mut().expect("a run is open");
+        w.add(key, Some(value))?;
+        if w.bytes() >= self.file_bytes() {
+            let w = sink.open.take().expect("a run is open");
+            sink.done.push(Arc::new(w.finish(self.cache.clone())?));
+        }
+        match &mut sink.last {
+            Some(l) => {
+                l.clear();
+                l.extend_from_slice(key);
+            }
+            None => sink.last = Some(key.to_vec()),
+        }
+        Ok(())
+    }
+
+    /// Replace everything with the runs `sink` wrote, durably, as the state
+    /// at `tag`. Cheap: the data is written already.
+    pub fn install_sink(&self, tag: u64, mut sink: RunSink) -> Result<()> {
+        if let Some(w) = sink.open.take() {
+            sink.done.push(Arc::new(w.finish(self.cache.clone())?));
+        }
+        let new = std::mem::take(&mut sink.done);
+        let _w = self.write.lock().expect("write lock poisoned");
+        // No flush in progress, and none starts while this holds the lock.
+        let mut _f = self.flushing.lock().expect("flush lock poisoned");
+        while !_f.is_empty() {
+            _f = self.flushed.wait(_f).expect("flush lock poisoned");
+        }
+        let _m = self.merge.write().expect("merge lock poisoned");
         let old: Vec<Arc<Run>> = self.version().runs().cloned().collect();
-        self.commit_or_remove(&new, |_| Version {
+        // On failure, the sink's drop removes the new runs.
+        self.commit(|_| Version {
             mem: Arc::new(Memtable::new()),
             frozen: Vec::new(),
             l0: Vec::new(),
@@ -831,6 +882,7 @@ impl Lsm {
             },
             durable_tag: tag,
         })?;
+        sink.created.clear();
         self.seq.fetch_add(1, Ordering::AcqRel);
         for r in old {
             self.vfs
@@ -886,6 +938,35 @@ pub struct Splitter<'a> {
     done: Vec<Arc<Run>>,
     /// The number of every file created, to remove them all on failure.
     created: Vec<u64>,
+}
+
+/// Runs being written to replace the whole state ([`Lsm::run_sink`]).
+/// Dropped without being installed, it removes its files; after a crash,
+/// opening the engine removes them, as no manifest names them.
+pub struct RunSink {
+    vfs: Arc<dyn Vfs>,
+    prefix: String,
+    open: Option<RunWriter>,
+    done: Vec<Arc<Run>>,
+    created: Vec<u64>,
+    last: Option<Vec<u8>>,
+}
+
+impl RunSink {
+    /// The last key added.
+    pub fn last(&self) -> Option<&[u8]> {
+        self.last.as_deref()
+    }
+}
+
+impl Drop for RunSink {
+    fn drop(&mut self) {
+        self.open = None;
+        self.done.clear();
+        for num in &self.created {
+            let _ = self.vfs.remove(&run_name(&self.prefix, *num));
+        }
+    }
 }
 
 impl Splitter<'_> {
@@ -1022,6 +1103,7 @@ fn run_name(prefix: &str, num: u64) -> String {
 }
 
 /// A snapshot for reading.
+#[derive(Clone)]
 pub struct ReadView {
     version: Arc<Version>,
     seq: u64,
