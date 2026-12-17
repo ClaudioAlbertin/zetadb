@@ -38,7 +38,7 @@
 #   targets: comma-separated subset of zeta1,zeta3,postgres,pgsync,redis,redis3,
 #            sqlite,tikv,fdb (default), and tigerbeetle (only on request:
 #            deferred, see ROADMAP)
-# WORKLOADS (default w1,w2,w3,w4,w5,w6) picks the workloads; W6, the
+# WORKLOADS (default w1,w2,w3,w4,w5,w7) picks the workloads; W7, the
 # ledger transfer, runs only on Zeta and Postgres and is left out for the
 # rest.
 # FDB_VERSION (default 7.4.11) picks the FoundationDB server image, and the
@@ -49,7 +49,7 @@ DURATION=${1:-20}
 RECORDS=${2:-200000}
 CONCURRENCY=${3:-64}
 TARGETS=${4:-zeta1,zeta3,postgres,pgsync,redis,redis3,sqlite,tikv,fdb}
-WORKLOADS=${WORKLOADS:-w1,w2,w3,w4,w5,w6}
+WORKLOADS=${WORKLOADS:-w1,w2,w3,w4,w5,w7}
 CPUS=2
 MEM=2g
 NET=zeta-bench
@@ -76,7 +76,7 @@ run_bench() { # target, label, extra args...
   local target=$1 label=$2 w=$WORKLOADS; shift 2
   case $target in
     zeta|postgres) ;;
-    *) w=$(echo "$w" | tr ',' '\n' | grep -v '^w6$' | paste -sd, - || true) ;;
+    *) w=$(echo "$w" | tr ',' '\n' | grep -v '^w7$' | paste -sd, - || true) ;;
   esac
   [ -n "$w" ] || return 0
   docker run --rm --network $NET --cpus 4 -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \

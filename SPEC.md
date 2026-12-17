@@ -460,6 +460,7 @@ Standard workloads (1 KiB values unless stated otherwise):
 | W4 | Index range scan, 100 records |
 | W5 | Mixed: 70% W1, 20% W3, 5% W2, 5% W4 |
 | W6 | Cross-partition transaction touching 4 records |
+| W7 | Ledger transfer: move an amount between two accounts and record the transfer, all or nothing, never overdrawing; afterwards the balances must sum to what they started at |
 
 Latency targets, measured at the server and excluding the client's network hop:
 

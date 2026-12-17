@@ -31,7 +31,7 @@ Workloads:
 | W3 | update a value |
 | W4 | scan of 100 records via the secondary index |
 | W5 | mix: 70% W1, 20% W3, 5% W2, 5% W4 |
-| W6 | ledger transfer: move 1–100 between two random accounts of 200,000 and record the transfer, all or nothing, never overdrawing (Zeta and Postgres only) |
+| W7 | ledger transfer: move 1–100 between two random accounts of 200,000 and record the transfer, all or nothing, never overdrawing (Zeta and Postgres only) |
 
 ## Results (2026-12-17, stage 2)
 
@@ -58,7 +58,7 @@ The script runs W1 to W5 one after another on one cluster. Run alone on a
 fresh one-node cluster, W2 reaches 18–26 k (E-0048); why the order costs
 that much is not yet known.
 
-## Ledger transfers (W6, 2026-12-17)
+## Ledger transfers (W7, 2026-12-17)
 
 Each system does a transfer the way an expert would. Zeta reads both
 balances with their versions, in parallel, then commits one transaction

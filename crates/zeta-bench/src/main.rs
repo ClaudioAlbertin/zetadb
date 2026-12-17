@@ -11,7 +11,7 @@
 //! (100 records per tenant) and a unique external id. Workloads:
 //! W1 point read, W2 insert with 2 secondary keys, W3 value update,
 //! W4 100-record index range scan, W5 mixed (70% W1, 20% W3, 5% W2, 5% W4).
-//! W6 ledger transfer (Zeta and Postgres only): move a random amount
+//! W7 ledger transfer (Zeta and Postgres only): move a random amount
 //! between two of `records` accounts and record the transfer, all or
 //! nothing, never overdrawing; afterwards the money in all accounts must
 //! add up to what it started as.
@@ -33,12 +33,12 @@ use zeta_core::{
 
 const PER_TENANT: u64 = 100;
 const KS: &str = "bench";
-/// W6: account id → balance (8 bytes, big-endian); transfer id → debit
+/// W7: account id → balance (8 bytes, big-endian); transfer id → debit
 /// account, credit account and amount.
 const ACCOUNTS: &str = "accounts";
 const TRANSFERS: &str = "transfers";
 const OPENING_BALANCE: u64 = 1_000_000;
-/// W6 retries a transfer whose accounts changed between reading and
+/// W7 retries a transfer whose accounts changed between reading and
 /// committing (Zeta only; Postgres locks the rows instead).
 const MAX_ATTEMPTS: u32 = 50;
 
@@ -151,7 +151,7 @@ fn transfer_value(debit: u64, credit: u64, amount: u64) -> Vec<u8> {
         .collect()
 }
 
-/// A W6 transfer on Zeta: read both balances with their versions, then
+/// A W7 transfer on Zeta: read both balances with their versions, then
 /// commit both updates and the transfer record on the condition that
 /// neither account changed in between (R-TXN-4); on a conflict, read again.
 /// Two round trips, the reads in parallel. Returns the attempts it took.
@@ -237,7 +237,7 @@ fn pick(w: &str, rng: &mut SimRng, records: u64, next_id: &AtomicU64) -> Op {
         "w2" => Op::Insert(next_id.fetch_add(1, Ordering::Relaxed)),
         "w3" => Op::Update(rng.range(0, records)),
         "w4" => Op::Scan(rng.range(0, records / PER_TENANT)),
-        "w6" => {
+        "w7" => {
             let debit = rng.range(0, records);
             let credit = (debit + rng.range(1, records)) % records;
             Op::Transfer {
@@ -399,7 +399,7 @@ mod fdb {
                     }
                     .await
                 }
-                Op::Transfer { .. } => unreachable!("W6 runs only on zeta and postgres"),
+                Op::Transfer { .. } => unreachable!("W7 runs only on zeta and postgres"),
             };
             r.map_err(|e| e.to_string())
         }
@@ -584,7 +584,7 @@ impl Driver {
                         .invoke_async::<Vec<Vec<Vec<u8>>>>(&mut c)
                         .await
                         .map(|_| ()),
-                    Op::Transfer { .. } => unreachable!("W6 runs only on zeta and postgres"),
+                    Op::Transfer { .. } => unreachable!("W7 runs only on zeta and postgres"),
                 }
                 .map_err(|e| e.to_string());
                 // A write counts once it is durable on enough nodes. This
@@ -652,7 +652,7 @@ impl Driver {
                                 .collect();
                             let _ = s.batch_get(ids).await?.count();
                         }
-                        Op::Transfer { .. } => unreachable!("W6 runs only on zeta and postgres"),
+                        Op::Transfer { .. } => unreachable!("W7 runs only on zeta and postgres"),
                     }
                     Ok(())
                 }
@@ -665,7 +665,7 @@ impl Driver {
                     c.clone(),
                     match *op {
                         Op::Read(i) | Op::Insert(i) | Op::Update(i) | Op::Scan(i) => i as i64,
-                        Op::Transfer { .. } => unreachable!("W6 runs only on zeta and postgres"),
+                        Op::Transfer { .. } => unreachable!("W7 runs only on zeta and postgres"),
                     },
                 );
                 let kind = match op {
@@ -673,7 +673,7 @@ impl Driver {
                     Op::Insert(_) => 1,
                     Op::Update(_) => 2,
                     Op::Scan(_) => 3,
-                    Op::Transfer { .. } => unreachable!("W6 runs only on zeta and postgres"),
+                    Op::Transfer { .. } => unreachable!("W7 runs only on zeta and postgres"),
                 };
                 tokio::task::spawn_blocking(move || {
                     let c = c.lock().expect("sqlite lock");
@@ -910,7 +910,7 @@ async fn load(o: &Opts, drivers: &Arc<Vec<Driver>>) {
     );
 }
 
-/// W6: open `records` accounts, each with the same balance.
+/// W7: open `records` accounts, each with the same balance.
 async fn load_accounts(o: &Opts) {
     let t0 = Instant::now();
     if o.target == "zeta" {
@@ -973,7 +973,7 @@ async fn load_accounts(o: &Opts) {
     );
 }
 
-/// W6: no money was made or lost, and every transfer was recorded once.
+/// W7: no money was made or lost, and every transfer was recorded once.
 async fn check_ledger(o: &Opts) {
     let (mut total, mut accounts) = (0u128, 0u64);
     let transfers = if o.target == "zeta" {
@@ -1135,10 +1135,10 @@ fn main() {
             setup(&o).await;
         }
         let drivers = Arc::new(drivers(&o).await);
-        let ledger = o.workloads.iter().any(|w| w == "w6");
+        let ledger = o.workloads.iter().any(|w| w == "w7");
         assert!(
             !ledger || o.target == "zeta" || o.target == "postgres",
-            "W6 runs only on zeta and postgres"
+            "W7 runs only on zeta and postgres"
         );
         if o.load {
             load(&o, &drivers).await;
@@ -1149,7 +1149,7 @@ fn main() {
         let next_id = Arc::new(AtomicU64::new(o.records + 1_000_000_000));
         for w in &o.workloads {
             run_workload(&o, w, &drivers, &next_id).await;
-            if w == "w6" {
+            if w == "w7" {
                 check_ledger(&o).await;
             }
         }
