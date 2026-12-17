@@ -84,20 +84,20 @@ fn tuning() -> Tuning {
 #[derive(Clone)]
 enum NetMsg {
     Raft(Message),
-    Snapshot(ipb::SnapshotMessage),
+    Peer(ipb::PeerMessage),
 }
 
 impl NetMsg {
     fn from(&self) -> u64 {
         match self {
             NetMsg::Raft(m) => m.from,
-            NetMsg::Snapshot(m) => m.from,
+            NetMsg::Peer(m) => m.from,
         }
     }
     fn to(&self) -> u64 {
         match self {
             NetMsg::Raft(m) => m.to,
-            NetMsg::Snapshot(m) => m.to,
+            NetMsg::Peer(m) => m.to,
         }
     }
 }
@@ -576,8 +576,8 @@ impl Sim {
                 {
                     self.stats.snapshots += 1;
                 }
-                NetMsg::Snapshot(ipb::SnapshotMessage {
-                    kind: Some(ipb::snapshot_message::Kind::Chunk(_)),
+                NetMsg::Peer(ipb::PeerMessage {
+                    kind: Some(ipb::peer_message::Kind::Chunk(_)),
                     ..
                 }) => self.stats.snapshot_chunks += 1,
                 _ => {}
@@ -585,7 +585,7 @@ impl Sim {
             if let Some(r) = self.nodes[(to - 1) as usize].replica.as_mut() {
                 match m {
                     NetMsg::Raft(m) => r.step(m),
-                    NetMsg::Snapshot(m) => r.step_snapshot(m),
+                    NetMsg::Peer(m) => r.step_peer(m),
                 }
                 self.ready(to);
             }
@@ -827,7 +827,7 @@ impl Sim {
             .messages
             .into_iter()
             .map(NetMsg::Raft)
-            .chain(out.snapshot_messages.into_iter().map(NetMsg::Snapshot));
+            .chain(out.peer_messages.into_iter().map(NetMsg::Peer));
         for m in msgs {
             if self.rng.chance(1, 100) {
                 continue; // lost
@@ -1275,7 +1275,7 @@ impl Sim {
                 if let Some(r) = self.nodes[(to - 1) as usize].replica.as_mut() {
                     match m {
                         NetMsg::Raft(m) => r.step(m),
-                        NetMsg::Snapshot(m) => r.step_snapshot(m),
+                        NetMsg::Peer(m) => r.step_peer(m),
                     }
                     self.ready(to);
                 }
@@ -1733,6 +1733,56 @@ fn isolated_leader_never_serves_stale_reads() {
         }
     }
     eprintln!("reads served by the isolated leader: {served}");
+}
+
+/// A leader learns its followers' storage debt, so it can pace writes by
+/// what a quorum absorbs, and forgets a follower that stops reporting.
+// spec: R-LAT-4
+#[test]
+fn the_leader_knows_its_quorums_storage_debt() {
+    for seed in seeds(8) {
+        let mut sim = Sim::new(seed);
+        sim.faults = false;
+        sim.clients_on = false;
+        sim.create_schema();
+        let leader = |sim: &Sim| {
+            (1..=NODES).find(|id| {
+                sim.nodes[(*id - 1) as usize]
+                    .replica
+                    .as_ref()
+                    .is_some_and(|r| r.is_leader())
+            })
+        };
+        let mut known = None;
+        for _ in 0..2000 {
+            sim.step();
+            if let Some(l) = leader(&sim) {
+                let r = sim.nodes[(l - 1) as usize].replica.as_ref().unwrap();
+                if r.quorum_debt().is_some() {
+                    known = Some(l);
+                    break;
+                }
+            }
+        }
+        let l = known.unwrap_or_else(|| panic!("seed {seed}: no follower debt reported"));
+        for id in (1..=NODES).filter(|id| *id != l) {
+            let r = sim.nodes[(id - 1) as usize].replica.as_ref().unwrap();
+            assert!(r.quorum_debt().is_none(), "seed {seed}: a follower paces");
+        }
+        // Cut the leader off: it stops hearing reports and, once they are
+        // stale or it has stepped down, no longer claims to know its
+        // quorum's debt.
+        sim.isolated = Some((l, u64::MAX));
+        for _ in 0..2000 {
+            sim.step();
+            let r = sim.nodes[(l - 1) as usize].replica.as_ref().unwrap();
+            if r.quorum_debt().is_none() {
+                break;
+            }
+        }
+        let r = sim.nodes[(l - 1) as usize].replica.as_ref().unwrap();
+        assert!(r.quorum_debt().is_none(), "seed {seed}: stale debt kept");
+    }
 }
 
 /// Measures how long a partitioned leader still believes it leads after a

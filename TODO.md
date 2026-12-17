@@ -25,12 +25,6 @@ How to use it:
   compaction (A7), merging level 0 into itself while level 1 is busy, and
   a soft limit that follows compaction's measured rate. Judge each on at
   least three runs.
-- T-022 · 2026-12-17 · A leader paces writes by its own storage debt
-  only. A follower that falls behind is not seen, and is caught only by
-  its own hard limits on the replica thread (T-015). Report followers'
-  debt to the leader, for example with heartbeat responses (replication:
-  gated).
-
 ## Next
 
 - T-003 · 2026-12-17 · Scans at 5 M keys: 2.3-3.9 k ops/s against

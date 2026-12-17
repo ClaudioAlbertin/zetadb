@@ -340,6 +340,12 @@ blocking apply (E-0037).
   falls by 20% while debt grows and rises by 25% while it shrinks, never
   below 1 MiB/s. The pacer takes the time as an argument, so it is
   deterministic (E-0071).
+- Followers report their debt to the leader once per heartbeat interval
+  (a `PeerStatus` peer message). A commit waits for a quorum, so the
+  leader paces by the worst debt among the healthiest followers that make
+  one with it, when that presses harder than its own. Reports older than
+  an election timeout are ignored, and a leader that steps down forgets
+  them (E-0079).
 - Backpressure runs before a commit (`make_room`), never after, so a write
   that returns an error was not applied. A checkpoint does not freeze again
   while an earlier frozen memtable still waits for its flush.

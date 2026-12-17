@@ -38,8 +38,9 @@ pub const MSG_REQUEST: u16 = 1;
 pub const MSG_RESPONSE: u16 = 2;
 /// Node to node: a Raft message (raft-rs `eraftpb::Message`).
 pub const MSG_RAFT: u16 = 3;
-/// Node to node: part of a snapshot fetch (`ipb::SnapshotMessage`).
-pub const MSG_SNAPSHOT: u16 = 4;
+/// Node to node: Zeta's own messages between replicas (`ipb::PeerMessage`):
+/// snapshot fetches and storage debt.
+pub const MSG_PEER: u16 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {

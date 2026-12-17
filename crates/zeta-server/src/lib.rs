@@ -9,7 +9,7 @@
 //!   R-HA-2), then run on the request's own task against a snapshot,
 //!   concurrently with everything else.
 //! - **Peers** use the same port as clients: frames of type `MSG_RAFT` carry
-//!   Raft messages, and `MSG_SNAPSHOT` frames the chunks of a snapshot
+//!   Raft messages, and `MSG_PEER` frames the chunks of a snapshot
 //!   being fetched. Each peer has one outgoing connection with a bounded
 //!   queue; when it is full, messages are dropped (Raft tolerates loss).
 //! - Every queue is bounded. Client requests are admitted into the input
@@ -40,11 +40,11 @@ use protobuf::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use zeta_core::lsm::pace::Pacer;
+use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{Db, DbOptions, Error, IndexDef, Origin, ScanRequest, Txn, WriteOp};
 use zeta_proto::{
-    self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE,
-    MSG_SNAPSHOT, ipb, pb,
+    self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_PEER, MSG_RAFT, MSG_REQUEST,
+    MSG_RESPONSE, ipb, pb,
 };
 pub use zeta_replica::Tuning;
 use zeta_replica::raft::prelude::Message as RaftMessage;
@@ -60,7 +60,7 @@ const MAX_PEER_FRAME: usize = 4 * MAX_FRAME_BODY;
 /// A message to another node.
 enum PeerMsg {
     Raft(RaftMessage),
-    Snapshot(ipb::SnapshotMessage),
+    Peer(ipb::PeerMessage),
 }
 /// Room in the input queue that only Raft messages can use.
 const RAFT_HEADROOM: usize = 4096;
@@ -140,7 +140,7 @@ impl Default for Config {
 
 enum Input {
     Raft(RaftMessage),
-    Snapshot(ipb::SnapshotMessage),
+    Peer(ipb::PeerMessage),
     Write {
         op: WriteOp,
         origin: Option<Origin>,
@@ -179,7 +179,7 @@ impl Input {
             | Input::RegisterSession(..)
             | Input::Read(_) => Some(SMALL_REQUEST),
             Input::Raft(_)
-            | Input::Snapshot(_)
+            | Input::Peer(_)
             | Input::Shutdown(_)
             | Input::Kill
             | Input::Persisted => None,
@@ -196,6 +196,8 @@ struct Ctx {
     epoch: Instant,
     /// The leader this node knows of, so that only the leader paces.
     leader: Arc<AtomicU64>,
+    /// As leader, the storage debt of the followers a commit waits for.
+    quorum_debt: Arc<std::sync::Mutex<Option<Debt>>>,
     cfg: Config,
 }
 
@@ -293,8 +295,10 @@ impl Server {
         let admission = Arc::new(Admission::default());
         let rt = tokio::runtime::Handle::current();
         let leader = Arc::new(AtomicU64::new(0));
+        let quorum_debt = Arc::new(std::sync::Mutex::new(None));
         let driver = Driver {
             leader: leader.clone(),
+            quorum_debt: quorum_debt.clone(),
             wake_queued,
             admission: admission.clone(),
             next_tick: Instant::now() + cfg.tick,
@@ -322,6 +326,7 @@ impl Server {
             pacer: std::sync::Mutex::new(Pacer::new()),
             epoch: Instant::now(),
             leader: leader.clone(),
+            quorum_debt,
             cfg,
         });
         let accept = tokio::spawn(async move {
@@ -371,6 +376,7 @@ impl Server {
 /// Owns the replica; runs on its own thread.
 struct Driver {
     leader: Arc<AtomicU64>,
+    quorum_debt: Arc<std::sync::Mutex<Option<Debt>>>,
     /// A wake-up from the log writer is queued.
     wake_queued: Arc<AtomicBool>,
     admission: Arc<Admission>,
@@ -509,7 +515,7 @@ impl Driver {
         }
         match i {
             Input::Raft(m) => self.replica.step(m),
-            Input::Snapshot(m) => self.replica.step_snapshot(m),
+            Input::Peer(m) => self.replica.step_peer(m),
             Input::Write {
                 op,
                 origin,
@@ -630,15 +636,17 @@ impl Driver {
         }
         self.leader
             .store(self.replica.leader_id(), Ordering::Relaxed);
+        // Invariant: no code panics while holding this lock.
+        *self.quorum_debt.lock().expect("debt lock poisoned") = self.replica.quorum_debt();
         let out = self.replica.take_output();
         for m in out.messages {
             if let Some(tx) = self.peers.get(&m.to) {
                 let _ = tx.try_send(PeerMsg::Raft(m));
             }
         }
-        for m in out.snapshot_messages {
+        for m in out.peer_messages {
             if let Some(tx) = self.peers.get(&m.to) {
-                let _ = tx.try_send(PeerMsg::Snapshot(m));
+                let _ = tx.try_send(PeerMsg::Peer(m));
             }
         }
         for (t, _, r) in out.replies {
@@ -703,7 +711,7 @@ fn encode_peer(buf: &mut BytesMut, m: &PeerMsg) {
             m.write_to_bytes()
                 .expect("encoding a raft message into memory cannot fail"),
         ),
-        PeerMsg::Snapshot(m) => (MSG_SNAPSHOT, prost::Message::encode_to_vec(m)),
+        PeerMsg::Peer(m) => (MSG_PEER, prost::Message::encode_to_vec(m)),
     };
     buf.put_u32(body.len() as u32);
     buf.put_u64(0);
@@ -744,7 +752,7 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
         let h = Header::decode(&hdr);
         let limit = match h.msg_type {
             MSG_REQUEST => MAX_FRAME_BODY,
-            MSG_RAFT | MSG_SNAPSHOT => MAX_PEER_FRAME,
+            MSG_RAFT | MSG_PEER => MAX_PEER_FRAME,
             _ => break, // protocol violation: drop the connection
         };
         if h.len as usize > limit {
@@ -757,12 +765,12 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
             Ok(n) if n == h.len as usize => {}
             _ => break,
         }
-        if h.msg_type == MSG_RAFT || h.msg_type == MSG_SNAPSHOT {
+        if h.msg_type == MSG_RAFT || h.msg_type == MSG_PEER {
             let input = if h.msg_type == MSG_RAFT {
                 RaftMessage::parse_from_bytes(&body).map(Input::Raft).ok()
             } else {
-                <ipb::SnapshotMessage as prost::Message>::decode(body.as_slice())
-                    .map(Input::Snapshot)
+                <ipb::PeerMessage as prost::Message>::decode(body.as_slice())
+                    .map(Input::Peer)
                     .ok()
             };
             match input {
@@ -807,7 +815,15 @@ async fn pace(ctx: &Ctx, bytes: usize, deadline: Instant) -> Result<(), Error> {
     if ctx.leader.load(Ordering::Relaxed) != ctx.cfg.id {
         return Ok(());
     }
-    let debt = ctx.db.storage_debt();
+    // A commit waits for a quorum, so writes go no faster than the slower
+    // of this node's storage and the quorum's (T-022).
+    let mut debt = ctx.db.storage_debt();
+    // Invariant: no code panics while holding this lock.
+    if let Some(q) = *ctx.quorum_debt.lock().expect("debt lock poisoned")
+        && q.pressure() > debt.pressure()
+    {
+        debt = q;
+    }
     let now = Instant::now();
     let left = deadline.saturating_duration_since(now).as_nanos() as u64;
     let wait = {

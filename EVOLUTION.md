@@ -2361,3 +2361,43 @@ ROADMAP).
   store's lock: fine on one replica thread, a stall once groups run on
   several.
 
+## E-0079 · 2026-12-17 · Decision · The leader paces writes by its quorum's storage debt
+
+**Context.** Write pacing (R-LAT-4, E-0071) looked only at the leader's
+own storage. A follower whose storage fell behind went unseen until it
+hit its own hard limits, which stall its replica thread (T-022). If
+enough followers fall behind that no quorum keeps up, commits slow down
+with no pacing at all, so tail latency grows instead of writes being
+paced or refused early.
+
+**Decision.** Each follower sends the leader its storage debt (frozen
+memtables, their limit, level-0 runs) once per heartbeat interval, in a
+new kind of peer message. The snapshot messages of E-0077 became one
+`PeerMessage` with a status kind beside fetch and chunk, in the same
+frame type, with compatible field numbers. The leader keeps the latest
+report per follower. A commit needs the leader and the healthiest
+followers that complete a quorum with it, so the quorum's debt is the
+worst among those: with three nodes, the better of the two followers.
+The leader paces by whichever of its own debt and the quorum's presses
+harder. Reports older than an election timeout are ignored, and a
+leader that steps down forgets them. With too few fresh reports the
+leader paces by its own debt alone, as before.
+
+Why heartbeat-interval messages of our own rather than a field in
+raft-rs's heartbeat responses: raft-rs's messages have no room for
+application data, and a separate message keeps the change out of the
+Raft library. Three small integers per follower per heartbeat cost
+nothing measurable.
+
+Why not the slowest follower: pacing by the slowest follower would let
+one bad node slow every write, which is the opposite of what a quorum
+is for. That follower stays protected by its own hard limits and, if it
+falls far enough behind, catches up from a snapshot.
+
+**Evidence.** A simulator test: in a healthy cluster the leader learns
+its quorum's debt, followers never claim one, and a cut-off leader
+drops it. With reports discarded on arrival, the test fails. The
+simulator and the end-to-end tests run unchanged. Not measured yet: a
+benchmark with one deliberately slow follower disk; the shared disk on
+the benchmark machine does not allow one.
+

@@ -50,6 +50,7 @@ use raft::prelude::{ConfState, Entry, EntryType, Message};
 use raft::{
     Config, GetEntriesContext, RawNode, ReadOnlyOption, SnapshotStatus, StateRole, Storage,
 };
+use zeta_core::lsm::pace::Debt;
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::Vfs;
 use zeta_core::{Db, DbOptions, Error, IndexDef, Origin, Txn, TxnOutcome, WriteOp, WriteOutcome};
@@ -147,11 +148,11 @@ pub struct Output {
     pub reads: Vec<(Token, Result<(), Error>)>,
     pub applied: Vec<AppliedEntry>,
     /// Snapshot fetch messages to send to other replicas.
-    pub snapshot_messages: Vec<ipb::SnapshotMessage>,
+    pub peer_messages: Vec<ipb::PeerMessage>,
 }
 
 /// What a Raft snapshot message carries: only a marker. The state itself is
-/// fetched from the sender in chunks ([`Replica::step_snapshot`]).
+/// fetched from the sender in chunks ([`Replica::step_peer`]).
 const STREAMED_SNAPSHOT: &[u8] = b"zeta-streamed-snapshot-1";
 /// A fetch request unanswered for this many ticks is sent again, and a
 /// fetch that made no progress in this many retries is abandoned (the
@@ -228,6 +229,9 @@ pub struct Replica {
     fetched: Option<zeta_core::db::SnapshotStage>,
     /// When a peer last used this replica's pinned snapshot state.
     pin_used: u64,
+    /// As leader: each follower's last reported storage debt, and when it
+    /// arrived.
+    follower_debts: BTreeMap<u64, (u64, Debt)>,
     /// Chunks still to serve this tick, and requests waiting for the next
     /// (one per peer).
     chunk_budget: u32,
@@ -346,6 +350,7 @@ impl Replica {
             fetch: None,
             fetched: None,
             pin_used: 0,
+            follower_debts: BTreeMap::new(),
             chunk_budget: CHUNKS_PER_TICK,
             deferred_fetches: BTreeMap::new(),
             applied,
@@ -446,6 +451,63 @@ impl Replica {
         for (from, (index, f)) in std::mem::take(&mut self.deferred_fetches) {
             self.serve_chunk(from, index, f);
         }
+        self.report_debt();
+    }
+
+    /// As a follower, tell the leader how far behind this node's storage
+    /// is, once per heartbeat interval.
+    fn report_debt(&mut self) {
+        let leader = self.leader_id();
+        if self.is_leader()
+            || leader == 0
+            || !self
+                .ticks
+                .is_multiple_of(self.tuning.heartbeat_ticks as u64)
+        {
+            return;
+        }
+        let d = self.db.storage_debt();
+        let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        self.out.peer_messages.push(ipb::PeerMessage {
+            from: self.id(),
+            to: leader,
+            index: 0,
+            kind: Some(ipb::peer_message::Kind::Status(ipb::PeerStatus {
+                frozen: n(d.frozen),
+                max_frozen: n(d.max_frozen),
+                l0_runs: n(d.l0_runs),
+            })),
+        });
+    }
+
+    /// As leader: the storage debt of the followers a commit waits for.
+    /// A commit needs a quorum, so it waits for the healthiest followers
+    /// that, with the leader, make one: this is the debt of the worst of
+    /// those. `None` if this replica is not the leader, runs alone, or has
+    /// too few recent reports (within an election timeout).
+    pub fn quorum_debt(&self) -> Option<Debt> {
+        if !self.is_leader() {
+            return None;
+        }
+        let me = self.id();
+        let voters = self.node.raft.prs().conf().voters().ids();
+        let need = voters.len() / 2; // followers in a quorum, beside the leader
+        if need == 0 {
+            return None;
+        }
+        let fresh = self.tuning.election_ticks as u64;
+        let mut debts: Vec<Debt> = voters
+            .iter()
+            .filter(|id| *id != me)
+            .filter_map(|id| self.follower_debts.get(&id))
+            .filter(|(at, _)| self.ticks <= at + fresh)
+            .map(|(_, d)| *d)
+            .collect();
+        if debts.len() < need {
+            return None;
+        }
+        debts.sort_by(|a, b| a.pressure().total_cmp(&b.pressure()));
+        Some(debts[need - 1])
     }
 
     /// The pinned snapshot state, if a follower is fetching it.
@@ -484,11 +546,11 @@ impl Replica {
                 ..Default::default()
             },
         };
-        self.out.snapshot_messages.push(ipb::SnapshotMessage {
+        self.out.peer_messages.push(ipb::PeerMessage {
             from: self.node.raft.id,
             to: from,
             index,
-            kind: Some(ipb::snapshot_message::Kind::Chunk(reply)),
+            kind: Some(ipb::peer_message::Kind::Chunk(reply)),
         });
     }
 
@@ -575,11 +637,11 @@ impl Replica {
     fn ask_for_chunk(&mut self) {
         let Some(f) = &mut self.fetch else { return };
         f.asked = self.ticks;
-        self.out.snapshot_messages.push(ipb::SnapshotMessage {
+        self.out.peer_messages.push(ipb::PeerMessage {
             from: self.node.raft.id,
             to: f.msg.from,
             index: f.stage.index(),
-            kind: Some(ipb::snapshot_message::Kind::Fetch(ipb::SnapshotFetch {
+            kind: Some(ipb::peer_message::Kind::Fetch(ipb::SnapshotFetch {
                 after: f.stage.after().map(|a| a.to_vec().into()),
             })),
         });
@@ -588,13 +650,23 @@ impl Replica {
     /// A snapshot fetch message from another replica: a request for a
     /// chunk of this replica's pinned state, or a chunk of the state this
     /// replica is fetching.
-    pub fn step_snapshot(&mut self, m: ipb::SnapshotMessage) {
+    pub fn step_peer(&mut self, m: ipb::PeerMessage) {
         if m.to != self.node.raft.id {
             return;
         }
         match m.kind {
-            Some(ipb::snapshot_message::Kind::Fetch(f)) => self.serve_chunk(m.from, m.index, f),
-            Some(ipb::snapshot_message::Kind::Chunk(c)) => {
+            Some(ipb::peer_message::Kind::Fetch(f)) => self.serve_chunk(m.from, m.index, f),
+            Some(ipb::peer_message::Kind::Status(st)) => {
+                if self.is_leader() {
+                    let d = Debt {
+                        frozen: st.frozen as usize,
+                        max_frozen: st.max_frozen as usize,
+                        l0_runs: st.l0_runs as usize,
+                    };
+                    self.follower_debts.insert(m.from, (self.ticks, d));
+                }
+            }
+            Some(ipb::peer_message::Kind::Chunk(c)) => {
                 let db = &self.db;
                 let Some(f) = &mut self.fetch else { return };
                 // Only the answer to the request outstanding counts: others
@@ -820,7 +892,7 @@ impl Replica {
                 let s = rd.snapshot();
                 let (index, term) = (s.get_metadata().index, s.get_metadata().term);
                 // Invariant: Raft hands back only a snapshot this replica
-                // fetched in full and stepped in itself (step_snapshot), in
+                // fetched in full and stepped in itself (step_peer), in
                 // the same call: raft-rs puts a snapshot in a ready only
                 // from a snapshot message it accepted.
                 let stage = self.fetched.take();
@@ -1164,6 +1236,9 @@ impl Replica {
             for t in refused {
                 self.out.reads.push((t, Err(not_leader())));
             }
+        }
+        if !leader {
+            self.follower_debts.clear();
         }
         self.was_leader = leader;
     }

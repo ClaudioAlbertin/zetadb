@@ -564,7 +564,8 @@ Latency targets, measured at the server and excluding the client's network hop:
   "Run when idle, catch up when behind" is forbidden.
 - **R-LAT-4** [PROPOSED] Writes are not admitted faster than storage
   absorbs them for long. When the storage engine falls behind (frozen
-  memtables or level-0 runs past a soft limit), the leader slows the
+  memtables or level-0 runs past a soft limit), on the leader or on
+  enough followers that no quorum keeps up, the leader slows the
   writes it admits smoothly: the admitted rate starts below the rate
   writes were arriving at, falls while the debt grows and rises while it
   shrinks, rather than letting the debt reach the hard limit where writes
