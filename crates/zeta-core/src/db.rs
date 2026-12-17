@@ -530,14 +530,17 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
     {
         let view = store.read();
         let mut catalog = Catalog::default();
-        let p = layout::prefix(sys, layout::CATALOG_INDEX);
-        let mut end = p.clone();
-        end.push(0xFF);
-        view.scan(Bound::Included(&p), Bound::Excluded(&end), false, |_, v| {
-            let def = KeyspaceDef::decode(v)?;
-            catalog.by_name.insert(def.name.clone(), Arc::new(def));
-            Ok(true)
-        })?;
+        let (lo, hi) = layout::prefix_range(&layout::prefix(sys, layout::CATALOG_INDEX));
+        view.scan(
+            lo.as_ref().map(Vec::as_slice),
+            hi.as_ref().map(Vec::as_slice),
+            false,
+            |_, v| {
+                let def = KeyspaceDef::decode(v)?;
+                catalog.by_name.insert(def.name.clone(), Arc::new(def));
+                Ok(true)
+            },
+        )?;
         let meta_u64 = |name: &str| -> Result<u64> {
             match view.get(&layout::meta_key(sys, name))? {
                 Some(b) => Ok(u64::from_be_bytes(
@@ -549,17 +552,21 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
         };
         let mut sessions = Sessions::default();
         sessions.clock = meta_u64(SESSION_CLOCK)?;
-        let p = layout::prefix(sys, layout::SESSION_INDEX);
-        let mut end = p.clone();
-        end.push(0xFF);
-        view.scan(Bound::Included(&p), Bound::Excluded(&end), false, |k, v| {
-            let id = k[PREFIX_LEN..]
-                .try_into()
-                .map(u128::from_be_bytes)
-                .map_err(|_| Error::Corruption("bad session key".into()))?;
-            sessions.touch(id, session::decode_header(v)?);
-            Ok(true)
-        })?;
+        // Session ids are random: a key may continue with any byte.
+        let (lo, hi) = layout::prefix_range(&layout::prefix(sys, layout::SESSION_INDEX));
+        view.scan(
+            lo.as_ref().map(Vec::as_slice),
+            hi.as_ref().map(Vec::as_slice),
+            false,
+            |k, v| {
+                let id = k[PREFIX_LEN..]
+                    .try_into()
+                    .map(u128::from_be_bytes)
+                    .map_err(|_| Error::Corruption("bad session key".into()))?;
+                sessions.touch(id, session::decode_header(v)?);
+                Ok(true)
+            },
+        )?;
         let state = WriterState {
             catalog_changes: 0,
             sessions,

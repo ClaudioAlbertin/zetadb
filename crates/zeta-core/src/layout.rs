@@ -82,6 +82,20 @@ pub fn prefix(ks: u32, index: u16) -> Vec<u8> {
     v
 }
 
+/// The bounds of every key that starts with `p`, whatever bytes follow
+/// it. (`p` followed by 0xFF is not such a bound: a key may continue with
+/// 0xFF, as a session id's first byte may be.)
+pub fn prefix_range(p: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    let mut end = p.to_vec();
+    while let Some(last) = end.pop() {
+        if last < 0xFF {
+            end.push(last + 1);
+            return (Bound::Included(p.to_vec()), Bound::Excluded(end));
+        }
+    }
+    (Bound::Included(p.to_vec()), Bound::Unbounded)
+}
+
 pub fn record_key(ks: u32, pk_enc: &[u8]) -> Vec<u8> {
     let mut k = prefix(ks, PRIMARY_INDEX);
     k.extend_from_slice(pk_enc);
@@ -159,6 +173,31 @@ pub fn storage_bounds(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prefix_range_holds_every_key_with_the_prefix() {
+        let p = prefix(7, 3);
+        let (lo, hi) = prefix_range(&p);
+        let inside = |k: &[u8]| {
+            let above = matches!(&lo, Bound::Included(l) if k >= l.as_slice());
+            let below = match &hi {
+                Bound::Excluded(h) => k < h.as_slice(),
+                Bound::Unbounded => true,
+                Bound::Included(_) => unreachable!("never inclusive"),
+            };
+            above && below
+        };
+        for tail in [&[][..], &[0x00], &[0xFF], &[0xFF, 0xFF, 0x01]] {
+            let k = [p.as_slice(), tail].concat();
+            assert!(inside(&k), "{k:?}");
+        }
+        assert!(!inside(&prefix(7, 4)));
+        assert!(!inside(&prefix(7, 2)));
+        assert_eq!(prefix_range(&[0xFF, 0xFF]).1, Bound::Unbounded);
+        assert_eq!(prefix_range(&[1, 0xFF]).1, Bound::Excluded(vec![2]));
+    }
+
     #[test]
     fn keyspace_ranges_are_stable_and_spread() {
         // Fixed forever: clients and servers of any version must agree.

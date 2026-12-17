@@ -336,3 +336,59 @@ fn sessions_are_bounded_and_evicted_least_recently_used() {
     assert_ne!(again, first, "a new version, not the forgotten reply");
     assert_same_state(&db, &model, "end");
 }
+
+/// Session ids are random 128-bit numbers, so their first byte may be
+/// anything, 0xFF included. Every session is known again after a reopen
+/// and after a snapshot moves the state, whatever its id: a node that
+/// forgot one refused its writes, which the leader had executed, and so
+/// lost acknowledged writes (a regression test).
+// spec: R-API-6, R-HA-1
+#[test]
+fn sessions_with_any_id_survive_a_reopen_and_a_snapshot() {
+    let vfs = SimVfs::new();
+    let mut db = Db::open(Arc::new(vfs.clone()), "state", DbOptions::default()).unwrap();
+    let mut model = Model::new();
+    setup(&db, &mut model);
+    let ids = [
+        0u128,
+        1 << 120,
+        u128::MAX,
+        (0xFF << 120) | 7,
+        (0xFE << 120) | u64::MAX as u128,
+    ];
+    for id in ids {
+        db.register_session_at(id, None).unwrap();
+    }
+    let known = |db: &Db, what: &str| {
+        assert_eq!(db.sessions(), ids.len(), "{what}: sessions lost");
+        for (i, id) in ids.iter().enumerate() {
+            let o = Some(Origin {
+                session: *id,
+                seq: i as u64,
+            });
+            let r = db
+                .write_batch_from_at(
+                    &[WriteOp::Put {
+                        keyspace: "b".into(),
+                        pk: tuple![i as u64],
+                        value: vec![1],
+                        keys: None,
+                        cond: None,
+                    }],
+                    &[o],
+                    None,
+                )
+                .unwrap();
+            assert!(r[0].is_ok(), "{what}: session {id:#x}: {:?}", r[0]);
+        }
+    };
+    db.checkpoint().unwrap();
+    while db.background_work().unwrap() {}
+    drop(db);
+    db = Db::open(Arc::new(vfs), "state", DbOptions::default()).unwrap();
+    known(&db, "after a reopen");
+    let (at, data) = db.export_snapshot().unwrap();
+    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+    db.import_snapshot(&data, at, 1).unwrap();
+    known(&db, "after a snapshot");
+}

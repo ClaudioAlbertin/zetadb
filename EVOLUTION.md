@@ -2901,3 +2901,43 @@ transfer to a node that has just restarted works: such a node refuses
 to vote for others for an election timeout (T-032), but stands for
 election itself, and the old leader votes for it.
 
+## E-0090 · 2026-12-17 · Discovery · A scan bound lost random sessions
+
+**What happened.** The full tier failed once: after a sequence of crashes
+and restarts, 200 acknowledged writes were missing from the surviving
+nodes. It reproduced in about 1 run in 300, under load.
+
+**Cause.** A node loads its session table from storage when it opens and
+when it installs a snapshot. The scan ran from the session prefix up to
+the prefix followed by 0xFF, exclusive. A session key is the prefix
+followed by the 16-byte session id, and clients draw ids at random, so
+one in 256 starts with 0xFF and sorts after that bound. A node that
+reloaded its state forgot such a session. The leader, which had kept the
+session in memory, executed the client's writes; followers that had
+restarted or installed a snapshot refused the same log entries as
+`SessionExpired`. Replicas diverged without any error, and once the
+leader was gone the acknowledged writes were gone too. The catalog scan
+used the same bound and was safe only because keyspace names are UTF-8,
+which never contains 0xFF.
+
+**Fix.** `layout::prefix_range` bounds every key with a prefix by the
+prefix's successor, whatever bytes follow it; both scans use it. A
+regression test registers sessions whose ids start with 0x00, 0x01,
+0xFE and 0xFF, and checks each still works after a reopen and after a
+snapshot moves the state. It failed before the fix (3 of 5 sessions
+known) and passes after.
+
+**Lessons.**
+- The existing session tests used ids 0 to 16,383, whose first byte is
+  always 0x00. Test data drawn from the real distribution (here, random
+  ids) would have caught this at once.
+- Applying a committed entry must depend only on the replicated state.
+  Here it depended on an in-memory cache rebuilt from storage, and the
+  two disagreed. An invariant check (the in-memory session table equals
+  the stored one, checked in tests after every reload) would make any
+  such divergence loud.
+- It surfaced only through a real-cluster test under load. The simulator
+  restarts replicas too, but its clients use few sessions, so it rarely
+  drew an id starting with 0xFF. Whole-node simulation with many clients
+  would have found it in a few seeds.
+
