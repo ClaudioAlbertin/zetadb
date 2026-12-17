@@ -32,12 +32,13 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 
 pub struct Store {
     engine: Arc<Lsm>,
+    writer: Arc<dyn LogWriter>,
     replicas: BTreeMap<u32, Replica>,
     /// The tag of the last freeze.
     tag: u64,
     /// Freezes not yet flushed: their tag, and each range's applied index
-    /// at the time. At most `max_frozen + 1`: the store freezes only while
-    /// nothing else waits for a flush.
+    /// at the time. Bounded by the engine's frozen memtables, which
+    /// writers keep at `max_frozen` (`Lsm::make_room`).
     freezes: VecDeque<(u64, Vec<(u32, u64)>)>,
 }
 
@@ -52,7 +53,7 @@ impl Store {
         writer: Arc<dyn LogWriter>,
     ) -> io::Result<Store> {
         let engine = Arc::new(Lsm::open(vfs.clone(), "state", cfg.db.clone()).map_err(io_err)?);
-        let log: SharedLog = LogStore::open(vfs, cfg.tuning.segment_bytes, writer)?;
+        let log: SharedLog = LogStore::open(vfs, cfg.tuning.segment_bytes, writer.clone())?;
         let mut replicas = BTreeMap::new();
         for &r in ranges {
             let mut c = cfg.clone();
@@ -60,6 +61,7 @@ impl Store {
             replicas.insert(r, Replica::open_range(c, r, engine.clone(), log.clone())?);
         }
         Ok(Store {
+            writer,
             tag: engine.durable_tag(),
             engine,
             replicas,
@@ -95,7 +97,7 @@ impl Store {
     /// Freeze the engine when the rule allows and something calls for it,
     /// and tell each range what became durable. Call after every pass over
     /// the ranges.
-    pub fn maintain(&mut self) {
+    pub fn maintain(&mut self) -> io::Result<()> {
         let durable = self.engine.durable_tag();
         while self.freezes.front().is_some_and(|(t, _)| *t <= durable) {
             let (_, applied) = self.freezes.pop_front().expect("checked above");
@@ -105,18 +107,41 @@ impl Store {
                 }
             }
         }
-        if self.engine.frozen() > 0 {
-            // Another freeze would only add a small memtable: let the
-            // flush finish, as `Db::checkpoint` does.
-            return;
+        let full = self.engine.active_bytes() >= self.engine.memtable_bytes();
+        if self.engine.frozen() > 0 && !full {
+            // A checkpoint's freeze would only add a small memtable: let
+            // the flush finish, as `Db::checkpoint` does. A full memtable
+            // freezes anyway; writers' `make_room` bounds frozen ones.
+            return Ok(());
         }
-        let wanted = self.engine.active_bytes() >= self.engine.memtable_bytes()
+        let wanted = full
             || self
                 .replicas
                 .values()
                 .any(|x| x.wants_checkpoint() || x.needs_flush());
-        if !wanted || !self.replicas.values().all(Replica::applied_is_logged) {
-            return;
+        if !wanted {
+            return Ok(());
+        }
+        if !self.replicas.values().all(Replica::applied_is_logged) {
+            // Some range applied entries its own log copy does not yet
+            // hold durably: leaders do, while their fsync runs (E-0048).
+            // With many ranges one nearly always is, so past twice its
+            // size the memtable waits for the log instead: once every log
+            // write is durable, nothing applied is ahead of it.
+            if self.engine.active_bytes() < 2 * self.engine.memtable_bytes() {
+                return Ok(());
+            }
+            self.writer.wait_all()?;
+            for x in self.replicas.values_mut() {
+                x.poll_log()?;
+            }
+            // Invariant: a ready's entries are handed to the log writer
+            // before any of them is applied, so once every write is
+            // durable no range is applied ahead of its log.
+            assert!(
+                self.replicas.values().all(Replica::applied_is_logged),
+                "applied entries the log writer never had"
+            );
         }
         // The index the range's state records, not the replica's applied
         // count: an empty entry (a new leader's) moves the latter only, and
@@ -136,10 +161,19 @@ impl Store {
                     x.set_durable(a);
                 }
             }
-            return;
+            return Ok(());
         }
         self.tag = self.tag.max(durable) + 1;
+        let before = self.engine.frozen();
         self.engine.freeze(self.tag);
+        // Invariant: the memtable was not empty, so this froze it; else the
+        // tag would never become durable and logs never compact again.
+        assert_eq!(
+            self.engine.frozen(),
+            before + 1,
+            "a non-empty memtable freezes"
+        );
         self.freezes.push_back((self.tag, applied));
+        Ok(())
     }
 }

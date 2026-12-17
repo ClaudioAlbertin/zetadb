@@ -653,8 +653,17 @@ impl Replica {
             self.fix_election_timeout();
             return;
         }
-        if self.fetched.is_some() {
-            return; // one is being installed already
+        if self.fetched.is_some() || self.installing.is_some() {
+            // One is being installed already. The leader sends the same
+            // snapshot message again until it hears back: that is not a
+            // reason to fetch it again.
+            if let Some(f) = &mut self.installing
+                && f.msg.from == msg.from
+                && f.stage.index() == index
+            {
+                f.msg = msg;
+            }
+            return;
         }
         if let Some(f) = &mut self.fetch
             && f.msg.from == msg.from
@@ -753,6 +762,9 @@ impl Replica {
     /// can be installed. Raft gives it back in the next ready, which
     /// installs it.
     fn try_install(&mut self) {
+        if self.fetched.is_some() {
+            return; // Raft has one already; this waits for the next.
+        }
         let Some(f) = &self.installing else { return };
         match self.db.can_install(&f.stage) {
             Ok(false) => {}
@@ -762,8 +774,9 @@ impl Replica {
                 let _ = self.node.step(f.msg);
                 self.fix_election_timeout();
             }
-            // The range wrote since the snapshot began to arrive (it should
-            // not have): drop it; the leader sends the snapshot again.
+            // The range wrote since the snapshot began to arrive, which
+            // pausing should prevent: drop it; the leader sends the
+            // snapshot again.
             Err(_) => self.installing = None,
         }
     }
@@ -784,7 +797,22 @@ impl Replica {
     /// call for a checkpoint.
     pub fn wants_checkpoint(&self) -> bool {
         self.applied_bytes >= self.tuning.checkpoint_bytes
-            || self.node.store().entry_bytes() >= self.tuning.max_log_bytes
+            || self.node.store().entry_bytes() >= self.max_log()
+    }
+
+    /// The log size past which a checkpoint compacts it: twice the usual
+    /// while a follower fetches a snapshot from this leader (E-0077).
+    fn max_log(&self) -> u64 {
+        if self.pin_in_use().is_some() && self.is_leader() {
+            self.tuning.max_log_bytes.saturating_mul(2)
+        } else {
+            self.tuning.max_log_bytes
+        }
+    }
+
+    /// Note log writes that completed (the store waited for them).
+    pub fn poll_log(&mut self) -> io::Result<()> {
+        self.poll_persisted()
     }
 
     /// With a shared engine: the store froze the engine with this range's
@@ -1379,7 +1407,15 @@ impl Replica {
         } else {
             t.max_log_bytes
         };
-        if self.applied_bytes < t.checkpoint_bytes && log_bytes < max_log && !self.shared {
+        // A range of a shared log compacts only once its log has grown:
+        // each compaction syncs the shared log, and thousands of ranges
+        // compacting after every flush would each cost an fsync.
+        let small = if self.shared {
+            log_bytes < max_log / 2
+        } else {
+            self.applied_bytes < t.checkpoint_bytes && log_bytes < max_log
+        };
+        if small {
             return Ok(());
         }
         let durable = if self.shared {

@@ -2568,12 +2568,41 @@ Two seeded bugs each fail the simulation: a freeze that ignores whether
 the log is durable, and compaction up to the applied index instead of
 the durable one. The single-range simulator passes 64 seeds unchanged.
 
+**Review.** A fresh-agent review found three problems, now fixed:
+- A leader resends a snapshot message about once a heartbeat until it
+  hears back. A range already waiting to install that snapshot treated a
+  resend as new and fetched the whole state again. If the first copy
+  installed meanwhile, the range stayed paused through the second
+  transfer, whose install was then refused. Resends are now duplicates.
+- The freeze rule waits until no range has applied entries ahead of its
+  own log write. Leaders do that while their fsync runs, so with many
+  ranges one nearly always has, and the shared memtable grew without
+  bound (15 times its size in the review's runs). Now, past twice its
+  size, the store waits for the log writer to finish and then freezes:
+  one fsync bounds it. A full memtable also freezes while an earlier one
+  waits for its flush, as with one range. The simulation now asserts the
+  bound.
+- Every range compacted its log after every freeze that reached it,
+  each compaction an fsync of the shared log: per-range fsyncs, which
+  R-STOR-5 rules out. A shared range now compacts only once its log
+  passes half its limit. Batching compactions into one sync is T-030.
+
+To keep snapshots frequent with rarer compaction, the simulation's logs
+are smaller and crashed nodes stay down longer: 160 seeds give 224,000
+operations, 300 crashes and 71 range snapshot installs.
+
 **Open.**
 - The server still runs one range. Running several needs range ids on
   the peer wire, routing of client requests to the range that holds the
-  keyspace, and the catalog rule of E-0081.
+  keyspace, and the catalog rule of E-0081. Leaders of different ranges
+  sit on different nodes, and the client follows one leader, so it also
+  needs forwarding between nodes, or routing in the client (M3).
+- The simulation never crashes a node inside a pass (between a range
+  install and its log reset, or inside a flush), never loses all nodes
+  at once, and gives every range the same load.
 - The new simulation has no client sessions, transactions or reads by
   lease checks of its own; the single-range simulator covers those.
-- T-028 (log retention with quiet ranges) and T-029 (range snapshot
-  memory and work bounds) now matter.
+- T-028 (log retention with quiet ranges), T-029 (range snapshot
+  memory and work bounds) and T-030 (one sync for many compactions) now
+  matter.
 

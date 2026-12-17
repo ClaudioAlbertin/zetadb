@@ -68,7 +68,7 @@ fn config(id: u64, seed: u64) -> ReplicaConfig {
             heartbeat_ticks: 2,
             checkpoint_bytes: 1 << 10,
             // A small log, so lagging replicas need snapshots.
-            max_log_bytes: 8 << 10,
+            max_log_bytes: 3 << 10,
             segment_bytes: 4 << 10,
             max_msg_bytes: 2 << 10,
             snapshot_chunk_bytes: 1 << 10,
@@ -291,7 +291,17 @@ impl Sim {
                 .unwrap_or_else(|e| panic!("seed {seed}: node {id} range {r}: {e}"));
             outs.push((r, x.take_output()));
         }
-        store.maintain();
+        store
+            .maintain()
+            .unwrap_or_else(|e| panic!("seed {seed}: node {id}: {e}"));
+        // The freeze rule must not let the shared memtable grow without
+        // bound (one pass's writes past twice its size, at most).
+        let e = store.engine();
+        assert!(
+            e.active_bytes() <= 4 * e.memtable_bytes(),
+            "seed {seed}: node {id}: memtable at {} bytes",
+            e.active_bytes()
+        );
         for (r, out) in outs {
             for m in out.messages {
                 self.send(r, NetMsg::Raft(m));
@@ -439,7 +449,7 @@ impl Sim {
                 n.store = None;
                 n.writer.crash(rng);
                 n.vfs = n.vfs.crash(rng);
-                n.restart_at = self.now + rng.range(50, 600);
+                n.restart_at = self.now + rng.range(50, 1500);
             }
         }
     }

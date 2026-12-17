@@ -93,6 +93,11 @@ How to use it:
   `research/lsm-research-2015-2026.md`). First measure the real bytes per
   run, and settle how much data a node is meant to hold (the spec does not
   say), since that decides when this matters. Not urgent.
+- T-030 · 2026-12-17 · Shared-log compaction (E-0082): each range's
+  `compact` syncs the shared log. Let compaction records ride the next
+  group commit and delete segments after it, so many ranges compacting
+  cost one fsync. Also simulate crashes inside a pass (between a range
+  install and its log reset) and uneven load across ranges.
 - T-029 · 2026-12-17 · Range snapshots in a shared engine (E-0081):
   before replicas use them, bound the receiver's memory (cut the run, or
   install several level-0 runs), keep one cursor over the old state
