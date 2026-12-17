@@ -17,6 +17,21 @@ How to use it:
 
 ## Now
 
+- T-037 · 2026-12-17 · Decide on key-value separation for values of
+  about 1 KiB and up ([research](research/wisckey-and-value-separation.md),
+  proposal B in [proposal-storage-engine.md](research/proposal-storage-engine.md)).
+  New evidence (E-0091): W2's commits wait on log fsyncs slowed 2-3x by
+  the engine's own flushes and compactions; Zeta wrote about 4.8 KB of
+  disk per 1 KiB insert, and leveled compaction copies a value more often
+  as the data grows. First measure bytes written per insert by log, flush
+  and compaction, at today's size and at several times memory (A8, T-004).
+  If compaction dominates, prefer blob files written at flush, with
+  garbage collected during compaction, over the Raft log as the value
+  log: it stays inside the engine, away from log retention, snapshots and
+  the log shared by ranges. Separate above one fixed size, not a knob.
+  Make the log record value-addressable (an op table with value offsets)
+  in the same format change as T-034, which keeps the second option open.
+  On-disk format: gated.
 - T-034 · 2026-12-17 · Put several transactions in one log entry, as
   plain writes already share one (E-0091). Each W7 transfer is its own
   Raft entry today; at 256 clients the replica thread spends most of its
