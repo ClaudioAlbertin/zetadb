@@ -1984,3 +1984,23 @@ again.
 
 **Evidence.** Ten runs pass. A writer that waits until nothing is frozen
 fails the test every time, after its 30-second wait.
+
+## E-0073 · 2026-12-17 · Decision · Transactions within one range
+
+**Context.** Stage 3 starts. Every range is one Raft group today, so the
+single-partition transactions of R-TXN-1..4 need no cross-range protocol.
+
+**Decision.** A transaction is a list of conditions (on any record, by
+primary key or unique key) and a list of operations, sent as one request
+and stored as one log entry, a new `Command::txn` (a log-format and
+wire-protocol addition, approved by the owner for this session; old
+entries are unchanged). It commits in one consensus round (R-TXN-3). The
+result of an abort lists every failed condition with the record's current
+version, or else the first failed operation (R-TXN-4); nothing of it is
+applied, but its log index is recorded. The size limit counts conditions
+plus operations, 256, as SPEC §2.3 now says.
+
+**Verification.** The model-based test compares random transactions in the
+engine and the model; dropping the abort's discard fails it at once. The
+simulator sends transfers among its other requests and checks them for
+linearizability. An end-to-end test runs a transfer over a real socket.

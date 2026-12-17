@@ -147,6 +147,20 @@ remove stale index entries without the client listing them (R-DATA-3).
 durable tag, which is the applied index it records. The log replays
 everything after that.
 
+### 3.3a Transactions (R-TXN-1..4, one range)
+
+A transaction is one log entry (`Command::txn`), so it commits in one
+consensus round (R-TXN-3). Applying it (`Db::write_txn_at`) checks every
+condition against the current state, by primary key or through a unique
+index entry, then applies the operations in order in one engine write. If
+a condition fails, the result lists every failed condition with the
+record's current version; otherwise, if an operation fails, the first one
+with its error. An aborted transaction discards its writes but still
+records its log index. The server proposes a transaction in its own entry,
+after the writes queued before it, and paces it like a write. Every range
+is one Raft group today, so this is the single-partition case; R-TXN-6
+(cross-range commit) waits for ranges.
+
 ### 3.4 Read path
 
 A strong read (R-CONS-1) first asks the replica thread for a **read permit**:

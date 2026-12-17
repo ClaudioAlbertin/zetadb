@@ -301,3 +301,115 @@ async fn three_nodes_survive_leader_loss() {
         );
     }
 }
+
+/// A transfer between two accounts as a transaction: read the balances with
+/// their versions, then commit both updates on the condition that neither
+/// changed. A transaction whose condition fails changes nothing and says
+/// which condition failed.
+// spec: R-TXN-1, R-TXN-3, R-TXN-4, R-TXN-8
+#[tokio::test(flavor = "multi_thread")]
+async fn transactions_are_all_or_nothing() {
+    let (_server, c) = start().await;
+    c.create_keyspace("accounts", &[]).await.unwrap();
+    let a = c
+        .put("accounts", tuple![1u64], 100u64.to_be_bytes())
+        .await
+        .unwrap();
+    let b = c
+        .put("accounts", tuple![2u64], 0u64.to_be_bytes())
+        .await
+        .unwrap();
+    let put = |pk: u64, balance: u64| WriteOp::Put {
+        keyspace: "accounts".into(),
+        pk: tuple![pk],
+        value: balance.to_be_bytes().to_vec(),
+        keys: None,
+        cond: None,
+    };
+    let when = |pk: u64, version: u64| TxnCondition {
+        keyspace: "accounts".into(),
+        target: Target::Pk(tuple![pk]),
+        cond: Condition::VersionIs(version),
+    };
+    let transfer = Txn {
+        conditions: vec![when(1, a), when(2, b)],
+        ops: vec![put(1, 70), put(2, 30)],
+    };
+    let TxnOutcome::Committed(out) = c.txn(&transfer).await.unwrap() else {
+        panic!("the transfer should commit");
+    };
+    assert_eq!(out.len(), 2);
+    // The same transfer again: its conditions now fail, both of them.
+    match c.txn(&transfer).await.unwrap() {
+        TxnOutcome::Aborted(failed) => {
+            let parts: Vec<_> = failed.iter().map(|(p, _)| *p).collect();
+            assert_eq!(parts, vec![TxnPart::Condition(0), TxnPart::Condition(1)]);
+            assert!(matches!(
+                failed[0].1,
+                Error::ConditionFailed {
+                    current_version: Some(_)
+                }
+            ));
+        }
+        o => panic!("expected an abort, got {o:?}"),
+    }
+    // A failing operation aborts everything before it too.
+    let bad = Txn {
+        conditions: vec![],
+        ops: vec![
+            put(1, 0),
+            WriteOp::Delete {
+                keyspace: "accounts".into(),
+                pk: tuple![9u64],
+                cond: Some(Condition::Exists),
+            },
+        ],
+    };
+    match c.txn(&bad).await.unwrap() {
+        TxnOutcome::Aborted(failed) => assert_eq!(failed[0].0, TxnPart::Op(1)),
+        o => panic!("expected an abort, got {o:?}"),
+    }
+    let balance = |r: Option<Record>| u64::from_be_bytes(r.unwrap().value.try_into().unwrap());
+    assert_eq!(balance(c.get("accounts", &tuple![1u64]).await.unwrap()), 70);
+    assert_eq!(balance(c.get("accounts", &tuple![2u64]).await.unwrap()), 30);
+}
+
+/// A transaction over the size limit, or an empty one, is refused as a
+/// request, not aborted, and changes nothing.
+// spec: R-DATA-8, R-TXN-8
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_transactions_are_refused() {
+    let (_server, c) = start().await;
+    c.create_keyspace("k", &[]).await.unwrap();
+    let put = |pk: u64| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![pk],
+        value: vec![1],
+        keys: None,
+        cond: None,
+    };
+    let exists = |pk: u64| TxnCondition {
+        keyspace: "k".into(),
+        target: Target::Pk(tuple![pk]),
+        cond: Condition::NotExists,
+    };
+    // Exactly at the limit: conditions and operations count together.
+    let at_limit = Txn {
+        conditions: (0..56).map(exists).collect(),
+        ops: (0..200).map(put).collect(),
+    };
+    assert!(matches!(
+        c.txn(&at_limit).await.unwrap(),
+        TxnOutcome::Committed(_)
+    ));
+    let over = Txn {
+        conditions: (0..57).map(exists).collect(),
+        ops: (1000..1200).map(put).collect(),
+    };
+    assert!(matches!(c.txn(&over).await, Err(Error::LimitExceeded(_))));
+    assert!(matches!(
+        c.txn(&Txn::default()).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(c.get("k", &tuple![1000u64]).await.unwrap(), None);
+}

@@ -176,7 +176,7 @@ Still to do:
 - **Timestamps.** HLC timestamps and MVCC in storage (R-TXN-7, R-STOR-4).
 - **Transactions.**
   - Cross-range parallel commit (R-TXN-6).
-  - The `txn` API (R-TXN-1..4).
+  - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Global secondary indexes that stay consistent across ranges (R-DATA-10).
 - **Reads.** Multi-range strong reads, with at most one extra round.
 - **Verification.** A checker for the full guarantee in R-CONS-1, including the

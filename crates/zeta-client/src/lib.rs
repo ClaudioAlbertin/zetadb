@@ -16,7 +16,9 @@ use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use zeta_core::{Error, IndexDef, Record, ScanPage, ScanRequest, Tuple, WriteOp, WriteOutcome};
+use zeta_core::{
+    Error, IndexDef, Record, ScanPage, ScanRequest, Tuple, Txn, TxnOutcome, WriteOp, WriteOutcome,
+};
 use zeta_proto::{self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_REQUEST, MSG_RESPONSE, pb};
 
 pub use zeta_core::{Component, Condition, IndexKey, ScanItem, tuple};
@@ -317,6 +319,19 @@ impl Client {
     pub async fn write(&self, op: &WriteOp) -> Result<WriteOutcome, Error> {
         match self.call(wire::write_op_to_pb(op)).await? {
             pb::response::Result::Write(w) => Ok(wire::write_outcome_from_pb(w)),
+            _ => Err(unavailable("unexpected response type")),
+        }
+    }
+
+    /// A transaction (R-TXN-1): if every condition holds, its operations
+    /// are applied in order, all or nothing. An aborted transaction is an
+    /// `Ok` outcome that says which parts failed (R-TXN-4).
+    pub async fn txn(&self, txn: &Txn) -> Result<TxnOutcome, Error> {
+        match self
+            .call(pb::request::Op::Txn(wire::txn_to_pb(txn)))
+            .await?
+        {
+            pb::response::Result::Txn(t) => Ok(wire::txn_outcome_from_pb(t)),
             _ => Err(unavailable("unexpected response type")),
         }
     }

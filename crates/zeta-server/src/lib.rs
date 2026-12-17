@@ -40,7 +40,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use zeta_core::lsm::pace::Pacer;
-use zeta_core::{Db, DbOptions, Error, IndexDef, ScanRequest, WriteOp};
+use zeta_core::{Db, DbOptions, Error, IndexDef, ScanRequest, Txn, WriteOp};
 use zeta_proto::{
     self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, pb,
 };
@@ -129,6 +129,13 @@ enum Input {
         deadline: Instant,
         reply: oneshot::Sender<Result<Reply, Error>>,
     },
+    /// A transaction, proposed in its own log entry (R-TXN-3).
+    Txn {
+        txn: Txn,
+        bytes: usize,
+        deadline: Instant,
+        reply: oneshot::Sender<Result<Reply, Error>>,
+    },
     CreateKeyspace(String, Vec<IndexDef>, oneshot::Sender<Result<Reply, Error>>),
     CreateIndex(String, IndexDef, oneshot::Sender<Result<Reply, Error>>),
     Read(oneshot::Sender<Result<(), Error>>),
@@ -144,7 +151,7 @@ impl Input {
     /// What a client request was charged on admission; None for the rest.
     fn admitted_bytes(&self) -> Option<usize> {
         match self {
-            Input::Write { bytes, .. } => Some(*bytes),
+            Input::Write { bytes, .. } | Input::Txn { bytes, .. } => Some(*bytes),
             Input::CreateKeyspace(..) | Input::CreateIndex(..) | Input::Read(_) => {
                 Some(SMALL_REQUEST)
             }
@@ -482,6 +489,21 @@ impl Driver {
                 self.batch.push((t, op));
                 self.batch_bytes += bytes;
             }
+            Input::Txn {
+                txn,
+                deadline,
+                reply,
+                ..
+            } => {
+                if deadline <= Instant::now() {
+                    let _ = reply.send(Err(Error::DeadlineExceeded));
+                    return None;
+                }
+                // Writes queued before it go first.
+                self.flush_batch();
+                let t = self.token(Waiter::Write(reply));
+                self.replica.propose(Proposal::Txn(t, txn));
+            }
             Input::CreateKeyspace(name, idx, reply) => {
                 self.flush_batch();
                 let t = self.token(Waiter::Write(reply));
@@ -788,11 +810,6 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
         .ok_or_else(|| Error::InvalidArgument("request without an operation".into()))?;
     let (tx, rx) = oneshot::channel();
     match op {
-        Op::Txn(_) => {
-            return Err(Error::InvalidArgument(
-                "transactions are not supported yet".into(),
-            ));
-        }
         Op::Get(g) => {
             let pk = wire::tuple_from_pb(g.pk)?;
             read_permit(ctx, deadline).await?;
@@ -867,6 +884,21 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
                 tx,
             ),
         )?,
+        Op::Txn(t) => {
+            let bytes = t.encoded_len() + 64;
+            let txn = wire::txn_from_pb(t)?;
+            zeta_core::model::check_txn(&txn)?;
+            pace(ctx, bytes, deadline).await?;
+            submit(
+                ctx,
+                Input::Txn {
+                    txn,
+                    bytes,
+                    deadline,
+                    reply: tx,
+                },
+            )?;
+        }
         write => {
             // What the write carries (value, keys, names), plus a fixed
             // cost per write.
@@ -897,6 +929,7 @@ async fn execute(ctx: &Ctx, body: Bytes) -> Result<pb::Response, Error> {
         result: Some(match r {
             Reply::Write(w) => R::Write(wire::write_outcome_to_pb(w)),
             Reply::Ok => R::Ok(pb::Empty {}),
+            Reply::Txn(o) => R::Txn(wire::txn_outcome_to_pb(o)),
         }),
     })
 }

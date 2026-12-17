@@ -52,7 +52,7 @@ use raft::{
 };
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::Vfs;
-use zeta_core::{Db, DbOptions, Error, IndexDef, WriteOp, WriteOutcome};
+use zeta_core::{Db, DbOptions, Error, IndexDef, Txn, TxnOutcome, WriteOp, WriteOutcome};
 use zeta_proto::{self as wire, ipb};
 
 use crate::log::{InlineWriter, LogWriter, RaftLog};
@@ -109,12 +109,15 @@ pub enum Proposal {
     Write(Vec<(Token, WriteOp)>),
     CreateKeyspace(Token, String, Vec<IndexDef>),
     CreateIndex(Token, String, IndexDef),
+    /// A transaction, all or nothing in one log entry (R-TXN-1, R-TXN-3).
+    Txn(Token, Txn),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
     Write(WriteOutcome),
     Ok,
+    Txn(TxnOutcome),
 }
 
 /// An applied log entry, reported when `record_applied` is set.
@@ -142,6 +145,7 @@ pub struct Output {
 enum Waiting {
     Write(Vec<Token>),
     Admin(Token),
+    Txn(Token),
 }
 
 struct Pending {
@@ -314,6 +318,16 @@ impl Replica {
         self.node.raft.leader_id
     }
 
+    /// The index and term of the last entry in this replica's log. Right
+    /// after a successful [`Replica::propose`], where that proposal sits: by
+    /// Raft's log matching, it was committed exactly if the agreed log holds
+    /// this term at this index. For tests that track their requests.
+    pub fn last_entry(&self) -> (u64, u64) {
+        let log = &self.node.raft.raft_log;
+        let i = log.last_index();
+        (i, log.term(i).unwrap_or(0))
+    }
+
     pub fn term(&self) -> u64 {
         self.node.raft.term
     }
@@ -435,6 +449,10 @@ impl Replica {
                 }),
                 Waiting::Admin(t),
             ),
+            Proposal::Txn(t, txn) => (
+                ipb::command::Cmd::Txn(wire::txn_to_pb(&txn)),
+                Waiting::Txn(t),
+            ),
         };
         if !self.is_leader() {
             self.fail(waiting, not_leader());
@@ -487,7 +505,7 @@ impl Replica {
                     self.out.replies.push((t, 0, Err(e.clone())));
                 }
             }
-            Waiting::Admin(t) => self.out.replies.push((t, 0, Err(e))),
+            Waiting::Admin(t) | Waiting::Txn(t) => self.out.replies.push((t, 0, Err(e))),
         }
     }
 
@@ -780,6 +798,9 @@ impl Replica {
             (Waiting::Admin(t), Applied::Admin(r)) => {
                 self.out.replies.push((t, index, r.map(|()| Reply::Ok)));
             }
+            (Waiting::Txn(t), Applied::Txn(o)) => {
+                self.out.replies.push((t, index, o.map(Reply::Txn)));
+            }
             _ => unreachable!("a proposal's entry holds the command it proposed"),
         }
     }
@@ -828,9 +849,10 @@ impl Replica {
                 }
                 Applied::Admin(r)
             }
-            // Nothing proposes transactions yet.
-            Some(ipb::command::Cmd::Txn(_)) => {
-                return Err(bad(format!("transaction at {index}: not supported yet")));
+            Some(ipb::command::Cmd::Txn(t)) => {
+                let txn = wire::txn_from_pb(t)
+                    .map_err(|e| bad(format!("bad transaction at {index}: {e}")))?;
+                Applied::Txn(self.db.write_txn_at(&txn, at).map_err(io_err)?)
             }
             None => return Err(bad(format!("empty command at {index}"))),
         })
@@ -911,4 +933,5 @@ struct Unpersisted {
 enum Applied {
     Write(Vec<Result<WriteOutcome, Error>>),
     Admin(Result<(), Error>),
+    Txn(Result<TxnOutcome, Error>),
 }
