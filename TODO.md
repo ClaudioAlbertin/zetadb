@@ -360,6 +360,26 @@ How to use it:
 
 ## Issues
 
+- T-063 · 2026-12-18 · Open points from the review of commit timestamps
+  and versions (E-0123, E-0124):
+  - a history floor at a snapshot install, so reads below it are refused
+    (phase 3, with reads at a timestamp);
+  - the peer-frame clock check compares against an HLC that already
+    observed other nodes' time, so one node far ahead can make healthy
+    nodes refuse each other; a node that refuses everything still sends.
+    Dropped frames have no metric;
+  - per-commit meta keys (applied index, commit timestamp) keep a
+    version per commit for the history window, so their runs grow with
+    the write rate and old reads of them scan linearly;
+  - the simulations run a logical clock, so the horizon stays at zero
+    and no version is ever dropped there; untested too: the manifest's
+    horizon across a reopen, equal (key, timestamp) in two sources, blob
+    values read at a past timestamp;
+  - writes recorded with no log index keep monotonic timestamps only by
+    the order the caller applies them;
+  - one engine shares one horizon across ranges, so a lagging range's
+    entries may land below it.
+
 - T-014 · 2026-12-17 · The memtable's per-entry overhead (128 bytes,
   E-0066) is an estimate; measure real memory against the counted size.
 - T-023 · 2026-12-17 · Open points from the review of write pacing

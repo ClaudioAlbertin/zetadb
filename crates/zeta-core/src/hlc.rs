@@ -61,7 +61,9 @@ impl Hlc {
         let wall = from_millis((self.physical)());
         let mut last = self.last.load(Ordering::Relaxed);
         loop {
-            let next = wall.max(last + 1);
+            // Saturating: a clock driven to the end stays there rather
+            // than wrap below every timestamp it gave.
+            let next = wall.max(last.saturating_add(1));
             match self
                 .last
                 .compare_exchange_weak(last, next, Ordering::AcqRel, Ordering::Relaxed)

@@ -70,7 +70,8 @@ impl WriterState {
     /// but always above the last one, so that commit timestamps match on
     /// every replica and increase within the range (R-TXN-10).
     fn next_ts(&self) -> u64 {
-        self.stamp.max(self.commit_ts + 1)
+        // Saturating: a timestamp never wraps to below the last one.
+        self.stamp.max(self.commit_ts.saturating_add(1))
     }
 }
 

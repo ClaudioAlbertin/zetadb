@@ -515,6 +515,8 @@ impl Replica {
         db.limit_freezes_to(written);
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let node = RawNode::new(&raft_cfg, log, &logger).map_err(io_err)?;
+        // Nor are commit timestamps applied before a restart (R-TXN-10).
+        cfg.hlc.observe(db.commit_ts());
         let mut r = Replica {
             node,
             unpersisted: VecDeque::new(),
@@ -1392,6 +1394,9 @@ impl Replica {
                 // only once it can be installed (`try_install`); nothing
                 // has written the range since, as applying is paused.
                 assert!(back.is_none(), "a snapshot install came back");
+                // The installed state's commit timestamp, like an applied
+                // entry's, is never given out again (R-TXN-10).
+                self.hlc.observe(self.db.commit_ts());
                 self.durable_applied = self.durable_applied.max(index);
                 self.snapshots_installed += 1;
                 // The snapshot's configuration is the group's as of its
@@ -1900,7 +1905,8 @@ enum Applied {
 
 /// The entry for a batch: a `Command` holding a `WriteBatch` of the ops'
 /// encodings, written as prost would write it (field 1, length-delimited,
-/// at both levels), so the log format is unchanged.
+/// at both levels), then the leader's stamp (field 11), as prost would
+/// write it last.
 fn join_batch(ops: Vec<(Token, Prepared)>, ts: u64) -> (Vec<u8>, Vec<Token>, Batch) {
     use prost::encoding::{encode_varint, encoded_len_varint};
     const FIELD_1_LEN: u8 = (1 << 3) | 2;
@@ -2021,5 +2027,52 @@ mod tests {
             let rec = r.db().get("k", &tuple![pk]).unwrap();
             assert_eq!(rec.map(|r| r.value), Some(vec![v]), "record {pk}");
         }
+    }
+
+    /// A replica reopened with a fresh clock never gives out a timestamp at
+    /// or below a commit it applied before the restart.
+    // spec: R-TXN-10
+    #[test]
+    fn a_reopened_replica_starts_its_clock_past_its_commits() {
+        let vfs: Arc<dyn zeta_core::vfs::Vfs> = Arc::new(SimVfs::new());
+        let cfg = |hlc: &Arc<zeta_core::hlc::Hlc>| ReplicaConfig {
+            id: 1,
+            voters: vec![1],
+            db: DbOptions::default(),
+            tuning: Tuning::default(),
+            seed: 1,
+            record_applied: false,
+            hlc: hlc.clone(),
+        };
+        let first = Arc::new(zeta_core::hlc::Hlc::logical());
+        let mut r = Replica::open(cfg(&first), vfs.clone()).unwrap();
+        for _ in 0..100 {
+            if r.is_leader() {
+                break;
+            }
+            r.tick();
+            for _ in 0..5 {
+                r.handle_ready().unwrap();
+            }
+        }
+        assert!(r.is_leader());
+        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![]));
+        for _ in 0..5 {
+            r.handle_ready().unwrap();
+        }
+        let committed = r.db().commit_ts();
+        assert!(committed > 0, "the keyspace committed at a timestamp");
+        // Make the state durable, so the reopened replica starts from it
+        // rather than applying the log again.
+        r.db().checkpoint().unwrap();
+        while r.db().background_work().unwrap() {}
+        drop(r);
+        let second = Arc::new(zeta_core::hlc::Hlc::logical());
+        let r = Replica::open(cfg(&second), vfs).unwrap();
+        assert_eq!(r.db().commit_ts(), committed, "the state is durable");
+        assert!(
+            second.now() > committed,
+            "the clock starts past the commits"
+        );
     }
 }

@@ -653,7 +653,7 @@ Requirements, whatever the design:
   R-CONS-3 and R-CDC-5 require.
   - [PROPOSED] Every version carries its commit timestamp (R-TXN-10). Storage
     keeps every version newer than `snapshot_retention` (R-CONS-2) behind the
-    node's clock, plus each key's newest version older than that. A replica
+    range's last commit timestamp, plus each key's newest version older than that. A replica
     serves a read at a timestamp only above its history floor (that horizon,
     or the timestamp of the range snapshot it last installed), and fails it
     with `SnapshotExpired` below.
