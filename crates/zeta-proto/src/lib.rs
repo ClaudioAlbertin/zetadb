@@ -45,6 +45,11 @@ pub const MSG_PEER: u16 = 4;
 /// Node to node: the first frame on a connection (`ipb::PeerHello`), which
 /// the receiver checks before it accepts `MSG_RAFT` or `MSG_PEER` frames.
 pub const MSG_HELLO: u16 = 5;
+/// Node to node, on a connection of its own: a `ipb::PeerProbe`, answered
+/// with one `MSG_PROBE_REPLY` frame (`ipb::PeerProbeReply`), after which
+/// the connection closes.
+pub const MSG_PROBE: u16 = 6;
+pub const MSG_PROBE_REPLY: u16 = 7;
 
 /// Request flag: answer `NOT_LEADER` with the leader's address rather than
 /// forward the request to it (R-WIRE-2). Smart clients set it, since they

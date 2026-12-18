@@ -58,6 +58,42 @@ message PeerHello {
   uint32 ranges = 1;
 }
 
+// Sent on a connection of its own, answered with a PeerProbeReply, which
+// ends the exchange (E-0114). A node whose data is empty asks every peer
+// before deciding whether to found the cluster or to join it; a node
+// joining one keeps asking, which tells the leaders it is there.
+message PeerProbe {
+  // The asking node's slot and its replica id (0 while it has none).
+  uint64 slot = 1;
+  uint64 id = 2;
+  // The asker waits to be added to the cluster's ranges.
+  bool joining = 3;
+  uint32 ranges = 4;
+  // Where peers reach the asker: a node added to a grown cluster is not
+  // among the peers the others started with.
+  string addr = 5;
+}
+
+message PeerProbeReply {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    // No data, and no decision yet.
+    STATE_EMPTY = 1;
+    // Founding the cluster, which has not formed yet: its first ranges
+    // have committed nothing.
+    STATE_FOUNDING = 2;
+    // A member of a cluster that has formed: a node with empty data must
+    // join it rather than found another.
+    STATE_FORMED = 3;
+  }
+  State state = 1;
+  uint64 id = 2;
+  // The slots the cluster is founded with: those the answering node
+  // founded with (STATE_FOUNDING), or would found with (STATE_EMPTY). A
+  // node founds only with peers that agree on them.
+  repeated uint64 voters = 3;
+}
+
 message PeerMessage {
   uint64 from = 1;
   uint64 to = 2;
