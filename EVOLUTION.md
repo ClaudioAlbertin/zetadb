@@ -3761,3 +3761,25 @@ each retry resolves the name again and finds a moved pod once DNS has
 its new address. On Linux, data a peer leaves unacknowledged for 5 s
 drops the connection (`TCP_USER_TIMEOUT`), so a vanished peer is redialed
 within seconds. `socket2`, already in the tree through tokio, sets it.
+
+## E-0112 · 2026-12-18 · Discovery · A rolling restart stalled every write for 6 s
+
+**Context.** On OrbStack, a rolling restart of three pods under W7 lost
+no write and kept the ledger balanced, but stalled every client for
+5.9-7.4 s, always while the last pod (the leader) stopped. R-HA-4 allows
+no more than one in-flight retry.
+
+**Finding.** Client logs showed every node answering "not leader, leader
+unknown" for those seconds: the leader had handed off, and the election
+that followed could not finish. Each node sends to a peer on a
+connection of its own and never reads from it. When a pod restarted,
+the old process closed its end, which a follower's connection to it
+never noticed: it had nothing to send to a fellow follower until that
+fellow campaigned. Then its vote went down the old connection, toward
+an address nobody holds any more, and was lost until E-0111's 5 s
+timeout dropped the connection.
+
+**Change.** The sending side also reads, which returns only when the
+peer closed the connection or it broke, and redials at once. The stall
+fell from 5.9 s to 141-249 ms in two runs, the same as a node that was
+not the leader restarting. Raft itself is unchanged.

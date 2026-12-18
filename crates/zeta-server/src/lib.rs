@@ -1285,20 +1285,38 @@ fn spawn_peer(addr: String, ranges: u32) -> mpsc::Sender<PeerMsg> {
                 }
             };
             wire::encode_frame(&mut buf, 0, MSG_HELLO, &ipb::PeerHello { ranges });
+            let (mut rd, mut wr) = stream.split();
+            let mut scratch = [0u8; 64];
             loop {
-                let Some(m) = rx.recv().await else { return };
-                encode_peer(&mut buf, &m);
-                while buf.len() < (1 << 20) {
-                    match rx.try_recv() {
-                        Ok(m) => encode_peer(&mut buf, &m),
-                        Err(_) => break,
+                tokio::select! {
+                    m = rx.recv() => {
+                        let Some(m) = m else { return };
+                        encode_peer(&mut buf, &m);
+                        while buf.len() < (1 << 20) {
+                            match rx.try_recv() {
+                                Ok(m) => encode_peer(&mut buf, &m),
+                                Err(_) => break,
+                            }
+                        }
+                        if wr.write_all(&buf).await.is_err() {
+                            buf.clear();
+                            break;
+                        }
+                        buf.clear();
+                    }
+                    // The peer never writes on this connection, so a read
+                    // returns only once it closed it or it broke. A peer
+                    // that restarted elsewhere (a pod with a new address)
+                    // would otherwise get the next message on the old
+                    // connection, where it is lost until the connection
+                    // times out (E-0112): redial at once instead.
+                    r = rd.read(&mut scratch) => {
+                        if matches!(r, Ok(0) | Err(_)) {
+                            buf.clear();
+                            break;
+                        }
                     }
                 }
-                if stream.write_all(&buf).await.is_err() {
-                    buf.clear();
-                    break;
-                }
-                buf.clear();
             }
         }
     });
@@ -1785,6 +1803,18 @@ async fn execute(
 
 #[cfg(test)]
 mod tests {
+    /// A peer that closes its end, as a restarting one does, is redialed
+    /// at once, before anything is sent to it (E-0112).
+    #[tokio::test]
+    async fn a_peer_that_closed_its_end_is_redialed_without_traffic() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _tx = super::spawn_peer(l.local_addr().unwrap().to_string(), 1);
+        let (first, _) = l.accept().await.unwrap();
+        drop(first);
+        let again = tokio::time::timeout(Duration::from_secs(2), l.accept()).await;
+        assert!(again.is_ok(), "the closed connection was not redialed");
+    }
+
     /// Dialing an address that never answers gives up within the connect
     /// timeout, so the next attempt resolves the peer's name again
     /// (E-0111). 192.0.2.1 is reserved for documentation (RFC 5737) and

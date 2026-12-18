@@ -161,6 +161,22 @@ How to use it:
   least three runs.
 ## Next
 
+- T-054 · 2026-12-18 · Smaller hand-off gaps seen on Kubernetes (E-0112).
+  A stopping leader answers "not leader" naming itself, so the client
+  falls back to its seeds; with only the client Service as a seed, a
+  connect routed to a pod that is going away takes the full 1 s connect
+  timeout before the Service stops routing to it. Name the transferee
+  (or no leader) while handing off, and consider a short `preStop`
+  delay so endpoints are removed before the listener closes. Measured
+  worst case with both today: 249 ms.
+- T-055 · 2026-12-18 · Make the OrbStack run a script
+  (`scripts/k8s-smoke.sh`): build the image, install the chart into a
+  throwaway namespace, run W7 in a pod through a rolling restart and a
+  leader deletion, and check no errors, a balanced ledger and the
+  slowest request. It found E-0111 and E-0112. zeta-bench refuses a
+  database that holds its keyspaces already, so each run needs a fresh
+  install.
+
 - T-053 · 2026-12-18 · Light-load commit latency: with 64 requests in
   flight on one node, a Zeta write takes 3.5-4.4 ms at p50 where
   Postgres takes about 2 ms on the same disk, so Postgres does twice the
