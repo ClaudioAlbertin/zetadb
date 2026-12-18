@@ -17,6 +17,20 @@ How to use it:
 
 ## Now
 
+- T-061 · 2026-12-18 · After Stage 4's commit timestamps, MVCC and CDC,
+  build the meta range (M3 of `research/proposal-multi-raft.md`): the
+  partition map held in a Raft group of its own, the step before
+  automatic splits. The owner set this order.
+- T-062 · 2026-12-18 · The history horizon is 30 s behind each commit
+  (E-0124), a proxy for what actually needs history: reads in progress at
+  a timestamp (scan cursors, bounded staleness, cross-range reads at the
+  resolved timestamp) and CDC bootstrap. The owner questioned keeping
+  history by time. The alternative is to keep history only while
+  snapshots are in use, so that unused history costs nothing; but
+  stateless cursors that move to another replica could then expire
+  early. Awaiting the owner's decision; the engine is neutral (only
+  `Db::written` sets the horizon).
+
 - T-035 · 2026-12-17 · Cut the hand-offs around a commit. Measured
   (E-0093): about 0.27 ms of 2.5 ms, most of it the wake-up of the request
   task from the replica thread; replies no longer wait for the whole
