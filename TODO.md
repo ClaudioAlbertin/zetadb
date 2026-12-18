@@ -67,6 +67,9 @@ How to use it:
   lock (cheap; one fsync serves every range, which helps), and the input
   queue (one per thread, routed by range). Helps only loads that span
   ranges: a transaction stays within one range, so W7 cannot spread.
+  Tried as an experiment (E-0096, branch `exp/range-threads`): no gain
+  on 2 CPUs (CPU-bound), +22% with 4 threads on 4 CPUs for W2 over 6
+  ranges. Needs `Lsm::write` to build writes outside its lock.
 - T-036 · 2026-12-17 · Benchmark at more than one concurrency, and long
   enough for Postgres to checkpoint (E-0091). At 64 clients both systems
   are latency-bound, so the table compares commit latency, not capacity;

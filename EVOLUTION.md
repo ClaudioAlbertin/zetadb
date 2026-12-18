@@ -3150,3 +3150,45 @@ from the encoding failed the first seed).
 **Result.** W7 at 64 clients x16: 44.2k to 55.7k ops/s, p50 23 to 19
 ms (two alternating runs each). W2 x16 unchanged at about 69k, where
 the engine's insert path, not encoding, dominates.
+
+## E-0096 · 2026-12-18 · Experiment · Replica threads per group of ranges
+
+**Question.** Can a node use more cores without more connections by
+driving its ranges from several replica threads (T-040)?
+
+**Built** on the branch `exp/range-threads`, not merged. Range `r` is
+driven by thread `r % N`, each with its own input queue. Each range sits
+behind a lock; a freeze locks every range, so that none applies while the
+memtable freezes and the applied indexes it records hold. Only one thread
+maintains (freezes), every 5 ms. One discovery made the rest possible:
+`Lsm::write` held the engine's write lock for the whole write, reads and
+checks included, so threads applying different ranges would have queued
+on it. The experiment builds each write outside the lock and takes it
+only to commit, which is safe because ranges write disjoint keys and a
+range's own writes are serialized by its `Db`.
+
+**Measured.** One node, W2 over 12 keyspaces in 6 ranges, 64 clients
+with 16 requests in flight, two runs per cell:
+
+| node CPUs | 1 range (main) | 6 ranges, 1 thread | 2 threads | 4 threads |
+|---|---|---|---|---|
+| 2 | 64.6 k | 58.2 k | 59.5 k | - |
+| 4 | 65.0 k | 59.8 k | 69.7 k | 72.7 k |
+
+On 2 CPUs the node is already CPU-bound (about 1.85 cores busy: storage
+background work 0.7, the replica thread 0.6, the network 0.45, the log
+0.1), so more threads cannot help. On 4 CPUs one replica thread is only
+55% busy yet caps the node at about 60k: it serves the ranges one after
+another in each pass. Four threads raise that by 22%, to 12% above one
+range, and then use 0.2 core each; the node uses 2.5 of its 4 cores, the
+storage threads 0.83 of them. Six ranges cost about 10% against one
+range on a single thread.
+
+**Conclusion.** The approach works, but it pays only with more cores per
+node than the benchmark gives (2), and only for loads spread over ranges
+(W7's transfers cannot be). Before it, the cheaper wins are the apply
+cost (T-038), which bounds one range, and the storage engine's
+background work (T-013), the largest user of CPU once replica threads
+are free. A version for merging would need the simulator to run ranges
+concurrently, the narrowed engine lock made a stated invariant, and
+per-thread pacing debt.
