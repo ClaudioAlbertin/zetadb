@@ -67,6 +67,20 @@ impl Component {
         }
     }
 
+    /// Length of the encoding without escapes: exact unless bytes or a
+    /// string contain zero bytes.
+    fn min_len(&self) -> usize {
+        1 + match self {
+            Component::Null | Component::Bool(_) => 0,
+            Component::Bytes(b) => b.len() + 1,
+            Component::String(s) => s.len() + 1,
+            Component::I64(_) | Component::Timestamp(_) | Component::U64(_) | Component::F64(_) => {
+                8
+            }
+            Component::Uuid(_) => 16,
+        }
+    }
+
     fn encode_into(&self, out: &mut Vec<u8>) {
         out.push(self.tag());
         match self {
@@ -84,10 +98,14 @@ impl Component {
 }
 
 fn encode_escaped(data: &[u8], out: &mut Vec<u8>) {
-    for &b in data {
-        out.push(b);
-        if b == 0x00 {
-            out.push(0xFF);
+    if !data.contains(&0x00) {
+        out.extend_from_slice(data);
+    } else {
+        for &b in data {
+            out.push(b);
+            if b == 0x00 {
+                out.push(0xFF);
+            }
         }
     }
     out.push(0x00);
@@ -217,6 +235,8 @@ impl Tuple {
     }
 
     pub fn encode_into(&self, out: &mut Vec<u8>) {
+        // Grow once: the encoding is at least this long (escapes add more).
+        out.reserve(self.0.iter().map(Component::min_len).sum());
         for c in &self.0 {
             c.encode_into(out);
         }
@@ -238,35 +258,51 @@ impl Tuple {
         let mut pos = 0;
         let mut out = Vec::new();
         while pos < bytes.len() && bytes[pos] >= TAG_NULL {
-            let tag = bytes[pos];
-            pos += 1;
-            let c = match tag {
-                TAG_NULL => Component::Null,
-                TAG_FALSE => Component::Bool(false),
-                TAG_TRUE => Component::Bool(true),
-                TAG_BYTES => Component::Bytes(decode_escaped(bytes, &mut pos)?),
-                TAG_STRING => Component::String(
-                    String::from_utf8(decode_escaped(bytes, &mut pos)?)
-                        .map_err(|_| corrupt("invalid utf-8 in string component"))?,
-                ),
-                TAG_I64 => Component::I64((take8(bytes, &mut pos)? ^ (1 << 63)) as i64),
-                TAG_TIMESTAMP => Component::Timestamp((take8(bytes, &mut pos)? ^ (1 << 63)) as i64),
-                TAG_U64 => Component::U64(take8(bytes, &mut pos)?),
-                TAG_F64 => Component::F64(ordered_to_f64(take8(bytes, &mut pos)?)),
-                TAG_UUID => {
-                    let end = pos + 16;
-                    let s = bytes
-                        .get(pos..end)
-                        .ok_or_else(|| corrupt("truncated uuid"))?;
-                    pos = end;
-                    Component::Uuid(s.try_into().expect("slice of length 16"))
-                }
-                _ => return Err(corrupt("unknown component tag")),
-            };
-            out.push(c);
+            out.push(decode_component(bytes, &mut pos)?);
         }
         Ok((Tuple(out), pos))
     }
+
+    /// The first component of an encoding, if it is a `U64`, without
+    /// decoding the rest.
+    pub fn first_u64(bytes: &[u8]) -> Option<u64> {
+        match bytes.split_first() {
+            Some((&TAG_U64, rest)) => Some(u64::from_be_bytes(rest.get(..8)?.try_into().ok()?)),
+            _ => None,
+        }
+    }
+}
+
+/// The component at `pos`, which must be at a component's tag.
+fn decode_component(bytes: &[u8], pos: &mut usize) -> Result<Component> {
+    let tag = bytes[*pos];
+    *pos += 1;
+    let pos = &mut *pos;
+    Ok({
+        match tag {
+            TAG_NULL => Component::Null,
+            TAG_FALSE => Component::Bool(false),
+            TAG_TRUE => Component::Bool(true),
+            TAG_BYTES => Component::Bytes(decode_escaped(bytes, pos)?),
+            TAG_STRING => Component::String(
+                String::from_utf8(decode_escaped(bytes, pos)?)
+                    .map_err(|_| corrupt("invalid utf-8 in string component"))?,
+            ),
+            TAG_I64 => Component::I64((take8(bytes, pos)? ^ (1 << 63)) as i64),
+            TAG_TIMESTAMP => Component::Timestamp((take8(bytes, pos)? ^ (1 << 63)) as i64),
+            TAG_U64 => Component::U64(take8(bytes, pos)?),
+            TAG_F64 => Component::F64(ordered_to_f64(take8(bytes, pos)?)),
+            TAG_UUID => {
+                let end = *pos + 16;
+                let s = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated uuid"))?;
+                *pos = end;
+                Component::Uuid(s.try_into().expect("slice of length 16"))
+            }
+            _ => return Err(corrupt("unknown component tag")),
+        }
+    })
 }
 
 fn take8(bytes: &[u8], pos: &mut usize) -> Result<u64> {
