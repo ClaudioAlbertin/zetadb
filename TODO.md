@@ -168,7 +168,10 @@ How to use it:
   timeout before the Service stops routing to it. Name the transferee
   (or no leader) while handing off, and consider a short `preStop`
   delay so endpoints are removed before the listener closes. Measured
-  worst case with both today: 249 ms.
+  worst case with both today: 249 ms. Also check whether the 5 s
+  `TCP_USER_TIMEOUT` (E-0111) drops connections to a follower that is
+  alive but stops reading for that long (recent Linux kernels apply it
+  to zero-window probes), and whether that churn matters.
 - T-055 · 2026-12-18 · Make the OrbStack run a script
   (`scripts/k8s-smoke.sh`): build the image, install the chart into a
   throwaway namespace, run W7 in a pod through a rolling restart and a

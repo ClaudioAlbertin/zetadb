@@ -1236,8 +1236,6 @@ fn check_ranges(cfg: &Config) -> Result<(), Error> {
     }
 }
 
-/// An outgoing connection to one peer, reconnecting as needed. Each
-/// connection starts with a hello naming this node's range count.
 /// How long dialing a peer may take. Each attempt resolves the peer's
 /// name again: a peer that moved (a pod rescheduled under the same name)
 /// is found once DNS has its new address, instead of after the kernel
@@ -1265,6 +1263,8 @@ pub(crate) async fn dial_peer(addr: &str) -> std::io::Result<TcpStream> {
     Ok(s)
 }
 
+/// An outgoing connection to one peer, reconnecting as needed. Each
+/// connection starts with a hello naming this node's range count.
 fn spawn_peer(addr: String, ranges: u32) -> mpsc::Sender<PeerMsg> {
     let (tx, mut rx) = mpsc::channel::<PeerMsg>(4096);
     tokio::spawn(async move {
@@ -1272,10 +1272,10 @@ fn spawn_peer(addr: String, ranges: u32) -> mpsc::Sender<PeerMsg> {
         let mut buf = BytesMut::with_capacity(256 << 10);
         loop {
             let mut stream = match dial_peer(&addr).await {
-                Ok(s) => {
-                    backoff = Duration::from_millis(20);
-                    s
-                }
+                // The backoff resets only once a write succeeds: a peer
+                // that accepts and closes at once (one refusing this node's
+                // hello, say) must not be redialed in a tight loop.
+                Ok(s) => s,
                 Err(_) => {
                     // Drop what queued up while unreachable: it is stale.
                     while rx.try_recv().is_ok() {}
@@ -1303,6 +1303,7 @@ fn spawn_peer(addr: String, ranges: u32) -> mpsc::Sender<PeerMsg> {
                             break;
                         }
                         buf.clear();
+                        backoff = Duration::from_millis(20);
                     }
                     // The peer never writes on this connection, so a read
                     // returns only once it closed it or it broke. A peer
@@ -1313,6 +1314,8 @@ fn spawn_peer(addr: String, ranges: u32) -> mpsc::Sender<PeerMsg> {
                     r = rd.read(&mut scratch) => {
                         if matches!(r, Ok(0) | Err(_)) {
                             buf.clear();
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(1));
                             break;
                         }
                     }
@@ -1805,6 +1808,7 @@ async fn execute(
 mod tests {
     /// A peer that closes its end, as a restarting one does, is redialed
     /// at once, before anything is sent to it (E-0112).
+    // spec: R-HA-4
     #[tokio::test]
     async fn a_peer_that_closed_its_end_is_redialed_without_traffic() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1815,10 +1819,28 @@ mod tests {
         assert!(again.is_ok(), "the closed connection was not redialed");
     }
 
+    /// A peer that accepts and closes every connection at once is redialed
+    /// with a growing pause, not in a tight loop.
+    // spec: R-LAT-3
+    #[tokio::test]
+    async fn a_peer_that_keeps_closing_is_redialed_with_backoff() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _tx = super::spawn_peer(l.local_addr().unwrap().to_string(), 1);
+        let mut accepted = 0;
+        let end = tokio::time::Instant::now() + Duration::from_millis(1000);
+        while let Ok(Ok((c, _))) = tokio::time::timeout_at(end, l.accept()).await {
+            drop(c);
+            accepted += 1;
+        }
+        // 20, 40, 80, 160, 320 ms pauses: about 6 dials in a second.
+        assert!((2..=10).contains(&accepted), "{accepted} dials in a second");
+    }
+
     /// Dialing an address that never answers gives up within the connect
     /// timeout, so the next attempt resolves the peer's name again
     /// (E-0111). 192.0.2.1 is reserved for documentation (RFC 5737) and
     /// routed nowhere; a host may also refuse it at once.
+    // spec: R-HA-3
     #[tokio::test]
     async fn dialing_a_vanished_peer_gives_up_quickly() {
         let start = std::time::Instant::now();
