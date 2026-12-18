@@ -2876,6 +2876,7 @@ dependencies = [
  "bytes",
  "prost 0.14.6",
  "protobuf",
+ "socket2 0.6.7",
  "tikv-jemallocator",
  "tokio",
  "zeta-client",

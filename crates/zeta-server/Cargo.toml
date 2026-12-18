@@ -14,6 +14,7 @@ protobuf.workspace = true
 prost.workspace = true
 bytes.workspace = true
 tokio.workspace = true
+socket2.workspace = true
 tikv-jemallocator.workspace = true
 
 [dev-dependencies]

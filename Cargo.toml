@@ -18,6 +18,9 @@ prost = "0.14"
 prost-build = "0.14"
 bytes = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+# Socket options tokio does not expose (TCP_USER_TIMEOUT); tokio uses it
+# itself.
+socket2 = { version = "0.6", features = ["all"] }
 hdrhistogram = "7"
 tokio-postgres = "0.7"
 # CRC-32C with the CPU's CRC instructions where present (E-0055).

@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use zeta_core::Error;
 use zeta_proto::{
@@ -23,9 +22,6 @@ use zeta_proto::{
 };
 
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
-
-/// Longest wait for a connection to a peer.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Frames waiting to be written on one forwarding connection. A request
 /// that finds it full is shed as `Overloaded` (R-LAT-2); each is also
@@ -56,11 +52,10 @@ impl Conn {
     }
 
     async fn open(addr: &str) -> Result<Conn, Error> {
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        // A connect timeout, and on Linux a dead-peer timeout (E-0111).
+        let stream = crate::dial_peer(addr)
             .await
-            .map_err(|_| Error::Unavailable(format!("connecting to {addr} timed out")))?
-            .map_err(|e| Error::Unavailable(e.to_string()))?;
-        let _ = stream.set_nodelay(true);
+            .map_err(|e| Error::Unavailable(format!("connecting to {addr}: {e}")))?;
         let (rd, mut wr) = stream.into_split();
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (frames, mut rx) = mpsc::channel::<BytesMut>(QUEUE);

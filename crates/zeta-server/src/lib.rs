@@ -1238,15 +1238,41 @@ fn check_ranges(cfg: &Config) -> Result<(), Error> {
 
 /// An outgoing connection to one peer, reconnecting as needed. Each
 /// connection starts with a hello naming this node's range count.
+/// How long dialing a peer may take. Each attempt resolves the peer's
+/// name again: a peer that moved (a pod rescheduled under the same name)
+/// is found once DNS has its new address, instead of after the kernel
+/// gives up on the old one, about two minutes later.
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long data sent to a peer may stay unacknowledged before the
+/// connection is dropped and dialed again (Linux). Without it, a peer that
+/// vanished without closing the connection (power loss, a partition, a
+/// pod whose address went away) keeps taking writes until the socket
+/// buffer fills, and is noticed only many minutes later.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const PEER_USER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Dial `addr`, giving up after [`PEER_CONNECT_TIMEOUT`].
+pub(crate) async fn dial_peer(addr: &str) -> std::io::Result<TcpStream> {
+    let s = tokio::time::timeout(PEER_CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"))??;
+    let _ = s.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        let _ = socket2::SockRef::from(&s).set_tcp_user_timeout(Some(PEER_USER_TIMEOUT));
+    }
+    Ok(s)
+}
+
 fn spawn_peer(addr: String, ranges: u32) -> mpsc::Sender<PeerMsg> {
     let (tx, mut rx) = mpsc::channel::<PeerMsg>(4096);
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(20);
         let mut buf = BytesMut::with_capacity(256 << 10);
         loop {
-            let mut stream = match TcpStream::connect(&addr).await {
+            let mut stream = match dial_peer(&addr).await {
                 Ok(s) => {
-                    let _ = s.set_nodelay(true);
                     backoff = Duration::from_millis(20);
                     s
                 }
@@ -1759,6 +1785,17 @@ async fn execute(
 
 #[cfg(test)]
 mod tests {
+    /// Dialing an address that never answers gives up within the connect
+    /// timeout, so the next attempt resolves the peer's name again
+    /// (E-0111). 192.0.2.1 is reserved for documentation (RFC 5737) and
+    /// routed nowhere; a host may also refuse it at once.
+    #[tokio::test]
+    async fn dialing_a_vanished_peer_gives_up_quickly() {
+        let start = std::time::Instant::now();
+        assert!(super::dial_peer("192.0.2.1:7400").await.is_err());
+        assert!(start.elapsed() < super::PEER_CONNECT_TIMEOUT * 2);
+    }
+
     // spec: R-K8S-2
     #[test]
     fn stateful_set_members_derive_the_same_voters() {

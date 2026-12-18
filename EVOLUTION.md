@@ -3737,3 +3737,27 @@ that is T-051. A new node with empty data still bootstraps from its
 arguments: one beyond a cluster's original size records a configuration
 of its own, but with an empty log it never wins a vote, so it only sits
 unready. Joining as a learner (T-051) replaces that.
+
+## E-0111 · 2026-12-18 · Discovery · A rescheduled pod was unreachable for minutes
+
+**Context.** The first run of the chart on a Kubernetes cluster (OrbStack,
+one node) deleted the leader's pod under load. The client saw no errors
+and the ledger balanced, but the pod, recreated under the same name with
+a new address within seconds, never became ready: it knew the new term
+and no leader.
+
+**Finding.** The new leader was stuck in `SYN_SENT` to the old pod's
+address. When its connection broke, it reconnected at once, DNS still
+returned the old address, and a connect to an address nobody holds any
+more waits for the kernel's retries, about two minutes, before a new
+attempt resolves the name again. The forwarder had a 1 s connect timeout;
+Raft's peer connections had none. A related gap: a peer that vanishes
+without closing its connection (power loss, a partition) keeps taking
+writes until the socket buffer fills, which with heartbeats alone takes
+many minutes.
+
+**Change.** Every connection to a peer gives up dialing after 1 s, so
+each retry resolves the name again and finds a moved pod once DNS has
+its new address. On Linux, data a peer leaves unacknowledged for 5 s
+drops the connection (`TCP_USER_TIMEOUT`), so a vanished peer is redialed
+within seconds. `socket2`, already in the tree through tokio, sets it.
