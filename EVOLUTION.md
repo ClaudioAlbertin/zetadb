@@ -3192,3 +3192,40 @@ background work (T-013), the largest user of CPU once replica threads
 are free. A version for merging would need the simulator to run ranges
 concurrently, the narrowed engine lock made a stated invariant, and
 per-thread pacing debt.
+
+## E-0097 · 2026-12-18 · Discovery · Apply's lookups cost memory latency, and W7 is bound by the log again
+
+**Context.** T-038: cut what applying costs the replica thread, which
+bounded W7 with requests in flight (E-0095). The profile put the largest
+share in run lookups: a binary search inside a 4 KiB block, 11% of the
+thread, then memtable B-tree lookups.
+
+**Tried.** An in-memory hash table per cached block, keyed by the hash
+each point read already computes for the bloom filter, so a lookup goes
+straight to its entry. Nothing on disk changed. In the profile, run
+lookups fell from 17% to 7.6% of the thread. Over three alternating runs
+per build, though, the replica thread's CPU did not move (69-74% at
+about 60k transfers/s, as before). The search was where the first cache
+misses on a cold block landed; without it, the same misses land on the
+key and value read next. The cost is memory latency, not instructions,
+and an index that moves it does not remove it. Discarded. The same
+reasoning applies to a hash index beside the memtable's B-tree: it would
+save comparisons but not the misses on the record itself.
+
+**Measured instead.** Where a W7 write spends its 16 ms at 16 in flight
+(temporary timestamps, removed): 2.4 ms in the replica thread's input
+queue, 6-9 ms from proposal until its log write is durable, and about
+3.5 ms from durable to applied. Log syncs average 2.7 ms and carry about
+33 KB (230 writes); the log is syncing 70% of the time. Proposal to
+durable takes about 2.6 sync periods where 1.5 would be expected, which
+points to a long tail in the host's fsync latency. The node uses about
+1.6 of its 2 CPUs, and the replica thread 70-81%. Neither pacing (off:
+no change) nor the load generator (67% of its 4 CPUs) is the limit.
+
+**Conclusion.** On this host W7's ceiling with requests in flight is set
+by the log's sync latency and its variance, and by the replica thread
+spending a sync's worth of applies before it proposes again (the 3.5 ms
+from durable to applied, and the input-queue wait). Cheaper lookups
+alone will not raise it. What would: fewer memory accesses per write
+(fewer runs per lookup, records that stay hot in the memtable), applying
+off the proposing thread (T-039), and the log on its own volume (T-005).

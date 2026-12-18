@@ -50,6 +50,12 @@ How to use it:
   with inline keys), and blocked bloom filters (an on-disk format
   change). Removing the bloom probes' division and presizing reply
   encoding gained nothing measurable (about 1%).
+  A hash index per cached block moved the run lookup's cache misses
+  rather than removing them: no change in the thread's CPU (E-0097).
+  The lookups cost memory latency; cut the number of memory accesses
+  per write instead. Measured at 16 in flight, W7 is now bound by the
+  log's sync latency and the 3.5 ms from durable to applied, not by
+  this thread's CPU alone.
 - T-039 · 2026-12-18 · Apply on a thread of its own (TiKV's apply pool):
   Raft and proposing on one thread, applying and replies on another.
   With apply at 85% of the replica thread (E-0095) it raises one range's
