@@ -134,6 +134,10 @@ fn a_range_snapshot_replaces_that_range_alone() {
         let src = Db::open_range(src_store.clone(), 1).unwrap();
         let src3 = Db::open_range(src_store.clone(), 3).unwrap();
         let (mut m1, mut m3) = (Model::new(), Model::new());
+        // The receiver's stale state stands in for an older prefix of the
+        // sender's history, so every commit timestamp the sender gives
+        // lies above the receiver's (E-0125).
+        src.stamp_next(1 << 40);
         setup_shuffled(&mut rng, &src, &mut m1);
         setup_shuffled(&mut rng, &src3, &mut m3);
         let (mut at1, mut at3) = (0, 0);
@@ -200,10 +204,17 @@ fn a_range_snapshot_replaces_that_range_alone() {
         for (i, db) in others.iter().enumerate() {
             assert_same_state(db, &om[i], &format!("{ctx}: neighbour {i}"));
         }
-        // Every range goes on from its own state, and recovers it.
+        // Every range goes on from its own state, and recovers it. The
+        // install's deletions tie with the versions they hide (E-0125): they
+        // must still win once compactions merge them.
         let mut m = pinned;
         let mut at = index;
-        churn(&mut rng, &dst, &mut m, 30, &mut at);
+        for _ in 0..6 {
+            churn(&mut rng, &dst, &mut m, 5, &mut at);
+            flush(&store);
+            while store.background_work().unwrap() {}
+        }
+        assert_same_state(&dst, &m, &format!("{ctx}: compacted"));
         for (i, db) in others.iter().enumerate() {
             churn(&mut rng, db, &mut om[i], 10, &mut oat[i]);
         }

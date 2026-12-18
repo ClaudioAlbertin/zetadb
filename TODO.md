@@ -379,6 +379,15 @@ How to use it:
     the order the caller applies them;
   - one engine shares one horizon across ranges, so a lagging range's
     entries may land below it.
+  - a resolve's timestamp is checked only against its intent's, so a
+    corrupt or buggy one far ahead moves every replica's commit timestamp
+    and clock with it; the leader could bound it by its clock before
+    proposing. A recovery that meets contradictory timestamps stops
+    silently rather than reporting the broken invariant;
+  - an install trusts that the sender's history extends the receiver's
+    (snapshot timestamps never below the receiver's versions); nothing
+    asserts it, and no simulation mixes cross-range transactions,
+    installs and restarts.
 
 - T-014 · 2026-12-17 · The memtable's per-entry overhead (128 bytes,
   E-0066) is an estimate; measure real memory against the counted size.
