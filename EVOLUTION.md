@@ -4126,3 +4126,24 @@ configuration-free. Named subscriptions and consumer groups, should a
 need appear, belong in a layer above `subscribe`, like the adapters to
 Kafka, NATS or webhooks.
 
+## E-0123 · 2026-12-18 · Design · Commit timestamps, MVCC and CDC: the plan
+
+Stage 4 starts with the timestamps R-TXN-7 decided, then MVCC, then CDC
+(`research/proposal-hlc-mvcc-cdc.md`). The choices that are not in the
+decided text:
+
+- **Commit timestamps are fixed at apply**, as `max(leader's stamp,
+  previous + 1)`, rather than trusted from the leader: identical on every
+  replica and increasing within a range whatever the clocks do.
+- **Record versions stay counters.** Clients condition on them, and a
+  cross-range part reports its versions at prepare, before its commit
+  timestamp is known.
+- **Resolved timestamps come from the log.** Since every later entry
+  commits higher, a replica's last commit timestamp, held below any
+  unresolved cross-range part, is a closed timestamp no protocol has to
+  publish. Idle ranges pay one empty entry per second while idle.
+- **History and the change feed are kept apart.** The engine keeps 30
+  seconds of versions for snapshots; CDC keeps its own log for 24 hours.
+  Keeping a day of versions in the engine would slow every read and
+  compaction.
+

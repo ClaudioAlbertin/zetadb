@@ -651,6 +651,12 @@ Requirements, whatever the design:
     the mode is chosen without adding configuration (R-K8S-4) (E-0070).
 - **R-STOR-4** It supports snapshot reads at a timestamp (MVCC), as R-CONS-2,
   R-CONS-3 and R-CDC-5 require.
+  - [PROPOSED] Every version carries its commit timestamp (R-TXN-10). Storage
+    keeps every version newer than `snapshot_retention` (R-CONS-2) behind the
+    node's clock, plus each key's newest version older than that. A replica
+    serves a read at a timestamp only above its history floor (that horizon,
+    or the timestamp of the range snapshot it last installed), and fails it
+    with `SnapshotExpired` below.
 - **R-STOR-5** One node hosts thousands of partition replicas. They share one
   storage engine and one write-ahead log per node, with no per-partition files
   and no per-partition fsync.
@@ -917,6 +923,30 @@ The system tolerates, with no data loss:
   - **Later option.** [OPEN, later] Where bounded clocks are available (for
     example AWS ClockBound), an opt-in Spanner-style commit-wait could upgrade
     R-CONS-1 to full strict serializability. Not in v1.
+- **R-TXN-10** [PROPOSED] **How commit timestamps are assigned**
+  (`research/proposal-hlc-mvcc-cdc.md`, E-0123).
+  - **Format.** A timestamp is 64 bits: wall-clock milliseconds in the high
+    48, a logical counter in the low 16.
+  - **One range.** The leader stamps each log entry with its HLC when it
+    proposes it. Every replica applying the entry gives it the commit
+    timestamp `max(stamp, previous commit timestamp + 1)`, so commit
+    timestamps are identical on all replicas and strictly increase within a
+    range, across leader changes. Each replica advances its HLC to them.
+  - **Across ranges.** Each part's prepare has the commit timestamp of its
+    entry; the transaction commits at the highest of them, which the
+    coordinator and any recovery compute alike from the prepared parts.
+    Each participant writes its part at that timestamp when resolving it,
+    and advances its HLC to it.
+  - **Versions are separate.** A record's version (R-DATA-2) stays a
+    per-record counter; the commit timestamp is a further attribute of
+    each change.
+  - **Resolved timestamp.** A replica that has applied up to commit
+    timestamp `c` resolves `min(c, p - 1)`, where `p` is the lowest prepare
+    timestamp among its unresolved cross-range parts: no change will ever
+    commit at or below it. It serves as the range's closed timestamp
+    (R-CONS-4) and CDC watermark (R-CDC-3). The leader of an idle range
+    proposes an empty entry once its resolved timestamp lags its clock by
+    more than a second.
 - **R-REPL-1** The transaction layer and the replication layer are separated
   by a narrow interface. Leaderless consensus (Accord/EPaxos) was rejected for
   now (E-0017) but can be revisited behind that interface.
