@@ -89,11 +89,8 @@ How to use it:
   4.0 s) where reruns on their own give 50-53 k (BENCHMARKS, 2026-12-18).
   Find out whether a leader moved or an election ran, and why: record
   leader changes and elections in the benchmark's output.
-- T-044 · 2026-12-18 · From the review of E-0103 and E-0104. (1) No
-  simulated test serves reads through the read gate: move `lease_until`
-  into zeta-replica behind the injected clock and have the simulator
-  serve some reads through `open`/`held`, so a seed can catch a stale
-  read. (2) With several replica threads, thread 0's maintenance locks
+- T-044 · 2026-12-18 · From the review of E-0103 and E-0104. (1) Done:
+  the simulator serves half its reads through the gate. (2) With several replica threads, thread 0's maintenance locks
   every range every 5 ms and may wait for the log's fsync meanwhile,
   stalling every thread; measure its share of p99 and shorten the
   critical section. (3) On stop, thread 0 stops the storage workers when

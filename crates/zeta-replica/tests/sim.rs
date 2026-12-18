@@ -444,6 +444,8 @@ struct Sim {
     max_applied: u64,
     acks: Vec<Ack>,
     reads: Vec<Read>,
+    /// Whether this step's ticks were delivered yet.
+    ticked: bool,
     /// Attempts answered `NotLeader`.
     rejected: Vec<Token>,
     /// Every client operation as its client saw it.
@@ -471,6 +473,8 @@ struct Stats {
     partitions: u64,
     writes_acked: u64,
     reads_ok: u64,
+    /// Strong reads served through the read gate (E-0104).
+    gate_reads: u64,
     not_leader: u64,
     timeouts: u64,
     snapshots: u64,
@@ -548,6 +552,7 @@ impl Sim {
             max_applied: 0,
             acks: Vec::new(),
             reads: Vec::new(),
+            ticked: false,
             rejected: Vec::new(),
             history: Vec::new(),
             txn_acks: Vec::new(),
@@ -575,6 +580,7 @@ impl Sim {
     /// Run one millisecond.
     fn step(&mut self) {
         self.now += 1;
+        self.ticked = false;
         if self.faults {
             self.inject_faults();
         }
@@ -641,6 +647,7 @@ impl Sim {
                     self.ready(id);
                 }
             }
+            self.ticked = true;
         }
         self.drive_clients();
         for id in 1..=NODES {
@@ -831,7 +838,19 @@ impl Sim {
     }
 
     /// Process a replica's work and route its output.
+    /// The time of the next tick a running node has not been given: every
+    /// tick before now was delivered (a stalled node is caught up as it
+    /// resumes), and this step's, if it has one, once `ticked`.
+    fn next_tick(&self) -> u64 {
+        if self.now.is_multiple_of(TICK_MS) && !self.ticked {
+            self.now
+        } else {
+            (self.now / TICK_MS + 1) * TICK_MS
+        }
+    }
+
     fn ready(&mut self, id: u64) {
+        let next_tick = self.next_tick();
         let r = self.nodes[(id - 1) as usize]
             .replica
             .as_mut()
@@ -847,6 +866,8 @@ impl Sim {
             Some(&mut |t, i, res| replies.push((t, i, res))),
         )
         .unwrap_or_else(|e| panic!("seed {}: node {id} storage error: {e}", self.seed));
+        // As the server's driver does after each ready (E-0104).
+        r.publish_read_gate(lease_until(r.lease_ticks_left(), next_tick, TICK_MS));
         let mut out = r.take_output();
         early.append(&mut out.messages);
         out.messages = early;
@@ -1023,25 +1044,7 @@ impl Sim {
                         panic!("a read permit for a client not reading");
                     };
                     let rec = db.get(KS, &pk).expect("strong read");
-                    self.stats.reads_ok += 1;
-                    self.history.push(linearize::Op {
-                        call: client.invoked,
-                        ret: Some(self.now),
-                        input: Req::Read(pk.clone()),
-                        output: Some(Seen::Read(
-                            rec.as_ref()
-                                .map(|r| (r.version, r.value.clone(), r.counters)),
-                        )),
-                    });
-                    self.reads.push(Read {
-                        invoked: client.invoked,
-                        pk,
-                        hi: self.max_applied,
-                        version: rec.map(|r| r.version),
-                    });
-                    client.state = ClientState::Idle {
-                        at: self.now + self.rng.range(0, 20),
-                    };
+                    self.served_read(c, pk, rec);
                 }
                 Err(_) => {
                     self.stats.not_leader += 1;
@@ -1050,6 +1053,30 @@ impl Sim {
                 }
             }
         }
+    }
+
+    /// Record a strong read client `c` was served, and let it go on.
+    fn served_read(&mut self, c: usize, pk: Tuple, rec: Option<zeta_core::types::Record>) {
+        let client = &mut self.clients[c];
+        self.stats.reads_ok += 1;
+        self.history.push(linearize::Op {
+            call: client.invoked,
+            ret: Some(self.now),
+            input: Req::Read(pk.clone()),
+            output: Some(Seen::Read(
+                rec.as_ref()
+                    .map(|r| (r.version, r.value.clone(), r.counters)),
+            )),
+        });
+        self.reads.push(Read {
+            invoked: client.invoked,
+            pk,
+            hi: self.max_applied,
+            version: rec.map(|r| r.version),
+        });
+        client.state = ClientState::Idle {
+            at: self.now + self.rng.range(0, 20),
+        };
     }
 
     fn new_request(&mut self) -> Req {
@@ -1291,7 +1318,22 @@ impl Sim {
                     n.batch
                         .push((token, Prepared::new(BatchOp::Txn(txn), origin)));
                 }
-                Req::Read(_) => {
+                Req::Read(pk) => {
+                    // Half the reads try the gate first, as the server's
+                    // request tasks do. It needs nothing from the replica's
+                    // thread, so it serves even while that thread stalls.
+                    if self.rng.chance(1, 2) {
+                        let gate = r.read_gate();
+                        if let Some(ticket) = gate.open(self.now) {
+                            let rec = r.db().get(KS, &pk).expect("strong read");
+                            if gate.held(ticket, self.now) {
+                                self.stats.gate_reads += 1;
+                                self.clients[c].req = None;
+                                self.served_read(c, pk, rec);
+                                continue;
+                            }
+                        }
+                    }
                     self.tokens.insert(token, (c, 0));
                     if stalled {
                         n.deferred_reads.push(token);
@@ -1663,6 +1705,7 @@ fn replicated_group_is_consistent_under_faults() {
         total.partitions += s.partitions;
         total.writes_acked += s.writes_acked;
         total.reads_ok += s.reads_ok;
+        total.gate_reads += s.gate_reads;
         total.not_leader += s.not_leader;
         total.timeouts += s.timeouts;
         total.snapshots += s.snapshots;
@@ -1682,6 +1725,10 @@ fn replicated_group_is_consistent_under_faults() {
     }
     eprintln!("simulation: {total:?}");
     assert!(total.writes_acked > 0 && total.reads_ok > 0);
+    assert!(
+        total.gate_reads > 0,
+        "no read was served through the read gate"
+    );
     assert!(
         total.txns_committed > 0 && total.txns_committed < total.txns_acked,
         "transactions should both commit and abort"
@@ -1716,6 +1763,7 @@ fn replicated_group_is_consistent_under_faults() {
 #[test]
 fn isolated_leader_never_serves_stale_reads() {
     let mut served = 0;
+    let mut gate_served = 0;
     for (seed, stall) in seeds(200).into_iter().flat_map(|s| [(s, 0), (s, 300)]) {
         let mut sim = Sim::new(seed);
         sim.faults = false;
@@ -1783,8 +1831,24 @@ fn isolated_leader_never_serves_stale_reads() {
                 }
                 continue;
             }
-            // A write is acknowledged on the new leader. Read on the old one,
-            // once its thread runs again.
+            // A write is acknowledged on the new leader. Its read gate
+            // needs nothing from the old leader's thread, so it is tried
+            // at once, stalled or not: it must refuse, or see the write.
+            {
+                let o = sim.nodes[(old - 1) as usize].replica.as_ref().unwrap();
+                let gate = o.read_gate();
+                if let Some(ticket) = gate.open(sim.now) {
+                    let got = o.db().get(KS, &pk).unwrap().map(|r| r.version);
+                    if gate.held(ticket, sim.now) {
+                        gate_served += 1;
+                        assert_eq!(
+                            got, acked,
+                            "seed {seed} (stall {stall} ms): stale read through the old leader's gate"
+                        );
+                    }
+                }
+            }
+            // Read on the old one through its thread, once it runs again.
             if sim.nodes[(old - 1) as usize].stalled(sim.now) {
                 continue;
             }
@@ -1807,7 +1871,7 @@ fn isolated_leader_never_serves_stale_reads() {
             }
         }
     }
-    eprintln!("reads served by the isolated leader: {served}");
+    eprintln!("reads served by the isolated leader: {served}, through its gate: {gate_served}");
 }
 
 /// A leader learns its followers' storage debt, so it can pace writes by

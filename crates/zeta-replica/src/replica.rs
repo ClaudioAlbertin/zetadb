@@ -341,6 +341,21 @@ impl ReadGate {
     }
 }
 
+/// The end of a lease with `left` ticks left, the current one included
+/// ([`Replica::lease_ticks_left`]), on the clock of `next_tick`, the time
+/// of the next tick the replica has not yet been given, with ticks
+/// `tick` apart; 0 for none. The current tick started one period before
+/// `next_tick`, so the lease ends `left - 1` periods after it; one more
+/// period is taken off as a margin beyond the lease's own. Ticks keep the
+/// phase of `next_tick` however late the driver catches up, so the end is
+/// fixed in real time.
+pub fn lease_until(left: u64, next_tick: u64, tick: u64) -> u64 {
+    if left < 2 {
+        return 0;
+    }
+    next_tick.saturating_add(tick.saturating_mul(left - 2))
+}
+
 /// Safety margin for lease expiry, in ticks: tick phase differences between
 /// nodes and bounded clock-rate drift.
 const LEASE_MARGIN_TICKS: u64 = 2;

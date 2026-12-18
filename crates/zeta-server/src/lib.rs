@@ -935,11 +935,10 @@ impl Driver {
                 std::process::abort();
             }
             leaders[range as usize].store(x.leader_id(), Ordering::Relaxed);
-            x.publish_read_gate(lease_until(
+            x.publish_read_gate(zeta_replica::lease_until(
                 x.lease_ticks_left(),
-                *next_tick,
-                cfg.tick,
-                *epoch,
+                next_tick.saturating_duration_since(*epoch).as_nanos() as u64,
+                cfg.tick.as_nanos() as u64,
             ));
             if let Some(q) = x.quorum_debt()
                 && debt.is_none_or(|d| q.pressure() > d.pressure())
@@ -1356,20 +1355,6 @@ fn send_admitted(ctx: &Ctx, i: Input, bytes: usize) -> Result<(), Error> {
             smpsc::TrySendError::Disconnected(_) => Error::NotLeader { leader: None },
         }
     })
-}
-
-/// The end of a lease with `left` ticks left, the current one included, on
-/// the read gates' clock (from `epoch`); 0 for none. The current tick
-/// started one period before `next_tick`, so the lease ends `left - 1`
-/// periods after `next_tick`; one more period is taken off as a margin
-/// beyond the lease's own. Ticks keep the phase of `next_tick` however
-/// late the driver catches up, so the end is fixed in real time.
-fn lease_until(left: u64, next_tick: Instant, tick: Duration, epoch: Instant) -> u64 {
-    if left < 2 {
-        return 0;
-    }
-    let end = next_tick + tick * (left - 2) as u32;
-    end.saturating_duration_since(epoch).as_nanos() as u64
 }
 
 /// Run a strong read (R-HA-2). Under the leader's lease it runs on this
