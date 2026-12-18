@@ -187,17 +187,18 @@ Still to do:
   forwards a request to its range's leader (E-0087). Next: the meta range
   (M3).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
-- **Timestamps.** HLC timestamps and MVCC in storage (R-TXN-7, R-STOR-4).
 - **Transactions.**
-  - Cross-range parallel commit (R-TXN-6).
+  - Cross-range parallel commit, ordered by locks (R-TXN-6, E-0117).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075).
   - Checked arithmetic on counters (R-API-7), so a transfer is one round
     trip with no conflicts: done (E-0076).
   - Global secondary indexes that stay consistent across ranges (R-DATA-10).
-- **Reads.** Multi-range strong reads, with at most one extra round.
-- **Verification.** A checker for the full guarantee in R-CONS-1, including the
-  permitted R-CONS-7 anomaly, with large clock skew injected.
+- **Reads.** Multi-range strong reads, validated by a second pass (R-TXN-9).
+- **Verification.** A strict-serializability checker for cross-range
+  transactions, with coordinator crashes injected.
+- **Simpler alternative.** Compare against one Raft group for the whole
+  keyspace, to show the ranges pay for themselves (T-058).
 - **Benchmarks.** W6, and how throughput scales with node count.
   And a ledger workload run on Zeta and Postgres alike
   (`research/ledgers-on-databases.md`): transfers between accounts with
@@ -206,6 +207,11 @@ Still to do:
   Zipf skew (E-0076, BENCHMARKS.md); client-side batches are still to do.
 
 ## Stage 4 — Read modes and CDC
+
+- **Timestamps.** HLC timestamps and MVCC in storage (R-TXN-7, R-STOR-4),
+  moved here from Stage 3 (E-0117): the features below are the first to
+  need a timestamp comparable across ranges. With them comes the R-CONS-1
+  checker that allows the R-CONS-7 anomaly, with clock skew injected.
 
 - **Snapshots and follower reads.**
   - Closed timestamps.

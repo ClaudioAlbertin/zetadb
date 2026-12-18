@@ -834,8 +834,42 @@ The system tolerates, with no data loss:
   range at once. The client is acknowledged as soon as all of those writes are
   durable: **one consensus round on the fast path**. Intents are resolved
   asynchronously, on a budget (R-LAT-3).
+  - [PROPOSED] **Locks order it.** Each participant checks its share of the
+    conditions and, if they hold, lays an intent on every key the
+    transaction **reads or writes** on that range, all or none, in one log
+    entry. Intents are locks held until the outcome is resolved: strict
+    two-phase locking, so the transaction takes effect at one instant
+    between its last intent and its first resolve, and needs no timestamp.
+  - [PROPOSED] **Record.** The range of the transaction's first key (the
+    anchor) writes the transaction record, `STAGING`, listing the
+    participants, in the same log entry as its intents. It is keyed by the
+    session and sequence number (R-API-6), so a retry finds the outcome.
+    The transaction committed once every participant has prepared with no
+    condition failed, and aborted once any refused.
+  - [PROPOSED] **Conflicts.** A write or prepare that meets an intent
+    waits for it, by wait-die: an older transaction (by its first attempt)
+    waits; a younger one aborts with a retryable conflict and is retried,
+    keeping its age. A read that meets an intent waits for its resolution.
+  - [PROPOSED] **Recovery.** Whoever needs the outcome of a `STAGING`
+    record whose coordinator is gone asks every participant. One that has
+    not prepared records a refusal through its log, so a late prepare
+    fails. All prepared: committed; otherwise aborted.
+  - A transaction within one range keeps its single log entry, with no
+    intents and no record.
+- **R-TXN-9** [PROPOSED] **Multi-range strong reads, until Stage 4.** A
+  strong read of keys in several ranges reads them all, then reads their
+  versions again. If no version changed and no intent was met, the values
+  all held at one instant between the two passes, and the read returns
+  them. Otherwise it retries, and after a few tries reads under locks, as
+  a transaction with conditions only.
 - **R-TXN-7** **Timestamps** [DECIDED]. Every node runs a **hybrid logical
   clock** (HLC), and every message between nodes carries the sender's HLC.
+  - **Stage 4.** Cross-range transactions and reads come first without
+    timestamps, ordered by locks (R-TXN-6, R-TXN-9). The HLC and MVCC arrive
+    with the features that need a timestamp comparable across ranges:
+    consistent scans (R-CONS-2), stale and follower reads (R-CONS-3,
+    R-CONS-4) and CDC (R-CDC-3). Until then the R-CONS-7 anomaly cannot
+    occur. The design below holds once they arrive.
   - **The core invariant.** A leaseholder never serves a read at a timestamp
     below the commit timestamp of an already-acknowledged write to a key being
     read. Suppose it finds an intent, left by a transaction still in its commit

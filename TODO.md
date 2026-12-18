@@ -188,6 +188,13 @@ How to use it:
   zero-filled space (fallocate does not help on ext4). The fix, a
   zero-filled runway ahead of the records (E-0116), is in. Left: measure
   it end to end once benchmarking resumes.
+- T-058 · 2026-12-18 · **Is multi-range worth it?** Once cross-range
+  transactions work, build or configure a variant with one Raft group for
+  the whole keyspace and none of their machinery (no ranges, intents,
+  records or recovery), and compare it with the multi-range build on every
+  workload, at one and three nodes. The owner asked for this so we never
+  keep a design that is slower than the simple one. Needs benchmarking to
+  resume.
 - T-056 · 2026-12-18 · Replica placement: every node holds a replica of
   every range, so growing raises the replication factor, and four nodes
   in three zones no longer survive losing the zone with two of them

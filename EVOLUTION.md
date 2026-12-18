@@ -3957,3 +3957,32 @@ its own regression test, d9e6e41).
 **Not yet measured** end to end: benchmarking is paused to spare the
 development machine's SSD. The speed-up rests on the fsync measurements
 above.
+
+## E-0117 · 2026-12-18 · Decision · Cross-range transactions by locks first; timestamps in Stage 4
+
+**Context.** The plan for Stage 3 put an HLC and MVCC first, then parallel
+commit with commit timestamps (R-TXN-6, R-TXN-7). The owner asked whether
+clocks are needed at all, given consensus.
+
+**Finding.** Within a range the Raft log orders everything. Across ranges
+there is no shared order: each range has its own log and leader, and the
+log file a node shares between groups only batches their fsyncs. But
+cross-range transactions need no shared order either: they know all
+their keys upfront (R-TXN-1), so each participant locks every key read or
+written, and holding the locks until the outcome (strict two-phase
+locking) gives serializability and real-time order with no timestamp.
+Multi-key strong reads validate instead: read, then re-read the
+versions. A timestamp comparable across ranges is first needed by
+consistent multi-page scans, stale and follower reads, and CDC ordering
+(R-CONS-2, R-CONS-3, R-CONS-4, R-CDC-3), all in Stage 4.
+
+**Decision.** M5 builds cross-range transactions on locks (R-TXN-6's
+[PROPOSED] sub-items) and multi-range reads by validation (R-TXN-9). The
+HLC and MVCC move to Stage 4 with the features that need them. R-TXN-7's
+design stands for then. Until then the R-CONS-7 anomaly cannot occur.
+The owner approved this change to a [DECIDED] item, and the replication
+changes it brings (prepare, resolve and refusal records).
+
+**Also asked.** Compare the result with one Raft group for the whole
+keyspace and none of this machinery (T-058), so we do not keep a design
+slower than the simple one.
