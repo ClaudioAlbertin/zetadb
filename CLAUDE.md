@@ -76,8 +76,6 @@ Stop and get explicit human approval before any of these:
 - the **on-disk format** or the **wire protocol**;
 - **consensus and replication** logic, including Raft, membership, leases and
   failover;
-- a **new dependency** (crate). Version bumps of existing dependencies are
-  not gated: Dependabot PRs auto-merge once CI passes;
 - a new `unsafe` block;
 - a new **configuration knob**, since zero-config is a goal (R-K8S-4);
 - relaxing a latency gate or a simulation invariant.
@@ -88,6 +86,11 @@ Stop and get explicit human approval before any of these:
   injected interfaces (R-EXEC-3). Never call `std::time`, `std::fs`,
   `std::net`, `rand::thread_rng` or spawn threads directly from core crates.
   Code that cannot run under the simulator is a defect.
+- **Dependencies.** Use a well-maintained crate rather than writing much
+  code of our own; a new crate needs no approval. Be conscious of how many
+  we pull in: prefer one that is already in the tree, avoid a crate for a
+  few lines, and say in the commit message why a new one was added. Core
+  crates still take only what runs under the simulator (R-EXEC-3).
 - **Bounded everything.** Every queue, buffer, batch, retry loop and
   background task has an explicit limit. No unbounded `Vec` growth on request
   paths. Background work has a budget (R-LAT-3).

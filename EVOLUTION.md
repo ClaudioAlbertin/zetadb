@@ -3692,3 +3692,15 @@ placement and `zone evacuate` exist. Structured logs (R-OBS-2), metrics
 for queue depths per replica thread, the background-work budget and
 CDC. Changing the cluster's size needs membership changes.
 
+## E-0109 · 2026-12-18 · Process · New crates no longer need approval
+
+**Context.** Every new crate needed the owner's approval. The owner
+judged that rule too costly: it pushes agents to write code a
+well-maintained crate already provides.
+
+**Decision.** A new crate needs no approval. Agents stay conscious of how
+many crates Zeta pulls in: prefer one already in the tree, do not add a
+crate for a few lines, and say in the commit message why a new one came
+in. Core crates still take only what runs under the simulator
+(R-EXEC-3).
+
