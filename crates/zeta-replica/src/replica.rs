@@ -136,6 +136,10 @@ pub struct AppliedEntry {
     pub data: Vec<u8>,
 }
 
+/// Takes a proposal's result: its token, the log index it was applied at
+/// (0 if it was not applied), and the result.
+pub type ReplySink<'a> = dyn FnMut(Token, u64, Result<Reply, Error>) + 'a;
+
 /// Everything the replica wants done after a call.
 #[derive(Default)]
 pub struct Output {
@@ -1024,17 +1028,22 @@ impl Replica {
     /// error is a storage failure: the replica must be discarded (and the
     /// node restarted), never used again.
     pub fn handle_ready(&mut self) -> io::Result<()> {
-        self.handle_ready_with(None)
+        self.handle_ready_with(None, None)
     }
 
-    /// Like [`Replica::handle_ready`], but hands messages that need nothing
-    /// persisted first (the leader's appends) to `send` as soon as they
-    /// exist, before this node's own log fsync, instead of leaving them in
-    /// the output. Followers then write their copies while the leader
-    /// writes its own (Raft thesis §10.2.1), instead of one fsync later.
+    /// Like [`Replica::handle_ready`], but hands work on as soon as it
+    /// exists instead of leaving it in the output:
+    /// - to `send`, messages that need nothing persisted first (the
+    ///   leader's appends), before this node's own log fsync. Followers
+    ///   then write their copies while the leader writes its own (Raft
+    ///   thesis §10.2.1), instead of one fsync later.
+    /// - to `reply`, the results of proposals, as each entry is applied.
+    ///   A reply then waits for its own entry only, not for every entry
+    ///   this call applies.
     pub fn handle_ready_with(
         &mut self,
         mut send: Option<&mut dyn FnMut(Vec<Message>)>,
+        mut reply: Option<&mut ReplySink<'_>>,
     ) -> io::Result<()> {
         let e = self.tuning.election_ticks as u64;
         // A round that has not completed within an election timeout (its
@@ -1179,7 +1188,7 @@ impl Replica {
                     messages,
                 }),
             }
-            self.apply(committed)?;
+            self.apply(committed, &mut reply)?;
             self.node.advance_append_async(rd);
             // Writes that completed already (all of them, with an inline
             // writer, or a snapshot's) count at once: raft-rs only lets the
@@ -1189,7 +1198,7 @@ impl Replica {
         }
         // A fetched snapshot Raft did not hand back was refused.
         self.fetched = None;
-        self.apply_committed()?;
+        self.apply_committed(&mut reply)?;
         // A snapshot handed to the transport counts as sent: the follower is
         // probed again and gets another if it lost this one.
         for to in std::mem::take(&mut self.snapshots_sent) {
@@ -1202,7 +1211,11 @@ impl Replica {
         Ok(())
     }
 
-    fn apply(&mut self, entries: Vec<Entry>) -> io::Result<()> {
+    fn apply(
+        &mut self,
+        entries: Vec<Entry>,
+        reply: &mut Option<&mut ReplySink<'_>>,
+    ) -> io::Result<()> {
         // Paused: these are applied later from the log, or covered by the
         // snapshot.
         if self.paused() {
@@ -1236,6 +1249,11 @@ impl Replica {
                 Some(p) if p.term == e.term => {
                     let results = results.expect("our proposals are normal, non-empty entries");
                     self.deliver(index, p.waiting, results);
+                    if let Some(reply) = reply.as_mut() {
+                        for (t, i, r) in self.out.replies.drain(..) {
+                            reply(t, i, r);
+                        }
+                    }
                 }
                 // Another leader's entry took this index: ours was lost and
                 // can never commit, so retrying is safe.
@@ -1297,7 +1315,7 @@ impl Replica {
     /// durable yet: a committed entry is durable on a majority, so a leader
     /// can answer once two followers hold it, without waiting for its own
     /// disk (Raft thesis §10.2.1). raft-rs alone would wait for it.
-    fn apply_committed(&mut self) -> io::Result<()> {
+    fn apply_committed(&mut self, reply: &mut Option<&mut ReplySink<'_>>) -> io::Result<()> {
         if self.paused() {
             return Ok(());
         }
@@ -1323,7 +1341,7 @@ impl Replica {
                 GetEntriesContext::empty(false),
             )
             .map_err(io_err)?;
-        self.apply(ents)
+        self.apply(ents, reply)
     }
 
     fn deliver(&mut self, index: u64, waiting: Waiting, results: Applied) {

@@ -794,7 +794,16 @@ impl Driver {
                     }
                 }
             };
-            if let Err(e) = x.handle_ready_with(Some(&mut send)) {
+            // Each entry's replies leave as soon as it is applied. A
+            // `NotLeader` among them gets the leader known before this
+            // call; the ones after it, below, the leader known after.
+            let hint = addrs.get(&x.leader_id()).cloned();
+            let mut reply = |t: Token, _: u64, r: Result<Reply, Error>| {
+                if let Some(Waiter::Write(tx)) = waiting.remove(&t) {
+                    let _ = tx.send(r.map_err(|e| with_hint(e, &hint)));
+                }
+            };
+            if let Err(e) = x.handle_ready_with(Some(&mut send), Some(&mut reply)) {
                 // Invariant: a replica whose storage failed must not continue
                 // (it may have lost data it acknowledged to its peers).
                 eprintln!("fatal storage error: {e}");
@@ -807,12 +816,7 @@ impl Driver {
                 debt = Some(q);
             }
             let hint = addrs.get(&x.leader_id()).cloned();
-            let fix = |e: Error| match e {
-                Error::NotLeader { leader: None } => Error::NotLeader {
-                    leader: hint.clone(),
-                },
-                e => e,
-            };
+            let fix = |e: Error| with_hint(e, &hint);
             let out = x.take_output();
             for m in out.messages {
                 if let Some(tx) = peers.get(&m.to) {
@@ -842,6 +846,16 @@ impl Driver {
             eprintln!("fatal storage error: {e}");
             std::process::abort();
         }
+    }
+}
+
+/// Name the leader in a `NotLeader` error that names none, if it is known.
+fn with_hint(e: Error, hint: &Option<String>) -> Error {
+    match e {
+        Error::NotLeader { leader: None } => Error::NotLeader {
+            leader: hint.clone(),
+        },
+        e => e,
     }
 }
 

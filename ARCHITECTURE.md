@@ -119,10 +119,11 @@ remove stale index entries without the client listing them (R-DATA-3).
                                      │    at once
                                      │ 4. any majority durable (the leader's
                                      │    own disk is one vote) ─► committed
-                                     │ 5. apply at once: Db::write_batch_at(index),
+                                     │ 5. apply at once: Db::apply_batch_from_at(index),
                                      │    into the memtable
                                      ▼
-                         results to the waiting requests
+                         results to the waiting requests,
+                         each entry's as soon as it is applied
 ```
 
 1. Writes and transactions queue in the bounded input queue. The replica
@@ -147,6 +148,8 @@ remove stale index entries without the client listing them (R-DATA-3).
    ahead of the log. The server's writer is a thread with a bounded queue;
    tests use an inline writer; the simulator completes writes at random
    moments and loses queued ones in crashes.
+   Each entry's results go to its waiting requests as soon as that entry
+   is applied, not after every entry the pass applies (E-0093).
 5. The Raft log is the only fsynced WAL (E-0034). It is one store per
    node shared by Raft groups (`LogStore`, E-0078): records carry a group
    id, each group reads and appends through its own `RaftLog` handle, one

@@ -3023,3 +3023,60 @@ fewer entries under load.
   the default run about 1,100 entries mixed transactions with other ops,
   175 of them holding two or three transactions.
 
+## E-0093 · 2026-12-18 · Discovery · Where a commit's time goes
+
+**Context.** E-0091 put 1.6 ms of a 2.8 ms W7 transfer (64 clients, one
+node) in hand-offs between threads and tasks, and T-035 set out to cut
+them. Temporary timers on every hop, an in-process apply benchmark and a
+profile give a different picture.
+
+**Finding.** A transfer's 2.5 ms at 64 clients, as means per request:
+
+```
+ client and network, both ways               ~0.35 ms
+ server hand-offs                             0.27 ms
+   connection reader -> request task          0.03
+   request task -> replica thread queue       0.06
+   replica thread -> request task (wake-up)   0.16
+   request task -> socket write               0.02
+ log: wait for the sync already in flight     0.40 ms
+ log: its own sync (about 3 KB)               0.75 ms
+ log thread -> replica thread (wake-up)       0.05 ms
+ durable -> applied                           0.48 ms
+ applied -> reply leaves the replica thread   0.20 ms
+```
+
+- The hand-offs proper cost about 0.27 ms, most of it waking a request
+  task from the replica thread: thread wake-ups in the benchmark's VM.
+  There is no CPU throttling (`nr_throttled` 0); the server uses about
+  one of its two CPUs, and tokio starts two workers, as it should.
+- The rest of E-0091's 1.6 ms was applying. The replica thread applies
+  all the entries a pass finds committed, one after another, at about
+  13 us per transfer (5 us in-process on the host; the profile is mostly
+  engine point reads, which are the two balances and the transfer's
+  not-exists check at about 55%, and memtable inserts at about 20%), and
+  only then sent any reply. A request waited for every entry of its pass.
+
+**Change.** Each entry's results now go to their requests as soon as that
+entry is applied. W7 at 64 clients went from 24.8 k/s to 26.5 k/s (seven
+alternating runs each; p50 2.45 to 2.26 ms); at 256 clients it stays at
+about 36 k/s, where the log sync is the limit.
+
+**Dead ends.**
+- Two overlapping log syncs, through a second sync thread. Two syncs on
+  one file overlap on this disk in a plain loop (2,400/s against 1,600/s),
+  but not with the server's writes: W7 ran 24.2 k/s against 25.6 k/s at
+  64 clients, and level at 256. Done safely, it would also need a file
+  handle per sync thread, since Linux reports a writeback error to only
+  one `fdatasync` per open file description.
+- Keeping commit-index-only hard-state changes out of the log, which
+  writes them on their own: no difference (24.7 k/s against 23.3 k/s,
+  within noise).
+- Preallocated log segments: fdatasync p50 0.54 ms against 0.57-0.62 ms
+  in a probe. Too small to matter.
+
+**What is left.** The commit path is now the log (1.2 ms, T-005 and the
+disk) and applying (0.48 ms: faster point reads, T-038, or applying off
+the replica thread, which is replication logic and needs approval). The
+hand-offs, at 0.27 ms, come after those.
+

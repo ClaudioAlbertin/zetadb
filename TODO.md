@@ -32,11 +32,17 @@ How to use it:
   Make the log record value-addressable (an op table with value offsets)
   in the same format change as T-034, which keeps the second option open.
   On-disk format: gated.
-- T-035 · 2026-12-17 · Cut the hand-offs around a commit (E-0091): at 64
-  clients a W7 transfer spends about 0.8 ms in the server outside Raft
-  and the log (tokio task, input queue, replica thread, reply channel,
-  writer task) and about 0.8 ms between client and server, against 1.2 ms
-  waiting for its fsync. Measure each hop, then remove the costly ones.
+- T-035 · 2026-12-17 · Cut the hand-offs around a commit. Measured
+  (E-0093): about 0.27 ms of 2.5 ms, most of it the wake-up of the request
+  task from the replica thread; replies no longer wait for the whole
+  pass. Left: have the replica thread queue a reply straight to its
+  connection's writer (one wake-up per connection per pass, not one per
+  request), once T-038 and T-005 are done.
+- T-038 · 2026-12-18 · Apply costs about 13 us per W7 transfer on the
+  replica thread (E-0093), mostly engine point reads: memtable lookups
+  and run lookups for the two balances and the transfer's not-exists
+  check. Profile with the server's own threads and cut it: cheaper
+  memtable lookups, a not-exists check that stops at the bloom filters.
 - T-036 · 2026-12-17 · Benchmark at more than one concurrency, and long
   enough for Postgres to checkpoint (E-0091). At 64 clients both systems
   are latency-bound, so the table compares commit latency, not capacity;

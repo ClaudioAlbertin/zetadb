@@ -783,11 +783,20 @@ impl Sim {
             .expect("ready on a live node");
         // As the server does: the leader's appends leave before its fsync.
         let mut early = Vec::new();
-        r.handle_ready_with(Some(&mut |m| early.extend(m)))
-            .unwrap_or_else(|e| panic!("seed {}: node {id} storage error: {e}", self.seed));
+        // ... and replies leave as each entry is applied. Nothing else
+        // happens within one call here, so handing them on afterwards is
+        // the same as handing them on at once.
+        let mut replies = Vec::new();
+        r.handle_ready_with(
+            Some(&mut |m| early.extend(m)),
+            Some(&mut |t, i, res| replies.push((t, i, res))),
+        )
+        .unwrap_or_else(|e| panic!("seed {}: node {id} storage error: {e}", self.seed));
         let mut out = r.take_output();
         early.append(&mut out.messages);
         out.messages = early;
+        replies.append(&mut out.replies);
+        out.replies = replies;
         let db = r.db().clone();
         let applied_here = r.applied();
         let ahead = r.applied_ahead();
