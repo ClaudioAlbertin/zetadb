@@ -136,6 +136,93 @@ async fn basic_operations() {
     );
 }
 
+/// The log on a volume of its own (`log_dir`): its segments go there, not
+/// to the data directory, and a node killed mid-stream restarts from the
+/// two with every acknowledged write.
+// spec: R-STOR-3, R-K8S-4
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_can_live_in_its_own_directory() {
+    let cfg = Config {
+        log_dir: Some(temp_path()),
+        ..single_node_config()
+    };
+    let server = Server::start(cfg.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 300).await;
+    server.kill();
+    let names = |dir: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let log_dir = cfg.log_dir.clone().unwrap();
+    assert!(names(&log_dir).iter().any(|n| n.starts_with("raft-")));
+    assert!(!names(&log_dir).iter().any(|n| n.starts_with("state")));
+    assert!(!names(&cfg.data).iter().any(|n| n.starts_with("raft-")));
+
+    let server = Server::start(cfg).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    write_range(&c, 300, 400).await;
+    for i in 0..400u64 {
+        let r = c.get("k", &tuple![i]).await.unwrap();
+        assert_eq!(
+            r.map(|r| r.value),
+            Some(i.to_be_bytes().to_vec()),
+            "record {i}"
+        );
+    }
+}
+
+/// Directories that do not belong together are refused, rather than
+/// started on with votes or acknowledged writes forgotten.
+// spec: R-STOR-3, R-HA-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_directory_that_does_not_match_is_refused() {
+    let refused = |r: Result<Server, Error>| match r {
+        Err(Error::InvalidArgument(m)) => m,
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("started"),
+    };
+    // An existing node, its log in its data directory, given `log_dir`.
+    let cfg = single_node_config();
+    let server = Server::start(cfg.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    server.kill();
+    let moved = Config {
+        log_dir: Some(temp_path()),
+        ..cfg.clone()
+    };
+    let m = refused(Server::start(moved).await);
+    assert!(m.contains("holds log segments"), "{m}");
+
+    // A node with its log apart, then either directory lost.
+    let cfg = Config {
+        log_dir: Some(temp_path()),
+        ..single_node_config()
+    };
+    let server = Server::start(cfg.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    server.kill();
+    let lost_log = Config {
+        log_dir: Some(temp_path()),
+        ..cfg.clone()
+    };
+    let m = refused(Server::start(lost_log).await);
+    assert!(m.contains("no log"), "{m}");
+    let lost_data = Config {
+        data: temp_path(),
+        ..cfg.clone()
+    };
+    let m = refused(Server::start(lost_data).await);
+    assert!(m.contains("no state"), "{m}");
+    // Both together still start.
+    Server::start(cfg).await.unwrap().kill();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_writers_all_land() {
     let (_server, c) = start().await;

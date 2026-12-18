@@ -104,6 +104,11 @@ impl SimDir {
 }
 
 impl SimVfs {
+    /// Whether `other` is this same disk (a clone), not another one.
+    pub fn same(&self, other: &SimVfs) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

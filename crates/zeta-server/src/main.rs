@@ -1,4 +1,4 @@
-//! `zeta-server --listen ADDR --data DIR [--id N --peers 1=HOST:PORT,2=...]`
+//! `zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,2=...]`
 //!
 //! Without `--peers` the node is a single-node group. With `--ranges` the
 //! cluster is created with that many ranges (default 1); every node must
@@ -22,6 +22,7 @@ fn main() {
         match a.as_str() {
             "--listen" => cfg.listen = val().parse().unwrap_or_else(|_| usage("bad --listen")),
             "--data" => cfg.data = val().into(),
+            "--log-dir" => cfg.log_dir = Some(val().into()),
             "--id" => cfg.id = val().parse().unwrap_or_else(|_| usage("bad --id")),
             "--peers" => {
                 for p in val().split(',') {
@@ -70,7 +71,7 @@ fn main() {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--id N --peers 1=HOST:PORT,...] [--ranges N] [--cache-mb N] [--max-batch N]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--cache-mb N] [--max-batch N]"
     );
     std::process::exit(2)
 }

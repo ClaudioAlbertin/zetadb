@@ -38,6 +38,7 @@ use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 use zeta_proto::{self as wire, ipb};
+use zeta_replica::log::InlineWriter;
 use zeta_replica::raft::prelude::Message;
 use zeta_replica::*;
 
@@ -169,23 +170,51 @@ impl zeta_replica::log::LogWriter for QueueWriter {
 }
 
 /// Every third seed writes the log inline (as tests and tools do); the rest
+/// With the log on a disk of its own, each kind of file stays on its disk.
+fn apart(seed: u64, vfs: &SimVfs, log_vfs: &SimVfs) {
+    use zeta_core::vfs::Vfs;
+    let names = |v: &SimVfs| v.list().unwrap_or_default();
+    assert!(
+        !names(vfs).iter().any(|n| n.starts_with("raft-")),
+        "seed {seed}: log segments on the state disk"
+    );
+    assert!(
+        !names(log_vfs).iter().any(|n| n.starts_with("state")),
+        "seed {seed}: state files on the log disk"
+    );
+}
+
 /// complete log writes in the background.
 fn open_replica(
     id: u64,
     seed: u64,
     cfg_seed: u64,
     vfs: &SimVfs,
+    log_vfs: &SimVfs,
 ) -> (Replica, Option<Arc<QueueWriter>>) {
     let cfg = config(id, cfg_seed);
+    if !log_vfs.same(vfs) {
+        apart(seed, vfs, log_vfs);
+    }
     if seed.is_multiple_of(3) {
-        let r = Replica::open(cfg, Arc::new(vfs.clone()));
+        let r = Replica::open_with_writer(
+            cfg,
+            Arc::new(vfs.clone()),
+            Arc::new(log_vfs.clone()),
+            Arc::new(InlineWriter::default()),
+        );
         (
             r.unwrap_or_else(|e| panic!("seed {seed}: open of {id} failed: {e}")),
             None,
         )
     } else {
         let w = Arc::new(QueueWriter::default());
-        let r = Replica::open_with_writer(cfg, Arc::new(vfs.clone()), w.clone());
+        let r = Replica::open_with_writer(
+            cfg,
+            Arc::new(vfs.clone()),
+            Arc::new(log_vfs.clone()),
+            w.clone(),
+        );
         (
             r.unwrap_or_else(|e| panic!("seed {seed}: open of {id} failed: {e}")),
             Some(w),
@@ -195,6 +224,9 @@ fn open_replica(
 
 struct Node {
     vfs: SimVfs,
+    /// The log's disk: `vfs` itself, or on even seeds a disk of its own
+    /// (the server's `log_dir`).
+    log_vfs: SimVfs,
     writer: Option<Arc<QueueWriter>>,
     /// The replica's `applied_ahead` when last read.
     ahead_seen: u64,
@@ -469,9 +501,15 @@ impl Sim {
         let nodes = (1..=NODES)
             .map(|id| {
                 let vfs = SimVfs::new();
-                let (replica, writer) = open_replica(id, seed, seed, &vfs);
+                let log_vfs = if seed.is_multiple_of(2) {
+                    SimVfs::new()
+                } else {
+                    vfs.clone()
+                };
+                let (replica, writer) = open_replica(id, seed, seed, &vfs, &log_vfs);
                 Node {
                     vfs,
+                    log_vfs,
                     writer,
                     ahead_seen: 0,
                     installs_seen: 0,
@@ -668,7 +706,24 @@ impl Sim {
         // Half the crashes are the process's alone: the operating system
         // keeps what was written but not synced, until a later power loss.
         if self.rng.chance(1, 2) {
-            n.vfs = n.vfs.crash(&mut self.rng);
+            if n.log_vfs.same(&n.vfs) {
+                n.vfs = n.vfs.crash(&mut self.rng);
+                n.log_vfs = n.vfs.clone();
+            } else {
+                // Volumes of their own: a power loss takes both, a lost
+                // device cache either one alone.
+                let (state, log) = match self.rng.range(0, 3) {
+                    0 => (true, false),
+                    1 => (false, true),
+                    _ => (true, true),
+                };
+                if state {
+                    n.vfs = n.vfs.crash(&mut self.rng);
+                }
+                if log {
+                    n.log_vfs = n.log_vfs.crash(&mut self.rng);
+                }
+            }
         } else {
             self.stats.process_crashes += 1;
         }
@@ -746,7 +801,7 @@ impl Sim {
         for id in 1..=NODES {
             let n = &mut self.nodes[(id - 1) as usize];
             if n.replica.is_none() && self.now >= n.restart_at {
-                let (r, w) = open_replica(id, self.seed, self.seed + self.now, &n.vfs);
+                let (r, w) = open_replica(id, self.seed, self.seed + self.now, &n.vfs, &n.log_vfs);
                 n.replica = Some(r);
                 n.writer = w;
                 n.ahead_seen = 0;

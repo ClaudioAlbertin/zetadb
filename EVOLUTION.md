@@ -3080,3 +3080,41 @@ disk) and applying (0.48 ms: faster point reads, T-038, or applying off
 the replica thread, which is replication logic and needs approval). The
 hand-offs, at 0.27 ms, come after those.
 
+## E-0094 · 2026-12-18 · Decision · The log may have a volume of its own
+
+**Context.** W2's log fsyncs take 1.4-3.2 ms against W7's 0.7 ms, because
+flushes and compactions write to the same disk (E-0091). T-005 asked for
+priority for log syncs over background I/O.
+
+**Finding.** On the benchmark host, priority set from user space does not
+help. A probe ran a log loop (3 KB append and fdatasync) next to 50 MB/s
+of other writes, buffered, synced in 256 KB or 64 KB chunks, or held back
+while a log sync was in flight. The log's p50 stayed within noise of the
+ungated runs, and holding back starved the other writes to 10-35 MB/s,
+below what W2 needs. The contention is in the device's queue and its
+cache flushes, which a process cannot reorder, and the host's own load
+moved the probe's baseline from 0.6 to 3 ms between runs.
+
+**Decision.** A new, optional setting, `--log-dir` (`Config::log_dir`),
+puts the Raft log's segments in a directory of their own; by default they
+stay in the data directory. On a separate volume (in Kubernetes, a second
+volume claim) the state machine's background writes no longer touch the
+log's disk. This is the one setting R-K8S-4 allows only with a reason:
+the log's fsync latency is the commit latency, and nothing inside the
+process can isolate it from the engine's writes on a shared disk. The
+owner asked for it with T-005. Nothing else changes: the files are the
+same. Two directories can be mismatched in ways one cannot: a node
+refuses to start with log segments left in its data directory (the
+setting added to an existing node), or with state in one directory and
+no log in the other (a lost, empty or wrong volume), since it would
+forget its votes or acknowledged writes. Nothing yet binds a log to the
+data of the same node (a log from another node would pass): that needs
+a marker in both, an on-disk format change, so it waits (T-005). The
+simulators run half their seeds with the log on a disk of its own, which
+a crash takes together with the state's or alone, and check that each
+kind of file stays on its disk.
+
+**Not measured.** The benchmark host has one disk, so the gain cannot be
+shown here; on a real second volume it should bring W2's fsyncs back to
+W7's. To check on hardware with two volumes (T-005).
+

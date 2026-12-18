@@ -142,6 +142,9 @@ impl NetMsg {
 
 struct Node {
     vfs: SimVfs,
+    /// The log's disk: `vfs` itself, or on even seeds a disk of its own
+    /// (the server's `log_dir`).
+    log_vfs: SimVfs,
     writer: Arc<QueueWriter>,
     store: Option<Store>,
     restart_at: u64,
@@ -214,16 +217,23 @@ impl Sim {
         let nodes = (1..=NODES)
             .map(|id| {
                 let vfs = SimVfs::new();
+                let log_vfs = if seed.is_multiple_of(2) {
+                    SimVfs::new()
+                } else {
+                    vfs.clone()
+                };
                 let writer = Arc::new(QueueWriter::default());
                 let store = Store::open(
                     &config(id, seed),
                     &ALL_RANGES,
                     Arc::new(vfs.clone()),
+                    Arc::new(log_vfs.clone()),
                     writer.clone(),
                 )
                 .unwrap();
                 Node {
                     vfs,
+                    log_vfs,
                     writer,
                     store: Some(store),
                     restart_at: 0,
@@ -457,7 +467,24 @@ impl Sim {
                 let n = &mut self.nodes[i];
                 n.store = None;
                 n.writer.crash(rng);
-                n.vfs = n.vfs.crash(rng);
+                if n.log_vfs.same(&n.vfs) {
+                    n.vfs = n.vfs.crash(rng);
+                    n.log_vfs = n.vfs.clone();
+                } else {
+                    // Volumes of their own: a power loss takes both, a
+                    // lost device cache either one alone.
+                    let (state, log) = match rng.range(0, 3) {
+                        0 => (true, false),
+                        1 => (false, true),
+                        _ => (true, true),
+                    };
+                    if state {
+                        n.vfs = n.vfs.crash(rng);
+                    }
+                    if log {
+                        n.log_vfs = n.log_vfs.crash(rng);
+                    }
+                }
                 n.restart_at = self.now + rng.range(50, 1500);
             }
         }
@@ -471,8 +498,14 @@ impl Sim {
                 n.writer = Arc::new(QueueWriter::default());
                 let cfg = config(i as u64 + 1, self.seed ^ (n.boots << 48));
                 n.store = Some(
-                    Store::open(&cfg, &ALL_RANGES, Arc::new(n.vfs.clone()), n.writer.clone())
-                        .unwrap_or_else(|e| panic!("seed {}: reopen of {}: {e}", self.seed, i + 1)),
+                    Store::open(
+                        &cfg,
+                        &ALL_RANGES,
+                        Arc::new(n.vfs.clone()),
+                        Arc::new(n.log_vfs.clone()),
+                        n.writer.clone(),
+                    )
+                    .unwrap_or_else(|e| panic!("seed {}: reopen of {}: {e}", self.seed, i + 1)),
                 );
             }
         }
@@ -588,12 +621,27 @@ fn run(seed: u64) -> (u64, u64, usize, u64) {
     for id in 1..=NODES {
         use zeta_core::vfs::Vfs;
         let segments = sim.nodes[(id - 1) as usize]
-            .vfs
+            .log_vfs
             .list()
             .unwrap()
             .iter()
             .filter(|n| n.starts_with("raft-"))
             .count();
+        let n = &sim.nodes[(id - 1) as usize];
+        if !n.log_vfs.same(&n.vfs) {
+            // With the log on a disk of its own, each kind of file stays
+            // on its disk.
+            let names = n.vfs.list().unwrap();
+            assert!(
+                !names.iter().any(|f| f.starts_with("raft-")),
+                "{ctx}: log on the state disk"
+            );
+            let names = n.log_vfs.list().unwrap();
+            assert!(
+                !names.iter().any(|f| f.starts_with("state")),
+                "{ctx}: state on the log disk"
+            );
+        }
         eprintln!("{ctx}: node {id}: {segments} log segments");
         assert!(segments <= 12, "{ctx}: node {id}: {segments} log segments");
     }

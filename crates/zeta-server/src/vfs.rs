@@ -15,7 +15,14 @@ pub struct DirVfs {
 
 impl DirVfs {
     pub fn open(dir: &Path) -> io::Result<DirVfs> {
-        std::fs::create_dir_all(dir)?;
+        if !dir.exists() {
+            std::fs::create_dir_all(dir)?;
+            // A new directory's own entry must be durable too, before
+            // anything acknowledged lives in it.
+            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+        }
         Ok(DirVfs {
             dir: dir.to_path_buf(),
         })

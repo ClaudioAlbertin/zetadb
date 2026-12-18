@@ -49,17 +49,19 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open ranges `ranges` of the node whose files are in `vfs`, each with
+    /// Open ranges `ranges` of the node whose state machine is in `vfs`
+    /// and whose log is in `log_vfs` (which may be the same), each with
     /// `cfg` (its seed varied by range), with log writes made durable by
     /// `writer`.
     pub fn open(
         cfg: &ReplicaConfig,
         ranges: &[u32],
         vfs: Arc<dyn Vfs>,
+        log_vfs: Arc<dyn Vfs>,
         writer: Arc<dyn LogWriter>,
     ) -> io::Result<Store> {
         if ranges == [0] {
-            let x = Replica::open_with_writer(cfg.clone(), vfs, writer.clone())?;
+            let x = Replica::open_with_writer(cfg.clone(), vfs, log_vfs, writer.clone())?;
             return Ok(Store {
                 writer,
                 solo: true,
@@ -70,7 +72,7 @@ impl Store {
             });
         }
         let engine = Arc::new(Lsm::open(vfs.clone(), "state", cfg.db.clone()).map_err(io_err)?);
-        let log: SharedLog = LogStore::open(vfs, cfg.tuning.segment_bytes, writer.clone())?;
+        let log: SharedLog = LogStore::open(log_vfs, cfg.tuning.segment_bytes, writer.clone())?;
         let mut replicas = BTreeMap::new();
         for &r in ranges {
             let mut c = cfg.clone();

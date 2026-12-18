@@ -67,13 +67,15 @@ How to use it:
   in 2 GiB) a standard benchmark, with 4 KiB values too, the share of time
   writers stall and bytes written (A8). Report run-to-run spread: two runs
   of the same build gave 443 k and 147 k overwrites/s.
-- T-005 · 2026-12-17 · I/O classes in the `Vfs`: bounded queue depth with
-  priority for log fsyncs, reads, flushes, compaction (A5). Measured
-  need (E-0091): on the benchmark host, 50 MB/s of other writes on the
-  same disk slow a small log fsync from 0.7 to 2.4 ms, synced in steps or
-  not, and W2's fsyncs take 1.4-3.2 ms against W7's 0.7 ms for that
-  reason. Also consider a longer checkpoint interval than 64 MiB of log,
-  and document a separate log volume for Kubernetes.
+- T-005 · 2026-12-17 · Log fsyncs slowed by the engine's writes on the
+  same disk (E-0091). Priority from user space did not help on the
+  benchmark host (E-0094); the log may now have its own volume
+  (`--log-dir`). Left: an identity marker in the data and log directories,
+  so a log from another node is refused too (on-disk format, needs
+  approval); measure W2 with the log on a second volume, on
+  hardware that has one; put the second volume claim in the Helm chart
+  (R-K8S-1) when there is one; consider a longer checkpoint interval
+  than 64 MiB of log, which would cut how often the engine flushes.
 - T-006 · 2026-12-17 · Append-only manifest and misplaced-write protection
   (C1, C2). On-disk format change, approved; its own commit.
 - T-007 · 2026-12-17 · raft-rs: pin to a git revision (P1), and add

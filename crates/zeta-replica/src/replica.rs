@@ -283,20 +283,22 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 
 impl Replica {
     pub fn open(cfg: ReplicaConfig, vfs: Arc<dyn Vfs>) -> io::Result<Replica> {
-        Self::open_with_writer(cfg, vfs, Arc::new(InlineWriter::default()))
+        Self::open_with_writer(cfg, vfs.clone(), vfs, Arc::new(InlineWriter::default()))
     }
 
-    /// [`Replica::open`], with log writes made durable by `writer`, which
-    /// may complete them in the background.
+    /// [`Replica::open`], with the log in `log_vfs` (which may be `vfs`),
+    /// and log writes made durable by `writer`, which may complete them in
+    /// the background.
     pub fn open_with_writer(
         cfg: ReplicaConfig,
         vfs: Arc<dyn Vfs>,
+        log_vfs: Arc<dyn Vfs>,
         writer: Arc<dyn LogWriter>,
     ) -> io::Result<Replica> {
         let db = Db::open(vfs.clone(), "state", cfg.db.clone());
         let db = Arc::new(db.map_err(io_err)?);
         let conf = ConfState::from((cfg.voters.clone(), vec![]));
-        let log = RaftLog::open_with(vfs, conf, cfg.tuning.segment_bytes, writer)?;
+        let log = RaftLog::open_with(log_vfs, conf, cfg.tuning.segment_bytes, writer)?;
         Self::open_parts(cfg, db, log, false)
     }
 

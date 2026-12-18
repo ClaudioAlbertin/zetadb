@@ -156,6 +156,10 @@ pub struct Config {
     pub peers: BTreeMap<u64, String>,
     /// Directory for the Raft log and the state machine.
     pub data: PathBuf,
+    /// Directory for the Raft log instead, if set: a volume of its own
+    /// keeps the state machine's background writes from slowing the log's
+    /// fsyncs (E-0094). Must stay with its data directory.
+    pub log_dir: Option<PathBuf>,
     pub db: DbOptions,
     /// Capacity of the replica thread's input queue.
     pub input_queue: usize,
@@ -183,6 +187,7 @@ impl Default for Config {
             listen: "127.0.0.1:7400".parse().expect("valid address"),
             peers: BTreeMap::new(),
             data: PathBuf::from("zeta-data"),
+            log_dir: None,
             db: DbOptions::default(),
             input_queue: 16384,
             max_batch: 1024,
@@ -315,8 +320,14 @@ impl Server {
                 zeta_core::layout::MAX_RANGES
             )));
         }
+        check_log_dir(&cfg)?;
         check_ranges(&cfg)?;
-        let vfs = Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
+        let vfs: Arc<dyn zeta_core::vfs::Vfs> =
+            Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
+        let log_vfs: Arc<dyn zeta_core::vfs::Vfs> = match &cfg.log_dir {
+            Some(dir) => Arc::new(vfs::DirVfs::open(dir).map_err(unavailable)?),
+            None => vfs.clone(),
+        };
         let voters: Vec<u64> = if cfg.peers.is_empty() {
             vec![cfg.id]
         } else {
@@ -362,6 +373,7 @@ impl Server {
             },
             &ranges,
             vfs,
+            log_vfs,
             writer,
         )
         .map_err(|e| Error::Storage(e.to_string()))?;
@@ -859,6 +871,52 @@ fn with_hint(e: Error, hint: &Option<String>) -> Error {
     }
 }
 
+/// Whether `dir` holds a file whose name starts with `prefix`.
+fn holds(dir: &std::path::Path, prefix: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|d| {
+        d.flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(prefix))
+    })
+}
+
+/// With the log in a directory of its own, refuse to start on two
+/// directories that do not belong together: a log left behind in the data
+/// directory (`--log-dir` added to an existing node), or state with no log
+/// or a log with no state (a lost, empty or wrong volume). A node started
+/// on either would forget its votes or acknowledged writes (E-0094).
+fn check_log_dir(cfg: &Config) -> Result<(), Error> {
+    let Some(log_dir) = &cfg.log_dir else {
+        return Ok(());
+    };
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a == b
+            || a.canonicalize()
+                .ok()
+                .is_some_and(|a| b.canonicalize().ok() == Some(a))
+    };
+    if same(log_dir, &cfg.data) {
+        return Ok(());
+    }
+    let refuse = |why: String| {
+        Err(Error::InvalidArgument(format!(
+            "{why}; the data directory {} and the log directory {} must be used together              (a node that never held data may start over with both empty)",
+            cfg.data.display(),
+            log_dir.display()
+        )))
+    };
+    if holds(&cfg.data, "raft-") {
+        return refuse("the data directory holds log segments (raft-*.log): move them to the                        log directory"
+            .into());
+    }
+    match (holds(&cfg.data, "state-"), holds(log_dir, "raft-")) {
+        (true, false) => refuse("the data directory has state but the log directory no log".into()),
+        (false, true) => {
+            refuse("the log directory has a log but the data directory no state".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Refuse to start on data written with another number of ranges: the
 /// keyspaces would map to other ranges. The count is kept in the data
 /// directory's `RANGES` file; data from before ranges has one.
@@ -872,11 +930,13 @@ fn check_ranges(cfg: &Config) -> Result<(), Error> {
             // Data from before ranges, if any log segment or engine file
             // is there. Anything else (`lost+found` on a fresh volume, a
             // `RANGES.tmp` from a crash during the first start) is not.
-            let old = std::fs::read_dir(&cfg.data).is_ok_and(|d| {
-                d.flatten().any(|e| {
-                    let n = e.file_name();
-                    let n = n.to_string_lossy();
-                    n.starts_with("raft-") || n.starts_with("state-")
+            let old = std::iter::once(&cfg.data).chain(&cfg.log_dir).any(|dir| {
+                std::fs::read_dir(dir).is_ok_and(|d| {
+                    d.flatten().any(|e| {
+                        let n = e.file_name();
+                        let n = n.to_string_lossy();
+                        n.starts_with("raft-") || n.starts_with("state-")
+                    })
                 })
             });
             old.then_some(1)
