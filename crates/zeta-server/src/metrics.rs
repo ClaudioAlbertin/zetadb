@@ -15,7 +15,7 @@ use zeta_proto::pb::request::Op;
 
 /// Operation names, the `op` label. The last is a request without a
 /// decodable operation.
-pub const OPS: [&str; 14] = [
+pub const OPS: [&str; 15] = [
     "create_keyspace",
     "create_index",
     "put",
@@ -29,6 +29,7 @@ pub const OPS: [&str; 14] = [
     "register_session",
     "add",
     "topology",
+    "cross",
     "invalid",
 ];
 
@@ -48,6 +49,7 @@ pub fn op_index(op: Option<&Op>) -> usize {
         Some(Op::RegisterSession(_)) => 10,
         Some(Op::Add(_)) => 11,
         Some(Op::Topology(_)) => 12,
+        Some(Op::Cross(_)) => 13,
         None => INVALID,
     }
 }
@@ -56,7 +58,7 @@ pub fn op_index(op: Option<&Op>) -> usize {
 pub const INVALID: usize = OPS.len() - 1;
 
 /// Error codes, the `code` label, indexed by the wire's `ErrorCode`.
-const CODES: [&str; 17] = [
+const CODES: [&str; 19] = [
     "unspecified",
     "keyspace_not_found",
     "index_not_found",
@@ -74,6 +76,8 @@ const CODES: [&str; 17] = [
     "not_leader",
     "session_expired",
     "out_of_range",
+    "conflict",
+    "locked",
 ];
 
 /// Upper bounds of the latency buckets, in microseconds: 100 µs to 10 s,

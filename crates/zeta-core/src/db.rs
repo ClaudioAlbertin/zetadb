@@ -43,6 +43,9 @@ pub struct Db {
     catalog: RwLock<Arc<Catalog>>,
     /// Held for the duration of every write.
     writer: Mutex<WriterState>,
+    /// How many keys cross-range transactions hold locked (R-TXN-6), for
+    /// readers: with none, reads skip the lock table.
+    locks: std::sync::atomic::AtomicU64,
 }
 
 struct WriterState {
@@ -54,6 +57,8 @@ struct WriterState {
     last_version: u64,
     /// The last replicated log index applied (0 outside replication).
     applied: u64,
+    /// Keys locked by cross-range transactions (R-TXN-6).
+    locks: u64,
 }
 
 const LAST_VERSION: &str = "last_version";
@@ -88,6 +93,7 @@ impl Db {
             pinned: Mutex::new(None),
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             catalog: RwLock::new(Arc::new(catalog)),
+            locks: std::sync::atomic::AtomicU64::new(state.locks),
             writer: Mutex::new(state),
         })
     }
@@ -111,6 +117,7 @@ impl Db {
             pinned: Mutex::new(None),
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             catalog: RwLock::new(Arc::new(catalog)),
+            locks: std::sync::atomic::AtomicU64::new(state.locks),
             writer: Mutex::new(state),
         })
     }
@@ -396,6 +403,8 @@ impl Db {
         let (catalog, state) = load_state(self.sys, &self.store)?;
         assert_eq!(state.applied, index, "snapshot install records its index");
         *self.catalog.write().expect("catalog lock poisoned") = Arc::new(catalog);
+        self.locks
+            .store(state.locks, std::sync::atomic::Ordering::Release);
         *w = state;
         Ok(None)
     }
@@ -580,17 +589,34 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
                 Ok(true)
             },
         )?;
+        let mut locks = 0;
+        let (lo, hi) = layout::prefix_range(&layout::prefix(sys, layout::LOCK_INDEX));
+        view.scan(
+            lo.as_ref().map(Vec::as_slice),
+            hi.as_ref().map(Vec::as_slice),
+            false,
+            |_, _| {
+                locks += 1;
+                Ok(true)
+            },
+        )?;
         let state = WriterState {
             catalog_changes: 0,
             sessions,
             last_version: meta_u64(LAST_VERSION)?,
             applied: meta_u64(APPLIED_INDEX)?,
+            locks,
         };
         Ok((catalog, state))
     }
 }
 
 impl Db {
+    /// How many keys cross-range transactions hold locked (R-TXN-6).
+    pub fn lock_count(&self) -> u64 {
+        self.lock_writer().locks
+    }
+
     /// The last version assigned to any write. Versions come from one
     /// counter, so this is the database's logical write clock.
     pub fn last_version(&self) -> u64 {
@@ -820,7 +846,9 @@ impl Db {
             .into_iter()
             .map(|r| match r {
                 BatchResult::Write(r) => r,
-                BatchResult::Txn(_) => unreachable!("a write's result is a write's"),
+                BatchResult::Txn(_) | BatchResult::Cross(_) => {
+                    unreachable!("a write's result is a write's")
+                }
             })
             .collect())
     }
@@ -876,6 +904,7 @@ impl Db {
         let cat = self.catalog();
         let mut version = guard.last_version;
         let mut clock = guard.sessions.clock;
+        let mut locks = guard.locks;
         let mut touched = Vec::new();
         self.store.make_room()?;
         let results = self.commit(|w| {
@@ -909,8 +938,37 @@ impl Db {
                     (BatchOp::Txn(_), Admission::Answer(Remembered::Write(_))) => {
                         BatchResult::Txn(Err(reused()))
                     }
+                    (BatchOp::Cross(_), Admission::Answer(_)) => BatchResult::Cross(Err(reused())),
                     (BatchOp::Write(_), Admission::Refuse(e)) => BatchResult::Write(Err(e)),
                     (BatchOp::Txn(_), Admission::Refuse(e)) => BatchResult::Txn(Err(e)),
+                    (BatchOp::Cross(_), Admission::Refuse(e)) => BatchResult::Cross(Err(e)),
+                    (BatchOp::Cross(op), Admission::Execute) => {
+                        let r =
+                            crate::cross::apply(w, self.sys, &cat, op, &mut version, &mut locks);
+                        if let Err(e) = &r
+                            && fatal(e)
+                        {
+                            return Err(e.clone());
+                        }
+                        BatchResult::Cross(r)
+                    }
+                    (BatchOp::Write(op), Admission::Execute) if locks > 0 => {
+                        // Locks are held: the write waits for any it meets,
+                        // and so is not remembered.
+                        let before = version;
+                        w.track_reads();
+                        let sp = w.savepoint();
+                        let r = apply(w, &cat, op, &mut version);
+                        match self.settle(w, sp, r, |r| r.is_ok(), &mut version, before)? {
+                            Err(e @ Error::Locked { .. }) => BatchResult::Write(Err(e)),
+                            r => {
+                                if let Some(o) = origin {
+                                    remember(self.sys, w, o, &Remembered::Write(r.clone()))?;
+                                }
+                                BatchResult::Write(r)
+                            }
+                        }
+                    }
                     (BatchOp::Write(op), Admission::Execute) => {
                         let r = apply(w, &cat, op, &mut version);
                         // A storage error inside an op poisons the whole
@@ -928,6 +986,22 @@ impl Db {
                     (BatchOp::Txn(txn), Admission::Execute) => {
                         let r = match crate::model::check_txn(txn) {
                             Err(e) => Err(e),
+                            Ok(()) if locks > 0 => {
+                                let before = version;
+                                w.track_reads();
+                                let sp = w.savepoint();
+                                let r = txn_in(w, &cat, txn, &mut version);
+                                let keep = |r: &Result<TxnOutcome>| {
+                                    matches!(r, Ok(TxnOutcome::Committed(_)))
+                                };
+                                match self.settle(w, sp, r, keep, &mut version, before)? {
+                                    Err(e @ Error::Locked { .. }) => {
+                                        results.push(BatchResult::Txn(Err(e)));
+                                        continue;
+                                    }
+                                    r => r,
+                                }
+                            }
                             Ok(()) => {
                                 let before = version;
                                 let sp = w.savepoint();
@@ -966,6 +1040,11 @@ impl Db {
         })?;
         guard.last_version = version;
         guard.sessions.clock = clock;
+        if guard.locks != locks {
+            guard.locks = locks;
+            self.locks
+                .store(locks, std::sync::atomic::Ordering::Release);
+        }
         for (id, at) in touched {
             guard.sessions.touch(id, at);
         }
@@ -1039,6 +1118,92 @@ impl Db {
             .expect("one result per op")
     }
 
+    /// Finish an operation run on savepoint `sp` with its reads tracked,
+    /// while cross-range transactions hold locks (R-TXN-6). If it touched a
+    /// locked key it is undone and its result is `Locked`. Otherwise it is
+    /// kept if `keep` says so, and undone if not. A fatal error is returned
+    /// as is, to poison the batch.
+    fn settle<T>(
+        &self,
+        w: &mut WriteView,
+        sp: crate::lsm::Savepoint,
+        r: Result<T>,
+        keep: impl Fn(&Result<T>) -> bool,
+        version: &mut u64,
+        before: u64,
+    ) -> Result<Result<T>> {
+        let reads = w.take_reads();
+        if let Err(e) = &r
+            && fatal(e)
+        {
+            w.rollback(sp);
+            return Err(e.clone());
+        }
+        let written = w.written();
+        let keys = reads
+            .iter()
+            .map(Vec::as_slice)
+            .chain(written.iter().map(|(k, _)| &k[..]))
+            .filter(|k| crate::cross::is_user(self.sys, k));
+        if let Some(l) = crate::cross::first_lock(w, self.sys, keys, None)? {
+            w.rollback(sp);
+            *version = before;
+            return Ok(Err(locked_error(l)));
+        }
+        if keep(&r) {
+            w.release(sp);
+        } else {
+            w.rollback(sp);
+            *version = before;
+        }
+        Ok(r)
+    }
+
+    /// `Locked` if a cross-range transaction holds the lock on storage key
+    /// `key` (R-TXN-6), read in `view`.
+    fn check_lock(&self, view: &crate::lsm::ReadView, key: &[u8]) -> Result<()> {
+        if self.locks.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        match view.get(&layout::lock_key(self.sys, key))? {
+            None => Ok(()),
+            Some(l) => {
+                let (anchor, id, age) = crate::cross::decode_lock(&l)?;
+                Err(Error::Locked { anchor, id, age })
+            }
+        }
+    }
+
+    /// The record at `pk_enc`, or `Locked` (R-TXN-6).
+    fn read_unlocked(
+        &self,
+        view: &crate::lsm::ReadView,
+        ks: &KeyspaceDef,
+        pk_enc: &[u8],
+    ) -> Result<Option<Record>> {
+        self.check_lock(view, &layout::record_key(ks.id, pk_enc))?;
+        read_record(view, ks, pk_enc)
+    }
+
+    /// `Locked` if a cross-range transaction holds any key of keyspace
+    /// `ks` (R-TXN-6): a scan waits for all of them.
+    fn check_keyspace_locks(&self, view: &crate::lsm::ReadView, ks: u32) -> Result<()> {
+        if self.locks.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let lo = layout::lock_key(self.sys, &ks.to_be_bytes());
+        let hi = layout::lock_key(self.sys, &(ks + 1).to_be_bytes());
+        let mut found = None;
+        view.scan(Bound::Included(&lo), Bound::Excluded(&hi), false, |_, v| {
+            found = Some(crate::cross::decode_lock(v)?);
+            Ok(false)
+        })?;
+        match found {
+            None => Ok(()),
+            Some((anchor, id, age)) => Err(Error::Locked { anchor, id, age }),
+        }
+    }
+
     // ---- reads ------------------------------------------------------------
 
     pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
@@ -1046,6 +1211,7 @@ impl Db {
         let ks = cat.get(keyspace)?;
         let pk_enc = encode_key(pk)?;
         let view = self.store.read();
+        self.check_lock(&view, &layout::record_key(ks.id, &pk_enc))?;
         read_record(&view, ks, &pk_enc)
     }
 
@@ -1064,9 +1230,11 @@ impl Db {
             return Err(Error::LimitExceeded("key size"));
         }
         let view = self.store.read();
-        match view.get(&layout::unique_entry_key(ks.id, idx.id, &key_enc))? {
+        let entry = layout::unique_entry_key(ks.id, idx.id, &key_enc);
+        self.check_lock(&view, &entry)?;
+        match view.get(&entry)? {
             None => Ok(None),
-            Some(pk_enc) => match read_record(&view, ks, &pk_enc)? {
+            Some(pk_enc) => match self.read_unlocked(&view, ks, &pk_enc)? {
                 Some(r) => Ok(Some(r)),
                 None => Err(Error::Corruption(format!(
                     "index {index} points to a missing record"
@@ -1102,6 +1270,7 @@ impl Db {
             }
         }
         let view = self.store.read();
+        self.check_keyspace_locks(&view, ks.id)?;
         let mut items = Vec::new();
         let mut bytes = 0usize;
         let mut last_key: Option<Vec<u8>> = None;
@@ -1168,7 +1337,12 @@ fn remember(sys: u32, w: &mut WriteView, o: Origin, r: &Remembered) -> Result<()
 /// A well-formed transaction within one write. Storage errors are `Err`;
 /// everything else is an outcome, and an aborted one leaves writes in `w`
 /// for the caller to discard.
-fn txn_in(w: &mut WriteView, cat: &Catalog, txn: &Txn, version: &mut u64) -> Result<TxnOutcome> {
+pub(crate) fn txn_in(
+    w: &mut WriteView,
+    cat: &Catalog,
+    txn: &Txn,
+    version: &mut u64,
+) -> Result<TxnOutcome> {
     let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
     let mut failed = Vec::new();
     for (i, c) in txn.conditions.iter().enumerate() {
@@ -1465,4 +1639,11 @@ fn update_index_entries(
         }
     }
     Ok(())
+}
+
+fn locked_error(l: crate::types::CrossOutcome) -> Error {
+    match l {
+        crate::types::CrossOutcome::Locked { anchor, id, age } => Error::Locked { anchor, id, age },
+        other => unreachable!("first_lock returns Locked, not {other:?}"),
+    }
 }

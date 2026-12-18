@@ -48,6 +48,17 @@ pub enum Error {
         change: u32,
         value: i64,
     },
+    /// A key is locked by cross-range transaction `id`, whose record is at
+    /// range `anchor` and which began at `age` (R-TXN-6). Never reaches a
+    /// client: the node waits for the lock, or recovers the transaction.
+    Locked {
+        anchor: u32,
+        id: u128,
+        age: u64,
+    },
+    /// A cross-range transaction met another one and gave way to it, so it
+    /// did nothing; retrying is safe (R-TXN-6).
+    Conflict,
 }
 
 impl fmt::Display for Error {
@@ -76,6 +87,13 @@ impl fmt::Display for Error {
             Error::OutOfRange { change, value } => {
                 write!(f, "change {change} out of range: the counter is {value}")
             }
+            Error::Locked { anchor, id, age } => {
+                write!(
+                    f,
+                    "locked by transaction {id:032x} (anchor {anchor}, age {age})"
+                )
+            }
+            Error::Conflict => write!(f, "conflict with another transaction; retry"),
         }
     }
 }

@@ -195,7 +195,75 @@ message Request {
     RegisterSessionRequest register_session = 20;
     AddRequest add = 21;
     TopologyRequest topology = 22;
+    // Between nodes only.
+    CrossRequest cross = 23;
   }
+}
+
+// Between nodes only: one step of a cross-range transaction at one of its
+// ranges (R-TXN-6). `id` (16 bytes) names one attempt of the transaction.
+message CrossRequest {
+  uint32 range = 1;
+  bytes id = 2;
+  oneof step {
+    CrossPrepare prepare = 3;
+    CrossResolve resolve = 4;
+    CrossRecover recover = 5;
+    CrossForget forget = 6;
+  }
+}
+
+// Check the range's part and lock every key it reads or writes. The anchor
+// decides the outcome; there, `participants` lists every range taking part.
+// `age` orders transactions for wait-die.
+message CrossPrepare {
+  uint32 anchor = 1;
+  uint64 age = 2;
+  TxnRequest part = 3;
+  repeated uint32 participants = 4;
+}
+
+// Apply the part, or drop it; `at` is the sender's clock in milliseconds.
+message CrossResolve {
+  bool commit = 1;
+  uint64 at = 2;
+}
+
+// For recovery: what the range knows; if it has not prepared, it never will.
+message CrossRecover {
+  uint64 at = 1;
+}
+
+// Forget decided transactions.
+message CrossForget {
+  repeated bytes ids = 1;
+}
+
+message CrossResponse {
+  oneof outcome {
+    CrossPrepared prepared = 1;
+    // A condition or an operation of the part failed.
+    TxnResponse aborted = 2;
+    CrossLocked locked = 3;
+    CrossDecided decided = 4;
+    Empty done = 5;
+  }
+}
+
+message CrossPrepared {
+  repeated WriteResult results = 1;
+  repeated uint32 participants = 2;
+}
+
+message CrossLocked {
+  uint32 anchor = 1;
+  bytes id = 2;
+  uint64 age = 3;
+}
+
+message CrossDecided {
+  bool committed = 1;
+  repeated WriteResult results = 2;
 }
 
 // How the cluster's keyspaces are split into ranges, and which node leads
@@ -297,6 +365,12 @@ enum ErrorCode {
   // Register a new session (R-API-6).
   SESSION_EXPIRED = 15;
   OUT_OF_RANGE = 16;
+  // A cross-range transaction gave way to an older one and did nothing;
+  // retrying is safe (R-TXN-6).
+  CONFLICT = 17;
+  // Between nodes only: a key is locked by a cross-range transaction;
+  // `message` is its anchor range, id and age.
+  LOCKED = 18;
 }
 
 message Error {
@@ -322,5 +396,6 @@ message Response {
     ScanResponse scan = 5;
     TxnResponse txn = 6;
     TopologyResponse topology = 7;
+    CrossResponse cross = 8;
   }
 }

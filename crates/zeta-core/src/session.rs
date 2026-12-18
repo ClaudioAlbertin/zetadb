@@ -266,6 +266,14 @@ fn error(c: &mut Vec<Component>, e: &Error) {
             c.push(Component::U64(*change as u64));
             c.push(Component::I64(*value));
         }
+        Error::Locked { anchor, id, age } => {
+            c.push(Component::U64(17));
+            c.push(Component::U64(*anchor as u64));
+            c.push(Component::U64((*id >> 64) as u64));
+            c.push(Component::U64(*id as u64));
+            c.push(Component::U64(*age));
+        }
+        Error::Conflict => c.push(Component::U64(18)),
     }
 }
 
@@ -360,6 +368,12 @@ impl Reader {
                 change: u32::try_from(self.u64()?).map_err(|_| bad())?,
                 value: self.i64()?,
             },
+            17 => Error::Locked {
+                anchor: u32::try_from(self.u64()?).map_err(|_| bad())?,
+                id: ((self.u64()? as u128) << 64) | self.u64()? as u128,
+                age: self.u64()?,
+            },
+            18 => Error::Conflict,
             _ => return Err(bad()),
         })
     }
@@ -402,6 +416,12 @@ mod tests {
                 change: 7,
                 value: i64::MIN,
             },
+            Error::Locked {
+                anchor: 3,
+                id: u128::MAX - 5,
+                age: 9,
+            },
+            Error::Conflict,
         ];
         let mut replies = vec![
             Remembered::Write(Ok(WriteOutcome::Written { version: 3 })),

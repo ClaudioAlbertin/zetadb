@@ -2369,6 +2369,7 @@ async fn execute(
             Reply::Write(w) => R::Write(wire::write_outcome_to_pb(w)),
             Reply::Ok => R::Ok(pb::Empty {}),
             Reply::Txn(o) => R::Txn(wire::txn_outcome_to_pb(o)),
+            Reply::Cross(o) => R::Cross(wire::cross_outcome_to_pb(o)),
         }),
     })
 }

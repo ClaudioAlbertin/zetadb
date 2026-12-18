@@ -3986,3 +3986,38 @@ changes it brings (prepare, resolve and refusal records).
 **Also asked.** Compare the result with one Raft group for the whole
 keyspace and none of this machinery (T-058), so we do not keep a design
 slower than the simple one.
+
+## E-0118 · 2026-12-18 · Design · A range's side of cross-range transactions
+
+**What a prepare locks.** The range runs its part on a savepoint, with the
+write view recording every key read, then rolls it back. The locks cover
+every user storage key the part read or wrote: records, unique and
+non-unique index entries. Locking what was actually touched, rather than
+deriving keys from the operations, needs no knowledge of what each
+operation reads, and stays right as operations change.
+
+**What a commit applies.** The intent keeps the part's writes as storage
+keys and values, taken from the savepoint, and the outcomes it produced.
+Since every key the part touched stays locked, a commit applies exactly
+what the prepare computed. The prepare reserves the versions it used, so
+outcomes carry final versions as soon as the part is prepared.
+
+**Single-range writes and reads.** While a range holds locks, each write
+or transaction runs with its reads recorded and is undone with `Locked` if
+it touched a locked key; a read checks the locks on what it reads, and a
+scan any lock in its keyspace. With no locks held, nothing is recorded or
+checked, so the common path is unchanged. `Locked` never reaches a client:
+the node waits for the lock, or recovers the transaction.
+
+**Markers.** Each range remembers every transaction it resolved or refused,
+so a prepare that arrives late (a duplicate, or one that lost a race with a
+recovery) cannot lock anything again. Markers carry the proposer's clock,
+for forgetting them later, which is not built yet. Neither are deduplicated
+retries of a whole cross-range transaction (R-API-6): an attempt is
+identified by a fresh id, not by the client's session.
+
+**Verified** by a model-based test interleaving prepares, resolves and
+recoveries with single-range writes and reads on two ranges, where a commit
+takes effect in the model when it is decided, not when it is applied. It
+fails if reads or writes ignore locks, if a prepare ignores other locks, or
+if a prepare locks only what it writes.

@@ -6,6 +6,7 @@
 
 pub mod catalog;
 pub mod crc;
+mod cross;
 pub mod db;
 pub mod error;
 pub mod layout;

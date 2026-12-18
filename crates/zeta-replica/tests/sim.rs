@@ -1142,7 +1142,7 @@ impl Sim {
                     self.stats.writes_acked += 1;
                     let seen = match &result {
                         Ok(Reply::Write(w)) => Ok(w.clone()),
-                        Ok(Reply::Ok | Reply::Txn(_)) => {
+                        Ok(Reply::Ok | Reply::Txn(_) | Reply::Cross(_)) => {
                             panic!("a write answered without an outcome")
                         }
                         Err(e) => Err(discriminant(e)),
@@ -1636,6 +1636,7 @@ fn replay(
                     let origin = wire::origin_from_pb(op.origin.clone()).unwrap();
                     let op = match wire::batch_op_from_pb(op).unwrap() {
                         BatchOp::Write(op) => op,
+                        BatchOp::Cross(_) => unreachable!("one range: no cross-range steps"),
                         BatchOp::Txn(txn) => {
                             txn_results.insert((i, pos), model.apply_txn_from(origin, &txn));
                             for op in &txn.ops {

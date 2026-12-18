@@ -152,6 +152,26 @@ impl Model {
         Self::default()
     }
 
+    /// Apply `txn` with versions after `base`, as a cross-range transaction
+    /// does that reserved them when it prepared (R-TXN-6). The next version
+    /// assigned stays where it was.
+    pub fn apply_txn_after(&mut self, base: u64, txn: &Txn) -> Result<TxnOutcome> {
+        let now = self.version;
+        self.version = base;
+        let r = self.apply_txn(txn);
+        assert!(
+            self.version <= now,
+            "the reserved versions came before {now}"
+        );
+        self.version = now;
+        r
+    }
+
+    /// Skip `n` versions, as a prepare reserves them (R-TXN-6).
+    pub fn reserve_versions(&mut self, n: u64) {
+        self.version += n;
+    }
+
     pub fn last_version(&self) -> u64 {
         self.version
     }

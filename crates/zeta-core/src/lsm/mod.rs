@@ -428,6 +428,7 @@ impl Lsm {
             chunk: std::mem::take(&mut *w),
             undo: Vec::new(),
             undoing: false,
+            reads: None,
         };
         let out = f(&mut view);
         // What an aborted write copied stays in the chunk, counted by the
@@ -457,6 +458,7 @@ impl Lsm {
             chunk: chunk.unwrap_or_default(),
             undo: Vec::new(),
             undoing: false,
+            reads: None,
         };
         let out = f(&mut view);
         let WriteView {
@@ -1066,6 +1068,7 @@ impl Lsm {
             chunk: memtable::Chunk::default(),
             undo: Vec::new(),
             undoing: false,
+            reads: None,
         };
         f(&mut view)?;
         let mut sink = self.run_sink();
@@ -1668,6 +1671,9 @@ pub struct WriteView {
     /// between savepoints, so a batch of transactions allocates it once.
     undo: Vec<(Bytes, Option<Option<Bytes>>)>,
     undoing: bool,
+    /// While on: every key read, for the locks of a cross-range
+    /// transaction (R-TXN-6). Off on the common path.
+    reads: Option<std::cell::RefCell<Vec<Vec<u8>>>>,
 }
 
 /// A point in a [`WriteView`] that later writes can be rolled back to.
@@ -1681,6 +1687,9 @@ impl WriteView {
 
     /// `f` of `key`'s value, this write's own included, read in place.
     pub fn get_with<R>(&self, key: &[u8], mut f: impl FnMut(Option<&[u8]>) -> R) -> Result<R> {
+        if let Some(reads) = &self.reads {
+            reads.borrow_mut().push(key.to_vec());
+        }
         match self.writes.get(key) {
             Some(s) => Ok(f(s.as_deref())),
             None => self.base.get_with(key, f),
@@ -1739,6 +1748,37 @@ impl WriteView {
         let k = self.chunk.copy(key);
         self.put(k, None);
         Ok(())
+    }
+
+    /// Start recording the keys read, until [`WriteView::take_reads`].
+    pub fn track_reads(&mut self) {
+        self.reads = Some(Default::default());
+    }
+
+    /// The keys read since [`WriteView::track_reads`], and stop recording.
+    pub fn take_reads(&mut self) -> Vec<Vec<u8>> {
+        self.reads
+            .take()
+            .map(|r| r.into_inner())
+            .unwrap_or_default()
+    }
+
+    /// Read `key` without recording it (a lock table lookup).
+    pub fn get_untracked(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.writes.get(key) {
+            Some(s) => Ok(s.as_deref().map(<[u8]>::to_vec)),
+            None => self.base.get(key),
+        }
+    }
+
+    /// Each key written since the open savepoint, once, with its value now
+    /// (`None`: removed), in key order.
+    pub fn written(&self) -> Vec<(Bytes, Option<Bytes>)> {
+        assert!(self.undoing, "a savepoint is open");
+        let keys: std::collections::BTreeSet<&Bytes> = self.undo.iter().map(|(k, _)| k).collect();
+        keys.into_iter()
+            .map(|k| (k.clone(), self.writes.get(k).cloned().flatten()))
+            .collect()
     }
 
     /// The state this write started from, without its own writes.
