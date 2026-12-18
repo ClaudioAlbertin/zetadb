@@ -18,7 +18,7 @@ Syntheses of the notes below, with the decisions they ask for.
 | Note | Subject | Updated |
 |---|---|---|
 | [proposal-storage-engine.md](proposal-storage-engine.md) | Keep, combine or adopt: what to do with Zeta's storage engine | 2026-12-17 |
-| [proposal-architecture.md](proposal-architecture.md) | Consensus, ledgers API, latency under load, availability, verification | 2026-12-17 |
+| [proposal-architecture.md](proposal-architecture.md) | Consensus, an API for transfers and checked counters, latency under load, availability, verification | 2026-12-17 |
 | [proposal-multi-raft.md](proposal-multi-raft.md) | Many ranges per node: shared log, shared engine, steps M1-M6, questions for the owner | 2026-12-17 |
 | [proposal-cross-range-txns.md](proposal-cross-range-txns.md) | Cross-range transactions (M5): HLC, MVCC, parallel commit with intents, wait-die, recovery; the gated changes it needs | 2026-12-18 |
 

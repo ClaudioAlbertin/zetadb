@@ -6,8 +6,7 @@ horizontally, survives the loss of a whole availability zone without losing
 a committed write, and is designed for low, predictable latency.
 
 Zeta targets the workloads that today default to Postgres or DynamoDB,
-including those with the strictest correctness requirements, such as ledgers
-and payment systems. It is meant to be equally practical to self-host on
+including those with the strictest correctness requirements. It is meant to be equally practical to self-host on
 Kubernetes and to offer as a managed cloud service.
 
 **Status: early development, not ready for use.** Zeta currently runs as a

@@ -73,7 +73,7 @@ How to use it:
     scales to a few cores, not 64.
   - Parallel execution within a range: apply the non-conflicting ops of
     an entry in parallel, with results that stay deterministic (as Calvin
-    and Aria do), which would let one ledger range use many cores.
+    and Aria do), which would let one hot range use many cores.
   - Splitting ranges by key (M4), so that a hot keyspace spreads over
     ranges and so over cores.
   Shared resources to remove as core counts grow: the memtable (one

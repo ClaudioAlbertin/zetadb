@@ -37,8 +37,8 @@
 ### 1.1 North star and positioning [DECIDED]
 
 **North star.** Zeta aims to be the default system of record for modern
-distributed applications, including those with the strictest correctness
-requirements, such as ledgers and payment systems. In the long run it should
+distributed applications of every kind, including those with the strictest
+correctness requirements. In the long run it should
 be a credible alternative to Postgres as the default choice for new systems.
 It must be practical in two ways:
 1. **self-hosted**, easy to deploy and operate;
@@ -1131,7 +1131,7 @@ tier.
 | Q-15 | Client languages | §3.4 | Open |
 | Q-16 | Co-located indexes | §6.2 | Open, after the W6 benchmarks |
 | Q-17 | Should CDC events include the previous value? | §3.5 | Open |
-| Q-19 | Backups and point-in-time recovery: required before anyone runs ledgers or payments on Zeta | — | Open |
+| Q-19 | Backups and point-in-time recovery: required before anyone runs critical production data on Zeta | — | Open |
 | Q-20 | Multi-tenancy, isolation, quotas and metering for managed offerings | §1.3 | Open, later; must not be ruled out |
 | Q-21 | Idempotent requests, so that a retry after a timeout never applies a write twice | §3.1 | Proposed: sessions with remembered replies, R-API-6 (E-0075) |
 | Q-22 | Licence: permissive or source-available. This affects whether cloud providers adopt Zeta. The owner decides. | — | Open |
