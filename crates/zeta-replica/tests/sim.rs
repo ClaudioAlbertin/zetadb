@@ -349,10 +349,13 @@ impl SpecState {
                 Some(r) => {
                     // Versions alone could match on different paths that
                     // gave one version to different writes; the content
-                    // tells them apart.
+                    // tells them apart, counters included: without them
+                    // the search took a state for one it had already
+                    // ruled out and reported a false violation (E-0107).
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     r.value.hash(&mut h);
                     format!("{:?}", r.keys).hash(&mut h);
+                    r.counters.hash(&mut h);
                     key.push(1);
                     key.extend_from_slice(&r.version.to_be_bytes());
                     key.extend_from_slice(&h.finish().to_be_bytes());
@@ -417,6 +420,18 @@ impl linearize::Model for Spec {
 }
 
 /// A strong read the cluster answered.
+/// A strong read through a node's read gate, opened and read at once
+/// and confirmed at `due`.
+struct GateRead {
+    client: usize,
+    token: Token,
+    node: u64,
+    ticket: u64,
+    pk: Tuple,
+    rec: Option<zeta_core::types::Record>,
+    due: u64,
+}
+
 struct Read {
     invoked: u64,
     pk: Tuple,
@@ -446,6 +461,7 @@ struct Sim {
     reads: Vec<Read>,
     /// Whether this step's ticks were delivered yet.
     ticked: bool,
+    gate_reads: Vec<GateRead>,
     /// Draws for gate reads only, apart from `rng`.
     gate_rng: SimRng,
     /// Attempts answered `NotLeader`.
@@ -557,6 +573,7 @@ impl Sim {
             acks: Vec::new(),
             reads: Vec::new(),
             ticked: false,
+            gate_reads: Vec::new(),
             gate_rng: SimRng::new(seed ^ 0x9e37_79b9_7f4a_7c15),
             rejected: Vec::new(),
             history: Vec::new(),
@@ -655,6 +672,7 @@ impl Sim {
                 }
             }
         }
+        self.finish_gate_reads();
         self.drive_clients();
         for id in 1..=NODES {
             let now = self.now;
@@ -1061,6 +1079,46 @@ impl Sim {
         }
     }
 
+    /// Finish the gate reads that are due: served if the lease held from
+    /// before the read until now, otherwise sent to the replica's thread
+    /// as the server's fallback does. A read whose client gave up on it
+    /// (its node went down) is dropped.
+    fn finish_gate_reads(&mut self) {
+        let now = self.now;
+        let (due, wait): (Vec<GateRead>, Vec<GateRead>) = std::mem::take(&mut self.gate_reads)
+            .into_iter()
+            .partition(|g| g.due <= now);
+        self.gate_reads = wait;
+        for g in due {
+            let waiting = matches!(
+                self.clients[g.client].state,
+                ClientState::Waiting { token, .. } if token == g.token
+            );
+            let n = &mut self.nodes[(g.node - 1) as usize];
+            let stalled = n.stalled(now);
+            let Some(r) = n.replica.as_mut() else {
+                continue;
+            };
+            if !waiting {
+                continue;
+            }
+            if r.read_gate().held(g.ticket, now) {
+                self.stats.gate_reads += 1;
+                self.clients[g.client].req = None;
+                self.served_read(g.client, g.pk, g.rec);
+                continue;
+            }
+            self.stats.gate_refused += 1;
+            self.tokens.insert(g.token, (g.client, 0));
+            if stalled {
+                n.deferred_reads.push(g.token);
+            } else {
+                r.read(g.token);
+                self.ready(g.node);
+            }
+        }
+    }
+
     /// Record a strong read client `c` was served, and let it go on.
     fn served_read(&mut self, c: usize, pk: Tuple, rec: Option<zeta_core::types::Record>) {
         let client = &mut self.clients[c];
@@ -1328,14 +1386,27 @@ impl Sim {
                     // Half the reads try the gate first, as the server's
                     // request tasks do. It needs nothing from the replica's
                     // thread, so it serves even while that thread stalls.
-                    // Their own generator, so that seeds replay the rest of
-                    // a run unchanged. Open, read and confirm happen at one
-                    // instant: reads confirmed on a later step fail one
-                    // seed, not yet explained (T-049).
+                    // Most finish on a later step, as a read the scheduler
+                    // delays would, so that `held` sees time pass, ticks,
+                    // step-downs and transfers. Their own generator, so
+                    // that seeds replay the rest of a run unchanged.
                     if self.gate_rng.chance(1, 2) {
                         let gate = r.read_gate();
                         if let Some(ticket) = gate.open(self.now) {
                             let rec = r.db().get(KS, &pk).expect("strong read");
+                            let due = self.now + self.gate_rng.range(0, 3 * TICK_MS);
+                            if due > self.now {
+                                self.gate_reads.push(GateRead {
+                                    client: c,
+                                    token,
+                                    node,
+                                    ticket,
+                                    pk,
+                                    rec,
+                                    due,
+                                });
+                                continue;
+                            }
                             if gate.held(ticket, self.now) {
                                 self.stats.gate_reads += 1;
                                 self.clients[c].req = None;

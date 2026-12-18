@@ -3598,3 +3598,28 @@ memory on reads).
 **Not done.** R-EXEC-2 (no allocation on hot paths) is the real remedy;
 moving requests between threads without freeing them on the other side
 would remove the contention under any allocator.
+
+## E-0107 · 2026-12-18 · Discovery · The linearizability checker ignored counters when pruning
+
+**Context.** A review of the simulated gate reads (E-0104) found that the
+simulator opened the gate, read and confirmed at one instant, so the
+check after the read never saw time pass. Confirming most gate reads
+1-29 ms later, as a scheduler might, made seed 29 fail linearizability
+at 4 times scale: a read of a key returned its newest acknowledged
+version with zero counters, where the key had held counter 1 at 2.
+
+**Finding.** Tracing every node's copy showed nothing wrong with the
+data: a delete, acknowledged between the two versions, removed the key
+on all three nodes, and the next Put recreated it with zero counters. An
+order that explains the read existed. The checker missed it because it
+memoizes the states it has ruled out by a key built from each record's
+version, value and index keys, but not its counters, so it took a
+viable state for a ruled-out one that differed only there. The bug can
+only report false violations, never accept a bad history: a memoized
+state is one already shown to fail.
+
+**Change.** Counters are part of the state's key, and the simulator
+confirms most gate reads on a later step, with refusals sent to the
+replica thread as the server does. Over 16 seeds about 9,000 reads are
+served through the gate and some 60 are refused after the read; seed 29
+and the rest pass at 4 times scale.
