@@ -3925,3 +3925,35 @@ that change may affect. Each benchmark stays a script of its own, and
 `scripts/test-perf.sh` lists them and runs the standard comparison.
 SPEC §10.1 changed with the owner's approval. The quick tier never ran
 the short benchmarks §10.1 listed for it; the table now says what it runs.
+
+## E-0116 · 2026-12-18 · Decision · A zero-filled runway ahead of the log
+
+**Context.** At 64 requests in flight Zeta's log fsyncs took 2.6-3.1 ms
+against Postgres's 1.0 ms with the same batching (about 33 requests per
+fsync), which kept its light-load commit latency behind (T-053). Each of
+our fsyncs landed past the file's end, so it also committed a new file
+size. On ext4 a synced 16 KiB append took 1.8-5.7 ms against 0.7-1.4 ms
+into zero-filled space; on btrfs 1.7-2.7 ms against 0.7-0.96 ms.
+`fallocate` helped on btrfs but not on ext4, which marks the space
+unwritten and still commits metadata on the first write. Postgres
+zero-fills its WAL segments for the same reason.
+
+**Decision.** A job that comes within half of `RUNWAY` (1 MiB) of the
+zeroed end writes a further `RUNWAY` of zeros after its records, in the
+same write and fsync. Replay treats an all-zero tail as the end of a
+segment: no record starts with zeros, as its length is never 0. The
+zeros cost one extra sequential write per MiB of log.
+
+**Format.** Closed segments now end in zeros, which builds before this
+one reject as corruption, so a node cannot go back to an older build.
+The owner approved this on-disk change.
+
+**Found on the way.** The log's crash test failed with the runway, at
+seed 257, because the extra write moved an injected I/O failure. The
+cause was older: replay lost a log cut-back below the compaction point
+it infers when a group's first segments have been deleted (fixed with
+its own regression test, d9e6e41).
+
+**Not yet measured** end to end: benchmarking is paused to spare the
+development machine's SSD. The speed-up rests on the fsync measurements
+above.

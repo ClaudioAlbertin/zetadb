@@ -186,10 +186,8 @@ How to use it:
   with the same batching, because each lands past the file's end: on
   ext4 a 16 KiB synced append takes 1.8-5.7 ms against 0.7-1.4 ms into
   zero-filled space (fallocate does not help on ext4). The fix, a
-  zero-filled runway ahead of the records, is on branch `t053` and passes
-  every functional test. It waits on approval, since segments then end in
-  zeros that older binaries reject, and on an end-to-end measurement once
-  benchmarking resumes.
+  zero-filled runway ahead of the records (E-0116), is in. Left: measure
+  it end to end once benchmarking resumes.
 - T-056 · 2026-12-18 · Replica placement: every node holds a replica of
   every range, so growing raises the replication factor, and four nodes
   in three zones no longer survive losing the zone with two of them

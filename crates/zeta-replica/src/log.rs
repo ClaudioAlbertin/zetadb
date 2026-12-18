@@ -124,12 +124,33 @@ pub struct LogJob {
     pub file: VfsFile,
     pub offset: u64,
     pub data: Vec<u8>,
+    /// Zero bytes to write after `data`: the segment's runway (E-0116).
+    pub zeros: u64,
 }
 
+/// How far ahead of the records a segment is zero-filled (E-0116). An
+/// fdatasync that must also record a larger file, or newly allocated
+/// blocks, costs two to three times one into space already written:
+/// 1.7 ms against 0.7 ms for 16 KiB on ext4 and btrfs alike. The runway
+/// is extended by this much once less than half of it is left, so one
+/// sync in about every half MiB of records pays for the metadata.
+pub const RUNWAY: u64 = 1 << 20;
+
+static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+
 impl LogJob {
-    /// Write the records without making them durable.
+    /// Write the records, and the zeros after them, without making them
+    /// durable.
     pub fn write(&self) -> io::Result<()> {
-        self.file.write(self.offset, &self.data)
+        self.file.write(self.offset, &self.data)?;
+        let mut at = self.offset + self.data.len() as u64;
+        let end = at + self.zeros;
+        while at < end {
+            let n = (end - at).min(ZEROS.len() as u64);
+            self.file.write(at, &ZEROS[..n as usize])?;
+            at += n;
+        }
+        Ok(())
     }
 }
 
@@ -222,6 +243,8 @@ pub struct LogStore {
     file: VfsFile,
     file_id: u64,
     file_len: u64,
+    /// How far the current segment is zero-filled.
+    zeroed_to: u64,
     /// Highest entry index written to the current segment, per group.
     file_max_index: BTreeMap<u64, u64>,
     segment_bytes: u64,
@@ -285,6 +308,7 @@ impl LogStore {
             file,
             file_id,
             file_len: 0,
+            zeroed_to: 0,
             file_max_index: BTreeMap::new(),
             segment_bytes,
             closed,
@@ -346,13 +370,23 @@ impl LogStore {
         self.submitted += 1;
         let data = std::mem::replace(&mut self.pending, Vec::with_capacity(64 << 10));
         let len = data.len() as u64;
+        let end = self.file_len + len;
+        // Small segments (the simulator's) get a runway to scale.
+        let runway = RUNWAY.min(self.segment_bytes / 4).max(1);
+        let zeros = if end + runway / 2 > self.zeroed_to {
+            self.zeroed_to = end + runway;
+            runway
+        } else {
+            0
+        };
         self.writer.submit(LogJob {
             number: self.submitted,
             file: self.file.clone(),
             offset: self.file_len,
             data,
+            zeros,
         })?;
-        self.file_len += len;
+        self.file_len = end;
         Ok(self.submitted)
     }
 
@@ -370,6 +404,7 @@ impl LogStore {
         self.file_id += 1;
         self.file = self.vfs.open(&segment_name(self.file_id))?;
         self.file_len = 0;
+        self.zeroed_to = 0;
         self.restate();
         // Not `sync`: a restatement larger than a segment must not rotate
         // again (and again).
@@ -823,6 +858,12 @@ fn replay_segment(
     let mut max_index: BTreeMap<u64, u64> = BTreeMap::new();
     while pos < len {
         let Some(body) = valid_record(&data[pos..]) else {
+            // The rest of the segment's runway: never written, in any
+            // segment. A record can never start with zeros, as its length
+            // is never 0.
+            if data[pos..].iter().all(|&b| b == 0) {
+                break;
+            }
             if last {
                 // A torn write at the tail: cut it off, so a later append
                 // can never be followed by stale bytes.

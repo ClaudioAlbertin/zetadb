@@ -175,6 +175,7 @@ mod tests {
             file: file.clone(),
             offset,
             data: data.to_vec(),
+            zeros: 0,
         }
     }
 
