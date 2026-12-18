@@ -349,20 +349,30 @@ mod tests {
             x ^= x << 17;
             x
         };
+        // Half the keys share a prefix of 16 bytes or more, as a keyspace
+        // and table prefix does, so their heads are equal and the full
+        // comparison decides.
+        let prefix: Vec<u8> = (0..20).map(|_| next() as u8).collect();
         (0..n)
             .map(|_| {
+                let shared = if next() % 2 == 0 {
+                    16 + (next() % 5) as usize
+                } else {
+                    0
+                };
                 let len = (next() % 34) as usize;
-                (0..len)
-                    .map(|i| match next() % 4 {
-                        0 => 0,
-                        1 => i as u8 % 3,
-                        _ => next() as u8,
-                    })
-                    .collect()
+                let mut k = prefix[..shared].to_vec();
+                k.extend((0..len).map(|i| match next() % 4 {
+                    0 => 0,
+                    1 => i as u8 % 3,
+                    _ => next() as u8,
+                }));
+                k
             })
             .collect()
     }
 
+    // spec: R-DATA-5, R-DATA-6 (keys order as their bytes)
     #[test]
     fn inline_heads_keep_the_bytes_order() {
         for seed in 1..20 {
