@@ -73,12 +73,20 @@ measured.
 
 Stop and get explicit human approval before any of these:
 - a spec item moving to **[DECIDED]**, or an existing [DECIDED] item changing;
-- the **on-disk format** or the **wire protocol**;
+- the **on-disk format** or the **wire protocol**, but only once Zeta has
+  been released (see below);
 - **consensus and replication** logic, including Raft, membership, leases and
   failover;
 - a new `unsafe` block;
 - a new **configuration knob**, since zero-config is a goal (R-K8S-4);
 - relaxing a latency gate or a simulation invariant.
+
+**Until the first release**, changes to the on-disk format or the wire
+protocol, and any other backwards-incompatible change, are approved in
+advance: Zeta has never been released or deployed, so no data or client
+depends on the old forms. Still record each one in EVOLUTION.md and keep
+it in its own commit. The other gates above still apply. Remove this
+paragraph at the first release.
 
 ## Engineering rules (from SPEC §4, §9 and §10)
 
