@@ -1025,13 +1025,18 @@ pass it.
 
 ### 10.1 Test tiers [DECIDED]
 
-Development has to iterate quickly, so tests and benchmarks are split into
-tiers by how long they take. Every check below belongs to exactly one tier.
+Development has to iterate quickly, so checks are split into tiers by what
+they check and how long they take: functional tiers (does Zeta behave as
+specified) and non-functional ones (how fast, how steady). Benchmarks never
+run as part of routine testing; each runs on its own, when a change may
+affect what it measures (E-0115). Every check below belongs to exactly one
+tier.
 
 | Tier | Budget | When it runs | Contents |
 |---|---|---|---|
-| **quick** | ≤ 5 min *(tbd)* | After every significant change | Unit tests; model-based tests at reduced iteration counts; DST on a small fixed seed set; short benchmarks (~30 s per workload, single node or a small simulated cluster) to catch large regressions. |
-| **full** | ≤ 60 min *(tbd)* | At the end of a development session, and before merging a session's work | Everything in quick, plus: DST on the large fixed seed set; consistency checking (R-VER-3); crash-consistency runs; CDC conformance; all W1–W6 benchmarks on a real multi-node cluster, including failover injection; the Postgres comparison (R-PERF-1). |
+| **quick** | ≤ 5 min *(tbd)* | After every significant change | Functional: unit tests; model-based tests at reduced iteration counts; DST on a small fixed seed set; end-to-end tests. |
+| **full** | ≤ 60 min *(tbd)* | At the end of a development session, and before merging a session's work | Functional: everything in quick, plus DST on the large fixed seed set; consistency checking (R-VER-3); crash-consistency runs; CDC conformance. |
+| **perf** | Per benchmark | Only for a change that may affect performance, running the benchmarks it may affect; before merging such a change | Non-functional: the W1–W7 benchmarks on a real multi-node cluster, including failover injection; the Postgres comparison (R-PERF-1); storage engine comparisons; failover under load on Kubernetes. |
 | **extended** | Hours | **Only on explicit request** | The accelerated soak (R-PERF-3); DST fuzzing with fresh seeds; the 24 h soak, eventually. |
 
 ### 10.2 Requirements

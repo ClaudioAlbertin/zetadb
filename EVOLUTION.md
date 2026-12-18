@@ -3909,3 +3909,19 @@ Unit tests cover the change planner and the start-up decision. The e2e
 test cannot isolate the readiness gate from the settle time: with the gate
 removed it still passes, because replacing the replica takes less time
 than two election timeouts.
+
+## E-0115 · 2026-12-18 · Reversal · Benchmarks leave the full tier
+
+**Context.** The full tier ran the functional tests and then the
+benchmark comparison against Postgres, Redis, SQLite and TiKV, so every
+session's closing check spent most of its time on benchmarks, whatever
+the session changed. The owner asked to separate functional from
+non-functional checks and to choose which benchmarks are worth running.
+
+**Decision.** quick and full are functional only. A new perf tier holds
+the benchmarks, comparisons and failover-under-load runs; it runs only
+for a change that may affect performance, and then only the benchmarks
+that change may affect. Each benchmark stays a script of its own, and
+`scripts/test-perf.sh` lists them and runs the standard comparison.
+SPEC §10.1 changed with the owner's approval. The quick tier never ran
+the short benchmarks §10.1 listed for it; the table now says what it runs.

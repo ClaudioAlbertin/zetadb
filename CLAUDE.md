@@ -106,21 +106,26 @@ Stop and get explicit human approval before any of these:
 
 ## Test tiers (SPEC §10.1)
 
-- **quick** (≤ 5 min): run after every significant change.
-- **full** (≤ 60 min): run at the end of a development session, and before
-  merging a session's work.
+- **quick** (≤ 5 min, functional): run after every significant change.
+- **full** (≤ 60 min, functional): run at the end of a development session,
+  and before merging a session's work.
+- **perf** (non-functional: benchmarks, comparisons, failover under load):
+  run only for a change that may affect performance, and only the
+  benchmarks it may affect (`scripts/test-perf.sh` lists them). Never as
+  routine testing.
 - **extended** (hours, including the soak test): **never run it unless the
   human explicitly asks.**
 
-Keep the quick tier fast. If a test or benchmark pushes it over budget, move
-that check to full rather than slowing down iteration.
+Keep the quick tier fast. If a test pushes it over budget, move that check
+to full rather than slowing down iteration.
 
 ## Definition of done
 
 - `scripts/test-quick.sh` passes: formatting, clippy with `-D warnings`, and
   all tests.
 - At the end of a session, the **full** tier passes:
-  `scripts/test-full.sh`, which needs Docker for the Postgres benchmark.
+  `scripts/test-full.sh`. A change that may affect performance also runs
+  the perf-tier benchmarks it may affect.
 - To reproduce a randomized test failure, use `ZETA_SEED=<n>`. To scale up
   the seed count, use `ZETA_TEST_SCALE=<k>`.
 - SPEC.md and EVOLUTION.md are updated if they need to be.
