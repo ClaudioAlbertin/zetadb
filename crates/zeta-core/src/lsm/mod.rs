@@ -471,6 +471,8 @@ impl Lsm {
             undo: Vec::new(),
             undoing: false,
             reads: None,
+            write_ts: None,
+            ts_of: BTreeMap::new(),
         };
         let out = f(&mut view);
         // What an aborted write copied stays in the chunk, counted by the
@@ -479,7 +481,10 @@ impl Lsm {
         let out = out?;
         if !view.writes.is_empty() {
             let seq = self.seq.load(Ordering::Acquire) + 1;
-            view.base.version.mem.apply(seq, ts, view.writes, &mut w);
+            view.base
+                .version
+                .mem
+                .apply(seq, ts, view.writes, &view.ts_of, &mut w);
             self.seq.store(seq, Ordering::Release);
         }
         Ok(out)
@@ -505,11 +510,14 @@ impl Lsm {
             undo: Vec::new(),
             undoing: false,
             reads: None,
+            write_ts: None,
+            ts_of: BTreeMap::new(),
         };
         let out = f(&mut view);
         let WriteView {
             base,
             writes,
+            ts_of,
             mut chunk,
             ..
         } = view;
@@ -523,7 +531,7 @@ impl Lsm {
                 "the memtable froze during a disjoint write"
             );
             let seq = self.seq.load(Ordering::Acquire) + 1;
-            mem.apply(seq, ts, writes, &mut chunk);
+            mem.apply(seq, ts, writes, &ts_of, &mut chunk);
             self.seq.store(seq, Ordering::Release);
         }
         // What an aborted write copied stays in the chunk, counted by the
@@ -1120,12 +1128,14 @@ impl Lsm {
             undo: Vec::new(),
             undoing: false,
             reads: None,
+            write_ts: None,
+            ts_of: BTreeMap::new(),
         };
         f(&mut view)?;
-        let mut sink = self.run_sink(0);
+        let mut sink = self.run_sink();
         for (k, v) in &view.writes {
             if let Some(v) = v {
-                self.sink_put(&mut sink, k, v)?;
+                self.sink_put(&mut sink, k, 0, v)?;
             }
         }
         self.install_sink(tag, sink)
@@ -1134,11 +1144,8 @@ impl Lsm {
     /// Start writing runs that will replace everything ([`Lsm::install_sink`]):
     /// a whole state arriving in key order, a piece at a time, with memory
     /// bounded however large it is (streamed snapshots).
-    /// Every entry gets commit timestamp `ts`, which must be at least that
-    /// of every version it replaces and at most that of every later write.
-    pub fn run_sink(&self, ts: u64) -> RunSink {
+    pub fn run_sink(&self) -> RunSink {
         RunSink {
-            ts,
             vfs: self.vfs.clone(),
             prefix: self.prefix.clone(),
             open: None,
@@ -1152,25 +1159,34 @@ impl Lsm {
     /// Start writing one run that will replace the keys of one span
     /// ([`Lsm::install_range`]). Unlike [`Lsm::run_sink`] it is never cut,
     /// so the span's new state adds one run to level 0.
-    pub fn range_sink(&self, ts: u64) -> RunSink {
-        let mut sink = self.run_sink(ts);
+    pub fn range_sink(&self) -> RunSink {
+        let mut sink = self.run_sink();
         sink.split = false;
         sink
     }
 
-    /// Add a live entry to `sink`; keys must come in strictly increasing
-    /// order.
-    pub fn sink_put(&self, sink: &mut RunSink, key: &[u8], value: &[u8]) -> Result<()> {
-        self.sink_add(sink, key, Some(value))
+    /// Add a live entry to `sink` at commit timestamp `ts`; keys must come
+    /// in strictly increasing order. Each key's timestamp must be at least
+    /// that of every version of it the sink replaces, and at most that of
+    /// every later write of it (E-0125).
+    pub fn sink_put(&self, sink: &mut RunSink, key: &[u8], ts: u64, value: &[u8]) -> Result<()> {
+        self.sink_add(sink, key, ts, Some(value))
     }
 
-    /// Add a deletion to `sink` (for [`Lsm::install_range`]: a key the
-    /// span no longer has); keys must come in strictly increasing order.
-    pub fn sink_delete(&self, sink: &mut RunSink, key: &[u8]) -> Result<()> {
-        self.sink_add(sink, key, None)
+    /// Add a deletion to `sink` at commit timestamp `ts` (for
+    /// [`Lsm::install_range`]: a key the span no longer has); keys must
+    /// come in strictly increasing order.
+    pub fn sink_delete(&self, sink: &mut RunSink, key: &[u8], ts: u64) -> Result<()> {
+        self.sink_add(sink, key, ts, None)
     }
 
-    fn sink_add(&self, sink: &mut RunSink, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    fn sink_add(
+        &self,
+        sink: &mut RunSink,
+        key: &[u8],
+        ts: u64,
+        value: Option<&[u8]>,
+    ) -> Result<()> {
         if sink.last.as_deref().is_some_and(|l| l >= key) {
             return Err(Error::Corruption("entries out of order".into()));
         }
@@ -1181,7 +1197,7 @@ impl Lsm {
             sink.open = Some(RunWriter::new(file, num)?);
         }
         let w = sink.open.as_mut().expect("a run is open");
-        w.add(key, sink.ts, value)?;
+        w.add(key, ts, value)?;
         if sink.split && w.bytes() >= self.file_bytes() {
             let w = sink.open.take().expect("a run is open");
             sink.done.push(Arc::new(w.finish(self.cache.clone())?));
@@ -1366,8 +1382,6 @@ pub struct RunSink {
     last: Option<Vec<u8>>,
     /// Whether to cut runs at the engine's file size.
     split: bool,
-    /// The commit timestamp of every entry.
-    ts: u64,
 }
 
 impl RunSink {
@@ -1678,6 +1692,17 @@ impl ReadView {
         reverse: bool,
         mut f: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
+        self.scan_ts(lo, hi, reverse, |k, _, v| f(k, v))
+    }
+
+    /// As [`ReadView::scan`], with each version's commit timestamp.
+    pub fn scan_ts(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        reverse: bool,
+        mut f: impl FnMut(&[u8], u64, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
         let owned = |b: Bound<&[u8]>| b.map(|x| x.to_vec());
         let (lo, hi) = (owned(lo), owned(hi));
         let v = &self.version;
@@ -1717,8 +1742,8 @@ impl ReadView {
             )));
         }
         let mut merge = Merge::new(sources, reverse, false)?;
-        while let Some(go) = merge.next_with(|k, v| match v {
-            Some(v) => f(k, v),
+        while let Some(go) = merge.next_with(|k, ts, v| match v {
+            Some(v) => f(k, ts, v),
             None => Ok(true),
         })? {
             if !go? {
@@ -1743,6 +1768,10 @@ pub struct WriteView {
     /// While on: every key read, for the locks of a cross-range
     /// transaction (R-TXN-6). Off on the common path.
     reads: Option<std::cell::RefCell<Vec<Vec<u8>>>>,
+    /// While set ([`WriteView::write_ts`]), the commit timestamp of the
+    /// writes made, kept in `ts_of` for each key whose last write it is.
+    write_ts: Option<u64>,
+    ts_of: BTreeMap<Bytes, u64>,
 }
 
 /// A point in a [`WriteView`] that later writes can be rolled back to.
@@ -1773,12 +1802,31 @@ impl WriteView {
     }
 
     fn put(&mut self, k: Bytes, v: Option<Bytes>) {
+        match self.write_ts {
+            Some(t) => {
+                self.ts_of.insert(k.clone(), t);
+            }
+            None if !self.ts_of.is_empty() => {
+                self.ts_of.remove(&k);
+            }
+            None => {}
+        }
         if self.undoing {
             let before = self.writes.insert(k.clone(), v);
             self.undo.push((k, before));
         } else {
             self.writes.insert(k, v);
         }
+    }
+
+    /// Give the writes from here on commit timestamp `ts` instead of the
+    /// commit's, until set back to `None`: a cross-range transaction's
+    /// part, written at the transaction's timestamp (R-TXN-10). No
+    /// higher than the commit's, nor below a version a key already has.
+    /// Not inside a savepoint, which does not undo it.
+    pub fn write_ts(&mut self, ts: Option<u64>) {
+        assert!(!self.undoing, "no write timestamp inside a savepoint");
+        self.write_ts = ts;
     }
 
     /// Open a savepoint: writes from here on can be undone with
@@ -1910,7 +1958,7 @@ impl<'a> MemCursor<'a> {
             if chunk.len() < MEM_CHUNK {
                 self.done = true;
             }
-            if let Some((k, _)) = chunk.last() {
+            if let Some((k, _, _)) = chunk.last() {
                 if self.reverse {
                     self.hi = Bound::Excluded(k.clone());
                 } else {
@@ -2066,16 +2114,23 @@ enum Source<'a> {
 impl Cursor for Source<'_> {
     fn key(&self) -> Option<&[u8]> {
         match self {
-            Source::Mem(m) => m.cur.as_ref().map(|(k, _)| k.as_slice()),
+            Source::Mem(m) => m.cur.as_ref().map(|(k, _, _)| k.as_slice()),
             Source::Run(r) => r.key(),
             Source::Level(l) => l.cur.as_ref()?.key(),
         }
     }
     fn value(&self) -> Option<&[u8]> {
         match self {
-            Source::Mem(m) => m.cur.as_ref().and_then(|(_, v)| v.as_deref()),
+            Source::Mem(m) => m.cur.as_ref().and_then(|(_, _, v)| v.as_deref()),
             Source::Run(r) => r.value(),
             Source::Level(l) => l.cur.as_ref()?.value(),
+        }
+    }
+    fn ts(&self) -> u64 {
+        match self {
+            Source::Mem(m) => m.cur.as_ref().map_or(0, |(_, t, _)| *t),
+            Source::Run(r) => r.ts().unwrap_or(0),
+            Source::Level(l) => l.cur.as_ref().and_then(RunCursor::ts).unwrap_or(0),
         }
     }
     fn resolve(&mut self) -> Result<()> {
@@ -2167,8 +2222,11 @@ impl<C: Cursor> Merge<C> {
 
     /// Visit the next entry with `f(key, value or None for a tombstone)`.
     /// Returns `None` once all sources are exhausted.
-    fn next_with<R>(&mut self, f: impl FnOnce(&[u8], Option<&[u8]>) -> R) -> Result<Option<R>> {
-        self.next_entry(true, |c| f(c.key().expect("positioned"), c.value()))
+    fn next_with<R>(
+        &mut self,
+        f: impl FnOnce(&[u8], u64, Option<&[u8]>) -> R,
+    ) -> Result<Option<R>> {
+        self.next_entry(true, |c| f(c.key().expect("positioned"), c.ts(), c.value()))
     }
 
     /// As `next_with`, with the entry's timestamp and the entry as

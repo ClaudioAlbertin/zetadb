@@ -15,19 +15,28 @@ struct Range {
     db: Db,
     model: Model,
     at: u64,
+    /// How fast this range's leader's clock runs, in timestamps per log
+    /// entry: ranges' commit timestamps drift apart (R-TXN-10).
+    pace: u64,
 }
 
 impl Range {
-    fn new() -> Range {
+    fn new(pace: u64) -> Range {
         let vfs = SimVfs::new();
         let db = Db::open(Arc::new(vfs), "state", DbOptions::default()).unwrap();
         let mut model = Model::new();
         setup(&db, &mut model);
-        Range { db, model, at: 0 }
+        Range {
+            db,
+            model,
+            at: 0,
+            pace,
+        }
     }
 
     fn cross(&mut self, op: CrossOp) -> Result<CrossOutcome> {
         self.at += 1;
+        self.db.stamp_next(self.at * self.pace);
         let r = self
             .db
             .apply_batch_from_at(&[BatchOp::Cross(op)], &[], Some(self.at))
@@ -64,8 +73,10 @@ fn part(rng: &mut SimRng) -> Txn {
 struct Flight {
     id: u128,
     parts: [Txn; 2],
-    /// Per range: the reserved version base once prepared.
+    /// Per range: the reserved version base once prepared, and the
+    /// prepare's commit timestamp.
     prepared: [Option<u64>; 2],
+    ts: [u64; 2],
     /// Decided, and which ranges still to resolve.
     decided: Option<bool>,
     resolved: [bool; 2],
@@ -81,7 +92,8 @@ fn prepare(r: &mut Range, f: &mut Flight, i: usize) -> Option<bool> {
         participants: if i == 0 { vec![0, 1] } else { Vec::new() },
     };
     match r.cross(op) {
-        Ok(CrossOutcome::Prepared { outcomes, .. }) => {
+        Ok(CrossOutcome::Prepared { outcomes, ts, .. }) => {
+            f.ts[i] = ts;
             let mut m = r.model.clone();
             let want = m.apply_txn(&f.parts[i]);
             assert!(
@@ -131,21 +143,39 @@ fn decide(ranges: &mut [Range; 2], f: &mut Flight, commit: bool) {
 
 fn resolve(r: &mut Range, f: &mut Flight, i: usize) {
     let commit = f.decided.expect("decided before resolving");
+    // Every part at the highest prepare timestamp (R-TXN-10).
+    let ts = if commit { f.ts[0].max(f.ts[1]) } else { 0 };
     let op = CrossOp::Resolve {
         id: f.id,
         commit,
         at: 0,
+        ts,
     };
     assert_eq!(r.cross(op), Ok(CrossOutcome::Done));
+    assert!(
+        r.db.commit_ts() >= ts,
+        "the range commits at or above the part"
+    );
     f.resolved[i] = true;
+    // The range remembers the outcome and its timestamp.
+    let again = r.cross(CrossOp::Recover { id: f.id, at: 0 }).unwrap();
+    let CrossOutcome::Decided {
+        committed, ts: t, ..
+    } = again
+    else {
+        panic!("a resolved transaction recovers as decided: {again:?}");
+    };
+    assert_eq!((committed, t), (commit, ts));
 }
 
 /// A recovery: ask the anchor, then the other participant, and decide.
 fn recover(ranges: &mut [Range; 2], f: &mut Flight) {
     let mut prepared = true;
-    for r in ranges.iter_mut() {
+    for (i, r) in ranges.iter_mut().enumerate() {
         match r.cross(CrossOp::Recover { id: f.id, at: 0 }).unwrap() {
-            CrossOutcome::Prepared { .. } => {}
+            CrossOutcome::Prepared { ts, .. } => {
+                assert_eq!(ts, f.ts[i], "an intent keeps its prepare timestamp");
+            }
             CrossOutcome::Decided { committed, .. } => {
                 prepared = false;
                 if let Some(d) = f.decided {
@@ -167,7 +197,8 @@ fn recover(ranges: &mut [Range; 2], f: &mut Flight) {
 fn cross_range_transactions_match_the_model() {
     for seed in seeds(40) {
         let mut rng = SimRng::new(seed);
-        let mut ranges = [Range::new(), Range::new()];
+        // The second range's clock runs ahead of the first's.
+        let mut ranges = [Range::new(1), Range::new(1 + rng.range(1, 4))];
         let mut flights: Vec<Flight> = Vec::new();
         let mut next_id = 1u128;
         for _ in 0..400 {
@@ -177,6 +208,7 @@ fn cross_range_transactions_match_the_model() {
                         id: next_id,
                         parts: [part(&mut rng), part(&mut rng)],
                         prepared: [None, None],
+                        ts: [0, 0],
                         decided: None,
                         resolved: [false, false],
                     });
@@ -260,7 +292,7 @@ fn cross_range_transactions_match_the_model() {
 // spec: R-TXN-6
 #[test]
 fn a_refused_part_stays_refused() {
-    let mut r = Range::new();
+    let mut r = Range::new(1);
     let pk = zeta_core::tuple![7u64];
     let put = |pk: &Tuple| WriteOp::Put {
         keyspace: "b".into(),
@@ -301,4 +333,76 @@ fn a_refused_part_stays_refused() {
         })
     ));
     assert_eq!(r.db.lock_count(), 0, "the late prepare locked nothing");
+}
+
+/// A replica that installs a snapshot taken between a transaction's
+/// prepare and its resolve, then applies the resolve: the part, written at
+/// the transaction's timestamp, stays in place through flushes and
+/// compactions, though the replica had committed above that timestamp
+/// before the snapshot. Each snapshot key keeps its own commit timestamp.
+// spec: R-TXN-10, R-STOR-4 (regression: a snapshot written at one stamp
+// hid the part once compacted)
+#[test]
+fn a_part_resolved_after_a_snapshot_survives_compaction() {
+    let open = || {
+        let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+        setup(&db, &mut Model::new());
+        db
+    };
+    let (leader, follower) = (open(), open());
+    let put = |pk: u64, v: u8| WriteOp::Put {
+        keyspace: "b".into(),
+        pk: zeta_core::tuple![pk],
+        value: vec![v],
+        keys: None,
+        cond: None,
+    };
+    let apply = |db: &Db, index: u64, stamp: u64, op: BatchOp| {
+        db.stamp_next(stamp);
+        db.apply_batch_from_at(&[op], &[], Some(index)).unwrap()
+    };
+    let base = leader.applied_index();
+    assert_eq!(base, follower.applied_index());
+    let prepare = BatchOp::Cross(CrossOp::Prepare {
+        id: 5,
+        anchor: 1,
+        age: 1,
+        part: Txn {
+            conditions: Vec::new(),
+            ops: vec![put(1, 9)],
+        },
+        participants: Vec::new(),
+    });
+    // The key the part writes holds a value from before it.
+    for db in [&leader, &follower] {
+        apply(db, base + 1, 50, BatchOp::Write(put(1, 7)));
+        apply(db, base + 2, 100, prepare.clone());
+        apply(db, base + 3, 150, BatchOp::Write(put(2, 1)));
+    }
+    apply(&leader, base + 4, 160, BatchOp::Write(put(3, 1)));
+    let (index, data) = leader.export_snapshot().unwrap();
+    assert_eq!(index, base + 4);
+    follower.import_snapshot(&data, index, 1).unwrap();
+    // The other part prepared at 101: the transaction commits at 101,
+    // below the follower's last commit before the snapshot.
+    let resolve = BatchOp::Cross(CrossOp::Resolve {
+        id: 5,
+        commit: true,
+        at: 0,
+        ts: 101,
+    });
+    apply(&follower, base + 5, 170, resolve);
+    // Enough flushes for level 0 to be merged into the snapshot's runs.
+    for i in 0..8 {
+        apply(
+            &follower,
+            base + 6 + i,
+            200 + i,
+            BatchOp::Write(put(10 + i, 1)),
+        );
+        follower.checkpoint().unwrap();
+        while follower.background_work().unwrap() {}
+    }
+    let got = follower.get("b", &zeta_core::tuple![1u64]).unwrap();
+    assert_eq!(got.map(|r| r.value), Some(vec![9]), "the part is in place");
 }

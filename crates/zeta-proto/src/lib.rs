@@ -448,11 +448,12 @@ pub fn cross_to_pb(op: &CrossOp, range: u32) -> pb::CrossRequest {
                 participants: participants.clone(),
             }),
         ),
-        CrossOp::Resolve { id, commit, at } => (
+        CrossOp::Resolve { id, commit, at, ts } => (
             *id,
             Step::Resolve(pb::CrossResolve {
                 commit: *commit,
                 at: *at,
+                ts: *ts,
             }),
         ),
         CrossOp::Recover { id, at } => (*id, Step::Recover(pb::CrossRecover { at: *at })),
@@ -486,6 +487,7 @@ pub fn cross_from_pb(c: pb::CrossRequest) -> Result<(u32, CrossOp), Error> {
             id,
             commit: r.commit,
             at: r.at,
+            ts: r.ts,
         },
         Step::Recover(r) => CrossOp::Recover { id, at: r.at },
         Step::Forget(f) => CrossOp::Forget {
@@ -505,9 +507,11 @@ pub fn cross_outcome_to_pb(o: CrossOutcome) -> pb::CrossResponse {
         CrossOutcome::Prepared {
             outcomes,
             participants,
+            ts,
         } => Outcome::Prepared(pb::CrossPrepared {
             results: outcomes.into_iter().map(write_outcome_to_pb).collect(),
             participants,
+            ts,
         }),
         CrossOutcome::Aborted(f) => Outcome::Aborted(txn_outcome_to_pb(TxnOutcome::Aborted(f))),
         CrossOutcome::Locked { anchor, id, age } => Outcome::Locked(pb::CrossLocked {
@@ -518,9 +522,11 @@ pub fn cross_outcome_to_pb(o: CrossOutcome) -> pb::CrossResponse {
         CrossOutcome::Decided {
             committed,
             outcomes,
+            ts,
         } => Outcome::Decided(pb::CrossDecided {
             committed,
             results: outcomes.into_iter().map(write_outcome_to_pb).collect(),
+            ts,
         }),
         CrossOutcome::Done => Outcome::Done(pb::Empty {}),
     };
@@ -541,6 +547,7 @@ pub fn cross_outcome_from_pb(r: pb::CrossResponse) -> Result<CrossOutcome, Error
             Outcome::Prepared(p) => CrossOutcome::Prepared {
                 outcomes: results(p.results)?,
                 participants: p.participants,
+                ts: p.ts,
             },
             Outcome::Aborted(t) => match txn_outcome_from_pb(t)? {
                 TxnOutcome::Aborted(f) => CrossOutcome::Aborted(f),
@@ -554,6 +561,7 @@ pub fn cross_outcome_from_pb(r: pb::CrossResponse) -> Result<CrossOutcome, Error
             Outcome::Decided(d) => CrossOutcome::Decided {
                 committed: d.committed,
                 outcomes: results(d.results)?,
+                ts: d.ts,
             },
             Outcome::Done(_) => CrossOutcome::Done,
         },
@@ -1155,6 +1163,7 @@ mod tests {
                 id,
                 commit: true,
                 at: 12,
+                ts: 77,
             },
             CrossOp::Recover { id, at: 4 },
             CrossOp::Forget { ids: vec![id, 1] },
@@ -1168,6 +1177,7 @@ mod tests {
             CrossOutcome::Prepared {
                 outcomes: vec![out.clone()],
                 participants: vec![1, 2],
+                ts: 5,
             },
             CrossOutcome::Aborted(vec![(TxnPart::Op(1), Error::NotFound)]),
             CrossOutcome::Locked {
@@ -1178,6 +1188,7 @@ mod tests {
             CrossOutcome::Decided {
                 committed: true,
                 outcomes: vec![out],
+                ts: 9,
             },
             CrossOutcome::Done,
         ] {

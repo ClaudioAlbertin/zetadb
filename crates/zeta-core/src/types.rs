@@ -105,8 +105,15 @@ pub enum CrossOp {
         participants: Vec<u32>,
     },
     /// Apply the part (`commit`) or drop it, and remember the outcome.
-    /// `at` is the proposer's clock in milliseconds, for forgetting it.
-    Resolve { id: u128, commit: bool, at: u64 },
+    /// `at` is the proposer's clock in milliseconds, for forgetting it. A
+    /// commit writes the part at `ts`, the transaction's commit timestamp:
+    /// the highest of its parts' prepare timestamps (R-TXN-10).
+    Resolve {
+        id: u128,
+        commit: bool,
+        at: u64,
+        ts: u64,
+    },
     /// For recovery: what this range knows of the transaction. If it has
     /// not prepared, it never will: it is aborted here.
     Recover { id: u128, at: u64 },
@@ -118,20 +125,24 @@ pub enum CrossOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CrossOutcome {
     /// Prepared, or was already: the part's outcomes, with their versions.
-    /// At the anchor, `participants` as prepared.
+    /// At the anchor, `participants` as prepared. `ts` is the prepare's
+    /// commit timestamp.
     Prepared {
         outcomes: Vec<WriteOutcome>,
         participants: Vec<u32>,
+        ts: u64,
     },
     /// A condition or an operation of the part failed; nothing was locked.
     Aborted(Vec<(TxnPart, Error)>),
     /// A key is locked by another transaction; nothing was locked.
     Locked { anchor: u32, id: u128, age: u64 },
-    /// Decided here already: committed, with the part's outcomes, or
-    /// aborted (resolved, refused by a recovery, or never prepared).
+    /// Decided here already: committed, with the part's outcomes and the
+    /// transaction's commit timestamp `ts`, or aborted (resolved, refused
+    /// by a recovery, or never prepared; `ts` is 0).
     Decided {
         committed: bool,
         outcomes: Vec<WriteOutcome>,
+        ts: u64,
     },
     /// Done (resolve, forget).
     Done,

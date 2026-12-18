@@ -113,7 +113,9 @@ pub enum Next {
 #[derive(Clone, Debug, PartialEq)]
 enum State {
     Asked,
-    Prepared(Vec<WriteOutcome>),
+    /// Prepared, with the part's outcomes and the prepare's commit
+    /// timestamp (or the transaction's, if already committed).
+    Prepared(Vec<WriteOutcome>, u64),
     Failed(Vec<(TxnPart, Error)>),
     /// Not prepared, and never will be: refused for good.
     Out,
@@ -188,12 +190,14 @@ impl Attempt {
             return Next::Wait;
         }
         self.state[i] = match reply {
-            Ok(CrossOutcome::Prepared { outcomes, .. }) => State::Prepared(outcomes),
-            // Committed by a recovery: it found every part prepared.
+            Ok(CrossOutcome::Prepared { outcomes, ts, .. }) => State::Prepared(outcomes, ts),
+            // Committed by a recovery: it found every part prepared. Its
+            // timestamp is the highest of theirs.
             Ok(CrossOutcome::Decided {
                 committed: true,
                 outcomes,
-            }) => State::Prepared(outcomes),
+                ts,
+            }) => State::Prepared(outcomes, ts),
             Ok(CrossOutcome::Decided {
                 committed: false, ..
             }) => State::Out,
@@ -241,7 +245,7 @@ impl Attempt {
             return Next::Wait;
         }
         self.state[i] = match reply {
-            Ok(CrossOutcome::Prepared { outcomes, .. }) => State::Prepared(outcomes),
+            Ok(CrossOutcome::Prepared { outcomes, ts, .. }) => State::Prepared(outcomes, ts),
             Ok(CrossOutcome::Aborted(f)) => State::Failed(f),
             Ok(CrossOutcome::Locked { anchor, id, age }) => {
                 if (self.age, self.id) < (age, id) {
@@ -273,11 +277,11 @@ impl Attempt {
     }
 
     fn next(&mut self) -> Next {
-        if self.state.iter().all(|s| matches!(s, State::Prepared(_))) {
+        if self.state.iter().all(|s| matches!(s, State::Prepared(..))) {
             self.decided = Some(true);
             let mut out: BTreeMap<usize, WriteOutcome> = BTreeMap::new();
             for (p, s) in self.parts.iter().zip(&self.state) {
-                let State::Prepared(o) = s else {
+                let State::Prepared(o, _) = s else {
                     unreachable!()
                 };
                 assert_eq!(o.len(), p.ops.len(), "one outcome per operation");
@@ -335,8 +339,22 @@ impl Attempt {
     /// Once [`Next::Done`]: the resolve for every part. An abort goes to
     /// every part, since one whose reply was lost may have prepared; a
     /// resolve where nothing was prepared only keeps a late prepare out.
+    /// A commit is at the highest of the parts' prepare timestamps, so
+    /// every part is written at one timestamp, above each (R-TXN-10).
     pub fn resolves(&self, at: u64) -> Vec<(u32, CrossOp)> {
         let commit = self.decided.expect("resolves follow the decision");
+        let ts = if commit {
+            self.state
+                .iter()
+                .map(|s| match s {
+                    State::Prepared(_, ts) => *ts,
+                    _ => unreachable!("a commit follows every part's prepare"),
+                })
+                .max()
+                .expect("two parts or more")
+        } else {
+            0
+        };
         self.parts
             .iter()
             .map(|p| {
@@ -344,6 +362,7 @@ impl Attempt {
                     id: self.id,
                     commit,
                     at,
+                    ts,
                 };
                 (p.range, op)
             })
@@ -363,6 +382,11 @@ pub struct Recovery {
     /// each has answered.
     others: Vec<(u32, bool)>,
     commit: Option<bool>,
+    /// The commit timestamp: the highest prepare timestamp seen, or the
+    /// one a participant already committed at.
+    ts: u64,
+    /// Whether `ts` is a participant's committed one.
+    committed_ts: bool,
 }
 
 /// What the caller does next for a [`Recovery`].
@@ -387,7 +411,29 @@ impl Recovery {
             met,
             others: Vec::new(),
             commit: None,
+            ts: 0,
+            committed_ts: false,
         }
+    }
+
+    /// Note a participant's timestamp: a prepare's, or the committed one.
+    /// `false` if it contradicts what was seen: a transaction commits at
+    /// one timestamp, the highest of every prepare's.
+    #[must_use]
+    fn note_ts(&mut self, ts: u64, committed: bool) -> bool {
+        if self.committed_ts {
+            return if committed {
+                ts == self.ts
+            } else {
+                ts <= self.ts
+            };
+        }
+        if committed && ts < self.ts {
+            return false;
+        }
+        self.ts = if committed { ts } else { self.ts.max(ts) };
+        self.committed_ts = committed;
+        true
     }
 
     /// The first step: ask the anchor.
@@ -404,7 +450,12 @@ impl Recovery {
         };
         if range == self.anchor && self.others.is_empty() && self.commit.is_none() {
             match reply {
-                CrossOutcome::Prepared { participants, .. } => {
+                CrossOutcome::Prepared {
+                    participants, ts, ..
+                } => {
+                    if !self.note_ts(ts, false) {
+                        return RecoveryNext::Done;
+                    }
                     self.others = participants
                         .into_iter()
                         .filter(|r| *r != self.anchor)
@@ -419,10 +470,13 @@ impl Recovery {
                             .collect(),
                     );
                 }
-                CrossOutcome::Decided { committed, .. } => {
+                CrossOutcome::Decided { committed, ts, .. } => {
                     // Decided, and the anchor no longer lists the others:
                     // resolve where the lock was met. Every other lock is
                     // resolved the same way when someone meets it.
+                    if committed && !self.note_ts(ts, true) {
+                        return RecoveryNext::Done;
+                    }
                     self.commit = Some(committed);
                     return RecoveryNext::Send(self.resolve(at, &[self.met]));
                 }
@@ -435,9 +489,16 @@ impl Recovery {
         };
         slot.1 = true;
         match reply {
-            CrossOutcome::Prepared { .. } => {}
-            CrossOutcome::Decided { committed, .. } => {
+            CrossOutcome::Prepared { ts, .. } => {
+                if !self.note_ts(ts, false) {
+                    return RecoveryNext::Done;
+                }
+            }
+            CrossOutcome::Decided { committed, ts, .. } => {
                 // One participant decided: that is the outcome.
+                if committed && !self.note_ts(ts, true) {
+                    return RecoveryNext::Done;
+                }
                 if self.commit.is_none() {
                     self.commit = Some(committed);
                 }
@@ -469,6 +530,7 @@ impl Recovery {
                     id: self.id,
                     commit,
                     at,
+                    ts: if commit { self.ts } else { 0 },
                 };
                 (r, op)
             })

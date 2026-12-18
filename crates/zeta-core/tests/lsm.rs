@@ -431,6 +431,36 @@ fn versions_spanning_blocks_read_at_every_timestamp() {
     }
 }
 
+/// A commit's writes may carry a lower timestamp of their own, as a
+/// cross-range part does: each is read from its own timestamp on, through
+/// a flush.
+// spec: R-STOR-4, R-TXN-10
+#[test]
+fn writes_carry_their_own_timestamp() {
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "state", LsmOptions::default()).unwrap();
+    lsm.write_at(10, |w| {
+        w.insert(b"b", b"at 10")?;
+        w.write_ts(Some(5));
+        w.insert(b"a", b"at 5")?;
+        w.insert(b"c", b"at 5, then 10")?;
+        w.write_ts(None);
+        w.insert(b"c", b"at 10")
+    })
+    .unwrap();
+    for flushed in [false, true] {
+        let at = |ts: u64, k: &[u8]| lsm.read_at(ts).unwrap().get(k).unwrap();
+        assert_eq!(at(4, b"a"), None, "flushed {flushed}");
+        assert_eq!(at(5, b"a"), Some(b"at 5".to_vec()), "flushed {flushed}");
+        assert_eq!(at(9, b"b"), None, "flushed {flushed}");
+        assert_eq!(at(10, b"b"), Some(b"at 10".to_vec()), "flushed {flushed}");
+        // A key's last write in the commit decides its timestamp.
+        assert_eq!(at(9, b"c"), None, "flushed {flushed}");
+        assert_eq!(at(10, b"c"), Some(b"at 10".to_vec()), "flushed {flushed}");
+        lsm.freeze(1);
+        while lsm.background_work().unwrap() {}
+    }
+}
+
 /// Under constant overwrites and deletes, compaction keeps the number of
 /// runs and the entries in them bounded.
 #[test]
@@ -1190,8 +1220,8 @@ fn a_range_install_waiting_for_a_merge_lets_writes_through() {
         lsm.background_work().unwrap();
     }
     let job = lsm.start_compaction().unwrap().expect("a merge is due");
-    let mut sink = lsm.range_sink(0);
-    lsm.sink_put(&mut sink, b"z1", b"v").unwrap();
+    let mut sink = lsm.range_sink();
+    lsm.sink_put(&mut sink, b"z1", 0, b"v").unwrap();
     let installer = lsm.clone();
     let install = std::thread::spawn(move || installer.install_range(b"z", None, sink));
     std::thread::sleep(Duration::from_millis(100));

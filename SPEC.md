@@ -936,7 +936,7 @@ The system tolerates, with no data loss:
     entry; the transaction commits at the highest of them, which the
     coordinator and any recovery compute alike from the prepared parts.
     Each participant writes its part at that timestamp when resolving it,
-    and advances its HLC to it.
+    in an entry that commits at or above it, and advances its HLC to it.
   - **Versions are separate.** A record's version (R-DATA-2) stays a
     per-record counter; the commit timestamp is a further attribute of
     each change.

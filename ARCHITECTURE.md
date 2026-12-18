@@ -343,6 +343,12 @@ after the writes queued before it, and paces it like a write.
   finished in the background (at most 4096 background tasks per node).
 - Resolves are sent after the reply, so a client's next request may meet
   the transaction's own locks for about one round trip.
+- **Commit timestamp (R-TXN-10).** An intent keeps its prepare's commit
+  timestamp, and a decision marker the transaction's. A commit goes out
+  at the highest prepare timestamp, which a recovery finds the same way
+  (or takes from a marker). The resolve writes the part at it
+  (`WriteView::write_ts`) and its entry commits at or above it, so a
+  key's timestamps never go down.
 
 ### 3.3b Sessions and remembered replies (R-API-6)
 
@@ -459,9 +465,11 @@ blocking apply (E-0037).
   flushes do the same, so reads are exact at any timestamp from the
   horizon on and `read_at` refuses older ones. `Db` raises the horizon to
   30 s behind each commit it applies; it only grows, and the manifest
-  (format 4) records it. A snapshot install writes its keys at the
-  replica's last commit timestamp, which lies between the versions they
-  replace and the entries after the snapshot.
+  (format 4) records it. Range snapshots (format 2) carry each key's
+  commit timestamp, and an install writes keys at them; a key it deletes
+  takes the timestamp of the version it hides (E-0125). A batch with no
+  operations, which only records a new leader's empty entries as
+  applied, keeps the commit timestamp.
 - A writer copies keys and values into 1 MiB chunks held under the write
   lock, and the memtable keeps them as slices of those chunks (`Bytes`),
   with one version inline per key; one of 128 KiB or more gets its own

@@ -19,14 +19,16 @@ use crate::lsm::WriteView;
 use crate::session::{self, Remembered};
 use crate::types::{CrossOp, CrossOutcome, Txn, TxnOutcome, WriteOutcome};
 
-/// Apply one step of a cross-range transaction. `version` is the range's
-/// last assigned version; a prepare reserves the versions of its part.
-/// `locks` counts the locks the range holds.
+/// Apply one step of a cross-range transaction, in a log entry committed
+/// at `ts`. `version` is the range's last assigned version; a prepare
+/// reserves the versions of its part. `locks` counts the locks the range
+/// holds.
 pub(crate) fn apply(
     w: &mut WriteView,
     sys: u32,
     cat: &Catalog,
     op: &CrossOp,
+    ts: u64,
     version: &mut u64,
     locks: &mut u64,
 ) -> Result<CrossOutcome> {
@@ -45,9 +47,14 @@ pub(crate) fn apply(
                 part,
                 participants,
             };
-            prepare(w, sys, cat, &p, version, locks)
+            prepare(w, sys, cat, &p, ts, version, locks)
         }
-        CrossOp::Resolve { id, commit, at } => resolve(w, sys, *id, *commit, *at, locks),
+        CrossOp::Resolve {
+            id,
+            commit,
+            at,
+            ts: commit_ts,
+        } => resolve(w, sys, *id, (*commit).then_some(*commit_ts), *at, locks),
         CrossOp::Recover { id, at } => recover(w, sys, *id, *at),
         CrossOp::Forget { ids } => {
             for id in ids {
@@ -71,6 +78,7 @@ fn prepare(
     sys: u32,
     cat: &Catalog,
     p: &Prepare,
+    ts: u64,
     version: &mut u64,
     locks: &mut u64,
 ) -> Result<CrossOutcome> {
@@ -82,6 +90,7 @@ fn prepare(
         return Ok(CrossOutcome::Prepared {
             outcomes: i.outcomes,
             participants: i.participants,
+            ts: i.ts,
         });
     }
     crate::model::check_txn(p.part)?;
@@ -101,7 +110,7 @@ fn prepare(
             // the clock, for forgetting the marker.
             w.insert(
                 &layout::xtxn_key(sys, DONE_INDEX, p.id),
-                &encode_marker(false, p.age, Vec::new()),
+                &encode_marker(None, p.age, Vec::new()),
             )?;
             return Ok(CrossOutcome::Aborted(f));
         }
@@ -128,6 +137,7 @@ fn prepare(
     }
     *locks += keys.len() as u64;
     let intent = Intent {
+        ts,
         participants: p.participants.to_vec(),
         locks: keys.into_iter().collect(),
         writes: writes
@@ -141,38 +151,56 @@ fn prepare(
     Ok(CrossOutcome::Prepared {
         outcomes,
         participants: p.participants.to_vec(),
+        ts,
     })
 }
 
+/// Commit the part at timestamp `commit` (`Some`), or drop it.
 fn resolve(
     w: &mut WriteView,
     sys: u32,
     id: u128,
-    commit: bool,
+    commit: Option<u64>,
     at: u64,
     locks: &mut u64,
 ) -> Result<CrossOutcome> {
     let done = layout::xtxn_key(sys, DONE_INDEX, id);
     if let Some(m) = w.get_untracked(&done)? {
-        let CrossOutcome::Decided { committed, .. } = decided(&m)? else {
+        let CrossOutcome::Decided { committed, ts, .. } = decided(&m)? else {
             unreachable!("a marker decodes as decided");
         };
-        // Invariant: a transaction has one outcome. A recovery never
-        // decides against what a participant already resolved.
-        assert_eq!(committed, commit, "transaction {id:032x} decided twice");
+        // Invariant: a transaction has one outcome, at one timestamp. A
+        // recovery never decides against what a participant resolved.
+        assert_eq!(
+            committed.then_some(ts),
+            commit,
+            "transaction {id:032x} decided twice"
+        );
         return Ok(CrossOutcome::Done);
     }
     let ik = layout::xtxn_key(sys, INTENT_INDEX, id);
     let mut outcomes = Vec::new();
     if let Some(i) = w.get_untracked(&ik)? {
         let i = Intent::decode(&i)?;
-        if commit {
+        if let Some(ts) = commit {
+            // The highest prepare timestamp is at least this one's: a
+            // lower one would put the part below versions it replaced.
+            if ts < i.ts {
+                return Err(Error::InvalidArgument(format!(
+                    "commit timestamp {ts} below the prepare's {}",
+                    i.ts
+                )));
+            }
+            // Every part at the one timestamp (R-TXN-10). The entry
+            // commits at or above it, so later writes are above it too.
+            w.write_ts(Some(ts));
             for (k, v) in &i.writes {
                 match v {
                     Some(v) => w.insert(k, v)?,
                     None => w.remove(k)?,
                 }
             }
+            w.write_ts(None);
             outcomes = i.outcomes;
         }
         for k in &i.locks {
@@ -198,12 +226,14 @@ fn recover(w: &mut WriteView, sys: u32, id: u128, at: u64) -> Result<CrossOutcom
         return Ok(CrossOutcome::Prepared {
             outcomes: i.outcomes,
             participants: i.participants,
+            ts: i.ts,
         });
     }
-    w.insert(&done, &encode_marker(false, at, Vec::new()))?;
+    w.insert(&done, &encode_marker(None, at, Vec::new()))?;
     Ok(CrossOutcome::Decided {
         committed: false,
         outcomes: Vec::new(),
+        ts: 0,
     })
 }
 
@@ -263,9 +293,12 @@ fn decode_outcomes(r: &mut Reader) -> Result<Vec<WriteOutcome>> {
     }
 }
 
-fn encode_marker(committed: bool, at: u64, outcomes: Vec<WriteOutcome>) -> Vec<u8> {
-    let mut b = vec![committed as u8];
+/// A decided transaction's marker: committed at a timestamp (`Some`) or
+/// aborted, `at` for forgetting it, and the part's outcomes.
+fn encode_marker(commit: Option<u64>, at: u64, outcomes: Vec<WriteOutcome>) -> Vec<u8> {
+    let mut b = vec![commit.is_some() as u8];
     b.extend_from_slice(&at.to_be_bytes());
+    b.extend_from_slice(&commit.unwrap_or(0).to_be_bytes());
     encode_outcomes(&mut b, outcomes);
     b
 }
@@ -274,14 +307,18 @@ fn decided(m: &[u8]) -> Result<CrossOutcome> {
     let mut r = Reader(m);
     let committed = r.u8()? == 1;
     r.u64()?;
+    let ts = r.u64()?;
     Ok(CrossOutcome::Decided {
         committed,
         outcomes: decode_outcomes(&mut r)?,
+        ts,
     })
 }
 
-/// A prepared part, as stored until it is resolved.
+/// A prepared part, as stored until it is resolved: `ts` is the prepare's
+/// commit timestamp.
 struct Intent {
+    ts: u64,
     participants: Vec<u32>,
     locks: Vec<Vec<u8>>,
     writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
@@ -291,6 +328,7 @@ struct Intent {
 impl Intent {
     fn encode(self) -> Vec<u8> {
         let mut b = Vec::new();
+        b.extend_from_slice(&self.ts.to_be_bytes());
         b.extend_from_slice(&(self.participants.len() as u32).to_be_bytes());
         for p in &self.participants {
             b.extend_from_slice(&p.to_be_bytes());
@@ -316,6 +354,7 @@ impl Intent {
 
     fn decode(b: &[u8]) -> Result<Intent> {
         let mut r = Reader(b);
+        let ts = r.u64()?;
         let n = r.u32()?;
         let participants = (0..n).map(|_| r.u32()).collect::<Result<_>>()?;
         let n = r.u32()?;
@@ -334,6 +373,7 @@ impl Intent {
         }
         let outcomes = decode_outcomes(&mut r)?;
         Ok(Intent {
+            ts,
             participants,
             locks,
             writes,

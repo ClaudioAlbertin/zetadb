@@ -157,12 +157,13 @@ impl Db {
         layout::range_span(layout::range_of(self.sys))
     }
 
-    /// Scan this range's keys in `view` after `after`, in order.
+    /// Scan this range's keys in `view` after `after`, in order, with each
+    /// version's commit timestamp.
     fn scan_span(
         &self,
         view: &ReadView,
         after: Option<&[u8]>,
-        f: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+        f: impl FnMut(&[u8], u64, &[u8]) -> Result<bool>,
     ) -> Result<()> {
         let (lo, hi) = self.span();
         // `after` may come from a peer: never below the range.
@@ -171,7 +172,7 @@ impl Db {
             _ => Bound::Included(lo.as_slice()),
         };
         let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-        view.scan(lo, hi, false, f)
+        view.scan_ts(lo, hi, false, f)
     }
 
     /// Pin the state as of the last applied index for a snapshot that
@@ -226,12 +227,12 @@ impl Db {
         let mut data = Vec::new();
         let mut last: Option<Vec<u8>> = None;
         let mut done = true;
-        self.scan_span(&view, after, |k, v| {
+        self.scan_span(&view, after, |k, ts, v| {
             if !data.is_empty() && data.len() >= max_bytes {
                 done = false;
                 return Ok(false);
             }
-            push_pair(&mut data, k, v);
+            push_pair(&mut data, k, ts, v);
             last = Some(k.to_vec());
             Ok(true)
         })?;
@@ -255,19 +256,16 @@ impl Db {
             ),
         ];
         overrides.sort();
-        // The snapshot's keys replace versions this replica committed, and
-        // come before the entries after the snapshot: this replica's last
-        // commit timestamp lies between (R-STOR-4).
-        let ts = self.commit_ts();
         SnapshotStage {
             index,
             // A shared engine keeps the other ranges' keys: the snapshot
             // replaces only this range's, deleting those it no longer has.
             sink: if self.shared {
-                self.store.range_sink(ts)
+                self.store.range_sink()
             } else {
-                self.store.run_sink(ts)
+                self.store.run_sink()
             },
+            ts: self.commit_ts(),
             old: self.shared.then(|| self.store.read()),
             begun: self.shared.then(|| self.write_mark()),
             overrides,
@@ -276,10 +274,23 @@ impl Db {
         }
     }
 
-    /// Add a snapshot entry to the stage's sink. With a shared engine, it
-    /// first deletes this range's old keys between the previous entry and
-    /// `key`, or up to the end of the range if `key` is `None`.
-    fn stage_put(&self, stage: &mut SnapshotStage, key: Option<&[u8]>, v: &[u8]) -> Result<()> {
+    /// Add a snapshot entry, committed at `ts`, to the stage's sink. With a
+    /// shared engine, it first deletes this range's old keys between the
+    /// previous entry and `key`, or up to the end of the range if `key` is
+    /// `None`.
+    ///
+    /// Every key keeps its commit timestamp (E-0125): a replica's history
+    /// is a prefix of the sender's, so it is at least that of any version
+    /// the replica holds, and below every later write, a resolve's at its
+    /// transaction's timestamp included. A deletion takes the timestamp of
+    /// the version it hides, which is below any later write too.
+    fn stage_put(
+        &self,
+        stage: &mut SnapshotStage,
+        key: Option<&[u8]>,
+        ts: u64,
+        v: &[u8],
+    ) -> Result<()> {
         if let Some(old) = &stage.old {
             let (lo, hi) = self.span();
             let from = stage.sink.last().map(<[u8]>::to_vec);
@@ -291,13 +302,13 @@ impl Db {
                 None => hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
             };
             let sink = &mut stage.sink;
-            old.scan(lo, hi, false, |ok, _| {
-                self.store.sink_delete(sink, ok)?;
+            old.scan_ts(lo, hi, false, |ok, ots, _| {
+                self.store.sink_delete(sink, ok, ots)?;
                 Ok(true)
             })?;
         }
         match key {
-            Some(k) => self.store.sink_put(&mut stage.sink, k, v),
+            Some(k) => self.store.sink_put(&mut stage.sink, k, ts, v),
             None => Ok(()),
         }
     }
@@ -317,7 +328,7 @@ impl Db {
         }
         let mut prev: Option<&[u8]> = stage.after();
         let (lo, hi) = self.span();
-        for_each_pair(data, |k, _| {
+        for_each_pair(data, |k, _, _| {
             if prev.is_some_and(|p| p >= k) {
                 return Err(Error::Corruption("snapshot entries out of order".into()));
             }
@@ -329,14 +340,19 @@ impl Db {
         })?;
         // Once checked, a write failure leaves the stage unusable: the
         // caller drops it and starts over.
-        for_each_pair(data, |k, v| {
+        // The overrides are this replica's own: at its last commit
+        // timestamp, or the sender's for the key if later, which is at
+        // least that of the version they replace and at most the next
+        // commit's.
+        let own = stage.ts;
+        for_each_pair(data, |k, ts, v| {
             while stage
                 .overrides
                 .first()
                 .is_some_and(|(ok, _)| ok.as_slice() < k)
             {
                 let (ok, ov) = stage.overrides.remove(0);
-                self.stage_put(stage, Some(&ok), &ov)?;
+                self.stage_put(stage, Some(&ok), own, &ov)?;
             }
             if stage
                 .overrides
@@ -344,16 +360,16 @@ impl Db {
                 .is_some_and(|(ok, _)| ok.as_slice() == k)
             {
                 let (ok, ov) = stage.overrides.remove(0);
-                self.stage_put(stage, Some(&ok), &ov)
+                self.stage_put(stage, Some(&ok), ts.max(own), &ov)
             } else {
-                self.stage_put(stage, Some(k), v)
+                self.stage_put(stage, Some(k), ts, v)
             }
         })?;
         if last {
             for (ok, ov) in std::mem::take(&mut stage.overrides) {
-                self.stage_put(stage, Some(&ok), &ov)?;
+                self.stage_put(stage, Some(&ok), own, &ov)?;
             }
-            self.stage_put(stage, None, &[])?;
+            self.stage_put(stage, None, 0, &[])?;
         }
         stage.bytes += data.len() as u64;
         stage.done = last;
@@ -437,8 +453,8 @@ impl Db {
         let view = self.store.read();
         let applied = view_applied(self.sys, &view)?;
         let mut out = vec![SNAPSHOT_FORMAT];
-        self.scan_span(&view, None, |k, v| {
-            push_pair(&mut out, k, v);
+        self.scan_span(&view, None, |k, ts, v| {
+            push_pair(&mut out, k, ts, v);
             Ok(true)
         })?;
         Ok((applied, out))
@@ -474,7 +490,8 @@ impl Db {
     }
 }
 
-const SNAPSHOT_FORMAT: u8 = 1;
+/// Format 2 gives each entry its commit timestamp (E-0125).
+const SNAPSHOT_FORMAT: u8 = 2;
 const SNAPSHOT: &str = "snapshot";
 
 /// Part of a snapshot ([`Db::snapshot_chunk`]): entries in key order,
@@ -501,6 +518,8 @@ pub struct SnapshotStage {
     /// Meta entries the installed state takes from the snapshot's own index
     /// and term, in key order, not yet written.
     overrides: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The range's last commit timestamp when the stage began.
+    ts: u64,
     bytes: u64,
     done: bool,
 }
@@ -528,17 +547,19 @@ impl SnapshotStage {
     }
 }
 
-fn push_pair(out: &mut Vec<u8>, k: &[u8], v: &[u8]) {
+fn push_pair(out: &mut Vec<u8>, k: &[u8], ts: u64, v: &[u8]) {
     out.extend_from_slice(&(k.len() as u32).to_le_bytes());
     out.extend_from_slice(k);
+    out.extend_from_slice(&ts.to_le_bytes());
     out.extend_from_slice(&(v.len() as u32).to_le_bytes());
     out.extend_from_slice(v);
 }
 
-/// Call `f` on each (key, value) of snapshot data, refusing malformed data.
+/// Call `f` on each (key, commit timestamp, value) of snapshot data,
+/// refusing malformed data.
 fn for_each_pair<'a>(
     mut data: &'a [u8],
-    mut f: impl FnMut(&'a [u8], &'a [u8]) -> Result<()>,
+    mut f: impl FnMut(&'a [u8], u64, &'a [u8]) -> Result<()>,
 ) -> Result<()> {
     fn bad() -> Error {
         Error::Corruption("malformed snapshot".into())
@@ -552,8 +573,10 @@ fn for_each_pair<'a>(
     }
     while !data.is_empty() {
         let k = take(&mut data)?;
+        let (ts, r) = data.split_first_chunk::<8>().ok_or_else(bad)?;
+        data = r;
         let v = take(&mut data)?;
-        f(k, v)?;
+        f(k, u64::from_le_bytes(*ts), v)?;
     }
     Ok(())
 }
@@ -681,10 +704,9 @@ impl Db {
         Ok(self.store.durable_tag())
     }
 
-    /// Note that the state now reflects log index `i`: freeze the memtable
-    /// once it is full. Infallible, so a write that succeeded is never
-    /// reported as failed.
-    /// After applying log entry `i`, committed at `ts`.
+    /// Note that the state now reflects log index `i`, committed at `ts`:
+    /// freeze the memtable once it is full. Infallible, so a write that
+    /// succeeded is never reported as failed.
     fn written(&self, i: u64, ts: u64) {
         // Keep the history reads at a timestamp need (R-STOR-4).
         self.store
@@ -943,7 +965,22 @@ impl Db {
             "one origin per op, or none"
         );
         let mut guard = self.lock_writer();
-        let ts = guard.next_ts();
+        // A batch of nothing only records an applied index (a new leader's
+        // empty entries, which replicas record when they like): it commits
+        // nothing, so it keeps the commit timestamp. A committing resolve
+        // writes its part at the transaction's commit timestamp, so the
+        // entry commits at or above it (R-TXN-10).
+        let first = if ops.is_empty() {
+            guard.commit_ts
+        } else {
+            guard.next_ts()
+        };
+        let ts = ops.iter().fold(first, |t, op| match op {
+            BatchOp::Cross(CrossOp::Resolve {
+                commit: true, ts, ..
+            }) => t.max(*ts),
+            _ => t,
+        });
         let cat = self.catalog();
         let mut version = guard.last_version;
         let mut clock = guard.sessions.clock;
@@ -986,8 +1023,15 @@ impl Db {
                     (BatchOp::Txn(_), Admission::Refuse(e)) => BatchResult::Txn(Err(e)),
                     (BatchOp::Cross(_), Admission::Refuse(e)) => BatchResult::Cross(Err(e)),
                     (BatchOp::Cross(op), Admission::Execute) => {
-                        let r =
-                            crate::cross::apply(w, self.sys, &cat, op, &mut version, &mut locks);
+                        let r = crate::cross::apply(
+                            w,
+                            self.sys,
+                            &cat,
+                            op,
+                            ts,
+                            &mut version,
+                            &mut locks,
+                        );
                         if let Err(e) = &r
                             && fatal(e)
                         {

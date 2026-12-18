@@ -4180,3 +4180,33 @@ their commit timestamps and reads at a timestamp. What was not obvious:
 - **Hot keys keep a version per commit for 30 s.** That is the cost of
   history; reads at the latest timestamp still stop at a key's first
   version. Measure it once benchmarking resumes.
+
+## E-0125 · 2026-12-18 · Discovery · Snapshots must carry real timestamps
+
+Cross-range commit timestamps (R-TXN-10) went in: an intent keeps its
+prepare's timestamp, the coordinator or a recovery commits at the
+highest of them, and the resolve writes the part at it in an entry
+committing at or above it. The ranges simulation then found two bugs.
+
+- **An install stamped at one timestamp lost committed writes.** E-0124
+  wrote every snapshot key at the receiving replica's last commit
+  timestamp. A replica that applied a prepare at 100 and other entries up
+  to 150, then installed a snapshot taken before the resolve, held the
+  part's key at 150; the resolve then wrote it at 101. Reads stayed right
+  while the newer write sat higher in the engine, but compaction orders a
+  key's versions by timestamp and kept the stale one: a transfer half
+  disappeared (seed 3). No single stamp works, since the resolve may come
+  in below anything the replica committed. Snapshots now carry each key's
+  real commit timestamp: a replica's history is a prefix of the sender's,
+  so the timestamp is at least that of any version the replica holds and
+  below every later write, resolves included. A key the install deletes
+  takes the timestamp of the version it hides. This reverses the install
+  rule of E-0124. Reads below an install still need the history floor of
+  R-STOR-4, which E-0124 wrongly described as in place: it comes with
+  reads at a timestamp, in phase 3.
+- **Recording empty entries moved the commit timestamp.** A range whose
+  last entries are a new leader's empty ones records them as applied, at
+  a moment each replica picks for itself. That record went through the
+  ordinary commit path and advanced the commit timestamp, so replicas
+  disagreed (seed 0). A batch with no operations now keeps the timestamp.
+  This was latent since commit timestamps went in.

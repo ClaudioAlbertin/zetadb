@@ -14,8 +14,9 @@ use bytes::{Bytes, BytesMut};
 
 /// A value, or `None` for a deletion (a tombstone).
 pub type Slot = Option<Vec<u8>>;
-/// One entry as sources yield it: a key and its value or tombstone.
-pub type Entry = (Vec<u8>, Slot);
+/// One entry as sources yield it: a key, its version's commit timestamp,
+/// and its value or tombstone.
+pub type Entry = (Vec<u8>, u64, Slot);
 
 /// Rough memory per entry in the map besides its key and value: the key's
 /// handle and inline head (48 bytes), one inline version (48) and the
@@ -238,7 +239,8 @@ impl Memtable {
     }
 
     /// Add one commit's writes, all at sequence number `seq` and commit
-    /// timestamp `ts`. They are slices of `chunk`, kept as they are, and
+    /// timestamp `ts`, but for the keys `ts_of` gives a timestamp of their
+    /// own (no higher). They are slices of `chunk`, kept as they are, and
     /// the memory the chunk has taken since it was last applied counts
     /// towards this memtable.
     pub fn apply(
@@ -246,15 +248,23 @@ impl Memtable {
         seq: u64,
         ts: u64,
         writes: BTreeMap<Bytes, Option<Bytes>>,
+        ts_of: &BTreeMap<Bytes, u64>,
         chunk: &mut Chunk,
     ) {
         let added = std::mem::take(&mut chunk.used) + writes.len() * OVERHEAD;
         let mut inner = self.inner.write().expect("memtable lock poisoned");
         for (k, v) in writes {
+            let t = match ts_of.get(&k) {
+                Some(t) => {
+                    assert!(*t <= ts, "a write's timestamp is at most its commit's");
+                    *t
+                }
+                None => ts,
+            };
             match inner.map.entry(Key::new(k)) {
-                MapEntry::Occupied(e) => e.into_mut().push((seq, ts, v)),
+                MapEntry::Occupied(e) => e.into_mut().push((seq, t, v)),
                 MapEntry::Vacant(e) => {
-                    e.insert(Versions::One((seq, ts, v)));
+                    e.insert(Versions::One((seq, t, v)));
                 }
             }
         }
@@ -304,7 +314,9 @@ impl Memtable {
             lo.as_ref().map(|p| p as &dyn View),
             hi.as_ref().map(|p| p as &dyn View),
         ));
-        let pick = |(k, vs): (&Key, &Versions)| visible(vs, seq, ts).map(|v| (k.bytes.to_vec(), v));
+        let pick = |(k, vs): (&Key, &Versions)| {
+            visible(vs, seq, ts).map(|(t, v)| (k.bytes.to_vec(), t, v))
+        };
         if reverse {
             range.rev().filter_map(pick).take(max).collect()
         } else {
@@ -346,13 +358,13 @@ pub fn is_empty(lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> bool {
     }
 }
 
-fn visible(versions: &Versions, seq: u64, ts: u64) -> Option<Slot> {
+fn visible(versions: &Versions, seq: u64, ts: u64) -> Option<(u64, Slot)> {
     versions
         .as_slice()
         .iter()
         .rev()
         .find(|(s, t, _)| *s <= seq && *t <= ts)
-        .map(|(_, _, v)| v.as_deref().map(<[u8]>::to_vec))
+        .map(|(_, t, v)| (*t, v.as_deref().map(<[u8]>::to_vec)))
 }
 
 #[cfg(test)]
@@ -403,7 +415,7 @@ mod tests {
                 .iter()
                 .map(|k| (Bytes::from(k.clone()), Some(Bytes::from(k.clone()))))
                 .collect();
-            m.apply(1, 0, writes, &mut chunk);
+            m.apply(1, 0, writes, &BTreeMap::new(), &mut chunk);
             let mut want = ks.clone();
             want.sort();
             want.dedup();
@@ -436,7 +448,7 @@ mod tests {
                 );
                 let expect: Vec<&Vec<u8>> = want.iter().filter(|k| *k >= lo && *k < hi).collect();
                 assert_eq!(
-                    r.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                    r.iter().map(|(k, _, _)| k).collect::<Vec<_>>(),
                     expect,
                     "seed {seed}: range"
                 );
@@ -452,7 +464,7 @@ mod tests {
                     want.iter().filter(|k| *k > lo && *k <= hi).collect();
                 expect.reverse();
                 assert_eq!(
-                    r.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                    r.iter().map(|(k, _, _)| k).collect::<Vec<_>>(),
                     expect,
                     "seed {seed}: reverse range"
                 );
