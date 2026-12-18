@@ -48,7 +48,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use zeta_core::lsm::Lsm;
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{BatchOp, Db, DbOptions, Error, IndexDef, Origin, ScanRequest, Txn, WriteOp};
+use zeta_core::{BatchOp, Db, DbOptions, Error, IndexDef, ScanRequest};
 use zeta_proto::{
     self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_HELLO, MSG_PEER,
     MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, ipb, pb,
@@ -56,7 +56,7 @@ use zeta_proto::{
 pub use zeta_replica::Tuning;
 use zeta_replica::raft::prelude::Message as RaftMessage;
 use zeta_replica::store::Store;
-use zeta_replica::{Proposal, ReplicaConfig, Reply, Token};
+use zeta_replica::{Prepared, Proposal, ReplicaConfig, Reply, Token};
 
 /// Largest frame between nodes. An append carries up to `max_msg_bytes`
 /// (4 MiB) of entries plus at least one entry, itself at most one batch
@@ -206,19 +206,11 @@ impl Default for Config {
 enum Input {
     Raft(u32, RaftMessage),
     Peer(u32, ipb::PeerMessage),
+    /// A write or a transaction, encoded for the log already by the task
+    /// that received it.
     Write {
         range: u32,
-        op: WriteOp,
-        origin: Option<Origin>,
-        bytes: usize,
-        deadline: Instant,
-        reply: oneshot::Sender<Result<Reply, Error>>,
-    },
-    /// A transaction, proposed in its own log entry (R-TXN-3).
-    Txn {
-        range: u32,
-        txn: Txn,
-        origin: Option<Origin>,
+        op: Prepared,
         bytes: usize,
         deadline: Instant,
         reply: oneshot::Sender<Result<Reply, Error>>,
@@ -245,7 +237,7 @@ impl Input {
     /// What a client request was charged on admission; None for the rest.
     fn admitted_bytes(&self) -> Option<usize> {
         match self {
-            Input::Write { bytes, .. } | Input::Txn { bytes, .. } => Some(*bytes),
+            Input::Write { bytes, .. } => Some(*bytes),
             Input::CreateKeyspace(..)
             | Input::CreateIndex(..)
             | Input::RegisterSession(..)
@@ -503,7 +495,7 @@ struct Driver {
 }
 
 /// Writes proposed together in one log entry.
-type Batch = Vec<(Token, Option<Origin>, BatchOp)>;
+type Batch = Vec<(Token, Prepared)>;
 
 enum Waiter {
     Write(oneshot::Sender<Result<Reply, Error>>),
@@ -649,7 +641,6 @@ impl Driver {
             Input::Write {
                 range,
                 op,
-                origin,
                 bytes,
                 deadline,
                 reply,
@@ -658,21 +649,7 @@ impl Driver {
                     let _ = reply.send(Err(Error::DeadlineExceeded));
                     return None;
                 }
-                self.batch(range, origin, BatchOp::Write(op), bytes, reply);
-            }
-            Input::Txn {
-                range,
-                txn,
-                origin,
-                bytes,
-                deadline,
-                reply,
-            } => {
-                if deadline <= Instant::now() {
-                    let _ = reply.send(Err(Error::DeadlineExceeded));
-                    return None;
-                }
-                self.batch(range, origin, BatchOp::Txn(txn), bytes, reply);
+                self.batch(range, op, bytes, reply);
             }
             Input::CreateKeyspace(range, name, idx, reply) => {
                 let t = self.token(Waiter::Write(reply));
@@ -751,8 +728,7 @@ impl Driver {
     fn batch(
         &mut self,
         range: u32,
-        origin: Option<Origin>,
-        op: BatchOp,
+        op: Prepared,
         bytes: usize,
         reply: oneshot::Sender<Result<Reply, Error>>,
     ) {
@@ -762,7 +738,7 @@ impl Driver {
         }
         let t = self.token(Waiter::Write(reply));
         let (batch, batch_bytes) = &mut self.batches[range as usize];
-        batch.push((t, origin, op));
+        batch.push((t, op));
         *batch_bytes += bytes;
     }
 
@@ -1394,12 +1370,13 @@ async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Err
             zeta_core::model::check_txn(&txn)?;
             let held = Reserved::new(&ctx.admission, bytes)?;
             pace(ctx, range, bytes, deadline).await?;
+            // Encoded here, on this task, not on the replica thread.
+            let op = Prepared::new(BatchOp::Txn(txn), origin);
             submit_reserved(
                 ctx,
-                Input::Txn {
+                Input::Write {
                     range,
-                    txn,
-                    origin,
+                    op,
                     bytes,
                     deadline,
                     reply: tx,
@@ -1414,12 +1391,12 @@ async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Err
             let op = wire::write_op_from_pb(write)?;
             let held = Reserved::new(&ctx.admission, bytes)?;
             pace(ctx, range, bytes, deadline).await?;
+            let op = Prepared::new(BatchOp::Write(op), origin);
             submit_reserved(
                 ctx,
                 Input::Write {
                     range,
                     op,
-                    origin,
                     bytes,
                     deadline,
                     reply: tx,

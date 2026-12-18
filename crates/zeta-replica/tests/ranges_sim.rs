@@ -435,14 +435,16 @@ impl Sim {
             match input {
                 RegOp::Put(v) => x.propose(Proposal::Write(vec![(
                     t,
-                    None,
-                    BatchOp::Write(WriteOp::Put {
-                        keyspace: KS.into(),
-                        pk: tuple![key],
-                        value: v.to_be_bytes().to_vec(),
-                        keys: None,
-                        cond: None,
-                    }),
+                    Prepared::new(
+                        BatchOp::Write(WriteOp::Put {
+                            keyspace: KS.into(),
+                            pk: tuple![key],
+                            value: v.to_be_bytes().to_vec(),
+                            keys: None,
+                            cond: None,
+                        }),
+                        None,
+                    ),
                 )])),
                 RegOp::Get => x.read(t),
             }

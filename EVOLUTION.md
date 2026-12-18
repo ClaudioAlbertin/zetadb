@@ -3118,3 +3118,35 @@ kind of file stays on its disk.
 shown here; on a real second volume it should bring W2's fsyncs back to
 W7's. To check on hardware with two volumes (T-005).
 
+
+## E-0095 · 2026-12-18 · Discovery · The replica thread is the ceiling with requests in flight
+
+**Context.** With 16 requests in flight per client (64 clients, one
+node, 2 CPUs), W7 levelled off at about 44k transfers/s and W2 at about
+68k inserts/s, with both CPUs far from busy. The question was whether
+the server could use more CPUs without more connections.
+
+**Measured.** Per-thread CPU time during the run: the replica thread at
+87-91% of a core, on 2 CPUs and on 4 alike; the tokio workers together
+at 31-35%; the log writer and the storage threads under 10%. A
+`perf` profile of the replica thread (cpu-clock, DWARF call graphs; the
+VM has no cycle counter) splits it: applying entries 71% (engine point
+reads 23%, memtable inserts 8%, decoding our own entries 9%, reply
+encoding 5%), encoding proposals 23%, and allocation and freeing about
+a quarter of everything, spread across both. One thread does all of a
+node's proposing and applying, so more CPUs cannot help it.
+
+**Change.** Each write or transaction is encoded for the log on the
+tokio task that received it (`Prepared`). The replica thread joins the
+encodings into the entry by writing the two length-delimited field
+headers itself, so the entry is byte for byte what prost would have
+written: the log format does not change. The leader keeps the ops it
+proposed with the pending proposal and applies them as they are; only
+followers, and a leader replaying its log, decode. Debug builds decode
+the leader's entry anyway and assert it equals the ops applied, which
+the simulator checks on every write (a mutation that dropped the origin
+from the encoding failed the first seed).
+
+**Result.** W7 at 64 clients x16: 44.2k to 55.7k ops/s, p50 23 to 19
+ms (two alternating runs each). W2 x16 unchanged at about 69k, where
+the engine's insert path, not encoding, dominates.

@@ -114,11 +114,40 @@ pub enum Proposal {
     /// Writes and transactions, in one log entry, each with its place in a
     /// client session if sent in one (R-API-6). Each succeeds or fails on
     /// its own; a transaction is all or nothing (R-TXN-1, R-TXN-3).
-    Write(Vec<(Token, Option<Origin>, BatchOp)>),
+    Write(Vec<(Token, Prepared)>),
     CreateKeyspace(Token, String, Vec<IndexDef>),
     CreateIndex(Token, String, IndexDef),
     /// Register a client session (R-API-6); answered with `Reply::Ok`.
     RegisterSession(Token, u128),
+}
+
+/// A write or a transaction made ready for a log entry, with its place in
+/// a client session if sent in one: already encoded as the entry holds it,
+/// on whatever thread prepared it, so that the replica thread only joins
+/// encodings (E-0095).
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    pub origin: Option<Origin>,
+    pub op: BatchOp,
+    encoded: Vec<u8>,
+}
+
+impl Prepared {
+    pub fn new(op: BatchOp, origin: Option<Origin>) -> Prepared {
+        let encoded = wire::batch_op_to_pb(&op, origin).encode_to_vec();
+        Prepared {
+            origin,
+            op,
+            encoded,
+        }
+    }
+}
+
+/// The ops of a proposed batch, kept until its entry is applied: the
+/// leader applies them as they are instead of decoding its own entry.
+struct Batch {
+    ops: Vec<BatchOp>,
+    origins: Vec<Option<Origin>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +222,7 @@ enum Waiting {
 struct Pending {
     term: u64,
     waiting: Waiting,
+    batch: Option<Batch>,
 }
 
 pub struct Replica {
@@ -928,14 +958,14 @@ impl Replica {
     pub fn propose(&mut self, p: Proposal) {
         let (cmd, waiting) = match p {
             Proposal::Write(ops) => {
-                let batch = ipb::WriteBatch {
-                    ops: ops
-                        .iter()
-                        .map(|(_, o, op)| wire::batch_op_to_pb(op, *o))
-                        .collect(),
-                };
-                let tokens = ops.into_iter().map(|(t, _, _)| t).collect();
-                (ipb::command::Cmd::Write(batch), Waiting::Write(tokens))
+                if !self.is_leader() {
+                    let tokens = ops.into_iter().map(|(t, _)| t).collect();
+                    self.fail(Waiting::Write(tokens), not_leader());
+                    return;
+                }
+                let (data, tokens, batch) = join_batch(ops);
+                self.propose_data(data, Waiting::Write(tokens), Some(batch));
+                return;
             }
             Proposal::CreateKeyspace(t, name, idx) => (
                 ipb::command::Cmd::CreateKeyspace(wire::pb::CreateKeyspaceRequest {
@@ -970,11 +1000,20 @@ impl Replica {
             origin: None,
         }
         .encode_to_vec();
+        self.propose_data(data, waiting, None);
+    }
+
+    fn propose_data(&mut self, data: Vec<u8>, waiting: Waiting, batch: Option<Batch>) {
         match self.node.propose(vec![], data) {
             Ok(()) => {
                 let index = self.node.raft.raft_log.last_index();
                 let term = self.node.raft.term;
-                if let Some(old) = self.pending.insert(index, Pending { term, waiting }) {
+                let p = Pending {
+                    term,
+                    waiting,
+                    batch,
+                };
+                if let Some(old) = self.pending.insert(index, p) {
                     // Our own new entry replaced an older, uncommitted one at
                     // this index: that proposal is lost for good.
                     assert!(old.term < term, "one proposal per index and term");
@@ -1242,7 +1281,29 @@ impl Replica {
             if index > persisted {
                 self.applied_ahead += 1;
             }
-            let results = if e.get_entry_type() == EntryType::EntryNormal && !e.data.is_empty() {
+            // Our own batch is applied from the ops we proposed, as they
+            // are: the entry holds exactly their encoding.
+            let ours = match self.pending.get_mut(&index) {
+                Some(p) if p.term == e.term => p.batch.take(),
+                _ => None,
+            };
+            let results = if let Some(b) = ours {
+                #[cfg(debug_assertions)]
+                {
+                    let decoded = decode_batch(index, &e.data)?;
+                    assert!(
+                        decoded
+                            .as_ref()
+                            .is_some_and(|d| d.ops == b.ops && d.origins == b.origins),
+                        "the entry at {index} does not decode to the ops proposed"
+                    );
+                }
+                let results = self
+                    .db
+                    .apply_batch_from_at(&b.ops, &b.origins, Some(index))
+                    .map_err(io_err)?;
+                Some(Applied::Write(results))
+            } else if e.get_entry_type() == EntryType::EntryNormal && !e.data.is_empty() {
                 Some(self.apply_command(index, &e.data)?)
             } else {
                 None
@@ -1375,19 +1436,10 @@ impl Replica {
         let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
         Ok(match cmd.cmd {
             Some(ipb::command::Cmd::Write(b)) => {
-                let (mut ops, mut origins) = (Vec::new(), Vec::new());
-                for op in b.ops {
-                    let origin = wire::origin_from_pb(op.origin.clone())
-                        .map_err(|e| bad(format!("bad origin at {index}: {e}")))?;
-                    origins.push(origin);
-                    ops.push(
-                        wire::batch_op_from_pb(op)
-                            .map_err(|e| bad(format!("bad op at {index}: {e}")))?,
-                    );
-                }
+                let b = batch_from_pb(index, b)?;
                 let results = self
                     .db
-                    .apply_batch_from_at(&ops, &origins, at)
+                    .apply_batch_from_at(&b.ops, &b.origins, at)
                     .map_err(io_err)?;
                 Applied::Write(results)
             }
@@ -1561,6 +1613,66 @@ struct Unpersisted {
 enum Applied {
     Write(Vec<BatchResult>),
     Admin(Result<(), Error>),
+}
+
+/// The entry for a batch: a `Command` holding a `WriteBatch` of the ops'
+/// encodings, written as prost would write it (field 1, length-delimited,
+/// at both levels), so the log format is unchanged.
+fn join_batch(ops: Vec<(Token, Prepared)>) -> (Vec<u8>, Vec<Token>, Batch) {
+    use prost::encoding::{encode_varint, encoded_len_varint};
+    const FIELD_1_LEN: u8 = (1 << 3) | 2;
+    let field = |n: usize| 1 + encoded_len_varint(n as u64) + n;
+    let len: usize = ops.iter().map(|(_, p)| field(p.encoded.len())).sum();
+    let mut data = Vec::with_capacity(field(len));
+    data.push(FIELD_1_LEN); // Command.write
+    encode_varint(len as u64, &mut data);
+    let mut tokens = Vec::with_capacity(ops.len());
+    let mut batch = Batch {
+        ops: Vec::with_capacity(ops.len()),
+        origins: Vec::with_capacity(ops.len()),
+    };
+    for (t, p) in ops {
+        data.push(FIELD_1_LEN); // WriteBatch.ops
+        encode_varint(p.encoded.len() as u64, &mut data);
+        data.extend_from_slice(&p.encoded);
+        tokens.push(t);
+        batch.ops.push(p.op);
+        batch.origins.push(p.origin);
+    }
+    debug_assert_eq!(data.len(), field(len));
+    (data, tokens, batch)
+}
+
+fn batch_from_pb(index: u64, b: ipb::WriteBatch) -> io::Result<Batch> {
+    let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
+    let mut batch = Batch {
+        ops: Vec::with_capacity(b.ops.len()),
+        origins: Vec::with_capacity(b.ops.len()),
+    };
+    for op in b.ops {
+        let origin = wire::origin_from_pb(op.origin.clone())
+            .map_err(|e| bad(format!("bad origin at {index}: {e}")))?;
+        batch.origins.push(origin);
+        batch
+            .ops
+            .push(wire::batch_op_from_pb(op).map_err(|e| bad(format!("bad op at {index}: {e}")))?);
+    }
+    Ok(batch)
+}
+
+/// The batch an entry holds, if it holds one.
+#[cfg(debug_assertions)]
+fn decode_batch(index: u64, data: &[u8]) -> io::Result<Option<Batch>> {
+    let cmd = ipb::Command::decode(data).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("undecodable command at {index}: {e}"),
+        )
+    })?;
+    match cmd.cmd {
+        Some(ipb::command::Cmd::Write(b)) => Ok(Some(batch_from_pb(index, b)?)),
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]

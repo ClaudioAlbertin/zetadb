@@ -7,6 +7,6 @@ pub mod log;
 pub mod replica;
 pub mod store;
 
-pub use replica::{Output, Proposal, Replica, ReplicaConfig, Reply, Token, Tuning};
+pub use replica::{Output, Prepared, Proposal, Replica, ReplicaConfig, Reply, Token, Tuning};
 
 pub use raft;

@@ -238,7 +238,7 @@ struct Node {
     restart_at: u64,
     /// Client writes and transactions waiting to be proposed as one
     /// entry, in arrival order.
-    batch: Vec<(Token, Option<Origin>, BatchOp)>,
+    batch: Vec<(Token, Prepared)>,
     /// While stalled (its thread blocked, say on a slow fsync): until when.
     /// A stalled node gets no ticks, messages or requests; they wait.
     stalled_until: u64,
@@ -651,7 +651,7 @@ impl Sim {
                 && !n.batch.is_empty()
                 && !stalled
             {
-                let tokens: Vec<Token> = n.batch.iter().map(|(t, _, _)| *t).collect();
+                let tokens: Vec<Token> = n.batch.iter().map(|(t, _)| *t).collect();
                 let before = r.last_entry();
                 r.propose(Proposal::Write(std::mem::take(&mut n.batch)));
                 // A refused proposal appends nothing: then the last
@@ -1283,11 +1283,13 @@ impl Sim {
             match req {
                 Req::Write(op) => {
                     self.tokens.insert(token, (c, n.batch.len()));
-                    n.batch.push((token, origin, BatchOp::Write(op)));
+                    n.batch
+                        .push((token, Prepared::new(BatchOp::Write(op), origin)));
                 }
                 Req::Txn(txn) => {
                     self.tokens.insert(token, (c, n.batch.len()));
-                    n.batch.push((token, origin, BatchOp::Txn(txn)));
+                    n.batch
+                        .push((token, Prepared::new(BatchOp::Txn(txn), origin)));
                 }
                 Req::Read(_) => {
                     self.tokens.insert(token, (c, 0));
@@ -1766,14 +1768,16 @@ fn isolated_leader_never_serves_stale_reads() {
                 } else if sim.now.is_multiple_of(5) {
                     r.propose(Proposal::Write(vec![(
                         u64::MAX,
-                        None,
-                        BatchOp::Write(WriteOp::Put {
-                            keyspace: KS.into(),
-                            pk: pk.clone(),
-                            value: vec![1],
-                            keys: None,
-                            cond: None,
-                        }),
+                        Prepared::new(
+                            BatchOp::Write(WriteOp::Put {
+                                keyspace: KS.into(),
+                                pk: pk.clone(),
+                                value: vec![1],
+                                keys: None,
+                                cond: None,
+                            }),
+                            None,
+                        ),
                     )]));
                     sim.ready(new);
                 }

@@ -132,6 +132,10 @@ remove stale index entries without the client listing them (R-DATA-3).
    a transaction is all or nothing, undone to a savepoint in the one storage
    commit that applies the entry (E-0092). Expired requests are dropped
    before proposing (R-API-3).
+   Each op is encoded for the log on the tokio task that received it
+   (`Prepared`), so the replica thread only joins encodings into the
+   entry, and the leader applies its own entries from the ops it
+   proposed, without decoding them (E-0095).
 2. Commands are **logical**: the operations themselves, not their effects.
    Every replica applies them deterministically, in log order, and computes
    the same results (versions, condition failures).
