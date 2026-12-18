@@ -198,9 +198,7 @@ How to use it:
 - T-060 · 2026-12-18 · Cross-range transactions, still to do: forget
   markers of decided transactions after a while (`CrossOp::Forget` exists,
   nothing proposes it yet, so markers grow without bound); bound the
-  background resolves a node runs at once; a Raft-level simulation with
-  cross-range transfers (extend `zeta-replica/tests/ranges_sim.rs`, using
-  `coord`); multi-range strong reads (R-TXN-9); accept cross-range steps
+  background resolves a node runs at once; multi-range strong reads (R-TXN-9); accept cross-range steps
   (`CrossRequest`) only from peers, as today any client can send one; a
   part whose prepare fails with an error (not a failed condition, e.g. a
   missing keyspace) ends as `Conflict` after retries until the deadline,

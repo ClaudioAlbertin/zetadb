@@ -202,7 +202,10 @@ Still to do:
   transactions, with coordinator crashes injected. Today: a model-based
   test of coordinators and recoveries over a faulty network (one range
   per participant, no Raft), and a three-node e2e test that crashes the
-  busiest node during transfers. A simulation over Raft is still to do.
+  busiest node during transfers, and the ranges simulation over Raft
+  running transfers with coordinators that crash (E-0121). A full
+  strict-serializability checker, beyond balances and outcomes, is still
+  to do.
 - **Simpler alternative.** Compare against one Raft group for the whole
   keyspace, to show the ranges pay for themselves (T-058).
 - **Benchmarks.** W6, and how throughput scales with node count.
