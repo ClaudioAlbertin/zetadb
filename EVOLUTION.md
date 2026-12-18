@@ -3539,3 +3539,59 @@ replica thread is not where it waits, so moving `make_room` off it
 volume shares one btrfs. The comparison with Postgres runs on the same
 file system, so its numbers carry the same stalls. Worth repeating on
 ext4 or XFS on NVMe before acting on the tail (T-046).
+
+## E-0106 · 2026-12-18 · Decision · The server allocates with jemalloc
+
+**Context.** With one range on 6 CPUs, W7 at 32 requests in flight ran at
+83k operations a second while the node used 1.7 of its cores: the replica
+thread was busy 66% of the time, the network threads 77% between six, the
+log's fsyncs 35-45%. Yet replica passes took 87% of the wall clock, often
+20-39 ms each. The thread was blocked a third of the time.
+
+**Finding.** Recording the replica thread's context switches showed 72%
+of them were waits on glibc's malloc arena lock (`__lll_lock_wait_private`),
+15% idle waits for input. Requests are allocated on tokio's threads and
+freed on the replica thread (dropping a proposal's operations, joining a
+batch); glibc returns a chunk to the arena that allocated it, under that
+arena's lock, so the replica thread queues behind the network threads'
+own allocations. Replies encoded on the replica thread contend the same
+way in reverse. A branch-free binary search in blocks, tried first for
+the CPU profile's hottest function, changed nothing (82.8k against 82.1k):
+the thread was not short of CPU, it was waiting.
+
+**Measured** (one node, 5 interleaved rounds each; glibc / mimalloc /
+jemalloc):
+
+| | glibc | mimalloc | jemalloc |
+|---|---|---|---|
+| W7, 6 CPUs, 32 in flight | 83.2k | 111.9k | 112.1k |
+| W7 p50 | 23.5 ms | 17.4 ms | 17.4 ms |
+| W2, 6 CPUs, 16 in flight | 89.3k | 99.5k | 100.1k |
+| W1, 6 CPUs, 16 in flight | 355.8k | 365.6k | 370.5k |
+| Peak RSS, W1 | 389 MB | 398 MB | 429 MB |
+| Peak RSS, W2 | 360 MB | 386 MB | 352 MB |
+
+On 2-CPU nodes (the comparison with Postgres), W7 at 16 in flight went
+from 68.0k to 87.5k (mimalloc 89.3k), p50 from 14.7 to 10.7 ms. Peak RSS
+rose from about 590 to 870 MB and p99.9 from about 60 to 300 ms with
+either allocator. Both follow from the extra load, not the allocator:
+the block cache (1 GiB, not yet full in a short run) keeps more of what
+a faster run writes, and with sync timers on, a jemalloc run's p99.9
+(178 ms) and maximum (319 ms) matched a 300 ms log fsync and a 171 ms
+engine sync, the file-system stalls of E-0105, while replica passes
+stayed under 33 ms. The log's fsync chain is then 84% busy: on 2 CPUs
+it is the next ceiling.
+
+**Decision.** The server binary sets jemalloc (`tikv-jemallocator`, the
+crate TiKV maintains and ships with) as its global allocator. Only the
+binary: the libraries, tests and simulator keep the system allocator,
+and nothing in the core crates changes. jemalloc and mimalloc were even
+on writes; jemalloc read slightly faster, and has years of use under a
+Raft database with this allocation pattern. A new dependency is
+human-gated: approved under the night's blanket approval, to be
+revisited (mimalloc is the alternative, at equal speed and lower peak
+memory on reads).
+
+**Not done.** R-EXEC-2 (no allocation on hot paths) is the real remedy;
+moving requests between threads without freeing them on the other side
+would remove the contention under any allocator.

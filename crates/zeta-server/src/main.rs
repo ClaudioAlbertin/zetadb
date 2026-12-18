@@ -8,6 +8,12 @@
 
 use zeta_server::{Config, Server};
 
+/// jemalloc rather than the system allocator: requests are allocated on
+/// the network threads and freed on the replica threads, and glibc then
+/// serializes those frees on the allocating thread's arena lock (E-0106).
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() {
     let mut cfg = Config {
         listen: "0.0.0.0:7400".parse().expect("valid address"),
