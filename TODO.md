@@ -70,18 +70,34 @@ How to use it:
   Needs an injected applier (inline in the simulator), and care with
   the applied index, checkpoints, snapshot installs and reads that wait
   for an applied index. Replication logic: needs approval.
-- T-040 · 2026-12-18 · Replica threads per group of ranges, so that
-  independent ranges apply in parallel. Shared resources they would
-  contend on: the memtable (one B-tree behind one lock, taken
-  exclusively by every commit), checkpoints (a freeze records every
-  range's applied index, so it needs a barrier across threads), the
-  engine's commit sequence and write pacing (one debt), the log's append
-  lock (cheap; one fsync serves every range, which helps), and the input
-  queue (one per thread, routed by range). Helps only loads that span
-  ranges: a transaction stays within one range, so W7 cannot spread.
-  Tried as an experiment (E-0096, branch `exp/range-threads`): no gain
-  on 2 CPUs (CPU-bound), +22% with 4 threads on 4 CPUs for W2 over 6
-  ranges. Needs `Lsm::write` to build writes outside its lock.
+- T-040 · 2026-12-18 · Scale a node with its cores, from 2 to 64
+  (R-PERF-4, E-0098), sharing as little as possible between threads.
+  Today one replica thread does all proposing and applying, so a node
+  uses about 1.6 cores whatever it has. Approaches, not exclusive:
+  - Replica threads per group of ranges: tried (E-0096, branch
+    `exp/range-threads`): no gain on 2 CPUs, +22% with 4 threads on 4
+    CPUs for W2 over 6 ranges. Needs `Lsm::write` to build writes
+    outside its lock. Helps only loads spread over ranges.
+  - Thread-per-core with nothing shared (R-EXEC-1): each core owns its
+    ranges, memtable and perhaps its own log, and cores exchange
+    messages. Removes the shared memtable, engine lock and pacer, at the
+    cost of one fsync stream per core (fine on NVMe, which has many
+    queues) and more complex cross-core transactions.
+  - A pipeline across threads: proposing, applying (T-039), replies and
+    encoding each on their own. Bounded by the slowest stage, so it
+    scales to a few cores, not 64.
+  - Parallel execution within a range: apply the non-conflicting ops of
+    an entry in parallel, with results that stay deterministic (as Calvin
+    and Aria do), which would let one ledger range use many cores.
+  - Splitting ranges by key (M4), so that a hot keyspace spreads over
+    ranges and so over cores.
+  Shared resources to remove as core counts grow: the memtable (one
+  B-tree behind one lock, taken by every commit), the engine's write lock
+  and commit sequence, checkpoints (a freeze records every range's
+  applied index), the pacer and its one debt, the log's append lock and
+  single fsync stream, the block cache's shards, the allocator. Measure
+  at 2, 4 and 8 cores on this host (10 cores) before choosing; keep the
+  range-threads design as the default candidate, open to the others.
 - T-036 · 2026-12-17 · Benchmark at more than one concurrency, and long
   enough for Postgres to checkpoint (E-0091). At 64 clients both systems
   are latency-bound, so the table compares commit latency, not capacity;

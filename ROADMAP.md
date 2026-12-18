@@ -236,7 +236,9 @@ Still to do:
 - **Storage.** Decide the storage engine (Q-5) from what earlier stages
   measured.
 - **Execution model.** Thread-per-core execution and io_uring, and a
-  zero-allocation hot path (R-EXEC-*).
+  zero-allocation hot path (R-EXEC-*). A node scales with its cores, from
+  2 to 64 (R-PERF-4): benchmark at several core counts, and remove the
+  shared resources each count exposes (T-040).
 - **Gates.** Latency gates and the accelerated soak (R-PERF-3).
 - **Product.** Security (Q-8), and clients in other languages (Q-15).
 

@@ -535,6 +535,16 @@ keeps the guarantee of R-CONS-1.
   Postgres typically fails this as autovacuum, bloat and checkpoints set in.
   It is in the **extended** tier and runs only on explicit request (§10.1). A
   24 h soak is the eventual target, once the infrastructure exists.
+- **R-PERF-4** [PROPOSED] **Scale up with cores.** A node uses the cores it
+  is given. On a load spread over its ranges, a node's throughput grows
+  roughly linearly from 2 to 64 cores *(tbd: the slope and the reference
+  workloads)*, and more cores never lower throughput or raise p99. Threads
+  share as little as possible on the request path: no lock, queue or
+  structure that every write passes through, unless a benchmark shows it
+  costs nothing at the core counts measured. How is open: thread-per-core
+  with nothing shared (R-EXEC-1), replica threads per group of ranges, a
+  pipeline split across threads, or parallel execution within a range
+  (E-0098, T-040).
 
 Standard workloads (1 KiB values unless stated otherwise):
 

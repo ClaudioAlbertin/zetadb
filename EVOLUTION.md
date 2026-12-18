@@ -3229,3 +3229,22 @@ from durable to applied, and the input-queue wait). Cheaper lookups
 alone will not raise it. What would: fewer memory accesses per write
 (fewer runs per lookup, records that stay hot in the memtable), applying
 off the proposing thread (T-039), and the log on its own volume (T-005).
+
+## E-0098 · 2026-12-18 · Decision · A node must scale with its cores
+
+**Context.** The architecture scales out with nodes (R-PERF-2), but a
+node today runs one replica thread that proposes and applies for every
+range, so it uses about 1.6 cores however many it has. The owner set
+the goal that a node take good advantage of 4, 8 and up to 64 cores,
+with as little shared between its threads as possible.
+
+**Decision.** A new requirement, R-PERF-4, proposed: a node's throughput
+on a load spread over its ranges grows roughly linearly from 2 to 64
+cores, more cores never make it worse, and the request path has no lock,
+queue or structure every write passes through unless a benchmark shows
+it free at the core counts measured. The slope and reference workloads
+are to be set. The approach stays open: replica threads per group of
+ranges (tried in E-0096) is the default candidate, alongside
+thread-per-core with nothing shared (R-EXEC-1), a pipeline across
+threads, parallel execution within a range, and splitting ranges by key
+(T-040).
