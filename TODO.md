@@ -21,16 +21,6 @@ How to use it:
   build the meta range (M3 of `research/proposal-multi-raft.md`): the
   partition map held in a Raft group of its own, the step before
   automatic splits. The owner set this order.
-- T-062 · 2026-12-18 · The history horizon is 30 s behind each commit
-  (E-0124), a proxy for what actually needs history: reads in progress at
-  a timestamp (scan cursors, bounded staleness, cross-range reads at the
-  resolved timestamp) and CDC bootstrap. The owner questioned keeping
-  history by time. The alternative is to keep history only while
-  snapshots are in use, so that unused history costs nothing; but
-  stateless cursors that move to another replica could then expire
-  early. Awaiting the owner's decision; the engine is neutral (only
-  `Db::written` sets the horizon).
-
 - T-035 · 2026-12-17 · Cut the hand-offs around a commit. Measured
   (E-0093): about 0.27 ms of 2.5 ms, most of it the wake-up of the request
   task from the replica thread; replies no longer wait for the whole
@@ -266,6 +256,35 @@ How to use it:
   3-node Postgres quorum (`pgsync`) and the 3-node Redis shard (`redis3`).
 
 ## Later
+
+- T-062 · 2026-12-18 · Review how long history is kept. The horizon is
+  30 s behind each commit (E-0124), a stand-in for what actually needs
+  history: scan cursors (R-CONS-2), bounded-staleness and cross-range
+  reads at the resolved timestamp, and CDC bootstrap. Thirty seconds is
+  too short for a scan's total time: a large export or a slow consumer
+  fails with `SnapshotExpired` partway through. The window is fixed only
+  because cursors hold no server state. The owner agrees this needs
+  fixing and has put it off for later review. The proposal so far
+  [analysis]:
+  - the first page of a scan leases its snapshot at the range leader, and
+    each page renews the lease. History is dropped only below the oldest
+    live lease, plus a small window for one-off reads at a timestamp, so
+    a scan expires only after sitting idle between pages for longer than
+    the lease timeout, and unused history costs nothing;
+  - the range's horizon travels in the log, so every replica drops the
+    same history. Leases are memory-only on the leader; a new leader
+    waits one lease timeout before moving the horizon on, so running
+    scans re-register with it on their next page;
+  - a hard cap on lease age (about an hour) bounds the history one stuck
+    client can pin, with no new setting;
+  - the cost is history proportional to the write rate times the longest
+    running scan. The replicated horizon is replication logic, so it
+    needs the owner's approval.
+  Other systems for comparison [unverified]: FoundationDB limits a
+  transaction to 5 s; TiKV keeps 10 minutes and lets active
+  transactions hold its GC safe point; CockroachDB keeps hours and lets
+  long jobs protect a timestamp. The engine stays neutral: only
+  `Db::written` sets the horizon.
 
 - T-009 · 2026-12-17 · Relaxed durability (R-STOR-3, Q-26, E-0070): a
   majority in memory or the leader alone, the bound on disk lag, how it is
