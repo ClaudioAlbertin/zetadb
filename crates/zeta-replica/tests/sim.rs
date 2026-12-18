@@ -1912,3 +1912,56 @@ fn lease_overlap_experiment() {
     }
     eprintln!("worst overlap: {worst} ms (tick {TICK_MS} ms)");
 }
+
+/// The read gate (E-0104) opens only under the leader's lease and only
+/// until the end given, stays closed on followers, and closes the moment a
+/// leadership transfer starts, before its TimeoutNow can leave (its target
+/// may win at once): a ticket taken before then no longer holds.
+// spec: R-HA-2, R-HA-2a
+#[test]
+fn the_read_gate_closes_before_a_transfer() {
+    for seed in seeds(20) {
+        let mut sim = Sim::new(seed);
+        sim.faults = false;
+        sim.clients_on = false;
+        sim.create_schema();
+        let mut leader = None;
+        for _ in 0..2000 {
+            leader = (1..=NODES).find(|id| {
+                let x = sim.nodes[(*id - 1) as usize].replica.as_ref().unwrap();
+                x.is_leader() && x.has_lease()
+            });
+            if leader.is_some() {
+                break;
+            }
+            sim.step();
+        }
+        let leader = leader.unwrap_or_else(|| panic!("seed {seed}: no lease"));
+        let other = (1..=NODES).find(|id| *id != leader).unwrap();
+        let f = sim.nodes[(other - 1) as usize].replica.as_ref().unwrap();
+        f.publish_read_gate(1000);
+        assert!(
+            f.read_gate().open(10).is_none(),
+            "seed {seed}: a follower's gate opened"
+        );
+        let x = sim.nodes[(leader - 1) as usize].replica.as_mut().unwrap();
+        let gate = x.read_gate();
+        x.publish_read_gate(1000);
+        let ticket = gate
+            .open(10)
+            .unwrap_or_else(|| panic!("seed {seed}: closed under a lease"));
+        assert!(gate.held(ticket, 999), "seed {seed}: lost within the lease");
+        assert!(gate.open(1000).is_none(), "seed {seed}: open past its end");
+        x.transfer_leader(other);
+        assert!(gate.open(10).is_none(), "seed {seed}: open in a transfer");
+        assert!(
+            !gate.held(ticket, 10),
+            "seed {seed}: held across a transfer"
+        );
+        x.publish_read_gate(1000);
+        assert!(
+            gate.open(10).is_none(),
+            "seed {seed}: reopened in the transfer's term"
+        );
+    }
+}

@@ -3459,6 +3459,54 @@ At 6 CPUs, W1 with 1, 2, 3 and 6 threads: 258, 250, 241 and 226 k; W2:
 75, 78, 86 and 90 k. Writes gain with threads; reads lose, because each
 strong read asks its range's thread for a permit, and threads that each
 serve fewer requests wake more often for fewer of them. Even main uses
-only about 3 of 6 cores on W1: the permit is the funnel. T-044 takes
-lease reads off the replica threads, which should remove the loss and
-let reads use every core.
+only about 3 of 6 cores on W1: the permit is the funnel. E-0104 takes
+lease reads off the replica threads, which removes the loss and lets
+reads use every core.
+
+## E-0104 · 2026-12-18 · Decision · Strong reads under a lease run on the request's task
+
+**Context.** Every strong read asked its range's replica thread for a
+permit and waited for the answer: two thread hops per read, and one
+thread per range group handing out every permit. On 6 CPUs W1 used about
+3 cores, and more replica threads made reads slower (E-0103).
+
+**Decision** [PROPOSED]. Each replica has a **read gate**, which only its
+own thread writes. After each ready pass the thread publishes, for a range
+it leads under a lease, when the lease ends on a real-time clock and the
+commit index of the lease's term with its applied index; otherwise it
+closes the gate. A read on a request task takes a ticket if the lease is
+open and the applied index has reached that commit index, runs on a
+snapshot, and keeps the result only if the gate still holds the same
+ticket afterwards; otherwise it falls back to a permit from the replica
+thread, as before. Why this is linearizable:
+- A write is acknowledged only after the leader applied it, so every
+  write acknowledged before the read began is in any state at least as
+  new as the published applied index, once that index has reached the
+  commit index of the lease's term, which covers every earlier term.
+- The lease ends, in real time, one tick before it does in the
+  replica's ticks: the current tick began one period before the next
+  tick the driver awaits, and ticks keep that phase however late the
+  driver catches up, so the end is fixed in real time.
+- A leadership transfer lets its target win at once, so the replica
+  closes the gate before anything of the transfer leaves (a test checks
+  it, and fails without the close). Closing bumps an epoch, so a reader
+  holding a ticket from before a close sees it lost even if the gate
+  reopened since.
+- The snapshot is taken between two checks of the lease, so the lease
+  held when it was taken.
+Read leases are consensus logic, which is gated; this was merged under
+the human's blanket approval for the night and is open to revisiting.
+
+**Measured.** One node, W1, 64 clients with 16 requests in flight, 2-3
+interleaved runs per cell:
+
+```
+                        permit from the thread   read gate
+ 6 CPUs, 8 ranges       218 k                    353 k   (+62%)
+ 6 CPUs, 1 range        251 k                    354 k   (+41%)
+ 2 CPUs, 1 range        156 k                    231 k   (+48%)
+```
+
+p50 fell from 4-6 ms to about 2.6 ms. On 2 CPUs p99 rose from 12 to 17
+ms, the node now serving 48% more requests to the same clients. On 6
+CPUs both range counts stop at about 354 k, likely the client's 4 CPUs.

@@ -56,7 +56,7 @@ use zeta_proto::{
 pub use zeta_replica::Tuning;
 use zeta_replica::raft::prelude::Message as RaftMessage;
 use zeta_replica::store::Store;
-use zeta_replica::{Prepared, Proposal, ReplicaConfig, Reply, Token};
+use zeta_replica::{Prepared, Proposal, ReadGate, ReplicaConfig, Reply, Token};
 
 /// Largest frame between nodes. An append carries up to `max_msg_bytes`
 /// (4 MiB) of entries plus at least one entry, itself at most one batch
@@ -316,6 +316,9 @@ struct Ctx {
     dbs: Vec<Arc<Db>>,
     input: Router,
     admission: Arc<Admission>,
+    /// Each range's lease, for strong reads served on the request's task
+    /// (E-0104).
+    gates: Vec<Arc<ReadGate>>,
     /// Paces writes to what storage absorbs (R-LAT-4), from `epoch`.
     pacer: std::sync::Mutex<Pacer>,
     epoch: Instant,
@@ -445,14 +448,16 @@ impl Server {
             writer,
         )
         .map_err(|e| Error::Storage(e.to_string()))?;
-        let dbs = ranges
+        let (dbs, gates) = ranges
             .iter()
             .map(|&r| {
                 // Invariant: the store opened every range asked for.
                 let x = store.replica(r).expect("opened above");
-                x.db().clone()
+                (x.db().clone(), x.read_gate())
             })
-            .collect();
+            .unzip();
+        // The clock of read gates and the pacer.
+        let epoch = Instant::now();
         let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
         let addr = listener.local_addr().map_err(unavailable)?;
         let mut peer_tx = BTreeMap::new();
@@ -499,6 +504,7 @@ impl Server {
                     Duration::from_millis(5)
                 },
                 next_maintain: Instant::now(),
+                epoch,
             };
             let rt = rt.clone();
             std::thread::Builder::new()
@@ -518,7 +524,8 @@ impl Server {
             input: input.clone(),
             admission,
             pacer: std::sync::Mutex::new(Pacer::new()),
-            epoch: Instant::now(),
+            epoch,
+            gates,
             leaders: leaders.clone(),
             quorum_debt,
             forwarder: forward::Forwarder::default(),
@@ -602,6 +609,8 @@ struct Driver {
     maintains: bool,
     maintain_every: Duration,
     next_maintain: Instant,
+    /// The clock of the read gates.
+    epoch: Instant,
 }
 
 /// Writes proposed together in one log entry.
@@ -885,6 +894,9 @@ impl Driver {
             maintains,
             maintain_every,
             next_maintain,
+            next_tick,
+            epoch,
+            cfg,
             ..
         } = self;
         let mut debt: Option<Debt> = None;
@@ -912,6 +924,12 @@ impl Driver {
                 std::process::abort();
             }
             leaders[range as usize].store(x.leader_id(), Ordering::Relaxed);
+            x.publish_read_gate(lease_until(
+                x.lease_ticks_left(),
+                *next_tick,
+                cfg.tick,
+                *epoch,
+            ));
             if let Some(q) = x.quorum_debt()
                 && debt.is_none_or(|d| q.pressure() > d.pressure())
             {
@@ -1329,6 +1347,42 @@ fn send_admitted(ctx: &Ctx, i: Input, bytes: usize) -> Result<(), Error> {
     })
 }
 
+/// The end of a lease with `left` ticks left, the current one included, on
+/// the read gates' clock (from `epoch`); 0 for none. The current tick
+/// started one period before `next_tick`, so the lease ends `left - 1`
+/// periods after `next_tick`; one more period is taken off as a margin
+/// beyond the lease's own. Ticks keep the phase of `next_tick` however
+/// late the driver catches up, so the end is fixed in real time.
+fn lease_until(left: u64, next_tick: Instant, tick: Duration, epoch: Instant) -> u64 {
+    if left < 2 {
+        return 0;
+    }
+    let end = next_tick + tick * (left - 2) as u32;
+    end.saturating_duration_since(epoch).as_nanos() as u64
+}
+
+/// Run a strong read (R-HA-2). Under the leader's lease it runs on this
+/// task, with no hop to the replica thread (E-0104), and its result counts
+/// only if the lease held from before the read to after it; otherwise it
+/// runs after a permit from the replica thread.
+async fn strong_read<T>(
+    ctx: &Ctx,
+    range: u32,
+    deadline: Instant,
+    f: impl Fn() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let gate = &ctx.gates[range as usize];
+    let now = || Instant::now().duration_since(ctx.epoch).as_nanos() as u64;
+    if let Some(ticket) = gate.open(now()) {
+        let r = f();
+        if gate.held(ticket, now()) {
+            return r;
+        }
+    }
+    read_permit(ctx, range, deadline).await?;
+    f()
+}
+
 /// Wait for a strong-read permit from the leader (R-HA-2).
 async fn read_permit(ctx: &Ctx, range: u32, deadline: Instant) -> Result<(), Error> {
     let (tx, rx) = oneshot::channel();
@@ -1410,8 +1464,7 @@ async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Err
         }
         Op::Get(g) => {
             let pk = wire::tuple_from_pb(g.pk)?;
-            read_permit(ctx, range, deadline).await?;
-            let rec = db.get(&g.keyspace, &pk)?;
+            let rec = strong_read(ctx, range, deadline, || db.get(&g.keyspace, &pk)).await?;
             return Ok(pb::Response {
                 result: Some(R::Get(pb::GetResponse {
                     record: rec.map(wire::record_to_pb),
@@ -1420,8 +1473,10 @@ async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Err
         }
         Op::GetBy(g) => {
             let key = wire::tuple_from_pb(g.key)?;
-            read_permit(ctx, range, deadline).await?;
-            let rec = db.get_by(&g.keyspace, &g.index, &key)?;
+            let rec = strong_read(ctx, range, deadline, || {
+                db.get_by(&g.keyspace, &g.index, &key)
+            })
+            .await?;
             return Ok(pb::Response {
                 result: Some(R::Get(pb::GetResponse {
                     record: rec.map(wire::record_to_pb),
@@ -1446,8 +1501,7 @@ async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Err
                     Some(s.cursor.to_vec())
                 },
             };
-            read_permit(ctx, range, deadline).await?;
-            let page = db.scan(&req)?;
+            let page = strong_read(ctx, range, deadline, || db.scan(&req)).await?;
             let items = page
                 .items
                 .into_iter()

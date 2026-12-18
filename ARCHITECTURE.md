@@ -349,10 +349,17 @@ overdraw.
 
 ### 3.4 Read path
 
-A strong read (R-CONS-1) first asks the replica thread for a **read permit**:
-- If the leader holds a **lease** (R-HA-2a, E-0036), the permit is granted
-  as soon as the state machine has applied up to the current commit index,
-  usually at once.
+A strong read (R-CONS-1) first tries the range's **read gate** (E-0104):
+after each ready pass the replica thread publishes, for a range it leads
+under a **lease** (R-HA-2a, E-0036), when the lease ends on a real-time
+clock (one tick short) and the commit index of the lease's term, with its
+applied index. A read that finds the lease open and the floor applied
+runs on its own task and keeps its result only if the lease still holds
+afterwards (`strong_read`). The replica closes the gate before a
+leadership transfer sends anything, and whenever it stops leading. Failing
+that, the read asks the replica thread for a **read permit**:
+- If the leader holds a lease, the permit is granted as soon as the state
+  machine has applied up to the current commit index, usually at once.
 - Otherwise the read waits for a ReadIndex round.
 
 A follower answers `NOT_LEADER` with the leader's address.

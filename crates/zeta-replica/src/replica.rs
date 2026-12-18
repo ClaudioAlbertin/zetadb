@@ -36,6 +36,12 @@
 //!   is correct without any clock assumption. The leader renews the lease
 //!   ahead of expiry, so reads normally take the local path.
 //!
+//! - Under a valid lease, the replica also opens its [`ReadGate`], so that
+//!   reads on other threads are served without asking the replica's
+//!   thread (E-0104). A write is acknowledged only once this leader applied
+//!   it, so any state at least as new as an applied index that has reached
+//!   the commit index of the lease's term holds every acknowledged write.
+//!
 //! raft-rs's own `LeaseBased` mode is NOT safe: a partitioned leader keeps
 //! serving until its next check-quorum, up to a full election timeout after
 //! a new leader is elected (see the regression test in `tests/sim.rs`).
@@ -43,6 +49,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message as _;
 use raft::prelude::MessageType;
@@ -252,6 +259,8 @@ pub struct Replica {
     led_ticks: u64,
     /// The lease: (term, valid before this tick).
     lease: (u64, u64),
+    /// The lease as readers on other threads see it.
+    gate: Arc<ReadGate>,
     /// The last term in which a leadership transfer was started: no lease
     /// in that term.
     transfer_term: u64,
@@ -289,6 +298,47 @@ pub struct Replica {
     applied: u64,
     applied_bytes: u64,
     out: Output,
+}
+
+/// A replica's lease as other threads see it, so that a strong read can
+/// be served on the request's own thread (E-0104, R-HA-2). The replica's
+/// thread alone writes it. A reader takes a ticket with [`ReadGate::open`],
+/// reads its snapshot, and keeps the result only if [`ReadGate::held`]
+/// then confirms the lease held throughout; otherwise it asks the replica.
+#[derive(Default)]
+pub struct ReadGate {
+    /// Bumped whenever the gate closes, so a reader notices a close and a
+    /// reopening between its two checks.
+    epoch: AtomicU64,
+    /// When the lease ends, on the driver's clock; 0 when closed.
+    until: AtomicU64,
+    /// The commit index when the lease was published, and the applied
+    /// index then: reads wait until the latter reaches the former.
+    floor: AtomicU64,
+    applied: AtomicU64,
+}
+
+impl ReadGate {
+    fn close(&self) {
+        self.until.store(0, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A ticket if a strong read may start now (`now` on the driver's
+    /// clock): the lease holds and the state is applied far enough.
+    pub fn open(&self, now: u64) -> Option<u64> {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        if now >= self.until.load(Ordering::SeqCst) {
+            return None;
+        }
+        let floor = self.floor.load(Ordering::SeqCst);
+        (self.applied.load(Ordering::SeqCst) >= floor).then_some(epoch)
+    }
+
+    /// Whether the lease of `ticket` held from then until `now`.
+    pub fn held(&self, ticket: u64, now: u64) -> bool {
+        now < self.until.load(Ordering::SeqCst) && self.epoch.load(Ordering::SeqCst) == ticket
+    }
 }
 
 /// Safety margin for lease expiry, in ticks: tick phase differences between
@@ -419,6 +469,7 @@ impl Replica {
             ticks: 0,
             led_ticks: 0,
             lease: (0, 0),
+            gate: Arc::new(ReadGate::default()),
             transfer_term: 0,
             renewing: false,
             next_read_ctx: 1,
@@ -475,6 +526,40 @@ impl Replica {
 
     pub fn applied(&self) -> u64 {
         self.applied
+    }
+
+    /// The gate through which other threads serve strong reads under this
+    /// replica's lease.
+    pub fn read_gate(&self) -> Arc<ReadGate> {
+        self.gate.clone()
+    }
+
+    /// Ticks left of the lease, counting the current one; 0 without one.
+    pub fn lease_ticks_left(&self) -> u64 {
+        if self.has_lease() {
+            self.lease.1 - self.ticks
+        } else {
+            0
+        }
+    }
+
+    /// Open the read gate until `until` on the driver's clock, which must
+    /// fall within the lease ([`Replica::lease_ticks_left`] ticks, the
+    /// current one included, of real time), or close it if there is no
+    /// lease. Call after [`Replica::handle_ready`].
+    pub fn publish_read_gate(&self, until: u64) {
+        if !self.has_lease() || until == 0 {
+            self.gate.close();
+            return;
+        }
+        let g = &self.gate;
+        // Applied before floor, floor before until: a reader loads them
+        // in the opposite order, so it never pairs a newer floor with an
+        // older applied index.
+        g.applied.store(self.applied, Ordering::SeqCst);
+        g.floor
+            .store(self.node.raft.raft_log.committed, Ordering::SeqCst);
+        g.until.store(until, Ordering::SeqCst);
     }
 
     /// How many entries were applied before this node's own copy of them
@@ -952,6 +1037,8 @@ impl Replica {
     fn revoke_lease_for_transfer(&mut self) {
         self.transfer_term = self.term();
         self.lease = (0, 0);
+        // Before any TimeoutNow leaves: its target may win at once.
+        self.gate.close();
     }
 
     /// Propose a command. Replies arrive in [`Output::replies`].
@@ -1515,6 +1602,9 @@ impl Replica {
     /// proposals stay pending until their index is decided.
     fn check_role(&mut self) {
         let leader = self.is_leader();
+        if !leader {
+            self.gate.close();
+        }
         if self.was_leader && !leader {
             let mut refused: Vec<Token> = std::mem::take(&mut self.new_reads);
             for (_, (_, _, ts)) in std::mem::take(&mut self.reads_by_ctx) {

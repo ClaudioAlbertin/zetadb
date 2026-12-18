@@ -767,6 +767,14 @@ The system tolerates, with no data loss:
   - Without a lease, the leader serves a strong read after a ReadIndex round.
     raft-rs's own `LeaseBased` mode MUST NOT be used: it serves stale reads
     (E-0036).
+  - [PROPOSED] Under a lease, a read may run on any thread of the leader
+    without asking the replica's own (E-0104). The replica publishes the
+    lease's end in real time, one tick short of its end in ticks, and the
+    commit index of the lease's term; a read starts only once the applied
+    index has reached that index, and its result counts only if the lease
+    still holds after the read. The lease is withdrawn before a leadership
+    transfer sends anything. This relies on a write being acknowledged only
+    after the leader applied it.
 - **R-TXN-6** **Cross-range commit.** A transaction that spans ranges uses
   two-phase commit run in parallel with the consensus round, as in CockroachDB's
   "parallel commits". Every key is known upfront (R-TXN-1), so the
