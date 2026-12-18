@@ -4,6 +4,7 @@
 //! engine and log (step M2 of research/proposal-multi-raft.md).
 
 pub mod log;
+pub mod membership;
 pub mod replica;
 pub mod store;
 

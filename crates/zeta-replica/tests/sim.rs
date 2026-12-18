@@ -103,12 +103,10 @@ impl NetMsg {
     }
 }
 
-/// A node's Raft id: its slot (1..=NODES), plus how many times its disks
-/// were wiped, above the low byte. A wiped node comes back as a new
-/// replica that joins the group (E-0113), as the server's nodes do.
-fn slot_of(id: u64) -> u64 {
-    id & 0xFF
-}
+// A node's Raft id: its slot (1..=NODES), plus how many times its disks
+// were wiped as its incarnation ([`slot_of`]). A wiped node comes back as
+// a new replica that joins the group (E-0113), as the server's nodes do.
+use zeta_replica::membership::{SLOT_BITS, plan_member_change, slot_of};
 
 fn config(id: u64, seed: u64) -> ReplicaConfig {
     ReplicaConfig {
@@ -497,6 +495,10 @@ struct Sim {
     /// Whether nodes' disks are wiped, and the harness, as the server
     /// would, replaces them in the group with the new replicas.
     membership: bool,
+    /// Each node's view of the joining replicas' announcements, by slot:
+    /// they reach each node late and at different times, so leaders plan
+    /// from different, stale views (E-0114).
+    views: Vec<BTreeMap<u64, u64>>,
     /// Whether clients start new requests.
     clients_on: bool,
     stats: Stats,
@@ -605,6 +607,7 @@ impl Sim {
             next_tag: 1,
             faults: true,
             membership: false,
+            views: vec![BTreeMap::new(); NODES as usize],
             clients_on: true,
             stats: Stats::default(),
         }
@@ -891,7 +894,7 @@ impl Sim {
         } else {
             n.vfs.clone()
         };
-        n.id = slot | (((n.id >> 8) + 1) << 8);
+        n.id = slot | (((n.id >> SLOT_BITS) + 1) << SLOT_BITS);
         self.stats.wipes += 1;
     }
 
@@ -901,36 +904,34 @@ impl Sim {
     /// the replica it replaced is removed.
     fn reconcile(&mut self) {
         let now = self.now;
+        // Running joiners announce themselves; each node hears each
+        // announcement late, and not all at once.
+        for j in 0..NODES as usize {
+            let id = self.nodes[j].id;
+            if slot_of(id) == id || self.nodes[j].replica.is_none() {
+                continue;
+            }
+            for i in 0..NODES as usize {
+                if self.rng.chance(1, 8) {
+                    self.views[i].insert(slot_of(id), id);
+                }
+            }
+        }
         let Some(slot) = (1..=NODES).find(|s| {
             let n = &self.nodes[(s - 1) as usize];
             !n.stalled(now) && n.replica.as_ref().is_some_and(|r| r.is_leader())
         }) else {
             return;
         };
-        let ids: Vec<u64> = self.nodes.iter().map(|n| n.id).collect();
+        let view = &self.views[(slot - 1) as usize];
         let r = self.nodes[(slot - 1) as usize]
             .replica
             .as_mut()
             .expect("found above");
         let (voters, learners) = r.conf();
         let last = r.last_entry().0;
-        let change = ids
-            .iter()
-            .find(|id| !voters.contains(id) && !learners.contains(id))
-            .map(|&id| MemberChange::AddLearner(id))
-            .or_else(|| {
-                learners
-                    .iter()
-                    .find(|id| ids.contains(id) && r.matched(**id).is_some_and(|m| m + 4 >= last))
-                    .map(|&id| MemberChange::Promote(id))
-            })
-            .or_else(|| {
-                voters
-                    .iter()
-                    .chain(&learners)
-                    .find(|id| !ids.contains(id))
-                    .map(|&id| MemberChange::Remove(id))
-            });
+        let change =
+            plan_member_change(&voters, &learners, view, |_| true, |id| r.matched(id), last);
         if let Some(c) = change
             && r.propose_conf_change(c)
         {
