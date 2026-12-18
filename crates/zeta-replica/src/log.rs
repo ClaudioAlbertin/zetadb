@@ -942,7 +942,19 @@ fn replay_record(st: &mut BTreeMap<u64, Replay>, id: u64, body: &[u8]) -> io::Re
                 let e = Entry::parse_from_bytes(e).map_err(|_| bad("undecodable entry"))?;
                 max = e.index;
                 if e.index <= r.snap_index {
-                    continue; // compacted
+                    let Some(gap) = r.gap else {
+                        continue; // compacted
+                    };
+                    // The compaction point was inferred from the group's
+                    // first entry, and this entry cuts the log back below
+                    // it: the compaction that deleted the earlier segments
+                    // reached at least this far and comes later, so infer
+                    // a lower point rather than lose the cut.
+                    assert!(e.index <= gap, "inferred point is the snap index");
+                    r.entries.clear();
+                    r.snap_index = e.index - 1;
+                    r.snap_term = 0;
+                    r.gap = Some(e.index - 1);
                 }
                 if e.index > r.last() + 1 {
                     // Earlier segments were deleted after a compaction whose
@@ -1391,6 +1403,48 @@ mod tests {
         assert_eq!(terms(&log), vec![(1, 3), (2, 3)]);
         assert_eq!(log.hard_state().vote, 2);
         assert_eq!(log.lock().groups(), vec![1]);
+    }
+
+    /// A group's first segments were deleted after a compaction whose record
+    /// comes later, behind an append that cut the log back below the group's
+    /// first remaining entry: replay keeps the cut (T-057).
+    // spec: R-STOR-3, R-VER-6
+    #[test]
+    fn a_cut_back_below_deleted_segments_survives_replay() {
+        let record = |kind: u8, body: &[u8]| {
+            let mut b = vec![kind];
+            b.extend_from_slice(body);
+            let mut r = (b.len() as u32).to_le_bytes().to_vec();
+            r.extend_from_slice(&crc32c(&b).to_le_bytes());
+            r.extend_from_slice(&b);
+            r
+        };
+        let entries = |es: &[Entry]| {
+            let mut b = (es.len() as u32).to_le_bytes().to_vec();
+            for e in es {
+                let bytes = e.write_to_bytes().unwrap();
+                b.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                b.extend_from_slice(&bytes);
+            }
+            b
+        };
+        let words = |ws: &[u64]| ws.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let vfs = SimVfs::new();
+        // Segment 1, with entries up to 6, is gone.
+        let f = vfs.open(&segment_name(2)).unwrap();
+        let data = [
+            record(KIND_HARD, &words(&[10, 1, 6])),
+            record(KIND_ENTRIES, &entries(&[ent(7, 8, b"a"), ent(8, 8, b"b")])),
+            record(KIND_ENTRIES, &entries(&[ent(6, 10, b"c")])),
+            record(KIND_COMPACT, &words(&[6, 10])),
+        ]
+        .concat();
+        f.write(0, &data).unwrap();
+        f.sync_data().unwrap();
+        vfs.sync_dir().unwrap();
+        let log = open(&vfs);
+        assert_eq!((log.first(), log.last()), (7, 6));
+        assert_eq!(log.term(6).unwrap(), 10);
     }
 
     /// Crashes at random points with two groups appending, rotating and
