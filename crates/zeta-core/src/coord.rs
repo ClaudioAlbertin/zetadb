@@ -89,6 +89,11 @@ pub enum Next {
     /// older transaction's lock. Holding `holder` too long means it may
     /// be stuck: the caller can run a [`Recovery`] for it.
     Retry { range: u32, holder: (u32, u128) },
+    /// Ask `range` to recover the attempt ([`Attempt::recover_for`]): its
+    /// prepare's outcome is unknown, or it gave way to an older
+    /// transaction. The attempt may abort only once some part refused it
+    /// for good, or a recovery could still find every part prepared.
+    Recover { range: u32 },
     /// Decided. Answer the client with `reply`, then send the resolves
     /// ([`Attempt::resolves`]). `retry` means the attempt gave way or could
     /// not reach a range: it did nothing, and the caller tries again as a
@@ -104,8 +109,10 @@ enum State {
     Asked,
     Prepared(Vec<WriteOutcome>),
     Failed(Vec<(TxnPart, Error)>),
-    /// Gave way, could not be reached, or already decided against.
+    /// Not prepared, and never will be: refused for good.
     Out,
+    /// Not known to be prepared or refused: being recovered.
+    Unsure,
 }
 
 /// One attempt at a cross-range transaction.
@@ -161,6 +168,34 @@ impl Attempt {
         (self.parts[i].range, op)
     }
 
+    /// The recover to send `range`, after [`Next::Recover`]: it reports
+    /// the part prepared, or refuses it for good.
+    pub fn recover_for(&self, range: u32, at: u64) -> (u32, CrossOp) {
+        (range, CrossOp::Recover { id: self.id, at })
+    }
+
+    /// Feed back `range`'s reply to [`Attempt::recover_for`]. An `Err`
+    /// leaves the part unknown: the caller asks again.
+    pub fn on_recover(&mut self, range: u32, reply: Result<CrossOutcome>) -> Next {
+        let i = self.index(range);
+        if self.decided.is_some() {
+            return Next::Wait;
+        }
+        self.state[i] = match reply {
+            Ok(CrossOutcome::Prepared { outcomes, .. }) => State::Prepared(outcomes),
+            // Committed by a recovery: it found every part prepared.
+            Ok(CrossOutcome::Decided {
+                committed: true,
+                outcomes,
+            }) => State::Prepared(outcomes),
+            Ok(CrossOutcome::Decided {
+                committed: false, ..
+            }) => State::Out,
+            _ => return Next::Recover { range },
+        };
+        self.next()
+    }
+
     /// The prepare to send `range` again, after [`Next::Retry`].
     pub fn prepare_for(&self, range: u32) -> (u32, CrossOp) {
         self.prepare(self.index(range))
@@ -190,13 +225,18 @@ impl Attempt {
                         holder: (anchor, id),
                     };
                 }
-                State::Out
+                // Gives way. A copy of this prepare may still land later.
+                self.state[i] = State::Unsure;
+                return Next::Recover { range };
             }
             Ok(CrossOutcome::Decided {
                 committed: false, ..
             }) => State::Out,
-            Ok(other) => unreachable!("a prepare answers {other:?}"),
-            Err(_) => State::Out,
+            // Anything else, an error included: it may have prepared.
+            _ => {
+                self.state[i] = State::Unsure;
+                return Next::Recover { range };
+            }
         };
         self.next()
     }
@@ -217,7 +257,11 @@ impl Attempt {
                 retry: false,
             };
         }
-        if self.state.contains(&State::Asked) {
+        if self
+            .state
+            .iter()
+            .any(|s| matches!(s, State::Asked | State::Unsure))
+        {
             return Next::Wait;
         }
         // Every part answered and one did not prepare: abort. Failed
@@ -351,7 +395,8 @@ impl Recovery {
                     self.commit = Some(committed);
                     return RecoveryNext::Send(self.resolve(at, &[self.met]));
                 }
-                other => unreachable!("a recover answers {other:?}"),
+                // Not an answer to a recover: give up, as on an error.
+                _ => return RecoveryNext::Done,
             }
         }
         let Some(slot) = self.others.iter_mut().find(|(r, _)| *r == range) else {
@@ -366,7 +411,8 @@ impl Recovery {
                     self.commit = Some(committed);
                 }
             }
-            other => unreachable!("a recover answers {other:?}"),
+            // Not an answer to a recover: give up, as on an error.
+            _ => return RecoveryNext::Done,
         }
         if self.others.iter().all(|(_, answered)| *answered) {
             // Every participant prepared, or one already resolved.

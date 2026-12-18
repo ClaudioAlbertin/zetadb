@@ -36,6 +36,8 @@ struct Range {
 #[derive(Clone, Copy, Debug)]
 enum To {
     Attempt(usize),
+    /// An attempt's recover of one of its own parts.
+    AttemptRecover(usize),
     Recovery(usize),
     Nobody,
 }
@@ -200,12 +202,26 @@ impl World {
         let (to, range, out) = self.replies.swap_remove(i);
         match to {
             To::Nobody => {}
-            To::Attempt(k) => {
+            To::Attempt(k) | To::AttemptRecover(k) => {
                 let Some((a, t)) = self.attempts[k].as_mut() else {
                     return; // crashed
                 };
                 let t = *t;
-                match a.on_prepare(range, out) {
+                let next = if matches!(to, To::AttemptRecover(_)) {
+                    a.on_recover(range, out)
+                } else {
+                    a.on_prepare(range, out)
+                };
+                match next {
+                    Next::Recover { range } => {
+                        let (range, op) = a.recover_for(range, self.clock);
+                        *self.stats.entry("unsure").or_default() += 1;
+                        self.net.push(Msg {
+                            range,
+                            op,
+                            to: To::AttemptRecover(k),
+                        });
+                    }
                     Next::Wait => {}
                     Next::Retry { range, .. } => {
                         let (range, op) = a.prepare_for(range);
@@ -333,7 +349,8 @@ impl World {
 #[test]
 fn coordinated_transactions_survive_a_faulty_network() {
     let mut total: BTreeMap<&'static str, u64> = BTreeMap::new();
-    for seed in seeds(30) {
+    // Seed 51 found an attempt aborted while a recovery committed it.
+    for seed in seeds(100) {
         let mut w = World {
             rng: SimRng::new(seed),
             ranges: (0..RANGES)

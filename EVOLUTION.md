@@ -4021,3 +4021,28 @@ recoveries with single-range writes and reads on two ranges, where a commit
 takes effect in the model when it is decided, not when it is applied. It
 fails if reads or writes ignore locks, if a prepare ignores other locks, or
 if a prepare locks only what it writes.
+
+## E-0119 · 2026-12-18 · Discovery · An attempt aborts only once a part refuses for good
+
+A cross-range attempt aborted as soon as one part did not prepare: a part
+whose reply was lost, or that gave way to an older transaction, counted as
+refused. But a lost reply may hide a prepare that landed, and a part that
+gave way may still be prepared by a late copy of its prepare. A recovery
+that then found every part prepared committed the transaction, which its
+coordinator had already reported aborted and retried; and the abort
+resolve met the commit marker and broke the "decided once" invariant.
+
+The decision is now sound under parallel commit's rule (committed exactly
+when every part prepared): an attempt aborts only once some part refused
+for good. A part refused on its conditions records that refusal in the same
+entry, so a later copy of its prepare finds the marker. A part whose reply
+is unknown, or that gave way, is asked to recover the attempt: it answers
+prepared, or records an abort marker and answers refused. Nothing can
+prepare a part that holds a marker, so a recovery can no longer commit.
+
+A review of the server step found it; the coord test found it only past
+its default seed count (seed 51). It now runs 100 seeds by default and
+10,000 in the full tier, where it also catches a coordinator that treats
+giving way as a refusal. A direct test covers the refusal marker, which
+needs a condition that fails and then holds, a case the random test
+rarely builds.

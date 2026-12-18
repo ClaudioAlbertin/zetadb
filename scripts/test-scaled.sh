@@ -8,4 +8,5 @@ cd "$(dirname "$0")/.."
 ram=$(scripts/ramdisk.sh)
 [[ -n "$ram" ]] && export TMPDIR="$ram/"
 ZETA_TEST_SCALE=20 cargo test --release -p zeta-core --test model_based --test crash --test lsm
+ZETA_TEST_SCALE=100 cargo test --release -p zeta-core --test coord --test cross
 ZETA_TEST_SCALE=20 cargo test --release -p zeta-replica

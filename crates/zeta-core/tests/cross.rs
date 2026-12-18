@@ -253,3 +253,52 @@ fn cross_range_transactions_match_the_model() {
         }
     }
 }
+
+/// A part refused for a failed condition stays refused: a late copy of its
+/// prepare, arriving once the condition holds, must not lock anything, as
+/// the coordinator has already aborted the transaction on that refusal.
+// spec: R-TXN-6
+#[test]
+fn a_refused_part_stays_refused() {
+    let mut r = Range::new();
+    let pk = zeta_core::tuple![7u64];
+    let put = |pk: &Tuple| WriteOp::Put {
+        keyspace: "b".into(),
+        pk: pk.clone(),
+        value: vec![1],
+        keys: None,
+        cond: None,
+    };
+    let part = Txn {
+        conditions: vec![TxnCondition {
+            keyspace: "b".into(),
+            target: Target::Pk(pk.clone()),
+            cond: Condition::Exists,
+        }],
+        ops: vec![put(&pk)],
+    };
+    let prepare = CrossOp::Prepare {
+        id: 9,
+        anchor: 1,
+        age: 1,
+        part,
+        participants: Vec::new(),
+    };
+    assert!(matches!(
+        r.cross(prepare.clone()),
+        Ok(CrossOutcome::Aborted(_))
+    ));
+    let created = r.db.write_txn(&Txn {
+        conditions: Vec::new(),
+        ops: vec![put(&pk)],
+    });
+    assert!(matches!(created, Ok(TxnOutcome::Committed(_))));
+    assert!(matches!(
+        r.cross(prepare),
+        Ok(CrossOutcome::Decided {
+            committed: false,
+            ..
+        })
+    ));
+    assert_eq!(r.db.lock_count(), 0, "the late prepare locked nothing");
+}

@@ -95,6 +95,14 @@ fn prepare(
         Ok(TxnOutcome::Aborted(f)) => {
             w.rollback(sp);
             *version = before;
+            // Refused for good: a late copy of this prepare must not lock
+            // anything, or a recovery could find every part prepared after
+            // the coordinator aborted. The transaction's age stands in for
+            // the clock, for forgetting the marker.
+            w.insert(
+                &layout::xtxn_key(sys, DONE_INDEX, p.id),
+                &encode_marker(false, p.age, Vec::new()),
+            )?;
             return Ok(CrossOutcome::Aborted(f));
         }
         Err(e) => {
