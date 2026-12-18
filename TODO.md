@@ -98,12 +98,6 @@ How to use it:
   single fsync stream, the block cache's shards, the allocator. Measure
   at 2, 4 and 8 cores on this host (10 cores) before choosing; keep the
   range-threads design as the default candidate, open to the others.
-- T-036 · 2026-12-17 · Benchmark at more than one concurrency, and long
-  enough for Postgres to checkpoint (E-0091). At 64 clients both systems
-  are latency-bound, so the table compares commit latency, not capacity;
-  at 256 the order flips (W7: Zeta 37 k/s, Postgres 15.8 k/s). A 20 s run
-  also ends before Postgres writes its table pages, which Zeta pays for
-  every few seconds.
 
 - T-021 · 2026-12-17 · Win back the throughput write pacing costs
   (E-0071, R-LAT-4, committed provisionally: walk it back if something

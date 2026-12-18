@@ -152,6 +152,41 @@ requests in flight fill each log fsync instead: with 4 per client it does
 times. The W2 loss at one request per client is a latency effect, not a
 capacity one.
 
+## Postgres checkpointing as often as Zeta (2026-12-18)
+
+Postgres now checkpoints about every 64 MiB of WAL, as Zeta does with its
+log (`max_wal_size=128MB`, `checkpoint_completion_target=0.9`), so both
+bound crash recovery alike and both write their table data during a run.
+Before, a 20 s run ended before Postgres's first checkpoint (T-036). Its
+counters confirm it: 15-20 checkpoints per run, all triggered by WAL
+volume, about 1 GB of table pages written (loading included). The same
+benchmark at 15 s per run (`WORKLOADS=w2,w7 INFLIGHT=<k>
+scripts/bench-stage2.sh 15 200000 64 zeta1,zeta3,postgres,pgsync`),
+interleaved, stopped early: two runs per cell at 1 in flight, one at 16.
+The median, with p99 in brackets.
+
+| ops/s (p99) | 1 in flight | 16 in flight |
+|---|---|---|
+| W2 insert, Zeta 1 node | 14.7 k (13 ms) | **70.7 k** (38 ms) |
+| W2 insert, Postgres 1 node | **25.8 k** (20 ms) | 26.6 k (67 ms) |
+| W2 insert, Zeta 3 nodes | 7.2 k (37 ms) | **43.5 k** (54 ms) |
+| W2 insert, Postgres 3 nodes | **12.6 k** (16 ms) | 12.3 k (202 ms) |
+| W7 transfer, Zeta 1 node | **25.9 k** (8 ms) | **57.6 k** (39 ms) |
+| W7 transfer, Postgres 1 node | 21.4 k (28 ms) | 21.3 k (89 ms) |
+| W7 transfer, Zeta 3 nodes | 10.7 k (16 ms) | **45.7 k** (59 ms) |
+| W7 transfer, Postgres 3 nodes | **11.8 k** (18 ms) | 13.4 k (161 ms) |
+
+Checkpointing every few seconds cost Postgres nothing measurable here:
+its numbers match the runs without checkpoints above, within noise. The
+200 k-row tables fit in its 512 MB of shared buffers, so each checkpoint
+writes a page once however often it changed, and its background writer
+spreads those writes out. Zeta's background writes are larger for the
+same data (each record is flushed, then rewritten by compaction), which
+is why W2's commits still pay for them (E-0091, T-037). At 1 in flight
+Postgres still leads W2 by about 1.75 times; at 16 in flight Zeta leads
+by 2.7 to 3.5 times. Zeta's 3-node runs at 1 in flight varied by up to
+15% between the two runs.
+
 ## After moving work off the replica thread (2026-12-18)
 
 With requests in flight, one thread per node, the replica thread, was the

@@ -30,6 +30,14 @@
 # three have it on disk: Zeta's guarantee, though Redis's failover can still
 # lose acknowledged writes (it is not consensus).
 #
+# Postgres checkpoints as often as Zeta: about every 64 MiB of WAL
+# (max_wal_size 128MB with checkpoint_completion_target 0.9; Zeta
+# checkpoints every 64 MiB of log), so both bound crash recovery alike and
+# both write their table data during a run. With its defaults (1 GB, 5
+# minutes) a 20 s run ends before Postgres writes a single table page,
+# leaving that cost out of its numbers (E-0091, T-036). PG_DEFAULTS=1 runs
+# Postgres with its defaults instead.
+#
 # Caveat: all containers share one host disk and the host's CPUs, so the
 # replicas' fsyncs contend with each other in a way they would not on
 # separate machines, and the network between them has almost no latency.
@@ -64,6 +72,12 @@ NET=zeta-bench
 OUT="bench-results/stage2-$(date +%Y%m%d-%H%M%S).jsonl"
 BIN="$PWD/target/linux/release"
 IMG=debian:bookworm-slim
+# Postgres's checkpoints, matched to Zeta's (see the header).
+if [ -n "${PG_DEFAULTS:-}" ]; then
+  PG_CKPT=()
+else
+  PG_CKPT=(-c max_wal_size=128MB -c checkpoint_completion_target=0.9)
+fi
 export FDB_VERSION=${FDB_VERSION:-7.4.11}
 TB_IMG=ghcr.io/tigerbeetle/tigerbeetle:${TB_VERSION:-0.18.1}
 TB_TRANSFERS=${TB_TRANSFERS:-2000000}
@@ -106,6 +120,14 @@ start_zeta() { # n: number of nodes, extra server args...
   sleep 3
 }
 
+# The primary's checkpoints since it started (loading included), to show
+# that its table pages were written during the run.
+pg_checkpoints() {
+  docker exec -u postgres zeta-pg psql -tA -F ' ' -c \
+    "select 'postgres checkpoints:', num_timed, 'timed,', num_requested, 'by WAL volume,', buffers_written, 'buffers written' from pg_stat_checkpointer" \
+    || true
+}
+
 stop_zeta() {
   docker rm -f zeta-n1 zeta-n2 zeta-n3 >/dev/null 2>&1 || true
   for i in 1 2 3; do docker volume rm -f "zeta-n$i-data" >/dev/null 2>&1 || true; done
@@ -139,17 +161,20 @@ fi
 if [[ ",$TARGETS," == *",postgres,"* ]]; then
   echo "== Postgres, 1 node"
   docker run -d --name zeta-pg --network $NET --cpus $CPUS --memory $MEM -v zeta-pg-data:/var/lib/postgresql/data \
-    -e POSTGRES_PASSWORD=postgres postgres:17 -c shared_buffers=512MB -c max_connections=300 -c synchronous_commit=on >/dev/null
+    -e POSTGRES_PASSWORD=postgres postgres:17 -c shared_buffers=512MB -c max_connections=300 -c synchronous_commit=on \
+    ${PG_CKPT[@]+"${PG_CKPT[@]}"} >/dev/null
   for _ in $(seq 1 60); do docker exec zeta-pg pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
   sleep 2
   run_bench postgres postgres-1node --pg "host=zeta-pg user=postgres password=postgres dbname=postgres"
+  pg_checkpoints
   docker rm -f zeta-pg >/dev/null; docker volume rm -f zeta-pg-data >/dev/null
 fi
 
 if [[ ",$TARGETS," == *",pgsync,"* ]]; then
   echo "== Postgres, primary and two standbys, quorum commit"
   docker run -d --name zeta-pg --network $NET --cpus $CPUS --memory $MEM -v zeta-pg-data:/var/lib/postgresql/data \
-    -e POSTGRES_PASSWORD=postgres postgres:17 -c shared_buffers=512MB -c max_connections=300 -c synchronous_commit=on >/dev/null
+    -e POSTGRES_PASSWORD=postgres postgres:17 -c shared_buffers=512MB -c max_connections=300 -c synchronous_commit=on \
+    ${PG_CKPT[@]+"${PG_CKPT[@]}"} >/dev/null
   for _ in $(seq 1 60); do docker exec zeta-pg pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
   sleep 2
   docker exec zeta-pg bash -c "echo 'host replication all all scram-sha-256' >> /var/lib/postgresql/data/pg_hba.conf"
@@ -161,7 +186,7 @@ if [[ ",$TARGETS," == *",pgsync,"* ]]; then
       -u postgres -e PGPASSWORD=postgres --entrypoint bash postgres:17 -c "
         chmod 700 /var/lib/postgresql/data
         pg_basebackup -h zeta-pg -U postgres -D /var/lib/postgresql/data -R -X stream
-        exec postgres -c cluster_name=s$i -c shared_buffers=512MB -c max_connections=300" >/dev/null
+        exec postgres -c cluster_name=s$i -c shared_buffers=512MB -c max_connections=300 ${PG_CKPT[*]}" >/dev/null
   done
   # A commit waits for the primary and any one standby to flush it: two
   # of three copies on disk, as a Raft majority.
@@ -174,6 +199,7 @@ if [[ ",$TARGETS," == *",pgsync,"* ]]; then
   [ "$(docker exec -u postgres zeta-pg psql -tAc "select count(*) from pg_stat_replication where sync_state = 'quorum'")" = 2 ] \
     || { echo "standbys are not in the commit quorum"; exit 1; }
   run_bench postgres postgres-3node --pg "host=zeta-pg user=postgres password=postgres dbname=postgres"
+  pg_checkpoints
   docker rm -f zeta-pg zeta-pg2 zeta-pg3 >/dev/null
   docker volume rm -f zeta-pg-data zeta-pg2-data zeta-pg3-data >/dev/null
 fi

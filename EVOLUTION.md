@@ -3248,3 +3248,24 @@ ranges (tried in E-0096) is the default candidate, alongside
 thread-per-core with nothing shared (R-EXEC-1), a pipeline across
 threads, parallel execution within a range, and splitting ranges by key
 (T-040).
+
+## E-0099 · 2026-12-18 · Discovery · Postgres's checkpoints cost it little here
+
+**Question.** A 20 s run ended before Postgres's first checkpoint, so it
+never paid for writing its table pages, while Zeta flushes and compacts
+every few seconds (E-0091, T-036). Was the comparison flattering
+Postgres?
+
+**What we did.** The stage-2 benchmark now runs Postgres with Zeta's
+recovery bound: a checkpoint about every 64 MiB of WAL (`max_wal_size`
+128 MB, completion target 0.9), 15-20 per run by its own counters.
+`PG_DEFAULTS=1` restores its defaults.
+
+**Finding.** Postgres's numbers did not change beyond noise (W2 at 1 in
+flight: 25.8 k/s with checkpoints against 24.2 k/s without). Its tables
+fit in shared buffers, so a checkpoint writes each dirty page once, spread
+over the interval; the write volume that slows Zeta's log fsyncs comes
+from flushing and then compacting every record, which Postgres does not
+do. So the gap at 1 in flight is Zeta's own write amplification and
+commit path, not a benchmark artefact; T-037 and T-005 are the levers.
+Larger-than-memory tables would change this for Postgres too (T-004).

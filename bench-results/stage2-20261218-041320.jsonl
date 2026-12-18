@@ -1,0 +1,5 @@
+{"label":"zeta-1node","target":"zeta","workload":"w2","concurrency":64,"inflight":1,"records":200000,"duration_s":15,"ops_per_s":14908,"p50_ms":3.781,"p95_ms":8.831,"p99_ms":13.527,"p999_ms":38.591,"max_ms":54.431,"errors":0}
+{"label":"zeta-1node","target":"zeta","workload":"w7","concurrency":64,"inflight":1,"records":200000,"duration_s":15,"ops_per_s":27392,"p50_ms":2.115,"p95_ms":3.925,"p99_ms":5.831,"p999_ms":13.575,"max_ms":49.119,"errors":0}
+{"label":"zeta-3node","target":"zeta","workload":"w2","concurrency":64,"inflight":1,"records":200000,"duration_s":15,"ops_per_s":6756,"p50_ms":8.327,"p95_ms":14.815,"p99_ms":38.559,"p999_ms":87.231,"max_ms":184.063,"errors":0}
+{"label":"zeta-3node","target":"zeta","workload":"w7","concurrency":64,"inflight":1,"records":200000,"duration_s":15,"ops_per_s":9758,"p50_ms":6.355,"p95_ms":11.511,"p99_ms":14.879,"p999_ms":21.055,"max_ms":59.743,"errors":0}
+{"label":"postgres-1node","target":"postgres","workload":"w2","concurrency":64,"inflight":1,"records":200000,"duration_s":15,"ops_per_s":25622,"p50_ms":1.857,"p95_ms":4.015,"p99_ms":21.135,"p999_ms":33.247,"max_ms":50.207,"errors":0}
