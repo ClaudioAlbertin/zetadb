@@ -881,7 +881,8 @@ impl Db {
                             &layout::session_key(self.sys, o.session),
                             &session::encode_header(clock),
                         )?;
-                        session::admit(true, o, read_slot(self.sys, w, o)?)
+                        let key = layout::reply_key(self.sys, o.session, session::slot(o.seq));
+                        w.get_with(&key, |slot| session::admit(true, o, slot))??
                     }
                 };
                 let result = match (op, admission) {
@@ -1144,13 +1145,6 @@ fn reused() -> Error {
     Error::InvalidArgument("sequence number already used by another kind of request".into())
 }
 
-/// The reply in `o`'s slot, with the sequence number it answered.
-fn read_slot(sys: u32, w: &WriteView, o: Origin) -> Result<Option<(u64, Remembered)>> {
-    w.get(&layout::reply_key(sys, o.session, session::slot(o.seq)))?
-        .map(|v| session::decode_reply(&v))
-        .transpose()
-}
-
 fn remember(sys: u32, w: &mut WriteView, o: Origin, r: &Remembered) -> Result<()> {
     w.insert(
         &layout::reply_key(sys, o.session, session::slot(o.seq)),
@@ -1342,10 +1336,7 @@ fn apply(
     };
     // Stateful checks.
     let rkey = layout::record_key(ks.id, &pk_enc);
-    let current = w
-        .get(&rkey)?
-        .map(|b| StoredRecord::decode(&b))
-        .transpose()?;
+    let current = w.get_with(&rkey, |b| b.map(StoredRecord::decode).transpose())??;
     let current_version = current.as_ref().map(|r| r.version);
     if let Some(c) = cond
         && !c.holds(current_version)

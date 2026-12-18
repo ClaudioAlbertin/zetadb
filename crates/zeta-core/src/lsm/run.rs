@@ -25,7 +25,6 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
-use super::memtable::Slot;
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
 use crate::vfs::VfsFile;
@@ -379,9 +378,15 @@ impl Run {
             .checked_sub(1)
     }
 
-    /// `None` if the run has no entry for `key`; `Some(None)` for a
-    /// tombstone. `h` is `hash(key)`, computed once for all runs.
-    pub fn get(&self, key: &[u8], h: u64) -> Result<Option<Slot>> {
+    /// `f` of the run's entry for `key`, read in place (`None` for a
+    /// tombstone); `None` if the run has no entry for it. `h` is
+    /// `hash(key)`, computed once for all runs.
+    pub fn get_with<R>(
+        &self,
+        key: &[u8],
+        h: u64,
+        f: &mut impl FnMut(Option<&[u8]>) -> R,
+    ) -> Result<Option<R>> {
         if !self.bloom.may_contain(h) {
             return Ok(None);
         }
@@ -390,7 +395,7 @@ impl Run {
         };
         let block = self.block(b)?;
         let i = block.partition_point(|k| k < key);
-        Ok((i < block.len() && block.key(i) == key).then(|| block.value(i).map(<[u8]>::to_vec)))
+        Ok((i < block.len() && block.key(i) == key).then(|| f(block.value(i))))
     }
 }
 

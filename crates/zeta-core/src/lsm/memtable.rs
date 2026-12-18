@@ -134,11 +134,24 @@ impl Memtable {
         self.bytes.fetch_add(added, Ordering::Relaxed);
     }
 
-    /// The newest version of `key` visible at `seq`: `None` if this
-    /// memtable has none, `Some(None)` for a tombstone.
-    pub fn get(&self, key: &[u8], seq: u64) -> Option<Slot> {
+    /// `f` of the newest version of `key` visible at `seq`, read in place
+    /// under the lock (`None` for a tombstone); `None` if this memtable
+    /// has no version of it.
+    pub fn get_with<R>(
+        &self,
+        key: &[u8],
+        seq: u64,
+        f: &mut impl FnMut(Option<&[u8]>) -> R,
+    ) -> Option<R> {
         let inner = self.read();
-        visible(inner.map.get(key)?, seq)
+        let (_, v) = inner
+            .map
+            .get(key)?
+            .as_slice()
+            .iter()
+            .rev()
+            .find(|(s, _)| *s <= seq)?;
+        Some(f(v.as_deref()))
     }
 
     /// Up to `max` entries visible at `seq` within the bounds, in order.

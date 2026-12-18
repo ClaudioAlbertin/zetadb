@@ -40,17 +40,26 @@ pub enum Admission {
 }
 
 /// Decide what to do with a request, given its session's slot.
-pub fn admit(known: bool, origin: Origin, slot: Option<(u64, Remembered)>) -> Admission {
+/// `slot` is the encoded reply in the origin's slot, if any; it is decoded
+/// only when it answers this very request, a retry.
+pub fn admit(known: bool, origin: Origin, slot: Option<&[u8]>) -> Result<Admission> {
     if !known {
-        return Admission::Refuse(Error::SessionExpired);
+        return Ok(Admission::Refuse(Error::SessionExpired));
     }
-    match slot {
-        Some((seq, r)) if seq == origin.seq => Admission::Answer(r),
-        Some((seq, _)) if seq > origin.seq => Admission::Refuse(Error::Unavailable(
+    let Some(slot) = slot else {
+        return Ok(Admission::Execute);
+    };
+    let seq = Tuple::first_u64(slot).ok_or_else(bad)?;
+    Ok(if seq == origin.seq {
+        let (_, r) = decode_reply(slot)?;
+        Admission::Answer(r)
+    } else if seq > origin.seq {
+        Admission::Refuse(Error::Unavailable(
             "the outcome of this retry is unknown: its reply was forgotten".into(),
-        )),
-        _ => Admission::Execute,
-    }
+        ))
+    } else {
+        Admission::Execute
+    })
 }
 
 /// The slot a sequence number's reply lives in.
@@ -120,7 +129,8 @@ const TXN_ABORTED: u64 = 3;
 const TXN_ERR: u64 = 4;
 
 pub fn encode_reply(seq: u64, r: &Remembered) -> Vec<u8> {
-    let mut c = vec![Component::U64(seq)];
+    let mut c = Vec::with_capacity(8);
+    c.push(Component::U64(seq));
     match r {
         Remembered::Write(Ok(o)) => {
             c.push(Component::U64(WRITE_OK));
@@ -436,20 +446,26 @@ mod tests {
     fn admission() {
         let o = Origin { session: 7, seq: 5 };
         let r = Remembered::Write(Ok(WriteOutcome::Deleted { existed: true }));
+        let slot = |seq| encode_reply(seq, &r);
         assert_eq!(
-            admit(false, o, None),
+            admit(false, o, None).unwrap(),
             Admission::Refuse(Error::SessionExpired)
         );
-        assert_eq!(admit(true, o, None), Admission::Execute);
-        assert_eq!(admit(true, o, Some((5 - 1, r.clone()))), Admission::Execute);
+        assert_eq!(admit(true, o, None).unwrap(), Admission::Execute);
         assert_eq!(
-            admit(true, o, Some((5, r.clone()))),
+            admit(true, o, Some(&slot(5 - 1))).unwrap(),
+            Admission::Execute
+        );
+        assert_eq!(
+            admit(true, o, Some(&slot(5))).unwrap(),
             Admission::Answer(r.clone())
         );
         assert!(matches!(
-            admit(true, o, Some((5 + 1024, r))),
+            admit(true, o, Some(&slot(5 + 1024))).unwrap(),
             Admission::Refuse(Error::Unavailable(_))
         ));
+        // A slot that is not a reply is corruption, not a fresh request.
+        assert!(admit(true, o, Some(b"junk")).is_err());
     }
 
     #[test]

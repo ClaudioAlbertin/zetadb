@@ -1198,31 +1198,37 @@ pub struct ReadView {
 
 impl ReadView {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get_with(key, |v| v.map(<[u8]>::to_vec))
+    }
+
+    /// `f` of `key`'s value, read in place without copying it (`None` if
+    /// there is none).
+    pub fn get_with<R>(&self, key: &[u8], mut f: impl FnMut(Option<&[u8]>) -> R) -> Result<R> {
         let v = &self.version;
-        if let Some(s) = v.mem.get(key, self.seq) {
-            return Ok(s);
+        if let Some(r) = v.mem.get_with(key, self.seq, &mut f) {
+            return Ok(r);
         }
         for (m, _) in &v.frozen {
-            if let Some(s) = m.get(key, self.seq) {
-                return Ok(s);
+            if let Some(r) = m.get_with(key, self.seq, &mut f) {
+                return Ok(r);
             }
         }
         let h = run::hash(key);
         for r in &v.l0 {
-            if let Some(s) = r.get(key, h)? {
-                return Ok(s);
+            if let Some(r) = r.get_with(key, h, &mut f)? {
+                return Ok(r);
             }
         }
         // At most one run per level can hold the key.
         for level in &v.levels {
             let i = level.partition_point(|r| r.last_key() < key);
             if let Some(r) = level.get(i).filter(|r| r.first_key() <= key)
-                && let Some(s) = r.get(key, h)?
+                && let Some(r) = r.get_with(key, h, &mut f)?
             {
-                return Ok(s);
+                return Ok(r);
             }
         }
-        Ok(None)
+        Ok(f(None))
     }
 
     /// Visit entries within the bounds in order (or reverse order) until
@@ -1303,9 +1309,14 @@ pub struct Savepoint(());
 
 impl WriteView {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get_with(key, |v| v.map(<[u8]>::to_vec))
+    }
+
+    /// `f` of `key`'s value, this write's own included, read in place.
+    pub fn get_with<R>(&self, key: &[u8], mut f: impl FnMut(Option<&[u8]>) -> R) -> Result<R> {
         match self.writes.get(key) {
-            Some(s) => Ok(s.as_deref().map(<[u8]>::to_vec)),
-            None => self.base.get(key),
+            Some(s) => Ok(f(s.as_deref())),
+            None => self.base.get_with(key, f),
         }
     }
 
