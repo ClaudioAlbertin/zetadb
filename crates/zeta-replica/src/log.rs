@@ -13,6 +13,7 @@
 //! RESET   := index:u64le  term:u64le      a snapshot at index: all entries gone
 //! STATE   := index:u64le  term:u64le  last:u64le   COMPACT, and entries > last
 //!                                                  gone (they were truncated)
+//! CONF    := eraftpb.ConfState                      the group's members
 //! ```
 //!
 //! Records from before the log was shared have the plain kind (1 to 4) and
@@ -29,10 +30,17 @@
 //! bounds the log by the compaction policy (see `replica.rs`). A segment is
 //! deleted once it holds no entry above any group's compaction point. Every
 //! segment starts by restating each group's hard state, compaction point
-//! and last index (STATE), so nothing else in an older segment is needed:
+//! and last index (STATE), and its configuration (CONF), so nothing else
+//! in an older segment is needed:
 //! not even the record that truncated or reset a group's entries, whose
 //! effect STATE repeats. Older segments may then be deleted in any order. One flush makes every group's
 //! appends durable together.
+//!
+//! A group's configuration, its voters and learners, is data in the log
+//! (E-0110): it is given when the group is created and read back from the
+//! log on every later start, so the arguments a node is restarted with can
+//! never change who votes. A log from before CONF records adopts the
+//! configuration it is next opened with, once.
 //!
 //! Appends become durable asynchronously (E-0048): [`RaftLog::flush`] hands
 //! the encoded records to a [`LogWriter`] as a numbered [`LogJob`], and the
@@ -64,6 +72,9 @@ const KIND_RESET: u8 = 4;
 /// A group's compaction point and last index, restated at the start of
 /// every segment: replay drops the group's entries outside them.
 const KIND_STATE: u8 = 5;
+/// A group's configuration; the latest one holds, and every segment
+/// restates it.
+const KIND_CONF: u8 = 6;
 /// Added to a kind for the same record with a group id after the kind
 /// byte. The log writes only these; the plain kinds, from before the log
 /// was shared, read as group 1.
@@ -156,6 +167,9 @@ struct Group {
     /// Entries `snap_index + 1 ..= last()`.
     entries: VecDeque<Entry>,
     entry_bytes: u64,
+    /// The group's members. `None` only while a log from before CONF
+    /// records is opened, until [`RaftLog::group`] adopts one.
+    conf: Option<ConfState>,
 }
 
 impl Group {
@@ -240,6 +254,7 @@ impl LogStore {
                     snap_term: r.snap_term,
                     entry_bytes: r.entries.iter().map(|e| e.data.len() as u64).sum(),
                     entries: r.entries,
+                    conf: r.conf,
                 },
             );
         }
@@ -348,6 +363,7 @@ impl LogStore {
         let ids = self.groups();
         for g in ids {
             self.push_hard(g);
+            self.push_conf(g);
             let (index, term, last) = {
                 let gr = self.group(g);
                 (gr.snap_index, gr.snap_term, gr.last())
@@ -435,6 +451,17 @@ impl LogStore {
         self.end_record(start);
     }
 
+    fn push_conf(&mut self, g: u64) {
+        let Some(conf) = self.group(g).conf.clone() else {
+            return;
+        };
+        let start = self.begin_record(KIND_CONF, g);
+        // Invariant: encoding a message into a Vec cannot fail.
+        conf.write_to_vec(&mut self.pending)
+            .expect("ConfState encodes");
+        self.end_record(start);
+    }
+
     fn push_compact(&mut self, g: u64) {
         let (index, term) = {
             let gr = self.group(g);
@@ -453,13 +480,12 @@ impl LogStore {
 pub struct RaftLog {
     log: SharedLog,
     group: u64,
-    conf: ConfState,
     snapshotter: Option<Snapshotter>,
 }
 
 impl RaftLog {
     /// Open the log in `vfs` for a single group (group 1). `conf` is the
-    /// (static, for now) group membership.
+    /// group's configuration if the log does not hold one yet.
     pub fn open(vfs: Arc<dyn Vfs>, conf: ConfState) -> io::Result<RaftLog> {
         Self::open_with(vfs, conf, SEGMENT_BYTES, Arc::new(InlineWriter::default()))
     }
@@ -477,25 +503,57 @@ impl RaftLog {
     }
 
     /// Group `group`'s part of `log`, created empty (and durably) if the
-    /// log does not hold it yet.
-    pub fn group(log: SharedLog, group: u64, conf: ConfState) -> io::Result<RaftLog> {
+    /// log does not hold it yet. `bootstrap` is its configuration if the log
+    /// holds none: when it is created, or from before CONF records. Once
+    /// the log holds one, `bootstrap` is ignored (E-0110).
+    pub fn group(log: SharedLog, group: u64, bootstrap: ConfState) -> io::Result<RaftLog> {
         {
             // Invariant (every lock of the log): a panic while holding it
             // stops the replica thread, which owns every handle.
             let mut l = log.lock().expect("log lock poisoned");
-            if let std::collections::btree_map::Entry::Vacant(v) = l.groups.entry(group) {
-                v.insert(Group::default());
-                l.push_hard(group);
-                l.push_compact(group);
-                l.sync()?;
+            match l.groups.entry(group) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(Group {
+                        conf: Some(bootstrap),
+                        ..Group::default()
+                    });
+                    l.push_hard(group);
+                    l.push_conf(group);
+                    l.push_compact(group);
+                    l.sync()?;
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if o.get().conf.is_none() {
+                        o.get_mut().conf = Some(bootstrap);
+                        l.push_conf(group);
+                        l.sync()?;
+                    }
+                }
             }
         }
         Ok(RaftLog {
             log,
             group,
-            conf,
             snapshotter: None,
         })
+    }
+
+    /// The group's configuration: its voters and learners.
+    pub fn conf_state(&self) -> ConfState {
+        // Invariant: `group` gave the group a configuration.
+        self.lock()
+            .group(self.group)
+            .conf
+            .clone()
+            .expect("the group has a configuration")
+    }
+
+    /// Record a new configuration, such as one a snapshot carries. Not
+    /// durable until a flush.
+    pub fn set_conf_state(&mut self, conf: ConfState) {
+        let mut l = self.lock();
+        l.group_mut(self.group).conf = Some(conf);
+        l.push_conf(self.group);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, LogStore> {
@@ -679,6 +737,7 @@ struct Replay {
     /// Entries resumed after a gap at this index. Legitimate only if a later
     /// COMPACT record covers it (the segments before it were deleted).
     gap: Option<u64>,
+    conf: Option<ConfState>,
 }
 
 impl Replay {
@@ -791,6 +850,12 @@ fn replay_record(st: &mut BTreeMap<u64, Replay>, id: u64, body: &[u8]) -> io::Re
             }
             Ok((g, 0))
         }
+        KIND_CONF => {
+            let conf =
+                ConfState::parse_from_bytes(b).map_err(|_| bad("undecodable configuration"))?;
+            r.conf = Some(conf);
+            Ok((g, 0))
+        }
         KIND_RESET => {
             r.entries.clear();
             r.snap_index = u64_at(&mut b)?;
@@ -849,7 +914,7 @@ impl Storage for RaftLog {
     fn initial_state(&self) -> raft::Result<RaftState> {
         Ok(RaftState {
             hard_state: self.hard_state(),
-            conf_state: self.conf.clone(),
+            conf_state: self.conf_state(),
         })
     }
 
@@ -903,7 +968,7 @@ impl Storage for RaftLog {
         let m = s.mut_metadata();
         m.index = index;
         m.term = self.term(index)?;
-        m.set_conf_state(self.conf.clone());
+        m.set_conf_state(self.conf_state());
         Ok(s)
     }
 }
@@ -955,6 +1020,71 @@ mod tests {
         let log = open(&vfs);
         assert_eq!(terms(&log), vec![(1, 1), (2, 2)]);
         assert_eq!(log.hard_state(), hs);
+    }
+
+    /// The configuration is data in the log: it survives reopening, a
+    /// later open with other voters does not change it, and every segment
+    /// restates it, so deleting old segments keeps it.
+    // spec: R-K8S-6
+    #[test]
+    fn the_configuration_survives_reopen_and_ignores_later_arguments() {
+        let vfs = SimVfs::new();
+        let other = ConfState::from((vec![1, 2, 3, 4, 5], vec![]));
+        let mut log = RaftLog::open_with(
+            Arc::new(vfs.clone()),
+            conf(),
+            256,
+            Arc::new(InlineWriter::default()),
+        )
+        .unwrap();
+        for i in 1..=40 {
+            log.append(&[ent(i, 1, &[0; 32])]).unwrap();
+            log.flush().unwrap();
+        }
+        log.compact(39).unwrap();
+        log.sync().unwrap();
+        drop(log);
+        let log = RaftLog::open_with(
+            Arc::new(vfs.clone()),
+            other.clone(),
+            256,
+            Arc::new(InlineWriter::default()),
+        )
+        .unwrap();
+        assert_eq!(log.conf_state(), conf());
+        assert_eq!(log.initial_state().unwrap().conf_state, conf());
+        // A new configuration, such as a snapshot's, replaces it.
+        let mut log = log;
+        log.set_conf_state(other.clone());
+        log.sync().unwrap();
+        drop(log);
+        assert_eq!(open(&vfs).conf_state(), other);
+    }
+
+    /// A log written before configurations were recorded adopts the one it
+    /// is next opened with, and keeps it.
+    #[test]
+    fn a_log_without_a_configuration_adopts_one_once() {
+        let vfs = SimVfs::new();
+        // A segment as an older build wrote it: hard state and compaction
+        // point only.
+        {
+            let log = LogStore::open(
+                Arc::new(vfs.clone()),
+                SEGMENT_BYTES,
+                Arc::new(InlineWriter::default()),
+            )
+            .unwrap();
+            let mut l = log.lock().unwrap();
+            l.groups.insert(1, Group::default());
+            l.push_hard(1);
+            l.push_compact(1);
+            l.sync().unwrap();
+        }
+        assert_eq!(open(&vfs).conf_state(), conf());
+        let other = ConfState::from((vec![7], vec![]));
+        let log = RaftLog::open(Arc::new(vfs.clone()), other).unwrap();
+        assert_eq!(log.conf_state(), conf());
     }
 
     #[test]

@@ -168,7 +168,10 @@ How to use it:
   joint configuration (raft-rs's `ConfChangeV2`), so a cluster can grow
   past the size it was created with, replace a lost node and evacuate a
   zone (R-HA-5). Until then the chart refuses to change the size
-  (R-K8S-6). Replication logic: needs approval.
+  (R-K8S-6). The configuration is already data in the log (E-0110);
+  next, a node with empty data beyond the original size waits to be
+  added as a learner instead of bootstrapping, and the leader adds and
+  promotes it. Replication logic: needs approval.
 
 - T-003 · 2026-12-17 · Scans at 5 M keys: 2.3-3.9 k ops/s against
   RocksDB's 5.2 k, point reads close. Profile; likely the block cache

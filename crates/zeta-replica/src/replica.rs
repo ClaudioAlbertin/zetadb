@@ -107,7 +107,9 @@ impl Default for Tuning {
 #[derive(Clone, Debug)]
 pub struct ReplicaConfig {
     pub id: u64,
-    /// Every voter, including this replica. Static in stage 2.
+    /// Every voter, including this replica, when the group is created.
+    /// Afterwards its log's configuration holds and this is ignored
+    /// (E-0110).
     pub voters: Vec<u64>,
     pub db: DbOptions,
     pub tuning: Tuning,
@@ -393,6 +395,7 @@ impl Replica {
     ) -> io::Result<Replica> {
         let db = Db::open(vfs.clone(), "state", cfg.db.clone());
         let db = Arc::new(db.map_err(io_err)?);
+        // The voters only when the log has no configuration yet (E-0110).
         let conf = ConfState::from((cfg.voters.clone(), vec![]));
         let log = RaftLog::open_with(log_vfs, conf, cfg.tuning.segment_bytes, writer)?;
         Self::open_parts(cfg, db, log, false)
@@ -409,6 +412,7 @@ impl Replica {
         log: crate::log::SharedLog,
     ) -> io::Result<Replica> {
         let db = Arc::new(Db::open_range(engine, range).map_err(io_err)?);
+        // The voters only when the log has no configuration yet (E-0110).
         let conf = ConfState::from((cfg.voters.clone(), vec![]));
         let log = RaftLog::group(log, u64::from(range) + 1, conf)?;
         Self::open_parts(cfg, db, log, true)
@@ -542,6 +546,13 @@ impl Replica {
 
     pub fn applied(&self) -> u64 {
         self.applied
+    }
+
+    /// The group's voters, in id order, as its log records them (E-0110).
+    pub fn voters(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.node.raft.prs().conf().voters().ids().iter().collect();
+        v.sort_unstable();
+        v
     }
 
     /// The highest log index this replica knows to be committed.
@@ -1275,6 +1286,12 @@ impl Replica {
                 assert!(back.is_none(), "a snapshot install came back");
                 self.durable_applied = self.durable_applied.max(index);
                 self.snapshots_installed += 1;
+                // The snapshot's configuration is the group's as of its
+                // index; the reset below makes it durable with it.
+                let conf = s.get_metadata().get_conf_state().clone();
+                if conf != self.node.store().conf_state() {
+                    self.node.mut_store().set_conf_state(conf);
+                }
                 self.node.mut_store().apply_snapshot(index, term)?;
                 // The log now durably holds nothing past the snapshot.
                 self.truncate_written(index);

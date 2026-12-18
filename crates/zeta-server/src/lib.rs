@@ -509,6 +509,25 @@ impl Server {
             writer,
         )
         .map_err(|e| Error::Storage(e.to_string()))?;
+        // Each range's voters come from its log once it exists (E-0110):
+        // the arguments only say how to reach them.
+        let stored = store
+            .replica(0)
+            // Invariant: the store opened every range asked for.
+            .expect("range 0 is open")
+            .voters();
+        if stored != voters {
+            eprintln!(
+                "the data's voters are {stored:?}, not {voters:?} as the arguments say: \
+                 the data's hold until membership changes exist"
+            );
+        }
+        for &id in &stored {
+            if id != cfg.id && !cfg.peers.contains_key(&id) {
+                eprintln!("voter {id} has no address: this node cannot reach it");
+            }
+        }
+        let single = stored.len() == 1;
         let (dbs, gates) = ranges
             .iter()
             .map(|&r| {
@@ -556,7 +575,7 @@ impl Server {
                 store,
                 peers: peer_tx.clone(),
                 addrs: cfg.peers.clone(),
-                single: voters.len() == 1,
+                single,
                 cfg: cfg.clone(),
                 waiting: HashMap::new(),
                 next_token: 1,

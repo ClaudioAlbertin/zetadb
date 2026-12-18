@@ -160,7 +160,10 @@ remove stale index entries without the client listing them (R-DATA-3).
    node shared by Raft groups (`LogStore`, E-0078): records carry a group
    id, each group reads and appends through its own `RaftLog` handle, one
    flush makes every group's appends durable, and a segment is deleted
-   once no group needs an entry in it. Today a node runs one group.
+   once no group needs an entry in it. Each group's configuration (its
+   voters) is a record in the log too, restated in every segment: written
+   when the group is created and read back on every start, so a node's
+   arguments never change who votes (R-REPL-3, E-0110).
    Every 64 MiB of applied
    log, a **checkpoint** makes the state durable, and the log is compacted
    up to the newest durable index (on the leader, also no further than what

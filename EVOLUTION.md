@@ -3682,9 +3682,9 @@ changes; like every decision here, open to revisiting.
 
 **Found in review:** the size guard lives in the chart, which `helm
 template` (as Argo CD renders) skips, and a reinstall over kept volumes
-bypasses. A node takes its voters from its arguments on every start, so
-a changed size would change voters without a joint configuration. The
-fix is to make the configuration data in the log, as Raft intends.
+bypasses. A node took its voters from its arguments on every start, so a
+changed size would have changed voters without a joint configuration.
+E-0110 fixes the cause: the configuration is now data in the log.
 
 **Not done.** Zone detection (R-K8S-3): the chart spreads pods over
 zones, but nodes do not yet learn their zone, which nothing reads until
@@ -3704,3 +3704,36 @@ crate for a few lines, and say in the commit message why a new one came
 in. Core crates still take only what runs under the simulator
 (R-EXEC-3).
 
+## E-0110 · 2026-12-18 · Decision · The Raft configuration is data in the log
+
+**Context.** Every node handed raft-rs its voters from its arguments
+(`--peers`, or the StatefulSet's size) on every start, and the log
+recorded none. Restarting nodes with another set would change who votes
+without a joint configuration: during a rolling restart from 3 to 5
+voters, {1, 2} and {3, 4, 5} would each be a majority of the
+configuration its members hold, and two leaders could be elected in one
+term. Raft's design is the opposite: the configuration is set once, when
+the cluster is created, and then changes only through the log.
+
+**Decision** (approved by the owner; on-disk format and replication,
+open to revisiting):
+- A new log record, CONF, holds a group's configuration as raft-rs's
+  `ConfState`. It is written when the group is created, restated at the
+  start of every segment like the hard state, and the latest one holds
+  on replay (R-REPL-3).
+- A node gives its voters to a group only when its log has no
+  configuration yet; afterwards the log's holds and the arguments only
+  say how to reach peers. A node whose arguments disagree says so, and
+  one that has no address for a recorded voter says so.
+- A snapshot's configuration replaces the group's when it is installed,
+  as raft-rs's own restore does, so the record stays right once
+  configuration changes exist.
+- A log from before CONF records adopts, once, the voters it is next
+  opened with (R-STOR-2). An older build cannot read a log with CONF
+  records: downgrades are not supported across this change.
+
+**What it does not do yet.** Nothing proposes a configuration change:
+that is T-051. A new node with empty data still bootstraps from its
+arguments: one beyond a cluster's original size records a configuration
+of its own, but with an empty log it never wins a vote, so it only sits
+unready. Joining as a learner (T-051) replaces that.

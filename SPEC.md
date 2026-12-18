@@ -754,6 +754,13 @@ The system tolerates, with no data loss:
   check-quorum are enabled. Leaders are spread evenly across nodes and zones
   (R-PART-3). Heartbeats are coalesced per node pair rather than sent per
   range. All of a node's ranges share one write-ahead log (R-STOR-5).
+- **R-REPL-3** [PROPOSED] **The configuration is data** (E-0110). A
+  range's voters and learners are recorded in its log when the range is
+  created, and later only through the log: a configuration change, or a
+  snapshot that carries one. A node takes them from its own data on every
+  start, never from its arguments, which only say how to reach its peers.
+  A log written before configurations were recorded adopts, once, the
+  voters it is next opened with.
 - **R-HA-2** **Leaseholder reads.** Each range has a leaseholder, normally the
   same node as the Raft leader. It serves `strong` reads (R-CONS-1)
   locally, without a consensus round. The lease relies on a bounded
@@ -906,8 +913,10 @@ The system tolerates, with no data loss:
   `<pod>.<headless service>:<port>`. Every member derives the same voters
   from the StatefulSet's name and size alone, so neither a restart nor a
   partial view of DNS can form a second cluster (R-K8S-2): each range
-  needs a majority of those voters to elect a leader. A pod beyond the
-  size is refused, and the chart refuses to
+  needs a majority of those voters to elect a leader. The size is used
+  only when a node's data is created: afterwards its voters come from its
+  data (R-REPL-3), so restarting with another size changes no range's
+  voters. A pod beyond the size is refused, and the chart refuses to
   change the size or the range count of a cluster that exists. Pods start in parallel, and the
   headless Service publishes them before they are ready, since no member
   can be ready before a majority runs.
