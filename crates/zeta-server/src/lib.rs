@@ -806,16 +806,23 @@ impl Server {
             },
             None => None,
         };
+        // The connections belong to this task: stopping it (a stop or a
+        // kill) closes them, as the end of the process would. Otherwise a
+        // stopped node's connections would keep answering for it.
         let accept = tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
             loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        tokio::spawn(handle_conn(stream, ctx.clone()));
-                    }
-                    Err(e) => {
-                        eprintln!("accept failed: {e}");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
+                tokio::select! {
+                    r = listener.accept() => match r {
+                        Ok((stream, _)) => {
+                            conns.spawn(handle_conn(stream, ctx.clone()));
+                        }
+                        Err(e) => {
+                            eprintln!("accept failed: {e}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    },
+                    Some(_) = conns.join_next(), if !conns.is_empty() => {}
                 }
             }
         });
