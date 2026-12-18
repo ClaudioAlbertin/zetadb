@@ -215,6 +215,43 @@ nothing changes beyond noise. Zeta now does 2.7 times Postgres on W7 and
 2.9 times on W2 with one node at 16 in flight, and 3.4 to 3.6 times
 against Postgres with two standbys.
 
+## After blob files, replica threads and read gates (2026-12-18)
+
+The same comparison after blob files (E-0102), replica threads (E-0103)
+and strong reads served on the request's task under a lease (E-0104),
+with W1 added: `WORKLOADS=w1,w2,w7 INFLIGHT=<k> scripts/bench-stage2.sh
+20 200000 64 zeta1,zeta3,postgres,pgsync`, one run per cell, 2 CPUs per
+node as before (so one replica thread per node, one range).
+
+| ops/s (p99) | 1 in flight | 16 in flight |
+|---|---|---|
+| W1 point read, Zeta 1 node | **183 k** (1.1 ms) | **226 k** (18 ms) |
+| W1 point read, Postgres 1 node | 65 k (3.6 ms) | 130 k (83 ms) |
+| W1 point read, Zeta 3 nodes | **184 k** (1.1 ms) | **230 k** (18 ms) |
+| W1 point read, Postgres 3 nodes | 65 k (3.7 ms) | 130 k (80 ms) |
+| W2 insert, Zeta 1 node | 20.0 k (8 ms) | **73.1 k** (41 ms) |
+| W2 insert, Postgres 1 node | **23.6 k** (20 ms) | 24.0 k (74 ms) |
+| W2 insert, Zeta 3 nodes | 12.1 k (14 ms) | **48.0 k** (98 ms) |
+| W2 insert, Postgres 3 nodes | **12.7 k** (13 ms) | 12.8 k (150 ms) |
+| W7 transfer, Zeta 1 node | **28.5 k** (6.5 ms) | **63.5 k** (39 ms) |
+| W7 transfer, Postgres 1 node | 17.5 k (23 ms) | 20.1 k (92 ms) |
+| W7 transfer, Zeta 3 nodes | **12.2 k** (17 ms) | **52 k** (40-46 ms)* |
+| W7 transfer, Postgres 3 nodes | 11.4 k (14 ms) | 9.4 k (235 ms) |
+
+\* In this run the cell gave 32.7 k with a 4 s stall (p99.9 4.0 s);
+eight reruns of it alone, with the builds from before and after each of
+the night's changes, all gave 50-53 k with p99 39-46 ms, so the stall
+is not one of the changes. Its cause is not yet known (T-045).
+
+Against the last table: W1 is new, and reads now run on every core, so
+Zeta serves 1.8 to 2.8 times Postgres's reads; W2 with one node and one
+in flight rises from 15.4 k to 20.0 k (blob files halve its storage
+writes), and W7 with one node from 24.0 k to 28.5 k at one in flight and
+57.5 k to 63.5 k at sixteen. Postgres still wins W2 with one request in
+flight, where each Zeta commit waits for its own fsync. With 16 in
+flight Zeta does 3 times Postgres on W2 and W7 with one node, and 3.7
+to 5.5 times against Postgres with two standbys.
+
 ## One range against six (2026-12-17)
 
 Three Zeta nodes, the dataset spread over 12 keyspaces, run as one range

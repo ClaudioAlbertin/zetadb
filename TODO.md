@@ -84,6 +84,11 @@ How to use it:
   at 2, 4 and 8 cores on this host (10 cores) before choosing; keep the
   range-threads design as the default candidate, open to the others.
 
+- T-045 · 2026-12-18 · A 3-node W7 run at 16 in flight, right after W1
+  and W2 in the same script run, stalled for about 4 s (32.7 k, p99.9
+  4.0 s) where reruns on their own give 50-53 k (BENCHMARKS, 2026-12-18).
+  Find out whether a leader moved or an election ran, and why: record
+  leader changes and elections in the benchmark's output.
 - T-044 · 2026-12-18 · From the review of E-0103 and E-0104. (1) No
   simulated test serves reads through the read gate: move `lease_until`
   into zeta-replica behind the injected clock and have the simulator
