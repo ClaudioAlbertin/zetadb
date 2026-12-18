@@ -322,6 +322,11 @@ fn decided(m: &[u8]) -> Result<CrossOutcome> {
     })
 }
 
+/// The prepare's commit timestamp in a stored intent.
+pub(crate) fn intent_ts(b: &[u8]) -> Result<u64> {
+    Reader(b).u64()
+}
+
 /// A prepared part, as stored until it is resolved: `ts` is the prepare's
 /// commit timestamp.
 struct Intent {

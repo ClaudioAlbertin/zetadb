@@ -475,3 +475,63 @@ fn a_part_reading_a_locked_key_gives_way() {
         "once the holder commits, the condition holds"
     );
 }
+
+/// An unresolved part holds a range's resolved timestamp just below its
+/// prepare's: its resolve may still commit there. Reads above wait.
+// spec: R-TXN-10, R-CONS-4
+#[test]
+fn an_unresolved_part_holds_back_the_resolved_timestamp() {
+    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+    setup(&db, &mut Model::new());
+    let put = |pk: u64| WriteOp::Put {
+        keyspace: "b".into(),
+        pk: zeta_core::tuple![pk],
+        value: vec![1],
+        keys: None,
+        cond: None,
+    };
+    let apply = |index: u64, stamp: u64, op: BatchOp| {
+        db.stamp_next(stamp);
+        db.apply_batch_from_at(&[op], &[], Some(index)).unwrap()
+    };
+    let base = db.applied_index();
+    apply(base + 1, 100, BatchOp::Write(put(1)));
+    assert_eq!(db.resolved_ts().unwrap(), 100);
+    let prepare = BatchOp::Cross(CrossOp::Prepare {
+        id: 5,
+        anchor: 1,
+        age: 1,
+        part: Txn {
+            conditions: Vec::new(),
+            ops: vec![put(2)],
+        },
+        participants: Vec::new(),
+    });
+    apply(base + 2, 200, prepare);
+    apply(base + 3, 300, BatchOp::Write(put(3)));
+    assert_eq!(db.resolved_ts().unwrap(), 199, "below the prepare");
+    assert!(matches!(
+        db.at(250),
+        Err(Error::NotResolved { resolved: 199 })
+    ));
+    assert!(
+        db.at(199)
+            .unwrap()
+            .get("b", &zeta_core::tuple![1u64])
+            .unwrap()
+            .is_some()
+    );
+    let resolve = BatchOp::Cross(CrossOp::Resolve {
+        id: 5,
+        commit: true,
+        at: 0,
+        ts: 250,
+    });
+    apply(base + 4, 400, resolve);
+    assert_eq!(db.resolved_ts().unwrap(), 400, "nothing pending");
+    let view = db.at(260).unwrap();
+    assert!(view.get("b", &zeta_core::tuple![2u64]).unwrap().is_some());
+    assert!(view.get("b", &zeta_core::tuple![3u64]).unwrap().is_none());
+    let view = db.at(249).unwrap();
+    assert!(view.get("b", &zeta_core::tuple![2u64]).unwrap().is_none());
+}

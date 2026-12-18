@@ -58,7 +58,7 @@ pub fn op_index(op: Option<&Op>) -> usize {
 pub const INVALID: usize = OPS.len() - 1;
 
 /// Error codes, the `code` label, indexed by the wire's `ErrorCode`.
-const CODES: [&str; 19] = [
+const CODES: [&str; 21] = [
     "unspecified",
     "keyspace_not_found",
     "index_not_found",
@@ -78,6 +78,8 @@ const CODES: [&str; 19] = [
     "out_of_range",
     "conflict",
     "locked",
+    "snapshot_expired",
+    "not_resolved",
 ];
 
 /// Upper bounds of the latency buckets, in microseconds: 100 µs to 10 s,

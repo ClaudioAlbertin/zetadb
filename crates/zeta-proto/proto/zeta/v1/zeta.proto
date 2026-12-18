@@ -377,6 +377,11 @@ enum ErrorCode {
   // Between nodes only: a key is locked by a cross-range transaction;
   // `message` is its anchor range, id and age.
   LOCKED = 18;
+  // A read at a timestamp older than the history kept (R-CONS-2).
+  SNAPSHOT_EXPIRED = 19;
+  // Between nodes only: a read at a timestamp this replica has not
+  // resolved yet; `message` is the timestamp it has resolved (R-CONS-4).
+  NOT_RESOLVED = 20;
 }
 
 message Error {

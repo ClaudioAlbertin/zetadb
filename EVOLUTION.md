@@ -4221,3 +4221,31 @@ an instant later; single-range writes give way to such locks instead. A
 refusing prepare now gives way too when any key it read is locked. The
 cross-range model test found it only at seed 82, past the 40 seeds the
 quick tier runs, which is why the scaled run in the full tier exists.
+
+## E-0127 · 2026-12-18 · Decision · Reads at a timestamp, from the log alone
+
+A range now reads as of any timestamp between two bounds, both worked
+out from its stored state, with no new protocol.
+
+- **Resolved timestamp.** The last commit timestamp, or one below the
+  lowest prepare timestamp among the range's stored intents, since a
+  resolve commits at or above its prepare. It is computed by scanning
+  the intents when asked, rather than kept up to date on every apply:
+  intents are few, the scan is a seek when there are none, and nothing
+  has to be rebuilt after a restart or an install.
+- **History floor.** The engine's horizon, or the commit timestamp of
+  the last installed snapshot if later: an install brings each key's
+  newest version only, so earlier reads would miss overwritten values.
+  An engine is shared by many ranges, so an install cannot raise the
+  shared horizon; each range records its own floor in a meta key.
+- **The view and both bounds come from one engine view**, so an install
+  or an apply between the checks and the read cannot slip in.
+- The catalog read is the current one, so a keyspace or index created
+  after the timestamp reads as empty there. Reads at a timestamp never
+  wait for locks, since anything not yet resolved commits above it.
+
+Too fresh a timestamp fails with `NotResolved`, carrying the resolved
+timestamp; like `Locked`, it never reaches a client: the node is to wait
+or send the read elsewhere (R-CONS-5). `SnapshotExpired` (R-CONS-2) is
+the client-facing error below the floor. Both get wire codes, which is
+pre-approved before the first release.

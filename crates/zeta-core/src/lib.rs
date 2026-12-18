@@ -24,7 +24,7 @@ pub mod tuple;
 pub mod types;
 pub mod vfs;
 
-pub use db::{Db, DbOptions};
+pub use db::{At, Db, DbOptions};
 pub use error::{Error, Result};
 pub use tuple::{Component, Tuple};
 pub use types::*;

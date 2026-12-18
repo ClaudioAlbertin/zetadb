@@ -261,10 +261,18 @@ pub fn same_txn(a: &Result<TxnOutcome>, b: &Result<TxnOutcome>) -> bool {
 
 /// Scan through the engine page by page and return everything.
 pub fn scan_paged(db: &Db, req: &ScanRequest) -> Result<Vec<ScanItem>> {
+    scan_paged_with(|r| db.scan(r), req)
+}
+
+/// Every page of a scan made by `scan`.
+pub fn scan_paged_with(
+    scan: impl Fn(&ScanRequest) -> Result<ScanPage>,
+    req: &ScanRequest,
+) -> Result<Vec<ScanItem>> {
     let mut req = req.clone();
     let mut out = Vec::new();
     loop {
-        let page = db.scan(&req)?;
+        let page = scan(&req)?;
         assert!(
             page.items.len() <= req.limit as usize,
             "page larger than limit"
@@ -287,6 +295,14 @@ pub fn state_diff(db: &Db, model: &Model) -> Option<String> {
             model.last_version()
         ));
     }
+    records_diff(|r| db.scan(r), model)
+}
+
+/// Compare every keyspace and index read by `scan` with the model.
+pub fn records_diff(
+    scan: impl Fn(&ScanRequest) -> Result<ScanPage>,
+    model: &Model,
+) -> Option<String> {
     for ks in model.keyspace_names() {
         let mut indexes: Vec<Option<String>> = vec![None];
         indexes.extend(model.indexes(&ks).into_iter().map(|i| Some(i.name)));
@@ -300,7 +316,7 @@ pub fn state_diff(db: &Db, model: &Model) -> Option<String> {
                 limit: 7,
                 cursor: None,
             };
-            let got = scan_paged(db, &req);
+            let got = scan_paged_with(&scan, &req);
             let want = model.scan_all(&req);
             if !same(&got, &want) {
                 return Some(format!(

@@ -79,6 +79,10 @@ const LAST_VERSION: &str = "last_version";
 const SESSION_CLOCK: &str = "session_clock";
 const APPLIED_INDEX: &str = "applied_index";
 const COMMIT_TS: &str = "commit_ts";
+/// The commit timestamp of the last snapshot installed: the range holds no
+/// history below it (R-STOR-4). Sorts after `COMMIT_TS`, so an install
+/// meets the snapshot's commit timestamp before it writes this.
+const HISTORY_FLOOR: &str = "history_floor";
 /// How long versions are kept for reads at a timestamp: the snapshot
 /// retention of R-CONS-2 and R-STOR-4.
 const HISTORY_MS: u64 = 30_000;
@@ -255,6 +259,8 @@ impl Db {
                 layout::meta_key(self.sys, SNAPSHOT),
                 [index.to_be_bytes(), term.to_be_bytes()].concat(),
             ),
+            // Filled in with the snapshot's commit timestamp once read.
+            (layout::meta_key(self.sys, HISTORY_FLOOR), Vec::new()),
         ];
         overrides.sort();
         SnapshotStage {
@@ -267,6 +273,7 @@ impl Db {
                 self.store.run_sink()
             },
             ts: self.commit_ts(),
+            commit_ts: 0,
             old: self.shared.then(|| self.store.read()),
             begun: self.shared.then(|| self.write_mark()),
             overrides,
@@ -346,13 +353,20 @@ impl Db {
         // least that of the version they replace and at most the next
         // commit's.
         let own = stage.ts;
+        let commit_key = layout::meta_key(self.sys, COMMIT_TS);
         for_each_pair(data, |k, ts, v| {
+            if k == commit_key.as_slice() {
+                stage.commit_ts = u64::from_be_bytes(
+                    v.try_into()
+                        .map_err(|_| Error::Corruption("bad snapshot commit_ts".into()))?,
+                );
+            }
             while stage
                 .overrides
                 .first()
                 .is_some_and(|(ok, _)| ok.as_slice() < k)
             {
-                let (ok, ov) = stage.overrides.remove(0);
+                let (ok, ov) = stage.take_override();
                 self.stage_put(stage, Some(&ok), own, &ov)?;
             }
             if stage
@@ -360,14 +374,15 @@ impl Db {
                 .first()
                 .is_some_and(|(ok, _)| ok.as_slice() == k)
             {
-                let (ok, ov) = stage.overrides.remove(0);
+                let (ok, ov) = stage.take_override();
                 self.stage_put(stage, Some(&ok), ts.max(own), &ov)
             } else {
                 self.stage_put(stage, Some(k), ts, v)
             }
         })?;
         if last {
-            for (ok, ov) in std::mem::take(&mut stage.overrides) {
+            while !stage.overrides.is_empty() {
+                let (ok, ov) = stage.take_override();
                 self.stage_put(stage, Some(&ok), own, &ov)?;
             }
             self.stage_put(stage, None, 0, &[])?;
@@ -521,11 +536,23 @@ pub struct SnapshotStage {
     overrides: Vec<(Vec<u8>, Vec<u8>)>,
     /// The range's last commit timestamp when the stage began.
     ts: u64,
+    /// The snapshot's commit timestamp, once its entry was read.
+    commit_ts: u64,
     bytes: u64,
     done: bool,
 }
 
 impl SnapshotStage {
+    /// The next override to write; the history floor's value is the
+    /// snapshot's commit timestamp, read by now if the snapshot has one.
+    fn take_override(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let (k, mut v) = self.overrides.remove(0);
+        if v.is_empty() {
+            v = self.commit_ts.to_be_bytes().to_vec();
+        }
+        (k, v)
+    }
+
     /// The log index the snapshot was taken at.
     pub fn index(&self) -> u64 {
         self.index
@@ -608,15 +635,7 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
                 Ok(true)
             },
         )?;
-        let meta_u64 = |name: &str| -> Result<u64> {
-            match view.get(&layout::meta_key(sys, name))? {
-                Some(b) => Ok(u64::from_be_bytes(
-                    b.try_into()
-                        .map_err(|_| Error::Corruption(format!("bad {name}")))?,
-                )),
-                None => Ok(0),
-            }
-        };
+        let meta_u64 = |name: &str| meta_u64_in(&view, sys, name);
         let mut sessions = Sessions::default();
         sessions.clock = meta_u64(SESSION_CLOCK)?;
         // Session ids are random: a key may continue with any byte.
@@ -1265,14 +1284,17 @@ impl Db {
         }
     }
 
-    /// The record at `pk_enc`, or `Locked` (R-TXN-6).
+    /// The record at `pk_enc`, or `Locked` (R-TXN-6) if `locks`.
     fn read_unlocked(
         &self,
         view: &crate::lsm::ReadView,
+        locks: bool,
         ks: &KeyspaceDef,
         pk_enc: &[u8],
     ) -> Result<Option<Record>> {
-        self.check_lock(view, &layout::record_key(ks.id, pk_enc))?;
+        if locks {
+            self.check_lock(view, &layout::record_key(ks.id, pk_enc))?;
+        }
         read_record(view, ks, pk_enc)
     }
 
@@ -1298,16 +1320,100 @@ impl Db {
     // ---- reads ------------------------------------------------------------
 
     pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
-        let cat = self.catalog();
-        let ks = cat.get(keyspace)?;
-        let pk_enc = encode_key(pk)?;
-        let view = self.store.read();
-        self.check_lock(&view, &layout::record_key(ks.id, &pk_enc))?;
-        read_record(&view, ks, &pk_enc)
+        self.get_in(&self.store.read(), true, keyspace, pk)
     }
 
     /// Exact lookup on a unique index.
     pub fn get_by(&self, keyspace: &str, index: &str, key: &Tuple) -> Result<Option<Record>> {
+        self.get_by_in(&self.store.read(), true, keyspace, index, key)
+    }
+
+    pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
+        self.scan_in(&self.store.read(), true, req)
+    }
+
+    /// The range's state at commit timestamp `ts`, to read from (R-STOR-4,
+    /// R-CONS-3). `NotResolved` if a change may still commit at or below
+    /// `ts`, and `SnapshotExpired` if `ts` is below the history this
+    /// replica keeps. Its reads never meet locks: whatever commits later
+    /// commits above `ts`.
+    ///
+    /// The catalog is the current one: a keyspace or index created after
+    /// `ts` reads as empty there.
+    pub fn at(&self, ts: u64) -> Result<At<'_>> {
+        let now = self.store.read();
+        let resolved = self.resolved_in(&now)?;
+        if ts > resolved {
+            return Err(Error::NotResolved { resolved });
+        }
+        // The horizon after taking the view: a flush or compaction that
+        // dropped versions for a later horizon raised it before installing
+        // its runs.
+        if ts < self.floor_in(&now)?.max(self.store.horizon()) {
+            return Err(Error::SnapshotExpired);
+        }
+        Ok(At {
+            db: self,
+            view: now.at(ts),
+            ts,
+        })
+    }
+
+    /// The range's resolved timestamp (R-TXN-10): no change will ever
+    /// commit at or below it.
+    pub fn resolved_ts(&self) -> Result<u64> {
+        self.resolved_in(&self.store.read())
+    }
+
+    /// The oldest timestamp this replica can read the range at (R-STOR-4):
+    /// the history horizon, or the last installed snapshot's commit
+    /// timestamp if later.
+    pub fn history_floor(&self) -> Result<u64> {
+        Ok(self.floor_in(&self.store.read())?.max(self.store.horizon()))
+    }
+
+    /// The last commit timestamp in `view`, or just below the lowest
+    /// prepare timestamp of an unresolved part: its resolve commits at or
+    /// above that.
+    fn resolved_in(&self, view: &crate::lsm::ReadView) -> Result<u64> {
+        let mut resolved = meta_u64_in(view, self.sys, COMMIT_TS)?;
+        let (lo, hi) = layout::prefix_range(&layout::prefix(self.sys, layout::INTENT_INDEX));
+        view.scan(as_ref(&lo), as_ref(&hi), false, |_, v| {
+            resolved = resolved.min(crate::cross::intent_ts(v)?.saturating_sub(1));
+            Ok(true)
+        })?;
+        Ok(resolved)
+    }
+
+    /// The commit timestamp of the last snapshot installed in `view`.
+    fn floor_in(&self, view: &crate::lsm::ReadView) -> Result<u64> {
+        meta_u64_in(view, self.sys, HISTORY_FLOOR)
+    }
+
+    fn get_in(
+        &self,
+        view: &crate::lsm::ReadView,
+        locks: bool,
+        keyspace: &str,
+        pk: &Tuple,
+    ) -> Result<Option<Record>> {
+        let cat = self.catalog();
+        let ks = cat.get(keyspace)?;
+        let pk_enc = encode_key(pk)?;
+        if locks {
+            self.check_lock(view, &layout::record_key(ks.id, &pk_enc))?;
+        }
+        read_record(view, ks, &pk_enc)
+    }
+
+    fn get_by_in(
+        &self,
+        view: &crate::lsm::ReadView,
+        locks: bool,
+        keyspace: &str,
+        index: &str,
+        key: &Tuple,
+    ) -> Result<Option<Record>> {
         let cat = self.catalog();
         let ks = cat.get(keyspace)?;
         let idx = ks.index(index)?;
@@ -1320,12 +1426,13 @@ impl Db {
         if key_enc.len() > MAX_KEY_BYTES {
             return Err(Error::LimitExceeded("key size"));
         }
-        let view = self.store.read();
         let entry = layout::unique_entry_key(ks.id, idx.id, &key_enc);
-        self.check_lock(&view, &entry)?;
+        if locks {
+            self.check_lock(view, &entry)?;
+        }
         match view.get(&entry)? {
             None => Ok(None),
-            Some(pk_enc) => match self.read_unlocked(&view, ks, &pk_enc)? {
+            Some(pk_enc) => match self.read_unlocked(view, locks, ks, &pk_enc)? {
                 Some(r) => Ok(Some(r)),
                 None => Err(Error::Corruption(format!(
                     "index {index} points to a missing record"
@@ -1334,7 +1441,12 @@ impl Db {
         }
     }
 
-    pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
+    fn scan_in(
+        &self,
+        view: &crate::lsm::ReadView,
+        locks: bool,
+        req: &ScanRequest,
+    ) -> Result<ScanPage> {
         let cat = self.catalog();
         let ks = cat.get(&req.keyspace)?;
         let idx: Option<&IndexMeta> = req.index.as_deref().map(|i| ks.index(i)).transpose()?;
@@ -1360,8 +1472,9 @@ impl Db {
                 lo = Bound::Excluded(c.clone());
             }
         }
-        let view = self.store.read();
-        self.check_keyspace_locks(&view, ks.id)?;
+        if locks {
+            self.check_keyspace_locks(view, ks.id)?;
+        }
         let mut items = Vec::new();
         let mut bytes = 0usize;
         let mut last_key: Option<Vec<u8>> = None;
@@ -1383,7 +1496,7 @@ impl Db {
                         return Err(Error::Corruption("malformed index entry".into()));
                     }
                     let pk_enc = if i.unique { v } else { &rest[used + 1..] };
-                    let record = read_record(&view, ks, pk_enc)?.ok_or_else(|| {
+                    let record = read_record(view, ks, pk_enc)?.ok_or_else(|| {
                         Error::Corruption(format!("index {} points to a missing record", i.name))
                     })?;
                     ScanItem { key: ikey, record }
@@ -1399,6 +1512,44 @@ impl Db {
             items,
             cursor: if full { last_key } else { None },
         })
+    }
+}
+
+/// The range's state at one commit timestamp ([`Db::at`]).
+pub struct At<'a> {
+    db: &'a Db,
+    view: crate::lsm::ReadView,
+    ts: u64,
+}
+
+impl At<'_> {
+    /// The commit timestamp read at.
+    pub fn ts(&self) -> u64 {
+        self.ts
+    }
+
+    pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
+        self.db.get_in(&self.view, false, keyspace, pk)
+    }
+
+    /// Exact lookup on a unique index.
+    pub fn get_by(&self, keyspace: &str, index: &str, key: &Tuple) -> Result<Option<Record>> {
+        self.db.get_by_in(&self.view, false, keyspace, index, key)
+    }
+
+    pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
+        self.db.scan_in(&self.view, false, req)
+    }
+}
+
+/// A `u64` meta value of range `sys` in `view`, 0 if unset.
+fn meta_u64_in(view: &crate::lsm::ReadView, sys: u32, name: &str) -> Result<u64> {
+    match view.get(&layout::meta_key(sys, name))? {
+        Some(b) => Ok(u64::from_be_bytes(
+            b.try_into()
+                .map_err(|_| Error::Corruption(format!("bad {name}")))?,
+        )),
+        None => Ok(0),
     }
 }
 

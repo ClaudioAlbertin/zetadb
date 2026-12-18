@@ -891,6 +891,8 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::OutOfRange { .. } => (C::OutOfRange, None),
         Error::Conflict => (C::Conflict, None),
         Error::Locked { .. } => (C::Locked, None),
+        Error::SnapshotExpired => (C::SnapshotExpired, None),
+        Error::NotResolved { .. } => (C::NotResolved, None),
     };
     // The detail carried in each variant travels in `message`.
     let message = match e {
@@ -903,6 +905,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         | Error::Corruption(s) => s.clone(),
         Error::NotLeader { leader } => leader.clone().unwrap_or_default(),
         Error::Locked { anchor, id, age } => format!("{anchor} {id:032x} {age}"),
+        Error::NotResolved { resolved } => resolved.to_string(),
         _ => String::new(),
     };
     let (change, counter_value) = match e {
@@ -970,6 +973,11 @@ pub fn error_from_pb(e: pb::Error) -> Error {
                 _ => Error::Unavailable(format!("malformed LOCKED error: {m}")),
             }
         }
+        C::SnapshotExpired => Error::SnapshotExpired,
+        C::NotResolved => match m.parse() {
+            Ok(resolved) => Error::NotResolved { resolved },
+            Err(_) => Error::Unavailable(format!("malformed NOT_RESOLVED error: {m}")),
+        },
         C::Unspecified => Error::Unavailable(format!("unknown error code {}: {m}", e.code)),
     }
 }
@@ -1134,6 +1142,8 @@ mod tests {
                 id: u128::MAX - 1,
                 age: 12,
             },
+            Error::SnapshotExpired,
+            Error::NotResolved { resolved: u64::MAX },
         ] {
             assert_eq!(error_from_pb(error_to_pb(&e)), e);
         }

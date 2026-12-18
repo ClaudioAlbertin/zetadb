@@ -470,6 +470,16 @@ blocking apply (E-0037).
   takes the timestamp of the version it hides (E-0125). A batch with no
   operations, which only records a new leader's empty entries as
   applied, keeps the commit timestamp.
+- **Reads at a timestamp (R-CONS-3, E-0127).** `Db::at(ts)` gives the
+  range as of `ts`, with `get`, `get_by` and `scan`, which never meet
+  locks. It takes one view and checks `ts` against two bounds read in
+  it. The **resolved timestamp** is the last commit timestamp, or just
+  below the lowest prepare timestamp among the range's stored intents;
+  above it the read fails with `NotResolved`, which stays between
+  nodes. The **history floor** is the engine's horizon, or the commit
+  timestamp of the last installed snapshot (meta key `history_floor`,
+  written by the install) if later; below it the read fails with
+  `SnapshotExpired`.
 - A writer copies keys and values into 1 MiB chunks held under the write
   lock, and the memtable keeps them as slices of those chunks (`Bytes`),
   with one version inline per key; one of 128 KiB or more gets its own

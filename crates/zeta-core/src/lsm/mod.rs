@@ -1647,6 +1647,17 @@ pub struct ReadView {
 }
 
 impl ReadView {
+    /// The same state, read at commit timestamp `ts` instead. The caller
+    /// checks `ts` against the history horizon after taking this view
+    /// (see [`Lsm::read_at`]).
+    pub fn at(&self, ts: u64) -> ReadView {
+        ReadView {
+            version: self.version.clone(),
+            seq: self.seq,
+            ts,
+        }
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get_with(key, |v| v.map(<[u8]>::to_vec))
     }

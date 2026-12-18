@@ -59,6 +59,15 @@ pub enum Error {
     /// A cross-range transaction met another one and gave way to it, so it
     /// did nothing; retrying is safe (R-TXN-6).
     Conflict,
+    /// A read at a timestamp below the history this replica keeps
+    /// (R-CONS-2, R-STOR-4).
+    SnapshotExpired,
+    /// A read at a timestamp above what this replica has resolved: a change
+    /// may still commit at or below it (R-CONS-4). Never reaches a client:
+    /// the node waits or sends the read elsewhere (R-CONS-5).
+    NotResolved {
+        resolved: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -94,6 +103,10 @@ impl fmt::Display for Error {
                 )
             }
             Error::Conflict => write!(f, "conflict with another transaction; retry"),
+            Error::SnapshotExpired => write!(f, "snapshot expired"),
+            Error::NotResolved { resolved } => {
+                write!(f, "timestamp not resolved yet (resolved up to {resolved})")
+            }
         }
     }
 }
