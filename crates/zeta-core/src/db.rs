@@ -78,6 +78,9 @@ const LAST_VERSION: &str = "last_version";
 const SESSION_CLOCK: &str = "session_clock";
 const APPLIED_INDEX: &str = "applied_index";
 const COMMIT_TS: &str = "commit_ts";
+/// How long versions are kept for reads at a timestamp: the snapshot
+/// retention of R-CONS-2 and R-STOR-4.
+const HISTORY_MS: u64 = 30_000;
 
 impl Db {
     /// How far behind the storage engine is, for write pacing (R-LAT-4).
@@ -141,11 +144,11 @@ impl Db {
     /// applied on different threads build theirs at once (R-PERF-4): its
     /// keys are its own, and its writes are serialized by `writer` or by
     /// the one thread applying it.
-    fn commit<T>(&self, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
+    fn commit<T>(&self, ts: u64, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
         if self.shared {
-            self.store.write_disjoint(f)
+            self.store.write_disjoint(ts, f)
         } else {
-            self.store.write(f)
+            self.store.write_at(ts, f)
         }
     }
 
@@ -252,14 +255,18 @@ impl Db {
             ),
         ];
         overrides.sort();
+        // The snapshot's keys replace versions this replica committed, and
+        // come before the entries after the snapshot: this replica's last
+        // commit timestamp lies between (R-STOR-4).
+        let ts = self.commit_ts();
         SnapshotStage {
             index,
             // A shared engine keeps the other ranges' keys: the snapshot
             // replaces only this range's, deleting those it no longer has.
             sink: if self.shared {
-                self.store.range_sink()
+                self.store.range_sink(ts)
             } else {
-                self.store.run_sink()
+                self.store.run_sink(ts)
             },
             old: self.shared.then(|| self.store.read()),
             begun: self.shared.then(|| self.write_mark()),
@@ -677,7 +684,11 @@ impl Db {
     /// Note that the state now reflects log index `i`: freeze the memtable
     /// once it is full. Infallible, so a write that succeeded is never
     /// reported as failed.
-    fn written(&self, i: u64) {
+    /// After applying log entry `i`, committed at `ts`.
+    fn written(&self, i: u64, ts: u64) {
+        // Keep the history reads at a timestamp need (R-STOR-4).
+        self.store
+            .set_horizon(ts.saturating_sub(crate::hlc::from_millis(HISTORY_MS)));
         if !self.shared
             && self.store.active_bytes() >= self.store.memtable_bytes()
             && i <= self.freeze_limit()
@@ -778,14 +789,14 @@ impl Db {
                 .collect(),
         };
         self.store.make_room()?;
-        self.commit(|tx| {
+        self.commit(ts, |tx| {
             tx.insert(&layout::catalog_key(self.sys, name), &def.encode())?;
             record_applied(self.sys, tx, at, ts)
         })?;
         if let Some(i) = at {
             w.applied = i;
             w.commit_ts = ts;
-            self.written(i);
+            self.written(i, ts);
         }
         w.catalog_changes += 1;
         self.publish(cat, def);
@@ -824,14 +835,14 @@ impl Db {
             unique: index.unique,
         });
         self.store.make_room()?;
-        self.commit(|tx| {
+        self.commit(ts, |tx| {
             tx.insert(&layout::catalog_key(self.sys, keyspace), &def.encode())?;
             record_applied(self.sys, tx, at, ts)
         })?;
         if let Some(i) = at {
             w.applied = i;
             w.commit_ts = ts;
-            self.written(i);
+            self.written(i, ts);
         }
         w.catalog_changes += 1;
         self.publish(cat, def);
@@ -939,7 +950,7 @@ impl Db {
         let mut locks = guard.locks;
         let mut touched = Vec::new();
         self.store.make_room()?;
-        let results = self.commit(|w| {
+        let results = self.commit(ts, |w| {
             let mut results = Vec::with_capacity(ops.len());
             for (i, op) in ops.iter().enumerate() {
                 let origin = origins.get(i).copied().flatten();
@@ -1083,7 +1094,7 @@ impl Db {
         if let Some(i) = at {
             guard.applied = i;
             guard.commit_ts = ts;
-            self.written(i);
+            self.written(i, ts);
         }
         Ok(results)
     }
@@ -1101,7 +1112,7 @@ impl Db {
             None
         };
         self.store.make_room()?;
-        self.commit(|w| {
+        self.commit(ts, |w| {
             if let Some(old) = evict {
                 w.remove(&layout::session_key(self.sys, old))?;
                 let (lo, hi) = (
@@ -1136,7 +1147,7 @@ impl Db {
         if let Some(i) = at {
             guard.applied = i;
             guard.commit_ts = ts;
-            self.written(i);
+            self.written(i, ts);
         }
         Ok(())
     }

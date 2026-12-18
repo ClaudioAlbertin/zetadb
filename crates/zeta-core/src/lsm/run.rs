@@ -10,8 +10,10 @@
 //!           E-0045, and rejected until implemented)
 //!           3 blob: the value is in a blob file; value: a pointer,
 //!           blob file number:u64 offset:u64 length:u32 crc32c:u32
-//!           ts: the version's timestamp, for MVCC (E-0045); 0 until then.
-//!           Entries are ordered by key, then by ts descending.
+//!           ts: the version's commit timestamp (MVCC, R-STOR-4).
+//!           Entries are ordered by key, then by ts descending: a key's
+//!           versions are next to each other, newest first, and may span
+//!           blocks.
 //! index  := (klen:u32 first_key offset:u64 len:u32)*
 //! bloom  := k:u8 bits*
 //! footer := index_off:u64 index_len:u64 bloom_off:u64 bloom_len:u64
@@ -85,8 +87,10 @@ pub struct RunWriter {
     block_first: Option<Vec<u8>>,
     index: Vec<(Vec<u8>, u64, u32)>,
     hashes: Vec<u64>,
-    /// The last key added, if any (reused, to check the order).
+    /// The last key added, if any (reused, to check the order), and its
+    /// version's timestamp.
     last: Vec<u8>,
+    last_ts: u64,
     /// Bytes of values in each blob file the run points into.
     refs: BTreeMap<u64, u64>,
 }
@@ -106,6 +110,7 @@ impl RunWriter {
             index: Vec::new(),
             hashes: Vec::new(),
             last: Vec::new(),
+            last_ts: 0,
             refs: BTreeMap::new(),
         })
     }
@@ -115,12 +120,18 @@ impl RunWriter {
         self.off + (self.out.len() - self.block_start) as u64
     }
 
-    pub fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
-        self.add_raw(key, value.map_or(Raw::Delete, Raw::Put))
+    /// The last key added (empty if none).
+    pub fn last_key(&self) -> &[u8] {
+        &self.last
     }
 
-    /// Add an entry as stored: a blob pointer stays a pointer.
-    pub fn add_raw(&mut self, key: &[u8], raw: Raw<'_>) -> Result<()> {
+    pub fn add(&mut self, key: &[u8], ts: u64, value: Option<&[u8]>) -> Result<()> {
+        self.add_raw(key, ts, value.map_or(Raw::Delete, Raw::Put))
+    }
+
+    /// Add a version as stored: a blob pointer stays a pointer. Versions
+    /// come by key, then newest first.
+    pub fn add_raw(&mut self, key: &[u8], ts: u64, raw: Raw<'_>) -> Result<()> {
         let (kind, value) = match raw {
             Raw::Put(v) => (PUT, Some(v)),
             Raw::Delete => (DELETE, None),
@@ -131,11 +142,14 @@ impl RunWriter {
             }
         };
         assert!(
-            self.hashes.is_empty() || self.last.as_slice() < key,
-            "run keys must be strictly ascending"
+            self.hashes.is_empty()
+                || self.last.as_slice() < key
+                || (self.last.as_slice() == key && ts < self.last_ts),
+            "run entries ascend by key, then descend by timestamp"
         );
         self.last.clear();
         self.last.extend_from_slice(key);
+        self.last_ts = ts;
         if self.block_first.is_none() {
             self.block_first = Some(key.to_vec());
         }
@@ -144,8 +158,7 @@ impl RunWriter {
         out.extend_from_slice(&(key.len() as u32).to_le_bytes());
         let vlen = value.map_or(0, |v| v.len() as u32);
         out.extend_from_slice(&vlen.to_le_bytes());
-        // The timestamp: 0 until MVCC.
-        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&ts.to_le_bytes());
         out.extend_from_slice(key);
         if let Some(v) = value {
             out.extend_from_slice(v);
@@ -508,25 +521,49 @@ impl Run {
             .checked_sub(1)
     }
 
-    /// `f` of the run's entry for `key`, read in place (`None` for a
-    /// tombstone); `None` if the run has no entry for it. `h` is
-    /// `hash(key)`, computed once for all runs.
+    /// The first block that may hold a version of `key`: a key's versions
+    /// may start in the block before the first one that starts with it.
+    fn first_block_for(&self, key: &[u8]) -> usize {
+        self.index
+            .partition_point(|(first, _, _)| first.as_slice() < key)
+            .saturating_sub(1)
+    }
+
+    /// `f` of the run's newest version of `key` at or below `ts`, read in
+    /// place (`None` for a tombstone); `None` if the run has no such
+    /// version. `h` is `hash(key)`, computed once for all runs.
     pub fn get_with<R>(
         &self,
         key: &[u8],
         h: u64,
+        ts: u64,
         f: &mut impl FnMut(Option<&[u8]>) -> R,
     ) -> Result<Option<R>> {
-        if !self.bloom.may_contain(h) {
+        if !self.bloom.may_contain(h) || self.index.is_empty() {
             return Ok(None);
         }
-        let Some(b) = self.block_for(key) else {
-            return Ok(None);
-        };
+        let mut b = self.first_block_for(key);
         let block = self.block(b)?;
-        let i = block.partition_point(|k| k < key);
-        if i >= block.len() || block.key(i) != key {
-            return Ok(None);
+        let mut i = block.partition_point(|k| k < key);
+        let mut block = block;
+        // The key's versions, newest first, across blocks if need be.
+        loop {
+            if i == block.len() {
+                b += 1;
+                if b == self.index.len() {
+                    return Ok(None);
+                }
+                block = self.block(b)?;
+                i = 0;
+                continue;
+            }
+            if block.key(i) != key {
+                return Ok(None);
+            }
+            if block.ts(i) <= ts {
+                break;
+            }
+            i += 1;
         }
         Ok(Some(match block.raw(i) {
             Raw::Put(v) => f(Some(v)),
@@ -599,6 +636,12 @@ impl Block {
     pub fn key(&self, i: usize) -> &[u8] {
         let (k, kl, _, _) = self.header(i);
         &self.data[k..k + kl]
+    }
+
+    /// The entry's commit timestamp.
+    pub fn ts(&self, i: usize) -> u64 {
+        let p = self.offsets[i] as usize;
+        u64::from_le_bytes(self.data[p + 9..p + 17].try_into().expect("8 bytes"))
     }
 
     /// The entry as stored.
@@ -726,7 +769,9 @@ impl BlockCache {
 }
 
 /// A cursor over a run's entries within bounds, a block at a time. Entries
-/// are read in place: `key` and `value` borrow from the cached block.
+/// are read in place: `key` and `value` borrow from the cached block. A
+/// reader's cursor visits each key's newest version at its timestamp; a
+/// merge's visits every version.
 pub struct RunCursor<'a> {
     run: &'a Run,
     lo: Bound<Vec<u8>>,
@@ -741,11 +786,19 @@ pub struct RunCursor<'a> {
     /// Whether blocks read go into the cache (not for merges, whose input
     /// would evict what readers use).
     fill_cache: bool,
-    /// The current block, the entries of it still to visit, and the entry
-    /// the cursor is on.
+    /// The block being scanned and the entries of it still to scan.
     block: Option<Arc<Block>>,
     rest: std::ops::Range<usize>,
-    pos: Option<usize>,
+    /// The entry the cursor is on.
+    cur: Option<(Arc<Block>, usize)>,
+    /// A reader's timestamp; `None` for a merge, which visits every
+    /// version.
+    at: Option<u64>,
+    /// Forward, a reader's last key visited (`seen`: there is one), whose
+    /// older versions it skips. In reverse, an entry scanned past.
+    last: Vec<u8>,
+    seen: bool,
+    peeked: Option<usize>,
     /// Whether `value` reads blobs (readers) or the caller takes pointers
     /// as they are with `raw` (compaction), and the current blob's value.
     resolve: bool,
@@ -771,14 +824,18 @@ pub(super) fn before_hi(k: &[u8], hi: &Bound<Vec<u8>>) -> bool {
 }
 
 impl<'a> RunCursor<'a> {
-    /// A cursor before the first entry: call `advance` to reach it.
+    /// A cursor before the first entry: call `advance` to reach it. A
+    /// reader's (`at`: its timestamp) fills the cache and reads blob
+    /// values; a merge's (`at` is `None`) takes blob pointers as they are,
+    /// and leaves the cache to readers.
     pub fn new(
         run: &'a Run,
         lo: Bound<Vec<u8>>,
         hi: Bound<Vec<u8>>,
         reverse: bool,
-        fill_cache: bool,
+        at: Option<u64>,
     ) -> Self {
+        let fill_cache = at.is_some();
         let next = if run.index.is_empty() {
             None
         } else if reverse {
@@ -788,7 +845,7 @@ impl<'a> RunCursor<'a> {
             }
         } else {
             match &lo {
-                Bound::Included(l) | Bound::Excluded(l) => Some(run.block_for(l).unwrap_or(0)),
+                Bound::Included(l) | Bound::Excluded(l) => Some(run.first_block_for(l)),
                 Bound::Unbounded => Some(0),
             }
         };
@@ -803,7 +860,11 @@ impl<'a> RunCursor<'a> {
             fill_cache,
             block: None,
             rest: 0..0,
-            pos: None,
+            cur: None,
+            at,
+            last: Vec::new(),
+            seen: false,
+            peeked: None,
             resolve: fill_cache,
             blob: None,
             near: None,
@@ -853,12 +914,20 @@ impl<'a> RunCursor<'a> {
 
     /// The current entry's key; `None` once past the end.
     pub fn key(&self) -> Option<&[u8]> {
-        Some(self.block.as_ref()?.key(self.pos?))
+        let (b, i) = self.cur.as_ref()?;
+        Some(b.key(*i))
+    }
+
+    /// The current entry's commit timestamp.
+    pub fn ts(&self) -> Option<u64> {
+        let (b, i) = self.cur.as_ref()?;
+        Some(b.ts(*i))
     }
 
     /// The current entry's value; `None` for a tombstone (or past the end).
     pub fn value(&self) -> Option<&[u8]> {
-        match self.block.as_ref()?.raw(self.pos?) {
+        let (b, i) = self.cur.as_ref()?;
+        match b.raw(*i) {
             Raw::Put(v) => Some(v),
             Raw::Delete => None,
             Raw::Blob(_) => {
@@ -875,8 +944,8 @@ impl<'a> RunCursor<'a> {
     pub fn resolve(&mut self) -> Result<()> {
         if self.resolve
             && self.blob.is_none()
-            && let (Some(block), Some(i)) = (&self.block, self.pos)
-            && let Raw::Blob(p) = block.raw(i)
+            && let Some((block, i)) = &self.cur
+            && let Raw::Blob(p) = block.raw(*i)
         {
             self.blob = Some(self.run.blob_value(p, self.near.as_ref())?);
         }
@@ -885,11 +954,70 @@ impl<'a> RunCursor<'a> {
 
     /// The current entry as stored.
     pub fn raw(&self) -> Option<Raw<'_>> {
-        Some(self.block.as_ref()?.raw(self.pos?))
+        let (b, i) = self.cur.as_ref()?;
+        Some(b.raw(*i))
     }
 
-    /// Move to the next entry.
+    /// Move to the next entry: for a reader, the next key's newest version
+    /// at its timestamp.
     pub fn advance(&mut self) -> Result<()> {
+        if let Some(b) = self.blob.take() {
+            self.near = Some(b);
+        }
+        let Some(at) = self.at else {
+            self.cur = self.step()?.map(|i| (self.scanned(), i));
+            return Ok(());
+        };
+        if !self.reverse {
+            // Each key's versions come newest first: the first at or
+            // below `at` is the one, and the rest of the key is skipped.
+            while let Some(i) = self.step()? {
+                let b = self.block.as_ref().expect("a block is scanned");
+                if b.ts(i) > at || (self.seen && b.key(i) == self.last.as_slice()) {
+                    continue;
+                }
+                self.last.clear();
+                self.last.extend_from_slice(b.key(i));
+                self.seen = true;
+                self.cur = Some((b.clone(), i));
+                return Ok(());
+            }
+            self.cur = None;
+            return Ok(());
+        }
+        // In reverse, each key's versions come oldest first: the one is the
+        // last at or below `at` before the key changes.
+        let mut found: Option<(Arc<Block>, usize)> = None;
+        loop {
+            let i = match self.peeked.take() {
+                Some(i) => Some(i),
+                None => self.step()?,
+            };
+            let Some(i) = i else {
+                break;
+            };
+            let b = self.block.as_ref().expect("a block is scanned");
+            if let Some((fb, fi)) = &found
+                && fb.key(*fi) != b.key(i)
+            {
+                self.peeked = Some(i);
+                break;
+            }
+            if b.ts(i) <= at {
+                found = Some((b.clone(), i));
+            }
+        }
+        self.cur = found;
+        Ok(())
+    }
+
+    /// The block being scanned.
+    fn scanned(&self) -> Arc<Block> {
+        self.block.clone().expect("a block is scanned")
+    }
+
+    /// The next entry in visiting order, of the block being scanned.
+    fn step(&mut self) -> Result<Option<usize>> {
         loop {
             let i = if self.reverse {
                 self.rest.next_back()
@@ -897,22 +1025,17 @@ impl<'a> RunCursor<'a> {
                 self.rest.next()
             };
             if let Some(i) = i {
-                self.pos = Some(i);
-                if let Some(b) = self.blob.take() {
-                    self.near = Some(b);
-                }
-                return Ok(());
+                return Ok(Some(i));
             }
-            self.pos = None;
             self.block = None;
             let Some(b) = self.next else {
-                return Ok(());
+                return Ok(None);
             };
             // Stop once a whole block lies outside the bounds.
             let first = &self.run.index[b].0;
             if !self.reverse && !before_hi(first, &self.hi) {
                 self.next = None;
-                return Ok(());
+                return Ok(None);
             }
             self.next = if self.reverse {
                 // Blocks before this one hold only smaller keys: stop below lo.

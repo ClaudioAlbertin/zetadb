@@ -4147,3 +4147,36 @@ decided text:
   Keeping a day of versions in the engine would slow every read and
   compaction.
 
+
+## E-0124 · 2026-12-18 · Design · Versions in the storage engine
+
+Phase 2 of the Stage 4 plan (E-0123): the engine keeps versions with
+their commit timestamps and reads at a timestamp. What was not obvious:
+
+- **A key's timestamps must never go down from one source to the next.**
+  Point reads stop at the newest source holding a version at or below the
+  timestamp, and merges order versions by timestamp, so a source that
+  holds a key at a lower timestamp than an older source does corrupts
+  both. Ordinary commits keep this because a range's commit timestamps
+  rise and its keys are its own. A snapshot install puts its keys above
+  everything in level 0, so it cannot write them at timestamp 0: it
+  writes them at the receiving replica's last commit timestamp, which is
+  at least that of every version it replaces and below every entry after
+  the snapshot. Reads below the snapshot are already refused by the
+  history floor (R-STOR-4).
+- **A key's versions can span blocks.** The first block that may hold a
+  key is the one before the first block that starts with it; both point
+  reads and forward scans start there. The random model test missed a
+  scan starting one block too late; a direct test with one key's
+  versions over six blocks catches it.
+- **Runs of a level are cut only between keys**, so that all of a key's
+  versions stay in the one run a point read consults.
+- **The horizon follows commit timestamps, not the node's clock.** `Db`
+  raises it to 30 s behind each commit it applies. That is deterministic
+  under simulation and never ahead of the clock, since applied
+  timestamps are observed into it. The engine refuses reads below it, and
+  persists it in the manifest, so that after a restart no read can reach
+  below what a compaction dropped.
+- **Hot keys keep a version per commit for 30 s.** That is the cost of
+  history; reads at the latest timestamp still stop at a key's first
+  version. Measure it once benchmarking resumes.

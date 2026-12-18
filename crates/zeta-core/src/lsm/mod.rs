@@ -204,6 +204,11 @@ pub struct Lsm {
     /// The live blob files: those the manifest names, and those being
     /// written.
     blob_files: Mutex<HashMap<u64, BlobFile>>,
+    /// The history horizon (R-STOR-4): flushes and compactions keep, of
+    /// each key, every version newer than it and the newest at or below
+    /// it, so reads are exact at any timestamp from it on. It only grows,
+    /// and the manifest records it with the runs it shaped.
+    horizon: AtomicU64,
 }
 
 struct BlobFile {
@@ -386,6 +391,7 @@ impl Lsm {
             failed: Default::default(),
             cache,
             blob_files: Mutex::new(blob_files),
+            horizon: AtomicU64::new(m.horizon),
         };
         if live == 0 {
             // A new engine writes its (empty) manifest at once, so its
@@ -414,13 +420,49 @@ impl Lsm {
         // version holds in runs and frozen memtables was committed before.
         let version = self.version();
         let seq = self.seq.load(Ordering::Acquire);
-        ReadView { version, seq }
+        ReadView {
+            version,
+            seq,
+            ts: u64::MAX,
+        }
     }
 
-    /// Run `f` as one atomic commit. If `f` fails, nothing is written.
-    /// Writers are serialized: `f` reads a snapshot no other commit
-    /// changes until this one is in.
+    /// A consistent snapshot of the state at commit timestamp `ts`: each
+    /// key's newest version at or below it. `None` if `ts` is below the
+    /// history horizon, whose versions may be gone (R-STOR-4).
+    pub fn read_at(&self, ts: u64) -> Option<ReadView> {
+        let mut view = self.read();
+        // After taking the version: a flush or compaction that used a later
+        // horizon raised it before installing its runs.
+        if ts < self.horizon.load(Ordering::Acquire) {
+            return None;
+        }
+        view.ts = ts;
+        Some(view)
+    }
+
+    /// The history horizon: reads are exact at timestamps from it on.
+    pub fn horizon(&self) -> u64 {
+        self.horizon.load(Ordering::Acquire)
+    }
+
+    /// Let flushes and compactions from now on drop versions that a read
+    /// at `h` or later does not need. It never moves back.
+    pub fn set_horizon(&self, h: u64) {
+        self.horizon.fetch_max(h, Ordering::AcqRel);
+    }
+
+    /// [`Lsm::write_at`] at timestamp 0, for callers that keep no history
+    /// (tests and benchmarks of the engine alone).
     pub fn write<T>(&self, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
+        self.write_at(0, f)
+    }
+
+    /// Run `f` as one atomic commit at commit timestamp `ts`. If `f`
+    /// fails, nothing is written. Writers are serialized: `f` reads a
+    /// snapshot no other commit changes until this one is in. A key's
+    /// timestamps never go down from one commit to the next.
+    pub fn write_at<T>(&self, ts: u64, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
         let mut w = self.write.lock().expect("write lock poisoned");
         let mut view = WriteView {
             base: self.read(),
@@ -437,7 +479,7 @@ impl Lsm {
         let out = out?;
         if !view.writes.is_empty() {
             let seq = self.seq.load(Ordering::Acquire) + 1;
-            view.base.version.mem.apply(seq, view.writes, &mut w);
+            view.base.version.mem.apply(seq, ts, view.writes, &mut w);
             self.seq.store(seq, Ordering::Release);
         }
         Ok(out)
@@ -450,7 +492,11 @@ impl Lsm {
     /// sharing the engine own disjoint keys, and each range's writes come
     /// from one thread. Nothing may freeze the memtable while such a
     /// write is in progress (the node freezes with every range locked).
-    pub fn write_disjoint<T>(&self, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
+    pub fn write_disjoint<T>(
+        &self,
+        ts: u64,
+        f: impl FnOnce(&mut WriteView) -> Result<T>,
+    ) -> Result<T> {
         let chunk = self.chunks.lock().expect("chunk lock poisoned").pop();
         let mut view = WriteView {
             base: self.read(),
@@ -477,7 +523,7 @@ impl Lsm {
                 "the memtable froze during a disjoint write"
             );
             let seq = self.seq.load(Ordering::Acquire) + 1;
-            mem.apply(seq, writes, &mut chunk);
+            mem.apply(seq, ts, writes, &mut chunk);
             self.seq.store(seq, Ordering::Release);
         }
         // What an aborted write copied stays in the chunk, counted by the
@@ -636,6 +682,8 @@ impl Lsm {
                 .map(|(r, _)| r.blobs.iter().map(|b| (b.num, b.bytes)).collect())
                 .collect(),
             blobs,
+            // At least the horizon of every flush and compaction in it.
+            horizon: self.horizon.load(Ordering::Acquire),
         };
         let num = ms.live + 1;
         let name = format!("{}-MANIFEST-{num:016x}", self.prefix);
@@ -829,8 +877,9 @@ impl Lsm {
         // A newer run cannot exist below an older one, and nothing older is
         // left in memory: no tombstone can be dropped here. One run, however
         // large: level 0 runs overlap anyway.
+        let horizon = self.horizon();
         let new = self.write_runs(u64::MAX, true, HashSet::new(), |s| {
-            mem.for_each_latest(|k, v| s.add(k, v))
+            mem.for_each_retained(horizon, |k, ts, v| s.add(k, ts, v))
         })?;
         // Install in order: once no older memtable is frozen. Reads see
         // frozen memtables before level 0, and the durable tag only grows.
@@ -1047,7 +1096,8 @@ impl Lsm {
 
     /// Replace everything with what `f` writes, durably, as the state at
     /// `tag` (installing a snapshot). The state goes into level 1, cut into
-    /// runs like compaction output.
+    /// runs like compaction output, at commit timestamp 0: nothing older
+    /// is left.
     pub fn replace_all(
         &self,
         tag: u64,
@@ -1063,6 +1113,7 @@ impl Lsm {
                     durable_tag: 0,
                 }),
                 seq: 0,
+                ts: u64::MAX,
             },
             writes: BTreeMap::new(),
             chunk: memtable::Chunk::default(),
@@ -1071,7 +1122,7 @@ impl Lsm {
             reads: None,
         };
         f(&mut view)?;
-        let mut sink = self.run_sink();
+        let mut sink = self.run_sink(0);
         for (k, v) in &view.writes {
             if let Some(v) = v {
                 self.sink_put(&mut sink, k, v)?;
@@ -1083,8 +1134,11 @@ impl Lsm {
     /// Start writing runs that will replace everything ([`Lsm::install_sink`]):
     /// a whole state arriving in key order, a piece at a time, with memory
     /// bounded however large it is (streamed snapshots).
-    pub fn run_sink(&self) -> RunSink {
+    /// Every entry gets commit timestamp `ts`, which must be at least that
+    /// of every version it replaces and at most that of every later write.
+    pub fn run_sink(&self, ts: u64) -> RunSink {
         RunSink {
+            ts,
             vfs: self.vfs.clone(),
             prefix: self.prefix.clone(),
             open: None,
@@ -1098,8 +1152,8 @@ impl Lsm {
     /// Start writing one run that will replace the keys of one span
     /// ([`Lsm::install_range`]). Unlike [`Lsm::run_sink`] it is never cut,
     /// so the span's new state adds one run to level 0.
-    pub fn range_sink(&self) -> RunSink {
-        let mut sink = self.run_sink();
+    pub fn range_sink(&self, ts: u64) -> RunSink {
+        let mut sink = self.run_sink(ts);
         sink.split = false;
         sink
     }
@@ -1127,7 +1181,7 @@ impl Lsm {
             sink.open = Some(RunWriter::new(file, num)?);
         }
         let w = sink.open.as_mut().expect("a run is open");
-        w.add(key, value)?;
+        w.add(key, sink.ts, value)?;
         if sink.split && w.bytes() >= self.file_bytes() {
             let w = sink.open.take().expect("a run is open");
             sink.done.push(Arc::new(w.finish(self.cache.clone())?));
@@ -1188,7 +1242,7 @@ impl Lsm {
         std::iter::once(&v.mem)
             .chain(v.frozen.iter().map(|(m, _)| m))
             .any(|m| {
-                !m.chunk(Bound::Included(lo), hi, false, u64::MAX, 1)
+                !m.chunk(Bound::Included(lo), hi, false, u64::MAX, u64::MAX, 1)
                     .is_empty()
             })
     }
@@ -1312,6 +1366,8 @@ pub struct RunSink {
     last: Option<Vec<u8>>,
     /// Whether to cut runs at the engine's file size.
     split: bool,
+    /// The commit timestamp of every entry.
+    ts: u64,
 }
 
 impl RunSink {
@@ -1332,14 +1388,14 @@ impl Drop for RunSink {
 }
 
 impl Splitter<'_> {
-    fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    fn add(&mut self, key: &[u8], ts: u64, value: Option<&[u8]>) -> Result<()> {
         match value {
             Some(v) if self.blobs && v.len() >= MIN_BLOB => {
                 let p = self.blob_out(v)?;
-                self.add_raw(key, Raw::Blob(&p))
+                self.add_raw(key, ts, Raw::Blob(&p))
             }
-            Some(v) => self.add_raw(key, Raw::Put(v)),
-            None => self.add_raw(key, Raw::Delete),
+            Some(v) => self.add_raw(key, ts, Raw::Put(v)),
+            None => self.add_raw(key, ts, Raw::Delete),
         }
     }
 
@@ -1372,7 +1428,7 @@ impl Splitter<'_> {
 
     /// Add an entry as stored, copying a pointed-to value into this
     /// output's blob file if its file is to be collected.
-    fn add_moved(&mut self, key: &[u8], raw: Raw<'_>) -> Result<()> {
+    fn add_moved(&mut self, key: &[u8], ts: u64, raw: Raw<'_>) -> Result<()> {
         if let Raw::Blob(p) = raw
             && self.relocate.contains(&blob_target(p).0)
             && self.budget > 0
@@ -1398,12 +1454,21 @@ impl Splitter<'_> {
             read_blob(&file, p, &mut v)?;
             let np = self.blob_out(&v)?;
             self.buf = v;
-            return self.add_raw(key, Raw::Blob(&np));
+            return self.add_raw(key, ts, Raw::Blob(&np));
         }
-        self.add_raw(key, raw)
+        self.add_raw(key, ts, raw)
     }
 
-    fn add_raw(&mut self, key: &[u8], raw: Raw<'_>) -> Result<()> {
+    fn add_raw(&mut self, key: &[u8], ts: u64, raw: Raw<'_>) -> Result<()> {
+        // Cut only between keys: a level's runs hold disjoint keys, so all
+        // of a key's versions go in one run.
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|w| w.bytes() >= self.split && w.last_key() != key)
+        {
+            self.cut()?;
+        }
         if self.open.is_none() {
             let num = self.lsm.new_file();
             self.created.push(num);
@@ -1414,12 +1479,10 @@ impl Splitter<'_> {
                 .map_err(se)?;
             self.open = Some(RunWriter::new(file, num)?);
         }
-        let w = self.open.as_mut().expect("a run is open");
-        w.add_raw(key, raw)?;
-        if w.bytes() >= self.split {
-            self.cut()?;
-        }
-        Ok(())
+        self.open
+            .as_mut()
+            .expect("a run is open")
+            .add_raw(key, ts, raw)
     }
 
     /// Finish the open run, if any.
@@ -1469,9 +1532,10 @@ impl Compaction<'_> {
             let cursors: Vec<RunCursor> = self
                 .inputs
                 .iter()
-                .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false, false))
+                .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false, None))
                 .collect();
-            let mut merge = Merge::new(cursors, false)?;
+            let mut merge = Merge::new(cursors, false, true)?;
+            let mut keep = Retain::new(lsm.horizon(), bottom);
             // Collect blob files at least half garbage: copy the values the
             // inputs still point to into this output's own blob file.
             let relocate: HashSet<u64> = {
@@ -1488,11 +1552,11 @@ impl Compaction<'_> {
                     .collect()
             };
             lsm.write_runs(lsm.file_bytes(), false, relocate, |s| {
-                while let Some(r) = merge.next_raw(|k, v| {
-                    if bottom && v == Raw::Delete {
-                        Ok(())
+                while let Some(r) = merge.next_raw(|k, ts, v| {
+                    if keep.keep(k, ts, v == Raw::Delete) {
+                        s.add_moved(k, ts, v)
                     } else {
-                        s.add_moved(k, v)
+                        Ok(())
                     }
                 })? {
                     r?;
@@ -1564,6 +1628,8 @@ fn run_name(prefix: &str, num: u64) -> String {
 pub struct ReadView {
     version: Arc<Version>,
     seq: u64,
+    /// The commit timestamp read at (`u64::MAX`: the latest).
+    ts: u64,
 }
 
 impl ReadView {
@@ -1575,17 +1641,19 @@ impl ReadView {
     /// there is none).
     pub fn get_with<R>(&self, key: &[u8], mut f: impl FnMut(Option<&[u8]>) -> R) -> Result<R> {
         let v = &self.version;
-        if let Some(r) = v.mem.get_with(key, self.seq, &mut f) {
+        // A key's versions are newer in each source than in the next, so
+        // the first source with one at or below `ts` has the newest.
+        if let Some(r) = v.mem.get_with(key, self.seq, self.ts, &mut f) {
             return Ok(r);
         }
         for (m, _) in &v.frozen {
-            if let Some(r) = m.get_with(key, self.seq, &mut f) {
+            if let Some(r) = m.get_with(key, self.seq, self.ts, &mut f) {
                 return Ok(r);
             }
         }
         let h = run::hash(key);
         for r in &v.l0 {
-            if let Some(r) = r.get_with(key, h, &mut f)? {
+            if let Some(r) = r.get_with(key, h, self.ts, &mut f)? {
                 return Ok(r);
             }
         }
@@ -1593,7 +1661,7 @@ impl ReadView {
         for level in &v.levels {
             let i = level.partition_point(|r| r.last_key() < key);
             if let Some(r) = level.get(i).filter(|r| r.first_key() <= key)
-                && let Some(r) = r.get_with(key, h, &mut f)?
+                && let Some(r) = r.get_with(key, h, self.ts, &mut f)?
             {
                 return Ok(r);
             }
@@ -1616,7 +1684,7 @@ impl ReadView {
         let mut sources: Vec<Source> = Vec::new();
         sources.push(Source::Mem(MemCursor::new(
             &v.mem,
-            self.seq,
+            (self.seq, self.ts),
             lo.clone(),
             hi.clone(),
             reverse,
@@ -1624,7 +1692,7 @@ impl ReadView {
         for (m, _) in &v.frozen {
             sources.push(Source::Mem(MemCursor::new(
                 m,
-                self.seq,
+                (self.seq, self.ts),
                 lo.clone(),
                 hi.clone(),
                 reverse,
@@ -1636,7 +1704,7 @@ impl ReadView {
                 lo.clone(),
                 hi.clone(),
                 reverse,
-                true,
+                Some(self.ts),
             )));
         }
         for level in &v.levels {
@@ -1645,9 +1713,10 @@ impl ReadView {
                 lo.clone(),
                 hi.clone(),
                 reverse,
+                self.ts,
             )));
         }
-        let mut merge = Merge::new(sources, reverse)?;
+        let mut merge = Merge::new(sources, reverse, false)?;
         while let Some(go) = merge.next_with(|k, v| match v {
             Some(v) => f(k, v),
             None => Ok(true),
@@ -1796,7 +1865,8 @@ impl WriteView {
 /// Reads a memtable a chunk at a time, so no lock is held between chunks.
 struct MemCursor<'a> {
     mem: &'a Memtable,
-    seq: u64,
+    /// The sequence number and the commit timestamp read at.
+    at: (u64, u64),
     lo: Bound<Vec<u8>>,
     hi: Bound<Vec<u8>>,
     reverse: bool,
@@ -1810,14 +1880,14 @@ const MEM_CHUNK: usize = 64;
 impl<'a> MemCursor<'a> {
     fn new(
         mem: &'a Memtable,
-        seq: u64,
+        at: (u64, u64),
         lo: Bound<Vec<u8>>,
         hi: Bound<Vec<u8>>,
         reverse: bool,
     ) -> Self {
         MemCursor {
             mem,
-            seq,
+            at,
             lo,
             hi,
             reverse,
@@ -1833,7 +1903,8 @@ impl<'a> MemCursor<'a> {
                 self.lo.as_ref().map(|x| x.as_slice()),
                 self.hi.as_ref().map(|x| x.as_slice()),
                 self.reverse,
-                self.seq,
+                self.at.0,
+                self.at.1,
                 MEM_CHUNK,
             );
             if chunk.len() < MEM_CHUNK {
@@ -1866,6 +1937,10 @@ trait Cursor {
         self.key()?;
         Some(self.value().map_or(Raw::Delete, Raw::Put))
     }
+    /// The entry's commit timestamp, where a merge orders versions by it.
+    fn ts(&self) -> u64 {
+        0
+    }
     fn advance(&mut self) -> Result<()>;
 }
 
@@ -1879,6 +1954,9 @@ impl Cursor for RunCursor<'_> {
     fn raw(&self) -> Option<Raw<'_>> {
         RunCursor::raw(self)
     }
+    fn ts(&self) -> u64 {
+        RunCursor::ts(self).unwrap_or(0)
+    }
     fn resolve(&mut self) -> Result<()> {
         RunCursor::resolve(self)
     }
@@ -1891,6 +1969,8 @@ impl Cursor for RunCursor<'_> {
 /// their key ranges are disjoint, so this is a sorted source.
 struct LevelCursor<'a> {
     runs: &'a [Arc<Run>],
+    /// The commit timestamp read at.
+    at: u64,
     lo: Bound<Vec<u8>>,
     hi: Bound<Vec<u8>>,
     reverse: bool,
@@ -1900,7 +1980,13 @@ struct LevelCursor<'a> {
 }
 
 impl<'a> LevelCursor<'a> {
-    fn new(runs: &'a [Arc<Run>], lo: Bound<Vec<u8>>, hi: Bound<Vec<u8>>, reverse: bool) -> Self {
+    fn new(
+        runs: &'a [Arc<Run>],
+        lo: Bound<Vec<u8>>,
+        hi: Bound<Vec<u8>>,
+        reverse: bool,
+        at: u64,
+    ) -> Self {
         let next = if reverse {
             // The last run that starts at or below `hi`.
             runs.partition_point(|r| match &hi {
@@ -1920,6 +2006,7 @@ impl<'a> LevelCursor<'a> {
         };
         LevelCursor {
             runs,
+            at,
             lo,
             hi,
             reverse,
@@ -1953,7 +2040,13 @@ impl<'a> LevelCursor<'a> {
             } else {
                 Some(i + 1).filter(|n| *n < self.runs.len())
             };
-            let mut c = RunCursor::new(run, self.lo.clone(), self.hi.clone(), self.reverse, true);
+            let mut c = RunCursor::new(
+                run,
+                self.lo.clone(),
+                self.hi.clone(),
+                self.reverse,
+                Some(self.at),
+            );
             c.advance()?;
             if c.key().is_some() {
                 self.cur = Some(c);
@@ -2004,23 +2097,70 @@ impl Cursor for Source<'_> {
     }
 }
 
+/// Which versions a compaction keeps (R-STOR-4): of each key, every version
+/// newer than the horizon, and the newest at or below it, unless that is a
+/// tombstone with nothing older below the output.
+struct Retain {
+    horizon: u64,
+    bottom: bool,
+    key: Vec<u8>,
+    started: bool,
+    /// Whether this key's newest version at or below the horizon passed.
+    floor_seen: bool,
+}
+
+impl Retain {
+    fn new(horizon: u64, bottom: bool) -> Retain {
+        Retain {
+            horizon,
+            bottom,
+            key: Vec::new(),
+            started: false,
+            floor_seen: false,
+        }
+    }
+
+    /// Whether to keep this version; versions come by key, newest first.
+    fn keep(&mut self, key: &[u8], ts: u64, tombstone: bool) -> bool {
+        if !self.started || key != self.key.as_slice() {
+            self.key.clear();
+            self.key.extend_from_slice(key);
+            self.started = true;
+            self.floor_seen = false;
+        }
+        if ts > self.horizon {
+            return true;
+        }
+        if self.floor_seen {
+            return false;
+        }
+        self.floor_seen = true;
+        !(self.bottom && tombstone)
+    }
+}
+
 /// Merges sorted sources; on equal keys the earliest source (the newest
-/// data) wins. Visits tombstones too.
+/// data) wins. Visits tombstones too. A merge of `versions` (forward only)
+/// visits every version, by key and then newest first; on equal keys and
+/// timestamps the earliest source wins.
 struct Merge<C: Cursor> {
     sources: Vec<C>,
     reverse: bool,
+    versions: bool,
     /// The last key visited, reused to avoid an allocation per entry.
     last: Vec<u8>,
 }
 
 impl<C: Cursor> Merge<C> {
-    fn new(mut sources: Vec<C>, reverse: bool) -> Result<Self> {
+    fn new(mut sources: Vec<C>, reverse: bool, versions: bool) -> Result<Self> {
+        assert!(!(reverse && versions), "versions merge forward");
         for s in &mut sources {
             s.advance()?;
         }
         Ok(Merge {
             sources,
             reverse,
+            versions,
             last: Vec::new(),
         })
     }
@@ -2031,10 +2171,15 @@ impl<C: Cursor> Merge<C> {
         self.next_entry(true, |c| f(c.key().expect("positioned"), c.value()))
     }
 
-    /// As `next_with`, with the entry as stored: blob pointers unread.
-    fn next_raw<R>(&mut self, f: impl FnOnce(&[u8], Raw<'_>) -> R) -> Result<Option<R>> {
+    /// As `next_with`, with the entry's timestamp and the entry as
+    /// stored: blob pointers unread.
+    fn next_raw<R>(&mut self, f: impl FnOnce(&[u8], u64, Raw<'_>) -> R) -> Result<Option<R>> {
         self.next_entry(false, |c| {
-            f(c.key().expect("positioned"), c.raw().expect("positioned"))
+            f(
+                c.key().expect("positioned"),
+                c.ts(),
+                c.raw().expect("positioned"),
+            )
         })
     }
 
@@ -2048,7 +2193,14 @@ impl<C: Cursor> Merge<C> {
                 None => true,
                 Some(b) => {
                     let bk = self.sources[b].key().expect("best is positioned");
-                    if self.reverse { k > bk } else { k < bk }
+                    if self.reverse {
+                        k > bk
+                    } else {
+                        k < bk
+                            || (self.versions
+                                && k == bk
+                                && self.sources[i].ts() > self.sources[b].ts())
+                    }
                 }
             };
             if better {
@@ -2063,12 +2215,14 @@ impl<C: Cursor> Merge<C> {
         }
         let winner = &self.sources[b];
         let key = winner.key().expect("best is positioned");
+        let ts = winner.ts();
         let out = f(winner);
         self.last.clear();
         self.last.extend_from_slice(key);
-        // Advance every source positioned at the same key.
+        // Advance every source positioned at the same key (and, merging
+        // versions, the same timestamp).
         for s in &mut self.sources {
-            if s.key() == Some(self.last.as_slice()) {
+            if s.key() == Some(self.last.as_slice()) && (!self.versions || s.ts() == ts) {
                 s.advance()?;
             }
         }
@@ -2088,13 +2242,17 @@ struct Manifest {
     refs: Vec<Vec<(u64, u64)>>,
     /// The live blob files, with the bytes written to each.
     blobs: Vec<(u64, u64)>,
+    /// The history horizon when written: none of the runs dropped a
+    /// version that a read at it or later needs.
+    horizon: u64,
 }
 
 const MANIFEST_MAGIC: u64 = 0x7a65_7461_4d41_4e31; // "zetaMAN1"
 /// Format 2 records each run's level (E-0057). Format 1, from before
 /// levels, listed runs newest first; they read as level 0. Format 3 adds
-/// each run's blob references and the list of blob files.
-const MANIFEST_FORMAT: u32 = 3;
+/// each run's blob references and the list of blob files. Format 4 adds
+/// the history horizon (R-STOR-4).
+const MANIFEST_FORMAT: u32 = 4;
 
 impl Manifest {
     fn write(&self, vfs: &dyn Vfs, name: &str) -> Result<()> {
@@ -2119,6 +2277,7 @@ impl Manifest {
             b.extend_from_slice(&n.to_le_bytes());
             b.extend_from_slice(&total.to_le_bytes());
         }
+        b.extend_from_slice(&self.horizon.to_le_bytes());
         let crc = crc32c(&b);
         b.extend_from_slice(&crc.to_le_bytes());
         let f = vfs.open(name).map_err(se)?;
@@ -2165,6 +2324,7 @@ impl Manifest {
                     .collect(),
                 refs: vec![Vec::new(); n],
                 blobs: Vec::new(),
+                horizon: 0,
             }));
         }
         let mut at: usize = 32;
@@ -2196,6 +2356,12 @@ impl Manifest {
             let q = take(16)?;
             blobs.push((u64_at(q), u64_at(q + 8)));
         }
+        let horizon = if format >= 4 {
+            let p = take(8)?;
+            u64_at(p)
+        } else {
+            0
+        };
         if at != body.len() {
             return Err(bad());
         }
@@ -2205,6 +2371,7 @@ impl Manifest {
             runs,
             refs,
             blobs,
+            horizon,
         }))
     }
 }

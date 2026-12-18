@@ -444,6 +444,24 @@ blocking apply (E-0037).
 - A commit tags its writes with a sequence number; a reader takes the
   current version (memtables and runs, behind an `Arc`) and the sequence
   number, and sees exactly the commits up to it.
+- **Versions (MVCC, R-STOR-4, E-0124).** A commit also carries its commit
+  timestamp (`Db` passes its range's, R-TXN-10), stored with each version
+  in the memtable and in the run entry's `ts` field; a key's timestamps
+  never go down. Runs order entries by key, then newest first, and a
+  level's runs are cut only between keys, so a key's versions stay in one
+  run (they may span blocks). `read_at(ts)` sees each key's newest
+  version at or below `ts`. Because a key's versions are newer in each
+  source than in the next (memtable, frozen, level 0 newest first, then
+  levels), a point read stops at the first source with one, and a merge
+  takes the first source on equal keys. Compactions merge every version
+  and keep, of each key, those newer than the **history horizon** and the
+  newest at or below it (a tombstone there goes at the bottom level);
+  flushes do the same, so reads are exact at any timestamp from the
+  horizon on and `read_at` refuses older ones. `Db` raises the horizon to
+  30 s behind each commit it applies; it only grows, and the manifest
+  (format 4) records it. A snapshot install writes its keys at the
+  replica's last commit timestamp, which lies between the versions they
+  replace and the entries after the snapshot.
 - A writer copies keys and values into 1 MiB chunks held under the write
   lock, and the memtable keeps them as slices of those chunks (`Bytes`),
   with one version inline per key; one of 128 KiB or more gets its own
@@ -466,7 +484,7 @@ blocking apply (E-0037).
   its pointer's checksum as it is served. A scan reads a value only for
   the entry the merge returns, never for shadowed versions.
 - Each run records the blob files it points into and how many bytes of
-  each; the manifest (format 3) lists those references and every live
+  each; the manifest (format 3 on) lists those references and every live
   blob file with its size. A compaction whose inputs point into a file at
   least half garbage copies those values into its own blob file, up to
   one output file's worth per compaction. When nothing is due, a run

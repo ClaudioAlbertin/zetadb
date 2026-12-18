@@ -1,6 +1,8 @@
 //! Model-based test of the log-structured engine (E-0042): random commits,
 //! aborted commits, freezes, background work, snapshot installs and
-//! crashes, checked against an in-memory map.
+//! crashes, checked against an in-memory map. Each commit's timestamp is
+//! its tag, and reads at past timestamps are checked against the map's
+//! history (MVCC).
 //!
 //! After a crash the engine must hold exactly the state as of its durable
 //! tag; the test then continues from there, as Raft would by replaying.
@@ -150,7 +152,12 @@ fn run(seed: u64) {
     let mut at_tag: BTreeMap<u64, Model> = BTreeMap::from([(0, Model::new())]);
     // Open read views, with the model they must keep seeing.
     let mut views: Vec<(ReadView, Model)> = Vec::new();
-    let (mut crashes, mut faults, mut work) = (0, 0, 0);
+    // The model after each commit, by timestamp, from `known` on: reads at
+    // timestamps from there and from the horizon on must match it. A
+    // snapshot install or a crash starts it again.
+    let mut history: BTreeMap<u64, Model> = BTreeMap::from([(0, Model::new())]);
+    let mut known = 0u64;
+    let (mut crashes, mut faults, mut work, mut past) = (0, 0, 0, 0);
     for step in 0..3000 {
         let mut crash = false;
         match rng.range(0, 100) {
@@ -161,7 +168,7 @@ fn run(seed: u64) {
                 // As Db does: backpressure first, so an error means nothing
                 // was written.
                 lsm.make_room().unwrap();
-                let r: Result<()> = lsm.write(|w| {
+                let r: Result<()> = lsm.write_at(tag + 1, |w| {
                     for _ in 0..n {
                         let k = key(&mut rng);
                         if rng.chance(1, 3) {
@@ -189,6 +196,7 @@ fn run(seed: u64) {
                     r.unwrap();
                     tag += 1;
                     model = next;
+                    history.insert(tag, model.clone());
                     if lsm.active_bytes() >= lsm.memtable_bytes() {
                         lsm.freeze(tag);
                         at_tag.insert(tag, model.clone());
@@ -203,11 +211,42 @@ fn run(seed: u64) {
                 }
             }
             65..80 => {
+                if rng.chance(1, 4) {
+                    // Keep a little history: most keys then have a few
+                    // versions, some past the horizon.
+                    lsm.set_horizon(tag.saturating_sub(rng.range(0, 40)));
+                    let h = lsm.horizon();
+                    // The newest model at or below the horizon is still
+                    // needed; older ones are not.
+                    let keep = *history.range(..=h).next_back().map_or(&0, |(t, _)| t);
+                    history.retain(|t, _| *t >= keep);
+                }
                 if lsm.background_work().unwrap() {
                     work += 1;
                 }
             }
-            80..88 => check_view(&ctx(step), &lsm.read(), &model, &mut rng),
+            80..84 => check_view(&ctx(step), &lsm.read(), &model, &mut rng),
+            84..88 => {
+                // A read at a past timestamp.
+                let ts = rng.range(0, tag + 1);
+                let floor = lsm.horizon();
+                match lsm.read_at(ts) {
+                    None => assert!(ts < floor, "{}: read at {ts} refused", ctx(step)),
+                    Some(view) => {
+                        assert!(ts >= floor, "{}: read at {ts} below {floor}", ctx(step));
+                        if ts >= known
+                            && let Some((_, m)) = history.range(..=ts).next_back()
+                        {
+                            past += 1;
+                            let c = format!("{} (at {ts})", ctx(step));
+                            check_view(&c, &view, m, &mut rng);
+                            if rng.chance(1, 8) {
+                                assert_eq!(&full(&view), m, "{c}: full state");
+                            }
+                        }
+                    }
+                }
+            }
             88..92 => {
                 if views.len() < 4 {
                     views.push((lsm.read(), model.clone()));
@@ -228,6 +267,10 @@ fn run(seed: u64) {
                 assert_eq!(lsm.durable_tag(), tag);
                 model = next;
                 at_tag.insert(tag, model.clone());
+                // Nothing older is left: the state reads the same at any
+                // timestamp, and only from here on is it the history.
+                history = BTreeMap::from([(tag, model.clone())]);
+                known = tag;
             }
             97..99 => {
                 // An I/O failure part way through durable work, then the
@@ -280,6 +323,8 @@ fn run(seed: u64) {
             model = want;
             tag = after;
             at_tag.retain(|t, _| *t <= after);
+            history = BTreeMap::from([(tag, model.clone())]);
+            known = tag;
         }
         if step % 500 == 0 {
             assert_eq!(full(&lsm.read()), model, "{}: full state", ctx(step));
@@ -298,7 +343,7 @@ fn run(seed: u64) {
     }
     while lsm.background_work().unwrap() {}
     assert_eq!(full(&lsm.read()), model, "{}: final state", ctx(3000));
-    assert!(seed > 0 || (crashes > 0 && faults > 0 && work > 0));
+    assert!(seed > 0 || (crashes > 0 && faults > 0 && work > 0 && past > 0));
 }
 
 fn snapshot(rng: &mut SimRng, tag: u64) -> Model {
@@ -318,11 +363,71 @@ fn fill(w: &mut zeta_core::lsm::WriteView, m: &Model) -> Result<()> {
 }
 
 // spec: R-STOR-1, R-HA-1 (state after a crash is exactly a prefix that the
-// log can complete)
+// log can complete), R-STOR-4 (reads at a timestamp from the horizon on)
 #[test]
 fn lsm_matches_model_through_crashes() {
     for seed in seeds(40) {
         run(seed);
+    }
+}
+
+/// A key with so many versions that they span blocks: reads at each
+/// timestamp see its version then, by point and by scans either way that
+/// start or end at it.
+// spec: R-STOR-4
+#[test]
+fn versions_spanning_blocks_read_at_every_timestamp() {
+    use Bound::{Excluded, Included, Unbounded};
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "state", LsmOptions::default()).unwrap();
+    let value = |t: u64| format!("{t:0100}").into_bytes();
+    lsm.write_at(1, |w| {
+        w.insert(b"a", b"a")?;
+        w.insert(b"z", b"z")
+    })
+    .unwrap();
+    // About six blocks of versions of "m", newest first.
+    for t in 2..202 {
+        lsm.write_at(t, |w| w.insert(b"m", &value(t))).unwrap();
+    }
+    lsm.freeze(1);
+    while lsm.background_work().unwrap() {}
+    assert_eq!(lsm.shape().0, 0, "all in runs");
+    let m: &[u8] = b"m";
+    for t in [1, 2, 3, 50, 99, 100, 101, 150, 200, 201, 500] {
+        let view = lsm.read_at(t).unwrap();
+        let mut model = Model::from([
+            (b"a".to_vec(), b"a".to_vec()),
+            (b"z".to_vec(), b"z".to_vec()),
+        ]);
+        if t >= 2 {
+            model.insert(m.to_vec(), value(t.min(201)));
+        }
+        assert_eq!(view.get(m).unwrap(), model.get(m).cloned(), "get at {t}");
+        for (lo, hi) in [
+            (Included(m), Unbounded),
+            (Included(m), Included(m)),
+            (Unbounded, Included(m)),
+            (Excluded(&b"a"[..]), Excluded(&b"z"[..])),
+            (Excluded(m), Unbounded),
+            (Unbounded, Excluded(m)),
+        ] {
+            for reverse in [false, true] {
+                let mut got = Vec::new();
+                view.scan(lo, hi, reverse, |k, v| {
+                    got.push((k.to_vec(), v.to_vec()));
+                    Ok(true)
+                })
+                .unwrap();
+                let mut want: Vec<_> = model
+                    .range::<[u8], _>((lo, hi))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if reverse {
+                    want.reverse();
+                }
+                assert_eq!(got, want, "scan {lo:?}..{hi:?} reverse {reverse} at {t}");
+            }
+        }
     }
 }
 
@@ -1085,7 +1190,7 @@ fn a_range_install_waiting_for_a_merge_lets_writes_through() {
         lsm.background_work().unwrap();
     }
     let job = lsm.start_compaction().unwrap().expect("a merge is due");
-    let mut sink = lsm.range_sink();
+    let mut sink = lsm.range_sink(0);
     lsm.sink_put(&mut sink, b"z1", b"v").unwrap();
     let installer = lsm.clone();
     let install = std::thread::spawn(move || installer.install_range(b"z", None, sink));
