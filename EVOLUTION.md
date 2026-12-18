@@ -4091,3 +4091,26 @@ no leader, so peers forwarding over pooled connections never reached the
 new one. A node's connections now belong to its accept task, so a stop or
 kill closes them as a process exit would. The same cause plausibly
 explains an occasional "address already in use" in another restart test.
+
+## E-0121 · 2026-12-18 · Discovery · Cross-range transfers over Raft, and giving way to a dead holder
+
+The ranges simulation now also runs transfers between accounts in
+different ranges, each a cross-range transaction over the real replicas,
+with coordinators that die with their node, resolves that arrive late or
+never, and recoveries by whoever waits too long. Each transfer records
+itself in its anchor's range; once every lock is recovered, every
+replica's balances must equal the funds plus exactly the recorded
+transfers, with none negative, every transfer reported committed recorded
+and none reported aborted. It catches an attempt that takes an unknown
+reply as a refusal (E-0119), a recovery that aborts a transaction prepared
+everywhere, and a commit that applies only some parts.
+
+It also found a liveness gap. Wait-die lets only an older transaction
+wait; a younger one gives way and retries with its age. A transaction
+whose coordinator died holds its locks until someone recovers it, and
+only waiters did, so younger cross-range transactions gave way to it
+forever when no single-range request touched those keys. Commits fell
+to a twentieth of transfers in the simulation. Giving way to the same
+transaction, across attempts, now counts as waiting on it, so it is
+recovered after the same delay.
+

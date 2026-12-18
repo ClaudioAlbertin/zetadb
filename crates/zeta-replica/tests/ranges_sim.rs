@@ -9,6 +9,11 @@
 //! writes, then restart. Logs are compacted often, so lagging replicas
 //! catch up from snapshots of their range alone.
 //!
+//! Coordinators also move amounts between accounts in different ranges,
+//! each transfer one cross-range transaction (R-TXN-6) that also records
+//! itself in its anchor's range. A coordinator dies with its node, and
+//! whoever waits too long on a transaction's lock recovers it.
+//!
 //! What the checker proves, for every run:
 //! - **Linearizability per key** (R-VER-3): what clients saw of each key,
 //!   plus a final read, has a valid order under a register model. Writes
@@ -16,6 +21,10 @@
 //! - **Convergence and isolation**: after faults stop, every replica of a
 //!   range holds the same values and applied index, whatever the other
 //!   ranges on its node did.
+//! - **Atomic transfers**: once every lock is resolved, each account's
+//!   balance is its funds plus exactly the transfers recorded as committed,
+//!   none negative; every transfer reported committed is recorded, and
+//!   none reported aborted is.
 //!
 //! `ZETA_SEED=n` reproduces a run; `ZETA_TEST_SCALE=k` runs k times as many
 //! seeds.
@@ -44,6 +53,47 @@ const KEYS: u64 = 3;
 const CLIENTS_PER_RANGE: usize = 2;
 const TICK_MS: u64 = 10;
 const KS: &str = "k";
+/// Accounts per range, in keyspace `a<range>` of their range.
+const ACCOUNTS: u64 = 2;
+const FUNDS: i64 = 100;
+/// Transfers in flight at once.
+const TRANSFERS: usize = 5;
+/// A transfer's record, in its anchor's keyspace: this plus its id.
+const LOG_PK: u64 = 1 << 32;
+/// How long a cross-range step waits for its reply.
+const STEP_MS: u64 = 300;
+
+fn acct_ks(range: u32) -> String {
+    format!("a{range}")
+}
+
+/// A cross-range step in flight, and whose reply it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StepFor {
+    Prepare(usize),
+    AttemptRecover(usize),
+    Recovery(usize),
+    Resolve,
+}
+
+struct CrossStep {
+    of: StepFor,
+    range: u32,
+    op: CrossOp,
+    /// Not before this time; once sent, until when to wait for the reply.
+    at: u64,
+    sent: bool,
+}
+
+/// One transfer: its moves (range, account, delta), its coordinator's
+/// node, and what the coordinator reported.
+struct Transfer {
+    moves: Vec<(u32, u64, i64)>,
+    id: u128,
+    node: u64,
+    attempt: Option<zeta_core::coord::Attempt>,
+    reported: Option<bool>,
+}
 
 fn seeds(n: u64) -> Vec<u64> {
     let scale = std::env::var("ZETA_TEST_SCALE")
@@ -210,6 +260,12 @@ struct Sim {
     crashes: u64,
     /// Leadership transfers started to spread leaders (R-PART-3).
     transfers: u64,
+    steps: BTreeMap<Token, CrossStep>,
+    moves: Vec<Transfer>,
+    recoveries: Vec<Option<zeta_core::coord::Recovery>>,
+    /// Per lock holder: how often a transaction waited or gave way to it.
+    lock_waits: BTreeMap<u128, u32>,
+    stats: BTreeMap<&'static str, u64>,
 }
 
 impl Sim {
@@ -270,6 +326,11 @@ impl Sim {
             clients_on: false,
             crashes: 0,
             transfers: 0,
+            steps: BTreeMap::new(),
+            moves: Vec::new(),
+            recoveries: Vec::new(),
+            lock_waits: BTreeMap::new(),
+            stats: BTreeMap::new(),
         }
     }
 
@@ -329,6 +390,16 @@ impl Sim {
                 self.send(r, NetMsg::Peer(m));
             }
             for (t, _, res) in out.replies {
+                if self.steps.get(&t).is_some_and(|s| s.sent) {
+                    let step = self.steps.remove(&t).unwrap();
+                    let res = match res {
+                        Ok(Reply::Cross(o)) => Ok(o),
+                        Ok(other) => panic!("seed {seed}: a cross step answered {other:?}"),
+                        Err(e) => Err(e),
+                    };
+                    self.cross_reply(step, res);
+                    continue;
+                }
                 self.answered(t, res.map(|_| None));
             }
             for (t, res) in out.reads {
@@ -467,6 +538,14 @@ impl Sim {
             let up = self.nodes.iter().filter(|n| n.store.is_some()).count();
             if self.nodes[i].store.is_some() && up == NODES as usize {
                 self.crashes += 1;
+                let id = i as u64 + 1;
+                for m in &mut self.moves {
+                    if m.node == id && m.attempt.is_some() {
+                        // The coordinator dies with its node.
+                        m.attempt = None;
+                        *self.stats.entry("coordinators lost").or_default() += 1;
+                    }
+                }
                 let rng = &mut self.rng;
                 let n = &mut self.nodes[i];
                 n.store = None;
@@ -566,6 +645,271 @@ impl Sim {
             self.process(id);
         }
         self.start_requests();
+        self.start_transfer();
+        self.send_steps();
+    }
+
+    fn stat(&mut self, k: &'static str) {
+        *self.stats.entry(k).or_default() += 1;
+    }
+
+    /// The node leading `range`, if one is up and leads it.
+    fn leader(&mut self, range: u32) -> Option<u64> {
+        (1..=NODES).find(|id| {
+            self.store(*id)
+                .and_then(|s| s.replica(range))
+                .is_some_and(|x| x.is_leader())
+        })
+    }
+
+    fn queue(&mut self, of: StepFor, (range, op): (u32, CrossOp), delay: u64) {
+        let t = self.next_token;
+        self.next_token += 1;
+        let at = self.now + delay;
+        self.steps.insert(
+            t,
+            CrossStep {
+                of,
+                range,
+                op,
+                at,
+                sent: false,
+            },
+        );
+    }
+
+    /// Send the steps that are due to their range's leader, and fail the
+    /// ones whose reply is overdue: their outcome is unknown.
+    fn send_steps(&mut self) {
+        let now = self.now;
+        let due: Vec<Token> = self
+            .steps
+            .iter()
+            .filter(|(_, s)| s.at <= now)
+            .map(|(t, _)| *t)
+            .collect();
+        for t in due {
+            let s = &self.steps[&t];
+            if s.sent {
+                let step = self.steps.remove(&t).unwrap();
+                let e = Error::Unavailable("no reply".into());
+                self.cross_reply(step, Err(e));
+                continue;
+            }
+            let (range, op) = (s.range, s.op.clone());
+            let Some(node) = self.leader(range) else {
+                // No leader yet: try again soon.
+                self.steps.get_mut(&t).unwrap().at = now + 20;
+                continue;
+            };
+            let s = self.steps.get_mut(&t).unwrap();
+            s.sent = true;
+            s.at = now + STEP_MS;
+            let mut x = self.store(node).unwrap().replica_mut(range).unwrap();
+            x.propose(Proposal::Write(vec![(
+                t,
+                Prepared::new(BatchOp::Cross(op), None),
+            )]));
+        }
+    }
+
+    /// Start a transfer between two ranges now and then.
+    fn start_transfer(&mut self) {
+        let active = self.moves.iter().filter(|m| m.attempt.is_some()).count();
+        if !self.clients_on || active >= TRANSFERS || !self.rng.chance(1, 20) {
+            return;
+        }
+        let node = self.rng.range(1, NODES + 1);
+        if self.store(node).is_none() {
+            return;
+        }
+        let from = RANGES[self.rng.below(RANGES.len())];
+        let to = loop {
+            let r = RANGES[self.rng.below(RANGES.len())];
+            if r != from {
+                break r;
+            }
+        };
+        let amount = self.rng.range(1, 60) as i64;
+        let moves = vec![
+            (from, self.rng.below(ACCOUNTS as usize) as u64, -amount),
+            (to, self.rng.below(ACCOUNTS as usize) as u64, amount),
+        ];
+        let k = self.moves.len();
+        let id = k as u128 + 1;
+        let add = |(r, a, d): (u32, u64, i64)| WriteOp::Add {
+            keyspace: acct_ks(r),
+            pk: tuple![a],
+            changes: vec![CounterChange::new(0, d).min(0)],
+            cond: None,
+        };
+        let txn = Txn {
+            conditions: Vec::new(),
+            ops: vec![
+                add(moves[0]),
+                add(moves[1]),
+                WriteOp::Put {
+                    keyspace: acct_ks(from),
+                    pk: tuple![LOG_PK + k as u64],
+                    value: Vec::new(),
+                    keys: None,
+                    cond: None,
+                },
+            ],
+        };
+        let parts = zeta_core::coord::split(&txn, |ks| ks[1..].parse().unwrap());
+        let a = zeta_core::coord::Attempt::new(parts, id, self.now);
+        for p in a.prepares() {
+            self.queue(StepFor::Prepare(k), p, 0);
+        }
+        self.moves.push(Transfer {
+            moves,
+            id,
+            node,
+            attempt: Some(a),
+            reported: None,
+        });
+        self.stat("transfers");
+    }
+
+    /// Note a wait on, or giving way to, `holder` at `range`; recover it
+    /// every third time, as it may have lost its coordinator.
+    fn waited(&mut self, holder: (u32, u128), range: u32) {
+        let n = self.lock_waits.entry(holder.1).or_default();
+        *n += 1;
+        if n.is_multiple_of(3) {
+            self.recover(holder, range);
+        }
+    }
+
+    /// Recover transaction `holder`, met at `range`.
+    fn recover(&mut self, (anchor, id): (u32, u128), met: u32) {
+        let r = zeta_core::coord::Recovery::new(anchor, id, met);
+        let k = self.recoveries.len();
+        if let zeta_core::coord::RecoveryNext::Send(steps) = r.start(self.now) {
+            for s in steps {
+                self.queue(StepFor::Recovery(k), s, 0);
+            }
+        }
+        self.recoveries.push(Some(r));
+        self.stat("recoveries");
+    }
+
+    fn cross_reply(&mut self, step: CrossStep, res: Result<CrossOutcome, Error>) {
+        use zeta_core::coord::{Next, RecoveryNext};
+        let now = self.now;
+        match step.of {
+            StepFor::Resolve => {
+                if res.is_err() {
+                    // Lost: a later reader recovers the locks it held.
+                    self.stat("resolves lost");
+                }
+            }
+            StepFor::Recovery(k) => {
+                let Some(r) = self.recoveries[k].as_mut() else {
+                    return;
+                };
+                match r.on_recover(step.range, res, now) {
+                    RecoveryNext::Wait => {}
+                    RecoveryNext::Done => self.recoveries[k] = None,
+                    RecoveryNext::Send(steps) => {
+                        let resolve = steps
+                            .iter()
+                            .any(|(_, op)| matches!(op, CrossOp::Resolve { .. }));
+                        if resolve {
+                            self.recoveries[k] = None;
+                        }
+                        for s in steps {
+                            let of = if resolve {
+                                StepFor::Resolve
+                            } else {
+                                StepFor::Recovery(k)
+                            };
+                            self.queue(of, s, 0);
+                        }
+                    }
+                }
+            }
+            StepFor::Prepare(k) | StepFor::AttemptRecover(k) => {
+                let m = &mut self.moves[k];
+                let Some(a) = m.attempt.as_mut() else {
+                    return; // its coordinator died
+                };
+                let next = if matches!(step.of, StepFor::Prepare(_)) {
+                    a.on_prepare(step.range, res)
+                } else {
+                    a.on_recover(step.range, res)
+                };
+                match next {
+                    Next::Wait => {}
+                    Next::Retry { range, holder } => {
+                        let p = a.prepare_for(range);
+                        self.queue(StepFor::Prepare(k), p, 10);
+                        self.stat("waits");
+                        self.waited(holder, range);
+                    }
+                    Next::Recover { range, holder } => {
+                        let r = a.recover_for(range, now);
+                        self.queue(StepFor::AttemptRecover(k), r, 10);
+                        self.stat("unsure parts");
+                        if let Some(h) = holder {
+                            self.waited(h, range);
+                        }
+                    }
+                    Next::Done { reply, .. } => {
+                        let committed = matches!(reply, Ok(TxnOutcome::Committed(_)));
+                        m.reported = Some(committed);
+                        let resolves = a.resolves(now);
+                        m.attempt = None;
+                        // Resolves run in the background: late, or never
+                        // if the coordinator dies right after replying.
+                        if self.rng.chance(1, 8) {
+                            self.stat("resolves dropped");
+                        } else {
+                            for s in resolves {
+                                let delay = self.rng.range(0, 200);
+                                self.queue(StepFor::Resolve, s, delay);
+                            }
+                        }
+                        self.stat(if committed { "committed" } else { "aborted" });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recover every transaction that still holds a lock, until none does.
+    fn settle_locks(&mut self) {
+        for _ in 0..100 {
+            let mut held = false;
+            for r in RANGES {
+                let Some(node) = self.leader(r) else {
+                    held = true;
+                    continue;
+                };
+                let db = self.store(node).unwrap().replica(r).unwrap().db().clone();
+                if db.lock_count() == 0 {
+                    continue;
+                }
+                held = true;
+                let mut holders = Vec::new();
+                for a in 0..ACCOUNTS {
+                    if let Err(Error::Locked { anchor, id, .. }) = db.get(&acct_ks(r), &tuple![a]) {
+                        holders.push((anchor, id));
+                    }
+                }
+                for h in holders {
+                    self.recover(h, r);
+                }
+            }
+            if !held {
+                return;
+            }
+            for _ in 0..300 {
+                self.step();
+            }
+        }
+        panic!("seed {}: locks outlived every recovery", self.seed);
     }
 
     /// Create the keyspace in every range, through each range's leader.
@@ -585,10 +929,58 @@ impl Sim {
                     let Some(mut x) = self.store(id).and_then(|s| s.replica_mut(*r)) else {
                         continue;
                     };
-                    if x.db().catalog().by_name.contains_key(KS) {
+                    let ks = acct_ks(*r);
+                    let funded = (0..ACCOUNTS).all(|a| {
+                        x.db()
+                            .get(&ks, &tuple![a])
+                            .ok()
+                            .flatten()
+                            .is_some_and(|rec| rec.counters[0] == FUNDS)
+                    });
+                    let cat = x.db().catalog();
+                    if cat.by_name.contains_key(KS) && funded {
                         done[i] = true;
                     } else if x.is_leader() && propose {
-                        x.propose(Proposal::CreateKeyspace(0, KS.into(), vec![]));
+                        if !cat.by_name.contains_key(KS) {
+                            x.propose(Proposal::CreateKeyspace(0, KS.into(), vec![]));
+                        } else if !cat.by_name.contains_key(&ks) {
+                            x.propose(Proposal::CreateKeyspace(0, ks, vec![]));
+                        } else if x.db().get(&ks, &tuple![0u64]).ok().flatten().is_none() {
+                            // Each account once, with its funds: a copy
+                            // proposed while the first is in flight fails
+                            // its condition.
+                            let ops = (0..ACCOUNTS)
+                                .flat_map(|a| {
+                                    [
+                                        WriteOp::Put {
+                                            keyspace: ks.clone(),
+                                            pk: tuple![a],
+                                            value: Vec::new(),
+                                            keys: None,
+                                            cond: None,
+                                        },
+                                        WriteOp::Add {
+                                            keyspace: ks.clone(),
+                                            pk: tuple![a],
+                                            changes: vec![CounterChange::new(0, FUNDS)],
+                                            cond: None,
+                                        },
+                                    ]
+                                })
+                                .collect();
+                            let txn = Txn {
+                                conditions: vec![TxnCondition {
+                                    keyspace: ks.clone(),
+                                    target: Target::Pk(tuple![0u64]),
+                                    cond: Condition::NotExists,
+                                }],
+                                ops,
+                            };
+                            x.propose(Proposal::Write(vec![(
+                                0,
+                                Prepared::new(BatchOp::Txn(txn), None),
+                            )]));
+                        }
                     }
                 }
             }
@@ -597,7 +989,7 @@ impl Sim {
     }
 }
 
-fn run(seed: u64) -> (u64, u64, usize, u64) {
+fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     let mut sim = Sim::new(seed);
     sim.create_schema();
     sim.clients_on = true;
@@ -611,7 +1003,12 @@ fn run(seed: u64) -> (u64, u64, usize, u64) {
     for _ in 0..3_000 {
         sim.step();
     }
+    sim.settle_locks();
+    for _ in 0..500 {
+        sim.step();
+    }
     let ctx = format!("seed {seed}");
+    check_transfers(&mut sim, &ctx);
     // Settled, every range is led by its preferred node: voter r mod 3 in
     // id order (R-PART-3).
     for r in ALL_RANGES {
@@ -701,15 +1098,79 @@ fn run(seed: u64) -> (u64, u64, usize, u64) {
             "{ctx}: range {r} key {k} is not linearizable: {v:?}"
         );
     }
-    (installs, sim.crashes, ops, sim.transfers)
+    (installs, sim.crashes, ops, sim.transfers, sim.stats)
 }
 
-// spec: R-STOR-5, R-VER-2, R-VER-3, R-HA-1
+/// Every range's accounts hold their funds plus exactly the transfers
+/// recorded as committed, on every replica (R-TXN-6, R-TXN-1).
+fn check_transfers(sim: &mut Sim, ctx: &str) {
+    let mut recorded = Vec::new();
+    let mut want: BTreeMap<(u32, u64), i64> = BTreeMap::new();
+    for r in RANGES {
+        for a in 0..ACCOUNTS {
+            want.insert((r, a), FUNDS);
+        }
+    }
+    for (k, m) in sim.moves.iter().enumerate() {
+        let anchor = m.moves[0].0;
+        let x = sim.nodes[0]
+            .store
+            .as_ref()
+            .unwrap()
+            .replica(anchor)
+            .unwrap();
+        let log = x
+            .db()
+            .get(&acct_ks(anchor), &tuple![LOG_PK + k as u64])
+            .unwrap_or_else(|e| panic!("{ctx}: transfer {k}'s record: {e:?}"));
+        let done = log.is_some();
+        if let Some(said) = m.reported {
+            assert_eq!(
+                said, done,
+                "{ctx}: transfer {k} (id {}) reported {said}",
+                m.id
+            );
+        }
+        if done {
+            for (r, a, d) in &m.moves {
+                *want.get_mut(&(*r, *a)).unwrap() += d;
+            }
+        }
+        recorded.push(done);
+    }
+    for id in 1..=NODES {
+        for r in RANGES {
+            let x = sim.store(id).unwrap().replica(r).unwrap();
+            assert_eq!(
+                x.db().lock_count(),
+                0,
+                "{ctx}: node {id} range {r} holds locks"
+            );
+            for a in 0..ACCOUNTS {
+                let got = x.db().get(&acct_ks(r), &tuple![a]).unwrap().unwrap();
+                let bal = got.counters[0];
+                assert!(
+                    bal >= 0,
+                    "{ctx}: node {id} account {r}/{a} overdrawn: {bal}"
+                );
+                assert_eq!(bal, want[&(r, a)], "{ctx}: node {id} account {r}/{a}");
+            }
+        }
+    }
+    let committed = recorded.iter().filter(|d| **d).count() as u64;
+    *sim.stats.entry("recorded").or_default() += committed;
+}
+
+// spec: R-STOR-5, R-VER-2, R-VER-3, R-HA-1, R-TXN-6
 #[test]
 fn ranges_sharing_nodes_stay_consistent_under_faults() {
     let (mut installs, mut crashes, mut ops, mut transfers) = (0, 0, 0, 0);
+    let mut stats: BTreeMap<&'static str, u64> = BTreeMap::new();
     for seed in seeds(16) {
-        let (i, c, o, t) = run(seed);
+        let (i, c, o, t, st) = run(seed);
+        for (k, v) in st {
+            *stats.entry(k).or_default() += v;
+        }
         installs += i;
         crashes += c;
         ops += o;
@@ -719,7 +1180,11 @@ fn ranges_sharing_nodes_stay_consistent_under_faults() {
         "operations checked: {ops}, crashes: {crashes}, snapshot installs: {installs}, \
          leader transfers: {transfers}"
     );
+    eprintln!("cross-range transfers: {stats:?}");
     if std::env::var("ZETA_SEED").is_err() {
         assert!(installs > 0, "no range caught up from a snapshot");
+        for k in ["committed", "aborted", "recoveries", "coordinators lost"] {
+            assert!(stats.get(k).is_some_and(|n| *n > 0), "no transfer was {k}");
+        }
     }
 }
