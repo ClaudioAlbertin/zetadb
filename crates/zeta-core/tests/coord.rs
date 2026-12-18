@@ -213,7 +213,7 @@ impl World {
                     a.on_prepare(range, out)
                 };
                 match next {
-                    Next::Recover { range } => {
+                    Next::Recover { range, .. } => {
                         let (range, op) = a.recover_for(range, self.clock);
                         *self.stats.entry("unsure").or_default() += 1;
                         self.net.push(Msg {

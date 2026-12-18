@@ -2713,9 +2713,9 @@ async fn decide(
     ctx: &Arc<Ctx>,
     a: &mut coord::Attempt,
     set: &mut Steps,
+    waiting: &mut Option<LockWait>,
     deadline: Instant,
 ) -> Option<(Result<TxnOutcome, Error>, bool)> {
-    let mut waiting = None;
     let mut recover_pause = Duration::ZERO;
     loop {
         let joined = tokio::select! {
@@ -2734,11 +2734,18 @@ async fn decide(
         match next {
             coord::Next::Wait => {}
             coord::Next::Retry { range, holder } => {
-                let pause = note_wait(ctx, &mut waiting, holder, range);
+                let pause = note_wait(ctx, waiting, holder, range);
                 let p = a.prepare_for(range);
                 spawn_step(set, ctx, Step::Prepare, p, pause, deadline);
             }
-            coord::Next::Recover { range } => {
+            coord::Next::Recover { range, holder } => {
+                // Giving way to the same transaction across attempts
+                // counts as waiting on it: it may have lost its
+                // coordinator, and blocks every younger one until
+                // recovered.
+                if let Some(h) = holder {
+                    note_wait(ctx, waiting, h, range);
+                }
                 // Asked again after an error: back off, as the range may
                 // be electing a leader.
                 let r = a.recover_for(range, now_ms());
@@ -2765,13 +2772,15 @@ async fn coordinate(
     // two conflicting transactions counts as older.
     let age = now_ms();
     let mut pause = Duration::from_millis(1);
+    let mut waiting = None;
     loop {
         let mut a = coord::Attempt::new(parts.clone(), new_txn_id(ctx), age);
         let mut set = Steps::new();
         for p in a.prepares() {
             spawn_step(&mut set, ctx, Step::Prepare, p, Duration::ZERO, deadline);
         }
-        let Some((reply, retry)) = decide(ctx, &mut a, &mut set, deadline).await else {
+        let Some((reply, retry)) = decide(ctx, &mut a, &mut set, &mut waiting, deadline).await
+        else {
             let ctx2 = ctx.clone();
             spawn_background(async move {
                 let late = Instant::now() + RESOLVE_TIMEOUT;
@@ -2780,7 +2789,10 @@ async fn coordinate(
                 for r in a.unsure(now_ms()) {
                     spawn_step(&mut set, &ctx2, Step::Recover, r, Duration::ZERO, late);
                 }
-                if decide(&ctx2, &mut a, &mut set, late).await.is_some() {
+                if decide(&ctx2, &mut a, &mut set, &mut None, late)
+                    .await
+                    .is_some()
+                {
                     send_in_background(&ctx2, a.resolves(now_ms()));
                 }
             });

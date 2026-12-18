@@ -332,7 +332,8 @@ after the writes queued before it, and paces it like a write.
   stops with `Locked`, undone and never remembered. The server re-runs it
   from its request bytes after a pause doubling from 1 ms to 8 ms, and
   after 200 ms on the same transaction recovers it (`coord::Recovery`, at
-  most 64 at once).
+  most 64 at once). A cross-range transaction that keeps giving way to
+  the same older one, across its attempts, recovers it the same way.
 - Steps travel as `CrossRequest`s: run on the node if it leads the range,
   forwarded otherwise, trying every node when none names a leader.
 - An attempt aborts only once a part refused for good: a part whose reply

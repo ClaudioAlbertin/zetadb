@@ -93,7 +93,13 @@ pub enum Next {
     /// prepare's outcome is unknown, or it gave way to an older
     /// transaction. The attempt may abort only once some part refused it
     /// for good, or a recovery could still find every part prepared.
-    Recover { range: u32 },
+    /// `holder` is the older transaction it gave way to, if any: one whose
+    /// coordinator died stops every younger one until it is recovered, so
+    /// giving way to it too long should recover it, as waiting does.
+    Recover {
+        range: u32,
+        holder: Option<(u32, u128)>,
+    },
     /// Decided. Answer the client with `reply`, then send the resolves
     /// ([`Attempt::resolves`]). `retry` means the attempt gave way or could
     /// not reach a range: it did nothing, and the caller tries again as a
@@ -191,7 +197,12 @@ impl Attempt {
             Ok(CrossOutcome::Decided {
                 committed: false, ..
             }) => State::Out,
-            _ => return Next::Recover { range },
+            _ => {
+                return Next::Recover {
+                    range,
+                    holder: None,
+                };
+            }
         };
         self.next()
     }
@@ -241,7 +252,10 @@ impl Attempt {
                 }
                 // Gives way. A copy of this prepare may still land later.
                 self.state[i] = State::Unsure;
-                return Next::Recover { range };
+                return Next::Recover {
+                    range,
+                    holder: Some((anchor, id)),
+                };
             }
             Ok(CrossOutcome::Decided {
                 committed: false, ..
@@ -249,7 +263,10 @@ impl Attempt {
             // Anything else, an error included: it may have prepared.
             _ => {
                 self.state[i] = State::Unsure;
-                return Next::Recover { range };
+                return Next::Recover {
+                    range,
+                    holder: None,
+                };
             }
         };
         self.next()
