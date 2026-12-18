@@ -181,27 +181,15 @@ How to use it:
   (4) structured logs (R-OBS-2); (5) metrics still missing from R-OBS-1:
   queue depth per replica thread, background-work budget use, writes
   paced, CDC lag; (6) a second volume for the log (T-005).
-- T-057 · 2026-12-18 · **Log recovery bug (data integrity).** With the
-  zero-filled log runway from T-053 (branch `t053`), the log's crash test
-  `crashes_recover_a_synced_state_of_every_group` fails at seed 257: a
-  group recovers entries 7-8 of term 9 that a synced append at index 6
-  of term 10 had replaced. The runway only adds a write per job, which
-  moves an injected I/O failure. Chain: the segment holding the group's
-  compaction to 6 was deleted as dead, the next segment's restatement of
-  that compaction never became durable (the injected failure), and replay,
-  seeing the group's first entry at 7 with no earlier segment, inferred a
-  compaction to 6 and skipped the entry at 6 that cut the log back. Fix
-  the ordering (no segment deleted before a durable restatement replaces
-  what it held), then land the runway. Separately, deleting dead segments
-  out of order lets a later segment's cut-back go before the older
-  entries it replaced; the branch already deletes only a prefix.
 - T-053 · 2026-12-18 · Light-load commit latency: measured. At 64 in
   flight Zeta's log fsyncs take 2.6-3.1 ms against Postgres's 1.0 ms,
   with the same batching, because each lands past the file's end: on
   ext4 a 16 KiB synced append takes 1.8-5.7 ms against 0.7-1.4 ms into
   zero-filled space (fallocate does not help on ext4). The fix, a
-  zero-filled runway ahead of the records, is on branch `t053`, blocked
-  by T-057.
+  zero-filled runway ahead of the records, is on branch `t053` and passes
+  every functional test. It waits on approval, since segments then end in
+  zeros that older binaries reject, and on an end-to-end measurement once
+  benchmarking resumes.
 - T-056 · 2026-12-18 · Replica placement: every node holds a replica of
   every range, so growing raises the replication factor, and four nodes
   in three zones no longer survive losing the zone with two of them
