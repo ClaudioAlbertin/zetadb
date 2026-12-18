@@ -3580,7 +3580,10 @@ a faster run writes, and with sync timers on, a jemalloc run's p99.9
 (178 ms) and maximum (319 ms) matched a 300 ms log fsync and a 171 ms
 engine sync, the file-system stalls of E-0105, while replica passes
 stayed under 33 ms. The log's fsync chain is then 84% busy: on 2 CPUs
-it is the next ceiling.
+it is the next ceiling. With one request in flight per client, where
+each commit waits for its own fsync, W7 went from 29.1k to 32.0k and W2
+was even (15.3k against 14.6k over ten rounds each, both spread over
+12.5-21.2k by the disk).
 
 **Decision.** The server binary sets jemalloc (`tikv-jemallocator`, the
 crate TiKV maintains and ships with) as its global allocator. Only the

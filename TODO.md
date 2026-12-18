@@ -83,6 +83,19 @@ How to use it:
   single fsync stream, the block cache's shards, the allocator. Measure
   at 2, 4 and 8 cores on this host (10 cores) before choosing; keep the
   range-threads design as the default candidate, open to the others.
+  The allocator was the first found: glibc's arena lock blocked the
+  replica thread a third of the time, until jemalloc (E-0106). After it,
+  one range's W7 on 6 CPUs uses about 2 cores: at 32 in flight fsync
+  latency limits it (102-112k), at 64 the replica thread is 86% busy
+  (117k). Past that, only the approaches above add cores to one range.
+
+- T-047 · 2026-12-18 · Stop moving allocations between threads on the
+  write path (R-EXEC-2). A request's operations are allocated on a
+  network thread and freed on the replica thread after apply, and
+  replies are encoded on the replica thread and freed on the network
+  thread. jemalloc made this cheap (E-0106), but it is still allocation
+  on the hot path: reuse buffers per connection, or hand them back to
+  the thread that allocated them.
 
 - T-046 · 2026-12-18 · Measure tail latency on a file system that does
   not stall every sync at once: on this host btrfs makes every fsync,

@@ -215,6 +215,29 @@ nothing changes beyond noise. Zeta now does 2.7 times Postgres on W7 and
 2.9 times on W2 with one node at 16 in flight, and 3.4 to 3.6 times
 against Postgres with two standbys.
 
+## With jemalloc (2026-12-18)
+
+Zeta's cells of the comparison below, rerun after the server moved to
+jemalloc (E-0106); Postgres is unchanged, so its numbers stand. Same
+command with `zeta1,zeta3`, one run per cell, 2 CPUs per node.
+
+| ops/s (p99) | 1 in flight | 16 in flight | 16 in flight, before |
+|---|---|---|---|
+| W1 point read, Zeta 1 node | 199 k (1.0 ms) | **274 k** (15 ms) | 226 k |
+| W1 point read, Zeta 3 nodes | 198 k (1.0 ms) | **271 k** (15 ms) | 230 k |
+| W2 insert, Zeta 1 node | 15.9 k (11 ms) | **78.6 k** (46 ms) | 73.1 k |
+| W2 insert, Zeta 3 nodes | 8.1 k (25 ms) | 45.1 k (88 ms) | 48.0 k |
+| W7 transfer, Zeta 1 node | 21.9 k (13 ms) | **77.2 k** (31 ms) | 63.5 k |
+| W7 transfer, Zeta 3 nodes | 8.8 k (17 ms) | 51.4 k (72 ms) | 52 k |
+
+The cells at one in flight came out below the run before. They are set
+by fsync latency, which this host's disk moves by half between runs:
+interleaved A/B runs on one node (ten rounds each for W2, five for W7)
+put jemalloc at 14.6 k against glibc's 15.3 k on W2, within the spread
+of either (12.5-21.2 k), and at 32.0 k against 29.1 k on W7. With 16 in
+flight, Zeta now does 2.1 times Postgres's reads, and 3.3 and 3.8 times
+its W2 and W7 on one node.
+
 ## After blob files, replica threads and read gates (2026-12-18)
 
 The same comparison after blob files (E-0102), replica threads (E-0103)
