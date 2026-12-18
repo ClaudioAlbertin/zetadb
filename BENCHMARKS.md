@@ -152,6 +152,34 @@ requests in flight fill each log fsync instead: with 4 per client it does
 times. The W2 loss at one request per client is a latency effect, not a
 capacity one.
 
+## After moving work off the replica thread (2026-12-18)
+
+With requests in flight, one thread per node, the replica thread, was the
+write ceiling at 87-91% of a core (E-0095). Writes are now encoded on the
+task that received them, the leader applies its own entries without
+decoding them, and point reads no longer copy values. The same runs as
+above (`WORKLOADS=w2,w7 INFLIGHT=<k> scripts/bench-stage2.sh 20 200000 64
+zeta1,zeta3,postgres,pgsync`), one run per cell; in brackets, the same
+cell before the change, from the table above.
+
+| ops/s (p99) | 1 in flight | 4 in flight | 16 in flight |
+|---|---|---|---|
+| W2 insert, Zeta 1 node | 15.4 k (10 ms) | **46.9 k** (14 ms) [47.2 k] | **73.7 k** (38 ms) [64.6 k] |
+| W2 insert, Postgres 1 node | **24.2 k** (28 ms) | 25.9 k (37 ms) | 25.0 k (90 ms) |
+| W2 insert, Zeta 3 nodes | 9.8 k (24 ms) | **25.3 k** (27 ms) [26.9 k] | **47.3 k** (57 ms) [46.1 k] |
+| W2 insert, Postgres 3 nodes | **13.5 k** (17 ms) | 13.7 k (61 ms) | 13.8 k (152 ms) |
+| W7 transfer, Zeta 1 node | **24.0 k** (12 ms) | **41.4 k** (13 ms) [38.2 k] | **57.5 k** (39 ms) [42.6 k] |
+| W7 transfer, Postgres 1 node | 21.0 k (27 ms) | 22.0 k (47 ms) | 21.4 k (85 ms) |
+| W7 transfer, Zeta 3 nodes | **14.0 k** (13 ms) | **27.3 k** (25 ms) [26.7 k] | **47.2 k** (38 ms) [36.0 k] |
+| W7 transfer, Postgres 3 nodes | 13.3 k (13 ms) | 13.2 k (53 ms) | 13.1 k (191 ms) |
+
+The gain is where the replica thread was the limit: with 16 in flight,
+W7 rises by 35% on one node and 31% on three, and W2 by 14% on one.
+With 1 or 4 in flight Zeta waits on its commits, not on that thread, and
+nothing changes beyond noise. Zeta now does 2.7 times Postgres on W7 and
+2.9 times on W2 with one node at 16 in flight, and 3.4 to 3.6 times
+against Postgres with two standbys.
+
 ## One range against six (2026-12-17)
 
 Three Zeta nodes, the dataset spread over 12 keyspaces, run as one range
