@@ -1,6 +1,6 @@
 # Key-value separation (WiscKey, HashKV, DiffKV, Parallax and relatives): what Zeta can learn from it
 
-Research note for Zeta, a distributed key-value database in Rust (multi-Raft, one fsynced Raft log per node as the only WAL, its own LSM as state machine, everything behind injected I/O for deterministic simulation). Date: 2026-12-17.
+Research note for Zeta, a distributed key-value database in Rust (multi-Raft, one fsynced Raft log per node as the only WAL, its own LSM as state machine, everything behind injected I/O for deterministic simulation). Date: 2026-12-17, updated 2026-12-18.
 
 Companion notes: `research/badgerdb.md` (WiscKey in production in Go) and `research/titan-terarkdb.md` (Titan, TerarkDB, RocksDB BlobDB, Pebble blob files).
 
@@ -259,6 +259,22 @@ This note describes ideas, not one engine, so the verdict is per option:
 - **WiscKey / HashKV / DiffKV / Parallax code**: research prototypes (LevelDB fork, ustcadsl/diffkv, LSMdb/HashKV, CARV-ICS-FORTH/parallax). None is production-grade, none runs under a pluggable file system and clock, none is in Rust. Not adoptable.
 - **BlobDB inside RocksDB** is the only production-grade, supported variant; its adoption question is the RocksDB question (see `research/rocksdb.md`): C++ dependency, threads and time not injectable, WAL optional (it can be disabled), Apache-2.0/GPL-2.0 dual licence. Possible as a *comparison* target, not as the engine.
 - The ideas are small enough to implement ourselves inside Zeta's LSM, and the simulator can cover them. That is the recommendation, conditioned on step 1 of §10.
+
+## 13. What Zeta measured (update, 2026-12-18)
+
+Zeta built blob files written at flush, with garbage collected by
+compaction (E-0102); its own numbers on one node, 2 CPUs, 1 KiB values
+**[measured]**:
+
+- Writes: W2 at 16 in flight +8.5% throughput, storage writes -37%; W3
+  (updates, garbage collection active) even, storage writes -35%, disk
+  use about +30%.
+- Reads: point reads -2%, an index scan of 100 records about -10%, the
+  mixed W5 -6%. Caching each value on its own cost far more (W4 -38%,
+  W5 -25%): a cold value was its own disk read. Caching blob files in
+  32 KiB regions, with a scanning cursor keeping its last region, took
+  most of that back. This matches section 7: separation pays for writes
+  and costs reads near 1 KiB.
 
 ## Sources
 

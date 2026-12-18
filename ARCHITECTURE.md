@@ -358,6 +358,10 @@ blocking apply (E-0037).
 
 ```
  apply ──► active memtable ──freeze(tag)──► frozen memtables ──flush──► runs
+                                                                │  (keys, small values,
+                                                                │   pointers)
+                                                                └──► blob file (values
+                                                                     ≥ 512 B, once)
            (BTreeMap, every               (≤ max_frozen; beyond         level 0
             version tagged with            that the writer flushes       (runs overlap,
             a commit sequence no.)         before its next commit)        newest first)
@@ -386,6 +390,26 @@ blocking apply (E-0037).
 - Runs are written in 1 MiB chunks and synced every 8 MiB, so a flush or
   merge never leaves a burst of dirty pages for the Raft log's fsyncs to
   wait behind (E-0049).
+- Values of 512 bytes or more go to a blob file at flush, one per flush,
+  written in key order and synced like runs, before the runs that point
+  to them (E-0102). A run entry of kind 3 holds a 24-byte pointer: blob
+  file number, offset, length, CRC32C of the value. Compaction copies
+  pointers; readers resolve them through the block cache, which holds
+  blob files in 32 KiB regions beside blocks, so neighbouring values come
+  in with one read; a scanning cursor keeps its last region and serves
+  the next value from it without a lookup. Each value is checked against
+  its pointer's checksum as it is served. A scan reads a value only for
+  the entry the merge returns, never for shadowed versions.
+- Each run records the blob files it points into and how many bytes of
+  each; the manifest (format 3) lists those references and every live
+  blob file with its size. A compaction whose inputs point into a file at
+  least half garbage copies those values into its own blob file, up to
+  one output file's worth per compaction. When nothing is due, a run
+  pointing into such a file is rewritten in its own level, which
+  collects garbage behind runs that only ever move down. A blob file no
+  run points to is removed after the manifest that drops it is durable;
+  runs hold their blob files open, so readers of older versions still
+  read them.
 - `freeze` happens when the memtable is full or at a checkpoint. Flushing
   and compaction run on the server's three `zeta-storage` threads, or in the
   simulator at random moments, never on the replica thread. Each worker

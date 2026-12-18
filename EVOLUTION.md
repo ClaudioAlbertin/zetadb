@@ -3344,3 +3344,74 @@ record, two index entries and the session's remembered reply, about
   KiB pages, the last one again at the next sync, plus file-system
   metadata. Preallocating segments and writing whole pages (or O_DIRECT,
   R-EXEC-3) would cut that (T-042).
+
+## E-0102 · 2026-12-18 · Decision · Large values go to blob files
+
+**Context.** Compaction wrote 2-4x the user bytes of W2 and grew with the
+data, 64% of all disk writes in a two-minute run (E-0101): leveled
+compaction rewrites each 1 KiB value at every level, while keys are a
+fifth of the bytes. T-037 asked for value separation, and the
+research (research/wisckey-and-value-separation.md,
+research/titan-terarkdb.md) pointed at RocksDB's BlobDB design rather
+than WiscKey's single value log or the Raft log as the value log.
+
+**Decision** [PROPOSED]. Values of 512 bytes or more are written once to
+a blob file when their memtable is flushed, one file per flush, in key
+order; the run holds a 24-byte pointer (file, offset, length, CRC32C).
+Compaction copies pointers. Each run records the bytes it points to in
+each blob file; the manifest (format 3) lists those references and the
+blob files, and a file nothing points to is removed once the manifest
+that drops it is durable. Garbage is collected by compaction: a
+compaction whose inputs point into a file at least half garbage copies
+those values into its own blob file, up to one output file's worth; when
+nothing is due, a run pointing into such a file is rewritten in place,
+which reaches runs that only ever move down by trivial moves. The
+threshold is a constant (R-K8S-4). The on-disk format change was
+approved by the human; it was merged during the night under the human's
+blanket approval for that night, and is open to revisiting.
+
+**Rejected.** The Raft log as the value log: it would tie log retention,
+snapshots and the log shared by ranges to garbage collection
+(E-0101's analysis). Separating at compaction instead of flush: the
+flush write is the cheap one; values would still be copied at the first
+compaction. A setting for the threshold (R-K8S-4).
+
+**Discoveries on the way.**
+- Garbage behind runs that move down by trivial moves is never collected
+  by ordinary compactions; a test with small levels found it (the
+  garbage-driven rewrite fixes it).
+- Caching each blob value on its own made reads much slower: W4 (an
+  index scan of 100 records) -38%, W5 -25%, because every cold value was
+  its own disk read. Caching 32 KiB regions of blob files, with a
+  scanning cursor keeping its last region, took most of it back.
+- A region's length must come from the file when the region is read: a
+  flush cuts its run before finishing the blob file, so a length taken
+  then was short, and a short region cached through it crashed later
+  readers (a regression test reproduces it).
+- The block cache hashed its two-integer keys with SipHash; a multiply
+  and rotate is enough for keys the engine chooses (T-003).
+
+**Measured.** One node, 2 CPUs, 64 clients, against main with the same
+cache hash, 5 interleaved runs each unless stated:
+
+```
+                         main      blob files   change    storage writes per op
+ W2, 16 in flight, 30 s  67.8 k    73.6 k       +8.5%     -41%
+ W2, 16 in flight, 90 s  54.3 k    69.8 k       +29%      -44%    (3 runs)
+ W3, 1 in flight         16.4 k    16.4 k       even      -35%    (3 runs)
+ W1, 1 in flight         141 k     138 k        -2%
+ W4, 1 in flight         7.2 k     6.5 k        -10%
+ W5, 1 in flight         39.2 k    36.8 k       -6%
+```
+
+In the 90 s runs p99 fell from 54-110 ms to 43-47 ms and p99.9 from
+136-616 ms to 126-279 ms: main slows as its data grows and compaction
+copies more values, which is the case separation is for.
+
+Disk space under W3's overwrites is about 30% higher, the garbage not
+yet collected. Garbage collection itself costs W3 nothing measurable.
+
+**Trade-off.** Writes and I/O gain, and the gain grows with the data,
+as compaction's share does; reads near the threshold pay a second
+lookup and a second memory location per value. T-043 lists ways to cut
+the read cost and what is still to measure.

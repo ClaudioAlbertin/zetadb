@@ -17,25 +17,6 @@ How to use it:
 
 ## Now
 
-- T-037 · 2026-12-17 · Decide on key-value separation for values of
-  about 1 KiB and up ([research](research/wisckey-and-value-separation.md),
-  proposal B in [proposal-storage-engine.md](research/proposal-storage-engine.md)).
-  New evidence (E-0091): W2's commits wait on log fsyncs slowed 2-3x by
-  the engine's own flushes and compactions; Zeta wrote about 4.8 KB of
-  disk per 1 KiB insert, and leveled compaction copies a value more often
-  as the data grows. First measure bytes written per insert by log, flush
-  and compaction, at today's size and at several times memory (A8, T-004).
-  If compaction dominates, prefer blob files written at flush, with
-  garbage collected during compaction, over the Raft log as the value
-  log: it stays inside the engine, away from log retention, snapshots and
-  the log shared by ranges. Separate above one fixed size, not a knob.
-  Make the log record value-addressable (an op table with value offsets)
-  in the same format change as T-034, which keeps the second option open.
-  On-disk format: gated.
-  Measured (E-0101): compaction writes 2x the user bytes at 1 GB of data
-  and 4x at 9 GB, 64% of all disk writes; flushes 1x, the log 1.2x.
-  Compaction dominates, so blob files at flush are the next step; an
-  experiment on a branch first.
 - T-035 · 2026-12-17 · Cut the hand-offs around a commit. Measured
   (E-0093): about 0.27 ms of 2.5 ms, most of it the wake-up of the request
   task from the replica thread; replies no longer wait for the whole
@@ -104,6 +85,17 @@ How to use it:
   at 2, 4 and 8 cores on this host (10 cores) before choosing; keep the
   range-threads design as the default candidate, open to the others.
 
+- T-043 · 2026-12-18 · Blob files (E-0102), what is left. Reads cost
+  2-10% more (W1, W4, W5): a second lookup and a second memory location
+  per value, and its checksum on every read. Ideas: remember which
+  values of a cached region were verified (values are at least 512 B, so
+  64 bits per 32 KiB region suffice); keep small values of hot keys
+  inline; give blob regions a lower cache priority than blocks, as
+  BlobDB and Titan do. Also: measure space amplification under sustained
+  overwrites (W3 for an hour, extended tier) and the cost of garbage
+  rewrites on p99.9; measure the threshold (512 B) against a
+  primary-key scan workload; consider BlobDB's age cutoff if
+  garbage-driven rewrites prove too eager.
 - T-042 · 2026-12-18 · The log writes 2.7 times its content to disk at
   1 in flight, 1.2 times at 16 (E-0101): each fdatasync writes whole
   pages, the last one again at the next sync, plus file-system metadata.

@@ -662,6 +662,15 @@ state at its last durable index; the log replays the rest. Compaction is
 leveled, as in RocksDB (E-0057); pacing it deterministically per batch of
 writes, as in (a), is still to do (ROADMAP).
 
+[PROPOSED] **Large values are kept apart from the tree** (E-0102): values
+of 512 bytes or more are written once to a blob file when their memtable
+is flushed, and the tree holds a checksummed pointer, so compaction moves
+keys and pointers rather than values. Garbage in blob files is collected
+by compaction: a compaction copies the live values out of files at least
+half garbage, within a bounded budget, and a file nothing points to is
+removed once a durable manifest no longer names it. The threshold is a
+constant, not a setting (R-K8S-4).
+
 ---
 
 ## 6. Distribution and high availability
