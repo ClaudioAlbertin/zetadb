@@ -4114,3 +4114,15 @@ to a twentieth of transfers in the simulation. Giving way to the same
 transaction, across attempts, now counts as waiting on it, so it is
 recovered after the same delay.
 
+## E-0122 · 2026-12-18 · Decision · CDC consumers keep their own cursors
+
+R-CDC-7 asked whether CDC cursors are stored by the client or kept by the
+server as durable named subscriptions with consumer groups. The owner
+chose the client. Every event and watermark already carries an opaque
+cursor (R-CDC-4), so a consumer that records the last cursor it processed
+can resume from it; the server then holds no per-consumer state to
+replicate, expire or rebalance, in line with keeping the core small and
+configuration-free. Named subscriptions and consumer groups, should a
+need appear, belong in a layer above `subscribe`, like the adapters to
+Kafka, NATS or webhooks.
+

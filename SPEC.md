@@ -513,9 +513,11 @@ keeps the guarantee of R-CONS-1.
   The client library offers this "snapshot, then stream" bootstrap as one call.
 - **R-CDC-6** CDC MUST NOT affect foreground latency (R-LAT-1). Subscriptions
   are served from followers where possible and run on a budget.
-- **R-CDC-7** [OPEN] Where cursors live: either the client stores them
-  (simplest, the server stays stateless), or the server stores durable named
-  subscriptions with consumer groups. Adapters that forward changes to Kafka,
+- **R-CDC-7** [DECIDED] **Clients keep their cursors** (E-0122). The server
+  stays stateless: it keeps no subscriptions and no consumer positions, and a
+  consumer resumes by presenting the last cursor it processed. Durable named
+  subscriptions with consumer groups, if ever needed, are built on top of
+  `subscribe` rather than in the core. Adapters that forward changes to Kafka,
   NATS or webhooks are built outside the core, on top of `subscribe`.
 
 ---
@@ -1128,7 +1130,7 @@ tier.
 | Q-11 | Concrete latency targets and reference hardware | §4.1 | Open |
 | Q-12 | Multi-Raft with parallel commit, or leaderless (Accord-style) | §6.3 | Decided: Multi-Raft (E-0018) |
 | Q-18 | Cross-range consistency without special clocks | §6.3 | Decided: serializable with no stale reads, R-CONS-1, R-CONS-7, R-TXN-7 (E-0024) |
-| Q-13 | CDC cursors: stored by the client or server-side subscriptions | §3.5 | Open |
+| Q-13 | CDC cursors: stored by the client or server-side subscriptions | §3.5 | Decided: the client (R-CDC-7, E-0122) |
 | Q-14 | Optimistic interactive transactions | §3.3 | Open, later |
 | Q-15 | Client languages | §3.4 | Open |
 | Q-16 | Co-located indexes | §6.2 | Open, after the W6 benchmarks |
