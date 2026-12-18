@@ -3510,3 +3510,32 @@ interleaved runs per cell:
 p50 fell from 4-6 ms to about 2.6 ms. On 2 CPUs p99 rose from 12 to 17
 ms, the node now serving 48% more requests to the same clients. On 6
 CPUs both range counts stop at about 354 k, likely the client's 4 CPUs.
+
+## E-0105 · 2026-12-18 · Discovery · W2's worst latencies are file-system stalls
+
+**Context.** W2 at 16 requests in flight had a p99.9 of 130-450 ms on
+one node, where p99 was 40 ms. The suspect was the replica thread
+blocking in the engine's `make_room`, waiting for a flush or for L0 to
+drain (T-015).
+
+**Measured** (branch `exp/tail`, not for merging): over a 40 s run, the
+time of every log fsync, every storage sync (runs, blob files,
+manifest), every replica-thread pass and every `make_room` call, in
+5-second windows.
+- `make_room` never waited: zero calls of 5 ms or more.
+- Replica passes stayed under 30 ms (one of 129 ms).
+- Log fsyncs took 5-10 ms, except one or two per window of 100-370 ms,
+  which match the run's p99.9 (214-229 ms) and maximum (320-388 ms).
+- In the same windows the slowest storage sync and the slowest log
+  fsync were all but equal: 184 and 185 ms, 300 and 298 ms, 179 and 176
+  ms, 155 and 153 ms. Every sync on the file system stalls at once.
+
+**Conclusion.** The tail on this host is the file system (btrfs, under
+the benchmark VM) stalling all syncs together, most likely in a
+transaction commit, not Zeta's threads queueing on each other. The
+replica thread is not where it waits, so moving `make_room` off it
+(T-015) would not change this tail. A log on its own file system
+(`--log-dir`, E-0094) is the remedy where one is available; here every
+volume shares one btrfs. The comparison with Postgres runs on the same
+file system, so its numbers carry the same stalls. Worth repeating on
+ext4 or XFS on NVMe before acting on the tail (T-046).

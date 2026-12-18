@@ -84,6 +84,12 @@ How to use it:
   at 2, 4 and 8 cores on this host (10 cores) before choosing; keep the
   range-threads design as the default candidate, open to the others.
 
+- T-046 · 2026-12-18 · Measure tail latency on a file system that does
+  not stall every sync at once: on this host btrfs makes every fsync,
+  the log's and the engine's alike, take 100-370 ms about every 5 s,
+  which sets W2's p99.9 (E-0105). Repeat on ext4 or XFS on NVMe (a cloud
+  VM), with the log on a volume of its own, before tuning anything for
+  the tail.
 - T-045 · 2026-12-18 · A 3-node W7 run at 16 in flight, right after W1
   and W2 in the same script run, stalled for about 4 s (32.7 k, p99.9
   4.0 s) where reruns on their own give 50-53 k (BENCHMARKS, 2026-12-18).
@@ -257,4 +263,5 @@ How to use it:
     rules out once execution is per core.
 - T-015 · 2026-12-17 · `make_room` runs on the replica thread, so a write
   stall there also stops Raft ticks (A4 moves throttling above the
-  engine).
+  engine). Measured under W2 at 16 in flight (E-0105): it never waited;
+  the tail comes from file-system stalls instead.
