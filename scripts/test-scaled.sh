@@ -4,5 +4,8 @@
 # quick tier, and CI runs it weekly.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Temporary files in memory, sparing the disk (scripts/ramdisk.sh).
+ram=$(scripts/ramdisk.sh)
+[[ -n "$ram" ]] && export TMPDIR="$ram/"
 ZETA_TEST_SCALE=20 cargo test --release -p zeta-core --test model_based --test crash --test lsm
 ZETA_TEST_SCALE=20 cargo test --release -p zeta-replica

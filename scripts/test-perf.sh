@@ -7,11 +7,14 @@
 #                             SQLite and TiKV (R-PERF-1)
 #   scripts/bench-engines.sh  the storage engine against RocksDB and others
 #   scripts/k8s-smoke.sh      failover and growth under load on Kubernetes
-# This runs the standard comparison; arguments go to bench-stage2.sh.
+# Every workload always runs. After a change to Zeta only Zeta is
+# measured (the other systems did not change); `all` adds them, for a
+# full comparison. Arguments go to bench-stage2.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if (($#)); then
-  scripts/bench-stage2.sh "$@"
-else
-  scripts/bench-stage2.sh 20 200000 64
-fi
+export WORKLOADS=w1,w2,w3,w4,w5,w7,w7z
+case "${1:-}" in
+  "") scripts/bench-stage2.sh 20 200000 64 zeta1,zeta3 ;;
+  all) scripts/bench-stage2.sh 20 200000 64 ;;
+  *) scripts/bench-stage2.sh "$@" ;;
+esac
