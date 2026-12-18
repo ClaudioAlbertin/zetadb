@@ -305,9 +305,25 @@ triples. Eight ranges on six replica threads are uneven (the busiest
 does four times the quietest). At 64 in flight a commit takes about
 3 ms, and 8 ranges do slightly less than one range did (20.0 k).
 
-Postgres on 2 CPUs did 23.6 k at 64 in flight and 24.0 k at 1,024
-(above, 2026-12-18): it leads at light load and is about 3.7 times
-behind at 1,024.
+Postgres against Zeta (8 ranges) at the same limits, 4 GiB each,
+interleaved, three rounds per cell:
+
+| ops/s (p50) | 64 in flight | 1,024 | 4,096 |
+|---|---|---|---|
+| Postgres, 2 CPUs | **23.4 k** (2.1 ms) | 25.7 k (38 ms) | 25.3 k (158 ms) |
+| Zeta, 2 CPUs | 12.0 k (4.4 ms) | **85.4 k** (8.7 ms) | **93.7 k** (35 ms) |
+| Postgres, 4 CPUs | **29.6 k** (1.9 ms) | 26.6 k (37 ms) | 29.5 k (137 ms) |
+| Zeta, 4 CPUs | 12.5 k (4.3 ms) | **99.9 k** (8.4 ms) | **117.0 k** (29 ms) |
+| Postgres, 6 CPUs | **29.8 k** (2.0 ms) | 27.0 k (37 ms) | 29.4 k (137 ms) |
+| Zeta, 6 CPUs | 14.4 k (3.5 ms) | **100.1 k** (8.4 ms) | **117.2 k** (29 ms) |
+
+Postgres stops gaining past 4 CPUs too, at about 30 k, bound by its WAL
+flushes. From 1,024 in flight Zeta does 3.3 to 4 times Postgres at a
+quarter of its latency. At 64 in flight Postgres does twice Zeta, at
+half its latency: one Zeta commit takes 3.5-4.4 ms where Postgres's
+takes about 2 ms, on the same disk (T-053). Zeta's cells at 64 in flight
+vary (7-25 k across all runs today); this run was at the low end of the
+first sweep's 17-19 k.
 
 ## One range against six (2026-12-17)
 

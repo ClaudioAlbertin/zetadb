@@ -161,6 +161,17 @@ How to use it:
   least three runs.
 ## Next
 
+- T-053 · 2026-12-18 · Light-load commit latency: with 64 requests in
+  flight on one node, a Zeta write takes 3.5-4.4 ms at p50 where
+  Postgres takes about 2 ms on the same disk, so Postgres does twice the
+  throughput there (BENCHMARKS, 2026-12-18), and that is how most
+  ledgers run. Break a commit's time down (request to replica thread,
+  proposal, log write, fsync, apply, reply) with the sync timers on
+  `exp/tail`, compare one range with eight, and find what Postgres's
+  group commit does that ours does not: it flushes WAL for every waiting
+  session at once, where each of our ranges may wait for the next fsync
+  round (E-0101, T-042, T-035).
+
 - T-050 · 2026-12-18 · Kubernetes, after the first slice (E-0108):
   (1) run the chart on a real multi-zone cluster, with a rolling upgrade
   and a node drain under load, and measure the blip against R-HA-4;
