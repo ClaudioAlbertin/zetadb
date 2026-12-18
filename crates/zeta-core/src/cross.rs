@@ -104,6 +104,13 @@ fn prepare(
         Ok(TxnOutcome::Aborted(f)) => {
             w.rollback(sp);
             *version = before;
+            // A failure read from a key another transaction holds may
+            // change once that one resolves: give way to it, as single-range
+            // writes do, rather than refuse for good on a stale read.
+            let read = reads.iter().filter(|k| is_user(sys, k));
+            if let Some(l) = first_lock(w, sys, read.map(Vec::as_slice), Some(p.id))? {
+                return Ok(l);
+            }
             // Refused for good: a late copy of this prepare must not lock
             // anything, or a recovery could find every part prepared after
             // the coordinator aborted. The transaction's age stands in for

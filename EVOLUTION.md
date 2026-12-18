@@ -4210,3 +4210,14 @@ committing at or above it. The ranges simulation then found two bugs.
   ordinary commit path and advanced the commit timestamp, so replicas
   disagreed (seed 0). A batch with no operations now keeps the timestamp.
   This was latent since commit timestamps went in.
+
+## E-0126 · 2026-12-18 · Discovery · A prepare refused on a stale read
+
+A part's prepare ran its conditions before looking for locks, so a
+condition reading a key that another transaction held, decided but not
+yet resolved, saw the state before that transaction and refused the
+part for good. The client heard a failed condition that would have held
+an instant later; single-range writes give way to such locks instead. A
+refusing prepare now gives way too when any key it read is locked. The
+cross-range model test found it only at seed 82, past the 40 seeds the
+quick tier runs, which is why the scaled run in the full tier exists.

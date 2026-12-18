@@ -406,3 +406,72 @@ fn a_part_resolved_after_a_snapshot_survives_compaction() {
     let got = follower.get("b", &zeta_core::tuple![1u64]).unwrap();
     assert_eq!(got.map(|r| r.value), Some(vec![9]), "the part is in place");
 }
+
+/// A part whose condition reads a key another transaction holds gives way
+/// to it instead of refusing for good: the holder may already be decided,
+/// and its resolve change what the condition sees.
+// spec: R-TXN-6 (regression: seed 82 at 30x refused on a stale read)
+#[test]
+fn a_part_reading_a_locked_key_gives_way() {
+    let mut r = Range::new(1);
+    let pk = zeta_core::tuple![7u64];
+    let put = |pk: &Tuple| WriteOp::Put {
+        keyspace: "b".into(),
+        pk: pk.clone(),
+        value: vec![1],
+        keys: None,
+        cond: None,
+    };
+    // An older transaction creates the record: prepared, not resolved.
+    let creates = CrossOp::Prepare {
+        id: 1,
+        anchor: 2,
+        age: 1,
+        part: Txn {
+            conditions: Vec::new(),
+            ops: vec![put(&pk)],
+        },
+        participants: Vec::new(),
+    };
+    assert!(matches!(
+        r.cross(creates),
+        Ok(CrossOutcome::Prepared { .. })
+    ));
+    // A younger one needs the record to exist.
+    let needs = CrossOp::Prepare {
+        id: 2,
+        anchor: 2,
+        age: 2,
+        part: Txn {
+            conditions: vec![TxnCondition {
+                keyspace: "b".into(),
+                target: Target::Pk(pk.clone()),
+                cond: Condition::Exists,
+            }],
+            ops: vec![put(&zeta_core::tuple![8u64])],
+        },
+        participants: Vec::new(),
+    };
+    assert!(
+        matches!(
+            r.cross(needs.clone()),
+            Ok(CrossOutcome::Locked { id: 1, .. })
+        ),
+        "the younger part waits for the holder"
+    );
+    let ts = match r.cross(CrossOp::Recover { id: 1, at: 0 }) {
+        Ok(CrossOutcome::Prepared { ts, .. }) => ts,
+        other => panic!("the holder is prepared: {other:?}"),
+    };
+    let resolve = CrossOp::Resolve {
+        id: 1,
+        commit: true,
+        at: 0,
+        ts,
+    };
+    assert_eq!(r.cross(resolve), Ok(CrossOutcome::Done));
+    assert!(
+        matches!(r.cross(needs), Ok(CrossOutcome::Prepared { .. })),
+        "once the holder commits, the condition holds"
+    );
+}
