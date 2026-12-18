@@ -507,8 +507,29 @@ blocking apply (E-0037).
   10 ms).
 - Election timeouts are drawn from Zeta's seeded generator, not raft-rs's
   `thread_rng`.
-- Peers are configured statically (`--id`, `--peers`). Discovery and
-  membership changes are later stages.
+- Peers are configured by slot (`--id`, `--peers`, or derived from the
+  StatefulSet). A replica id is the slot in its low 16 bits plus an
+  incarnation above them, recorded in the data directory's `NODE` file
+  (R-REPL-4a). Connections, addresses and leader hints are keyed by slot,
+  so every replica of a slot is reached at its address; Raft messages for
+  another replica of this node's slot are dropped.
+- Start-up with empty data: the listener is bound first, then the node
+  probes every peer (`MSG_PROBE`, one exchange on a connection of its
+  own) until all answer "empty" or "founding" (found the cluster, with
+  every slot's incarnation 0 as voters) or one answers "formed" (join
+  with a random incarnation and no voters). While deciding it answers
+  probes itself, so nodes starting together decide together.
+- A joining node probes its peers once a second, carrying its id and
+  address, until it is the only voter of its slot in every range. Each
+  receiver records the slot's newest id, and connects to an address it
+  did not start with (a grown cluster). Once a tick each replica thread
+  runs `zeta_replica::membership::plan_member_change` (shared with the
+  simulator) for the ranges it leads and proposes at most one change per
+  range: add an announced replica (announcements count for 5 s) as a
+  learner, promote it within 64 entries of the leader's last index, and
+  remove a voter the leader no longer hears from once another voter of
+  its slot is active. The status page lists each range's
+  voters and learners.
 - Graceful stop transfers leadership to another voter first (R-HA-4); a
   stopped node closes incoming peer connections, so peers reconnect to
   whatever replaces it.

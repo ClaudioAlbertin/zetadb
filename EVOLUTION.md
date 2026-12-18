@@ -3832,3 +3832,80 @@ reconciles the group as the server will. 15 wipes and 45 changes in 16
 seeds, all linearizable; 128 seeds pass at 8 times scale. With the
 wiped node rejoining under its old identity instead, the simulator fails
 at once.
+
+## E-0114 · 2026-12-18 · Decision · How a node finds out whether to found the cluster or join it
+
+**Context.** E-0113 gave each range one-at-a-time membership changes and
+said a replica that lost its data must come back under a new identity.
+The server still had to decide, at start-up, which identity to take, and
+someone had to drive the changes. A node with an empty volume cannot tell
+from its own data whether it is starting a new cluster or replacing a
+member of one that lost a disk, and the two need opposite answers.
+
+**Decision.**
+- A replica id is the node's slot (its place among the peers, by which
+  they reach it) in the low 16 bits and an incarnation above them: 0 for
+  founders, a random 32-bit value for a node that joins. Connections and
+  addresses stay keyed by slot, so nothing about addressing changed. The
+  id is recorded in a `NODE` file in the data directory; data from before
+  it, with log segments but no file, keeps id = slot.
+- A node with empty data asks every peer, on a short connection of its
+  own, whether it belongs to a cluster that has formed. "Formed" means
+  range 0 moved past term 1, the term it was created in: with pre-vote,
+  that takes a quorum of founders running Raft, and from then on some
+  replica may have voted, so an empty node must not found again under
+  its old id. A node takes it from its data at start (a restarted node
+  must never answer "founding" before its replica threads have published
+  their state) and latches it. Any "formed" answer makes the asker join. It founds only
+  when **every** peer answers "empty" or "founding": with a majority rule,
+  two nodes that both lost their data while the third was down would
+  found a fresh cluster over the old one and lose its writes. Waiting for
+  every peer costs nothing at creation, since the chart starts pods in
+  parallel, and keeps R-K8S-2's "no second cluster" without an operator.
+- The joining node announces itself (id and address) once a second until
+  it is the only voter of its slot everywhere. Leaders do the rest, one
+  change per range per tick, from a pure function of the configuration,
+  the announcements and the learner's progress. A voter is never removed
+  before its successor votes. The joiner is not ready until then, because
+  the replica it replaces still counts towards each quorum and a rolling
+  update that moved on would stall a range.
+- The announcement carries the joiner's address so that a cluster can
+  grow without the existing nodes restarting first. In Kubernetes,
+  raising the size changes every pod's arguments, the StatefulSet rolls
+  the pods one by one, and it waits for each to be ready; the new pod
+  could not become ready before the others knew its address, so the
+  rollout and the join would wait on each other.
+
+**Review (same day).** A fresh review found four safety and liveness
+bugs, all fixed before commit: "formed" looked only at range 0, though a
+vote in another range comes first (now any range's term); removal
+trusted announcements, so a leader holding a stale one could remove the
+live successor (now removal depends only on the leader hearing from the
+members); a size changed before the cluster formed left the extra node
+founding a cluster with different voters (probe replies now carry the
+founding slots); and a learned address was lost when a peer restarted
+with its old arguments (joined nodes now keep announcing, every ten
+seconds). The planner moved into `zeta-replica` so the simulator runs it,
+with leaders planning from different, lagging views of the
+announcements: 138 lost disks and 418 changes in 128 seeds, all
+linearizable. Peers on an older build drop probes, so during an upgrade
+a node with empty data waits until every peer runs the new build.
+
+**Rejected.** Learning the cluster state from DNS alone, or an operator:
+neither tells an empty volume whether data existed. A random incarnation
+on every empty start, without asking: it would make the very first start
+of a cluster look like three joiners with nobody to join.
+
+**Limits.** If every node that knew the cluster had formed loses its
+data at once, the survivors refound it empty; that is more than a
+quorum lost, which R-HA-1 does not cover. Shrinking stays unsupported.
+
+**Verification.** End-to-end: a node whose data directory is deleted
+rejoins as a new replica, is ready only after the old one is removed,
+keeps its identity across a restart, and the cluster then survives
+losing another node; a fourth node joins a three-node cluster that never
+heard of it, and the cluster then survives losing one of the first three.
+Unit tests cover the change planner and the start-up decision. The e2e
+test cannot isolate the readiness gate from the settle time: with the gate
+removed it still passes, because replacing the replica takes less time
+than two election timeouts.

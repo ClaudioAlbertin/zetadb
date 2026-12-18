@@ -6,9 +6,9 @@ storage:
   className: ""
   size: 10Gi
 
-# Nodes in the cluster: 3 replicates every range three times. Fixed when
-# the cluster is created: changing it later is refused until Zeta supports
-# membership changes.
+# Nodes in the cluster: 3 replicates every range three times. It may grow
+# (each new node joins every range, and the pods restart one at a time to
+# learn its address) but not shrink.
 replicas: 3
 
 # Ranges the keyspace is split into, fixed when the cluster is created

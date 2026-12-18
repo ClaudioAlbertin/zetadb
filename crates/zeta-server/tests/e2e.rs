@@ -319,13 +319,27 @@ async fn wait_for_leader(nodes: &BTreeMap<u64, Server>) -> u64 {
 async fn wait_for_leader_of(nodes: &BTreeMap<u64, Server>, range: u32) -> u64 {
     for _ in 0..500 {
         for (id, s) in nodes {
-            if s.leader_of(range) == *id {
+            if s.leader_of(range) == s.id() {
                 return *id;
             }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("no leader elected");
+}
+
+/// Start nodes at once, as a StatefulSet does: a node with empty data
+/// waits for every peer before founding the cluster (E-0114).
+async fn start_nodes(cfgs: Vec<(u64, Config)>) -> BTreeMap<u64, Server> {
+    let tasks: Vec<_> = cfgs
+        .into_iter()
+        .map(|(id, cfg)| (id, tokio::spawn(Server::start(cfg))))
+        .collect();
+    let mut nodes = BTreeMap::new();
+    for (id, t) in tasks {
+        nodes.insert(id, t.await.unwrap().unwrap());
+    }
+    nodes
 }
 
 async fn write_range(c: &Client, from: u64, to: u64) {
@@ -353,13 +367,11 @@ async fn three_nodes_survive_leader_loss() {
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
-    let mut nodes = BTreeMap::new();
+    let mut starts = Vec::new();
     for id in 1..=3 {
-        nodes.insert(
-            id,
-            Server::start(node_config(id, &peers, &data)).await.unwrap(),
-        );
+        starts.push((id, node_config(id, &peers, &data)));
     }
+    let mut nodes = start_nodes(starts).await;
     let seeds: Vec<String> = peers.values().cloned().collect();
     let c = Client::connect_cluster(&seeds).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
@@ -616,13 +628,11 @@ async fn writes_in_flight_survive_a_leader_crash_exactly_once() {
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
-    let mut nodes = BTreeMap::new();
+    let mut starts = Vec::new();
     for id in 1..=3 {
-        nodes.insert(
-            id,
-            Server::start(node_config(id, &peers, &data)).await.unwrap(),
-        );
+        starts.push((id, node_config(id, &peers, &data)));
     }
+    let mut nodes = start_nodes(starts).await;
     let seeds: Vec<String> = peers.values().cloned().collect();
     let c = Client::connect_cluster(&seeds)
         .await
@@ -850,10 +860,11 @@ async fn a_lagging_follower_catches_up_from_a_snapshot() {
         },
         ..node_config(id, &peers, &data)
     };
-    let mut nodes = BTreeMap::new();
+    let mut starts = Vec::new();
     for id in 1..=3 {
-        nodes.insert(id, Server::start(config(id)).await.unwrap());
+        starts.push((id, config(id)));
     }
+    let mut nodes = start_nodes(starts).await;
     let seeds: Vec<String> = peers.values().cloned().collect();
     let c = Client::connect_cluster(&seeds).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
@@ -983,10 +994,11 @@ async fn real_cluster_history(ranges: u32, threads: u32, keyspaces: &[&str]) {
         replica_threads: threads,
         ..node_config(id, &peers, &data)
     };
-    let mut nodes = BTreeMap::new();
+    let mut starts = Vec::new();
     for id in 1..=3 {
-        nodes.insert(id, Server::start(config(id)).await.unwrap());
+        starts.push((id, config(id)));
     }
+    let mut nodes = start_nodes(starts).await;
     let seeds: Vec<String> = peers.values().cloned().collect();
     let admin = Client::connect_cluster(&seeds).await.unwrap();
     for ks in keyspaces {
@@ -1269,14 +1281,15 @@ async fn any_node_forwards_to_the_range_leader() {
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
-    let mut nodes = BTreeMap::new();
+    let mut starts = Vec::new();
     for id in 1..=3 {
         let cfg = Config {
             ranges: 4,
             ..node_config(id, &peers, &data)
         };
-        nodes.insert(id, Server::start(cfg).await.unwrap());
+        starts.push((id, cfg));
     }
+    let nodes = start_nodes(starts).await;
     let leaders = range_leaders(&nodes, 4).await;
     let names = three_keyspaces_in_three_ranges(4);
     let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
@@ -1362,14 +1375,15 @@ async fn a_node_with_another_range_count_is_kept_out() {
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
-    let mut nodes = BTreeMap::new();
+    let mut starts = Vec::new();
     for id in 1..=3 {
         let cfg = Config {
             ranges: if id == 3 { 2 } else { 4 },
             ..node_config(id, &peers, &data)
         };
-        nodes.insert(id, Server::start(cfg).await.unwrap());
+        starts.push((id, cfg));
     }
+    let nodes = start_nodes(starts).await;
     let leaders = range_leaders(&nodes, 4).await;
     assert!(leaders.iter().all(|l| *l != 3), "{leaders:?}");
     // Long enough for many heartbeats: node 3 hears none of them.
@@ -1400,10 +1414,11 @@ async fn ranges_survive_losing_their_leaders() {
         ranges: 4,
         ..node_config(id, &peers, &data)
     };
-    let mut nodes = BTreeMap::new();
+    let mut starts = Vec::new();
     for id in 1..=3 {
-        nodes.insert(id, Server::start(cfg(id)).await.unwrap());
+        starts.push((id, cfg(id)));
     }
+    let mut nodes = start_nodes(starts).await;
     let names = three_keyspaces_in_three_ranges(4);
     let seeds: Vec<String> = peers.values().cloned().collect();
     let c = Client::connect_cluster(&seeds).await.unwrap();
@@ -1481,14 +1496,15 @@ async fn a_forwarded_retry_is_applied_once() {
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
-    let mut nodes = BTreeMap::new();
+    let mut starts = Vec::new();
     for id in 1..=3 {
         let cfg = Config {
             ranges: 4,
             ..node_config(id, &peers, &data)
         };
-        nodes.insert(id, Server::start(cfg).await.unwrap());
+        starts.push((id, cfg));
     }
+    let nodes = start_nodes(starts).await;
     range_leaders(&nodes, 4).await;
     let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
     let ks = three_keyspaces_in_three_ranges(4).swap_remove(1);
@@ -1628,15 +1644,16 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
-    let mut nodes = BTreeMap::new();
+    let mut starts = Vec::new();
     for id in 1..=3 {
         let cfg = Config {
             ranges: 2,
             admin: Some("127.0.0.1:0".parse().unwrap()),
             ..node_config(id, &peers, &data)
         };
-        nodes.insert(id, Server::start(cfg).await.unwrap());
+        starts.push((id, cfg));
     }
+    let nodes = start_nodes(starts).await;
     let admin = nodes[&1].admin_addr.unwrap();
     assert_eq!(admin_get(admin, "/healthz").await, (200, "ok\n".into()));
     wait_for_leader_of(&nodes, 0).await;
@@ -1710,7 +1727,7 @@ fn metric(page: &str, series: &str) -> u64 {
         .unwrap()
 }
 
-/// A node that joins behind is not ready until it has applied what its
+/// A node that restarts behind is not ready until it has applied what its
 /// leader had committed: knowing the leader, and applying what the node
 /// itself knows to be committed, is not enough, since a follower learns
 /// only the commit index of entries it already holds.
@@ -1725,11 +1742,11 @@ async fn a_node_behind_is_not_ready_until_it_catches_up() {
         admin: Some("127.0.0.1:0".parse().unwrap()),
         ..node_config(id, &peers, &data)
     };
-    let mut nodes = BTreeMap::new();
-    for id in 1..=2 {
-        nodes.insert(id, Server::start(cfg(id)).await.unwrap());
-    }
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
     let leader = wait_for_leader(&nodes).await;
+    // Node 3 stops before the writes, unless it leads.
+    let behind = if leader == 3 { 2 } else { 3 };
+    nodes.remove(&behind).unwrap().kill();
     let c = Client::connect(nodes[&leader].addr).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
     for i in 0..20 {
@@ -1738,7 +1755,7 @@ async fn a_node_behind_is_not_ready_until_it_catches_up() {
     let (_, page) = admin_get(nodes[&leader].admin_addr.unwrap(), "/metrics").await;
     let committed = metric(&page, "zeta_range_commit_index{range=\"0\"}");
 
-    let late = Server::start(cfg(3)).await.unwrap();
+    let late = Server::start(cfg(behind)).await.unwrap();
     let admin = late.admin_addr.unwrap();
     let mut became_ready = false;
     for _ in 0..1000 {
@@ -1756,4 +1773,129 @@ async fn a_node_behind_is_not_ready_until_it_catches_up() {
     for (_, n) in nodes {
         n.kill();
     }
+}
+
+/// Wait until a node's admin endpoint says it is ready; its status page
+/// at that moment.
+async fn wait_ready(server: &Server, what: &str) -> String {
+    let admin = server.admin_addr.unwrap();
+    for _ in 0..30000 {
+        if admin_get(admin, "/readyz").await.0 == 200 {
+            return admin_get(admin, "/status").await.1;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let (_, status) = admin_get(admin, "/status").await;
+    panic!("{what} never became ready:\n{status}");
+}
+
+async fn check_values(c: &Client, to: u64) {
+    for i in 0..to {
+        let r = c.get("k", &tuple![i]).await.unwrap();
+        assert_eq!(
+            r.map(|r| r.value),
+            Some(i.to_be_bytes().to_vec()),
+            "record {i}"
+        );
+    }
+}
+
+/// A node whose data was lost comes back as a new replica of its slot: it
+/// joins every range as a learner, is made a voter once caught up, and the
+/// replica it replaces is removed. Only then is it ready; afterwards the
+/// cluster survives losing another node, which it would not if the lost
+/// replica still counted towards each quorum.
+// spec: R-REPL-4, R-REPL-4a, R-K8S-5, R-K8S-6, R-HA-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_lost_its_data_rejoins_as_a_new_replica() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        ranges: 2,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    assert!(
+        nodes.iter().all(|(slot, n)| n.id() == *slot),
+        "founders keep their slots"
+    );
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 300).await;
+
+    nodes.remove(&3).unwrap().kill();
+    std::fs::remove_dir_all(data.join("n3")).unwrap();
+    write_range(&c, 300, 400).await;
+
+    let back = Server::start(cfg(3)).await.unwrap();
+    assert_eq!(zeta_server::slot_of(back.id()), 3);
+    assert_ne!(back.id(), 3, "a node with lost data is a new replica");
+    // Ready only once the lost replica is out of every range.
+    let status = wait_ready(&back, "the rejoined node").await;
+    // Each line of the members table: the range, then its members.
+    let members = status.split("range  voters  (learners)\n").nth(1).unwrap();
+    let ids: Vec<&str> = members
+        .split("\n\n")
+        .next()
+        .unwrap()
+        .lines()
+        .flat_map(|l| l.split_whitespace().skip(1))
+        .map(|t| t.trim_matches(|c| c == '(' || c == ')'))
+        .collect();
+    assert!(
+        !ids.contains(&"3"),
+        "ready with replica 3 still a member:\n{status}"
+    );
+    assert!(ids.contains(&back.id().to_string().as_str()), "{status}");
+    nodes.insert(3, back);
+
+    // A restart keeps the new identity.
+    let id = nodes[&3].id();
+    nodes.remove(&3).unwrap().kill();
+    let again = Server::start(cfg(3)).await.unwrap();
+    assert_eq!(again.id(), id);
+    wait_ready(&again, "the restarted node").await;
+    nodes.insert(3, again);
+
+    // Voters are now 1, 2 and the new replica: two of them form a quorum.
+    nodes.remove(&1).unwrap().kill();
+    write_range(&c, 400, 500).await;
+    check_values(&c, 500).await;
+}
+
+/// A node added to a cluster joins it, though the others started without
+/// its address: it announces the address while joining.
+// spec: R-REPL-4a, R-K8S-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_grows_by_a_node() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=4)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let three: BTreeMap<u64, String> = peers.range(1..=3).map(|(k, v)| (*k, v.clone())).collect();
+    let cfg = |id, peers: &BTreeMap<u64, String>| Config {
+        ranges: 2,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..node_config(id, peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id, &three))).collect()).await;
+    let seeds: Vec<String> = three.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 300).await;
+
+    let fourth = Server::start(cfg(4, &peers)).await.unwrap();
+    assert_eq!(zeta_server::slot_of(fourth.id()), 4);
+    wait_ready(&fourth, "the added node").await;
+    nodes.insert(4, fourth);
+
+    // Four voters: losing one leaves a quorum of three.
+    nodes.remove(&1).unwrap().kill();
+    let c = Client::connect(nodes[&4].addr).await.unwrap();
+    write_range(&c, 300, 400).await;
+    check_values(&c, 400).await;
 }

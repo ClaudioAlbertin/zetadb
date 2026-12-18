@@ -53,7 +53,7 @@ use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{BatchOp, Db, DbOptions, Error, IndexDef, ScanRequest};
 use zeta_proto::{
     self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_HELLO, MSG_PEER,
-    MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, ipb, pb,
+    MSG_PROBE, MSG_PROBE_REPLY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, ipb, pb,
 };
 pub use zeta_replica::Tuning;
 use zeta_replica::raft::prelude::Message as RaftMessage;
@@ -381,7 +381,66 @@ struct Ctx {
     caught_up: AtomicBool,
     /// When the server started.
     started: Instant,
+    /// This node's replica id ([`slot_of`]).
+    id: u64,
+    /// The newest replica id each slot announced while joining (E-0114):
+    /// what the leaders move their ranges' members towards.
+    members: Members,
+    /// Latched once the cluster has formed ([`Ctx::formed`]).
+    formed: AtomicBool,
+    /// Range 0's voters when the node started: the slots it founded the
+    /// cluster with, if it did.
+    founders: Vec<u64>,
+    book: Arc<PeerBook>,
     cfg: Config,
+}
+
+/// Each slot's newest joining replica, as its probes announced it, and
+/// when; at most one entry per slot.
+type Members = Arc<std::sync::Mutex<BTreeMap<u64, (u64, Instant)>>>;
+
+/// Peers this node learned of after it started: nodes added to a grown
+/// cluster, which announce their addresses (E-0114). The peers this node
+/// started with are not here. One entry per slot, at most
+/// [`MAX_LEARNED_PEERS`]; a slot that announces another address is
+/// reconnected there.
+#[derive(Default)]
+struct PeerBook {
+    /// Bumped on each addition: replica threads copy the book only when
+    /// it changed.
+    generation: AtomicU64,
+    peers: std::sync::Mutex<BTreeMap<u64, (String, mpsc::Sender<PeerMsg>)>>,
+}
+
+impl PeerBook {
+    /// Connect to a slot's address, unless it is known already. Runs on
+    /// the server's runtime.
+    fn learn(&self, slot: u64, addr: &str, ranges: u32) {
+        // Invariant: no code panics while holding this lock.
+        let mut peers = self.peers.lock().expect("peer book lock poisoned");
+        match peers.get(&slot) {
+            Some((a, _)) if a == addr => return,
+            None if peers.len() >= MAX_LEARNED_PEERS => return,
+            _ => {}
+        }
+        eprintln!("peer {slot} is at {addr}");
+        peers.insert(
+            slot,
+            (addr.to_string(), spawn_peer(addr.to_string(), ranges)),
+        );
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn addr(&self, slot: u64) -> Option<String> {
+        // Invariant: no code panics while holding this lock.
+        let peers = self.peers.lock().expect("peer book lock poisoned");
+        peers.get(&slot).map(|(a, _)| a.clone())
+    }
+
+    fn snapshot(&self) -> BTreeMap<u64, (String, mpsc::Sender<PeerMsg>)> {
+        // Invariant: no code panics while holding this lock.
+        self.peers.lock().expect("peer book lock poisoned").clone()
+    }
 }
 
 /// A running server.
@@ -396,6 +455,8 @@ pub struct Server {
     /// as the server.
     _wake: Arc<Vec<smpsc::SyncSender<Input>>>,
     leaders: Arc<Vec<AtomicU64>>,
+    id: u64,
+    announce: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Ctx {
@@ -403,6 +464,77 @@ impl Ctx {
     /// admin endpoint.
     fn started_ns(&self) -> u64 {
         Instant::now().duration_since(self.epoch).as_nanos() as u64
+    }
+
+    /// Whether the cluster this node belongs to has formed: it joined one,
+    /// or some range is past the term it was created in, so a quorum of
+    /// founders ran and some replica may have voted. A node with empty
+    /// data that founded it now could be one that voted and forgot it, so
+    /// it must join instead (E-0114). Latched, and set at start from the
+    /// node's data, so a node that has just restarted never answers that
+    /// the cluster is still forming.
+    fn formed(&self) -> bool {
+        if self.formed.load(Ordering::Relaxed) {
+            return true;
+        }
+        let formed = self
+            .status
+            .iter()
+            .any(|s| s.term.load(Ordering::Relaxed) > zeta_replica::log::INIT_TERM);
+        if formed {
+            self.formed.store(true, Ordering::Relaxed);
+        }
+        formed
+    }
+
+    /// A slot's address: from the configuration, or as it announced it.
+    fn peer_addr(&self, slot: u64) -> Option<String> {
+        match self.cfg.peers.get(&slot) {
+            Some(a) => Some(a.clone()),
+            None => self.book.addr(slot),
+        }
+    }
+
+    /// Answer a peer's probe, noting a joining replica's id, and its
+    /// address if this node did not start with it.
+    fn probe_reply(&self, p: &ipb::PeerProbe) -> ipb::PeerProbeReply {
+        // Only a replica that joined announces itself, never one of
+        // incarnation 0, which only founding creates.
+        if p.joining
+            && p.slot != 0
+            && p.slot == slot_of(p.slot)
+            && slot_of(p.id) == p.slot
+            && p.id != p.slot
+            && p.ranges == self.cfg.ranges
+        {
+            if p.slot != self.cfg.id && !p.addr.is_empty() && !self.cfg.peers.contains_key(&p.slot)
+            {
+                self.book.learn(p.slot, &p.addr, self.cfg.ranges);
+            }
+            // Invariant: no code panics while holding this lock.
+            self.members
+                .lock()
+                .expect("members lock poisoned")
+                .insert(p.slot, (p.id, Instant::now()));
+        }
+        let state = if self.formed() {
+            ipb::peer_probe_reply::State::Formed
+        } else {
+            ipb::peer_probe_reply::State::Founding
+        };
+        ipb::PeerProbeReply {
+            state: state as i32,
+            id: self.id,
+            voters: self.founders.clone(),
+        }
+    }
+
+    /// Whether this node's replica is a voter in every range, and the only
+    /// member of its slot: it has replaced whatever replica it succeeds.
+    fn settled(&self) -> bool {
+        self.status
+            .iter()
+            .all(|s| s.member.load(Ordering::Relaxed) == 1)
     }
 }
 
@@ -444,17 +576,31 @@ impl Server {
             Some(dir) => Arc::new(vfs::DirVfs::open(dir).map_err(unavailable)?),
             None => vfs.clone(),
         };
-        let voters: Vec<u64> = if cfg.peers.is_empty() {
+        let slots: Vec<u64> = if cfg.peers.is_empty() {
             vec![cfg.id]
         } else {
             cfg.peers.keys().copied().collect()
         };
-        if !voters.contains(&cfg.id) {
+        if !slots.contains(&cfg.id) || slots.iter().any(|&s| s == 0 || s != slot_of(s)) {
             return Err(Error::InvalidArgument(format!(
-                "node id {} is not among the peers",
-                cfg.id
+                "node id {} is not among the peers (1 to {})",
+                cfg.id,
+                slot_of(u64::MAX)
             )));
         }
+        // Peers ask a node with empty data whether a cluster exists before
+        // it decides to found one: listen first (E-0114).
+        let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
+        let addr = listener.local_addr().map_err(unavailable)?;
+        let id = identity(&cfg, &listener).await?;
+        // A node that founds the cluster creates its ranges with every
+        // slot's first replica as voters; one that joins creates them with
+        // none, and waits to be added (R-REPL-4).
+        let voters = if id == cfg.id {
+            slots.clone()
+        } else {
+            Vec::new()
+        };
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -496,7 +642,7 @@ impl Server {
         let ranges: Vec<u32> = (0..cfg.ranges).collect();
         let store = Store::open(
             &ReplicaConfig {
-                id: cfg.id,
+                id,
                 voters: voters.clone(),
                 db: cfg.db.clone(),
                 tuning: cfg.tuning.clone(),
@@ -510,24 +656,30 @@ impl Server {
         )
         .map_err(|e| Error::Storage(e.to_string()))?;
         // Each range's voters come from its log once it exists (E-0110):
-        // the arguments only say how to reach them.
+        // the arguments only say how to reach them, by slot.
         let stored = store
             .replica(0)
             // Invariant: the store opened every range asked for.
             .expect("range 0 is open")
             .voters();
-        if stored != voters {
-            eprintln!(
-                "the data's voters are {stored:?}, not {voters:?} as the arguments say: \
-                 the data's hold until membership changes exist"
-            );
-        }
-        for &id in &stored {
-            if id != cfg.id && !cfg.peers.contains_key(&id) {
-                eprintln!("voter {id} has no address: this node cannot reach it");
+        for &v in &stored {
+            if v != id && !cfg.peers.contains_key(&slot_of(v)) {
+                eprintln!(
+                    "voter {v} (slot {}) has no address: this node cannot reach it",
+                    slot_of(v)
+                );
             }
         }
-        let single = stored.len() == 1;
+        let single = stored == [id] && cfg.peers.len() <= 1;
+        let formed = id != slot_of(id)
+            || (0..cfg.ranges).any(|r| {
+                store
+                    .replica(r)
+                    // Invariant: the store opened every range asked for.
+                    .expect("every range is open")
+                    .term()
+                    > zeta_replica::log::INIT_TERM
+            });
         let (dbs, gates) = ranges
             .iter()
             .map(|&r| {
@@ -538,8 +690,8 @@ impl Server {
             .unzip();
         // The clock of read gates and the pacer.
         let epoch = Instant::now();
-        let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
-        let addr = listener.local_addr().map_err(unavailable)?;
+        let members: Members = Arc::default();
+        let book: Arc<PeerBook> = Arc::default();
         let mut peer_tx = BTreeMap::new();
         for (&id, a) in &cfg.peers {
             if id != cfg.id {
@@ -575,6 +727,11 @@ impl Server {
                 store,
                 peers: peer_tx.clone(),
                 addrs: cfg.peers.clone(),
+                id,
+                members: members.clone(),
+                book: book.clone(),
+                book_seen: 0,
+                next_reconcile: Instant::now(),
                 single,
                 cfg: cfg.clone(),
                 waiting: HashMap::new(),
@@ -620,8 +777,20 @@ impl Server {
             status,
             caught_up: AtomicBool::new(false),
             started: Instant::now(),
+            id,
+            members,
+            formed: AtomicBool::new(formed),
+            founders: {
+                let mut f = stored.clone();
+                f.sort_unstable();
+                f
+            },
+            book,
             cfg,
         });
+        // A joining node keeps telling its peers it is there until it is a
+        // voter in every range (E-0114).
+        let announce = (id != slot_of(id)).then(|| tokio::spawn(announce(ctx.clone())));
         // The admin endpoint is not on the data path: a node that cannot
         // open it still serves, and says so (its readiness probe fails).
         let admin = match ctx.cfg.admin {
@@ -659,7 +828,15 @@ impl Server {
             input,
             leaders,
             _wake: wake_tx,
+            id,
+            announce,
         })
+    }
+
+    /// This node's replica id: its slot, plus an incarnation if it joined
+    /// an existing cluster with empty data (E-0114).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// The id of range 0's leader as this node knows it, 0 if none.
@@ -696,12 +873,18 @@ impl Server {
         if let Some(a) = &self.admin {
             a.abort();
         }
+        if let Some(a) = &self.announce {
+            a.abort();
+        }
     }
 
     /// Stop abruptly, as in a crash: no hand-off.
     pub fn kill(self) {
         self.accept.abort();
         if let Some(a) = &self.admin {
+            a.abort();
+        }
+        if let Some(a) = &self.announce {
             a.abort();
         }
         let _ = self.input.send(Input::Kill);
@@ -722,8 +905,18 @@ struct Driver {
     /// When the next tick period ends.
     next_tick: Instant,
     store: Store,
+    /// Connections and addresses by slot ([`slot_of`]): every replica of a
+    /// slot is reached at its address.
     peers: BTreeMap<u64, mpsc::Sender<PeerMsg>>,
     addrs: BTreeMap<u64, String>,
+    /// This node's replica id.
+    id: u64,
+    members: Members,
+    /// Peers learned after the start, and the book's generation last
+    /// copied into `peers` and `addrs`.
+    book: Arc<PeerBook>,
+    book_seen: u64,
+    next_reconcile: Instant,
     single: bool,
     cfg: Config,
     waiting: HashMap<Token, Waiter>,
@@ -844,6 +1037,7 @@ impl Driver {
             } else {
                 // Spread range leaders over the nodes (R-PART-3).
                 self.store.balance();
+                self.reconcile();
             }
             self.ready();
             if let Some((ack, until)) = &shutdown
@@ -851,6 +1045,68 @@ impl Driver {
             {
                 let _ = ack.send(());
                 return;
+            }
+        }
+    }
+
+    /// Once a tick: publish whether this node's replica of each range has
+    /// settled, and in each range this node leads, move the members one
+    /// change towards the replicas the slots announced (R-REPL-4).
+    fn reconcile(&mut self) {
+        let now = Instant::now();
+        if now < self.next_reconcile {
+            return;
+        }
+        self.next_reconcile = now + self.cfg.tick;
+        let generation = self.book.generation.load(Ordering::Acquire);
+        if generation != self.book_seen {
+            self.book_seen = generation;
+            for (slot, (addr, tx)) in self.book.snapshot() {
+                self.addrs.entry(slot).or_insert(addr);
+                self.peers.entry(slot).or_insert(tx);
+            }
+        }
+        // Invariant: no code panics while holding this lock.
+        let announced: BTreeMap<u64, u64> = self
+            .members
+            .lock()
+            .expect("members lock poisoned")
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) < ANNOUNCE_TTL)
+            .map(|(slot, (id, _))| (*slot, *id))
+            .collect();
+        let me = self.id;
+        for (range, mut x) in self.store.replicas_mut() {
+            let (voters, learners) = x.conf();
+            let settled = voters.contains(&me)
+                && !voters
+                    .iter()
+                    .chain(&learners)
+                    .any(|&v| v != me && slot_of(v) == slot_of(me));
+            let s = &self.status[range as usize];
+            {
+                // Invariant: no code panics while holding this lock.
+                let mut m = s.members.lock().expect("members lock poisoned");
+                if m.0 != voters || m.1 != learners {
+                    *m = (voters.clone(), learners.clone());
+                }
+            }
+            s.member.store(u64::from(settled), Ordering::Relaxed);
+            if !x.is_leader() || self.single {
+                continue;
+            }
+            let last = x.last_index();
+            let addrs = &self.addrs;
+            if let Some(c) = plan_member_change(
+                &voters,
+                &learners,
+                &announced,
+                |slot| addrs.contains_key(&slot),
+                |id| x.matched(id),
+                last,
+            ) && x.propose_conf_change(c)
+            {
+                eprintln!("range {range}: {c:?}");
             }
         }
     }
@@ -875,6 +1131,9 @@ impl Driver {
             self.admission.release(bytes);
         }
         match i {
+            // For a replica of this slot that no longer exists: its data
+            // was lost, and this node replaced it (E-0114).
+            Input::Raft(_, m) if m.to != self.id => {}
             Input::Raft(range, m) => {
                 use zeta_replica::raft::prelude::MessageType;
                 // Appends carry the leader's commit index (heartbeats the
@@ -1051,7 +1310,7 @@ impl Driver {
         for (range, mut x) in store.replicas_mut() {
             let mut send = |msgs: Vec<RaftMessage>| {
                 for m in msgs {
-                    if let Some(tx) = peers.get(&m.to) {
+                    if let Some(tx) = peers.get(&slot_of(m.to)) {
                         let _ = tx.try_send(PeerMsg::Raft(range, m));
                     }
                 }
@@ -1059,7 +1318,7 @@ impl Driver {
             // Each entry's replies leave as soon as it is applied. A
             // `NotLeader` among them gets the leader known before this
             // call; the ones after it, below, the leader known after.
-            let hint = addrs.get(&x.leader_id()).cloned();
+            let hint = addrs.get(&slot_of(x.leader_id())).cloned();
             let mut reply = |t: Token, _: u64, r: Result<Reply, Error>| {
                 if let Some(Waiter::Write(tx)) = waiting.remove(&t) {
                     let _ = tx.send(r.map_err(|e| with_hint(e, &hint)));
@@ -1090,16 +1349,16 @@ impl Driver {
             {
                 debt = Some(q);
             }
-            let hint = addrs.get(&x.leader_id()).cloned();
+            let hint = addrs.get(&slot_of(x.leader_id())).cloned();
             let fix = |e: Error| with_hint(e, &hint);
             let out = x.take_output();
             for m in out.messages {
-                if let Some(tx) = peers.get(&m.to) {
+                if let Some(tx) = peers.get(&slot_of(m.to)) {
                     let _ = tx.try_send(PeerMsg::Raft(range, m));
                 }
             }
             for m in out.peer_messages {
-                if let Some(tx) = peers.get(&m.to) {
+                if let Some(tx) = peers.get(&slot_of(m.to)) {
                     let _ = tx.try_send(PeerMsg::Peer(range, m));
                 }
             }
@@ -1197,21 +1456,10 @@ fn check_ranges(cfg: &Config) -> Result<(), Error> {
         Ok(s) => Some(s.trim().parse::<u32>().map_err(|_| {
             Error::Corruption(format!("{} does not hold a range count", path.display()))
         })?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Data from before ranges, if any log segment or engine file
-            // is there. Anything else (`lost+found` on a fresh volume, a
-            // `RANGES.tmp` from a crash during the first start) is not.
-            let old = std::iter::once(&cfg.data).chain(&cfg.log_dir).any(|dir| {
-                std::fs::read_dir(dir).is_ok_and(|d| {
-                    d.flatten().any(|e| {
-                        let n = e.file_name();
-                        let n = n.to_string_lossy();
-                        n.starts_with("raft-") || n.starts_with("state-")
-                    })
-                })
-            });
-            old.then_some(1)
-        }
+        // Data from before ranges, if any log segment or engine file is
+        // there. Anything else (`lost+found` on a fresh volume, a
+        // `RANGES.tmp` from a crash during the first start) is not.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => has_data(cfg).then_some(1),
         Err(e) => return Err(unavailable(e)),
     };
     match existing {
@@ -1233,6 +1481,311 @@ fn check_ranges(cfg: &Config) -> Result<(), Error> {
                 .and_then(|d| d.sync_all())
                 .map_err(unavailable)
         }
+    }
+}
+
+use zeta_replica::membership::plan_member_change;
+pub use zeta_replica::membership::{SLOT_BITS, slot_of};
+
+/// How long an announcement counts: a joining node repeats it every
+/// second until it is settled.
+const ANNOUNCE_TTL: Duration = Duration::from_secs(5);
+
+/// At most this many peers learned after the start (E-0114).
+const MAX_LEARNED_PEERS: usize = 256;
+
+/// What a node with empty data does after asking its peers (E-0114).
+#[derive(Debug, PartialEq, Eq)]
+enum Start {
+    /// Found the cluster: no peer belongs to a formed one, and every peer
+    /// answered, so every founder sees the same.
+    Found,
+    /// Join the formed cluster some peer belongs to, as a new replica.
+    Join,
+    /// Ask again: some peer did not answer.
+    Wait,
+}
+
+/// From the peers' `replies`, and the slots this node would found the
+/// cluster with.
+fn decide_start(replies: &[Option<ipb::PeerProbeReply>], founders: &[u64]) -> Start {
+    use ipb::peer_probe_reply::State;
+    let answered = replies.iter().flatten();
+    if answered.clone().any(|r| {
+        // A cluster founded with other slots (its size changed before it
+        // formed) is joined too: this node would not be one of its voters.
+        r.state() == State::Formed || (r.state() == State::Founding && r.voters != founders)
+    }) {
+        Start::Join
+    } else if replies.iter().all(Option::is_some) && answered.clone().all(|r| r.voters == founders)
+    {
+        Start::Found
+    } else {
+        // Some peer is not answering, or would found with other slots: its
+        // arguments are still being changed.
+        Start::Wait
+    }
+}
+
+/// This node's replica id: read from its data, or for empty data decided
+/// with its peers and recorded (E-0114). While deciding, the node answers
+/// its peers' probes from `listener`.
+async fn identity(cfg: &Config, listener: &TcpListener) -> Result<u64, Error> {
+    let path = cfg.data.join("NODE");
+    match std::fs::read_to_string(&path) {
+        Ok(s) => {
+            let id: u64 = s.trim().parse().map_err(|_| {
+                Error::Corruption(format!("{} does not hold a replica id", path.display()))
+            })?;
+            if slot_of(id) != cfg.id {
+                return Err(Error::InvalidArgument(format!(
+                    "the data in {} is node {}'s, not node {}'s",
+                    cfg.data.display(),
+                    slot_of(id),
+                    cfg.id
+                )));
+            }
+            return Ok(id);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(unavailable(e)),
+    }
+    // Data from before replica ids keeps id = slot, and is not marked: if
+    // only its log directory survived, the store refuses it, and the
+    // node must not be recorded under an id.
+    if has_data(cfg) {
+        return Ok(cfg.id);
+    }
+    // A node alone, or a cluster decided with the peers.
+    let id = if cfg.peers.len() <= 1 {
+        cfg.id
+    } else {
+        match probe_until_decided(cfg, listener).await {
+            Start::Found => {
+                eprintln!("node {}: founding the cluster", cfg.id);
+                cfg.id
+            }
+            _ => {
+                use std::hash::BuildHasher;
+                let r = std::collections::hash_map::RandomState::new().hash_one(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos()),
+                );
+                // A 32-bit incarnation, never 0: ids stay readable, and a
+                // slot's replicas collide with odds of one in two billion.
+                let id = cfg.id | (u64::from(r as u32) | 1) << SLOT_BITS;
+                eprintln!(
+                    "node {}: its data is empty and the cluster exists: joining as replica {id}",
+                    cfg.id
+                );
+                id
+            }
+        }
+    };
+    write_file(&cfg.data, "NODE", &format!("{id}\n"))?;
+    Ok(id)
+}
+
+/// Whether the data or log directory holds data already: a log segment or
+/// an engine file.
+fn has_data(cfg: &Config) -> bool {
+    std::iter::once(&cfg.data).chain(&cfg.log_dir).any(|dir| {
+        std::fs::read_dir(dir).is_ok_and(|d| {
+            d.flatten().any(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n.starts_with("raft-") || n.starts_with("state-")
+            })
+        })
+    })
+}
+
+/// Write `name` in `dir` durably, replacing it at once.
+fn write_file(dir: &std::path::Path, name: &str, contents: &str) -> Result<(), Error> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(unavailable)?;
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut f = std::fs::File::create(&tmp).map_err(unavailable)?;
+    f.write_all(contents.as_bytes()).map_err(unavailable)?;
+    f.sync_all().map_err(unavailable)?;
+    std::fs::rename(&tmp, dir.join(name)).map_err(unavailable)?;
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(unavailable)
+}
+
+/// Ask every peer until they agree this node should found the cluster or
+/// join it, answering their own probes meanwhile: this node is empty and
+/// undecided.
+async fn probe_until_decided(cfg: &Config, listener: &TcpListener) -> Start {
+    let ask = ipb::PeerProbe {
+        slot: cfg.id,
+        id: 0,
+        joining: false,
+        ranges: cfg.ranges,
+        addr: String::new(),
+    };
+    let addrs: Vec<String> = cfg
+        .peers
+        .iter()
+        .filter(|(slot, _)| **slot != cfg.id)
+        .map(|(_, a)| a.clone())
+        .collect();
+    let founders: Vec<u64> = cfg.peers.keys().copied().collect();
+    let decided = async {
+        let mut said = Instant::now();
+        // Short at first: nodes starting together decide within moments
+        // of each other, before any of them can hold an election.
+        let mut pause = Duration::from_millis(20);
+        loop {
+            let replies = probe_all(&addrs, &ask).await;
+            match decide_start(&replies, &founders) {
+                Start::Wait => {
+                    if said.elapsed() >= Duration::from_secs(10) {
+                        let n = replies.iter().flatten().count();
+                        eprintln!(
+                            "node {}: waiting for every peer before founding the cluster: {n} of {} answered",
+                            cfg.id,
+                            replies.len()
+                        );
+                        said = Instant::now();
+                    }
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(Duration::from_secs(1));
+                }
+                d => return d,
+            }
+        }
+    };
+    tokio::pin!(decided);
+    // Each answer is a task of its own, at most 64 at once.
+    let answering = Arc::new(tokio::sync::Semaphore::new(64));
+    loop {
+        tokio::select! {
+            d = &mut decided => return d,
+            a = listener.accept() => {
+                if let (Ok((stream, _)), Ok(permit)) = (a, answering.clone().try_acquire_owned()) {
+                    let voters = founders.clone();
+                    tokio::spawn(async move {
+                        answer_probe(stream, |_| ipb::PeerProbeReply {
+                            state: ipb::peer_probe_reply::State::Empty as i32,
+                            id: 0,
+                            voters,
+                        })
+                        .await;
+                        drop(permit);
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Ask every address at once; the replies in the addresses' order.
+async fn probe_all(addrs: &[String], ask: &ipb::PeerProbe) -> Vec<Option<ipb::PeerProbeReply>> {
+    let mut set = tokio::task::JoinSet::new();
+    for (i, a) in addrs.iter().enumerate() {
+        let (a, ask) = (a.clone(), ask.clone());
+        set.spawn(async move { (i, probe_peer(&a, &ask).await) });
+    }
+    let mut out = vec![None; addrs.len()];
+    while let Some(r) = set.join_next().await {
+        if let Ok((i, reply)) = r {
+            out[i] = reply;
+        }
+    }
+    out
+}
+
+/// Ask one peer; `None` if it does not answer within two seconds.
+async fn probe_peer(addr: &str, ask: &ipb::PeerProbe) -> Option<ipb::PeerProbeReply> {
+    let exchange = async {
+        let mut s = dial_peer(addr).await.ok()?;
+        let mut buf = BytesMut::new();
+        wire::encode_frame(&mut buf, 0, MSG_PROBE, ask);
+        s.write_all(&buf).await.ok()?;
+        let mut hdr = [0u8; HEADER_LEN];
+        s.read_exact(&mut hdr).await.ok()?;
+        let h = Header::decode(&hdr);
+        if h.msg_type != MSG_PROBE_REPLY || h.len as usize > 1024 {
+            return None;
+        }
+        let mut body = vec![0u8; h.len as usize];
+        s.read_exact(&mut body).await.ok()?;
+        <ipb::PeerProbeReply as prost::Message>::decode(body.as_slice()).ok()
+    };
+    tokio::time::timeout(Duration::from_secs(2), exchange)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Answer one probe on `stream` with `reply`, then close. Anything else
+/// on the connection closes it.
+async fn answer_probe(
+    mut stream: TcpStream,
+    reply: impl FnOnce(&ipb::PeerProbe) -> ipb::PeerProbeReply,
+) {
+    let mut hdr = [0u8; HEADER_LEN];
+    if tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut hdr))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let h = Header::decode(&hdr);
+    if h.msg_type != MSG_PROBE {
+        return;
+    }
+    let _ = answer_probe_body(&mut stream, h, reply).await;
+}
+
+async fn answer_probe_body(
+    stream: &mut TcpStream,
+    h: Header,
+    reply: impl FnOnce(&ipb::PeerProbe) -> ipb::PeerProbeReply,
+) -> Option<()> {
+    if h.len as usize > 1024 {
+        return None;
+    }
+    let mut body = vec![0u8; h.len as usize];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut body))
+        .await
+        .ok()?
+        .ok()?;
+    let ask = <ipb::PeerProbe as prost::Message>::decode(body.as_slice()).ok()?;
+    let mut buf = BytesMut::new();
+    wire::encode_frame(&mut buf, 0, MSG_PROBE_REPLY, &reply(&ask));
+    stream.write_all(&buf).await.ok()
+}
+
+/// A node that joined tells its peers it is there, and where: once a second
+/// until it is a voter in every range and the only member of its slot,
+/// then every ten seconds (E-0114).
+async fn announce(ctx: Arc<Ctx>) {
+    let ask = ipb::PeerProbe {
+        slot: ctx.cfg.id,
+        id: ctx.id,
+        joining: true,
+        ranges: ctx.cfg.ranges,
+        addr: ctx.cfg.peers.get(&ctx.cfg.id).cloned().unwrap_or_default(),
+    };
+    let addrs: Vec<String> = ctx
+        .cfg
+        .peers
+        .iter()
+        .filter(|(slot, _)| **slot != ctx.cfg.id)
+        .map(|(_, a)| a.clone())
+        .collect();
+    loop {
+        probe_all(&addrs, &ask).await;
+        // This node's own leaders learn of it too.
+        ctx.probe_reply(&ask);
+        // Once settled, still now and then: a peer that restarts with the
+        // arguments it had before the cluster grew learns the address again.
+        let pause = if ctx.settled() { 10 } else { 1 };
+        tokio::time::sleep(Duration::from_secs(pause)).await;
     }
 }
 
@@ -1345,8 +1898,19 @@ fn encode_peer(buf: &mut BytesMut, m: &PeerMsg) {
     buf.extend_from_slice(&body);
 }
 
-async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
+async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
+    // A probe comes alone on a connection of its own (E-0114).
+    let mut first = [0u8; HEADER_LEN];
+    if stream.read_exact(&mut first).await.is_err() {
+        return;
+    }
+    let h = Header::decode(&first);
+    if h.msg_type == MSG_PROBE {
+        let _ = answer_probe_body(&mut stream, h, |p| ctx.probe_reply(p)).await;
+        return;
+    }
+    let mut first = Some(first);
     let (rd, mut wr) = stream.into_split();
     let mut rd = BufReader::with_capacity(256 << 10, rd);
     let (resp_tx, mut resp_rx) =
@@ -1373,7 +1937,9 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
     let mut hello_ok = false;
     let mut hdr = [0u8; HEADER_LEN];
     loop {
-        if rd.read_exact(&mut hdr).await.is_err() {
+        if let Some(f) = first.take() {
+            hdr = f;
+        } else if rd.read_exact(&mut hdr).await.is_err() {
             break;
         }
         let h = Header::decode(&hdr);
@@ -1472,7 +2038,7 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
 /// Only the leader paces: a follower forwards nothing and answers
 /// `NotLeader` without delay.
 async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<(), Error> {
-    if ctx.leaders[range as usize].load(Ordering::Relaxed) != ctx.cfg.id {
+    if ctx.leaders[range as usize].load(Ordering::Relaxed) != ctx.id {
         return Ok(());
     }
     // A commit waits for a quorum, so writes go no faster than the slower
@@ -1616,10 +2182,13 @@ async fn execute(
     {
         let range = wire::request_range(op, ctx.cfg.ranges)?;
         let leader = ctx.leaders[range as usize].load(Ordering::Relaxed);
-        if leader != ctx.cfg.id
-            && let Some(addr) = ctx.cfg.peers.get(&leader)
-        {
-            return ctx.forwarder.forward(addr, req, deadline).await;
+        if leader != ctx.id {
+            if let Some(addr) = ctx.cfg.peers.get(&slot_of(leader)) {
+                return ctx.forwarder.forward(addr, req, deadline).await;
+            }
+            if let Some(addr) = ctx.book.addr(slot_of(leader)) {
+                return ctx.forwarder.forward(&addr, req, deadline).await;
+            }
         }
     }
     let origin = wire::origin_from_pb(req.origin)?;
@@ -1655,7 +2224,7 @@ async fn execute(
                 // empty.
                 .map(|l| {
                     let id = l.load(Ordering::Relaxed);
-                    ctx.cfg.peers.get(&id).cloned().unwrap_or_default()
+                    ctx.peer_addr(slot_of(id)).unwrap_or_default()
                 })
                 .collect();
             return Ok(pb::Response {
@@ -1846,6 +2415,44 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(super::dial_peer("192.0.2.1:7400").await.is_err());
         assert!(start.elapsed() < super::PEER_CONNECT_TIMEOUT * 2);
+    }
+
+    /// A node with empty data founds the cluster only when every peer
+    /// answered and none belongs to a formed cluster; it joins as soon as
+    /// any peer does.
+    // spec: R-REPL-4a, R-K8S-6
+    #[test]
+    fn empty_data_founds_only_with_every_peer() {
+        use ipb::peer_probe_reply::State;
+        let mine = [1, 2, 3];
+        let r = |s: State, voters: &[u64]| {
+            Some(ipb::PeerProbeReply {
+                state: s as i32,
+                id: 0,
+                voters: voters.to_vec(),
+            })
+        };
+        let d = |replies: &[Option<ipb::PeerProbeReply>]| decide_start(replies, &mine);
+        assert_eq!(
+            d(&[r(State::Empty, &mine), r(State::Founding, &mine)]),
+            Start::Found
+        );
+        assert_eq!(d(&[r(State::Empty, &mine), None]), Start::Wait);
+        assert_eq!(d(&[None, r(State::Formed, &[])]), Start::Join);
+        assert_eq!(
+            d(&[r(State::Founding, &mine), r(State::Formed, &[])]),
+            Start::Join
+        );
+        // The size changed before the cluster formed: a founder with other
+        // slots is joined; a peer still empty with other slots is awaited.
+        assert_eq!(
+            d(&[r(State::Founding, &[1, 2]), r(State::Empty, &mine)]),
+            Start::Join
+        );
+        assert_eq!(
+            d(&[r(State::Empty, &[1, 2, 3, 4]), r(State::Empty, &mine)]),
+            Start::Wait
+        );
     }
 
     // spec: R-K8S-2

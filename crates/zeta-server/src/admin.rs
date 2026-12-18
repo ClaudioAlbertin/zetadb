@@ -129,11 +129,26 @@ async fn respond(stream: &mut TcpStream, code: u16, kind: &str, body: &str) -> s
 ///
 /// Once caught up, a node stays caught up: falling behind under load must
 /// not take it out of service, which would move its load to the others.
+///
+/// A node that joined with empty data is ready only once it is a voter of
+/// every range and has replaced the replica it succeeds (E-0114): until
+/// then that dead replica still counts towards each quorum, and a rolling
+/// restart that moved on would stop the cluster.
 fn readiness(ctx: &Ctx) -> Result<(), String> {
     for (r, l) in ctx.leaders.iter().enumerate() {
         if l.load(Ordering::Acquire) == 0 {
             return Err(format!("range {r} has no leader that this node knows of"));
         }
+    }
+    if let Some(r) = ctx
+        .status
+        .iter()
+        .position(|s| s.member.load(Ordering::Relaxed) != 1)
+    {
+        return Err(format!(
+            "this node's replica {} is not yet the only voter of its slot in range {r}",
+            ctx.id
+        ));
     }
     if ctx.caught_up.load(Ordering::Relaxed) {
         return Ok(());
@@ -142,7 +157,7 @@ fn readiness(ctx: &Ctx) -> Result<(), String> {
     let settle = 2 * ctx.cfg.tuning.election_ticks as u64 * ctx.cfg.tick.as_nanos() as u64;
     for (r, (l, s)) in ctx.leaders.iter().zip(ctx.status.iter()).enumerate() {
         let applied = s.applied.load(Ordering::Relaxed);
-        let target = if l.load(Ordering::Acquire) == ctx.cfg.id {
+        let target = if l.load(Ordering::Acquire) == ctx.id {
             s.commit.load(Ordering::Relaxed)
         } else {
             let since = s.contact_since.load(Ordering::Relaxed);
@@ -297,9 +312,10 @@ fn status(ctx: &Ctx) -> String {
     let up = ctx.started.elapsed().as_secs();
     let _ = writeln!(
         out,
-        "zeta {} · node {} · up {}h {}m {}s",
+        "zeta {} · node {} · replica {} · up {}h {}m {}s",
         env!("CARGO_PKG_VERSION"),
         ctx.cfg.id,
+        ctx.id,
         up / 3600,
         up / 60 % 60,
         up % 60
@@ -320,6 +336,9 @@ fn status(ctx: &Ctx) -> String {
             };
             let _ = writeln!(out, "  {id:>3}  {addr}{me}");
         }
+        for (id, (addr, _)) in ctx.book.snapshot() {
+            let _ = writeln!(out, "  {id:>3}  {addr}  (joined since this node started)");
+        }
     }
     let _ = writeln!(
         out,
@@ -330,7 +349,7 @@ fn status(ctx: &Ctx) -> String {
         let leader = l.load(Ordering::Relaxed);
         let role = if leader == 0 {
             "no leader"
-        } else if leader == ctx.cfg.id {
+        } else if leader == ctx.id {
             "leader"
         } else {
             "follower"
@@ -343,6 +362,23 @@ fn status(ctx: &Ctx) -> String {
             s.applied.load(Ordering::Relaxed),
             s.last_index.load(Ordering::Relaxed),
         );
+    }
+    let _ = writeln!(out, "\nrange  voters  (learners)");
+    for (r, s) in ctx.status.iter().enumerate() {
+        // Invariant: no code panics while holding this lock.
+        let (voters, learners) = s.members.lock().expect("members lock poisoned").clone();
+        let _ = write!(out, "{r:>5} ");
+        for v in voters {
+            let _ = write!(out, " {v}");
+        }
+        if !learners.is_empty() {
+            let _ = write!(out, "  (");
+            for (i, l) in learners.iter().enumerate() {
+                let _ = write!(out, "{}{l}", if i == 0 { "" } else { " " });
+            }
+            let _ = write!(out, ")");
+        }
+        let _ = writeln!(out);
     }
     if let Some(db) = ctx.dbs.first() {
         let engine = db.engine();

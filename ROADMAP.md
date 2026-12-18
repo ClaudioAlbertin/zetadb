@@ -223,8 +223,10 @@ Still to do:
   detection (R-K8S-1..5). Begun (E-0108): an image, a chart with one
   StatefulSet whose members derive their peers from their names
   (R-K8S-6), probes on the admin endpoint, a PodDisruptionBudget and
-  zone spreading. Next: zone detection, a run on a real multi-zone
-  cluster (T-050), and membership changes to grow a cluster (T-051).
+  zone spreading. Membership changes (E-0113, E-0114): a pod that lost
+  its volume rejoins as a new replica, and the cluster grows when the
+  size is raised. Next: zone detection and a run on a real multi-zone
+  cluster (T-050).
 - **Operations.**
   - Rebalancing, and leader balancing by zone and load (leaders already
     spread over nodes by a fixed preference, E-0089).

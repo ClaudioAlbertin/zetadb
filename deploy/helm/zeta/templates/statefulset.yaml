@@ -4,8 +4,10 @@
 {{- $existing := lookup "apps/v1" "StatefulSet" .Release.Namespace $name -}}
 {{- if $existing -}}
 {{- $was := index ($existing.metadata.annotations | default dict) "zeta.dev/cluster-size" | default "" -}}
-{{- if and $was (ne $was (toString .Values.replicas)) -}}
-{{- fail (printf "the cluster was created with replicas=%s; it cannot change until Zeta supports membership changes" $was) -}}
+{{- /* A cluster grows: each new node joins every range (R-REPL-4). It
+       does not shrink: no node leaves the ranges' members. */ -}}
+{{- if and $was (lt (int .Values.replicas) (int $was)) -}}
+{{- fail (printf "the cluster has replicas=%s; it can grow but not shrink" $was) -}}
 {{- end -}}
 {{- $ranges := index ($existing.metadata.annotations | default dict) "zeta.dev/ranges" | default "" -}}
 {{- if and $ranges (ne $ranges (toString .Values.ranges)) -}}

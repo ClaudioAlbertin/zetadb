@@ -770,13 +770,37 @@ The system tolerates, with no data loss:
   leader changes its members one at a time, each change adding a
   learner, making a learner a voter, or removing a member, so that no
   change moves more than one voter and none needs a joint
-  configuration. A learner becomes a voter only once it holds the
-  leader's log. A replica whose data was lost never rejoins under its
+  configuration. A learner becomes a voter only once it has nearly
+  caught up with the leader's log. A replica whose data was lost never rejoins under its
   old identity: having forgotten its votes and its log, it could elect
   a second leader in a term or let a write that it had acknowledged be
   lost. It comes back as a new replica with a new identity, joins as a
   learner, becomes a voter once caught up, and the replica it replaces
   is then removed.
+  - **R-REPL-4a** [PROPOSED] **Identities and joining** (E-0114). A
+    replica's identity is its node's slot (the node's place among its
+    peers, by which they reach it) plus an incarnation: 0 for the nodes
+    that create the cluster, a random one for a node that joins it. A
+    node records its identity in its data. A node whose data is empty
+    asks every peer before it starts: if any belongs to a cluster that
+    has formed (some range has moved past the term it was created in, so
+    some replica may have voted), or is founding it with other slots,
+    it joins as a new replica; if every peer answers and all would found
+    it with the same slots, it helps create the cluster; otherwise it
+    asks again. A
+    node that joined announces its identity and address to its peers,
+    often until it is a voter of every range and the only member of its
+    slot, rarely afterwards. Each range's leader adds an announced
+    replica as a learner and makes it a voter once it has nearly caught
+    up. Removal never depends on announcements, which may be stale: a
+    voter is removed only while another voter of its slot is active and
+    it is not, and a learner only while it is inactive and not its
+    slot's announced replica. A node added to grow the cluster joins the
+    same way. No member is removed to shrink a cluster. Until replicas
+    are placed (ROADMAP stage 5), every node holds a replica of every
+    range, so growing raises the replication factor, and a cluster
+    survives losing a zone only while no zone holds half of its nodes:
+    grow by one node per zone at a time.
 - **R-HA-2** **Leaseholder reads.** Each range has a leaseholder, normally the
   same node as the Raft leader. It serves `strong` reads (R-CONS-1)
   locally, without a consensus round. The lease relies on a bounded
@@ -918,13 +942,17 @@ The system tolerates, with no data loss:
     it, after hearing from
     that leader for at least the longest election timeout. It then stays
     caught up: falling behind under load does not make it unready, which
-    would only move its load onto the others. Alive: the admin endpoint
+    would only move its load onto the others. A node that joined
+    (R-REPL-4a) is ready only once it is a voter of every range and the
+    only member of its slot: until then the replica it replaces still
+    counts towards each quorum, and a rollout that moved on to the next
+    pod could stop a range. Alive: the admin endpoint
     answers; it never looks at replication or latency. A node replaying
     its log has no endpoint yet, so the chart's startup probe allows it
     an hour before liveness applies.
-- **R-K8S-6** [PROPOSED] **Members from the StatefulSet** (E-0108). Until
-  membership changes exist, a cluster's voters are fixed when it is
-  created. Pod `<set>-<n>` is node `n + 1`, and the voters are pods
+- **R-K8S-6** [PROPOSED] **Members from the StatefulSet** (E-0108,
+  E-0114). A cluster's first voters are fixed when it is created.
+  Pod `<set>-<n>` is node `n + 1` (its slot), and the first voters are pods
   `<set>-0` to `<set>-<size - 1>`, reached at
   `<pod>.<headless service>:<port>`. Every member derives the same voters
   from the StatefulSet's name and size alone, so neither a restart nor a
@@ -932,8 +960,10 @@ The system tolerates, with no data loss:
   needs a majority of those voters to elect a leader. The size is used
   only when a node's data is created: afterwards its voters come from its
   data (R-REPL-3), so restarting with another size changes no range's
-  voters. A pod beyond the size is refused, and the chart refuses to
-  change the size or the range count of a cluster that exists. Pods start in parallel, and the
+  voters. A pod beyond the size is refused. A larger size adds nodes,
+  which join every range (R-REPL-4a), and a pod that lost its volume
+  rejoins as a new replica; the chart refuses to shrink a cluster or
+  change its range count. Pods start in parallel, and the
   headless Service publishes them before they are ready, since no member
   can be ready before a majority runs.
 

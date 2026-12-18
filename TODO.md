@@ -200,14 +200,20 @@ How to use it:
   (4) structured logs (R-OBS-2); (5) metrics still missing from R-OBS-1:
   queue depth per replica thread, background-work budget use, writes
   paced, CDC lag; (6) a second volume for the log (T-005).
-- T-051 · 2026-12-18 · Membership changes: add and remove voters with a
-  joint configuration (raft-rs's `ConfChangeV2`), so a cluster can grow
-  past the size it was created with, replace a lost node and evacuate a
-  zone (R-HA-5). Until then the chart refuses to change the size
-  (R-K8S-6). The configuration is already data in the log (E-0110);
-  next, a node with empty data beyond the original size waits to be
-  added as a learner instead of bootstrapping, and the leader adds and
-  promotes it. Replication logic: needs approval.
+- T-056 · 2026-12-18 · Replica placement: every node holds a replica of
+  every range, so growing raises the replication factor, and four nodes
+  in three zones no longer survive losing the zone with two of them
+  (R-REPL-4a). Place three (or five) replicas per range across zones and
+  move them when nodes join; joint consensus helps there, since a move
+  keeps the old replica alive. Needs a spec decision.
+- T-051 · 2026-12-18 · Membership changes. Done: one change at a time
+  (E-0113), a node that lost its data rejoining as a new replica, and
+  growing a cluster (E-0114). Left: shrinking a cluster (removing a slot
+  for good, which needs an explicit command: a missing node looks the
+  same as a removed one); evacuating a zone (R-HA-5), which moves
+  replicas between live nodes and may want joint consensus; an
+  identity marker in the log directory too (see T-005), so a data
+  directory paired with another node's log is refused.
 
 - T-003 · 2026-12-17 · Scans at 5 M keys: 2.3-3.9 k ops/s against
   RocksDB's 5.2 k, point reads close. Profile; likely the block cache
