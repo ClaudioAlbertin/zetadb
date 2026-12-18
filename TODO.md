@@ -38,12 +38,13 @@ How to use it:
   pass. Left: have the replica thread queue a reply straight to its
   connection's writer (one wake-up per connection per pass, not one per
   request), once T-038 and T-005 are done.
-- T-041 · 2026-12-18 · Replace the memtable's `BTreeMap<Bytes, _>` with
-  an adaptive radix tree or a skiplist with inline keys: key comparisons,
-  each a call through a pointer to the key's bytes, are about 15% of the
-  replica thread (E-0095), and inserts pay them too. Benchmark it against
-  the B-tree before committing (five interleaved runs per build), since
-  a cheaper lookup that only moves cache misses gains nothing (E-0097).
+- T-041 · 2026-12-18 · The memtable's keys now carry their first 16
+  bytes inline, which cut comparisons through a pointer (E-0100: W7 +10%
+  at 16 in flight). Left to try, each benchmarked against today's tree
+  with five interleaved runs: an adaptive radix tree, or a skiplist with
+  inline keys, which would also let commits insert without the exclusive
+  lock (T-040). A cheaper lookup that only moves cache misses gains
+  nothing (E-0097).
 - T-038 · 2026-12-18 · Apply is the ceiling with requests in flight: 85%
   of the replica thread at 16 in flight (E-0095), which is the node's
   write ceiling. Encoding moved off the thread and reads no longer copy

@@ -2,7 +2,10 @@
 //! last freeze, tagged with the commit sequence number that wrote it, so a
 //! reader sees exactly the commits up to its snapshot.
 
+use std::borrow::Borrow;
+use std::cmp::Ordering as Order;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry as MapEntry;
 use std::ops::Bound;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,9 +18,9 @@ pub type Slot = Option<Vec<u8>>;
 pub type Entry = (Vec<u8>, Slot);
 
 /// Rough memory per entry in the map besides its key and value: the key's
-/// handle (32 bytes), one inline version (48) and the B-tree nodes' spare
-/// room.
-const OVERHEAD: usize = 128;
+/// handle and inline head (48 bytes), one inline version (48) and the
+/// B-tree nodes' spare room.
+const OVERHEAD: usize = 144;
 
 /// Writers copy keys and values into chunks of this size, and memtables
 /// hold them as slices of those chunks: a write allocates nothing per key
@@ -88,9 +91,121 @@ impl Versions {
     }
 }
 
+/// A key in the map: its first 16 bytes held inline as a big-endian
+/// integer (zero-padded), beside the key itself. Ordering by the head and
+/// then by the whole key is the bytes' own order, and most comparisons in
+/// the tree end at the head, without reading the key's bytes, which live
+/// elsewhere in memory (E-0100).
+struct Key {
+    head: u128,
+    bytes: Bytes,
+}
+
+fn head(b: &[u8]) -> u128 {
+    let mut a = [0u8; 16];
+    let n = b.len().min(16);
+    a[..n].copy_from_slice(&b[..n]);
+    u128::from_be_bytes(a)
+}
+
+impl Key {
+    fn new(bytes: Bytes) -> Key {
+        Key {
+            head: head(&bytes),
+            bytes,
+        }
+    }
+}
+
+/// A key as the map compares it: a stored [`Key`], or a [`Probe`] made
+/// from a borrowed slice, so that lookups need no copy of the key.
+trait View {
+    fn parts(&self) -> (u128, &[u8]);
+}
+
+impl View for Key {
+    fn parts(&self) -> (u128, &[u8]) {
+        (self.head, &self.bytes)
+    }
+}
+
+struct Probe<'a> {
+    head: u128,
+    bytes: &'a [u8],
+}
+
+impl<'a> Probe<'a> {
+    fn new(bytes: &'a [u8]) -> Probe<'a> {
+        Probe {
+            head: head(bytes),
+            bytes,
+        }
+    }
+}
+
+impl View for Probe<'_> {
+    fn parts(&self) -> (u128, &[u8]) {
+        (self.head, self.bytes)
+    }
+}
+
+/// Heads that differ order the keys as their bytes do: they differ at a
+/// byte both keys have, or where one key has ended (a padding zero) and
+/// the other has a non-zero byte after an equal prefix. Equal heads fall
+/// back to the whole keys.
+fn compare(a: (u128, &[u8]), b: (u128, &[u8])) -> Order {
+    a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1))
+}
+
+impl Ord for dyn View + '_ {
+    fn cmp(&self, other: &Self) -> Order {
+        compare(self.parts(), other.parts())
+    }
+}
+
+impl PartialOrd for dyn View + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Order> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for dyn View + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Order::Equal
+    }
+}
+
+impl Eq for dyn View + '_ {}
+
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> Order {
+        compare(self.parts(), other.parts())
+    }
+}
+
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<Order> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Order::Equal
+    }
+}
+
+impl Eq for Key {}
+
+impl<'a> Borrow<dyn View + 'a> for Key {
+    fn borrow(&self) -> &(dyn View + 'a) {
+        self
+    }
+}
+
 #[derive(Default)]
 struct Inner {
-    map: BTreeMap<Bytes, Versions>,
+    map: BTreeMap<Key, Versions>,
 }
 
 #[derive(Default)]
@@ -125,10 +240,11 @@ impl Memtable {
         let added = std::mem::take(&mut chunk.used) + writes.len() * OVERHEAD;
         let mut inner = self.inner.write().expect("memtable lock poisoned");
         for (k, v) in writes {
-            if let Some(versions) = inner.map.get_mut(&k) {
-                versions.push((seq, v));
-            } else {
-                inner.map.insert(k, Versions::One((seq, v)));
+            match inner.map.entry(Key::new(k)) {
+                MapEntry::Occupied(e) => e.into_mut().push((seq, v)),
+                MapEntry::Vacant(e) => {
+                    e.insert(Versions::One((seq, v)));
+                }
             }
         }
         self.bytes.fetch_add(added, Ordering::Relaxed);
@@ -144,9 +260,10 @@ impl Memtable {
         f: &mut impl FnMut(Option<&[u8]>) -> R,
     ) -> Option<R> {
         let inner = self.read();
+        let probe = Probe::new(key);
         let (_, v) = inner
             .map
-            .get(key)?
+            .get(&probe as &dyn View)?
             .as_slice()
             .iter()
             .rev()
@@ -168,8 +285,12 @@ impl Memtable {
             return Vec::new();
         }
         let inner = self.read();
-        let range = inner.map.range::<[u8], _>((lo, hi));
-        let pick = |(k, vs): (&Bytes, &Versions)| visible(vs, seq).map(|v| (k.to_vec(), v));
+        let (lo, hi) = (lo.map(Probe::new), hi.map(Probe::new));
+        let range = inner.map.range::<dyn View, _>((
+            lo.as_ref().map(|p| p as &dyn View),
+            hi.as_ref().map(|p| p as &dyn View),
+        ));
+        let pick = |(k, vs): (&Key, &Versions)| visible(vs, seq).map(|v| (k.bytes.to_vec(), v));
         if reverse {
             range.rev().filter_map(pick).take(max).collect()
         } else {
@@ -188,7 +309,7 @@ impl Memtable {
                 .as_slice()
                 .last()
                 .expect("a key has at least one version");
-            f(k, v.as_deref())?;
+            f(&k.bytes, v.as_deref())?;
         }
         Ok(())
     }
@@ -212,4 +333,98 @@ fn visible(versions: &Versions, seq: u64) -> Option<Slot> {
         .rev()
         .find(|(s, _)| *s <= seq)
         .map(|(_, v)| v.as_deref().map(<[u8]>::to_vec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keys whose order the inline head must get right: shared prefixes,
+    /// zero bytes (padding looks like them), and lengths around 16.
+    fn keys(seed: u64, n: usize) -> Vec<Vec<u8>> {
+        let mut x = seed;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        (0..n)
+            .map(|_| {
+                let len = (next() % 34) as usize;
+                (0..len)
+                    .map(|i| match next() % 4 {
+                        0 => 0,
+                        1 => i as u8 % 3,
+                        _ => next() as u8,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn inline_heads_keep_the_bytes_order() {
+        for seed in 1..20 {
+            let ks = keys(seed, 300);
+            let m = Memtable::new();
+            let mut chunk = Chunk::default();
+            let writes: BTreeMap<Bytes, Option<Bytes>> = ks
+                .iter()
+                .map(|k| (Bytes::from(k.clone()), Some(Bytes::from(k.clone()))))
+                .collect();
+            m.apply(1, writes, &mut chunk);
+            let mut want = ks.clone();
+            want.sort();
+            want.dedup();
+            let mut got = Vec::new();
+            m.for_each_latest(|k, _| {
+                got.push(k.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(got, want, "seed {seed}: iteration order");
+            for k in keys(seed + 1000, 300).iter().chain(&ks) {
+                let present = want.binary_search(k).is_ok();
+                let found = m.get_with(k, 1, &mut |v| v.map(<[u8]>::to_vec));
+                assert_eq!(found, present.then(|| Some(k.clone())), "seed {seed}: get");
+            }
+            // Ranges between pairs of keys, both ways.
+            for w in ks.windows(2) {
+                let (lo, hi) = if w[0] <= w[1] {
+                    (&w[0], &w[1])
+                } else {
+                    (&w[1], &w[0])
+                };
+                let r = m.chunk(
+                    Bound::Included(lo),
+                    Bound::Excluded(hi),
+                    false,
+                    1,
+                    usize::MAX,
+                );
+                let expect: Vec<&Vec<u8>> = want.iter().filter(|k| *k >= lo && *k < hi).collect();
+                assert_eq!(
+                    r.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                    expect,
+                    "seed {seed}: range"
+                );
+                let r = m.chunk(
+                    Bound::Excluded(lo),
+                    Bound::Included(hi),
+                    true,
+                    1,
+                    usize::MAX,
+                );
+                let mut expect: Vec<&Vec<u8>> =
+                    want.iter().filter(|k| *k > lo && *k <= hi).collect();
+                expect.reverse();
+                assert_eq!(
+                    r.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                    expect,
+                    "seed {seed}: reverse range"
+                );
+            }
+        }
+    }
 }

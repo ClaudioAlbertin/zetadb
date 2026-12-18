@@ -369,6 +369,9 @@ blocking apply (E-0037).
  the newest flushed memtable), written and fsynced before it is installed.
 ```
 
+- The memtable's B-tree holds each key's first 16 bytes inline, as a
+  big-endian integer, beside the key: most comparisons end there without
+  reading the key's bytes (E-0100).
 - A commit tags its writes with a sequence number; a reader takes the
   current version (memtables and runs, behind an `Arc`) and the sequence
   number, and sees exactly the commits up to it.

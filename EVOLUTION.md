@@ -3269,3 +3269,32 @@ from flushing and then compacting every record, which Postgres does not
 do. So the gap at 1 in flight is Zeta's own write amplification and
 commit path, not a benchmark artefact; T-037 and T-005 are the levers.
 Larger-than-memory tables would change this for Postgres too (T-004).
+
+## E-0100 · 2026-12-18 · Discovery · Inline key heads in the memtable
+
+**Context.** Key comparisons in the memtable's `BTreeMap<Bytes, _>` were
+about 15% of the replica thread (E-0095): each was a call to `memcmp`
+through a pointer to the key's bytes, a likely cache miss per tree level.
+
+**Change.** Each key in the tree carries its first 16 bytes inline as a
+big-endian `u128`, zero-padded. Two keys compare by that integer first
+and by their full bytes only when it is equal. This is the bytes' own
+order: heads that differ differ at a byte both keys have, or where one
+key has ended and the other has a non-zero byte after an equal prefix; a
+key ending where the other has a zero byte gives equal heads and falls
+back to the full comparison. Lookups and ranges borrow the probe key as
+a trait object, so they copy nothing. Zeta's keys start with a keyspace
+prefix and then the tuple-encoded primary key, so 16 bytes reach well
+into the distinguishing part.
+
+**Measured.** Five interleaved rounds per build, one node, 64 clients
+with 16 requests in flight each, 15 s: W7 from 58.7 k/s to 64.7 k/s
+(median; the new build won all five pairs), p99 unchanged at 40.5 ms; W2
+from 71.6 k/s to 73.7 k/s (won four of five), p99 within run-to-run
+noise (36.9 against 40.3 ms, ranges 34-46 ms for both). A test checks
+the order against plain byte order on keys built to probe the edge
+cases, and catches a little-endian head.
+
+**Not done.** An adaptive radix tree or a skiplist (T-041); the B-tree
+with inline heads was the smallest change that removed the pointer
+chases on the common path.
