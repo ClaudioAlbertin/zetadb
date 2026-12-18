@@ -327,6 +327,23 @@ pub(crate) fn intent_ts(b: &[u8]) -> Result<u64> {
     Reader(b).u64()
 }
 
+/// The transaction holding a stored intent's locks, as `Locked` reports it
+/// (anchor, id, age), read in `view`; `None` if it holds none.
+pub(crate) fn intent_holder(
+    view: &crate::lsm::ReadView,
+    sys: u32,
+    intent: &[u8],
+) -> Result<Option<(u32, u128, u64)>> {
+    let i = Intent::decode(intent)?;
+    match i.locks.first() {
+        None => Ok(None),
+        Some(k) => view
+            .get(&layout::lock_key(sys, k))?
+            .map(|l| decode_lock(&l))
+            .transpose(),
+    }
+}
+
 /// A prepared part, as stored until it is resolved: `ts` is the prepare's
 /// commit timestamp.
 struct Intent {

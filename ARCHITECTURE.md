@@ -476,10 +476,21 @@ blocking apply (E-0037).
   it. The **resolved timestamp** is the last commit timestamp, or just
   below the lowest prepare timestamp among the range's stored intents;
   above it the read fails with `NotResolved`, which stays between
-  nodes. The **history floor** is the engine's horizon, or the commit
-  timestamp of the last installed snapshot (meta key `history_floor`,
-  written by the install) if later; below it the read fails with
-  `SnapshotExpired`.
+  nodes. The **history floor** is the engine's horizon, or the range's
+  last commit timestamp if earlier (the engine's horizon follows its
+  busiest range), and never below the commit timestamp of the last
+  installed snapshot (meta key `history_floor`, written by the install);
+  below it the read fails with `SnapshotExpired`. Every commit stores its
+  commit timestamp, with or without a log index. A read stopped by an unresolved part below the
+  last commit fails with `Locked` instead, naming the part's
+  transaction, so the server waits for it as for any lock and recovers
+  it if it stays; `NotResolved` makes the server pause and retry within
+  the deadline.
+- **Paged scans (R-CONS-2, E-0128).** A scan cursor is the commit
+  timestamp of the first page's state, then the last storage key
+  returned. The first page reads the latest state, checking locks; each
+  later page reads at the cursor's timestamp, so writes between pages
+  never show, and an old cursor fails with `SnapshotExpired`.
 - A writer copies keys and values into 1 MiB chunks held under the write
   lock, and the memtable keeps them as slices of those chunks (`Bytes`),
   with one version inline per key; one of 128 KiB or more gets its own

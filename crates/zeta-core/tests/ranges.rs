@@ -282,3 +282,37 @@ fn range_ids_are_bounded() {
         Err(Error::LimitExceeded(_))
     ));
 }
+
+/// A range that stays idle while another on the same engine moves its
+/// clock on past the history window still reads at its own latest state,
+/// a paged scan included: none of its versions were dropped. Earlier
+/// timestamps of it are refused, since its newer versions sit below the
+/// horizon and older ones may be gone.
+// spec: R-STOR-4, R-CONS-2 (regression: the shared horizon expired an idle
+// range's cursors)
+#[test]
+fn an_idle_range_reads_its_latest_state_past_the_horizon() {
+    let mut rng = SimRng::new(11);
+    let store = engine(&SimVfs::new());
+    let busy = Db::open_range(store.clone(), 0).unwrap();
+    let idle = Db::open_range(store.clone(), 1).unwrap();
+    let (mut mb, mut mi) = (Model::new(), Model::new());
+    setup(&busy, &mut mb);
+    setup(&idle, &mut mi);
+    let (mut ab, mut ai) = (0, 0);
+    idle.stamp_next(zeta_core::hlc::from_millis(1_000));
+    churn(&mut rng, &idle, &mut mi, 40, &mut ai);
+    let c = idle.commit_ts();
+    for i in 0..20u64 {
+        busy.stamp_next(zeta_core::hlc::from_millis(1_000 + 5_000 * i));
+        churn(&mut rng, &busy, &mut mb, 5, &mut ab);
+        flush(&store);
+        while store.background_work().unwrap() {}
+    }
+    assert!(store.horizon() > c, "the horizon passed the idle range");
+    assert_eq!(idle.history_floor().unwrap(), c);
+    assert!(matches!(idle.at(c - 1), Err(Error::SnapshotExpired)));
+    let view = idle.at(c).unwrap();
+    assert!(records_diff(|r| view.scan(r), &mi).is_none());
+    assert_same_state(&idle, &mi, "paged scans of the idle range");
+}

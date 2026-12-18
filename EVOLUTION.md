@@ -4249,3 +4249,34 @@ timestamp; like `Locked`, it never reaches a client: the node is to wait
 or send the read elsewhere (R-CONS-5). `SnapshotExpired` (R-CONS-2) is
 the client-facing error below the floor. Both get wire codes, which is
 pre-approved before the first release.
+
+## E-0128 · 2026-12-18 · Decision · Scan pages share their first page's state
+
+R-CONS-2 asks every page of a scan to read one snapshot. A cursor now
+starts with the commit timestamp of the first page's state, and later
+pages read at it. The first page still reads the latest state and waits
+for locks, so it stays a strong read; it needs no timestamp of its own,
+since its state is exactly the state at that commit timestamp.
+
+A later page can meet an unresolved part prepared before the first page,
+in another keyspace of the range: its resolve may commit at or below the
+cursor's timestamp. The read then reports that part's transaction as a
+`Locked` holder rather than a bare `NotResolved`, so the server's lock
+wait, which recovers a transaction whose coordinator is gone, covers it
+too; a wait with nothing to recover could otherwise last until the
+deadline. Cursors stay opaque to clients, and a new cursor format needs
+no approval before the first release.
+
+Reading pages at a timestamp exposed two bugs in E-0127:
+
+- **The floor followed the busiest range.** Ranges share an engine and
+  its history horizon, which each range raises to 30 s behind its own
+  commits. A range idle for longer then refused reads at its own latest
+  state, and every cursor of it expired at once. Compaction drops a
+  version only for a newer version of the same key at or below its
+  horizon, so a range that has not committed since timestamp `c` lost
+  no history from `c` on: its floor is the lower of the horizon and its
+  last commit timestamp (then the install floor, if later).
+- **Writes with no log index never stored their commit timestamp**, only
+  advancing it in memory, so a cursor took a stale one and a reopen lost
+  it. Every commit now stores it.

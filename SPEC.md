@@ -654,9 +654,11 @@ Requirements, whatever the design:
   - [PROPOSED] Every version carries its commit timestamp (R-TXN-10). Storage
     keeps every version newer than `snapshot_retention` (R-CONS-2) behind the
     range's last commit timestamp, plus each key's newest version older than that. A replica
-    serves a read at a timestamp only above its history floor (that horizon,
-    or the timestamp of the range snapshot it last installed), and fails it
-    with `SnapshotExpired` below.
+    serves a read at a timestamp only from its history floor on, and fails
+    it with `SnapshotExpired` below. The floor is that horizon, or the
+    range's last commit timestamp if earlier (a range that has not
+    committed since lost no history), but never below the commit timestamp
+    of the range snapshot it last installed.
 - **R-STOR-5** One node hosts thousands of partition replicas. They share one
   storage engine and one write-ahead log per node, with no per-partition files
   and no per-partition fsync.

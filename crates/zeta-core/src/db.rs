@@ -1328,8 +1328,22 @@ impl Db {
         self.get_by_in(&self.store.read(), true, keyspace, index, key)
     }
 
+    /// A page of a scan. Every page reads the state of the first one
+    /// (R-CONS-2): its cursor carries that state's commit timestamp, and
+    /// the next page reads at it ([`Db::at`]).
     pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
-        self.scan_in(&self.store.read(), true, req)
+        match req.cursor.as_deref() {
+            None => {
+                let view = self.store.read();
+                let ts = meta_u64_in(&view, self.sys, COMMIT_TS)?;
+                self.scan_in(&view, true, ts, None, req)
+            }
+            Some(c) => {
+                let (ts, key) = split_cursor(c)?;
+                let at = self.at(ts)?;
+                self.scan_in(&at.view, false, ts, Some(key), req)
+            }
+        }
     }
 
     /// The range's state at commit timestamp `ts`, to read from (R-STOR-4,
@@ -1342,14 +1356,20 @@ impl Db {
     /// `ts` reads as empty there.
     pub fn at(&self, ts: u64) -> Result<At<'_>> {
         let now = self.store.read();
-        let resolved = self.resolved_in(&now)?;
+        let (resolved, holder) = self.resolved_in(&now)?;
         if ts > resolved {
+            // Below the last commit, only an unresolved part stands in the
+            // way: wait for its transaction, as for a lock.
+            if let Some(intent) = holder
+                && ts <= self.commit_ts_in(&now)?
+                && let Some((anchor, id, age)) =
+                    crate::cross::intent_holder(&now, self.sys, &intent)?
+            {
+                return Err(Error::Locked { anchor, id, age });
+            }
             return Err(Error::NotResolved { resolved });
         }
-        // The horizon after taking the view: a flush or compaction that
-        // dropped versions for a later horizon raised it before installing
-        // its runs.
-        if ts < self.floor_in(&now)?.max(self.store.horizon()) {
+        if ts < self.floor_in(&now)? {
             return Err(Error::SnapshotExpired);
         }
         Ok(At {
@@ -1362,32 +1382,49 @@ impl Db {
     /// The range's resolved timestamp (R-TXN-10): no change will ever
     /// commit at or below it.
     pub fn resolved_ts(&self) -> Result<u64> {
-        self.resolved_in(&self.store.read())
+        Ok(self.resolved_in(&self.store.read())?.0)
     }
 
-    /// The oldest timestamp this replica can read the range at (R-STOR-4):
-    /// the history horizon, or the last installed snapshot's commit
-    /// timestamp if later.
+    /// The oldest timestamp this replica can read the range at (R-STOR-4).
     pub fn history_floor(&self) -> Result<u64> {
-        Ok(self.floor_in(&self.store.read())?.max(self.store.horizon()))
+        self.floor_in(&self.store.read())
     }
 
     /// The last commit timestamp in `view`, or just below the lowest
     /// prepare timestamp of an unresolved part: its resolve commits at or
-    /// above that.
-    fn resolved_in(&self, view: &crate::lsm::ReadView) -> Result<u64> {
-        let mut resolved = meta_u64_in(view, self.sys, COMMIT_TS)?;
+    /// above that. With the stored intent of that part, if one sets it.
+    fn resolved_in(&self, view: &crate::lsm::ReadView) -> Result<(u64, Option<Vec<u8>>)> {
+        let mut resolved = self.commit_ts_in(view)?;
+        let mut holder = None;
         let (lo, hi) = layout::prefix_range(&layout::prefix(self.sys, layout::INTENT_INDEX));
         view.scan(as_ref(&lo), as_ref(&hi), false, |_, v| {
-            resolved = resolved.min(crate::cross::intent_ts(v)?.saturating_sub(1));
+            let below = crate::cross::intent_ts(v)?.saturating_sub(1);
+            if below < resolved {
+                resolved = below;
+                holder = Some(v.to_vec());
+            }
             Ok(true)
         })?;
-        Ok(resolved)
+        Ok((resolved, holder))
     }
 
-    /// The commit timestamp of the last snapshot installed in `view`.
+    fn commit_ts_in(&self, view: &crate::lsm::ReadView) -> Result<u64> {
+        meta_u64_in(view, self.sys, COMMIT_TS)
+    }
+
+    /// The oldest timestamp the range reads exactly at in `view`, taken
+    /// just before. A flush or compaction drops a version only for a newer
+    /// one of the same key at or below its horizon, so a read at `ts` is
+    /// exact unless the range committed in (`ts`, horizon]: from the
+    /// horizon on, or from the range's last commit if earlier (an idle or
+    /// lagging range on an engine others move on). Never below the last
+    /// installed snapshot's commit timestamp, under which the range holds
+    /// newest versions only.
     fn floor_in(&self, view: &crate::lsm::ReadView) -> Result<u64> {
-        meta_u64_in(view, self.sys, HISTORY_FLOOR)
+        // The horizon after taking the view: a flush or compaction whose
+        // runs are in it raised the horizon before installing them.
+        let kept = self.store.horizon().min(self.commit_ts_in(view)?);
+        Ok(kept.max(meta_u64_in(view, self.sys, HISTORY_FLOOR)?))
     }
 
     fn get_in(
@@ -1441,10 +1478,14 @@ impl Db {
         }
     }
 
+    /// A page of `req` read in `view`, the state at commit timestamp `ts`,
+    /// after `cursor` (a storage key) if set; `req.cursor` is not read.
     fn scan_in(
         &self,
         view: &crate::lsm::ReadView,
         locks: bool,
+        ts: u64,
+        cursor: Option<&[u8]>,
         req: &ScanRequest,
     ) -> Result<ScanPage> {
         let cat = self.catalog();
@@ -1460,16 +1501,16 @@ impl Db {
         }
         let index_id = idx.map_or(PRIMARY_INDEX, |i| i.id);
         let (mut lo, mut hi) = layout::storage_bounds(ks.id, index_id, &req.start, &req.end);
-        if let Some(c) = &req.cursor {
+        if let Some(c) = cursor {
             if !c.starts_with(&layout::prefix(ks.id, index_id)) {
                 return Err(Error::InvalidArgument(
                     "cursor does not belong to this scan".into(),
                 ));
             }
             if req.reverse {
-                hi = Bound::Excluded(c.clone());
+                hi = Bound::Excluded(c.to_vec());
             } else {
-                lo = Bound::Excluded(c.clone());
+                lo = Bound::Excluded(c.to_vec());
             }
         }
         if locks {
@@ -1510,7 +1551,11 @@ impl Db {
         let full = items.len() >= limit || bytes >= MAX_SCAN_BYTES;
         Ok(ScanPage {
             items,
-            cursor: if full { last_key } else { None },
+            cursor: if full {
+                last_key.map(|k| [&ts.to_be_bytes()[..], &k].concat())
+            } else {
+                None
+            },
         })
     }
 }
@@ -1537,8 +1582,30 @@ impl At<'_> {
         self.db.get_by_in(&self.view, false, keyspace, index, key)
     }
 
+    /// A page of a scan at this timestamp; a cursor must come from a
+    /// page at the same one.
     pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
-        self.db.scan_in(&self.view, false, req)
+        let key = match req.cursor.as_deref() {
+            None => None,
+            Some(c) => match split_cursor(c)? {
+                (ts, key) if ts == self.ts => Some(key),
+                _ => {
+                    return Err(Error::InvalidArgument(
+                        "cursor from a scan at another timestamp".into(),
+                    ));
+                }
+            },
+        };
+        self.db.scan_in(&self.view, false, self.ts, key, req)
+    }
+}
+
+/// A scan cursor: the commit timestamp its scan reads at, then the last
+/// storage key it returned.
+fn split_cursor(c: &[u8]) -> Result<(u64, &[u8])> {
+    match c.split_first_chunk::<8>() {
+        Some((ts, key)) => Ok((u64::from_be_bytes(*ts), key)),
+        None => Err(Error::InvalidArgument("malformed scan cursor".into())),
     }
 }
 
@@ -1648,14 +1715,15 @@ fn condition_version(w: &WriteView, cat: &Catalog, c: &TxnCondition) -> Result<O
 
 /// Record the log index `at` a commit applies, with its commit timestamp
 /// `ts` (R-TXN-10).
+///
+/// The commit timestamp is stored even with no log index: reads at a
+/// timestamp and scan cursors take it from the stored state, and it must
+/// survive a reopen.
 fn record_applied(sys: u32, w: &mut WriteView, at: Option<u64>, ts: u64) -> Result<()> {
-    match at {
-        Some(i) => {
-            w.insert(&layout::meta_key(sys, APPLIED_INDEX), &i.to_be_bytes())?;
-            w.insert(&layout::meta_key(sys, COMMIT_TS), &ts.to_be_bytes())
-        }
-        None => Ok(()),
+    if let Some(i) = at {
+        w.insert(&layout::meta_key(sys, APPLIED_INDEX), &i.to_be_bytes())?;
     }
+    w.insert(&layout::meta_key(sys, COMMIT_TS), &ts.to_be_bytes())
 }
 
 fn validate_name(name: &str) -> Result<()> {

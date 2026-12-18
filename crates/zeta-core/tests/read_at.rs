@@ -138,3 +138,89 @@ fn an_installed_snapshot_is_the_history_floor() {
         while db.background_work().unwrap() {}
     }
 }
+
+/// Every page of a scan reads the state of its first page, whatever is
+/// written between pages, until the history it reads is gone.
+// spec: R-CONS-2
+#[test]
+fn a_paged_scan_reads_one_snapshot() {
+    for seed in seeds(20) {
+        let mut rng = SimRng::new(seed);
+        let ctx = format!("seed {seed}");
+        let db = open(&SimVfs::new());
+        let mut model = Model::new();
+        setup(&db, &mut model);
+        let mut ms = 1_000_000u64;
+        let mut at = db.applied_index();
+        let mut write = |db: &Db, model: &mut Model, rng: &mut SimRng, ms: u64| {
+            at += 1;
+            db.stamp_next(hlc::from_millis(ms));
+            let ops: Vec<WriteOp> = (0..rng.range(1, 4)).map(|_| write_op(rng)).collect();
+            for (g, op) in db.write_batch_at(&ops, Some(at)).unwrap().iter().zip(&ops) {
+                assert!(same(g, &model.apply(op)));
+            }
+        };
+        for _ in 0..60 {
+            ms += 10;
+            write(&db, &mut model, &mut rng, ms);
+        }
+        for ks in model.keyspace_names() {
+            let mut req = ScanRequest {
+                keyspace: ks.clone(),
+                index: None,
+                start: std::ops::Bound::Unbounded,
+                end: std::ops::Bound::Unbounded,
+                reverse: rng.chance(1, 2),
+                limit: 2,
+                cursor: None,
+            };
+            let want = model.scan_all(&req);
+            let mut got = Vec::new();
+            loop {
+                let page = db.scan(&req).unwrap();
+                got.extend(page.items);
+                // Writes, flushes and compactions between pages.
+                for _ in 0..rng.range(0, 4) {
+                    ms += 10;
+                    write(&db, &mut model, &mut rng, ms);
+                }
+                if rng.chance(1, 4) {
+                    db.checkpoint().unwrap();
+                    while db.background_work().unwrap() {}
+                }
+                match page.cursor {
+                    None => break,
+                    Some(c) => req.cursor = Some(c),
+                }
+            }
+            assert!(same(&Ok(got), &want), "{ctx}: {ks}");
+        }
+        // A cursor older than the history kept expires.
+        let req = ScanRequest {
+            keyspace: model.keyspace_names()[0].clone(),
+            index: None,
+            start: std::ops::Bound::Unbounded,
+            end: std::ops::Bound::Unbounded,
+            reverse: false,
+            limit: 1,
+            cursor: None,
+        };
+        let Some(cursor) = db.scan(&req).unwrap().cursor else {
+            continue;
+        };
+        for _ in 0..40 {
+            ms += 1_000;
+            write(&db, &mut model, &mut rng, ms);
+            db.checkpoint().unwrap();
+            while db.background_work().unwrap() {}
+        }
+        let late = ScanRequest {
+            cursor: Some(cursor),
+            ..req
+        };
+        assert!(
+            matches!(db.scan(&late), Err(Error::SnapshotExpired)),
+            "{ctx}: an old cursor expires"
+        );
+    }
+}

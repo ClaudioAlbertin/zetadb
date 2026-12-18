@@ -2230,8 +2230,11 @@ async fn execute(
         .unwrap_or(0);
     // A request that meets a cross-range transaction's lock did nothing:
     // wait for the lock and run it again, decoded afresh (R-TXN-6).
+    // A read at a timestamp this replica has not resolved yet waits for
+    // it the same way (R-CONS-5).
     let mut req = Some(req);
     let mut waiting = None;
+    let mut unresolved = Duration::from_millis(1);
     loop {
         let req = match req.take() {
             Some(r) => r,
@@ -2240,6 +2243,14 @@ async fn execute(
         match run(ctx, req, flags, deadline).await {
             Err(Error::Locked { anchor, id, .. }) => {
                 wait_for_lock(ctx, &mut waiting, (anchor, id), range, deadline).await?;
+            }
+            Err(Error::NotResolved { .. }) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(Error::DeadlineExceeded);
+                }
+                tokio::time::sleep(unresolved.min(deadline - now)).await;
+                unresolved = (unresolved * 2).min(MAX_LOCK_PAUSE);
             }
             r => return r,
         }
