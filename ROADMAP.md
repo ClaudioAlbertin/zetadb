@@ -188,7 +188,10 @@ Still to do:
   (M3).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
-  - Cross-range parallel commit, ordered by locks (R-TXN-6, E-0117).
+  - Cross-range parallel commit, ordered by locks (R-TXN-6, E-0117):
+    done, with recovery of a lost coordinator (E-0118..E-0120). Still to
+    do: deduplicating retries by session (T-059), forgetting markers and
+    peer-only steps (T-060).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075).
   - Checked arithmetic on counters (R-API-7), so a transfer is one round
@@ -196,7 +199,10 @@ Still to do:
   - Global secondary indexes that stay consistent across ranges (R-DATA-10).
 - **Reads.** Multi-range strong reads, validated by a second pass (R-TXN-9).
 - **Verification.** A strict-serializability checker for cross-range
-  transactions, with coordinator crashes injected.
+  transactions, with coordinator crashes injected. Today: a model-based
+  test of coordinators and recoveries over a faulty network (one range
+  per participant, no Raft), and a three-node e2e test that crashes the
+  busiest node during transfers. A simulation over Raft is still to do.
 - **Simpler alternative.** Compare against one Raft group for the whole
   keyspace, to show the ranges pay for themselves (T-058).
 - **Benchmarks.** W6, and how throughput scales with node count.
