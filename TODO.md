@@ -92,6 +92,12 @@ How to use it:
   its network threads using 2.4-2.7 cores: the 4-CPU load generator and
   the host's networking are the limit there, so reads need a larger
   host (or several load generators) to find the server's ceiling.
+  W2 over 8 ranges gives the same throughput at 4 and 6 CPUs at every
+  depth from 64 to 4,096 requests in flight, with the node using about
+  3 cores and no thread near a full one (BENCHMARKS, 2026-12-18): the
+  wait is the one log's fsync stream, so a log per core (or per group
+  of ranges), or parallel fsyncs on NVMe, is the next thing to measure;
+  replica threads are also unbalanced with 8 ranges on 6 threads.
 
 - T-047 · 2026-12-18 · Stop moving allocations between threads on the
   write path (R-EXEC-2). A request's operations are allocated on a

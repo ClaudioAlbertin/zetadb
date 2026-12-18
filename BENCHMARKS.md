@@ -280,6 +280,35 @@ flight, where each Zeta commit waits for its own fsync. With 16 in
 flight Zeta does 3 times Postgres on W2 and W7 with one node, and 3.7
 to 5.5 times against Postgres with two standbys.
 
+## Requests in flight and cores (2026-12-18)
+
+W2 over 8 ranges and 16 keyspaces on one node, with jemalloc, at 2, 4
+and 6 CPUs, with 64 clients each keeping 1, 4, 16 or 64 requests in
+flight (64 to 4,096 in all). Five rounds, the cells interleaved within
+each round, 10 s after a 5 s warm-up; medians, no errors.
+
+| ops/s (p50) | 64 in flight | 256 | 1,024 | 4,096 |
+|---|---|---|---|---|
+| 2 CPUs | 17.1 k (3.1 ms) | 48.4 k (4.7 ms) | 89.4 k (8.7 ms) | 92.7 k (36 ms) |
+| 4 CPUs | 18.2 k (2.7 ms) | 45.0 k (4.8 ms) | 98.0 k (8.5 ms) | 116.8 k (29 ms) |
+| 6 CPUs | 18.8 k (3.1 ms) | 45.9 k (4.9 ms) | 96.9 k (8.7 ms) | 117.8 k (29 ms) |
+
+Four and six CPUs give the same throughput at every depth: past four
+cores the node is not short of CPU. Per thread at 6 CPUs and 4,096 in
+flight (112.7 k ops/s), in shares of one core: the six network threads
+89% together, the three storage threads 40%, 32% and 28%, the log
+writer 24%, the replica threads 24% down to 6%. That is about 3 cores of
+6, with no thread near a full core: the node waits, mostly on the one
+log's fsyncs, each of which carries more writes as more requests queue,
+which is why 4,096 in flight still adds 20% over 1,024 while p50
+triples. Eight ranges on six replica threads are uneven (the busiest
+does four times the quietest). At 64 in flight a commit takes about
+3 ms, and 8 ranges do slightly less than one range did (20.0 k).
+
+Postgres on 2 CPUs did 23.6 k at 64 in flight and 24.0 k at 1,024
+(above, 2026-12-18): it leads at light load and is about 3.7 times
+behind at 1,024.
+
 ## One range against six (2026-12-17)
 
 Three Zeta nodes, the dataset spread over 12 keyspaces, run as one range
