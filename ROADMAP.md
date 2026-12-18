@@ -234,11 +234,15 @@ Still to do:
 ## Stage 6 — Performance and hardening
 
 - **Storage.** Decide the storage engine (Q-5) from what earlier stages
-  measured.
+  measured. Large values already go to blob files (E-0102); their read
+  cost is T-043.
 - **Execution model.** Thread-per-core execution and io_uring, and a
   zero-allocation hot path (R-EXEC-*). A node scales with its cores, from
   2 to 64 (R-PERF-4): benchmark at several core counts, and remove the
-  shared resources each count exposes (T-040).
+  shared resources each count exposes (T-040). Begun ahead of the stage:
+  replica threads per group of ranges (E-0103) and strong reads off the
+  replica threads (E-0104); next, applying on its own thread (T-039) for
+  a single hot range.
 - **Gates.** Latency gates and the accelerated soak (R-PERF-3).
 - **Product.** Security (Q-8), and clients in other languages (Q-15).
 
