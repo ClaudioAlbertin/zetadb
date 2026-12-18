@@ -163,7 +163,12 @@ remove stale index entries without the client listing them (R-DATA-3).
    once no group needs an entry in it. Each group's configuration (its
    voters) is a record in the log too, restated in every segment: written
    when the group is created and read back on every start, so a node's
-   arguments never change who votes (R-REPL-3, E-0110).
+   arguments never change who votes (R-REPL-3, E-0110). It changes only
+   through Raft configuration changes, one member at a time
+   (`Replica::propose_conf_change`, R-REPL-4, E-0113), each recorded
+   with its index once applied and synced at once. A group founded with
+   voters starts after an empty snapshot at index 1, so a replica that
+   joins later catches up from a snapshot.
    Every 64 MiB of applied
    log, a **checkpoint** makes the state durable, and the log is compacted
    up to the newest durable index (on the leader, also no further than what

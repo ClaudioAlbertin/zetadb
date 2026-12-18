@@ -14,6 +14,8 @@
 //! STATE   := index:u64le  term:u64le  last:u64le   COMPACT, and entries > last
 //!                                                  gone (they were truncated)
 //! CONF    := eraftpb.ConfState                      the group's members
+//! CONF_AT := index:u64le  eraftpb.ConfState    the members as of the
+//!                                  configuration change at `index`
 //! ```
 //!
 //! Records from before the log was shared have the plain kind (1 to 4) and
@@ -40,7 +42,15 @@
 //! (E-0110): it is given when the group is created and read back from the
 //! log on every later start, so the arguments a node is restarted with can
 //! never change who votes. A log from before CONF records adopts the
-//! configuration it is next opened with, once.
+//! configuration it is next opened with, once. CONF_AT also names the
+//! index of the change that produced it (0 for none, and for CONF), so
+//! replay after a restart does not apply that change, or any before it,
+//! a second time (E-0113).
+//!
+//! A group created with voters starts after an empty snapshot at index 1,
+//! term 1 ([`INIT_INDEX`]): a replica that joins it later, with an empty
+//! log and no configuration, can then only catch up from a snapshot, which
+//! carries the configuration, and never from the first entries alone.
 //!
 //! Appends become durable asynchronously (E-0048): [`RaftLog::flush`] hands
 //! the encoded records to a [`LogWriter`] as a numbered [`LogJob`], and the
@@ -75,10 +85,17 @@ const KIND_STATE: u8 = 5;
 /// A group's configuration; the latest one holds, and every segment
 /// restates it.
 const KIND_CONF: u8 = 6;
+/// A group's configuration and the index of the change that produced it.
+const KIND_CONF_AT: u8 = 7;
 /// Added to a kind for the same record with a group id after the kind
 /// byte. The log writes only these; the plain kinds, from before the log
 /// was shared, read as group 1.
 const GROUP_KINDS: u8 = 10;
+
+/// Where a group created with voters starts: after an empty snapshot at
+/// this index, in this term (see the module documentation).
+pub const INIT_INDEX: u64 = 1;
+pub const INIT_TERM: u64 = 1;
 
 /// Produces a snapshot of the state machine as of an index at or after the
 /// one given: (that index, the data the Raft snapshot carries).
@@ -170,6 +187,8 @@ struct Group {
     /// The group's members. `None` only while a log from before CONF
     /// records is opened, until [`RaftLog::group`] adopts one.
     conf: Option<ConfState>,
+    /// The index of the configuration change `conf` reflects, 0 if none.
+    conf_index: u64,
 }
 
 impl Group {
@@ -255,6 +274,7 @@ impl LogStore {
                     entry_bytes: r.entries.iter().map(|e| e.data.len() as u64).sum(),
                     entries: r.entries,
                     conf: r.conf,
+                    conf_index: r.conf_index,
                 },
             );
         }
@@ -452,10 +472,15 @@ impl LogStore {
     }
 
     fn push_conf(&mut self, g: u64) {
-        let Some(conf) = self.group(g).conf.clone() else {
+        let (conf, index) = {
+            let gr = self.group(g);
+            (gr.conf.clone(), gr.conf_index)
+        };
+        let Some(conf) = conf else {
             return;
         };
-        let start = self.begin_record(KIND_CONF, g);
+        let start = self.begin_record(KIND_CONF_AT, g);
+        self.pending.extend_from_slice(&index.to_le_bytes());
         // Invariant: encoding a message into a Vec cannot fail.
         conf.write_to_vec(&mut self.pending)
             .expect("ConfState encodes");
@@ -505,18 +530,44 @@ impl RaftLog {
     /// Group `group`'s part of `log`, created empty (and durably) if the
     /// log does not hold it yet. `bootstrap` is its configuration if the log
     /// holds none: when it is created, or from before CONF records. Once
-    /// the log holds one, `bootstrap` is ignored (E-0110).
+    /// the log holds one, `bootstrap` is ignored (E-0110). A new group
+    /// starts at index 0.
     pub fn group(log: SharedLog, group: u64, bootstrap: ConfState) -> io::Result<RaftLog> {
+        Self::open_group(log, group, bootstrap, false)
+    }
+
+    /// [`RaftLog::group`] for a replica: a group it creates with voters
+    /// (founding it) starts after [`INIT_INDEX`]; one it creates without
+    /// (to join an existing group) starts at 0, so that it can only catch
+    /// up from a snapshot (E-0113).
+    pub fn found(log: SharedLog, group: u64, bootstrap: ConfState) -> io::Result<RaftLog> {
+        Self::open_group(log, group, bootstrap, true)
+    }
+
+    fn open_group(
+        log: SharedLog,
+        group: u64,
+        bootstrap: ConfState,
+        found: bool,
+    ) -> io::Result<RaftLog> {
         {
             // Invariant (every lock of the log): a panic while holding it
             // stops the replica thread, which owns every handle.
             let mut l = log.lock().expect("log lock poisoned");
             match l.groups.entry(group) {
                 std::collections::btree_map::Entry::Vacant(v) => {
-                    v.insert(Group {
+                    let founding = found && !bootstrap.voters.is_empty();
+                    let mut gr = Group {
                         conf: Some(bootstrap),
                         ..Group::default()
-                    });
+                    };
+                    if founding {
+                        gr.snap_index = INIT_INDEX;
+                        gr.snap_term = INIT_TERM;
+                        gr.hard.term = INIT_TERM;
+                        gr.hard.commit = INIT_INDEX;
+                    }
+                    v.insert(gr);
                     l.push_hard(group);
                     l.push_conf(group);
                     l.push_compact(group);
@@ -548,11 +599,20 @@ impl RaftLog {
             .expect("the group has a configuration")
     }
 
-    /// Record a new configuration, such as one a snapshot carries. Not
-    /// durable until a flush.
-    pub fn set_conf_state(&mut self, conf: ConfState) {
+    /// The index of the configuration change the configuration reflects,
+    /// 0 if none: replay must not apply that change, or one before it,
+    /// again.
+    pub fn conf_index(&self) -> u64 {
+        self.lock().group(self.group).conf_index
+    }
+
+    /// Record a new configuration, as of the configuration change at
+    /// `index` (or a snapshot's). Not durable until a flush.
+    pub fn set_conf_state(&mut self, conf: ConfState, index: u64) {
         let mut l = self.lock();
-        l.group_mut(self.group).conf = Some(conf);
+        let gr = l.group_mut(self.group);
+        gr.conf = Some(conf);
+        gr.conf_index = gr.conf_index.max(index);
         l.push_conf(self.group);
     }
 
@@ -738,6 +798,7 @@ struct Replay {
     /// COMPACT record covers it (the segments before it were deleted).
     gap: Option<u64>,
     conf: Option<ConfState>,
+    conf_index: u64,
 }
 
 impl Replay {
@@ -850,10 +911,16 @@ fn replay_record(st: &mut BTreeMap<u64, Replay>, id: u64, body: &[u8]) -> io::Re
             }
             Ok((g, 0))
         }
-        KIND_CONF => {
+        KIND_CONF | KIND_CONF_AT => {
+            let index = if kind == KIND_CONF_AT {
+                u64_at(&mut b)?
+            } else {
+                0
+            };
             let conf =
                 ConfState::parse_from_bytes(b).map_err(|_| bad("undecodable configuration"))?;
             r.conf = Some(conf);
+            r.conf_index = index;
             Ok((g, 0))
         }
         KIND_RESET => {
@@ -963,6 +1030,14 @@ impl Storage for RaftLog {
         if index < min {
             return Err(unavailable());
         }
+        let mut data = data;
+        let conf_index = self.conf_index();
+        if conf_index > index {
+            // The configuration reflects a change after the snapshot's
+            // index: say which, so the follower does not apply it again
+            // (E-0113).
+            data.extend_from_slice(&conf_index.to_le_bytes());
+        }
         let mut s = raft::prelude::Snapshot::default();
         s.set_data(data.into());
         let m = s.mut_metadata();
@@ -1055,7 +1130,7 @@ mod tests {
         assert_eq!(log.initial_state().unwrap().conf_state, conf());
         // A new configuration, such as a snapshot's, replaces it.
         let mut log = log;
-        log.set_conf_state(other.clone());
+        log.set_conf_state(other.clone(), 0);
         log.sync().unwrap();
         drop(log);
         assert_eq!(open(&vfs).conf_state(), other);

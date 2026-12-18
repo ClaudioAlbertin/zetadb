@@ -38,7 +38,7 @@ use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 use zeta_proto::{self as wire, ipb};
-use zeta_replica::log::InlineWriter;
+use zeta_replica::log::{INIT_INDEX, InlineWriter};
 use zeta_replica::raft::prelude::Message;
 use zeta_replica::*;
 
@@ -103,10 +103,22 @@ impl NetMsg {
     }
 }
 
+/// A node's Raft id: its slot (1..=NODES), plus how many times its disks
+/// were wiped, above the low byte. A wiped node comes back as a new
+/// replica that joins the group (E-0113), as the server's nodes do.
+fn slot_of(id: u64) -> u64 {
+    id & 0xFF
+}
+
 fn config(id: u64, seed: u64) -> ReplicaConfig {
     ReplicaConfig {
         id,
-        voters: (1..=NODES).collect(),
+        // A wiped node joins with no configuration of its own.
+        voters: if id == slot_of(id) {
+            (1..=NODES).collect()
+        } else {
+            Vec::new()
+        },
         // Tiny memtables and cache, so flushes, merges and evictions happen
         // all the time.
         db: DbOptions {
@@ -223,6 +235,8 @@ fn open_replica(
 }
 
 struct Node {
+    /// Its Raft id now ([`slot_of`]).
+    id: u64,
     vfs: SimVfs,
     /// The log's disk: `vfs` itself, or on even seeds a disk of its own
     /// (the server's `log_dir`).
@@ -480,6 +494,9 @@ struct Sim {
     unknown_attempts: BTreeMap<usize, Vec<Token>>,
     next_tag: u64,
     faults: bool,
+    /// Whether nodes' disks are wiped, and the harness, as the server
+    /// would, replaces them in the group with the new replicas.
+    membership: bool,
     /// Whether clients start new requests.
     clients_on: bool,
     stats: Stats,
@@ -488,6 +505,9 @@ struct Sim {
 #[derive(Default, Debug)]
 struct Stats {
     crashes: u64,
+    /// Disks lost, and member changes the leader proposed.
+    wipes: u64,
+    conf_changes: u64,
     partitions: u64,
     writes_acked: u64,
     reads_ok: u64,
@@ -532,6 +552,7 @@ impl Sim {
                 };
                 let (replica, writer) = open_replica(id, seed, seed, &vfs, &log_vfs);
                 Node {
+                    id,
                     vfs,
                     log_vfs,
                     writer,
@@ -583,6 +604,7 @@ impl Sim {
             retried: Vec::new(),
             next_tag: 1,
             faults: true,
+            membership: false,
             clients_on: true,
             stats: Stats::default(),
         }
@@ -626,9 +648,12 @@ impl Sim {
         let mut waiting = Vec::new();
         while self.net.first().is_some_and(|(t, _, _)| *t <= self.now) {
             let (at, seq, m) = self.net.remove(0);
-            let to = m.to();
-            if !self.connected(m.from(), to) {
+            let to = slot_of(m.to());
+            if !self.connected(slot_of(m.from()), to) {
                 continue;
+            }
+            if self.nodes[(to - 1) as usize].id != m.to() {
+                continue; // for a replica wiped since: as the server drops it
             }
             if self.nodes[(to - 1) as usize].stalled(self.now) {
                 waiting.push((at.max(self.nodes[(to - 1) as usize].stalled_until), seq, m));
@@ -671,6 +696,9 @@ impl Sim {
                     self.ready(id);
                 }
             }
+        }
+        if self.membership && self.now.is_multiple_of(TICK_MS) {
+            self.reconcile();
         }
         self.finish_gate_reads();
         self.drive_clients();
@@ -802,6 +830,7 @@ impl Sim {
             let to = id % NODES + 1 + self.rng.below(2) as u64;
             let to = if to > NODES { to - NODES } else { to };
             if to != id {
+                let to = self.nodes[(to - 1) as usize].id;
                 self.nodes[(id - 1) as usize]
                     .replica
                     .as_mut()
@@ -810,6 +839,16 @@ impl Sim {
                 self.stats.transfers += 1;
                 self.ready(id);
             }
+        }
+        // A lost disk: the node comes back empty, as a new replica, once
+        // the group is whole again (two lost disks of three lose data).
+        if self.membership
+            && self.rng.chance(1, 4000)
+            && self.nodes.iter().all(|n| n.replica.is_some())
+            && self.members_settled()
+        {
+            let id = self.rng.range(1, NODES + 1);
+            self.wipe(id);
         }
         let down = self.nodes.iter().filter(|n| n.replica.is_none()).count();
         if down == 0 && self.rng.chance(1, 1500) {
@@ -828,11 +867,84 @@ impl Sim {
         }
     }
 
+    /// Whether the leader's configuration is exactly the nodes' replicas
+    /// now, all voters.
+    fn members_settled(&self) -> bool {
+        let mut ids: Vec<u64> = self.nodes.iter().map(|n| n.id).collect();
+        ids.sort_unstable();
+        self.nodes.iter().any(|n| {
+            n.replica
+                .as_ref()
+                .is_some_and(|r| r.is_leader() && r.conf() == (ids.clone(), Vec::new()))
+        })
+    }
+
+    /// Lose every disk of node `slot`: it comes back with an empty state
+    /// and log under a new id, and joins the group.
+    fn wipe(&mut self, slot: u64) {
+        self.crash(slot);
+        let separate = self.seed.is_multiple_of(2);
+        let n = &mut self.nodes[(slot - 1) as usize];
+        n.vfs = SimVfs::new();
+        n.log_vfs = if separate {
+            SimVfs::new()
+        } else {
+            n.vfs.clone()
+        };
+        n.id = slot | (((n.id >> 8) + 1) << 8);
+        self.stats.wipes += 1;
+    }
+
+    /// As the server's driver does (R-REPL-4): the leader moves the group
+    /// one change at a time towards the nodes' replicas now. A new replica
+    /// joins as a learner, becomes a voter once it has caught up, and then
+    /// the replica it replaced is removed.
+    fn reconcile(&mut self) {
+        let now = self.now;
+        let Some(slot) = (1..=NODES).find(|s| {
+            let n = &self.nodes[(s - 1) as usize];
+            !n.stalled(now) && n.replica.as_ref().is_some_and(|r| r.is_leader())
+        }) else {
+            return;
+        };
+        let ids: Vec<u64> = self.nodes.iter().map(|n| n.id).collect();
+        let r = self.nodes[(slot - 1) as usize]
+            .replica
+            .as_mut()
+            .expect("found above");
+        let (voters, learners) = r.conf();
+        let last = r.last_entry().0;
+        let change = ids
+            .iter()
+            .find(|id| !voters.contains(id) && !learners.contains(id))
+            .map(|&id| MemberChange::AddLearner(id))
+            .or_else(|| {
+                learners
+                    .iter()
+                    .find(|id| ids.contains(id) && r.matched(**id).is_some_and(|m| m + 4 >= last))
+                    .map(|&id| MemberChange::Promote(id))
+            })
+            .or_else(|| {
+                voters
+                    .iter()
+                    .chain(&learners)
+                    .find(|id| !ids.contains(id))
+                    .map(|&id| MemberChange::Remove(id))
+            });
+        if let Some(c) = change
+            && r.propose_conf_change(c)
+        {
+            self.stats.conf_changes += 1;
+            self.ready(slot);
+        }
+    }
+
     fn restart_nodes(&mut self) {
         for id in 1..=NODES {
             let n = &mut self.nodes[(id - 1) as usize];
             if n.replica.is_none() && self.now >= n.restart_at {
-                let (r, w) = open_replica(id, self.seed, self.seed + self.now, &n.vfs, &n.log_vfs);
+                let (r, w) =
+                    open_replica(n.id, self.seed, self.seed + self.now, &n.vfs, &n.log_vfs);
                 n.replica = Some(r);
                 n.writer = w;
                 n.ahead_seen = 0;
@@ -1507,7 +1619,9 @@ fn replay(
     let mut model = Model::new();
     let mut results = BTreeMap::new();
     let mut history: BTreeMap<Tuple, Vec<(u64, Option<u64>)>> = BTreeMap::new();
-    for i in 1..=upto {
+    // A founded group starts after an empty snapshot at INIT_INDEX
+    // (E-0113): nothing is applied there.
+    for i in INIT_INDEX + 1..=upto {
         let (_, data) = log
             .get(&i)
             .unwrap_or_else(|| panic!("index {i} was never applied"));
@@ -1649,6 +1763,7 @@ fn same(a: &Result<Reply, Error>, b: &Result<WriteOutcome, Error>) -> bool {
 
 fn run(seed: u64, ms: u64) -> Stats {
     let mut sim = Sim::new(seed);
+    sim.membership = seed % 2 == 1;
     sim.create_schema();
     let end = sim.now + ms;
     while sim.now < end {
@@ -1754,9 +1869,18 @@ fn run(seed: u64, ms: u64) -> Stats {
         .iter()
         .filter(|a| a.iter().filter(|t| in_log(t)).count() > 1)
         .count() as u64;
-    // Convergence: every replica holds the model's state.
+    // Convergence: every replica holds the model's state, and every node's
+    // replica now, and only those, are the group's voters.
+    let mut ids: Vec<u64> = sim.nodes.iter().map(|n| n.id).collect();
+    ids.sort_unstable();
     for (i, n) in sim.nodes.iter().enumerate() {
         let r = n.replica.as_ref().unwrap();
+        assert_eq!(
+            r.conf(),
+            (ids.clone(), Vec::new()),
+            "{ctx}: node {} sees other members",
+            i + 1
+        );
         assert_eq!(r.applied(), upto, "{ctx}: node {} did not catch up", i + 1);
         assert_eq!(
             r.db().sessions(),
@@ -1777,13 +1901,15 @@ fn run(seed: u64, ms: u64) -> Stats {
     sim.stats
 }
 
-// spec: R-VER-2, R-VER-3, R-HA-1, R-HA-2, R-HA-3, R-CONS-1, R-STOR-3, R-TXN-1, R-TXN-3, R-API-5, R-API-6
+// spec: R-VER-2, R-VER-3, R-HA-1, R-HA-2, R-HA-3, R-CONS-1, R-STOR-3, R-TXN-1, R-TXN-3, R-API-5, R-API-6, R-REPL-4
 #[test]
 fn replicated_group_is_consistent_under_faults() {
     let mut total = Stats::default();
     for seed in seeds(16) {
         let s = run(seed, 20_000);
         total.crashes += s.crashes;
+        total.wipes += s.wipes;
+        total.conf_changes += s.conf_changes;
         total.partitions += s.partitions;
         total.writes_acked += s.writes_acked;
         total.reads_ok += s.reads_ok;
@@ -1830,6 +1956,12 @@ fn replicated_group_is_consistent_under_faults() {
         "no entry was applied ahead of its own fsync"
     );
     if std::env::var("ZETA_SEED").is_err() {
+        assert!(
+            total.wipes > 0 && total.conf_changes >= 3 * total.wipes,
+            "wiped nodes should have rejoined: {} wipes, {} member changes",
+            total.wipes,
+            total.conf_changes
+        );
         assert!(
             total.snapshot_installs > 0 && total.snapshot_chunks > 2 * total.snapshot_installs,
             "followers should catch up from snapshots fetched in several chunks"

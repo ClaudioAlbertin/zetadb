@@ -53,7 +53,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message as _;
 use raft::prelude::MessageType;
-use raft::prelude::{ConfState, Entry, EntryType, Message};
+use raft::prelude::{
+    ConfChangeSingle, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, Message,
+};
 use raft::{
     Config, GetEntriesContext, RawNode, ReadOnlyOption, SnapshotStatus, StateRole, Storage,
 };
@@ -65,7 +67,7 @@ use zeta_core::{
 };
 use zeta_proto::{self as wire, ipb};
 
-use crate::log::{InlineWriter, LogWriter, RaftLog};
+use crate::log::{INIT_INDEX, INIT_TERM, InlineWriter, LogWriter, RaftLog};
 
 /// Identifies a client request across the replica boundary.
 pub type Token = u64;
@@ -117,6 +119,15 @@ pub struct ReplicaConfig {
     pub seed: u64,
     /// Report every applied entry in [`Output::applied`] (for checkers).
     pub record_applied: bool,
+}
+
+/// A change to a group's members, one at a time
+/// ([`Replica::propose_conf_change`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberChange {
+    AddLearner(u64),
+    Promote(u64),
+    Remove(u64),
 }
 
 pub enum Proposal {
@@ -200,6 +211,19 @@ pub struct Output {
 /// its preferred leader ([`Replica::balance`]).
 const BALANCE_AFTER_ELECTIONS: u64 = 3;
 const STREAMED_SNAPSHOT: &[u8] = b"zeta-streamed-snapshot-1";
+
+/// A snapshot's data: the marker, then the index of the configuration
+/// change its configuration reflects when that is later than the
+/// snapshot's own index (E-0113). `None` if the data is not ours; `Some(0)`
+/// for a plain marker.
+fn snapshot_conf_index(data: &[u8]) -> Option<u64> {
+    let rest = data.strip_prefix(STREAMED_SNAPSHOT)?;
+    match rest.len() {
+        0 => Some(0),
+        8 => Some(u64::from_le_bytes(rest.try_into().ok()?)),
+        _ => None,
+    }
+}
 /// A fetch request unanswered for this many ticks is sent again, and a
 /// fetch that made no progress in this many retries is abandoned (the
 /// leader sends the snapshot message again).
@@ -298,6 +322,7 @@ pub struct Replica {
     chunk_budget: u32,
     deferred_fetches: BTreeMap<u64, (u64, ipb::SnapshotFetch)>,
     applied: u64,
+    conf_changes: u64,
     applied_bytes: u64,
     out: Output,
 }
@@ -397,7 +422,8 @@ impl Replica {
         let db = Arc::new(db.map_err(io_err)?);
         // The voters only when the log has no configuration yet (E-0110).
         let conf = ConfState::from((cfg.voters.clone(), vec![]));
-        let log = RaftLog::open_with(log_vfs, conf, cfg.tuning.segment_bytes, writer)?;
+        let log = crate::log::LogStore::open(log_vfs, cfg.tuning.segment_bytes, writer)?;
+        let log = RaftLog::found(log, 1, conf)?;
         Self::open_parts(cfg, db, log, false)
     }
 
@@ -414,7 +440,7 @@ impl Replica {
         let db = Arc::new(Db::open_range(engine, range).map_err(io_err)?);
         // The voters only when the log has no configuration yet (E-0110).
         let conf = ConfState::from((cfg.voters.clone(), vec![]));
-        let log = RaftLog::group(log, u64::from(range) + 1, conf)?;
+        let log = RaftLog::found(log, u64::from(range) + 1, conf)?;
         Self::open_parts(cfg, db, log, true)
     }
 
@@ -424,6 +450,15 @@ impl Replica {
         mut log: RaftLog,
         shared: bool,
     ) -> io::Result<Replica> {
+        if db.applied_index() == 0
+            && log.snap_index() == INIT_INDEX
+            && log.term(INIT_INDEX) == Ok(INIT_TERM)
+        {
+            // A group just founded starts after an empty snapshot at
+            // INIT_INDEX (E-0113): the state machine, empty, is at it.
+            db.apply_batch_from_at(&[], &[], Some(INIT_INDEX))
+                .map_err(io_err)?;
+        }
         let applied = db.applied_index();
         // A crash after a snapshot was imported but before the log was reset:
         // finish the reset.
@@ -506,6 +541,7 @@ impl Replica {
             chunk_budget: CHUNKS_PER_TICK,
             deferred_fetches: BTreeMap::new(),
             applied,
+            conf_changes: 0,
             applied_bytes: 0,
             out: Output::default(),
         };
@@ -776,11 +812,12 @@ impl Replica {
     /// has been active recently.
     pub fn transfer_target(&self) -> Option<u64> {
         let me = self.id();
+        let voters = self.node.raft.prs().conf().voters().ids();
         self.node
             .raft
             .prs()
             .iter()
-            .filter(|(id, pr)| **id != me && pr.recent_active)
+            .filter(|(id, pr)| **id != me && pr.recent_active && voters.contains(**id))
             .max_by_key(|(id, pr)| (pr.matched, std::cmp::Reverse(**id)))
             .map(|(id, _)| *id)
     }
@@ -815,7 +852,7 @@ impl Replica {
     /// installed.
     fn receive_snapshot(&mut self, msg: Message) {
         let index = msg.get_snapshot().get_metadata().index;
-        if msg.term < self.term() || msg.get_snapshot().get_data() != STREAMED_SNAPSHOT {
+        if msg.term < self.term() || snapshot_conf_index(msg.get_snapshot().get_data()).is_none() {
             return; // stale, or not ours: as if lost
         }
         let term = msg.get_snapshot().get_metadata().term;
@@ -1066,6 +1103,68 @@ impl Replica {
 
     /// Whether a leadership transfer is in progress. Raft drops one that
     /// has not completed within an election timeout.
+    /// The group's voters and learners, each sorted.
+    pub fn conf(&self) -> (Vec<u64>, Vec<u64>) {
+        let c = self.node.raft.prs().conf();
+        let mut voters: Vec<u64> = c.voters().ids().iter().collect();
+        let mut learners: Vec<u64> = c.learners().iter().copied().collect();
+        voters.sort_unstable();
+        learners.sort_unstable();
+        (voters, learners)
+    }
+
+    /// As leader: the last index replica `id` is known to hold, if it is
+    /// in the group and has answered recently.
+    pub fn matched(&self, id: u64) -> Option<u64> {
+        self.node
+            .raft
+            .prs()
+            .get(id)
+            .filter(|pr| pr.recent_active)
+            .map(|pr| pr.matched)
+    }
+
+    /// Configuration changes this replica has applied since it opened.
+    pub fn conf_changes(&self) -> u64 {
+        self.conf_changes
+    }
+
+    /// As leader, with no configuration change in progress: propose one
+    /// change to the group's members (R-REPL-4): add a learner, make a
+    /// learner a voter, or remove a member. One at a time, so each change
+    /// moves at most one voter and needs no joint configuration. Returns
+    /// whether it was proposed; it then takes effect once applied.
+    pub fn propose_conf_change(&mut self, change: MemberChange) -> bool {
+        if !self.is_leader() || self.node.raft.has_pending_conf() || self.transferring() {
+            return false;
+        }
+        let (voters, learners) = self.conf();
+        let (kind, id) = match change {
+            MemberChange::AddLearner(id) if !voters.contains(&id) && !learners.contains(&id) => {
+                (ConfChangeType::AddLearnerNode, id)
+            }
+            MemberChange::Promote(id) if learners.contains(&id) => (ConfChangeType::AddNode, id),
+            // Never the leader itself, and never the last voter.
+            MemberChange::Remove(id)
+                if id != self.id()
+                    && (learners.contains(&id) || (voters.contains(&id) && voters.len() > 1)) =>
+            {
+                (ConfChangeType::RemoveNode, id)
+            }
+            _ => return false,
+        };
+        let mut single = ConfChangeSingle::default();
+        single.set_change_type(kind);
+        single.node_id = id;
+        let mut cc = ConfChangeV2::default();
+        // The default transition with one change is a simple change: any
+        // other transition would enter a joint configuration that nothing
+        // leaves, and raft-rs then replaces every later change with an
+        // empty entry.
+        cc.mut_changes().push(single);
+        self.node.propose_conf_change(Vec::new(), cc).is_ok()
+    }
+
     pub fn transferring(&self) -> bool {
         self.node.raft.lead_transferee.is_some()
     }
@@ -1289,9 +1388,9 @@ impl Replica {
                 // The snapshot's configuration is the group's as of its
                 // index; the reset below makes it durable with it.
                 let conf = s.get_metadata().get_conf_state().clone();
-                if conf != self.node.store().conf_state() {
-                    self.node.mut_store().set_conf_state(conf);
-                }
+                // Checked when the message arrived (receive_snapshot).
+                let conf_index = snapshot_conf_index(s.get_data()).unwrap_or(0).max(index);
+                self.node.mut_store().set_conf_state(conf, conf_index);
                 self.node.mut_store().apply_snapshot(index, term)?;
                 // The log now durably holds nothing past the snapshot.
                 self.truncate_written(index);
@@ -1442,6 +1541,9 @@ impl Replica {
             } else if e.get_entry_type() == EntryType::EntryNormal && !e.data.is_empty() {
                 Some(self.apply_command(index, &e.data)?)
             } else {
+                if e.get_entry_type() == EntryType::EntryConfChangeV2 {
+                    self.apply_conf_change(index, &e.data)?;
+                }
                 None
             };
             match self.pending.remove(&index) {
@@ -1463,12 +1565,39 @@ impl Replica {
                 self.out.applied.push(AppliedEntry {
                     index,
                     term: e.term,
-                    data: e.data.to_vec(),
+                    // Configuration changes are Raft's own: reported empty.
+                    data: if e.get_entry_type() == EntryType::EntryNormal {
+                        e.data.to_vec()
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
             self.applied = index;
             self.applied_bytes += e.data.len() as u64;
         }
+        Ok(())
+    }
+
+    /// Apply the configuration change at `index`, unless the configuration
+    /// already reflects it: after a restart, replay starts at the state
+    /// machine's applied index, which may be before the change the stored
+    /// configuration was made from (E-0113). The new configuration is
+    /// durable before anything else happens.
+    fn apply_conf_change(&mut self, index: u64, data: &[u8]) -> io::Result<()> {
+        if index <= self.node.store().conf_index() {
+            return Ok(());
+        }
+        let cc = <ConfChangeV2 as protobuf::Message>::parse_from_bytes(data).map_err(io_err)?;
+        // Changes are checked when proposed (`propose_conf_change`); one
+        // that does not apply here would leave this replica's view of the
+        // group wrong, so it stops the replica rather than being skipped.
+        let conf = self.node.apply_conf_change(&cc).map_err(io_err)?;
+        let log = self.node.mut_store();
+        log.set_conf_state(conf, index);
+        log.flush()?;
+        log.writer().wait_all()?;
+        self.conf_changes += 1;
         Ok(())
     }
 

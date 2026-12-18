@@ -3783,3 +3783,52 @@ timeout dropped the connection.
 peer closed the connection or it broke, and redials at once. The stall
 fell from 5.9 s to 141-249 ms in two runs, the same as a node that was
 not the leader restarting. Raft itself is unchanged.
+
+## E-0113 · 2026-12-18 · Decision · Membership changes, and replicas that lost their data
+
+**Context.** A cluster's voters were fixed when it was created (E-0108,
+E-0110), so it could neither grow nor replace a node. Worse, a pod that
+came back with an empty volume rejoined as the same voter: having
+forgotten whom it voted for, it could elect a second leader in a term,
+and having forgotten its log, its acknowledgements could let a committed
+write be lost once the one other copy's node failed. The owner approved
+the replication change (T-051).
+
+**Decision.**
+- Members change one at a time through raft-rs's configuration changes:
+  add a learner, make a learner a voter, remove a member. Each moves at
+  most one voter, so no joint configuration is needed; replacing a lost
+  node with a new one is add, promote, remove. Joint consensus would only
+  help when the replaced node is still alive (moving a replica), which
+  nothing does yet.
+- A replica whose data was lost comes back with a new identity, never its
+  old one, joins as a learner and is promoted once it holds the leader's
+  log; the old identity is then removed. This is etcd's answer (a new
+  member id) rather than a rule that an empty replica must not vote:
+  Raft counts acknowledgements as well as votes, and an empty replica
+  would have to refuse both until it was demoted, which the leader can
+  only do through the log it would have to refuse.
+- A group created with voters starts after an empty snapshot at index 1,
+  term 1, as TiKV starts its regions after index 5: a joining replica,
+  with no configuration of its own, must catch up from a snapshot, which
+  carries the configuration. From the first entries alone it would never
+  learn the voters the group was created with, which are in no entry.
+- The recorded configuration names the change it results from (a new
+  CONF_AT record), and a snapshot whose configuration is newer than its
+  index says so, so that replay after a restart, which starts at the
+  state machine's applied index, skips changes already reflected. A
+  leader sends that index only when it differs, so older followers,
+  which accept only the plain snapshot marker, still take most snapshots
+  during a rolling upgrade.
+
+**Discovery.** raft-rs enters a joint configuration for a change whose
+transition is anything but `Auto`, even a single change, and an
+`Explicit` one is never left automatically. Every later change is then
+replaced by an empty entry, without an error. The simulator found it.
+
+**Verification.** The replica simulator now loses a node's disks (on odd
+seeds): the node comes back empty under a new identity, and the harness
+reconciles the group as the server will. 15 wipes and 45 changes in 16
+seeds, all linearizable; 128 seeds pass at 8 times scale. With the
+wiped node rejoining under its old identity instead, the simulator fails
+at once.

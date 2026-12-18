@@ -761,6 +761,22 @@ The system tolerates, with no data loss:
   start, never from its arguments, which only say how to reach its peers.
   A log written before configurations were recorded adopts, once, the
   voters it is next opened with.
+  Each recorded configuration names the configuration change it results
+  from, so a restart never applies that change twice. A range created
+  with voters starts after an empty snapshot at index 1, so a replica
+  that joins it later always catches up from a snapshot, which carries
+  the configuration, and never from the log's first entries alone.
+- **R-REPL-4** [PROPOSED] **Membership changes** (E-0113). A range's
+  leader changes its members one at a time, each change adding a
+  learner, making a learner a voter, or removing a member, so that no
+  change moves more than one voter and none needs a joint
+  configuration. A learner becomes a voter only once it holds the
+  leader's log. A replica whose data was lost never rejoins under its
+  old identity: having forgotten its votes and its log, it could elect
+  a second leader in a term or let a write that it had acknowledged be
+  lost. It comes back as a new replica with a new identity, joins as a
+  learner, becomes a voter once caught up, and the replica it replaces
+  is then removed.
 - **R-HA-2** **Leaseholder reads.** Each range has a leaseholder, normally the
   same node as the Raft leader. It serves `strong` reads (R-CONS-1)
   locally, without a consensus round. The lease relies on a bounded
