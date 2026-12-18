@@ -228,7 +228,12 @@ command with `zeta1,zeta3`, one run per cell, 2 CPUs per node.
 | W2 insert, Zeta 1 node | 15.9 k (11 ms) | **78.6 k** (46 ms) | 73.1 k |
 | W2 insert, Zeta 3 nodes | 8.1 k (25 ms) | 45.1 k (88 ms) | 48.0 k |
 | W7 transfer, Zeta 1 node | 21.9 k (13 ms) | **77.2 k** (31 ms) | 63.5 k |
-| W7 transfer, Zeta 3 nodes | 8.8 k (17 ms) | 51.4 k (72 ms) | 52 k |
+| W7 transfer, Zeta 3 nodes | 8.8 k (17 ms) | 51.4 k (72 ms)* | 52 k |
+
+\* Two runs of this cell alone afterwards gave 65.1 k and 63.8 k (p99
+35-44 ms). In them the leader used 1.4 of its 2 cores, its replica
+thread 56% busy and the followers' about 52%: three nodes are bound by
+fsync and network latency, not by CPU.
 
 The cells at one in flight came out below the run before. They are set
 by fsync latency, which this host's disk moves by half between runs:
