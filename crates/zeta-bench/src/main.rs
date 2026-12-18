@@ -17,6 +17,11 @@
 //! add up to what it started as. W7z is W7 with both accounts drawn from
 //! a Zipf distribution (theta 0.99), so a few accounts are hot.
 //!
+//! `--concurrency` clients each wait for their replies; with `--inflight K`
+//! each keeps K requests outstanding on its own connection handle (Zeta's
+//! client and tokio-postgres pipeline them), as an application with a few
+//! connections and many concurrent requests does.
+//!
 //! Note: a closed loop understates tail latency under overload (coordinated
 //! omission). Good enough to compare two systems under the same driver.
 
@@ -70,6 +75,9 @@ struct Opts {
     duration: Duration,
     warmup: Duration,
     concurrency: usize,
+    /// Requests each client keeps outstanding on its own connection
+    /// handle: 1 is a client that waits for each reply.
+    inflight: usize,
     connections: usize,
     keyspaces: u64,
     records: u64,
@@ -99,6 +107,7 @@ fn parse() -> Opts {
         duration: Duration::from_secs(30),
         warmup: Duration::from_secs(5),
         concurrency: 64,
+        inflight: 1,
         connections: 8,
         keyspaces: 1,
         records: 100_000,
@@ -127,6 +136,7 @@ fn parse() -> Opts {
             "--duration" => o.duration = Duration::from_secs(v().parse().expect("--duration")),
             "--warmup" => o.warmup = Duration::from_secs(v().parse().expect("--warmup")),
             "--concurrency" => o.concurrency = v().parse().expect("--concurrency"),
+            "--inflight" => o.inflight = v().parse().expect("--inflight"),
             "--connections" => o.connections = v().parse().expect("--connections"),
             "--records" => o.records = v().parse().expect("--records"),
             "--keyspaces" => o.keyspaces = v().parse().expect("--keyspaces"),
@@ -1088,13 +1098,16 @@ async fn run_workload(o: &Opts, w: &str, drivers: &Arc<Vec<Driver>>, next_id: &A
     let measure_from = start + o.warmup;
     let end = measure_from + o.duration;
     let mut tasks = Vec::new();
-    for i in 0..o.concurrency {
+    // Each client's outstanding requests are loops of their own on the
+    // client's connection handle, which pipelines them.
+    for i in 0..o.concurrency * o.inflight {
+        let client = i / o.inflight;
         let (d, next_id, w, o) = (drivers.clone(), next_id.clone(), w.to_string(), o.clone());
         tasks.push(tokio::spawn(async move {
             let mut rng = SimRng::new(i as u64 * 7919 + w.len() as u64);
             let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).unwrap();
             let mut errors = 0u64;
-            let d = &d[i % d.len()];
+            let d = &d[client % d.len()];
             loop {
                 let now = Instant::now();
                 if now >= end {
@@ -1133,8 +1146,13 @@ async fn run_workload(o: &Opts, w: &str, drivers: &Arc<Vec<Driver>>, next_id: &A
     let secs = o.duration.as_secs_f64();
     let ops = hist.len() as f64 / secs;
     let q = |p: f64| hist.value_at_quantile(p) as f64 / 1000.0;
+    let inflight = if o.inflight > 1 {
+        format!(" x{}", o.inflight)
+    } else {
+        String::new()
+    };
     println!(
-        "{:<9} {:<4} {:>10.0} ops/s   p50 {:>7.2}ms  p95 {:>7.2}ms  p99 {:>7.2}ms  p99.9 {:>7.2}ms  max {:>7.2}ms  errors {}",
+        "{:<9} {:<4}{inflight} {:>10.0} ops/s   p50 {:>7.2}ms  p95 {:>7.2}ms  p99 {:>7.2}ms  p99.9 {:>7.2}ms  max {:>7.2}ms  errors {}",
         o.target,
         w,
         ops,
@@ -1148,11 +1166,12 @@ async fn run_workload(o: &Opts, w: &str, drivers: &Arc<Vec<Driver>>, next_id: &A
     if let Some(path) = &o.out {
         use std::io::Write;
         let line = format!(
-            "{{\"label\":\"{}\",\"target\":\"{}\",\"workload\":\"{}\",\"concurrency\":{},\"records\":{},\"duration_s\":{},\"ops_per_s\":{:.0},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"p999_ms\":{:.3},\"max_ms\":{:.3},\"errors\":{}}}\n",
+            "{{\"label\":\"{}\",\"target\":\"{}\",\"workload\":\"{}\",\"concurrency\":{},\"inflight\":{},\"records\":{},\"duration_s\":{},\"ops_per_s\":{:.0},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"p999_ms\":{:.3},\"max_ms\":{:.3},\"errors\":{}}}\n",
             o.label,
             o.target,
             w,
             o.concurrency,
+            o.inflight,
             o.records,
             secs,
             ops,

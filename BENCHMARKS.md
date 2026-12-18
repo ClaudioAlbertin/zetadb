@@ -123,6 +123,35 @@ because the engine's flushes and compactions share the one disk with the
 log and slow its fsyncs (E-0091, E-0094); a log on its own volume is
 meant to fix that, but this host has only one disk.
 
+## Clients with requests in flight (2026-12-18)
+
+The same 64 clients, each now keeping 1, 4 or 16 requests outstanding on
+its own connection, as an application with a pool of connections and many
+concurrent requests does (`WORKLOADS=w2,w7 INFLIGHT=<k>
+scripts/bench-stage2.sh 20 200000 64 zeta1,zeta3,postgres,pgsync`).
+Zeta's client multiplexes requests over its connections and tokio-postgres
+pipelines them on each of its 64. One run per cell; the column for 1 is
+the run above.
+
+| ops/s (p99) | 1 in flight | 4 in flight | 16 in flight |
+|---|---|---|---|
+| W2 insert, Zeta 1 node | 15.5 k (11 ms) | **47.2 k** (14 ms) | **64.6 k** (37 ms) |
+| W2 insert, Postgres 1 node | **24.4 k** (25 ms) | 26.4 k (41 ms) | 27.1 k (85 ms) |
+| W2 insert, Zeta 3 nodes | 9.6 k (19 ms) | **26.9 k** (25 ms) | **46.1 k** (66 ms) |
+| W2 insert, Postgres 3 nodes | **11.2 k** (24 ms) | 14.0 k (61 ms) | 12.9 k (310 ms) |
+| W7 transfer, Zeta 1 node | **23.2 k** (10 ms) | **38.2 k** (14 ms) | **42.6 k** (46 ms) |
+| W7 transfer, Postgres 1 node | 20.3 k (35 ms) | 21.4 k (51 ms) | 22.2 k (87 ms) |
+| W7 transfer, Zeta 3 nodes | 13.0 k (20 ms) | **26.7 k** (29 ms) | **36.0 k** (50 ms) |
+| W7 transfer, Postgres 3 nodes | **13.3 k** (11 ms) | 13.6 k (49 ms) | 13.1 k (144 ms) |
+
+Postgres is near its ceiling already with one request per client: it
+used both its CPUs at 64 (E-0091), and more requests in flight only
+lengthen its queue. Zeta was waiting on its commits, not working, so more
+requests in flight fill each log fsync instead: with 4 per client it does
+1.8 to 2 times what Postgres does, with a lower p99; with 16, 1.9 to 3.6
+times. The W2 loss at one request per client is a latency effect, not a
+capacity one.
+
 ## One range against six (2026-12-17)
 
 Three Zeta nodes, the dataset spread over 12 keyspaces, run as one range
