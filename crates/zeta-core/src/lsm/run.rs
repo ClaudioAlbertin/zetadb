@@ -8,6 +8,8 @@
 //!           kind: 0 put, 1 delete (no value), 2 range delete (value: the
 //!           exclusive end key; reserved for range-scoped snapshot installs,
 //!           E-0045, and rejected until implemented)
+//!           3 blob: the value is in a blob file; value: a pointer,
+//!           blob file number:u64 offset:u64 length:u32 crc32c:u32
 //!           ts: the version's timestamp, for MVCC (E-0045); 0 until then.
 //!           Entries are ordered by key, then by ts descending.
 //! index  := (klen:u32 first_key offset:u64 len:u32)*
@@ -21,6 +23,7 @@
 //! bloom filter, is checksummed: corruption is detected, never returned
 //! (SPEC R-STOR-1). The index and the bloom filter stay in memory.
 
+use std::collections::BTreeMap;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
@@ -30,10 +33,18 @@ use crate::error::{Error, Result};
 use crate::vfs::VfsFile;
 
 const MAGIC: u64 = 0x7a65_7461_5255_4e31; // "zetaRUN1"
-const FORMAT: u32 = 1;
+/// Format 2 adds blob pointers (entry kind 3); format 1 runs read as they
+/// are.
+const FORMAT: u32 = 2;
 const FOOTER: usize = 56;
 const PUT: u8 = 0;
 const DELETE: u8 = 1;
+const BLOB: u8 = 3;
+/// A blob pointer's length.
+pub const BLOB_POINTER: usize = 24;
+/// Values at least this long are written to a blob file at flush, and
+/// compaction moves only their pointers.
+pub const MIN_BLOB: usize = 512;
 /// Bytes before an entry's key.
 const ENTRY_HEADER: usize = 17;
 /// Target block size. Small blocks keep point reads cheap.
@@ -76,6 +87,8 @@ pub struct RunWriter {
     hashes: Vec<u64>,
     /// The last key added, if any (reused, to check the order).
     last: Vec<u8>,
+    /// Bytes of values in each blob file the run points into.
+    refs: BTreeMap<u64, u64>,
 }
 
 impl RunWriter {
@@ -93,6 +106,7 @@ impl RunWriter {
             index: Vec::new(),
             hashes: Vec::new(),
             last: Vec::new(),
+            refs: BTreeMap::new(),
         })
     }
 
@@ -102,6 +116,20 @@ impl RunWriter {
     }
 
     pub fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        self.add_raw(key, value.map_or(Raw::Delete, Raw::Put))
+    }
+
+    /// Add an entry as stored: a blob pointer stays a pointer.
+    pub fn add_raw(&mut self, key: &[u8], raw: Raw<'_>) -> Result<()> {
+        let (kind, value) = match raw {
+            Raw::Put(v) => (PUT, Some(v)),
+            Raw::Delete => (DELETE, None),
+            Raw::Blob(p) => {
+                let (num, len) = blob_target(p);
+                *self.refs.entry(num).or_default() += len;
+                (BLOB, Some(p))
+            }
+        };
         assert!(
             self.hashes.is_empty() || self.last.as_slice() < key,
             "run keys must be strictly ascending"
@@ -112,7 +140,7 @@ impl RunWriter {
             self.block_first = Some(key.to_vec());
         }
         let out = &mut self.out;
-        out.push(if value.is_some() { PUT } else { DELETE });
+        out.push(kind);
         out.extend_from_slice(&(key.len() as u32).to_le_bytes());
         let vlen = value.map_or(0, |v| v.len() as u32);
         out.extend_from_slice(&vlen.to_le_bytes());
@@ -212,6 +240,15 @@ impl RunWriter {
             size,
             entries: self.hashes.len() as u64,
             last: self.last,
+            blobs: self
+                .refs
+                .into_iter()
+                .map(|(num, bytes)| BlobRef {
+                    num,
+                    bytes,
+                    file: None,
+                })
+                .collect(),
         })
     }
 }
@@ -230,9 +267,101 @@ pub struct Run {
     /// The smallest and largest key (empty if the run has no entries).
     first: Vec<u8>,
     last: Vec<u8>,
+    /// The blob files the run points into. The engine attaches their
+    /// files before it installs or opens the run.
+    pub blobs: Vec<BlobRef>,
 }
 
 impl Run {
+    /// The value of a blob pointer held by this run, through the block
+    /// cache. The cache holds blob files in regions of [`BLOB_REGION`]
+    /// bytes beside blocks, keyed by the blob file's number and the
+    /// region's offset with [`REGION_KEY`] set (file numbers are unique).
+    /// Values next to each other in key order sit next to each other in
+    /// their file, so a scan reads one region for many values: `near`, the
+    /// value read last, serves them without even a cache lookup. A value
+    /// across two regions is read and cached on its own. Every value is
+    /// checked against its pointer's checksum as it is served, as a region
+    /// has none of its own.
+    pub fn blob_value(&self, ptr: &[u8], near: Option<&BlobValue>) -> Result<BlobValue> {
+        let (num, len) = blob_target(ptr);
+        let off = u64::from_le_bytes(ptr[8..16].try_into().expect("8 bytes"));
+        let crc = u32::from_le_bytes(ptr[20..24].try_into().expect("4 bytes"));
+        let start = off - off % BLOB_REGION;
+        let b = self.blob_ref(num)?;
+        let file = b.file.as_ref().expect("checked by blob_ref");
+        // A region as cached, if it holds the whole value: one read while
+        // the file was shorter would not (none should be).
+        let region = match near {
+            Some(n) if n.num == num && n.start == start => Some(n.block.clone()),
+            _ if off + len > start + BLOB_REGION => None,
+            _ => match self.cache.get(num, REGION_KEY | start) {
+                Some(r) => Some(r),
+                None => {
+                    let size = file.len().map_err(se)?;
+                    let mut r = vec![0u8; size.saturating_sub(start).min(BLOB_REGION) as usize];
+                    file.read(start, &mut r).map_err(se)?;
+                    let r = Arc::new(Block {
+                        data: r,
+                        offsets: Vec::new(),
+                    });
+                    self.cache.insert(num, REGION_KEY | start, r.clone());
+                    Some(r)
+                }
+            },
+        }
+        .filter(|r| (off - start + len) as usize <= r.data.len());
+        let v = if let Some(block) = region {
+            BlobValue {
+                block,
+                num,
+                start,
+                at: (off - start) as usize,
+                len: len as usize,
+            }
+        } else {
+            let block = match self.cache.get(num, off) {
+                Some(v) => v,
+                None => {
+                    let mut v = Vec::new();
+                    read_blob(file, ptr, &mut v)?;
+                    let v = Arc::new(Block {
+                        data: v,
+                        offsets: Vec::new(),
+                    });
+                    self.cache.insert(num, off, v.clone());
+                    v
+                }
+            };
+            BlobValue {
+                block,
+                num,
+                start: off,
+                at: 0,
+                len: len as usize,
+            }
+        };
+        if crc32c(v.data()) != crc {
+            return Err(Error::Corruption(format!(
+                "blob file {num:016x}: bad value at {off}"
+            )));
+        }
+        Ok(v)
+    }
+
+    /// The blob file `num`, which this run points into, with its file.
+    fn blob_ref(&self, num: u64) -> Result<&BlobRef> {
+        self.blobs
+            .iter()
+            .find(|b| b.num == num && b.file.is_some())
+            .ok_or_else(|| {
+                corrupt(
+                    &format!("points into blob file {num:016x}, not one of its own"),
+                    self.num,
+                )
+            })
+    }
+
     pub fn open(file: VfsFile, num: u64, cache: Arc<BlockCache>) -> Result<Run> {
         let size = file.len().map_err(se)?;
         if size < FOOTER as u64 {
@@ -242,7 +371,7 @@ impl Run {
         file.read(size - FOOTER as u64, &mut f).map_err(se)?;
         let u64_at = |i: usize| u64::from_le_bytes(f[i..i + 8].try_into().expect("8 bytes"));
         let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().expect("4 bytes"));
-        if u64_at(48) != MAGIC || u32_at(44) != FORMAT {
+        if u64_at(48) != MAGIC || !(1..=FORMAT).contains(&u32_at(44)) {
             return Err(corrupt("bad footer", num));
         }
         let (index_off, index_len) = (u64_at(0), u64_at(8));
@@ -306,6 +435,7 @@ impl Run {
             size,
             entries,
             last: Vec::new(),
+            blobs: Vec::new(),
         };
         // The largest key is the last entry of the last block.
         if let Some(i) = run.index.len().checked_sub(1) {
@@ -395,7 +525,14 @@ impl Run {
         };
         let block = self.block(b)?;
         let i = block.partition_point(|k| k < key);
-        Ok((i < block.len() && block.key(i) == key).then(|| f(block.value(i))))
+        if i >= block.len() || block.key(i) != key {
+            return Ok(None);
+        }
+        Ok(Some(match block.raw(i) {
+            Raw::Put(v) => f(Some(v)),
+            Raw::Delete => f(None),
+            Raw::Blob(p) => f(Some(self.blob_value(p, None)?.data())),
+        }))
     }
 }
 
@@ -431,6 +568,8 @@ impl Block {
                 PUT => {}
                 DELETE if vl == 0 => {}
                 DELETE => return Err(bad()),
+                BLOB if vl == BLOB_POINTER => {}
+                BLOB => return Err(bad()),
                 _ => return Err(corrupt(&format!("entry kind {kind} is not supported"), num)),
             }
             let end = pos + ENTRY_HEADER + kl + vl;
@@ -462,9 +601,15 @@ impl Block {
         &self.data[k..k + kl]
     }
 
-    pub fn value(&self, i: usize) -> Option<&[u8]> {
+    /// The entry as stored.
+    pub fn raw(&self, i: usize) -> Raw<'_> {
         let (k, kl, vl, kind) = self.header(i);
-        (kind == PUT).then(|| &self.data[k + kl..k + kl + vl])
+        let v = &self.data[k + kl..k + kl + vl];
+        match kind {
+            PUT => Raw::Put(v),
+            DELETE => Raw::Delete,
+            _ => Raw::Blob(v),
+        }
     }
 
     /// The first entry whose key fails `pred` (keys are sorted).
@@ -511,9 +656,34 @@ pub struct BlockCache {
     shard_bytes: usize,
 }
 
+/// Hashes the cache's keys, two integers, with a multiply and a rotate:
+/// they are file numbers and offsets chosen by the engine, not by clients,
+/// so SipHash's protection against chosen keys buys nothing here, and it
+/// was a measurable part of every cached read (T-003).
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(u64::from(*b));
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0 ^ x)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(29);
+    }
+}
+
+type KeyMap<V> = HashMap<(u64, u64), V, std::hash::BuildHasherDefault<KeyHasher>>;
+
 #[derive(Default)]
 struct CacheShard {
-    map: HashMap<(u64, u64), Arc<Block>>,
+    map: KeyMap<Arc<Block>>,
     order: VecDeque<(u64, u64)>,
     bytes: usize,
 }
@@ -576,6 +746,12 @@ pub struct RunCursor<'a> {
     block: Option<Arc<Block>>,
     rest: std::ops::Range<usize>,
     pos: Option<usize>,
+    /// Whether `value` reads blobs (readers) or the caller takes pointers
+    /// as they are with `raw` (compaction), and the current blob's value.
+    resolve: bool,
+    blob: Option<BlobValue>,
+    /// The blob value read last, whose region likely holds the next.
+    near: Option<BlobValue>,
 }
 
 pub(super) fn after_lo(k: &[u8], lo: &Bound<Vec<u8>>) -> bool {
@@ -628,6 +804,9 @@ impl<'a> RunCursor<'a> {
             block: None,
             rest: 0..0,
             pos: None,
+            resolve: fill_cache,
+            blob: None,
+            near: None,
         }
     }
 
@@ -679,7 +858,34 @@ impl<'a> RunCursor<'a> {
 
     /// The current entry's value; `None` for a tombstone (or past the end).
     pub fn value(&self) -> Option<&[u8]> {
-        self.block.as_ref()?.value(self.pos?)
+        match self.block.as_ref()?.raw(self.pos?) {
+            Raw::Put(v) => Some(v),
+            Raw::Delete => None,
+            Raw::Blob(_) => {
+                assert!(self.resolve, "a compaction cursor takes blobs raw");
+                // Invariant: the merge resolves the entry it returns first.
+                Some(self.blob.as_ref().expect("resolved before value").data())
+            }
+        }
+    }
+
+    /// Read the current entry's blob value, if it has one, for `value`.
+    /// The merge calls this only for the entry it returns, so shadowed
+    /// versions are never read.
+    pub fn resolve(&mut self) -> Result<()> {
+        if self.resolve
+            && self.blob.is_none()
+            && let (Some(block), Some(i)) = (&self.block, self.pos)
+            && let Raw::Blob(p) = block.raw(i)
+        {
+            self.blob = Some(self.run.blob_value(p, self.near.as_ref())?);
+        }
+        Ok(())
+    }
+
+    /// The current entry as stored.
+    pub fn raw(&self) -> Option<Raw<'_>> {
+        Some(self.block.as_ref()?.raw(self.pos?))
     }
 
     /// Move to the next entry.
@@ -690,8 +896,11 @@ impl<'a> RunCursor<'a> {
             } else {
                 self.rest.next()
             };
-            if i.is_some() {
-                self.pos = i;
+            if let Some(i) = i {
+                self.pos = Some(i);
+                if let Some(b) = self.blob.take() {
+                    self.near = Some(b);
+                }
                 return Ok(());
             }
             self.pos = None;
@@ -715,6 +924,144 @@ impl<'a> RunCursor<'a> {
             self.rest = block.range(&self.lo, &self.hi);
             self.block = Some(block);
         }
+    }
+}
+
+/// An entry as stored in a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raw<'a> {
+    Put(&'a [u8]),
+    Delete,
+    /// A pointer to the value in a blob file.
+    Blob(&'a [u8]),
+}
+
+pub fn blob_name(prefix: &str, num: u64) -> String {
+    format!("{prefix}-{num:016x}.blob")
+}
+
+// Invariant for the slicing of blob pointers below: `Block::parse` accepts
+// a blob entry only with a value of exactly `BLOB_POINTER` bytes, and the
+// engine builds pointers only with `BlobWriter::add`.
+
+/// The blob file number a pointer refers to, and the value's length.
+pub fn blob_target(ptr: &[u8]) -> (u64, u64) {
+    let num = u64::from_le_bytes(ptr[0..8].try_into().expect("8 bytes"));
+    let len = u32::from_le_bytes(ptr[16..20].try_into().expect("4 bytes"));
+    (num, len as u64)
+}
+
+/// Read the value `ptr` points to in `file` into `out`, checking it.
+pub fn read_blob(file: &VfsFile, ptr: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let (num, len) = blob_target(ptr);
+    let off = u64::from_le_bytes(ptr[8..16].try_into().expect("8 bytes"));
+    let crc = u32::from_le_bytes(ptr[20..24].try_into().expect("4 bytes"));
+    out.clear();
+    out.resize(len as usize, 0);
+    file.read(off, out).map_err(se)?;
+    if crc32c(out) != crc {
+        return Err(Error::Corruption(format!(
+            "blob file {num:016x}: bad value at {off}"
+        )));
+    }
+    Ok(())
+}
+
+/// A blob file a run points into: how many of its bytes the run's values
+/// take, and the file, held open so that readers of an older version can
+/// still read it after it is removed.
+#[derive(Clone)]
+pub struct BlobRef {
+    pub num: u64,
+    pub bytes: u64,
+    pub file: Option<VfsFile>,
+}
+
+/// Blob files are cached in regions of this many bytes (see
+/// [`Run::blob_value`]).
+const BLOB_REGION: u64 = 32 << 10;
+/// Set in a region's offset in the block cache, apart from blocks' and
+/// single values' offsets, which are below 2^63.
+const REGION_KEY: u64 = 1 << 63;
+
+/// A blob value, in the cached region or value that holds it.
+pub struct BlobValue {
+    block: Arc<Block>,
+    num: u64,
+    start: u64,
+    at: usize,
+    len: usize,
+}
+
+impl BlobValue {
+    pub fn data(&self) -> &[u8] {
+        &self.block.data[self.at..self.at + self.len]
+    }
+}
+
+/// A blob file starts with this magic and its format; values follow,
+/// each found only through a pointer, which carries its checksum.
+const BLOB_MAGIC: u64 = 0x7a65_7461_424c_4f42; // "zetaBLOB"
+const BLOB_FORMAT: u32 = 1;
+const BLOB_HEADER: usize = 12;
+
+/// Appends values to a new blob file, returning a pointer for each.
+pub struct BlobWriter {
+    file: VfsFile,
+    num: u64,
+    off: u64,
+    buf: Vec<u8>,
+    /// Bytes written since the last sync: synced every `SYNC_EVERY`, as
+    /// runs are, so no burst of dirty pages builds up (E-0049).
+    unsynced: u64,
+}
+
+impl BlobWriter {
+    pub fn new(file: VfsFile, num: u64) -> Result<BlobWriter> {
+        file.set_len(0).map_err(se)?;
+        let mut buf = Vec::with_capacity(WRITE_CHUNK + BLOCK);
+        buf.extend_from_slice(&BLOB_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&BLOB_FORMAT.to_le_bytes());
+        debug_assert_eq!(buf.len(), BLOB_HEADER);
+        Ok(BlobWriter {
+            file,
+            num,
+            off: 0,
+            buf,
+            unsynced: 0,
+        })
+    }
+
+    pub fn add(&mut self, value: &[u8]) -> Result<[u8; BLOB_POINTER]> {
+        let at = self.off + self.buf.len() as u64;
+        self.buf.extend_from_slice(value);
+        let mut p = [0u8; BLOB_POINTER];
+        p[0..8].copy_from_slice(&self.num.to_le_bytes());
+        p[8..16].copy_from_slice(&at.to_le_bytes());
+        p[16..20].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        p[20..24].copy_from_slice(&crc32c(value).to_le_bytes());
+        if self.buf.len() >= WRITE_CHUNK {
+            self.file.write(self.off, &self.buf).map_err(se)?;
+            self.off += self.buf.len() as u64;
+            self.unsynced += self.buf.len() as u64;
+            self.buf.clear();
+            if self.unsynced >= SYNC_EVERY {
+                self.file.sync_data().map_err(se)?;
+                self.unsynced = 0;
+            }
+        }
+        Ok(p)
+    }
+
+    /// Write what is left and sync: the runs pointing here are installed
+    /// only after this.
+    pub fn finish(mut self) -> Result<u64> {
+        if !self.buf.is_empty() {
+            self.file.write(self.off, &self.buf).map_err(se)?;
+            self.off += self.buf.len() as u64;
+        }
+        self.file.sync_data().map_err(se)?;
+        Ok(self.off - BLOB_HEADER as u64)
     }
 }
 
@@ -787,8 +1134,8 @@ mod tests {
     #[test]
     fn entry_kinds() {
         let b = Block::parse(block(&[(PUT, b"a", b"1"), (DELETE, b"b", b"")]), 1).unwrap();
-        assert_eq!((b.key(0), b.value(0)), (&b"a"[..], Some(&b"1"[..])));
-        assert_eq!((b.key(1), b.value(1)), (&b"b"[..], None));
+        assert_eq!((b.key(0), b.raw(0)), (&b"a"[..], Raw::Put(b"1")));
+        assert_eq!((b.key(1), b.raw(1)), (&b"b"[..], Raw::Delete));
         // Reserved range deletes, unknown kinds and deletes with a value are
         // refused, even under a valid checksum.
         for bad in [

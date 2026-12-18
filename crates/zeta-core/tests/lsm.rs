@@ -54,9 +54,14 @@ fn key(rng: &mut SimRng) -> Vec<u8> {
     k
 }
 
+/// Mostly small values; a quarter just past the blob threshold, so that
+/// neighbours share a cached region of their blob file; a few larger than
+/// a region.
 fn value(rng: &mut SimRng) -> Vec<u8> {
     let len = if rng.chance(1, 50) {
-        rng.range(4096, 9000)
+        rng.range(4096, 40_000)
+    } else if rng.chance(1, 4) {
+        rng.range(500, 1500)
     } else {
         rng.range(0, 200)
     };
@@ -597,8 +602,20 @@ fn compactions_in_progress_interleave_with_other_work() {
 /// listed newest first, become level 0 (R-STOR-2), and compaction then
 /// moves them into levels as usual.
 // spec: R-STOR-2
+// spec: R-STOR-2
 #[test]
 fn reads_a_format_1_manifest() {
+    reads_an_old_manifest(1);
+}
+
+/// Format 2, the one before blob files: each run with its level.
+// spec: R-STOR-2
+#[test]
+fn reads_a_format_2_manifest() {
+    reads_an_old_manifest(2);
+}
+
+fn reads_an_old_manifest(format: u32) {
     use zeta_core::crc::crc32c;
     use zeta_core::vfs::Vfs;
     let vfs = SimVfs::new();
@@ -633,8 +650,9 @@ fn reads_a_format_1_manifest() {
         }
         assert_eq!(lsm.levels()[0].0, 3);
     }
-    // Rewrite the live manifest as format 1: the same runs, newest first,
-    // without levels.
+    // Rewrite the live manifest in the old format: the same runs, newest
+    // first, with their levels (format 2) or without (format 1), and no
+    // blob references.
     let name = vfs
         .list()
         .unwrap()
@@ -646,11 +664,15 @@ fn reads_a_format_1_manifest() {
     f.read(0, &mut b).unwrap();
     let n = u32::from_le_bytes(b[28..32].try_into().unwrap()) as usize;
     let mut v1 = b[..32].to_vec();
-    v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+    v1[8..12].copy_from_slice(&format.to_le_bytes());
     for i in 0..n {
-        let at = 32 + 9 * i;
+        // Format 3: number, level, and a count of blob references, none
+        // here (the values are small).
+        let at = 32 + 13 * i;
         assert_eq!(b[at + 8], 0, "level 0");
-        v1.extend_from_slice(&b[at..at + 8]);
+        assert_eq!(b[at + 9..at + 13], [0; 4], "no blob references");
+        let each = if format == 1 { 8 } else { 9 };
+        v1.extend_from_slice(&b[at..at + each]);
     }
     let crc = crc32c(&v1);
     v1.extend_from_slice(&crc.to_le_bytes());
@@ -1135,4 +1157,152 @@ fn a_rollback_restores_what_the_write_held_at_its_savepoint() {
     assert_eq!(r.get(b"stored").unwrap(), Some(b"old".to_vec()));
     assert_eq!(r.get(b"kept").unwrap(), Some(b"y".to_vec()));
     assert_eq!(r.get(b"after").unwrap(), Some(b"z".to_vec()));
+}
+
+/// Values of 512 bytes and more live in blob files; overwriting them
+/// leaves garbage there, next to values that stay live. Compaction copies the live values out of files
+/// that are mostly garbage and removes files nothing points to, so disk
+/// space stays bounded, and the data reads back right after a reopen.
+// spec: R-STOR-1, R-STOR-3
+#[test]
+fn blob_garbage_is_collected() {
+    use zeta_core::vfs::Vfs;
+    for seed in seeds(6) {
+        let mut rng = SimRng::new(seed);
+        let vfs = SimVfs::new();
+        // Small levels, so runs of never-overwritten keys move down
+        // without being rewritten (trivial moves): only a compaction
+        // triggered by garbage collects the files they point into.
+        let opts = LsmOptions {
+            memtable_bytes: 16 << 10,
+            max_frozen: 2,
+            size_ratio: 2,
+            ..LsmOptions::default()
+        };
+        let lsm = Lsm::open(Arc::new(vfs.clone()), "state", opts.clone()).unwrap();
+        let mut model = Model::new();
+        for tag in 1..=3000u64 {
+            lsm.write(|w| {
+                // A key never overwritten: every blob file keeps some live
+                // values, so only copying them out frees the rest.
+                let k = format!("u{tag:05}").into_bytes();
+                let n = rng.range(512, 3000) as usize;
+                let v = rng.bytes(n);
+                w.insert(&k, &v)?;
+                model.insert(k, v);
+                for _ in 0..7 {
+                    let k = format!("k{:03}", rng.range(0, 100)).into_bytes();
+                    if rng.chance(1, 10) {
+                        w.remove(&k)?;
+                        model.remove(&k);
+                    } else {
+                        let n = rng.range(512, 3000) as usize;
+                        let v = rng.bytes(n);
+                        w.insert(&k, &v)?;
+                        model.insert(k, v);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            lsm.freeze(tag);
+            lsm.make_room().unwrap();
+            while lsm.background_work().unwrap() {}
+            let (files, total, live) = lsm.blob_stats();
+            // Garbage is bounded: about half of each file at most before
+            // its next compaction, plus the newest files not yet compacted.
+            assert!(
+                total <= 3 * live + 8 * (16 << 10),
+                "seed {seed} tag {tag}: {files} blob files, {total} bytes for {live} live"
+            );
+        }
+        let blobs = |v: &SimVfs| {
+            v.list()
+                .unwrap()
+                .iter()
+                .filter(|n| n.ends_with(".blob"))
+                .count()
+        };
+        let (files, _, _) = lsm.blob_stats();
+        assert_eq!(blobs(&vfs), files, "seed {seed}: blob files on disk");
+        drop(lsm);
+        let lsm = Lsm::open(Arc::new(vfs.clone()), "state", opts.clone()).unwrap();
+        assert_eq!(full(&lsm.read()), model, "seed {seed}: after reopen");
+        for (k, v) in &model {
+            assert_eq!(
+                lsm.read().get(k).unwrap().as_ref(),
+                Some(v),
+                "seed {seed}: get"
+            );
+        }
+    }
+}
+
+/// Blob values are cached in regions of their file. A flush cuts its run
+/// before it finishes the blob file the run points into, and a compaction
+/// later writes runs pointing into the same file: every read sees whole
+/// values through whichever run it goes, from the same cache. (A region
+/// cached while its file was still being written was once short, and a
+/// later reader sliced past its end.)
+// spec: R-DATA-5, R-STOR-3
+#[test]
+fn blob_regions_serve_whole_values_through_every_run() {
+    for seed in seeds(4) {
+        let mut rng = SimRng::new(seed);
+        let vfs = SimVfs::new();
+        let opts = LsmOptions {
+            memtable_bytes: 8 << 20,
+            max_frozen: 2,
+            size_ratio: 2,
+            ..LsmOptions::default()
+        };
+        let lsm = Lsm::open(Arc::new(vfs.clone()), "state", opts).unwrap();
+        let mut model = Model::new();
+        let check = |lsm: &Lsm, model: &Model, when: &str| {
+            assert_eq!(&full(&lsm.read()), model, "seed {seed}: scan {when}");
+            for (k, v) in model {
+                assert_eq!(
+                    lsm.read().get(k).unwrap().as_ref(),
+                    Some(v),
+                    "seed {seed}: get {when}"
+                );
+            }
+        };
+        // One flush of about 3 MiB of values: a blob file written in
+        // several chunks.
+        lsm.write(|w| {
+            for i in 0..3000u32 {
+                let k = format!("k{i:05}").into_bytes();
+                let n = rng.range(600, 1400) as usize;
+                let v = rng.bytes(n);
+                w.insert(&k, &v)?;
+                model.insert(k, v);
+            }
+            Ok(())
+        })
+        .unwrap();
+        lsm.freeze(1);
+        lsm.make_room().unwrap();
+        while lsm.background_work().unwrap() {}
+        check(&lsm, &model, "after the flush");
+        // Small overwrites push the run down through compactions, whose
+        // runs point into the same blob file.
+        for tag in 2..=8u64 {
+            lsm.write(|w| {
+                for _ in 0..200 {
+                    let k = format!("k{:05}", rng.range(0, 3000)).into_bytes();
+                    let n = rng.range(0, 100) as usize;
+                    let v = rng.bytes(n);
+                    w.insert(&k, &v)?;
+                    model.insert(k, v);
+                }
+                Ok(())
+            })
+            .unwrap();
+            lsm.freeze(tag);
+            lsm.make_room().unwrap();
+            while lsm.background_work().unwrap() {}
+            check(&lsm, &model, &format!("at tag {tag}"));
+        }
+    }
 }

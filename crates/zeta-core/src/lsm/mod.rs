@@ -36,7 +36,7 @@ mod memtable;
 pub mod pace;
 mod run;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -46,7 +46,10 @@ use crate::error::{Error, Result};
 use crate::vfs::Vfs;
 use bytes::Bytes;
 use memtable::{Entry, Memtable};
-use run::{BlockCache, Run, RunCursor, RunWriter};
+use run::{
+    BlobRef, BlobWriter, BlockCache, MIN_BLOB, Raw, Run, RunCursor, RunWriter, blob_name,
+    blob_target, read_blob,
+};
 
 #[derive(Clone, Debug)]
 pub struct LsmOptions {
@@ -194,6 +197,43 @@ pub struct Lsm {
     /// differ from what is installed, so nothing more is made durable until
     /// the engine is reopened (which recovers from what is on disk).
     failed: std::sync::atomic::AtomicBool,
+    /// The live blob files: those the manifest names, and those being
+    /// written.
+    blob_files: Mutex<HashMap<u64, BlobFile>>,
+}
+
+struct BlobFile {
+    file: crate::vfs::VfsFile,
+    /// Bytes of values written to it (0 while it is being written).
+    total: u64,
+    /// Being written, or written but not yet in a manifest: not to be
+    /// removed for want of references.
+    pending: bool,
+}
+
+/// Give `run` the files of the blob files it points into.
+fn attach_blobs(run: &mut Run, files: &HashMap<u64, BlobFile>) -> Result<()> {
+    for b in &mut run.blobs {
+        let f = files.get(&b.num).ok_or_else(|| {
+            Error::Corruption(format!(
+                "run {:016x} points into blob file {:016x}, which is not live",
+                run.num, b.num
+            ))
+        })?;
+        b.file = Some(f.file.clone());
+    }
+    Ok(())
+}
+
+/// Bytes of each blob file that the runs of `v` still point to.
+fn blob_live(v: &Version) -> HashMap<u64, u64> {
+    let mut live = HashMap::new();
+    for r in v.l0.iter().chain(v.levels.iter().flatten()) {
+        for b in &r.blobs {
+            *live.entry(b.num).or_default() += b.bytes;
+        }
+    }
+    live
 }
 
 struct ManifestState {
@@ -242,16 +282,42 @@ impl Lsm {
         }
         let (live, m) = found.unwrap_or((0, Manifest::default()));
         let cache = BlockCache::new(opts.cache_bytes);
+        let mut blob_files = HashMap::new();
+        for (num, total) in &m.blobs {
+            let name = blob_name(prefix, *num);
+            if names.binary_search(&name).is_err() {
+                return Err(Error::Corruption(format!("{name} is missing")));
+            }
+            let file = vfs.open(&name).map_err(se)?;
+            blob_files.insert(
+                *num,
+                BlobFile {
+                    file,
+                    total: *total,
+                    pending: false,
+                },
+            );
+        }
         let mut l0 = Vec::new();
         let mut levels: Vec<Vec<Arc<Run>>> = Vec::new();
-        for (num, level) in &m.runs {
+        for (i, (num, level)) in m.runs.iter().enumerate() {
             let name = run_name(prefix, *num);
             // Opening would create a missing file, empty.
             if names.binary_search(&name).is_err() {
                 return Err(Error::Corruption(format!("{name} is missing")));
             }
             let file = vfs.open(&name).map_err(se)?;
-            let run = Arc::new(Run::open(file, *num, cache.clone())?);
+            let mut run = Run::open(file, *num, cache.clone())?;
+            run.blobs = m.refs[i]
+                .iter()
+                .map(|&(b, bytes)| BlobRef {
+                    num: b,
+                    bytes,
+                    file: None,
+                })
+                .collect();
+            attach_blobs(&mut run, &blob_files)?;
+            let run = Arc::new(run);
             match *level as usize {
                 0 => l0.push(run),
                 l => {
@@ -281,6 +347,8 @@ impl Lsm {
                 u64::from_str_radix(num, 16).ok() == Some(live) && live > 0
             } else if let Some(num) = rest.strip_suffix(".run") {
                 u64::from_str_radix(num, 16).is_ok_and(|x| m.runs.iter().any(|(n, _)| *n == x))
+            } else if let Some(num) = rest.strip_suffix(".blob") {
+                u64::from_str_radix(num, 16).is_ok_and(|x| blob_files.contains_key(&x))
             } else {
                 true
             };
@@ -312,6 +380,7 @@ impl Lsm {
             }),
             failed: Default::default(),
             cache,
+            blob_files: Mutex::new(blob_files),
         };
         if live == 0 {
             // A new engine writes its (empty) manifest at once, so its
@@ -485,18 +554,37 @@ impl Lsm {
         let mut ms = self.manifest.lock().expect("manifest lock poisoned");
         self.check_failed()?;
         let preview = install(&self.version());
+        let ordered: Vec<(&Arc<Run>, u8)> = preview
+            .l0
+            .iter()
+            .map(|r| (r, 0))
+            .chain(preview.levels.iter().enumerate().flat_map(|(i, l)| {
+                let level = u8::try_from(i + 1).expect("fewer than 256 levels");
+                l.iter().map(move |r| (r, level))
+            }))
+            .collect();
+        let live = blob_live(&preview);
+        let mut blobs: Vec<(u64, u64)> = {
+            let files = self.blob_files.lock().expect("blob files lock poisoned");
+            live.keys()
+                .map(|n| {
+                    // A run is attached to its blob files before it is
+                    // installed, and they stay registered while referenced.
+                    let f = files.get(n).expect("a referenced blob file is registered");
+                    (*n, f.total)
+                })
+                .collect()
+        };
+        blobs.sort_unstable();
         let m = Manifest {
             durable_tag: preview.durable_tag,
             next_file: ms.next_file,
-            runs: preview
-                .l0
+            runs: ordered.iter().map(|(r, l)| (r.num, *l)).collect(),
+            refs: ordered
                 .iter()
-                .map(|r| (r.num, 0))
-                .chain(preview.levels.iter().enumerate().flat_map(|(i, l)| {
-                    let level = u8::try_from(i + 1).expect("fewer than 256 levels");
-                    l.iter().map(move |r| (r.num, level))
-                }))
+                .map(|(r, _)| r.blobs.iter().map(|b| (b.num, b.bytes)).collect())
                 .collect(),
+            blobs,
         };
         let num = ms.live + 1;
         let name = format!("{}-MANIFEST-{num:016x}", self.prefix);
@@ -522,7 +610,41 @@ impl Lsm {
         }
         ms.live = num;
         self.update(install);
+        // Blob files no run points to any more go, now that the manifest
+        // naming them is gone. Readers of older versions hold them open.
+        let mut files = self.blob_files.lock().expect("blob files lock poisoned");
+        let mut gone = Vec::new();
+        for (n, f) in files.iter_mut() {
+            if live.contains_key(n) {
+                f.pending = false;
+            } else if !f.pending {
+                gone.push(*n);
+            }
+        }
+        for n in gone {
+            files.remove(&n);
+            let _ = self.vfs.remove(&blob_name(&self.prefix, n));
+        }
         Ok(())
+    }
+
+    /// Remove the blob files written for `runs` (still pending: no manifest
+    /// names them), whose output was abandoned.
+    fn abandon_blobs(&self, runs: &[Arc<Run>]) {
+        let mut files = self.blob_files.lock().expect("blob files lock poisoned");
+        for b in runs.iter().flat_map(|r| &r.blobs) {
+            if files.get(&b.num).is_some_and(|f| f.pending) {
+                files.remove(&b.num);
+                let _ = self.vfs.remove(&blob_name(&self.prefix, b.num));
+            }
+        }
+    }
+
+    /// Blob files: how many, their bytes, and the bytes still pointed to.
+    pub fn blob_stats(&self) -> (usize, u64, u64) {
+        let live: u64 = blob_live(&self.version()).values().sum();
+        let files = self.blob_files.lock().expect("blob files lock poisoned");
+        (files.len(), files.values().map(|f| f.total).sum(), live)
     }
 
     fn check_failed(&self) -> Result<()> {
@@ -540,6 +662,8 @@ impl Lsm {
     fn write_runs(
         &self,
         split: u64,
+        blobs: bool,
+        relocate: HashSet<u64>,
         fill: impl FnOnce(&mut Splitter<'_>) -> Result<()>,
     ) -> Result<Vec<Arc<Run>>> {
         let mut s = Splitter {
@@ -548,15 +672,44 @@ impl Lsm {
             open: None,
             done: Vec::new(),
             created: Vec::new(),
+            blobs,
+            blob: None,
+            blob_num: None,
+            relocate,
+            budget: self.file_bytes(),
+            buf: Vec::new(),
         };
-        let r = fill(&mut s).and_then(|()| s.cut());
-        let Splitter { done, created, .. } = s;
+        let r = fill(&mut s).and_then(|()| s.cut()).and_then(|()| {
+            // The values before the runs that point to them.
+            match (s.blob.take(), s.blob_num) {
+                (Some(b), Some(num)) => {
+                    let total = b.finish()?;
+                    let mut files = self.blob_files.lock().expect("blob files lock poisoned");
+                    files.get_mut(&num).expect("registered when created").total = total;
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        });
+        let Splitter {
+            done,
+            created,
+            blob_num,
+            ..
+        } = s;
         match r {
             Ok(()) => Ok(done),
             Err(e) => {
                 // Every file created, finished or not.
                 for num in created {
                     let _ = self.vfs.remove(&run_name(&self.prefix, num));
+                }
+                if let Some(num) = blob_num {
+                    self.blob_files
+                        .lock()
+                        .expect("blob files lock poisoned")
+                        .remove(&num);
+                    let _ = self.vfs.remove(&blob_name(&self.prefix, num));
                 }
                 Err(e)
             }
@@ -573,6 +726,7 @@ impl Lsm {
             for r in new {
                 let _ = self.vfs.remove(&run_name(&self.prefix, r.num));
             }
+            self.abandon_blobs(new);
         })
     }
 
@@ -624,7 +778,9 @@ impl Lsm {
         // A newer run cannot exist below an older one, and nothing older is
         // left in memory: no tombstone can be dropped here. One run, however
         // large: level 0 runs overlap anyway.
-        let new = self.write_runs(u64::MAX, |s| mem.for_each_latest(|k, v| s.add(k, v)))?;
+        let new = self.write_runs(u64::MAX, true, HashSet::new(), |s| {
+            mem.for_each_latest(|k, v| s.add(k, v))
+        })?;
         // Install in order: once no older memtable is frozen. Reads see
         // frozen memtables before level 0, and the durable tag only grows.
         {
@@ -652,6 +808,7 @@ impl Lsm {
                     for r in &new {
                         let _ = self.vfs.remove(&run_name(&self.prefix, r.num));
                     }
+                    self.abandon_blobs(&new);
                     return Ok(false);
                 }
                 st = self.flushed.wait(st).expect("flush lock poisoned");
@@ -728,6 +885,60 @@ impl Lsm {
                 trivial,
                 _shared: shared,
             }));
+        }
+        // Nothing due: rewrite, in its own level, a run that points into a
+        // blob file at least half garbage, so that values in runs no
+        // compaction reaches are collected too. The rewrite copies them
+        // out (within its budget) and the file goes once nothing points
+        // to it.
+        let live = blob_live(&v);
+        let garbage: HashSet<u64> = {
+            let files = self.blob_files.lock().expect("blob files lock poisoned");
+            files
+                .iter()
+                .filter(|(n, f)| {
+                    !f.pending && f.total > 0 && live.get(*n).copied().unwrap_or(0) * 2 <= f.total
+                })
+                .map(|(n, _)| *n)
+                .collect()
+        };
+        if garbage.is_empty() {
+            return Ok(None);
+        }
+        for (i, level) in v.levels.iter().enumerate() {
+            let out = i + 1;
+            for run in level {
+                if !run.blobs.iter().any(|b| garbage.contains(&b.num))
+                    || claims.runs.contains(&run.num)
+                {
+                    continue;
+                }
+                let (lo, hi) = (run.first_key().to_vec(), run.last_key().to_vec());
+                if claims.jobs.iter().any(|(_, l, a, b)| {
+                    *l == out && a.as_slice() <= hi.as_slice() && lo.as_slice() <= b.as_slice()
+                }) {
+                    continue;
+                }
+                let deeper = v
+                    .levels
+                    .iter()
+                    .skip(out)
+                    .any(|l| l.iter().any(|r| r.overlaps(&lo, &hi)));
+                let id = claims.next_job;
+                claims.next_job += 1;
+                claims.runs.push(run.num);
+                claims.jobs.push((id, out, lo, hi));
+                return Ok(Some(Compaction {
+                    lsm: self,
+                    id,
+                    from: out,
+                    out,
+                    inputs: vec![run.clone()],
+                    bottom: !deeper,
+                    trivial: false,
+                    _shared: shared,
+                }));
+            }
         }
         Ok(None)
     }
@@ -1023,6 +1234,18 @@ pub struct Splitter<'a> {
     done: Vec<Arc<Run>>,
     /// The number of every file created, to remove them all on failure.
     created: Vec<u64>,
+    /// Whether large values go to a blob file (flushes), the file being
+    /// written, and its number.
+    blobs: bool,
+    blob: Option<BlobWriter>,
+    blob_num: Option<u64>,
+    /// Blob files mostly garbage: values pointed into them are copied to
+    /// this output's own blob file (compactions).
+    relocate: HashSet<u64>,
+    /// Bytes of values this output may still relocate: one output file's
+    /// worth, which bounds the work of one compaction (R-LAT-3).
+    budget: u64,
+    buf: Vec<u8>,
 }
 
 /// Runs being written to replace the whole state ([`Lsm::run_sink`]).
@@ -1058,6 +1281,77 @@ impl Drop for RunSink {
 
 impl Splitter<'_> {
     fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        match value {
+            Some(v) if self.blobs && v.len() >= MIN_BLOB => {
+                let p = self.blob_out(v)?;
+                self.add_raw(key, Raw::Blob(&p))
+            }
+            Some(v) => self.add_raw(key, Raw::Put(v)),
+            None => self.add_raw(key, Raw::Delete),
+        }
+    }
+
+    /// Append `v` to this output's blob file, created on first use.
+    fn blob_out(&mut self, v: &[u8]) -> Result<[u8; run::BLOB_POINTER]> {
+        if self.blob.is_none() {
+            let num = self.lsm.new_file();
+            self.blob_num = Some(num);
+            let file = self
+                .lsm
+                .vfs
+                .open(&blob_name(&self.lsm.prefix, num))
+                .map_err(se)?;
+            self.lsm
+                .blob_files
+                .lock()
+                .expect("blob files lock poisoned")
+                .insert(
+                    num,
+                    BlobFile {
+                        file: file.clone(),
+                        total: 0,
+                        pending: true,
+                    },
+                );
+            self.blob = Some(BlobWriter::new(file, num)?);
+        }
+        self.blob.as_mut().expect("a blob file is open").add(v)
+    }
+
+    /// Add an entry as stored, copying a pointed-to value into this
+    /// output's blob file if its file is to be collected.
+    fn add_moved(&mut self, key: &[u8], raw: Raw<'_>) -> Result<()> {
+        if let Raw::Blob(p) = raw
+            && self.relocate.contains(&blob_target(p).0)
+            && self.budget > 0
+        {
+            // At least one value per compaction, however small the
+            // budget, so that rewrites for garbage always make progress.
+            self.budget = self.budget.saturating_sub(blob_target(p).1);
+            let file = {
+                let files = self
+                    .lsm
+                    .blob_files
+                    .lock()
+                    .expect("blob files lock poisoned");
+                // The compaction's inputs point into it, and they are still
+                // installed, so it is registered.
+                files
+                    .get(&blob_target(p).0)
+                    .expect("an input's blob file is registered")
+                    .file
+                    .clone()
+            };
+            let mut v = std::mem::take(&mut self.buf);
+            read_blob(&file, p, &mut v)?;
+            let np = self.blob_out(&v)?;
+            self.buf = v;
+            return self.add_raw(key, Raw::Blob(&np));
+        }
+        self.add_raw(key, raw)
+    }
+
+    fn add_raw(&mut self, key: &[u8], raw: Raw<'_>) -> Result<()> {
         if self.open.is_none() {
             let num = self.lsm.new_file();
             self.created.push(num);
@@ -1069,7 +1363,7 @@ impl Splitter<'_> {
             self.open = Some(RunWriter::new(file, num)?);
         }
         let w = self.open.as_mut().expect("a run is open");
-        w.add(key, value)?;
+        w.add_raw(key, raw)?;
         if w.bytes() >= self.split {
             self.cut()?;
         }
@@ -1079,7 +1373,16 @@ impl Splitter<'_> {
     /// Finish the open run, if any.
     fn cut(&mut self) -> Result<()> {
         if let Some(w) = self.open.take() {
-            self.done.push(Arc::new(w.finish(self.lsm.cache.clone())?));
+            let mut run = w.finish(self.lsm.cache.clone())?;
+            attach_blobs(
+                &mut run,
+                &self
+                    .lsm
+                    .blob_files
+                    .lock()
+                    .expect("blob files lock poisoned"),
+            )?;
+            self.done.push(Arc::new(run));
         }
         Ok(())
     }
@@ -1117,12 +1420,27 @@ impl Compaction<'_> {
                 .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false, false))
                 .collect();
             let mut merge = Merge::new(cursors, false)?;
-            lsm.write_runs(lsm.file_bytes(), |s| {
-                while let Some(r) = merge.next_with(|k, v| {
-                    if bottom && v.is_none() {
+            // Collect blob files at least half garbage: copy the values the
+            // inputs still point to into this output's own blob file.
+            let relocate: HashSet<u64> = {
+                let live = blob_live(&lsm.version());
+                let files = lsm.blob_files.lock().expect("blob files lock poisoned");
+                self.inputs
+                    .iter()
+                    .flat_map(|r| r.blobs.iter().map(|b| b.num))
+                    .filter(|n| {
+                        files.get(n).is_some_and(|f| {
+                            !f.pending && live.get(n).copied().unwrap_or(0) * 2 <= f.total
+                        })
+                    })
+                    .collect()
+            };
+            lsm.write_runs(lsm.file_bytes(), false, relocate, |s| {
+                while let Some(r) = merge.next_raw(|k, v| {
+                    if bottom && v == Raw::Delete {
                         Ok(())
                     } else {
-                        s.add(k, v)
+                        s.add_moved(k, v)
                     }
                 })? {
                     r?;
@@ -1450,6 +1768,15 @@ impl<'a> MemCursor<'a> {
 trait Cursor {
     fn key(&self) -> Option<&[u8]>;
     fn value(&self) -> Option<&[u8]>;
+    /// Prepare `value` for the current entry (read a blob value).
+    fn resolve(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// The entry as stored; only runs hold blob pointers.
+    fn raw(&self) -> Option<Raw<'_>> {
+        self.key()?;
+        Some(self.value().map_or(Raw::Delete, Raw::Put))
+    }
     fn advance(&mut self) -> Result<()>;
 }
 
@@ -1459,6 +1786,12 @@ impl Cursor for RunCursor<'_> {
     }
     fn value(&self) -> Option<&[u8]> {
         RunCursor::value(self)
+    }
+    fn raw(&self) -> Option<Raw<'_>> {
+        RunCursor::raw(self)
+    }
+    fn resolve(&mut self) -> Result<()> {
+        RunCursor::resolve(self)
     }
     fn advance(&mut self) -> Result<()> {
         RunCursor::advance(self)
@@ -1563,6 +1896,13 @@ impl Cursor for Source<'_> {
             Source::Level(l) => l.cur.as_ref()?.value(),
         }
     }
+    fn resolve(&mut self) -> Result<()> {
+        match self {
+            Source::Mem(_) => Ok(()),
+            Source::Run(r) => r.resolve(),
+            Source::Level(l) => l.cur.as_mut().map_or(Ok(()), RunCursor::resolve),
+        }
+    }
     fn advance(&mut self) -> Result<()> {
         match self {
             Source::Mem(m) => {
@@ -1599,6 +1939,17 @@ impl<C: Cursor> Merge<C> {
     /// Visit the next entry with `f(key, value or None for a tombstone)`.
     /// Returns `None` once all sources are exhausted.
     fn next_with<R>(&mut self, f: impl FnOnce(&[u8], Option<&[u8]>) -> R) -> Result<Option<R>> {
+        self.next_entry(true, |c| f(c.key().expect("positioned"), c.value()))
+    }
+
+    /// As `next_with`, with the entry as stored: blob pointers unread.
+    fn next_raw<R>(&mut self, f: impl FnOnce(&[u8], Raw<'_>) -> R) -> Result<Option<R>> {
+        self.next_entry(false, |c| {
+            f(c.key().expect("positioned"), c.raw().expect("positioned"))
+        })
+    }
+
+    fn next_entry<R>(&mut self, resolve: bool, f: impl FnOnce(&C) -> R) -> Result<Option<R>> {
         let mut best: Option<usize> = None;
         for i in 0..self.sources.len() {
             let Some(k) = self.sources[i].key() else {
@@ -1618,9 +1969,12 @@ impl<C: Cursor> Merge<C> {
         let Some(b) = best else {
             return Ok(None);
         };
+        if resolve {
+            self.sources[b].resolve()?;
+        }
         let winner = &self.sources[b];
         let key = winner.key().expect("best is positioned");
-        let out = f(key, winner.value());
+        let out = f(winner);
         self.last.clear();
         self.last.extend_from_slice(key);
         // Advance every source positioned at the same key.
@@ -1641,12 +1995,17 @@ struct Manifest {
     /// Each run with its level: level 0 newest first, then each level in
     /// key order.
     runs: Vec<(u64, u8)>,
+    /// For each run, the blob files it points into, with their bytes.
+    refs: Vec<Vec<(u64, u64)>>,
+    /// The live blob files, with the bytes written to each.
+    blobs: Vec<(u64, u64)>,
 }
 
 const MANIFEST_MAGIC: u64 = 0x7a65_7461_4d41_4e31; // "zetaMAN1"
 /// Format 2 records each run's level (E-0057). Format 1, from before
-/// levels, listed runs newest first; they read as level 0.
-const MANIFEST_FORMAT: u32 = 2;
+/// levels, listed runs newest first; they read as level 0. Format 3 adds
+/// each run's blob references and the list of blob files.
+const MANIFEST_FORMAT: u32 = 3;
 
 impl Manifest {
     fn write(&self, vfs: &dyn Vfs, name: &str) -> Result<()> {
@@ -1656,9 +2015,20 @@ impl Manifest {
         b.extend_from_slice(&self.durable_tag.to_le_bytes());
         b.extend_from_slice(&self.next_file.to_le_bytes());
         b.extend_from_slice(&(self.runs.len() as u32).to_le_bytes());
-        for (r, level) in &self.runs {
+        for (i, (r, level)) in self.runs.iter().enumerate() {
             b.extend_from_slice(&r.to_le_bytes());
             b.push(*level);
+            let refs = &self.refs[i];
+            b.extend_from_slice(&(refs.len() as u32).to_le_bytes());
+            for (n, bytes) in refs {
+                b.extend_from_slice(&n.to_le_bytes());
+                b.extend_from_slice(&bytes.to_le_bytes());
+            }
+        }
+        b.extend_from_slice(&(self.blobs.len() as u32).to_le_bytes());
+        for (n, total) in &self.blobs {
+            b.extend_from_slice(&n.to_le_bytes());
+            b.extend_from_slice(&total.to_le_bytes());
         }
         let crc = crc32c(&b);
         b.extend_from_slice(&crc.to_le_bytes());
@@ -1689,19 +2059,63 @@ impl Manifest {
             return Err(Error::Corruption(format!("{name}: not a manifest")));
         }
         let n = u32_at(28) as usize;
-        let each = if format == 1 { 8 } else { 9 };
-        if body.len() != 32 + each * n {
-            return Err(Error::Corruption(format!("{name}: bad length")));
+        let bad = || Error::Corruption(format!("{name}: bad length"));
+        if format < 3 {
+            let each = if format == 1 { 8 } else { 9 };
+            if body.len() != 32 + each * n {
+                return Err(bad());
+            }
+            return Ok(Some(Manifest {
+                durable_tag: u64_at(12),
+                next_file: u64_at(20),
+                runs: (0..n)
+                    .map(|i| {
+                        let at = 32 + each * i;
+                        (u64_at(at), if format == 1 { 0 } else { body[at + 8] })
+                    })
+                    .collect(),
+                refs: vec![Vec::new(); n],
+                blobs: Vec::new(),
+            }));
+        }
+        let mut at: usize = 32;
+        let mut take = |len: usize| -> Result<usize> {
+            let start = at;
+            at = at
+                .checked_add(len)
+                .filter(|e| *e <= body.len())
+                .ok_or_else(bad)?;
+            Ok(start)
+        };
+        let mut runs = Vec::with_capacity(n.min(1 << 16));
+        let mut refs = Vec::with_capacity(n.min(1 << 16));
+        for _ in 0..n {
+            let p = take(13)?;
+            runs.push((u64_at(p), body[p + 8]));
+            let k = u32_at(p + 9) as usize;
+            let mut r = Vec::with_capacity(k.min(1 << 16));
+            for _ in 0..k {
+                let q = take(16)?;
+                r.push((u64_at(q), u64_at(q + 8)));
+            }
+            refs.push(r);
+        }
+        let p = take(4)?;
+        let k = u32_at(p) as usize;
+        let mut blobs = Vec::with_capacity(k.min(1 << 16));
+        for _ in 0..k {
+            let q = take(16)?;
+            blobs.push((u64_at(q), u64_at(q + 8)));
+        }
+        if at != body.len() {
+            return Err(bad());
         }
         Ok(Some(Manifest {
             durable_tag: u64_at(12),
             next_file: u64_at(20),
-            runs: (0..n)
-                .map(|i| {
-                    let at = 32 + each * i;
-                    (u64_at(at), if format == 1 { 0 } else { body[at + 8] })
-                })
-                .collect(),
+            runs,
+            refs,
+            blobs,
         }))
     }
 }
