@@ -480,6 +480,11 @@ keeps the guarantee of R-CONS-1.
     (R-LAT-2).
 - **R-WIRE-3** There is a small HTTP endpoint for admin, health and metrics.
   It is never on the data path.
+  - [PROPOSED] It listens on its own port: the client port plus 1000
+    (8400 by default), or where `--admin` says (`off`: none). It answers `GET
+    /healthz` (liveness), `/readyz` (readiness, R-K8S-5), `/metrics`
+    (Prometheus's text format, R-OBS-1) and `/status` (plain text,
+    R-OBS-3). A node that cannot open it still serves data.
 - **R-WIRE-4** [OPEN] Which client languages, and in what order. Rust first;
   then likely TypeScript, Go, Java and Python.
 
@@ -884,6 +889,28 @@ The system tolerates, with no data loss:
 - **R-K8S-5** Readiness means "caught up and able to serve". Liveness MUST NOT
   restart a node because it is slow, which would turn a latency problem into an
   availability problem.
+  - [PROPOSED] Ready: the node knows every range's leader, and since it
+    started it has at least once applied every range up to its leader's
+    commit index, as the leader's appends (or a snapshot's index) carry
+    it, after hearing from
+    that leader for at least the longest election timeout. It then stays
+    caught up: falling behind under load does not make it unready, which
+    would only move its load onto the others. Alive: the admin endpoint
+    answers; it never looks at replication or latency. A node replaying
+    its log has no endpoint yet, so the chart's startup probe allows it
+    an hour before liveness applies.
+- **R-K8S-6** [PROPOSED] **Members from the StatefulSet** (E-0108). Until
+  membership changes exist, a cluster's voters are fixed when it is
+  created. Pod `<set>-<n>` is node `n + 1`, and the voters are pods
+  `<set>-0` to `<set>-<size - 1>`, reached at
+  `<pod>.<headless service>:<port>`. Every member derives the same voters
+  from the StatefulSet's name and size alone, so neither a restart nor a
+  partial view of DNS can form a second cluster (R-K8S-2): each range
+  needs a majority of those voters to elect a leader. A pod beyond the
+  size is refused, and the chart refuses to
+  change the size or the range count of a cluster that exists. Pods start in parallel, and the
+  headless Service publishes them before they are ready, since no member
+  can be ready before a majority runs.
 
 ---
 

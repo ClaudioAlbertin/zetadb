@@ -57,7 +57,7 @@ read modes do not exist yet (see ROADMAP).
 | `zeta-core` | Tuple encoding, data model, engine (`Db`), the log-structured storage engine (`lsm/`), reference model, `Vfs` and simulated disk, CRC32C, deterministic PRNG. **No async runtime, no direct I/O** except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
-| `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator |
+| `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the request metrics it renders (`metrics.rs`: per-thread shards of atomic counters). The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator |
 | `zeta-client` | Rust client: multiplexed requests over one connection to the leader; redirects and retries (R-API-5). | zeta-core, zeta-proto, tokio |
 | `zeta-bench` | Closed-loop load generator for W1–W5 against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
 
@@ -573,6 +573,13 @@ Tiers (SPEC §10.1): `scripts/test-quick.sh` (~30 s today),
 - One node: `cargo run -p zeta-server --release -- --listen 127.0.0.1:7400 --data zeta-data`
 - A cluster: add `--id N --peers 1=host1:7400,2=host2:7400,3=host3:7400` to
   each node.
+- Kubernetes: the image is `deploy/Dockerfile` (`docker build -f
+  deploy/Dockerfile -t zeta:dev .`), the chart `deploy/helm/zeta`: one
+  StatefulSet in parallel pod management, a headless Service that
+  publishes pods before they are ready (peers), a client Service, and a
+  PodDisruptionBudget of one. Each pod derives its id and peers from
+  its name and the cluster size (`--peer-service`, `--cluster-size`;
+  R-K8S-6, E-0108); probes use the admin endpoint on port 8400.
 - raft-rs's build needs `scripts/protoc-compat` (set in `.cargo/config.toml`,
   E-0035).
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in Docker).

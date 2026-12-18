@@ -28,8 +28,10 @@
 //!   for it with `FLAG_NO_FORWARD` (smart clients do), answers `NotLeader`
 //!   with the leader's address, and the client retries there.
 
+mod admin;
 mod forward;
 mod logwriter;
+mod metrics;
 pub mod vfs;
 
 use std::collections::{BTreeMap, HashMap};
@@ -181,6 +183,9 @@ pub struct Config {
     /// Replica threads: 0 (the default) for one per core, up to one per
     /// range (R-PERF-4). Not a setting operators see; tests fix it.
     pub replica_threads: u32,
+    /// Where the admin endpoint listens (R-WIRE-3): health, readiness,
+    /// metrics and status. `None`: no endpoint.
+    pub admin: Option<SocketAddr>,
 }
 
 impl Default for Config {
@@ -201,8 +206,44 @@ impl Default for Config {
             tuning: Tuning::default(),
             ranges: 1,
             replica_threads: 0,
+            admin: None,
         }
     }
+}
+
+/// A StatefulSet member's id and its peers (R-K8S-2): pod `<set>-<n>` is
+/// node `n + 1`, and the cluster is pods `<set>-0` to `<set>-<size - 1>`,
+/// each at `<pod>.<service>:<port>` through the headless Service's DNS.
+/// Every member derives the same voters from the StatefulSet's name and
+/// size alone, so no partial view of the cluster can form a second one.
+pub fn stateful_set_peers(
+    pod: &str,
+    service: &str,
+    size: u32,
+    port: u16,
+) -> Result<(u64, BTreeMap<u64, String>), String> {
+    let (set, ordinal) = pod
+        .rsplit_once('-')
+        .ok_or_else(|| format!("pod name {pod:?} does not end in -<ordinal>"))?;
+    let ordinal: u32 = ordinal
+        .parse()
+        .map_err(|_| format!("pod name {pod:?} does not end in -<ordinal>"))?;
+    if set.is_empty() || service.is_empty() {
+        return Err("a StatefulSet member needs its set's name and its Service".into());
+    }
+    if size == 0 {
+        return Err("the cluster size must be at least 1".into());
+    }
+    if ordinal >= size {
+        return Err(format!(
+            "pod {pod} is beyond the cluster's {size} members: a cluster cannot grow \
+             after it was created until membership changes exist"
+        ));
+    }
+    let peers = (0..size)
+        .map(|i| (u64::from(i) + 1, format!("{set}-{i}.{service}:{port}")))
+        .collect();
+    Ok((u64::from(ordinal) + 1, peers))
 }
 
 /// Input for the replica thread. Everything but the node-wide ones names
@@ -331,18 +372,38 @@ struct Ctx {
     quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
     /// Connections to peers for requests this node forwards.
     forwarder: forward::Forwarder,
+    /// Request metrics for the admin endpoint (R-OBS-1).
+    metrics: metrics::Metrics,
+    /// Each range's replication state, as its replica thread last
+    /// published it (R-OBS-3).
+    status: Arc<Vec<metrics::RangeStatus>>,
+    /// Set once the node has caught up since it started (R-K8S-5).
+    caught_up: AtomicBool,
+    /// When the server started.
+    started: Instant,
     cfg: Config,
 }
 
 /// A running server.
 pub struct Server {
     pub addr: SocketAddr,
+    /// The admin endpoint's address (R-WIRE-3), if it has one.
+    pub admin_addr: Option<SocketAddr>,
+    admin: Option<tokio::task::JoinHandle<()>>,
     accept: tokio::task::JoinHandle<()>,
     input: Router,
     /// The log writer's way to wake the replica threads; it lives as long
     /// as the server.
     _wake: Arc<Vec<smpsc::SyncSender<Input>>>,
     leaders: Arc<Vec<AtomicU64>>,
+}
+
+impl Ctx {
+    /// Nanoseconds since `epoch`, the clock of the read gates and the
+    /// admin endpoint.
+    fn started_ns(&self) -> u64 {
+        Instant::now().duration_since(self.epoch).as_nanos() as u64
+    }
 }
 
 fn unavailable(e: impl std::fmt::Display) -> Error {
@@ -472,6 +533,12 @@ impl Server {
             Arc::new(ranges.iter().map(|_| AtomicU64::new(0)).collect());
         let quorum_debt: Arc<Vec<_>> =
             Arc::new((0..threads).map(|_| std::sync::Mutex::new(None)).collect());
+        let status: Arc<Vec<metrics::RangeStatus>> = Arc::new(
+            ranges
+                .iter()
+                .map(|_| metrics::RangeStatus::default())
+                .collect(),
+        );
         for (i, ((store, rx), wake_queued)) in store
             .split(threads)
             .into_iter()
@@ -481,6 +548,7 @@ impl Server {
         {
             let driver = Driver {
                 leaders: leaders.clone(),
+                status: status.clone(),
                 quorum_debt: quorum_debt.clone(),
                 wake_queued,
                 admission: admission.clone(),
@@ -529,8 +597,27 @@ impl Server {
             leaders: leaders.clone(),
             quorum_debt,
             forwarder: forward::Forwarder::default(),
+            metrics: metrics::Metrics::default(),
+            status,
+            caught_up: AtomicBool::new(false),
+            started: Instant::now(),
             cfg,
         });
+        // The admin endpoint is not on the data path: a node that cannot
+        // open it still serves, and says so (its readiness probe fails).
+        let admin = match ctx.cfg.admin {
+            Some(a) => match TcpListener::bind(a)
+                .await
+                .and_then(|l| Ok((l.local_addr()?, l)))
+            {
+                Ok((admin_addr, l)) => Some((admin::spawn(l, ctx.clone()), admin_addr)),
+                Err(e) => {
+                    eprintln!("no admin endpoint: cannot listen on {a}: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
         let accept = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -544,8 +631,11 @@ impl Server {
                 }
             }
         });
+        let (admin, admin_addr) = admin.unzip();
         Ok(Server {
             addr,
+            admin_addr,
+            admin,
             accept,
             input,
             leaders,
@@ -584,11 +674,17 @@ impl Server {
             .await;
         }
         self.accept.abort();
+        if let Some(a) = &self.admin {
+            a.abort();
+        }
     }
 
     /// Stop abruptly, as in a crash: no hand-off.
     pub fn kill(self) {
         self.accept.abort();
+        if let Some(a) = &self.admin {
+            a.abort();
+        }
         let _ = self.input.send(Input::Kill);
     }
 }
@@ -596,6 +692,8 @@ impl Server {
 /// Owns the node's ranges; runs on its own thread.
 struct Driver {
     leaders: Arc<Vec<AtomicU64>>,
+    /// Each range's replication state, published for the admin endpoint.
+    status: Arc<Vec<metrics::RangeStatus>>,
     quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
     /// This thread's number, its slot in `quorum_debt`.
     thread: usize,
@@ -759,6 +857,25 @@ impl Driver {
         }
         match i {
             Input::Raft(range, m) => {
+                use zeta_replica::raft::prelude::MessageType;
+                // Appends carry the leader's commit index (heartbeats the
+                // part of it this node holds): readiness waits until this
+                // node has applied it (R-K8S-5).
+                // A snapshot's index is committed too.
+                let t = m.get_msg_type();
+                let commit = match t {
+                    MessageType::MsgAppend | MessageType::MsgHeartbeat => Some(m.commit),
+                    MessageType::MsgSnapshot => Some(m.get_snapshot().get_metadata().index),
+                    _ => None,
+                };
+                if let Some(commit) = commit {
+                    let s = &self.status[range as usize];
+                    s.leader_commit.fetch_max(commit, Ordering::Relaxed);
+                    if s.contact_since.load(Ordering::Relaxed) == 0 {
+                        let now = Instant::now().duration_since(self.epoch).as_nanos() as u64;
+                        s.contact_since.store(now.max(1), Ordering::Relaxed);
+                    }
+                }
                 if let Some(mut x) = self.store.replica_mut(range) {
                     x.step(m);
                 }
@@ -900,6 +1017,7 @@ impl Driver {
             addrs,
             waiting,
             leaders,
+            status,
             quorum_debt,
             thread,
             maintains,
@@ -934,7 +1052,15 @@ impl Driver {
                 eprintln!("fatal storage error: {e}");
                 std::process::abort();
             }
-            leaders[range as usize].store(x.leader_id(), Ordering::Relaxed);
+            // The status first, then the leader with Release: a reader
+            // that sees the leader sees a status at least this new.
+            let s = &status[range as usize];
+            s.term.store(x.term(), Ordering::Relaxed);
+            s.commit.store(x.committed(), Ordering::Relaxed);
+            s.applied.store(x.applied(), Ordering::Relaxed);
+            s.last_index.store(x.last_index(), Ordering::Relaxed);
+            s.lease.store(x.lease_ticks_left(), Ordering::Relaxed);
+            leaders[range as usize].store(x.leader_id(), Ordering::Release);
             x.publish_read_gate(zeta_replica::lease_until(
                 x.lease_ticks_left(),
                 next_tick.saturating_duration_since(*epoch).as_nanos() as u64,
@@ -1252,12 +1378,19 @@ async fn handle_conn(stream: TcpStream, ctx: Arc<Ctx>) {
         let ctx = ctx.clone();
         let resp_tx = resp_tx.clone();
         tokio::spawn(async move {
-            let resp = match execute(&ctx, Bytes::from(body), h.flags).await {
+            let start = Instant::now();
+            let mut op = metrics::INVALID;
+            let resp = match execute(&ctx, Bytes::from(body), h.flags, &mut op).await {
                 Ok(r) => r,
                 Err(e) => pb::Response {
                     result: Some(pb::response::Result::Error(wire::error_to_pb(&e))),
                 },
             };
+            let code = match &resp.result {
+                Some(pb::response::Result::Error(e)) => Some(e.code),
+                _ => None,
+            };
+            ctx.metrics.record(op, start.elapsed(), code);
             let _ = resp_tx.send((h.request_id, resp)).await;
             drop(permit);
         });
@@ -1390,11 +1523,19 @@ async fn read_permit(ctx: &Ctx, range: u32, deadline: Instant) -> Result<(), Err
     }
 }
 
-async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Error> {
+/// Execute one request; `op` is set to its operation's index in
+/// [`metrics::OPS`] once it is decoded.
+async fn execute(
+    ctx: &Ctx,
+    body: Bytes,
+    flags: u16,
+    op_kind: &mut usize,
+) -> Result<pb::Response, Error> {
     use pb::request::Op;
     use pb::response::Result as R;
     let req = pb::Request::decode(body)
         .map_err(|e| Error::InvalidArgument(format!("undecodable request: {e}")))?;
+    *op_kind = metrics::op_index(req.op.as_ref());
     let timeout = if req.timeout_ms == 0 {
         ctx.cfg.default_timeout
     } else {
@@ -1599,6 +1740,29 @@ async fn execute(ctx: &Ctx, body: Bytes, flags: u16) -> Result<pb::Response, Err
 
 #[cfg(test)]
 mod tests {
+    // spec: R-K8S-2
+    #[test]
+    fn stateful_set_members_derive_the_same_voters() {
+        let (id, peers) = super::stateful_set_peers("zeta-2", "zeta-peers", 3, 7400).unwrap();
+        assert_eq!(id, 3);
+        assert_eq!(
+            peers.into_iter().collect::<Vec<_>>(),
+            vec![
+                (1, "zeta-0.zeta-peers:7400".to_string()),
+                (2, "zeta-1.zeta-peers:7400".to_string()),
+                (3, "zeta-2.zeta-peers:7400".to_string()),
+            ]
+        );
+        // A set name with dashes keeps them.
+        let (id, peers) = super::stateful_set_peers("my-db-0", "svc", 1, 1).unwrap();
+        assert_eq!((id, peers[&1].as_str()), (1, "my-db-0.svc:1"));
+        // A pod beyond the size the cluster was created with is refused.
+        assert!(super::stateful_set_peers("zeta-3", "zeta-peers", 3, 7400).is_err());
+        assert!(super::stateful_set_peers("zeta", "zeta-peers", 3, 7400).is_err());
+        assert!(super::stateful_set_peers("zeta-x", "zeta-peers", 3, 7400).is_err());
+        assert!(super::stateful_set_peers("zeta-0", "zeta-peers", 0, 7400).is_err());
+    }
+
     use super::*;
 
     /// Writes waiting in the pacer hold their bytes of the budget but no

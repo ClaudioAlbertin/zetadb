@@ -16,7 +16,7 @@ deterministic simulation, grows with the code from the start.
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
 | 3 | Multiple ranges, timestamps and transactions | — |
 | 4 | Read modes and change data capture | — |
-| 5 | Kubernetes and operations | — |
+| 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
 
 ---
@@ -220,14 +220,19 @@ Still to do:
 ## Stage 5 — Kubernetes and operations
 
 - **Deployment.** The Helm chart, with bootstrap through DNS and zone
-  detection (R-K8S-1..5).
+  detection (R-K8S-1..5). Begun (E-0108): an image, a chart with one
+  StatefulSet whose members derive their peers from their names
+  (R-K8S-6), probes on the admin endpoint, a PodDisruptionBudget and
+  zone spreading. Next: zone detection, a run on a real multi-zone
+  cluster (T-050), and membership changes to grow a cluster (T-051).
 - **Operations.**
   - Rebalancing, and leader balancing by zone and load (leaders already
     spread over nodes by a fixed preference, E-0089).
   - `zeta zone evacuate` (R-HA-5).
   - Graceful drains.
 - **Interfaces.** Metrics, the status endpoint and the gRPC gateway (R-OBS-*,
-  R-WIRE-3, R-WIRE-5).
+  R-WIRE-3, R-WIRE-5). Begun (E-0108): the admin endpoint serves
+  health, readiness, Prometheus metrics and a status page.
 - **Benchmarks.** The real R-PERF-1 comparison on a 3-zone cluster: against
   Postgres with a synchronous standby.
 

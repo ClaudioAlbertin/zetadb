@@ -1,0 +1,20 @@
+# The zeta-server image. Build from the repository root:
+#   docker build -f deploy/Dockerfile -t zeta:dev .
+ARG RUST_VERSION=1.100.1
+FROM rust:${RUST_VERSION}-bookworm AS build
+RUN apt-get update -qq && apt-get install -y -qq protobuf-compiler >/dev/null
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release -p zeta-server && cp target/release/zeta-server /zeta-server
+
+FROM debian:bookworm-slim
+COPY --from=build /zeta-server /usr/local/bin/zeta-server
+RUN mkdir /data && chown 65532:65532 /data
+# Not root; the chart's fsGroup makes the data volume writable.
+USER 65532:65532
+# Clients and peers; the admin endpoint (health, readiness, metrics).
+EXPOSE 7400 8400
+ENTRYPOINT ["/usr/local/bin/zeta-server"]
+CMD ["--listen", "0.0.0.0:7400", "--data", "/data"]

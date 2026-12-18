@@ -155,6 +155,21 @@ How to use it:
   least three runs.
 ## Next
 
+- T-050 · 2026-12-18 · Kubernetes, after the first slice (E-0108):
+  (1) run the chart on a real multi-zone cluster, with a rolling upgrade
+  and a node drain under load, and measure the blip against R-HA-4;
+  (2) zone detection (R-K8S-3): read `topology.kubernetes.io/zone` of
+  the pod's node (minimal RBAC) or take an environment override, once
+  placement or `zone evacuate` reads it; (3) publish the image from CI;
+  (4) structured logs (R-OBS-2); (5) metrics still missing from R-OBS-1:
+  queue depth per replica thread, background-work budget use, writes
+  paced, CDC lag; (6) a second volume for the log (T-005).
+- T-051 · 2026-12-18 · Membership changes: add and remove voters with a
+  joint configuration (raft-rs's `ConfChangeV2`), so a cluster can grow
+  past the size it was created with, replace a lost node and evacuate a
+  zone (R-HA-5). Until then the chart refuses to change the size
+  (R-K8S-6). Replication logic: needs approval.
+
 - T-003 · 2026-12-17 · Scans at 5 M keys: 2.3-3.9 k ops/s against
   RocksDB's 5.2 k, point reads close. Profile; likely the block cache
   (FIFO, SipHash per lookup) and readahead. Block cache redesign is A6.

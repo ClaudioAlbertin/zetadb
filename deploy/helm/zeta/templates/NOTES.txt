@@ -1,0 +1,8 @@
+Zeta is starting as {{ .Values.replicas }} nodes. Inside the cluster, connect to
+
+  {{ include "zeta.fullname" . }}.{{ .Release.Namespace }}.svc:7400
+
+Each node's status page:
+
+  kubectl -n {{ .Release.Namespace }} port-forward {{ include "zeta.fullname" . }}-0 8400
+  curl localhost:8400/status

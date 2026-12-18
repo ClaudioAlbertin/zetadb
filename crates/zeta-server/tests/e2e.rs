@@ -1602,3 +1602,158 @@ async fn a_session_evicted_in_one_range_leaves_the_others() {
         }
     }
 }
+
+/// GET `path` from an admin endpoint: the status code and the body.
+async fn admin_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: zeta\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).await.unwrap();
+    let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+    let code = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (code, body.to_string())
+}
+
+/// The admin endpoint of a three-node cluster: liveness answers at once,
+/// readiness once a leader is known and the node has caught up, metrics
+/// count requests by operation, and the status page names each range's
+/// leader.
+// spec: R-WIRE-3, R-K8S-5, R-OBS-1, R-OBS-3
+#[tokio::test(flavor = "multi_thread")]
+async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        let cfg = Config {
+            ranges: 2,
+            admin: Some("127.0.0.1:0".parse().unwrap()),
+            ..node_config(id, &peers, &data)
+        };
+        nodes.insert(id, Server::start(cfg).await.unwrap());
+    }
+    let admin = nodes[&1].admin_addr.unwrap();
+    assert_eq!(admin_get(admin, "/healthz").await, (200, "ok\n".into()));
+    wait_for_leader_of(&nodes, 0).await;
+    wait_for_leader_of(&nodes, 1).await;
+    for n in nodes.values() {
+        let mut ready = (0, String::new());
+        for _ in 0..500 {
+            ready = admin_get(n.admin_addr.unwrap(), "/readyz").await;
+            if ready.0 == 200 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ready, (200, "ready\n".into()));
+    }
+
+    let c = Client::connect(nodes[&1].addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 10).await;
+    assert!(c.get("missing", &tuple![1u64]).await.is_err());
+    // The client sends each request to its range's leader, so add up
+    // what the three nodes counted.
+    let mut metrics = Vec::new();
+    for n in nodes.values() {
+        let (code, m) = admin_get(n.admin_addr.unwrap(), "/metrics").await;
+        assert_eq!(code, 200);
+        // 0 for a moment if a range's leadership moves meanwhile.
+        assert!(m.contains("\nzeta_ready "), "{m}");
+        assert!(m.contains("zeta_range_leader{range=\"1\"}"), "{m}");
+        metrics.push(m);
+    }
+    let total = |series: &str| -> u64 {
+        metrics
+            .iter()
+            .flat_map(|m| m.lines())
+            .filter_map(|l| l.strip_prefix(series))
+            .map(|v| v.trim().parse::<u64>().unwrap())
+            .sum()
+    };
+    // At least the ten puts: one sent to a node that just lost its range's
+    // leadership is answered `NOT_LEADER` and sent again.
+    let puts = total("zeta_request_duration_seconds_count{op=\"put\"}");
+    let redirected = total("zeta_request_errors_total{op=\"put\",code=\"not_leader\"}");
+    assert_eq!(puts - redirected, 10, "{metrics:?}");
+    assert_eq!(
+        total("zeta_request_errors_total{op=\"get\",code=\"keyspace_not_found\"}"),
+        1,
+        "{metrics:?}"
+    );
+
+    let (code, status) = admin_get(admin, "/status").await;
+    assert_eq!(code, 200);
+    assert!(status.contains("node 1"), "{status}");
+    assert!(
+        status.lines().any(|l| l.trim_start().starts_with("1 ")),
+        "{status}"
+    );
+    assert_eq!(admin_get(admin, "/nothing").await.0, 404);
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// One series' value in a Prometheus text page.
+fn metric(page: &str, series: &str) -> u64 {
+    page.lines()
+        .find_map(|l| l.strip_prefix(series))
+        .unwrap_or_else(|| panic!("no {series} in {page}"))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// A node that joins behind is not ready until it has applied what its
+/// leader had committed: knowing the leader, and applying what the node
+/// itself knows to be committed, is not enough, since a follower learns
+/// only the commit index of entries it already holds.
+// spec: R-K8S-5
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_behind_is_not_ready_until_it_catches_up() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = BTreeMap::new();
+    for id in 1..=2 {
+        nodes.insert(id, Server::start(cfg(id)).await.unwrap());
+    }
+    let leader = wait_for_leader(&nodes).await;
+    let c = Client::connect(nodes[&leader].addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    for i in 0..20 {
+        write_range(&c, i * 100, (i + 1) * 100).await;
+    }
+    let (_, page) = admin_get(nodes[&leader].admin_addr.unwrap(), "/metrics").await;
+    let committed = metric(&page, "zeta_range_commit_index{range=\"0\"}");
+
+    let late = Server::start(cfg(3)).await.unwrap();
+    let admin = late.admin_addr.unwrap();
+    let mut became_ready = false;
+    for _ in 0..1000 {
+        if admin_get(admin, "/readyz").await.0 == 200 {
+            let (_, page) = admin_get(admin, "/metrics").await;
+            let applied = metric(&page, "zeta_range_applied_index{range=\"0\"}");
+            assert!(applied >= committed, "ready at {applied} of {committed}");
+            became_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(became_ready, "never ready");
+    late.kill();
+    for (_, n) in nodes {
+        n.kill();
+    }
+}

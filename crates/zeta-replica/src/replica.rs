@@ -544,6 +544,16 @@ impl Replica {
         self.applied
     }
 
+    /// The highest log index this replica knows to be committed.
+    pub fn committed(&self) -> u64 {
+        self.node.raft.raft_log.committed
+    }
+
+    /// The index of the last entry in this replica's log.
+    pub fn last_index(&self) -> u64 {
+        self.node.raft.raft_log.last_index()
+    }
+
     /// The gate through which other threads serve strong reads under this
     /// replica's lease.
     pub fn read_gate(&self) -> Arc<ReadGate> {

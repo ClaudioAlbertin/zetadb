@@ -1,0 +1,33 @@
+# Peers find each other through this headless Service's DNS (R-K8S-2). It
+# publishes pods before they are ready: a forming cluster must reach its
+# members before any of them can be ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "zeta.fullname" . }}-peers
+  labels:
+    {{- include "zeta.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "zeta.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: client
+      port: 7400
+---
+# Clients connect here, to any ready node; any node forwards a request to
+# its range's leader (R-WIRE-2).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "zeta.fullname" . }}
+  labels:
+    {{- include "zeta.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "zeta.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: client
+      port: 7400
+      targetPort: client

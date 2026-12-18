@@ -1,0 +1,137 @@
+{{- $name := include "zeta.fullname" . -}}
+{{- /* The voters are derived from the cluster's size, so it cannot change
+       once the cluster exists (R-K8S-2); neither can the range count. */ -}}
+{{- $existing := lookup "apps/v1" "StatefulSet" .Release.Namespace $name -}}
+{{- if $existing -}}
+{{- $was := index ($existing.metadata.annotations | default dict) "zeta.dev/cluster-size" | default "" -}}
+{{- if and $was (ne $was (toString .Values.replicas)) -}}
+{{- fail (printf "the cluster was created with replicas=%s; it cannot change until Zeta supports membership changes" $was) -}}
+{{- end -}}
+{{- $ranges := index ($existing.metadata.annotations | default dict) "zeta.dev/ranges" | default "" -}}
+{{- if and $ranges (ne $ranges (toString .Values.ranges)) -}}
+{{- fail (printf "the cluster was created with ranges=%s; it cannot change" $ranges) -}}
+{{- end -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "zeta.labels" . | nindent 4 }}
+  annotations:
+    zeta.dev/cluster-size: {{ .Values.replicas | quote }}
+    zeta.dev/ranges: {{ .Values.ranges | quote }}
+spec:
+  serviceName: {{ $name }}-peers
+  replicas: {{ .Values.replicas }}
+  # All members start at once: none can be ready before a majority runs.
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "zeta.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "zeta.selectorLabels" . | nindent 8 }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8400"
+        prometheus.io/path: /metrics
+    spec:
+      # A node hands its leaderships to the others before it stops
+      # (R-HA-4), which takes a few election timeouts at most.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: {{ .Values.spread.zones }}
+          labelSelector:
+            matchLabels:
+              {{- include "zeta.selectorLabels" . | nindent 14 }}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: {{ .Values.spread.nodes }}
+          labelSelector:
+            matchLabels:
+              {{- include "zeta.selectorLabels" . | nindent 14 }}
+      containers:
+        - name: zeta
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          args:
+            - --listen
+            - 0.0.0.0:7400
+            - --admin
+            - 0.0.0.0:8400
+            - --data
+            - /data
+            - --ranges
+            - {{ .Values.ranges | quote }}
+            - --peer-service
+            - {{ $name }}-peers
+            - --cluster-size
+            - {{ .Values.replicas | quote }}
+            - --pod-name
+            - $(POD_NAME)
+          ports:
+            - name: client
+              containerPort: 7400
+            - name: admin
+              containerPort: 8400
+          # The endpoint opens once the node has opened its data, which
+          # takes as long as replaying its log: up to an hour before
+          # liveness applies.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 10
+            failureThreshold: 360
+          # Ready: caught up and able to serve (R-K8S-5). A rolling update
+          # waits for it before it restarts the next node.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # Alive: the process answers. It never looks at replication or
+          # latency, so a slow node is not restarted (R-K8S-5).
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.storage.className }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.size }}

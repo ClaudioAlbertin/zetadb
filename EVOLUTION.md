@@ -3623,3 +3623,72 @@ confirms most gate reads on a later step, with refusals sent to the
 replica thread as the server does. Over 16 seeds about 9,000 reads are
 served through the gate and some 60 are refused after the read; seed 29
 and the rest pass at 4 times scale.
+
+## E-0108 · 2026-12-18 · Decision · Kubernetes, first slice: an admin endpoint and members from the StatefulSet
+
+**Context.** Stage 5 begins at the owner's request: Zeta should deploy to
+Kubernetes as one StatefulSet with no configuration beyond its storage
+(R-K8S-1..5). Membership changes do not exist yet: the voters of every
+range are the `--peers` a node is started with.
+
+**Decision.**
+- **Members.** A StatefulSet already names its pods `<set>-0` to
+  `<set>-<size - 1>` and gives each a stable DNS name under a headless
+  Service, so every member derives the same voters from the set's name
+  and size alone (R-K8S-6). There is no discovery protocol to race: a
+  member that sees only part of DNS still knows the whole voter set and
+  needs a majority of it, so no second cluster can form. A pod beyond
+  the size is refused, and the chart refuses to change the size or the
+  range count of a running cluster, because changing a node's voters
+  without a joint configuration could elect two leaders in one term.
+  Pods start in parallel and the headless Service publishes them before
+  they are ready, since no member can be ready before a majority runs.
+- **Readiness** (R-K8S-5): every range's leader is known, and the node
+  has caught up once since it started. It then stays ready under load,
+  because an unready node only moves its traffic onto the others.
+  Liveness answers whenever the process serves HTTP. "Caught up" was
+  first "applied what this node knows to be committed", which the
+  review showed to be wrong: a raft-rs follower only learns commit
+  indexes up to what it holds, so a restarted node far behind looked
+  caught up, and a rolling update would restart the next node while the
+  quorum depended on the lagging one. A follower's strong reads are
+  refused rather than forwarded, so no ReadIndex barrier was at hand.
+  Readiness now compares the applied index with the commit index the
+  leader's appends carry, or a snapshot's index, which is committed too,
+  and waits until the node has heard from its leader for the longest
+  election timeout, within which a leader that finds it behind sends an
+  append or a snapshot. The test of a node that joins behind failed one
+  run in five until snapshots counted: a leader that has compacted its
+  log sends a snapshot, and heartbeats alone carried no commit index
+  beyond what the node held.
+- **The admin endpoint** (R-WIRE-3) answers probes, Prometheus scrapes
+  (R-OBS-1) and a plain-text status page (R-OBS-3) on its own port. It
+  is a small hand-written HTTP/1.1 server that answers one `GET` per
+  connection, bounded in connections, size and time. That is all probes
+  and Prometheus need. When the gRPC gateway (R-WIRE-5) brings hyper in,
+  the endpoint should move onto it, still on its own port, so probes and
+  metrics answer even when the client port is saturated.
+- **Metrics.** A latency histogram per operation and errors by operation
+  and code, recorded with relaxed atomic adds into per-thread shards
+  (no allocation, R-EXEC-2), plus each range's term, commit, applied and
+  last index, the admission queue and the storage debt.
+
+**Configuration knobs** (R-K8S-4): `--admin` (default: the client port
+plus 1000, or `off`), which tests and single-host clusters need to move
+it; and `--peer-service`, `--cluster-size` and `--pod-name`, which only
+the chart sets. An operator's only required setting stays the storage
+class and size. The owner chose this stage and approved its gated
+changes; like every decision here, open to revisiting.
+
+**Found in review:** the size guard lives in the chart, which `helm
+template` (as Argo CD renders) skips, and a reinstall over kept volumes
+bypasses. A node takes its voters from its arguments on every start, so
+a changed size would change voters without a joint configuration. The
+fix is to make the configuration data in the log, as Raft intends.
+
+**Not done.** Zone detection (R-K8S-3): the chart spreads pods over
+zones, but nodes do not yet learn their zone, which nothing reads until
+placement and `zone evacuate` exist. Structured logs (R-OBS-2), metrics
+for queue depths per replica thread, the background-work budget and
+CDC. Changing the cluster's size needs membership changes.
+

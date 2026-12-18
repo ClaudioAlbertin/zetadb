@@ -1,0 +1,31 @@
+# Zeta needs no configuration beyond where its data lives (R-K8S-4).
+
+storage:
+  # The storage class of each node's volume; empty uses the cluster's
+  # default class. Local NVMe gives the best write latency.
+  className: ""
+  size: 10Gi
+
+# Nodes in the cluster: 3 replicates every range three times. Fixed when
+# the cluster is created: changing it later is refused until Zeta supports
+# membership changes.
+replicas: 3
+
+# Ranges the keyspace is split into, fixed when the cluster is created
+# (provisional, until ranges split by themselves).
+ranges: 1
+
+image:
+  repository: zeta
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+resources: {}
+
+# How strictly pods spread over zones and nodes. DoNotSchedule keeps at
+# most one replica per zone (R-HA-1); a single-zone or single-node test
+# cluster needs ScheduleAnyway.
+spread:
+  zones: DoNotSchedule
+  nodes: DoNotSchedule
