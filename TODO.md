@@ -106,10 +106,16 @@ How to use it:
   `ZETA_SEED=29`): a read of key 2 opened on the leader (node 1, term 8,
   lease published to 8260) at 8214 ms and confirmed at 8217 returned
   version 141, the newest acknowledged write (the next, 143, was invoked
-  at 8218), with the counters a Put leaves; yet the checker cannot place
-  it. Confirming at once passes, with either tick rule. Find whether the
-  gate, the model or the checker is wrong before trusting gate reads
-  that the scheduler delays, which the server's request tasks are. From
+  at 8218), with its counters zero; yet the checker cannot place it.
+  Confirming at once passes, with either tick rule. Traced so far: every
+  node's copy of the key went from version 140 (counter 1 at 2) to
+  absent at 7524 ms, by a delete invoked at 5701 and acknowledged then,
+  and the Put of version 141 recreated it with zero counters; the
+  history holds all three. So the stored state is consistent and an
+  order exists (140, delete, 141, read) that the checker should accept:
+  suspect the checker or how the delayed read enters the history, not
+  storage or the gate. Settle it before trusting gate reads that the
+  scheduler delays, which the server's request tasks are. From
   the review of the simulated gate reads, which noted that `held` never
   sees time pass in the simulator as committed.
 - T-048 · 2026-12-18 · Simulate clocks that drift. Every node in the
