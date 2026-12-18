@@ -38,11 +38,35 @@ How to use it:
   pass. Left: have the replica thread queue a reply straight to its
   connection's writer (one wake-up per connection per pass, not one per
   request), once T-038 and T-005 are done.
-- T-038 · 2026-12-18 · Apply costs about 13 us per W7 transfer on the
-  replica thread (E-0093), mostly engine point reads: memtable lookups
-  and run lookups for the two balances and the transfer's not-exists
-  check. Profile with the server's own threads and cut it: cheaper
-  memtable lookups, a not-exists check that stops at the bloom filters.
+- T-038 · 2026-12-18 · Apply is the ceiling with requests in flight: 85%
+  of the replica thread at 16 in flight (E-0095), which is the node's
+  write ceiling. Encoding moved off the thread and reads no longer copy
+  values; what remains, by the replica thread's profile: run lookups 21%
+  (bloom probes and index searches, for the transfer's not-exists check
+  above all), memtable lookups 17% and memcmp under them 16% (a B-tree of
+  `Bytes`, each comparison a call through a pointer), memtable inserts
+  14%, remembered replies 8%, dropping the applied requests 7%. Next: a
+  memtable that compares keys cheaply (prefix in the node, or a skiplist
+  with inline keys), and blocked bloom filters (an on-disk format
+  change). Removing the bloom probes' division and presizing reply
+  encoding gained nothing measurable (about 1%).
+- T-039 · 2026-12-18 · Apply on a thread of its own (TiKV's apply pool):
+  Raft and proposing on one thread, applying and replies on another.
+  With apply at 85% of the replica thread (E-0095) it raises one range's
+  ceiling by at most about 15%; its other gain is latency, as Raft
+  messages and proposals stop waiting behind applies, most on 3 nodes.
+  Needs an injected applier (inline in the simulator), and care with
+  the applied index, checkpoints, snapshot installs and reads that wait
+  for an applied index. Replication logic: needs approval.
+- T-040 · 2026-12-18 · Replica threads per group of ranges, so that
+  independent ranges apply in parallel. Shared resources they would
+  contend on: the memtable (one B-tree behind one lock, taken
+  exclusively by every commit), checkpoints (a freeze records every
+  range's applied index, so it needs a barrier across threads), the
+  engine's commit sequence and write pacing (one debt), the log's append
+  lock (cheap; one fsync serves every range, which helps), and the input
+  queue (one per thread, routed by range). Helps only loads that span
+  ranges: a transaction stays within one range, so W7 cannot spread.
 - T-036 · 2026-12-17 · Benchmark at more than one concurrency, and long
   enough for Postgres to checkpoint (E-0091). At 64 clients both systems
   are latency-bound, so the table compares commit latency, not capacity;
