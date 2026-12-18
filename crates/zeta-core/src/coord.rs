@@ -196,6 +196,20 @@ impl Attempt {
         self.next()
     }
 
+    /// A recover for every part whose step got no answer yet, for a
+    /// caller that dropped its steps in flight and finishes the attempt
+    /// later: a recover settles a part whether or not its prepare landed.
+    pub fn unsure(&mut self, at: u64) -> Vec<(u32, CrossOp)> {
+        let mut out = Vec::new();
+        for i in 0..self.parts.len() {
+            if matches!(self.state[i], State::Asked | State::Unsure) {
+                self.state[i] = State::Unsure;
+                out.push(self.recover_for(self.parts[i].range, at));
+            }
+        }
+        out
+    }
+
     /// The prepare to send `range` again, after [`Next::Retry`].
     pub fn prepare_for(&self, range: u32) -> (u32, CrossOp) {
         self.prepare(self.index(range))
