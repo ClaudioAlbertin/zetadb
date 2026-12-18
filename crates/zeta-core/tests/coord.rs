@@ -1,0 +1,463 @@
+//! Cross-range transactions end to end, without Raft (R-TXN-6): coordinators
+//! and recoveries drive three ranges through a network that reorders,
+//! duplicates and loses messages, coordinators crash, and single-range
+//! writes and reads run alongside. Every range must end as the reference
+//! model says, with a transaction taking effect when it is decided.
+
+mod common;
+
+use common::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use zeta_core::coord::{self, Attempt, Next, Recovery, RecoveryNext};
+use zeta_core::model::Model;
+use zeta_core::rng::SimRng;
+use zeta_core::vfs::SimVfs;
+use zeta_core::*;
+
+const RANGES: u32 = 3;
+
+/// Keyspace `a` in range 0, `b` in 1, and the missing one in 2.
+fn range_of(keyspace: &str) -> u32 {
+    match keyspace {
+        "a" => 0,
+        "b" => 1,
+        _ => 2,
+    }
+}
+
+struct Range {
+    db: Db,
+    model: Model,
+    at: u64,
+}
+
+/// Who a message's reply goes to.
+#[derive(Clone, Copy, Debug)]
+enum To {
+    Attempt(usize),
+    Recovery(usize),
+    Nobody,
+}
+
+struct Msg {
+    range: u32,
+    op: CrossOp,
+    to: To,
+}
+
+struct Txn2 {
+    parts: Vec<coord::Part>,
+    age: u64,
+    tries: u32,
+}
+
+/// An attempt's transaction, the version base each range reserved when it
+/// prepared, and the decision.
+type Known = (usize, BTreeMap<u32, u64>, Option<bool>);
+
+struct World {
+    rng: SimRng,
+    ranges: Vec<Range>,
+    net: Vec<Msg>,
+    replies: Vec<(To, u32, Result<CrossOutcome>)>,
+    attempts: Vec<Option<(Attempt, usize)>>,
+    recoveries: Vec<Option<Recovery>>,
+    txns: Vec<Txn2>,
+    /// Per attempt id: its transaction, the version base each range
+    /// reserved, and the decision.
+    ids: BTreeMap<u128, Known>,
+    next_id: u128,
+    clock: u64,
+    stats: BTreeMap<&'static str, u64>,
+}
+
+impl World {
+    fn stat(&mut self, k: &'static str) {
+        *self.stats.entry(k).or_default() += 1;
+    }
+
+    /// Apply `op` at `range`, keeping the model in step.
+    fn apply(&mut self, range: u32, op: &CrossOp) -> Result<CrossOutcome> {
+        let r = &mut self.ranges[range as usize];
+        r.at += 1;
+        let base = r.model.last_version();
+        let locks = r.db.lock_count();
+        let out =
+            r.db.apply_batch_from_at(&[BatchOp::Cross(op.clone())], &[], Some(r.at))
+                .unwrap();
+        let Some(BatchResult::Cross(out)) = out.into_iter().next() else {
+            panic!("a cross-range op's result")
+        };
+        if let (CrossOp::Prepare { id, part, .. }, Ok(CrossOutcome::Prepared { outcomes, .. })) =
+            (op, &out)
+        {
+            let entry = self.ids.get_mut(id).expect("known attempt");
+            if let std::collections::btree_map::Entry::Vacant(slot) = entry.1.entry(range) {
+                // Newly prepared: it locked what it touched (perhaps
+                // nothing) and reserved its versions.
+                assert!(r.db.lock_count() >= locks);
+                let mut m = r.model.clone();
+                let want = m.apply_txn(part);
+                assert!(
+                    same_txn(&Ok(TxnOutcome::Committed(outcomes.clone())), &want),
+                    "prepare at {range} saw what the model does: {want:?}"
+                );
+                r.model.reserve_versions(m.last_version() - base);
+                slot.insert(base);
+            }
+        }
+        out
+    }
+
+    /// Record decision `commit` for attempt `id`: the moment it takes
+    /// effect in the model.
+    fn decide(&mut self, id: u128, commit: bool) {
+        let (t, bases, decided) = self.ids.get_mut(&id).expect("known attempt");
+        if let Some(d) = decided {
+            assert_eq!(*d, commit, "attempt {id} decided both ways");
+            return;
+        }
+        *decided = Some(commit);
+        if commit {
+            let t = *t;
+            let bases = bases.clone();
+            for p in &self.txns[t].parts {
+                let base = bases[&p.range];
+                let r = &mut self.ranges[p.range as usize];
+                let got = r.model.apply_txn_after(base, &p.txn);
+                assert!(matches!(got, Ok(TxnOutcome::Committed(_))));
+            }
+            self.stat("committed");
+        } else {
+            self.stat("aborted");
+        }
+    }
+
+    fn start_attempt(&mut self, t: usize) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let txn = &mut self.txns[t];
+        txn.tries += 1;
+        let a = Attempt::new(txn.parts.clone(), id, txn.age);
+        self.ids.insert(id, (t, BTreeMap::new(), None));
+        let k = self.attempts.len();
+        for (range, op) in a.prepares() {
+            self.net.push(Msg {
+                range,
+                op,
+                to: To::Attempt(k),
+            });
+        }
+        self.attempts.push(Some((a, t)));
+    }
+
+    fn start_recovery(&mut self, anchor: u32, id: u128, met: u32) {
+        let r = Recovery::new(anchor, id, met);
+        let k = self.recoveries.len();
+        if let RecoveryNext::Send(msgs) = r.start(self.clock) {
+            for (range, op) in msgs {
+                self.net.push(Msg {
+                    range,
+                    op,
+                    to: To::Recovery(k),
+                });
+            }
+        }
+        self.recoveries.push(Some(r));
+        self.stat("recoveries");
+    }
+
+    /// Deliver one message: lost, duplicated, or applied and answered.
+    fn deliver(&mut self) {
+        let i = self.rng.below(self.net.len());
+        let m = self.net.swap_remove(i);
+        if self.rng.chance(1, 30) {
+            // Lost on the way there.
+            self.replies
+                .push((m.to, m.range, Err(Error::Unavailable("lost".into()))));
+            return;
+        }
+        let out = self.apply(m.range, &m.op);
+        if self.rng.chance(1, 30) {
+            // Duplicated: applied again later.
+            self.net.push(Msg {
+                range: m.range,
+                op: m.op.clone(),
+                to: To::Nobody,
+            });
+        }
+        let out = if self.rng.chance(1, 30) {
+            Err(Error::Unavailable("reply lost".into()))
+        } else {
+            out
+        };
+        self.replies.push((m.to, m.range, out));
+    }
+
+    fn handle_reply(&mut self) {
+        let i = self.rng.below(self.replies.len());
+        let (to, range, out) = self.replies.swap_remove(i);
+        match to {
+            To::Nobody => {}
+            To::Attempt(k) => {
+                let Some((a, t)) = self.attempts[k].as_mut() else {
+                    return; // crashed
+                };
+                let t = *t;
+                match a.on_prepare(range, out) {
+                    Next::Wait => {}
+                    Next::Retry { range, .. } => {
+                        let (range, op) = a.prepare_for(range);
+                        *self.stats.entry("waits").or_default() += 1;
+                        self.net.push(Msg {
+                            range,
+                            op,
+                            to: To::Attempt(k),
+                        });
+                    }
+                    Next::Done { reply, retry } => {
+                        let resolves = a.resolves(self.clock);
+                        let id = match &resolves[0].1 {
+                            CrossOp::Resolve { id, .. } => *id,
+                            _ => unreachable!(),
+                        };
+                        let commit = matches!(reply, Ok(TxnOutcome::Committed(_)));
+                        self.decide(id, commit);
+                        for (range, op) in resolves {
+                            self.net.push(Msg {
+                                range,
+                                op,
+                                to: To::Nobody,
+                            });
+                        }
+                        self.attempts[k] = None;
+                        if retry && self.txns[t].tries < 10 {
+                            self.stat("retries");
+                            self.start_attempt(t);
+                        }
+                    }
+                }
+            }
+            To::Recovery(k) => {
+                let Some(r) = self.recoveries[k].as_mut() else {
+                    return;
+                };
+                match r.on_recover(range, out, self.clock) {
+                    RecoveryNext::Wait => {}
+                    RecoveryNext::Done => self.recoveries[k] = None,
+                    RecoveryNext::Send(msgs) => {
+                        let resolve = msgs.iter().find_map(|(_, op)| match op {
+                            CrossOp::Resolve { id, commit, .. } => Some((*id, *commit)),
+                            _ => None,
+                        });
+                        let to = if let Some((id, commit)) = resolve {
+                            self.decide(id, commit);
+                            self.recoveries[k] = None;
+                            To::Nobody
+                        } else {
+                            To::Recovery(k)
+                        };
+                        for (range, op) in msgs {
+                            self.net.push(Msg { range, op, to });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A single-range write, transaction or read; a lock met may start a
+    /// recovery of its holder.
+    fn single(&mut self) {
+        let t = txn(&mut self.rng);
+        let range = match t.ops.first() {
+            Some(op) => range_of(coord::op_keyspace(op)),
+            None => self.rng.below(RANGES as usize) as u32,
+        };
+        let r = &mut self.ranges[range as usize];
+        r.at += 1;
+        let locked = match self.rng.below(3) {
+            0 => {
+                // Only the parts in this range.
+                let parts = coord::split(&t, range_of);
+                let Some(p) = parts.into_iter().find(|p| p.range == range) else {
+                    return;
+                };
+                match r.db.write_txn_at(&p.txn, Some(r.at)).unwrap() {
+                    Err(Error::Locked { anchor, id, .. }) => Some((anchor, id)),
+                    got => {
+                        assert!(same_txn(&got, &r.model.apply_txn(&p.txn)));
+                        None
+                    }
+                }
+            }
+            1 => {
+                let op = write_op(&mut self.rng);
+                let range = range_of(coord::op_keyspace(&op));
+                let r = &mut self.ranges[range as usize];
+                r.at += 1;
+                let got =
+                    r.db.write_batch_at(std::slice::from_ref(&op), Some(r.at))
+                        .unwrap();
+                match &got[0] {
+                    Err(Error::Locked { anchor, id, .. }) => Some((*anchor, *id)),
+                    got => {
+                        assert!(same(got, &r.model.apply(&op)));
+                        None
+                    }
+                }
+            }
+            _ => {
+                let (ks, pk) = (keyspace(&mut self.rng), pk(&mut self.rng));
+                let r = &self.ranges[range_of(&ks) as usize];
+                match r.db.get(&ks, &pk) {
+                    Err(Error::Locked { anchor, id, .. }) => Some((anchor, id)),
+                    got => {
+                        assert!(same(&got, &r.model.get(&ks, &pk)), "read {ks} {pk:?}");
+                        None
+                    }
+                }
+            }
+        };
+        if let Some((anchor, id)) = locked {
+            self.stat("locked");
+            if self.rng.chance(1, 3) {
+                self.start_recovery(anchor, id, range);
+            }
+        }
+    }
+}
+
+// spec: R-TXN-6, R-TXN-2, R-TXN-8
+#[test]
+fn coordinated_transactions_survive_a_faulty_network() {
+    let mut total: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for seed in seeds(30) {
+        let mut w = World {
+            rng: SimRng::new(seed),
+            ranges: (0..RANGES)
+                .map(|_| {
+                    let db =
+                        Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+                    let mut model = Model::new();
+                    setup(&db, &mut model);
+                    Range { db, model, at: 0 }
+                })
+                .collect(),
+            net: Vec::new(),
+            replies: Vec::new(),
+            attempts: Vec::new(),
+            recoveries: Vec::new(),
+            txns: Vec::new(),
+            ids: BTreeMap::new(),
+            next_id: 1,
+            clock: 0,
+            stats: BTreeMap::new(),
+        };
+        for step in 0..1500 {
+            w.clock = step;
+            match w.rng.below(20) {
+                0..=1 => {
+                    let t = if w.rng.chance(1, 2) {
+                        txn(&mut w.rng)
+                    } else {
+                        two_puts(&mut w.rng)
+                    };
+                    let parts = coord::split(&t, range_of);
+                    if parts.len() >= 2 {
+                        w.txns.push(Txn2 {
+                            parts,
+                            age: step,
+                            tries: 0,
+                        });
+                        let t = w.txns.len() - 1;
+                        w.start_attempt(t);
+                    }
+                }
+                2..=8 if !w.net.is_empty() => w.deliver(),
+                9..=14 if !w.replies.is_empty() => w.handle_reply(),
+                15 => {
+                    // A coordinator crashes.
+                    let live: Vec<usize> = (0..w.attempts.len())
+                        .filter(|k| w.attempts[*k].is_some())
+                        .collect();
+                    if !live.is_empty() && w.rng.chance(1, 4) {
+                        let k = live[w.rng.below(live.len())];
+                        w.attempts[k] = None;
+                        w.stat("crashes");
+                    }
+                }
+                _ => w.single(),
+            }
+        }
+        // Quiesce: no new work, coordinators finish, then every attempt
+        // still holding locks is recovered.
+        for _ in 0..100_000 {
+            if !w.net.is_empty() {
+                w.deliver();
+            } else if !w.replies.is_empty() {
+                w.handle_reply();
+            } else {
+                break;
+            }
+        }
+        let held: BTreeSet<(u128, u32)> = w
+            .ids
+            .iter()
+            .filter(|(_, (_, bases, _))| !bases.is_empty())
+            .map(|(id, (t, _, _))| (*id, w.txns[*t].parts[0].range))
+            .collect();
+        for (id, anchor) in held {
+            for met in 0..RANGES {
+                w.start_recovery(anchor, id, met);
+                loop {
+                    if !w.net.is_empty() {
+                        let m = w.net.swap_remove(0);
+                        let out = w.apply(m.range, &m.op);
+                        w.replies.push((m.to, m.range, out));
+                    } else if !w.replies.is_empty() {
+                        let (to, range, out) = w.replies.swap_remove(0);
+                        w.replies.push((to, range, out));
+                        w.handle_reply();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        for (i, r) in w.ranges.iter().enumerate() {
+            assert_eq!(
+                r.db.lock_count(),
+                0,
+                "seed {seed}: range {i} holds no locks"
+            );
+            assert_same_state(&r.db, &r.model, &format!("seed {seed}, range {i}"));
+        }
+        for (k, v) in w.stats {
+            *total.entry(k).or_default() += v;
+        }
+    }
+    eprintln!("{total:?}");
+    assert!(
+        total.get("committed").copied().unwrap_or(0) > 100,
+        "{total:?}"
+    );
+}
+
+/// Two unconditional puts in keyspaces that are likely in two ranges.
+fn two_puts(rng: &mut SimRng) -> Txn {
+    let ops = (0..2)
+        .map(|_| WriteOp::Put {
+            keyspace: keyspace(rng),
+            pk: pk(rng),
+            value: value(rng),
+            keys: None,
+            cond: None,
+        })
+        .collect();
+    Txn {
+        conditions: Vec::new(),
+        ops,
+    }
+}

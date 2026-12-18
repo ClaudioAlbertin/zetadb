@@ -5,6 +5,7 @@
 //! deterministic simulation (SPEC R-EXEC-3).
 
 pub mod catalog;
+pub mod coord;
 pub mod crc;
 mod cross;
 pub mod db;

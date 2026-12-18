@@ -1,0 +1,400 @@
+//! The coordinator of a cross-range transaction (R-TXN-6), without I/O:
+//! the caller sends the steps it asks for and feeds back the replies, so
+//! the server and the simulator drive the same logic.
+//!
+//! One [`Attempt`] prepares every part at once. Once all have prepared the
+//! transaction is committed, and the caller answers the client before it
+//! sends the resolves. A part that fails a condition or an operation
+//! aborts it. A part that meets another transaction's lock waits for it if
+//! this transaction is older, and otherwise gives way: the attempt aborts
+//! and the caller retries the transaction as a new attempt with the same
+//! age (wait-die), so it ends up the oldest and cannot be starved.
+//!
+//! A [`Recovery`] finds the outcome of a transaction whose coordinator may
+//! be gone: it asks the anchor, then every other participant, and a
+//! participant that has not prepared refuses to from then on.
+
+use std::collections::BTreeMap;
+
+use crate::error::{Error, Result};
+use crate::types::{CrossOp, CrossOutcome, Txn, TxnOutcome, TxnPart, WriteOp, WriteOutcome};
+
+/// One range's share of a transaction, and where its conditions and
+/// operations sit in the whole.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    pub range: u32,
+    pub txn: Txn,
+    conds: Vec<usize>,
+    ops: Vec<usize>,
+}
+
+/// The keyspace a write operation names.
+pub fn op_keyspace(op: &WriteOp) -> &str {
+    match op {
+        WriteOp::Put { keyspace, .. }
+        | WriteOp::Delete { keyspace, .. }
+        | WriteOp::AddKeys { keyspace, .. }
+        | WriteOp::RemoveKeys { keyspace, .. }
+        | WriteOp::Add { keyspace, .. } => keyspace,
+    }
+}
+
+/// Split `txn` by range, `range_of` naming each keyspace's. The anchor's
+/// part comes first: the range of the first condition, or else of the
+/// first operation. One part means the transaction is not cross-range.
+pub fn split(txn: &Txn, range_of: impl Fn(&str) -> u32) -> Vec<Part> {
+    let mut parts: Vec<Part> = Vec::new();
+    let mut part = |range: u32| -> usize {
+        match parts.iter().position(|p| p.range == range) {
+            Some(i) => i,
+            None => {
+                parts.push(Part {
+                    range,
+                    txn: Txn::default(),
+                    conds: Vec::new(),
+                    ops: Vec::new(),
+                });
+                parts.len() - 1
+            }
+        }
+    };
+    let mut slots = Vec::new();
+    for (i, c) in txn.conditions.iter().enumerate() {
+        slots.push((part(range_of(&c.keyspace)), Some(i), None));
+    }
+    for (i, o) in txn.ops.iter().enumerate() {
+        slots.push((part(range_of(op_keyspace(o))), None, Some(i)));
+    }
+    for (p, c, o) in slots {
+        let part = &mut parts[p];
+        if let Some(i) = c {
+            part.txn.conditions.push(txn.conditions[i].clone());
+            part.conds.push(i);
+        }
+        if let Some(i) = o {
+            part.txn.ops.push(txn.ops[i].clone());
+            part.ops.push(i);
+        }
+    }
+    parts
+}
+
+/// What the caller does next for an [`Attempt`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Next {
+    /// Wait for more replies.
+    Wait,
+    /// Send this range's prepare again after a pause: it waits for an
+    /// older transaction's lock. Holding `holder` too long means it may
+    /// be stuck: the caller can run a [`Recovery`] for it.
+    Retry { range: u32, holder: (u32, u128) },
+    /// Decided. Answer the client with `reply`, then send the resolves
+    /// ([`Attempt::resolves`]). `retry` means the attempt gave way or could
+    /// not reach a range: it did nothing, and the caller tries again as a
+    /// new attempt while the deadline allows.
+    Done {
+        reply: Result<TxnOutcome>,
+        retry: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum State {
+    Asked,
+    Prepared(Vec<WriteOutcome>),
+    Failed(Vec<(TxnPart, Error)>),
+    /// Gave way, could not be reached, or already decided against.
+    Out,
+}
+
+/// One attempt at a cross-range transaction.
+#[derive(Debug)]
+pub struct Attempt {
+    id: u128,
+    age: u64,
+    parts: Vec<Part>,
+    state: Vec<State>,
+    decided: Option<bool>,
+}
+
+impl Attempt {
+    /// `parts` from [`split`], at least two. `id` names this attempt and is
+    /// never reused; `age` is the transaction's, kept across attempts.
+    pub fn new(parts: Vec<Part>, id: u128, age: u64) -> Attempt {
+        assert!(
+            parts.len() >= 2,
+            "a cross-range transaction has two parts or more"
+        );
+        let state = vec![State::Asked; parts.len()];
+        Attempt {
+            id,
+            age,
+            parts,
+            state,
+            decided: None,
+        }
+    }
+
+    pub fn anchor(&self) -> u32 {
+        self.parts[0].range
+    }
+
+    /// The prepare for every part, by range.
+    pub fn prepares(&self) -> Vec<(u32, CrossOp)> {
+        (0..self.parts.len()).map(|i| self.prepare(i)).collect()
+    }
+
+    fn prepare(&self, i: usize) -> (u32, CrossOp) {
+        let participants = if i == 0 {
+            self.parts.iter().map(|p| p.range).collect()
+        } else {
+            Vec::new()
+        };
+        let op = CrossOp::Prepare {
+            id: self.id,
+            anchor: self.anchor(),
+            age: self.age,
+            part: self.parts[i].txn.clone(),
+            participants,
+        };
+        (self.parts[i].range, op)
+    }
+
+    /// The prepare to send `range` again, after [`Next::Retry`].
+    pub fn prepare_for(&self, range: u32) -> (u32, CrossOp) {
+        self.prepare(self.index(range))
+    }
+
+    fn index(&self, range: u32) -> usize {
+        self.parts
+            .iter()
+            .position(|p| p.range == range)
+            .expect("a reply comes from a participant")
+    }
+
+    /// Feed back `range`'s reply to its prepare. An `Err` means its outcome
+    /// is unknown (not the leader, unreachable, timed out).
+    pub fn on_prepare(&mut self, range: u32, reply: Result<CrossOutcome>) -> Next {
+        let i = self.index(range);
+        if self.decided.is_some() {
+            return Next::Wait;
+        }
+        self.state[i] = match reply {
+            Ok(CrossOutcome::Prepared { outcomes, .. }) => State::Prepared(outcomes),
+            Ok(CrossOutcome::Aborted(f)) => State::Failed(f),
+            Ok(CrossOutcome::Locked { anchor, id, age }) => {
+                if (self.age, self.id) < (age, id) {
+                    return Next::Retry {
+                        range,
+                        holder: (anchor, id),
+                    };
+                }
+                State::Out
+            }
+            Ok(CrossOutcome::Decided {
+                committed: false, ..
+            }) => State::Out,
+            Ok(other) => unreachable!("a prepare answers {other:?}"),
+            Err(_) => State::Out,
+        };
+        self.next()
+    }
+
+    fn next(&mut self) -> Next {
+        if self.state.iter().all(|s| matches!(s, State::Prepared(_))) {
+            self.decided = Some(true);
+            let mut out: BTreeMap<usize, WriteOutcome> = BTreeMap::new();
+            for (p, s) in self.parts.iter().zip(&self.state) {
+                let State::Prepared(o) = s else {
+                    unreachable!()
+                };
+                assert_eq!(o.len(), p.ops.len(), "one outcome per operation");
+                out.extend(p.ops.iter().copied().zip(o.iter().cloned()));
+            }
+            return Next::Done {
+                reply: Ok(TxnOutcome::Committed(out.into_values().collect())),
+                retry: false,
+            };
+        }
+        if self.state.contains(&State::Asked) {
+            return Next::Wait;
+        }
+        // Every part answered and one did not prepare: abort. Failed
+        // conditions win over failed operations, as in one range.
+        self.decided = Some(false);
+        let mut conds = Vec::new();
+        let mut ops = Vec::new();
+        for (p, s) in self.parts.iter().zip(&self.state) {
+            if let State::Failed(f) = s {
+                for (part, e) in f {
+                    match part {
+                        TxnPart::Condition(i) => {
+                            conds.push((TxnPart::Condition(p.conds[*i]), e.clone()))
+                        }
+                        TxnPart::Op(i) => ops.push((TxnPart::Op(p.ops[*i]), e.clone())),
+                    }
+                }
+            }
+        }
+        let index = |p: &TxnPart| match p {
+            TxnPart::Condition(i) | TxnPart::Op(i) => *i,
+        };
+        conds.sort_by_key(|(p, _)| index(p));
+        ops.sort_by_key(|(p, _)| index(p));
+        ops.truncate(1);
+        let failed = if conds.is_empty() { ops } else { conds };
+        if failed.is_empty() {
+            Next::Done {
+                reply: Err(Error::Conflict),
+                retry: true,
+            }
+        } else {
+            Next::Done {
+                reply: Ok(TxnOutcome::Aborted(failed)),
+                retry: false,
+            }
+        }
+    }
+
+    /// Once [`Next::Done`]: the resolve for every part. An abort goes to
+    /// every part, since one whose reply was lost may have prepared; a
+    /// resolve where nothing was prepared only keeps a late prepare out.
+    pub fn resolves(&self, at: u64) -> Vec<(u32, CrossOp)> {
+        let commit = self.decided.expect("resolves follow the decision");
+        self.parts
+            .iter()
+            .map(|p| {
+                let op = CrossOp::Resolve {
+                    id: self.id,
+                    commit,
+                    at,
+                };
+                (p.range, op)
+            })
+            .collect()
+    }
+}
+
+/// Recovery of a transaction that holds a lock: find its outcome and
+/// resolve it everywhere.
+#[derive(Debug)]
+pub struct Recovery {
+    id: u128,
+    anchor: u32,
+    /// Where the lock was met: resolved whatever the anchor knows.
+    met: u32,
+    /// The other participants once the anchor named them, with whether
+    /// each has answered.
+    others: Vec<(u32, bool)>,
+    commit: Option<bool>,
+}
+
+/// What the caller does next for a [`Recovery`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum RecoveryNext {
+    /// Send these steps (recovers, or the final resolves) and feed back
+    /// the recovers' replies.
+    Send(Vec<(u32, CrossOp)>),
+    /// Wait for more replies.
+    Wait,
+    /// The resolves have been handed out: done.
+    Done,
+}
+
+impl Recovery {
+    /// Recover transaction `id`, anchored at `anchor`, whose lock was met
+    /// at range `met`.
+    pub fn new(anchor: u32, id: u128, met: u32) -> Recovery {
+        Recovery {
+            id,
+            anchor,
+            met,
+            others: Vec::new(),
+            commit: None,
+        }
+    }
+
+    /// The first step: ask the anchor.
+    pub fn start(&self, at: u64) -> RecoveryNext {
+        RecoveryNext::Send(vec![(self.anchor, CrossOp::Recover { id: self.id, at })])
+    }
+
+    /// Feed back `range`'s reply to a recover. An `Err` leaves the outcome
+    /// unknown: the recovery stops, and can be run again.
+    pub fn on_recover(&mut self, range: u32, reply: Result<CrossOutcome>, at: u64) -> RecoveryNext {
+        let reply = match reply {
+            Ok(r) => r,
+            Err(_) => return RecoveryNext::Done,
+        };
+        if range == self.anchor && self.others.is_empty() && self.commit.is_none() {
+            match reply {
+                CrossOutcome::Prepared { participants, .. } => {
+                    self.others = participants
+                        .into_iter()
+                        .filter(|r| *r != self.anchor)
+                        .map(|r| (r, false))
+                        .collect();
+                    assert!(!self.others.is_empty(), "the anchor lists the participants");
+                    let id = self.id;
+                    return RecoveryNext::Send(
+                        self.others
+                            .iter()
+                            .map(|(r, _)| (*r, CrossOp::Recover { id, at }))
+                            .collect(),
+                    );
+                }
+                CrossOutcome::Decided { committed, .. } => {
+                    // Decided, and the anchor no longer lists the others:
+                    // resolve where the lock was met. Every other lock is
+                    // resolved the same way when someone meets it.
+                    self.commit = Some(committed);
+                    return RecoveryNext::Send(self.resolve(at, &[self.met]));
+                }
+                other => unreachable!("a recover answers {other:?}"),
+            }
+        }
+        let Some(slot) = self.others.iter_mut().find(|(r, _)| *r == range) else {
+            return RecoveryNext::Wait;
+        };
+        slot.1 = true;
+        match reply {
+            CrossOutcome::Prepared { .. } => {}
+            CrossOutcome::Decided { committed, .. } => {
+                // One participant decided: that is the outcome.
+                if self.commit.is_none() {
+                    self.commit = Some(committed);
+                }
+            }
+            other => unreachable!("a recover answers {other:?}"),
+        }
+        if self.others.iter().all(|(_, answered)| *answered) {
+            // Every participant prepared, or one already resolved.
+            self.commit.get_or_insert(true);
+            let others: Vec<u32> = self.others.iter().map(|(r, _)| *r).collect();
+            return RecoveryNext::Send(self.resolve(at, &others));
+        }
+        RecoveryNext::Wait
+    }
+
+    fn resolve(&self, at: u64, others: &[u32]) -> Vec<(u32, CrossOp)> {
+        let commit = self.commit.expect("decided");
+        let mut ranges = vec![self.anchor];
+        for r in others {
+            if !ranges.contains(r) {
+                ranges.push(*r);
+            }
+        }
+        ranges
+            .into_iter()
+            .map(|r| {
+                let op = CrossOp::Resolve {
+                    id: self.id,
+                    commit,
+                    at,
+                };
+                (r, op)
+            })
+            .collect()
+    }
+}
