@@ -172,14 +172,6 @@ How to use it:
   `TCP_USER_TIMEOUT` (E-0111) drops connections to a follower that is
   alive but stops reading for that long (recent Linux kernels apply it
   to zero-window probes), and whether that churn matters.
-- T-055 · 2026-12-18 · Make the OrbStack run a script
-  (`scripts/k8s-smoke.sh`): build the image, install the chart into a
-  throwaway namespace, run W7 in a pod through a rolling restart and a
-  leader deletion, and check no errors, a balanced ledger and the
-  slowest request. It found E-0111 and E-0112. zeta-bench refuses a
-  database that holds its keyspaces already, so each run needs a fresh
-  install.
-
 - T-053 · 2026-12-18 · Light-load commit latency: with 64 requests in
   flight on one node, a Zeta write takes 3.5-4.4 ms at p50 where
   Postgres takes about 2 ms on the same disk, so Postgres does twice the
