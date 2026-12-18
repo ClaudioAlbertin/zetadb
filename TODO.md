@@ -32,6 +32,10 @@ How to use it:
   Make the log record value-addressable (an op table with value offsets)
   in the same format change as T-034, which keeps the second option open.
   On-disk format: gated.
+  Measured (E-0101): compaction writes 2x the user bytes at 1 GB of data
+  and 4x at 9 GB, 64% of all disk writes; flushes 1x, the log 1.2x.
+  Compaction dominates, so blob files at flush are the next step; an
+  experiment on a branch first.
 - T-035 · 2026-12-17 · Cut the hand-offs around a commit. Measured
   (E-0093): about 0.27 ms of 2.5 ms, most of it the wake-up of the request
   task from the replica thread; replies no longer wait for the whole
@@ -99,6 +103,13 @@ How to use it:
   single fsync stream, the block cache's shards, the allocator. Measure
   at 2, 4 and 8 cores on this host (10 cores) before choosing; keep the
   range-threads design as the default candidate, open to the others.
+
+- T-042 · 2026-12-18 · The log writes 2.7 times its content to disk at
+  1 in flight, 1.2 times at 16 (E-0101): each fdatasync writes whole
+  pages, the last one again at the next sync, plus file-system metadata.
+  Try preallocated segments (no size change to sync) and page-aligned
+  writes, later O_DIRECT (R-EXEC-3). Measure the sync latency and the
+  bytes on disk, W2 and W7 at 1 in flight.
 
 - T-021 · 2026-12-17 · Win back the throughput write pacing costs
   (E-0071, R-LAT-4, committed provisionally: walk it back if something

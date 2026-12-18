@@ -3298,3 +3298,49 @@ cases, and catches a little-endian head.
 **Not done.** An adaptive radix tree or a skiplist (T-041); the B-tree
 with inline heads was the smallest change that removed the pointer
 chases on the common path.
+
+## E-0101 · 2026-12-18 · Discovery · Where W2's disk writes go
+
+**Question.** T-037's first step: how many bytes do the log, flushes and
+compaction each write per W2 insert, and does compaction dominate as the
+data grows past memory?
+
+**Method.** Counters in the engine (branch `exp/write-bytes`, not for
+merging) for the key and value bytes applied to the memtable ("user
+bytes"), bytes flushed and bytes written and read by compaction; each
+thread's `wchar` and `write_bytes` from `/proc` for the log and storage
+threads. One node, 2 CPUs, 2 GB, 64 clients, 200 k records loaded.
+
+```
+                          W2, 1 in flight   W2, 16 in flight  W2, 16 in flight
+                          20 s              20 s              120 s
+ user bytes applied       0.95 GB           2.46 GB           9.25 GB
+ data on disk at the end  1.0 GB            2.8 GB            9.3 GB
+ log, content             0.94x             0.95x             0.94x
+ log, on disk             2.69x             1.27x             1.19x
+ flushes                  0.99x             1.01x             1.01x
+ compaction, written      2.02x             2.32x             4.00x
+ all disk writes          5.7x              4.7x              6.2x
+ throughput               21.9 k/s          72.4 k/s          58.6 k/s
+ p99.9                    18 ms             260 ms            355 ms
+```
+
+(Multiples of the user bytes. An insert applies about 4.4 keys, the
+record, two index entries and the session's remembered reply, about
+1.23 KB in all.)
+
+**Findings.**
+- **Compaction dominates and grows with the data**: 2x the user bytes at
+  1 GB, 4x at 9 GB, 64% of all disk writes in the long run, with
+  throughput down 19% and the tail up from the 20 s run. Leveled
+  compaction rewrites every 1 KiB value at each level it passes, while
+  keys are a fifth of the bytes. This is the case T-037 named for blob
+  files written at flush: values would be written twice (log, blob) and
+  compaction would move only keys and pointers. Expected, before GC:
+  about 1.2 + 1.0 + 0.2 x 4 = 3x instead of 6x **[analysis]**; W2 inserts
+  overwrite nothing, so it creates no garbage to collect.
+- **Small log syncs rewrite pages.** At 1 in flight the log wrote 2.7
+  times its content to disk: each fdatasync of a few KB writes whole 4
+  KiB pages, the last one again at the next sync, plus file-system
+  metadata. Preallocating segments and writing whole pages (or O_DIRECT,
+  R-EXEC-3) would cut that (T-042).
