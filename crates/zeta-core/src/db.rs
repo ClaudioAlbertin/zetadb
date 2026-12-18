@@ -59,11 +59,25 @@ struct WriterState {
     applied: u64,
     /// Keys locked by cross-range transactions (R-TXN-6).
     locks: u64,
+    /// The commit timestamp of the last applied log entry (R-TXN-10).
+    commit_ts: u64,
+    /// The leader's stamp on the entry about to be applied, if set.
+    stamp: u64,
+}
+
+impl WriterState {
+    /// The commit timestamp of the next applied entry: its leader's stamp,
+    /// but always above the last one, so that commit timestamps match on
+    /// every replica and increase within the range (R-TXN-10).
+    fn next_ts(&self) -> u64 {
+        self.stamp.max(self.commit_ts + 1)
+    }
 }
 
 const LAST_VERSION: &str = "last_version";
 const SESSION_CLOCK: &str = "session_clock";
 const APPLIED_INDEX: &str = "applied_index";
+const COMMIT_TS: &str = "commit_ts";
 
 impl Db {
     /// How far behind the storage engine is, for write pacing (R-LAT-4).
@@ -606,6 +620,8 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
             last_version: meta_u64(LAST_VERSION)?,
             applied: meta_u64(APPLIED_INDEX)?,
             locks,
+            commit_ts: meta_u64(COMMIT_TS)?,
+            stamp: 0,
         };
         Ok((catalog, state))
     }
@@ -621,6 +637,17 @@ impl Db {
     /// counter, so this is the database's logical write clock.
     pub fn last_version(&self) -> u64 {
         self.lock_writer().last_version
+    }
+
+    /// The commit timestamp of the last applied log entry (R-TXN-10).
+    pub fn commit_ts(&self) -> u64 {
+        self.lock_writer().commit_ts
+    }
+
+    /// Set the leader's stamp for the next log entry applied: its commit
+    /// timestamp is this, unless that is not above the last one (R-TXN-10).
+    pub fn stamp_next(&self, stamp: u64) {
+        self.lock_writer().stamp = stamp;
     }
 
     /// The last replicated log index applied. After a crash this is the last
@@ -722,6 +749,7 @@ impl Db {
             }
         }
         let mut w = self.lock_writer();
+        let ts = w.next_ts();
         let cat = self.catalog();
         if let Some(existing) = cat.by_name.get(name) {
             let same = existing.indexes.len() == indexes.len()
@@ -752,10 +780,11 @@ impl Db {
         self.store.make_room()?;
         self.commit(|tx| {
             tx.insert(&layout::catalog_key(self.sys, name), &def.encode())?;
-            record_applied(self.sys, tx, at)
+            record_applied(self.sys, tx, at, ts)
         })?;
         if let Some(i) = at {
             w.applied = i;
+            w.commit_ts = ts;
             self.written(i);
         }
         w.catalog_changes += 1;
@@ -774,6 +803,7 @@ impl Db {
     pub fn create_index_at(&self, keyspace: &str, index: &IndexDef, at: Option<u64>) -> Result<()> {
         validate_name(&index.name)?;
         let mut w = self.lock_writer();
+        let ts = w.next_ts();
         let cat = self.catalog();
         let ks = cat.get(keyspace)?;
         if let Some(i) = ks.indexes.iter().find(|i| i.name == index.name) {
@@ -796,10 +826,11 @@ impl Db {
         self.store.make_room()?;
         self.commit(|tx| {
             tx.insert(&layout::catalog_key(self.sys, keyspace), &def.encode())?;
-            record_applied(self.sys, tx, at)
+            record_applied(self.sys, tx, at, ts)
         })?;
         if let Some(i) = at {
             w.applied = i;
+            w.commit_ts = ts;
             self.written(i);
         }
         w.catalog_changes += 1;
@@ -901,6 +932,7 @@ impl Db {
             "one origin per op, or none"
         );
         let mut guard = self.lock_writer();
+        let ts = guard.next_ts();
         let cat = self.catalog();
         let mut version = guard.last_version;
         let mut clock = guard.sessions.clock;
@@ -1035,7 +1067,7 @@ impl Db {
                     &clock.to_be_bytes(),
                 )?;
             }
-            record_applied(self.sys, w, at)?;
+            record_applied(self.sys, w, at, ts)?;
             Ok(results)
         })?;
         guard.last_version = version;
@@ -1050,6 +1082,7 @@ impl Db {
         }
         if let Some(i) = at {
             guard.applied = i;
+            guard.commit_ts = ts;
             self.written(i);
         }
         Ok(results)
@@ -1060,6 +1093,7 @@ impl Db {
     /// is full, the session used least recently is evicted with its replies.
     pub fn register_session_at(&self, id: u128, at: Option<u64>) -> Result<()> {
         let mut guard = self.lock_writer();
+        let ts = guard.next_ts();
         let clock = guard.sessions.clock + 1;
         let evict = if !guard.sessions.contains(id) && guard.sessions.len() >= MAX_SESSIONS {
             guard.sessions.oldest()
@@ -1092,7 +1126,7 @@ impl Db {
                 &layout::meta_key(self.sys, SESSION_CLOCK),
                 &clock.to_be_bytes(),
             )?;
-            record_applied(self.sys, w, at)
+            record_applied(self.sys, w, at, ts)
         })?;
         if let Some(old) = evict {
             guard.sessions.remove(old);
@@ -1101,6 +1135,7 @@ impl Db {
         guard.sessions.touch(id, clock);
         if let Some(i) = at {
             guard.applied = i;
+            guard.commit_ts = ts;
             self.written(i);
         }
         Ok(())
@@ -1404,9 +1439,14 @@ fn condition_version(w: &WriteView, cat: &Catalog, c: &TxnCondition) -> Result<O
     }
 }
 
-fn record_applied(sys: u32, w: &mut WriteView, at: Option<u64>) -> Result<()> {
+/// Record the log index `at` a commit applies, with its commit timestamp
+/// `ts` (R-TXN-10).
+fn record_applied(sys: u32, w: &mut WriteView, at: Option<u64>, ts: u64) -> Result<()> {
     match at {
-        Some(i) => w.insert(&layout::meta_key(sys, APPLIED_INDEX), &i.to_be_bytes()),
+        Some(i) => {
+            w.insert(&layout::meta_key(sys, APPLIED_INDEX), &i.to_be_bytes())?;
+            w.insert(&layout::meta_key(sys, COMMIT_TS), &ts.to_be_bytes())
+        }
         None => Ok(()),
     }
 }
