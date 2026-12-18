@@ -50,7 +50,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use zeta_core::lsm::Lsm;
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{BatchOp, Db, DbOptions, Error, IndexDef, ScanRequest};
+use zeta_core::{
+    BatchOp, CrossOp, CrossOutcome, Db, DbOptions, Error, IndexDef, ScanRequest, TxnOutcome, coord,
+    layout,
+};
 use zeta_proto::{
     self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_HELLO, MSG_PEER,
     MSG_PROBE, MSG_PROBE_REPLY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, ipb, pb,
@@ -2165,15 +2168,16 @@ async fn read_permit(ctx: &Ctx, range: u32, deadline: Instant) -> Result<(), Err
 /// Execute one request; `op` is set to its operation's index in
 /// [`metrics::OPS`] once it is decoded.
 async fn execute(
-    ctx: &Ctx,
+    ctx: &Arc<Ctx>,
     body: Bytes,
     flags: u16,
     op_kind: &mut usize,
 ) -> Result<pb::Response, Error> {
-    use pb::request::Op;
-    use pb::response::Result as R;
-    let req = pb::Request::decode(body)
-        .map_err(|e| Error::InvalidArgument(format!("undecodable request: {e}")))?;
+    let decode = |b: Bytes| {
+        pb::Request::decode(b)
+            .map_err(|e| Error::InvalidArgument(format!("undecodable request: {e}")))
+    };
+    let req = decode(body.clone())?;
     *op_kind = metrics::op_index(req.op.as_ref());
     let timeout = if req.timeout_ms == 0 {
         ctx.cfg.default_timeout
@@ -2181,6 +2185,106 @@ async fn execute(
         Duration::from_millis(req.timeout_ms as u64)
     };
     let deadline = Instant::now() + timeout;
+    let range = req
+        .op
+        .as_ref()
+        .and_then(|op| wire::request_range(op, ctx.cfg.ranges).ok())
+        .unwrap_or(0);
+    // A request that meets a cross-range transaction's lock did nothing:
+    // wait for the lock and run it again, decoded afresh (R-TXN-6).
+    let mut req = Some(req);
+    let mut waiting = None;
+    loop {
+        let req = match req.take() {
+            Some(r) => r,
+            None => decode(body.clone())?,
+        };
+        match run(ctx, req, flags, deadline).await {
+            Err(Error::Locked { anchor, id, .. }) => {
+                wait_for_lock(ctx, &mut waiting, (anchor, id), range, deadline).await?;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// How long a request waits on one transaction's locks before it
+/// recovers that transaction, whose coordinator may be gone. A recovery
+/// of a live transaction aborts it if it has not prepared everywhere, so
+/// this is well above how long one normally holds its locks.
+const RECOVER_AFTER: Duration = Duration::from_millis(200);
+
+/// The longest pause between two tries of a request that meets a lock.
+const MAX_LOCK_PAUSE: Duration = Duration::from_millis(8);
+
+/// A request's wait for locks: which transaction it waits on, since when,
+/// and its next pause, which doubles from 1 ms: a write that meets a lock
+/// costs a log entry each try.
+struct LockWait {
+    holder: u128,
+    since: Instant,
+    pause: Duration,
+}
+
+/// Note a wait on transaction `holder` (anchor, id), met at `range`, and
+/// recover it once waited on for too long. Returns the pause to take.
+fn note_wait(
+    ctx: &Arc<Ctx>,
+    waiting: &mut Option<LockWait>,
+    holder: (u32, u128),
+    range: u32,
+) -> Duration {
+    let now = Instant::now();
+    match waiting {
+        Some(w) if w.holder == holder.1 => {
+            if now - w.since >= RECOVER_AFTER {
+                w.since = now;
+                spawn_recovery(ctx, holder, range);
+            }
+            w.pause = (w.pause * 2).min(MAX_LOCK_PAUSE);
+            w.pause
+        }
+        _ => {
+            let pause = waiting
+                .as_ref()
+                .map_or(Duration::from_millis(1), |w| w.pause);
+            *waiting = Some(LockWait {
+                holder: holder.1,
+                since: now,
+                pause,
+            });
+            pause
+        }
+    }
+}
+
+/// Wait a little for a lock held by transaction `holder`, met at `range`.
+/// A request that met a lock did nothing, so a deadline reached here is a
+/// plain `DeadlineExceeded`.
+async fn wait_for_lock(
+    ctx: &Arc<Ctx>,
+    waiting: &mut Option<LockWait>,
+    holder: (u32, u128),
+    range: u32,
+    deadline: Instant,
+) -> Result<(), Error> {
+    let pause = note_wait(ctx, waiting, holder, range);
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(Error::DeadlineExceeded);
+    }
+    tokio::time::sleep(pause.min(deadline - now)).await;
+    Ok(())
+}
+
+async fn run(
+    ctx: &Arc<Ctx>,
+    req: pb::Request,
+    flags: u16,
+    deadline: Instant,
+) -> Result<pb::Response, Error> {
+    use pb::request::Op;
+    use pb::response::Result as R;
     // A range another node leads: forward the request there, unless it
     // asks for a redirect (R-WIRE-2). With no leader known, it runs here
     // and is answered `NotLeader`.
@@ -2325,10 +2429,38 @@ async fn execute(
             let bytes = t.encoded_len() + 64;
             let txn = wire::txn_from_pb(t)?;
             zeta_core::model::check_txn(&txn)?;
+            let ranges = ctx.cfg.ranges;
+            let parts = coord::split(&txn, |k| layout::keyspace_range(k, ranges));
+            if parts.len() > 1 {
+                // Across ranges: this node coordinates (R-TXN-6). The
+                // origin is not used: such a transaction is not yet
+                // deduplicated by its session (T-059).
+                let o = coordinate(ctx, parts, deadline).await?;
+                return Ok(pb::Response {
+                    result: Some(R::Txn(wire::txn_outcome_to_pb(o))),
+                });
+            }
             let held = Reserved::new(&ctx.admission, bytes)?;
             pace(ctx, range, bytes, deadline).await?;
             // Encoded here, on this task, not on the replica thread.
             let op = Prepared::new(BatchOp::Txn(txn), origin);
+            submit_reserved(
+                ctx,
+                Input::Write {
+                    range,
+                    op,
+                    bytes,
+                    deadline,
+                    reply: tx,
+                },
+                held,
+            )?;
+        }
+        Op::Cross(c) => {
+            let bytes = c.encoded_len() + 64;
+            let (_, op) = wire::cross_from_pb(c)?;
+            let held = Reserved::new(&ctx.admission, bytes)?;
+            let op = Prepared::new(BatchOp::Cross(op), None);
             submit_reserved(
                 ctx,
                 Input::Write {
@@ -2381,6 +2513,334 @@ async fn execute(
     })
 }
 
+/// A fresh id for one attempt at a cross-range transaction: this node's
+/// replica id, then a counter that starts from the time the process
+/// started, so ids stay unique across restarts.
+fn new_txn_id(ctx: &Ctx) -> u128 {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let start = *START.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+    });
+    ((ctx.id as u128) << 64) | start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) as u128
+}
+
+/// Milliseconds of wall-clock time, for transaction ages and markers.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Send one step of a cross-range transaction to range `range`, here or
+/// at its leader. An error means its outcome is unknown.
+async fn send_cross(
+    ctx: Arc<Ctx>,
+    range: u32,
+    op: CrossOp,
+    deadline: Instant,
+) -> (u32, Result<CrossOutcome, Error>) {
+    (range, cross_at(&ctx, range, op, deadline).await)
+}
+
+async fn cross_at(
+    ctx: &Ctx,
+    range: u32,
+    op: CrossOp,
+    deadline: Instant,
+) -> Result<CrossOutcome, Error> {
+    use pb::response::Result as R;
+    let leader = ctx.leaders[range as usize].load(Ordering::Relaxed);
+    if leader != ctx.id {
+        // The leader if known, then every other node: one that does not
+        // lead the range names the leader if it knows it. A node may not
+        // know the leader of a range that has been quiet since it started.
+        let own = slot_of(ctx.id);
+        let addr = |slot| {
+            ctx.cfg
+                .peers
+                .get(&slot)
+                .cloned()
+                .or_else(|| ctx.book.addr(slot))
+        };
+        let mut tries: Vec<String> = addr(slot_of(leader)).into_iter().collect();
+        for (slot, a) in &ctx.cfg.peers {
+            if *slot != own && !tries.contains(a) {
+                tries.push(a.clone());
+            }
+        }
+        let mut hinted = false;
+        let mut last = None;
+        let mut i = 0;
+        while i < tries.len() && Instant::now() < deadline {
+            let req = pb::Request {
+                timeout_ms: deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .max(1) as u32,
+                origin: None,
+                op: Some(pb::request::Op::Cross(wire::cross_to_pb(&op, range))),
+            };
+            let r = match ctx.forwarder.forward(&tries[i], req, deadline).await {
+                Ok(pb::Response {
+                    result: Some(R::Cross(c)),
+                }) => return wire::cross_outcome_from_pb(c),
+                Ok(pb::Response {
+                    result: Some(R::Error(e)),
+                }) => wire::error_from_pb(e),
+                Ok(other) => Error::Unavailable(format!("unexpected reply {other:?}")),
+                Err(e) => e,
+            };
+            match &r {
+                // Not run there: try the leader it names, once, or the next.
+                Error::NotLeader { leader: Some(l) } if !hinted && !tries[..=i].contains(l) => {
+                    hinted = true;
+                    tries.insert(i + 1, l.clone());
+                }
+                Error::NotLeader { .. } => {}
+                // Anything else may have run: its outcome is the answer.
+                _ => return Err(r),
+            }
+            last = Some(r);
+            i += 1;
+        }
+        if let Some(e) = last {
+            return Err(e);
+        }
+    }
+    // Led here, or no leader known: run it here (answered `NotLeader`
+    // if this node does not lead the range).
+    let bytes = 256;
+    let held = Reserved::new(&ctx.admission, bytes)?;
+    let (tx, rx) = oneshot::channel();
+    submit_reserved(
+        ctx,
+        Input::Write {
+            range,
+            op: Prepared::new(BatchOp::Cross(op), None),
+            bytes,
+            deadline,
+            reply: tx,
+        },
+        held,
+    )?;
+    match tokio::time::timeout_at(deadline.into(), rx).await {
+        Ok(Ok(r)) => match r? {
+            Reply::Cross(o) => Ok(o),
+            other => Err(Error::Unavailable(format!("unexpected reply {other:?}"))),
+        },
+        _ => Err(unknown_outcome()),
+    }
+}
+
+/// How long background steps (resolves, recoveries, an attempt finished
+/// after its client's deadline) have to complete.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Background tasks of cross-range transactions running at once, at most
+/// [`MAX_BACKGROUND`]. Past that, work is dropped: locks left behind are
+/// recovered by whoever meets them.
+static BACKGROUND: AtomicU64 = AtomicU64::new(0);
+const MAX_BACKGROUND: u64 = 4096;
+
+/// Run `f` in the background, unless too much already runs.
+fn spawn_background(f: impl Future<Output = ()> + Send + 'static) -> bool {
+    if BACKGROUND.fetch_add(1, Ordering::AcqRel) >= MAX_BACKGROUND {
+        BACKGROUND.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    }
+    tokio::spawn(async move {
+        f.await;
+        BACKGROUND.fetch_sub(1, Ordering::AcqRel);
+    });
+    true
+}
+
+/// Hand out resolves in the background, each tried until it lands (a
+/// resolve is idempotent) or its time is up; one never delivered leaves
+/// locks for whoever meets them to recover.
+fn send_in_background(ctx: &Arc<Ctx>, steps: Vec<(u32, CrossOp)>) {
+    let deadline = Instant::now() + RESOLVE_TIMEOUT;
+    for (range, op) in steps {
+        let ctx = ctx.clone();
+        spawn_background(async move {
+            let mut pause = Duration::from_millis(1);
+            while send_cross(ctx.clone(), range, op.clone(), deadline)
+                .await
+                .1
+                .is_err()
+                && Instant::now() + pause < deadline
+            {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(RECOVER_AFTER);
+            }
+        });
+    }
+}
+
+/// What an attempt's step was, to feed its reply back.
+#[derive(Clone, Copy)]
+enum Step {
+    Prepare,
+    Recover,
+}
+
+type Steps = tokio::task::JoinSet<(Step, u32, Result<CrossOutcome, Error>)>;
+
+/// Send a step after `delay`.
+fn spawn_step(
+    set: &mut Steps,
+    ctx: &Arc<Ctx>,
+    step: Step,
+    (range, op): (u32, CrossOp),
+    delay: Duration,
+    deadline: Instant,
+) {
+    let ctx = ctx.clone();
+    set.spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let (range, r) = send_cross(ctx, range, op, deadline).await;
+        (step, range, r)
+    });
+}
+
+/// Drive attempt `a` until it decides, or until `deadline` (`None`).
+async fn decide(
+    ctx: &Arc<Ctx>,
+    a: &mut coord::Attempt,
+    set: &mut Steps,
+    deadline: Instant,
+) -> Option<(Result<TxnOutcome, Error>, bool)> {
+    let mut waiting = None;
+    let mut recover_pause = Duration::ZERO;
+    loop {
+        let joined = tokio::select! {
+            j = set.join_next() => j,
+            _ = tokio::time::sleep_until(deadline.into()) => return None,
+        };
+        // Every step answers, and an undecided attempt always has one
+        // out: none left, or one that panicked, leaves it undecided.
+        let Some(Ok((step, range, out))) = joined else {
+            return None;
+        };
+        let next = match step {
+            Step::Prepare => a.on_prepare(range, out),
+            Step::Recover => a.on_recover(range, out),
+        };
+        match next {
+            coord::Next::Wait => {}
+            coord::Next::Retry { range, holder } => {
+                let pause = note_wait(ctx, &mut waiting, holder, range);
+                let p = a.prepare_for(range);
+                spawn_step(set, ctx, Step::Prepare, p, pause, deadline);
+            }
+            coord::Next::Recover { range } => {
+                // Asked again after an error: back off, as the range may
+                // be electing a leader.
+                let r = a.recover_for(range, now_ms());
+                spawn_step(set, ctx, Step::Recover, r, recover_pause, deadline);
+                recover_pause = (recover_pause * 2).clamp(Duration::from_millis(1), RECOVER_AFTER);
+            }
+            coord::Next::Done { reply, retry } => return Some((reply, retry)),
+        }
+    }
+}
+
+/// Coordinate a transaction across ranges (R-TXN-6): prepare every part at
+/// once, answer once decided, and resolve in the background. An attempt
+/// that gives way to an older transaction is retried as a new one with the
+/// same age, while the deadline allows. An attempt still undecided at the
+/// deadline has an unknown outcome (R-API-5): it is finished in the
+/// background, so that its locks do not wait for a recovery.
+async fn coordinate(
+    ctx: &Arc<Ctx>,
+    parts: Vec<coord::Part>,
+    deadline: Instant,
+) -> Result<TxnOutcome, Error> {
+    // Wall-clock milliseconds: across nodes, skew only shifts which of
+    // two conflicting transactions counts as older.
+    let age = now_ms();
+    let mut pause = Duration::from_millis(1);
+    loop {
+        let mut a = coord::Attempt::new(parts.clone(), new_txn_id(ctx), age);
+        let mut set = Steps::new();
+        for p in a.prepares() {
+            spawn_step(&mut set, ctx, Step::Prepare, p, Duration::ZERO, deadline);
+        }
+        let Some((reply, retry)) = decide(ctx, &mut a, &mut set, deadline).await else {
+            let ctx2 = ctx.clone();
+            spawn_background(async move {
+                let late = Instant::now() + RESOLVE_TIMEOUT;
+                // The steps in flight end at the old deadline: ask again.
+                set.abort_all();
+                for r in a.unsure(now_ms()) {
+                    spawn_step(&mut set, &ctx2, Step::Recover, r, Duration::ZERO, late);
+                }
+                if decide(&ctx2, &mut a, &mut set, late).await.is_some() {
+                    send_in_background(&ctx2, a.resolves(now_ms()));
+                }
+            });
+            return Err(unknown_outcome());
+        };
+        send_in_background(ctx, a.resolves(now_ms()));
+        if !retry || Instant::now() + pause >= deadline {
+            return reply;
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_millis(50));
+    }
+}
+
+/// Recoveries running at once, at most [`MAX_RECOVERIES`].
+static RECOVERIES: AtomicU64 = AtomicU64::new(0);
+const MAX_RECOVERIES: u64 = 64;
+
+/// Recover transaction `holder` (anchor, id), whose lock was met at range
+/// `met`, in the background (R-TXN-6).
+fn spawn_recovery(ctx: &Arc<Ctx>, holder: (u32, u128), met: u32) {
+    if RECOVERIES.fetch_add(1, Ordering::AcqRel) >= MAX_RECOVERIES {
+        RECOVERIES.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        recover(&ctx, holder, met).await;
+        RECOVERIES.fetch_sub(1, Ordering::AcqRel);
+    });
+}
+
+async fn recover(ctx: &Arc<Ctx>, (anchor, id): (u32, u128), met: u32) {
+    let deadline = Instant::now() + RESOLVE_TIMEOUT;
+    let mut r = coord::Recovery::new(anchor, id, met);
+    let mut next = r.start(now_ms());
+    let mut set = tokio::task::JoinSet::new();
+    loop {
+        match next {
+            coord::RecoveryNext::Send(steps) => {
+                if steps
+                    .iter()
+                    .any(|(_, op)| matches!(op, CrossOp::Resolve { .. }))
+                {
+                    send_in_background(ctx, steps);
+                    return;
+                }
+                for (range, op) in steps {
+                    set.spawn(send_cross(ctx.clone(), range, op, deadline));
+                }
+            }
+            coord::RecoveryNext::Done => return,
+            coord::RecoveryNext::Wait => {}
+        }
+        let Some(Ok((range, out))) = set.join_next().await else {
+            return;
+        };
+        next = r.on_recover(range, out, now_ms());
+    }
+}
 #[cfg(test)]
 mod tests {
     /// A peer that closes its end, as a restarting one does, is redialed

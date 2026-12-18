@@ -4046,3 +4046,48 @@ its default seed count (seed 51). It now runs 100 seeds by default and
 giving way as a refusal. A direct test covers the refusal marker, which
 needs a condition that fails and then holds, a case the random test
 rarely builds.
+
+## E-0120 · 2026-12-18 · Design · Servers coordinate cross-range transactions
+
+**Where a transaction goes.** A transaction whose keyspaces lie in several
+ranges is routed to its anchor's range, and the node that receives it
+coordinates it, rather than any fixed coordinator node. Clients and
+servers share the routing function, so a smart client sends it straight
+to the anchor's leader.
+
+**Waiting for locks.** A request that meets a lock did nothing, so the
+server re-runs it from its request bytes, until its deadline. Re-decoding
+is cheaper than keeping a copy of every request for a case that is rare.
+The pause doubles from 1 ms to 8 ms, as a write finds the lock only when
+applied, so each try costs a log entry. Waiting 200 ms on one transaction
+means its coordinator may be gone, so the waiter recovers it, at most 64
+recoveries per node at once. A recovery of a live transaction aborts it
+if some part has not prepared yet; 200 ms is far above how long a live
+one holds its locks, a few round trips.
+
+**Deadlines.** Once its prepares are out, a transaction that is undecided
+at its deadline answers an unknown outcome, never `DEADLINE_EXCEEDED`
+(R-API-5, R-API-6). The attempt is then finished in the background, by
+recovering its unanswered parts, so its locks are released without
+waiting for someone to meet them. Background work (resolves, recoveries,
+such attempts) is capped per node; past the cap it is dropped, and the
+locks it would have released are recovered when met.
+
+**Ages.** A transaction's age is the coordinator's wall clock in
+milliseconds. Clock skew between nodes only shifts which of two
+conflicting transactions counts as older; an attempt that dies keeps its
+age, so it eventually becomes the oldest.
+
+**Reaching a range.** A step goes to the range's leader as the node knows
+it. With no leader known, or a node that names none, it tries the other
+nodes in turn: a recovery must reach every participant even right after
+elections, when a node may not yet know a quiet range's leader.
+
+**A stopped node's connections.** The first three-node test failed about
+one run in three: a range stayed unreachable after its leader was killed
+and restarted. A test node killed in-process kept its open connections,
+and their tasks kept answering for the dead instance with `NotLeader` and
+no leader, so peers forwarding over pooled connections never reached the
+new one. A node's connections now belong to its accept task, so a stop or
+kill closes them as a process exit would. The same cause plausibly
+explains an occasional "address already in use" in another restart test.

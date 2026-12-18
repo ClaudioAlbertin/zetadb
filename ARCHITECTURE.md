@@ -309,9 +309,39 @@ a condition fails, the result lists every failed condition with the
 record's current version; otherwise, if an operation fails, the first one
 with its error. An aborted transaction discards its writes but still
 records its log index. The server proposes a transaction in its own entry,
-after the writes queued before it, and paces it like a write. Every range
-is one Raft group today, so this is the single-partition case; R-TXN-6
-(cross-range commit) waits for ranges.
+after the writes queued before it, and paces it like a write.
+
+### 3.3a′ Cross-range transactions (R-TXN-6, E-0117, E-0118)
+
+```
+ node receiving the txn (coordinator, coord::Attempt)
+   │ prepare each part, in parallel ──► each range's leader: one log entry
+   │◄─ Prepared / Aborted / Locked ──    (cross::apply: dry run on a
+   │                                      savepoint, lock every key read
+   │ all prepared: answer the client      or written, keep the writes)
+   └► resolve each part, in background ─► apply or drop; marker remembers
+```
+
+- `coord::split` cuts a transaction by range; the anchor's part (first
+  condition, else first operation) lists the participants.
+- Locks live in each range's system keyspace (`LOCK_INDEX`, keyed by the
+  locked storage key), with intents (`INTENT_INDEX`) and markers of
+  decided transactions (`DONE_INDEX`). `Db` counts the locks: with none,
+  writes and reads skip every check.
+- A single-range write, transaction or read that touches a locked key
+  stops with `Locked`, undone and never remembered. The server re-runs it
+  from its request bytes after a pause doubling from 1 ms to 8 ms, and
+  after 200 ms on the same transaction recovers it (`coord::Recovery`, at
+  most 64 at once).
+- Steps travel as `CrossRequest`s: run on the node if it leads the range,
+  forwarded otherwise, trying every node when none names a leader.
+- An attempt aborts only once a part refused for good: a part whose reply
+  is lost, or that gave way (wait-die), is recovered by the attempt
+  itself. An aborted attempt retries with a new id and the same age. One
+  still undecided at the deadline answers an unknown outcome and is
+  finished in the background (at most 4096 background tasks per node).
+- Resolves are sent after the reply, so a client's next request may meet
+  the transaction's own locks for about one round trip.
 
 ### 3.3b Sessions and remembered replies (R-API-6)
 

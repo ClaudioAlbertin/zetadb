@@ -188,6 +188,23 @@ How to use it:
   zero-filled space (fallocate does not help on ext4). The fix, a
   zero-filled runway ahead of the records (E-0116), is in. Left: measure
   it end to end once benchmarking resumes.
+- T-059 · 2026-12-18 · **Cross-range transactions are not deduplicated.**
+  A client retrying one after an unknown outcome (its coordinator crashed,
+  a connection dropped) may apply it twice: the origin is ignored and each
+  attempt has a fresh id. Fix: the anchor's prepare admits the origin in
+  its session table, the anchor's intent keeps it, and whoever resolves the
+  anchor remembers the whole outcome there (the resolve must carry the
+  merged outcomes, or each intent its positions in the transaction).
+- T-060 · 2026-12-18 · Cross-range transactions, still to do: forget
+  markers of decided transactions after a while (`CrossOp::Forget` exists,
+  nothing proposes it yet, so markers grow without bound); bound the
+  background resolves a node runs at once; a Raft-level simulation with
+  cross-range transfers (extend `zeta-replica/tests/ranges_sim.rs`, using
+  `coord`); multi-range strong reads (R-TXN-9); accept cross-range steps
+  (`CrossRequest`) only from peers, as today any client can send one; a
+  part whose prepare fails with an error (not a failed condition, e.g. a
+  missing keyspace) ends as `Conflict` after retries until the deadline,
+  where the client should get that error.
 - T-058 · 2026-12-18 · **Is multi-range worth it?** Once cross-range
   transactions work, build or configure a variant with one Raft group for
   the whole keyspace and none of their machinery (no ranges, intents,

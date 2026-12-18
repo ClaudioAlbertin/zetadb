@@ -603,8 +603,8 @@ pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
 
 /// The range a request goes to in a cluster of `ranges` ranges: its
 /// keyspace's (`layout::keyspace_range`), or for a registration the one
-/// it names. A transaction's operations and conditions must all be in one
-/// range; a topology request goes anywhere (range 0).
+/// it names. A transaction goes to its anchor's (R-TXN-6); a topology
+/// request goes anywhere (range 0).
 pub fn request_range(op: &pb::request::Op, ranges: u32) -> Result<u32, Error> {
     use pb::request::Op;
     let ks = |name: &str| zeta_core::layout::keyspace_range(name, ranges);
@@ -639,12 +639,15 @@ pub fn request_range(op: &pb::request::Op, ranges: u32) -> Result<u32, Error> {
             r.range
         }
         Op::Txn(t) => {
+            // A transaction across ranges goes to its anchor: the range of
+            // its first condition, or else of its first operation (R-TXN-6).
             use pb::txn_op::Op as T;
-            let names =
-                t.conditions
-                    .iter()
-                    .map(|c| c.keyspace.as_str())
-                    .chain(t.ops.iter().filter_map(|o| {
+            let first = t
+                .conditions
+                .first()
+                .map(|c| c.keyspace.as_str())
+                .or_else(|| {
+                    t.ops.iter().find_map(|o| {
                         Some(match o.op.as_ref()? {
                             T::Put(p) => p.keyspace.as_str(),
                             T::AddKeys(p) => p.keyspace.as_str(),
@@ -652,18 +655,9 @@ pub fn request_range(op: &pb::request::Op, ranges: u32) -> Result<u32, Error> {
                             T::Delete(p) => p.keyspace.as_str(),
                             T::Add(p) => p.keyspace.as_str(),
                         })
-                    }));
-            let mut range = None;
-            for n in names {
-                let r = ks(n);
-                if range.is_some_and(|x| x != r) {
-                    return Err(Error::InvalidArgument(
-                        "a transaction's keyspaces must all be in one range".into(),
-                    ));
-                }
-                range = Some(r);
-            }
-            range.unwrap_or(0)
+                    })
+                });
+            first.map_or(0, ks)
         }
     })
 }

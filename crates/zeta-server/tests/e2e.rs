@@ -1,6 +1,7 @@
 //! End-to-end tests: a real server on a real socket, driven by the client.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -326,6 +327,21 @@ async fn wait_for_leader_of(nodes: &BTreeMap<u64, Server>, range: u32) -> u64 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("no leader elected");
+}
+
+/// Start a node right after killing it. A kill stops the old node's
+/// tasks, which release its ports once they next run: until then, the
+/// port is still taken.
+async fn start_again(cfg: impl Fn() -> Config) -> Server {
+    for _ in 0..100 {
+        match Server::start(cfg()).await {
+            Err(zeta_core::Error::Unavailable(e)) if e.contains("in use") => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            r => return r.unwrap(),
+        }
+    }
+    panic!("the killed node's port stayed in use");
 }
 
 /// Start nodes at once, as a StatefulSet does: a node with empty data
@@ -1119,11 +1135,11 @@ async fn real_cluster_history(ranges: u32, threads: u32, keyspaces: &[&str]) {
     );
 }
 
-/// A transaction stays within one range until cross-range transactions
-/// exist (M5), and a node refuses data written with another range count.
-// spec: R-PART-5, R-TXN-1
+/// A transaction may span ranges (R-TXN-6), all or nothing, and a node
+/// refuses data written with another range count.
+// spec: R-PART-5, R-TXN-1, R-TXN-6
 #[tokio::test(flavor = "multi_thread")]
-async fn ranges_bound_transactions_and_are_fixed() {
+async fn transactions_span_ranges_and_ranges_are_fixed() {
     use zeta_proto::{self as wire, pb};
     let names = three_keyspaces_in_three_ranges(4);
     let cfg = Config {
@@ -1155,23 +1171,36 @@ async fn ranges_bound_transactions_and_are_fixed() {
         conditions: vec![],
         ops: vec![put(&names[0], 3), put(&names[1], 3)],
     };
+    let zeta_core::TxnOutcome::Committed(results) = c.txn(&across).await.unwrap() else {
+        panic!("a transaction across two ranges commits");
+    };
+    assert_eq!(results.len(), 2);
+    // One that fails a condition in one range does nothing in either.
+    let refused = zeta_core::Txn {
+        conditions: vec![zeta_core::TxnCondition {
+            keyspace: names[1].clone(),
+            target: zeta_core::Target::Pk(tuple![1u64]),
+            cond: zeta_core::Condition::NotExists,
+        }],
+        ops: vec![put(&names[0], 4), put(&names[2], 4)],
+    };
     assert!(matches!(
-        c.txn(&across).await,
-        Err(zeta_core::Error::InvalidArgument(_))
+        c.txn(&refused).await.unwrap(),
+        zeta_core::TxnOutcome::Aborted(f) if f.len() == 1
     ));
-    // The server refuses it too, from a client that does not check.
+    // A client that does not route sends it anywhere: the node coordinates.
     let raw = raw_call(
         server.addr,
         None,
         pb::request::Op::Txn(wire::txn_to_pb(&across)),
     )
     .await;
-    let Some(pb::response::Result::Error(e)) = raw.result else {
-        panic!("{raw:?}");
-    };
-    assert!(matches!(wire::error_from_pb(e), Error::InvalidArgument(_)));
-    for ks in &names {
-        let want = (ks == &names[0]).then(|| vec![2u8]);
+    assert!(
+        matches!(&raw.result, Some(pb::response::Result::Txn(t)) if t.committed),
+        "{raw:?}"
+    );
+    for (i, ks) in names.iter().enumerate() {
+        let want = (i < 2).then(|| vec![3u8]);
         let got = c.get(ks, &tuple![1u64]).await.unwrap().map(|r| r.value);
         assert_eq!(got, want, "{ks}");
     }
@@ -1201,7 +1230,7 @@ async fn ranges_bound_transactions_and_are_fixed() {
             .await
             .unwrap()
             .map(|r| r.value),
-        Some(vec![2u8])
+        Some(vec![3u8])
     );
 }
 
@@ -1484,6 +1513,102 @@ async fn ranges_survive_losing_their_leaders() {
             );
         }
     }
+}
+
+/// Transfers between accounts in different ranges keep the total, while
+/// the node leading the most ranges crashes and comes back (R-TXN-6). A
+/// crashed coordinator's transactions are recovered by whoever meets
+/// their locks, so every account stays readable.
+// spec: R-TXN-6, R-TXN-1, R-HA-1
+#[tokio::test(flavor = "multi_thread")]
+async fn transfers_across_ranges_keep_the_total_through_a_crash() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        ranges: 4,
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let names = three_keyspaces_in_three_ranges(4);
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    const ACCOUNTS: u64 = 10;
+    const FUNDS: i64 = 1000;
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+        for a in 0..ACCOUNTS {
+            c.put(ks, tuple![a], Vec::new()).await.unwrap();
+            c.add(ks, tuple![a], &[CounterChange::new(0, FUNDS)])
+                .await
+                .unwrap();
+        }
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let committed = Arc::new(AtomicU64::new(0));
+    let mut tasks = Vec::new();
+    for w in 0..8u64 {
+        let (c, names, stop, committed) =
+            (c.clone(), names.clone(), stop.clone(), committed.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut i = w;
+            while !stop.load(Ordering::Relaxed) {
+                i = i
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let from = (i >> 33) as usize % 3;
+                let to = (from + 1 + (i >> 40) as usize % 2) % 3;
+                let amount = 1 + (i >> 50) as i64 % 50;
+                let add = |ks: &str, a: u64, d: i64| WriteOp::Add {
+                    keyspace: ks.into(),
+                    pk: tuple![a],
+                    changes: vec![CounterChange::new(0, d).min(0)],
+                    cond: None,
+                };
+                let t = Txn {
+                    conditions: vec![],
+                    ops: vec![
+                        add(&names[from], (i >> 20) % ACCOUNTS, -amount),
+                        add(&names[to], (i >> 24) % ACCOUNTS, amount),
+                    ],
+                };
+                if let Ok(TxnOutcome::Committed(_)) = c.txn(&t).await {
+                    committed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let leaders = range_leaders(&nodes, 4).await;
+    let busiest = (1..=3u64)
+        .max_by_key(|id| leaders.iter().filter(|l| *l == id).count())
+        .unwrap();
+    nodes.remove(&busiest).unwrap().kill();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    nodes.insert(busiest, Server::start(cfg(busiest)).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    stop.store(true, Ordering::Relaxed);
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert!(
+        committed.load(Ordering::Relaxed) > 50,
+        "transfers committed"
+    );
+    let mut total = 0;
+    for ks in &names {
+        for a in 0..ACCOUNTS {
+            let r = c.get(ks, &tuple![a]).await.unwrap().unwrap();
+            assert!(r.counters[0] >= 0, "{ks} {a} overdrawn");
+            total += r.counters[0];
+        }
+    }
+    assert_eq!(
+        total,
+        3 * ACCOUNTS as i64 * FUNDS,
+        "money is neither made nor lost"
+    );
 }
 
 /// A session write retried through other nodes, each forwarding it to the
@@ -1856,7 +1981,7 @@ async fn a_node_that_lost_its_data_rejoins_as_a_new_replica() {
     // A restart keeps the new identity.
     let id = nodes[&3].id();
     nodes.remove(&3).unwrap().kill();
-    let again = Server::start(cfg(3)).await.unwrap();
+    let again = start_again(|| cfg(3)).await;
     assert_eq!(again.id(), id);
     wait_ready(&again, "the restarted node").await;
     nodes.insert(3, again);

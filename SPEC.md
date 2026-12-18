@@ -731,8 +731,10 @@ The system tolerates, with no data loss:
     not to be forwarded (R-WIRE-2). A client learns the count, and the
     leaders a node knows of, with a topology request.
   - **Transactions.** A transaction whose keyspaces lie in different
-    ranges is refused as an invalid argument, until cross-range commits
-    exist (R-TXN-6).
+    ranges goes to its anchor's range, the range of its first condition or
+    else of its first operation, and the node that receives it coordinates
+    it across the ranges (R-TXN-6). Until T-059 it is not deduplicated by
+    its session: retried after an unknown outcome, it may apply twice.
   - **Sessions and versions.** Each range keeps its own client sessions
     (R-API-6): a client registers a session in each range it writes to.
     Versions are unique and increasing per record (R-DATA-2), counted per
