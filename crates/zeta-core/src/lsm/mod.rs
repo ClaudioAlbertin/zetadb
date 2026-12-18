@@ -179,6 +179,10 @@ pub struct Lsm {
     /// Serializes writers (one writer at a time), and holds the chunk their
     /// keys and values are copied into (see [`memtable::Chunk`]).
     write: Mutex<memtable::Chunk>,
+    /// Chunks for [`Lsm::write_disjoint`], which builds writes outside the
+    /// write lock: one per writer building at once, so as many as threads
+    /// that write.
+    chunks: Mutex<Vec<memtable::Chunk>>,
     /// The memtables that flushes in progress have claimed. Up to
     /// [`MAX_FLUSHES`] run at once, and they install in the order the
     /// memtables were frozen (E-0059).
@@ -370,6 +374,7 @@ impl Lsm {
             })),
             seq: AtomicU64::new(1),
             write: Mutex::new(memtable::Chunk::default()),
+            chunks: Mutex::new(Vec::new()),
             flushing: Mutex::new(Vec::new()),
             flushed: Condvar::new(),
             merge: RwLock::new(()),
@@ -413,6 +418,8 @@ impl Lsm {
     }
 
     /// Run `f` as one atomic commit. If `f` fails, nothing is written.
+    /// Writers are serialized: `f` reads a snapshot no other commit
+    /// changes until this one is in.
     pub fn write<T>(&self, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
         let mut w = self.write.lock().expect("write lock poisoned");
         let mut view = WriteView {
@@ -433,6 +440,48 @@ impl Lsm {
             self.seq.store(seq, Ordering::Release);
         }
         Ok(out)
+    }
+
+    /// As [`Lsm::write`], but `f` runs outside the write lock, which is
+    /// held only to commit what it wrote, so writers on several threads
+    /// build their writes at once (R-PERF-4). The caller guarantees that
+    /// no two writers in progress read or write the same keys: ranges
+    /// sharing the engine own disjoint keys, and each range's writes come
+    /// from one thread. Nothing may freeze the memtable while such a
+    /// write is in progress (the node freezes with every range locked).
+    pub fn write_disjoint<T>(&self, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
+        let chunk = self.chunks.lock().expect("chunk lock poisoned").pop();
+        let mut view = WriteView {
+            base: self.read(),
+            writes: BTreeMap::new(),
+            chunk: chunk.unwrap_or_default(),
+            undo: Vec::new(),
+            undoing: false,
+        };
+        let out = f(&mut view);
+        let WriteView {
+            base,
+            writes,
+            mut chunk,
+            ..
+        } = view;
+        if out.is_ok() && !writes.is_empty() {
+            let _w = self.write.lock().expect("write lock poisoned");
+            let mem = self.version().mem.clone();
+            // Invariant: no freeze runs while a disjoint write builds (the
+            // caller's), so it commits to the memtable it read.
+            assert!(
+                Arc::ptr_eq(&mem, &base.version.mem),
+                "the memtable froze during a disjoint write"
+            );
+            let seq = self.seq.load(Ordering::Acquire) + 1;
+            mem.apply(seq, writes, &mut chunk);
+            self.seq.store(seq, Ordering::Release);
+        }
+        // What an aborted write copied stays in the chunk, counted by the
+        // next commit that uses it.
+        self.chunks.lock().expect("chunk lock poisoned").push(chunk);
+        out
     }
 
     /// Memory held by the active memtable.

@@ -178,6 +178,9 @@ pub struct Config {
     /// cluster is created: a node refuses to start on data written with
     /// another count. Provisional: splits (M4) replace it.
     pub ranges: u32,
+    /// Replica threads: 0 (the default) for one per core, up to one per
+    /// range (R-PERF-4). Not a setting operators see; tests fix it.
+    pub replica_threads: u32,
 }
 
 impl Default for Config {
@@ -197,6 +200,7 @@ impl Default for Config {
             tick: Duration::from_millis(100),
             tuning: Tuning::default(),
             ranges: 1,
+            replica_threads: 0,
         }
     }
 }
@@ -233,7 +237,63 @@ enum Input {
     Persisted,
 }
 
+/// The replica threads' input queues; range `r` is driven by thread
+/// `r % len` (R-PERF-4).
+#[derive(Clone)]
+struct Router(Vec<smpsc::SyncSender<Input>>);
+
+impl Router {
+    // The channel's own error, which hands the input back; boxing it
+    // would allocate on every refused send.
+    #[allow(clippy::result_large_err)]
+    fn try_send(&self, i: Input) -> Result<(), smpsc::TrySendError<Input>> {
+        let n = self.0.len() as u32;
+        match i.range() {
+            Some(r) => self.0[(r % n) as usize].try_send(i),
+            None => {
+                // Node-wide inputs go to every thread.
+                for tx in &self.0[1..] {
+                    let copy = match &i {
+                        Input::Shutdown(ack) => Input::Shutdown(ack.clone()),
+                        Input::Kill => Input::Kill,
+                        _ => Input::Persisted,
+                    };
+                    let _ = tx.try_send(copy);
+                }
+                self.0[0].try_send(i)
+            }
+        }
+    }
+
+    // The channel's own error, which hands the input back; boxing it
+    // would allocate on every refused send.
+    #[allow(clippy::result_large_err)]
+    fn send(&self, i: Input) -> Result<(), smpsc::SendError<Input>> {
+        // Only node-wide inputs are sent blocking (stop and kill).
+        for tx in &self.0[1..] {
+            let copy = match &i {
+                Input::Shutdown(ack) => Input::Shutdown(ack.clone()),
+                _ => Input::Kill,
+            };
+            let _ = tx.send(copy);
+        }
+        self.0[0].send(i)
+    }
+}
+
 impl Input {
+    fn range(&self) -> Option<u32> {
+        match self {
+            Input::Raft(r, _) | Input::Peer(r, _) => Some(*r),
+            Input::Write { range, .. } => Some(*range),
+            Input::CreateKeyspace(r, ..)
+            | Input::CreateIndex(r, ..)
+            | Input::RegisterSession(r, ..)
+            | Input::Read(r, _) => Some(*r),
+            Input::Shutdown(_) | Input::Kill | Input::Persisted => None,
+        }
+    }
+
     /// What a client request was charged on admission; None for the rest.
     fn admitted_bytes(&self) -> Option<usize> {
         match self {
@@ -254,7 +314,7 @@ impl Input {
 struct Ctx {
     /// Each range's state, by range id.
     dbs: Vec<Arc<Db>>,
-    input: smpsc::SyncSender<Input>,
+    input: Router,
     admission: Arc<Admission>,
     /// Paces writes to what storage absorbs (R-LAT-4), from `epoch`.
     pacer: std::sync::Mutex<Pacer>,
@@ -263,9 +323,9 @@ struct Ctx {
     /// leader paces.
     leaders: Arc<Vec<AtomicU64>>,
     /// The storage debt of the followers commits wait for: the worst over
-    /// the ranges this node leads. One value for the node, as there is one
-    /// engine and one pacer.
-    quorum_debt: Arc<std::sync::Mutex<Option<Debt>>>,
+    /// the ranges this node leads, one slot per replica thread. The pacer
+    /// takes the worst slot, as there is one engine and one pacer.
+    quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
     /// Connections to peers for requests this node forwards.
     forwarder: forward::Forwarder,
     cfg: Config,
@@ -275,10 +335,10 @@ struct Ctx {
 pub struct Server {
     pub addr: SocketAddr,
     accept: tokio::task::JoinHandle<()>,
-    input: smpsc::SyncSender<Input>,
-    /// The log writer's way to wake the replica thread; it lives as long
+    input: Router,
+    /// The log writer's way to wake the replica threads; it lives as long
     /// as the server.
-    _wake: Arc<smpsc::SyncSender<Input>>,
+    _wake: Arc<Vec<smpsc::SyncSender<Input>>>,
     leaders: Arc<Vec<AtomicU64>>,
 }
 
@@ -335,21 +395,37 @@ impl Server {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        let (input, input_rx) = smpsc::sync_channel(cfg.input_queue + RAFT_HEADROOM);
-        // The writer wakes the replica thread through the input queue, at
-        // most one wake-up queued at a time. It holds the sender weakly, so
-        // the queue still disconnects once the server is gone.
-        let wake_tx = Arc::new(input.clone());
+        // Replica threads, each driving a share of the ranges: as many as
+        // the node has cores (its CPU quota, in a container), and no more
+        // than it has ranges.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        let threads = match cfg.replica_threads {
+            0 => cores,
+            n => n,
+        }
+        .clamp(1, cfg.ranges.max(1));
+        let (txs, rxs): (Vec<_>, Vec<_>) = (0..threads)
+            .map(|_| smpsc::sync_channel(cfg.input_queue + RAFT_HEADROOM))
+            .unzip();
+        let input = Router(txs);
+        // The writer wakes the replica threads through their input queues,
+        // at most one wake-up queued at a time each. It holds the senders
+        // weakly, so the queues still disconnect once the server is gone.
+        let wake_tx = Arc::new(input.0.clone());
         let wake = Arc::downgrade(&wake_tx);
-        let wake_queued = Arc::new(AtomicBool::new(false));
+        let wake_queued: Vec<Arc<AtomicBool>> = (0..threads)
+            .map(|_| Arc::new(AtomicBool::new(false)))
+            .collect();
         let queued = wake_queued.clone();
         let writer = logwriter::ThreadWriter::spawn(move || {
-            if !queued.swap(true, Ordering::AcqRel)
-                && let Some(tx) = wake.upgrade()
+            let Some(txs) = wake.upgrade() else {
+                return;
+            };
+            for (tx, queued) in txs.iter().zip(&queued) {
                 // A full queue means the replica thread runs anyway.
-                && tx.try_send(Input::Persisted).is_err()
-            {
-                queued.store(false, Ordering::Release);
+                if !queued.swap(true, Ordering::AcqRel) && tx.try_send(Input::Persisted).is_err() {
+                    queued.store(false, Ordering::Release);
+                }
             }
         })
         .map_err(unavailable)?;
@@ -373,7 +449,8 @@ impl Server {
             .iter()
             .map(|&r| {
                 // Invariant: the store opened every range asked for.
-                store.replica(r).expect("opened above").db().clone()
+                let x = store.replica(r).expect("opened above");
+                x.db().clone()
             })
             .collect();
         let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
@@ -388,29 +465,54 @@ impl Server {
         let rt = tokio::runtime::Handle::current();
         let leaders: Arc<Vec<AtomicU64>> =
             Arc::new(ranges.iter().map(|_| AtomicU64::new(0)).collect());
-        let quorum_debt = Arc::new(std::sync::Mutex::new(None));
-        let driver = Driver {
-            leaders: leaders.clone(),
-            quorum_debt: quorum_debt.clone(),
-            wake_queued,
-            admission: admission.clone(),
-            next_tick: Instant::now() + cfg.tick,
-            store,
-            peers: peer_tx,
-            addrs: cfg.peers.clone(),
-            single: voters.len() == 1,
-            cfg: cfg.clone(),
-            waiting: HashMap::new(),
-            next_token: 1,
-            batches: ranges.iter().map(|_| (Vec::new(), 0)).collect(),
-        };
-        std::thread::Builder::new()
-            .name("zeta-replica".into())
-            .spawn(move || {
-                let _rt = rt.enter();
-                driver.run(input_rx);
-            })
-            .map_err(unavailable)?;
+        let quorum_debt: Arc<Vec<_>> =
+            Arc::new((0..threads).map(|_| std::sync::Mutex::new(None)).collect());
+        for (i, ((store, rx), wake_queued)) in store
+            .split(threads)
+            .into_iter()
+            .zip(rxs)
+            .zip(wake_queued)
+            .enumerate()
+        {
+            let driver = Driver {
+                leaders: leaders.clone(),
+                quorum_debt: quorum_debt.clone(),
+                wake_queued,
+                admission: admission.clone(),
+                next_tick: Instant::now() + cfg.tick,
+                store,
+                peers: peer_tx.clone(),
+                addrs: cfg.peers.clone(),
+                single: voters.len() == 1,
+                cfg: cfg.clone(),
+                waiting: HashMap::new(),
+                next_token: 1,
+                batches: ranges.iter().map(|_| (Vec::new(), 0)).collect(),
+                thread: i,
+                maintains: i == 0,
+                // Maintaining stops every thread, so with several it waits
+                // for the memtable to fill or 5 ms; alone it costs nothing
+                // more than it did, so it runs on every pass.
+                maintain_every: if threads == 1 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(5)
+                },
+                next_maintain: Instant::now(),
+            };
+            let rt = rt.clone();
+            std::thread::Builder::new()
+                .name(format!("zeta-replica-{i}"))
+                .spawn(move || {
+                    let _rt = rt.enter();
+                    if i == 0 {
+                        driver.run(rx);
+                    } else {
+                        driver.run_loop(rx);
+                    }
+                })
+                .map_err(unavailable)?;
+        }
         let ctx = Arc::new(Ctx {
             dbs,
             input: input.clone(),
@@ -476,7 +578,9 @@ impl Server {
 /// Owns the node's ranges; runs on its own thread.
 struct Driver {
     leaders: Arc<Vec<AtomicU64>>,
-    quorum_debt: Arc<std::sync::Mutex<Option<Debt>>>,
+    quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
+    /// This thread's number, its slot in `quorum_debt`.
+    thread: usize,
     /// A wake-up from the log writer is queued.
     wake_queued: Arc<AtomicBool>,
     admission: Arc<Admission>,
@@ -492,6 +596,12 @@ struct Driver {
     /// Each range's writes waiting to be proposed together, and their
     /// bytes.
     batches: Vec<(Batch, usize)>,
+    /// Whether this thread maintains the store (freezes and checkpoints),
+    /// and when next: it locks every range, so not on every pass. One
+    /// thread does, thread 0.
+    maintains: bool,
+    maintain_every: Duration,
+    next_maintain: Instant,
 }
 
 /// Writes proposed together in one log entry.
@@ -557,7 +667,7 @@ impl Driver {
 
     fn run_loop(mut self, rx: smpsc::Receiver<Input>) {
         if self.single {
-            for (_, x) in self.store.replicas_mut() {
+            for (_, mut x) in self.store.replicas_mut() {
                 x.campaign();
             }
             self.ready();
@@ -616,7 +726,7 @@ impl Driver {
         }
         let tick = self.cfg.tick;
         let periods = 1 + ((now - self.next_tick).as_nanos() / tick.as_nanos()) as u64;
-        for (_, x) in self.store.replicas_mut() {
+        for (_, mut x) in self.store.replicas_mut() {
             x.tick_elapsed(periods);
         }
         self.next_tick += tick * periods as u32;
@@ -629,12 +739,12 @@ impl Driver {
         }
         match i {
             Input::Raft(range, m) => {
-                if let Some(x) = self.store.replica_mut(range) {
+                if let Some(mut x) = self.store.replica_mut(range) {
                     x.step(m);
                 }
             }
             Input::Peer(range, m) => {
-                if let Some(x) = self.store.replica_mut(range) {
+                if let Some(mut x) = self.store.replica_mut(range) {
                     x.step_peer(m);
                 }
             }
@@ -689,7 +799,7 @@ impl Driver {
         if self.single {
             return;
         }
-        for (_, x) in self.store.replicas_mut() {
+        for (_, mut x) in self.store.replicas_mut() {
             if x.is_leader()
                 && !x.transferring()
                 && let Some(to) = x.transfer_target()
@@ -715,7 +825,7 @@ impl Driver {
 
     /// A range of a client request: `request_range` bounds it by the
     /// node's range count.
-    fn replica(&mut self, range: u32) -> &mut zeta_replica::Replica {
+    fn replica(&mut self, range: u32) -> zeta_replica::store::Guard<'_> {
         // Invariant: every request's range is below the count, and the
         // store opened them all.
         self.store
@@ -771,10 +881,14 @@ impl Driver {
             waiting,
             leaders,
             quorum_debt,
+            thread,
+            maintains,
+            maintain_every,
+            next_maintain,
             ..
         } = self;
         let mut debt: Option<Debt> = None;
-        for (range, x) in store.replicas_mut() {
+        for (range, mut x) in store.replicas_mut() {
             let mut send = |msgs: Vec<RaftMessage>| {
                 for m in msgs {
                     if let Some(tx) = peers.get(&m.to) {
@@ -828,7 +942,15 @@ impl Driver {
             }
         }
         // Invariant: no code panics while holding this lock.
-        *quorum_debt.lock().expect("debt lock poisoned") = debt;
+        *quorum_debt[*thread].lock().expect("debt lock poisoned") = debt;
+        let now = Instant::now();
+        let due = *maintains
+            && (now >= *next_maintain
+                || store.engine().active_bytes() >= store.engine().memtable_bytes());
+        if !due {
+            return;
+        }
+        *next_maintain = now + *maintain_every;
         if let Err(e) = store.maintain() {
             // Invariant: as above, a failed log or engine is fatal.
             eprintln!("fatal storage error: {e}");
@@ -1131,10 +1253,12 @@ async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<
     // the node's engine, and so one pacer, fed one debt for the node.
     let mut debt = ctx.dbs[range as usize].storage_debt();
     // Invariant: no code panics while holding this lock.
-    if let Some(q) = *ctx.quorum_debt.lock().expect("debt lock poisoned")
-        && q.pressure() > debt.pressure()
-    {
-        debt = q;
+    for slot in ctx.quorum_debt.iter() {
+        if let Some(q) = *slot.lock().expect("debt lock poisoned")
+            && q.pressure() > debt.pressure()
+        {
+            debt = q;
+        }
     }
     let now = Instant::now();
     let left = deadline.saturating_duration_since(now).as_nanos() as u64;

@@ -303,7 +303,7 @@ impl Sim {
         let seed = self.seed;
         let Some(store) = self.store(id) else { return };
         let mut outs = Vec::new();
-        for (r, x) in store.replicas_mut() {
+        for (r, mut x) in store.replicas_mut() {
             x.handle_ready()
                 .unwrap_or_else(|e| panic!("seed {seed}: node {id} range {r}: {e}"));
             outs.push((r, x.take_output()));
@@ -429,24 +429,26 @@ impl Sim {
                 output: None,
             });
             self.clients[c].waiting = Some((t, node, now + 400, h, key));
-            let Some(x) = self.store(node).and_then(|s| s.replica_mut(range)) else {
-                continue; // down: the request times out
-            };
-            match input {
-                RegOp::Put(v) => x.propose(Proposal::Write(vec![(
-                    t,
-                    Prepared::new(
-                        BatchOp::Write(WriteOp::Put {
-                            keyspace: KS.into(),
-                            pk: tuple![key],
-                            value: v.to_be_bytes().to_vec(),
-                            keys: None,
-                            cond: None,
-                        }),
-                        None,
-                    ),
-                )])),
-                RegOp::Get => x.read(t),
+            {
+                let Some(mut x) = self.store(node).and_then(|s| s.replica_mut(range)) else {
+                    continue; // down: the request times out
+                };
+                match input {
+                    RegOp::Put(v) => x.propose(Proposal::Write(vec![(
+                        t,
+                        Prepared::new(
+                            BatchOp::Write(WriteOp::Put {
+                                keyspace: KS.into(),
+                                pk: tuple![key],
+                                value: v.to_be_bytes().to_vec(),
+                                keys: None,
+                                cond: None,
+                            }),
+                            None,
+                        ),
+                    )])),
+                    RegOp::Get => x.read(t),
+                }
             }
             self.process(node);
         }
@@ -520,7 +522,7 @@ impl Sim {
         if self.now.is_multiple_of(TICK_MS) {
             for id in 1..=NODES {
                 if let Some(s) = self.store(id) {
-                    for (_, x) in s.replicas_mut() {
+                    for (_, mut x) in s.replicas_mut() {
                         x.tick();
                     }
                 }
@@ -542,7 +544,7 @@ impl Sim {
             if self.cut(from, to) {
                 continue;
             }
-            let Some(x) = self.store(to).and_then(|s| s.replica_mut(range)) else {
+            let Some(mut x) = self.store(to).and_then(|s| s.replica_mut(range)) else {
                 continue;
             };
             match m {
@@ -580,7 +582,7 @@ impl Sim {
                 }
                 let propose = self.now.is_multiple_of(50);
                 for id in 1..=NODES {
-                    let Some(x) = self.store(id).and_then(|s| s.replica_mut(*r)) else {
+                    let Some(mut x) = self.store(id).and_then(|s| s.replica_mut(*r)) else {
                         continue;
                     };
                     if x.db().catalog().by_name.contains_key(KS) {

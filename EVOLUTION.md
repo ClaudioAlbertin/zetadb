@@ -3415,3 +3415,50 @@ yet collected. Garbage collection itself costs W3 nothing measurable.
 as compaction's share does; reads near the threshold pay a second
 lookup and a second memory location per value. T-043 lists ways to cut
 the read cost and what is still to measure.
+
+## E-0103 · 2026-12-18 · Decision · Replica threads, one per core, for groups of ranges
+
+**Context.** A node ran one replica thread, whatever its cores, so it
+used about 1.6 of them (E-0095, E-0096). R-PERF-4 asks for a node that
+scales with its cores; E-0096's experiment showed replica threads per
+group of ranges pay once a node has more than 2 CPUs.
+
+**Decision.** A node runs one replica thread per core
+(`available_parallelism`, which follows a container's CPU quota), no
+more than it has ranges; range `r` is driven by thread `r mod n`. This
+is the experiment of E-0096 made a stated design:
+- `Lsm::write_disjoint` builds a write outside the engine's write lock
+  and takes the lock only to commit; ranges sharing the engine use it,
+  as their keys are disjoint and each range is applied by one thread. It
+  asserts, in release builds too, that no freeze ran meanwhile.
+- Thread 0 alone maintains the store, every 5 ms or when the memtable
+  is full, with every range locked, so the applied indexes a freeze
+  records are exact. With one thread it maintains on every pass, as
+  before.
+- Each thread publishes its ranges' quorum debt in a slot of its own;
+  the pacer takes the worst.
+- The count is derived, not a setting (R-K8S-4); tests may fix it, and a
+  new end-to-end test checks linearizability with two threads driving
+  two ranges each.
+It changes how replication is driven, so it is gated; it was merged
+under the human's blanket approval for the night and is open to
+revisiting.
+
+**Measured.** One node, W2 and W1 over 16 keyspaces in 8 ranges, 64
+clients with 16 requests in flight, 3 runs (W2) and 2 runs (W1) per
+cell, interleaved:
+
+```
+ node CPUs    W2 main   W2 threads   W1 main   W1 threads
+ 2            68.8 k    71.1 k       163 k     152 k
+ 4            72.6 k    86.2 k       208 k     189 k
+ 6            76.2 k    91.0 k       247 k     222 k
+```
+
+At 6 CPUs, W1 with 1, 2, 3 and 6 threads: 258, 250, 241 and 226 k; W2:
+75, 78, 86 and 90 k. Writes gain with threads; reads lose, because each
+strong read asks its range's thread for a permit, and threads that each
+serve fewer requests wake more often for fewer of them. Even main uses
+only about 3 of 6 cores on W1: the permit is the funnel. T-044 takes
+lease reads off the replica threads, which should remove the loss and
+let reads use every core.

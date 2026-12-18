@@ -56,14 +56,20 @@ How to use it:
   Needs an injected applier (inline in the simulator), and care with
   the applied index, checkpoints, snapshot installs and reads that wait
   for an applied index. Replication logic: needs approval.
+- T-044 · 2026-12-18 · Grant lease reads on the request's task. Every
+  strong read asks its range's replica thread for a permit, so reads are
+  funnelled through one thread per range group: W1 on 6 CPUs uses about
+  3 cores, and more replica threads make it slower (E-0103). Under a
+  valid lease a permit needs only the lease and the applied index; the
+  replica thread could publish both, and the read check them before and
+  after taking its snapshot. Consensus logic: gated.
 - T-040 · 2026-12-18 · Scale a node with its cores, from 2 to 64
   (R-PERF-4, E-0098), sharing as little as possible between threads.
-  Today one replica thread does all proposing and applying, so a node
-  uses about 1.6 cores whatever it has. Approaches, not exclusive:
-  - Replica threads per group of ranges: tried (E-0096, branch
-    `exp/range-threads`): no gain on 2 CPUs, +22% with 4 threads on 4
-    CPUs for W2 over 6 ranges. Needs `Lsm::write` to build writes
-    outside its lock. Helps only loads spread over ranges.
+  Approaches, not exclusive:
+  - Replica threads per group of ranges: done (E-0103), one per core.
+    W2 over 8 ranges +19% on 4 and 6 CPUs; reads lose 7-12% while each
+    read permit goes through a replica thread (T-044). Helps only loads
+    spread over ranges; a single hot keyspace is still one thread.
   - Thread-per-core with nothing shared (R-EXEC-1): each core owns its
     ranges, memtable and perhaps its own log, and cores exchange
     messages. Removes the shared memtable, engine lock and pacer, at the

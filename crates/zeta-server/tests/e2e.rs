@@ -918,7 +918,7 @@ impl zeta_core::linearize::Model for Register {
 // spec: R-VER-3, R-HA-1, R-API-6
 #[tokio::test(flavor = "multi_thread")]
 async fn a_real_cluster_history_is_linearizable() {
-    real_cluster_history(1, &["r"]).await;
+    real_cluster_history(1, 0, &["r"]).await;
 }
 
 /// The same with four ranges and keyspaces in three of them: each range
@@ -929,7 +929,18 @@ async fn a_real_cluster_history_is_linearizable() {
 async fn a_real_cluster_of_ranges_history_is_linearizable() {
     let names = three_keyspaces_in_three_ranges(4);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    real_cluster_history(4, &names).await;
+    real_cluster_history(4, 0, &names).await;
+}
+
+/// The same with two replica threads, each driving two of the ranges, so
+/// threads apply ranges concurrently and also interleave several of their
+/// own (R-PERF-4).
+// spec: R-VER-3, R-HA-1, R-PART-5, R-PERF-4
+#[tokio::test(flavor = "multi_thread")]
+async fn ranges_on_shared_replica_threads_stay_linearizable() {
+    let names = three_keyspaces_in_three_ranges(4);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    real_cluster_history(4, 2, &names).await;
 }
 
 /// A register: its keyspace and key.
@@ -960,7 +971,7 @@ fn three_keyspaces_in_three_ranges(ranges: u32) -> Vec<String> {
     by_range.into_values().collect()
 }
 
-async fn real_cluster_history(ranges: u32, keyspaces: &[&str]) {
+async fn real_cluster_history(ranges: u32, threads: u32, keyspaces: &[&str]) {
     use zeta_core::linearize::{Op, Verdict, check};
     const KEYS: u64 = 3;
     let data = temp_path();
@@ -969,6 +980,7 @@ async fn real_cluster_history(ranges: u32, keyspaces: &[&str]) {
         .collect();
     let config = |id| Config {
         ranges,
+        replica_threads: threads,
         ..node_config(id, &peers, &data)
     };
     let mut nodes = BTreeMap::new();

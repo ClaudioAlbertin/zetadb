@@ -25,10 +25,12 @@ read modes do not exist yet (see ROADMAP).
    │      │ (from peers)                │ ask for a read permit, │                  │
    │      │                             │ then run on a snapshot │                  │
    │      ▼                             ▼                        ▼                  │
-   │   bounded input queue (16384) ───────────────────────────────────────────┐    │
+   │   a bounded input queue (16384) per replica thread ──────────────────────┐    │
    │                                                                          ▼    │
-   │   replica thread: drain inputs ─► batch each range's writes (≤1024 ops /      │
-   │   4 MiB) into one proposal ─► Raft tick/step ─► handle_ready per range ─►     │
+   │   replica threads, one per core and at most one per range (range r on        │
+   │   thread r mod n), each: drain inputs ─► batch each range's writes           │
+   │   (≤1024 ops / 4 MiB) into one proposal ─► Raft tick/step ─► handle_ready    │
+   │   per range ─►                                                               │
    │   the store's freeze rule ─► route the output:                               │
    │   messages to peer queues, results and read permits to waiting requests      │
    │      │                                                                        │
@@ -248,9 +250,23 @@ fixed when it is created (`Config::ranges`, kept in the data directory's
 `RANGES` file). A keyspace lives in range `keyspace_range(name)`, an
 FNV-1a hash; `zeta_proto::request_range` maps each request to its range
 for both server and client, and refuses a transaction across ranges. The
-replica thread's inputs carry their range; each range has its own write
+replica threads' inputs carry their range; each range has its own write
 batch, leader, read permits and quorum debt, and the ranges share one
-pacer, as they share the engine. Between nodes, the frame header's
+pacer, as they share the engine.
+
+**Replica threads** (R-PERF-4, E-0103). A node runs one replica thread
+per core (`available_parallelism`, which follows a container's CPU
+quota), and no more than it has ranges; range `r` is driven by thread
+`r mod n`, with its own input queue, and each range sits behind a lock
+in the `Store`. A range's writes are built outside the engine's write
+lock, which is held only to commit them (`Lsm::write_disjoint`): ranges
+own disjoint keys and each is applied by one thread. Thread 0 alone
+maintains the store (freezes and checkpoints), every 5 ms or when the
+memtable is full, with every range locked, so no range applies while the
+memtable freezes and the applied indexes a freeze records are exact.
+Each thread publishes the quorum debt of the ranges it leads in its own
+slot; the pacer takes the worst. With one thread (one core, or one
+range) this is the single replica thread it was. Between nodes, the frame header's
 request id names the range, and each connection opens with a hello
 carrying the sender's range count; a node refuses a peer whose count
 differs. A client asks any node for the topology

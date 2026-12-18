@@ -544,7 +544,8 @@ keeps the guarantee of R-CONS-1.
   costs nothing at the core counts measured. How is open: thread-per-core
   with nothing shared (R-EXEC-1), replica threads per group of ranges, a
   pipeline split across threads, or parallel execution within a range
-  (E-0098, T-040).
+  (E-0098, T-040). Today a node runs replica threads per group of ranges
+  (E-0103); the others stay open.
 
 Standard workloads (1 KiB values unless stated otherwise):
 

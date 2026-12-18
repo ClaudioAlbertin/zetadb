@@ -115,6 +115,19 @@ impl Db {
         })
     }
 
+    /// Run `f` as one atomic engine commit. A range sharing the engine
+    /// builds its writes outside the engine's write lock, so ranges
+    /// applied on different threads build theirs at once (R-PERF-4): its
+    /// keys are its own, and its writes are serialized by `writer` or by
+    /// the one thread applying it.
+    fn commit<T>(&self, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
+        if self.shared {
+            self.store.write_disjoint(f)
+        } else {
+            self.store.write(f)
+        }
+    }
+
     /// This range's keys in the engine: `[lo, hi)`, or to the end.
     fn span(&self) -> (Vec<u8>, Option<Vec<u8>>) {
         layout::range_span(layout::range_of(self.sys))
@@ -711,7 +724,7 @@ impl Db {
                 .collect(),
         };
         self.store.make_room()?;
-        self.store.write(|tx| {
+        self.commit(|tx| {
             tx.insert(&layout::catalog_key(self.sys, name), &def.encode())?;
             record_applied(self.sys, tx, at)
         })?;
@@ -755,7 +768,7 @@ impl Db {
             unique: index.unique,
         });
         self.store.make_room()?;
-        self.store.write(|tx| {
+        self.commit(|tx| {
             tx.insert(&layout::catalog_key(self.sys, keyspace), &def.encode())?;
             record_applied(self.sys, tx, at)
         })?;
@@ -865,7 +878,7 @@ impl Db {
         let mut clock = guard.sessions.clock;
         let mut touched = Vec::new();
         self.store.make_room()?;
-        let results = self.store.write(|w| {
+        let results = self.commit(|w| {
             let mut results = Vec::with_capacity(ops.len());
             for (i, op) in ops.iter().enumerate() {
                 let origin = origins.get(i).copied().flatten();
@@ -975,7 +988,7 @@ impl Db {
             None
         };
         self.store.make_room()?;
-        self.store.write(|w| {
+        self.commit(|w| {
             if let Some(old) = evict {
                 w.remove(&layout::session_key(self.sys, old))?;
                 let (lo, hi) = (
