@@ -88,6 +88,10 @@ How to use it:
   one range's W7 on 6 CPUs uses about 2 cores: at 32 in flight fsync
   latency limits it (102-112k), at 64 the replica thread is 86% busy
   (117k). Past that, only the approaches above add cores to one range.
+  W1 on the same node serves 357-363k reads at 16 and 32 in flight with
+  its network threads using 2.4-2.7 cores: the 4-CPU load generator and
+  the host's networking are the limit there, so reads need a larger
+  host (or several load generators) to find the server's ceiling.
 
 - T-047 · 2026-12-18 · Stop moving allocations between threads on the
   write path (R-EXEC-2). A request's operations are allocated on a
