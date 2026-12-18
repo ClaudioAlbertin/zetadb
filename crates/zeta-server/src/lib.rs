@@ -48,6 +48,7 @@ use protobuf::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
+use zeta_core::hlc::Hlc;
 use zeta_core::lsm::Lsm;
 use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{
@@ -386,6 +387,8 @@ struct Ctx {
     started: Instant,
     /// This node's replica id ([`slot_of`]).
     id: u64,
+    /// The node's clock (R-TXN-7).
+    hlc: Arc<Hlc>,
     /// The newest replica id each slot announced while joining (E-0114):
     /// what the leaders move their ranges' members towards.
     members: Members,
@@ -418,7 +421,7 @@ struct PeerBook {
 impl PeerBook {
     /// Connect to a slot's address, unless it is known already. Runs on
     /// the server's runtime.
-    fn learn(&self, slot: u64, addr: &str, ranges: u32) {
+    fn learn(&self, slot: u64, addr: &str, ranges: u32, hlc: &Arc<Hlc>) {
         // Invariant: no code panics while holding this lock.
         let mut peers = self.peers.lock().expect("peer book lock poisoned");
         match peers.get(&slot) {
@@ -429,7 +432,10 @@ impl PeerBook {
         eprintln!("peer {slot} is at {addr}");
         peers.insert(
             slot,
-            (addr.to_string(), spawn_peer(addr.to_string(), ranges)),
+            (
+                addr.to_string(),
+                spawn_peer(addr.to_string(), ranges, hlc.clone()),
+            ),
         );
         self.generation.fetch_add(1, Ordering::Release);
     }
@@ -512,7 +518,7 @@ impl Ctx {
         {
             if p.slot != self.cfg.id && !p.addr.is_empty() && !self.cfg.peers.contains_key(&p.slot)
             {
-                self.book.learn(p.slot, &p.addr, self.cfg.ranges);
+                self.book.learn(p.slot, &p.addr, self.cfg.ranges, &self.hlc);
             }
             // Invariant: no code panics while holding this lock.
             self.members
@@ -643,6 +649,13 @@ impl Server {
         })
         .map_err(unavailable)?;
         let ranges: Vec<u32> = (0..cfg.ranges).collect();
+        // The node's clock for commit timestamps (R-TXN-7): the system
+        // clock, in milliseconds.
+        let hlc = Arc::new(zeta_core::hlc::Hlc::new(Arc::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64)
+        })));
         let store = Store::open(
             &ReplicaConfig {
                 id,
@@ -651,6 +664,7 @@ impl Server {
                 tuning: cfg.tuning.clone(),
                 seed,
                 record_applied: false,
+                hlc: hlc.clone(),
             },
             &ranges,
             vfs,
@@ -698,7 +712,7 @@ impl Server {
         let mut peer_tx = BTreeMap::new();
         for (&id, a) in &cfg.peers {
             if id != cfg.id {
-                peer_tx.insert(id, spawn_peer(a.clone(), cfg.ranges));
+                peer_tx.insert(id, spawn_peer(a.clone(), cfg.ranges, hlc.clone()));
             }
         }
         let admission = Arc::new(Admission::default());
@@ -767,6 +781,7 @@ impl Server {
                 .map_err(unavailable)?;
         }
         let ctx = Arc::new(Ctx {
+            hlc: hlc.clone(),
             dbs,
             input: input.clone(),
             admission,
@@ -1828,7 +1843,7 @@ pub(crate) async fn dial_peer(addr: &str) -> std::io::Result<TcpStream> {
 
 /// An outgoing connection to one peer, reconnecting as needed. Each
 /// connection starts with a hello naming this node's range count.
-fn spawn_peer(addr: String, ranges: u32) -> mpsc::Sender<PeerMsg> {
+fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Sender<PeerMsg> {
     let (tx, mut rx) = mpsc::channel::<PeerMsg>(4096);
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(20);
@@ -1854,10 +1869,10 @@ fn spawn_peer(addr: String, ranges: u32) -> mpsc::Sender<PeerMsg> {
                 tokio::select! {
                     m = rx.recv() => {
                         let Some(m) = m else { return };
-                        encode_peer(&mut buf, &m);
+                        encode_peer(&mut buf, &m, hlc.peek());
                         while buf.len() < (1 << 20) {
                             match rx.try_recv() {
-                                Ok(m) => encode_peer(&mut buf, &m),
+                                Ok(m) => encode_peer(&mut buf, &m, hlc.peek()),
                                 Err(_) => break,
                             }
                         }
@@ -1889,7 +1904,20 @@ fn spawn_peer(addr: String, ranges: u32) -> mpsc::Sender<PeerMsg> {
     tx
 }
 
-fn encode_peer(buf: &mut BytesMut, m: &PeerMsg) {
+/// Log a peer's timestamp refused for being `ahead` ms ahead of this
+/// node's clock, at most once a second: a bad clock sends many.
+fn clock_jump(ahead: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if LAST.swap(now, Ordering::Relaxed) != now {
+        eprintln!("dropped a peer message: its clock is {ahead} ms ahead of ours");
+    }
+}
+
+/// A frame between nodes: its body starts with the sender's HLC (R-TXN-7).
+fn encode_peer(buf: &mut BytesMut, m: &PeerMsg, hlc: u64) {
     use bytes::BufMut;
     let (kind, range, body) = match m {
         PeerMsg::Raft(r, m) => (
@@ -1900,11 +1928,12 @@ fn encode_peer(buf: &mut BytesMut, m: &PeerMsg) {
         ),
         PeerMsg::Peer(r, m) => (MSG_PEER, *r, prost::Message::encode_to_vec(m)),
     };
-    buf.put_u32(body.len() as u32);
+    buf.put_u32(body.len() as u32 + 8);
     // Between nodes, the request id names the range.
     buf.put_u64(u64::from(range));
     buf.put_u16(kind);
     buf.put_u16(0);
+    buf.put_u64(hlc);
     buf.extend_from_slice(&body);
 }
 
@@ -1993,12 +2022,21 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
             if !hello_ok || range >= ctx.cfg.ranges {
                 break;
             }
+            // The sender's HLC first: one too far ahead is dropped, as
+            // a lost message (R-TXN-7).
+            let Some((ts, body)) = body.split_first_chunk::<8>() else {
+                break;
+            };
+            if let Err(ahead) = ctx.hlc.receive(u64::from_be_bytes(*ts)) {
+                clock_jump(ahead);
+                continue;
+            }
             let input = if h.msg_type == MSG_RAFT {
-                RaftMessage::parse_from_bytes(&body)
+                RaftMessage::parse_from_bytes(body)
                     .map(|m| Input::Raft(range, m))
                     .ok()
             } else {
-                <ipb::PeerMessage as prost::Message>::decode(body.as_slice())
+                <ipb::PeerMessage as prost::Message>::decode(body)
                     .map(|m| Input::Peer(range, m))
                     .ok()
             };
@@ -2861,7 +2899,11 @@ mod tests {
     #[tokio::test]
     async fn a_peer_that_closed_its_end_is_redialed_without_traffic() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _tx = super::spawn_peer(l.local_addr().unwrap().to_string(), 1);
+        let _tx = super::spawn_peer(
+            l.local_addr().unwrap().to_string(),
+            1,
+            Arc::new(zeta_core::hlc::Hlc::logical()),
+        );
         let (first, _) = l.accept().await.unwrap();
         drop(first);
         let again = tokio::time::timeout(Duration::from_secs(2), l.accept()).await;
@@ -2874,7 +2916,11 @@ mod tests {
     #[tokio::test]
     async fn a_peer_that_keeps_closing_is_redialed_with_backoff() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _tx = super::spawn_peer(l.local_addr().unwrap().to_string(), 1);
+        let _tx = super::spawn_peer(
+            l.local_addr().unwrap().to_string(),
+            1,
+            Arc::new(zeta_core::hlc::Hlc::logical()),
+        );
         let mut accepted = 0;
         let end = tokio::time::Instant::now() + Duration::from_millis(1000);
         while let Ok(Ok((c, _))) = tokio::time::timeout_at(end, l.accept()).await {

@@ -128,6 +128,7 @@ fn config(id: u64, seed: u64) -> ReplicaConfig {
         tuning: tuning(),
         seed,
         record_applied: true,
+        hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
     }
 }
 

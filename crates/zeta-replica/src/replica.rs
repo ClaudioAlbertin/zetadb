@@ -119,6 +119,8 @@ pub struct ReplicaConfig {
     pub seed: u64,
     /// Report every applied entry in [`Output::applied`] (for checkers).
     pub record_applied: bool,
+    /// The node's clock, shared by its ranges (R-TXN-7).
+    pub hlc: Arc<zeta_core::hlc::Hlc>,
 }
 
 /// A change to a group's members, one at a time
@@ -168,6 +170,8 @@ impl Prepared {
 struct Batch {
     ops: Vec<BatchOp>,
     origins: Vec<Option<Origin>>,
+    /// The leader's stamp (R-TXN-10).
+    ts: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,6 +276,8 @@ pub struct Replica {
     db: Arc<Db>,
     rng: SimRng,
     tuning: Tuning,
+    /// The node's clock: stamps proposed entries, observes applied ones.
+    hlc: Arc<zeta_core::hlc::Hlc>,
     record_applied: bool,
     /// Proposals by log index, waiting to be applied.
     pending: BTreeMap<u64, Pending>,
@@ -518,6 +524,7 @@ impl Replica {
             db,
             rng: SimRng::new(cfg.seed ^ cfg.id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             tuning: cfg.tuning,
+            hlc: cfg.hlc.clone(),
             record_applied: cfg.record_applied,
             pending: BTreeMap::new(),
             new_reads: Vec::new(),
@@ -1193,7 +1200,7 @@ impl Replica {
                     self.fail(Waiting::Write(tokens), not_leader());
                     return;
                 }
-                let (data, tokens, batch) = join_batch(ops);
+                let (data, tokens, batch) = join_batch(ops, self.hlc.now());
                 self.propose_data(data, Waiting::Write(tokens), Some(batch));
                 return;
             }
@@ -1228,6 +1235,7 @@ impl Replica {
             cmd: Some(cmd),
             // Only older versions' single-transaction entries carry one.
             origin: None,
+            ts: self.hlc.now(),
         }
         .encode_to_vec();
         self.propose_data(data, waiting, None);
@@ -1528,12 +1536,13 @@ impl Replica {
                 {
                     let decoded = decode_batch(index, &e.data)?;
                     assert!(
-                        decoded
-                            .as_ref()
-                            .is_some_and(|d| d.ops == b.ops && d.origins == b.origins),
+                        decoded.as_ref().is_some_and(|d| d.ops == b.ops
+                            && d.origins == b.origins
+                            && d.ts == b.ts),
                         "the entry at {index} does not decode to the ops proposed"
                     );
                 }
+                self.db.stamp_next(b.ts);
                 let results = self
                     .db
                     .apply_batch_from_at(&b.ops, &b.origins, Some(index))
@@ -1547,6 +1556,9 @@ impl Replica {
                 }
                 None
             };
+            // No timestamp this node gives out again is at or below a
+            // commit it applied (R-TXN-10).
+            self.hlc.observe(self.db.commit_ts());
             match self.pending.remove(&index) {
                 Some(p) if p.term == e.term => {
                     let results = results.expect("our proposals are normal, non-empty entries");
@@ -1698,12 +1710,13 @@ impl Replica {
         let cmd = ipb::Command::decode(data)
             .map_err(|e| bad(format!("undecodable command at {index}: {e}")))?;
         let at = Some(index);
+        self.db.stamp_next(cmd.ts);
         // A storage error while applying a committed entry cannot be
         // skipped: it is fatal for this replica.
         let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
         Ok(match cmd.cmd {
             Some(ipb::command::Cmd::Write(b)) => {
-                let b = batch_from_pb(index, b)?;
+                let b = batch_from_pb(index, b, cmd.ts)?;
                 let results = self
                     .db
                     .apply_batch_from_at(&b.ops, &b.origins, at)
@@ -1888,18 +1901,19 @@ enum Applied {
 /// The entry for a batch: a `Command` holding a `WriteBatch` of the ops'
 /// encodings, written as prost would write it (field 1, length-delimited,
 /// at both levels), so the log format is unchanged.
-fn join_batch(ops: Vec<(Token, Prepared)>) -> (Vec<u8>, Vec<Token>, Batch) {
+fn join_batch(ops: Vec<(Token, Prepared)>, ts: u64) -> (Vec<u8>, Vec<Token>, Batch) {
     use prost::encoding::{encode_varint, encoded_len_varint};
     const FIELD_1_LEN: u8 = (1 << 3) | 2;
     let field = |n: usize| 1 + encoded_len_varint(n as u64) + n;
     let len: usize = ops.iter().map(|(_, p)| field(p.encoded.len())).sum();
-    let mut data = Vec::with_capacity(field(len));
+    let mut data = Vec::with_capacity(field(len) + 1 + encoded_len_varint(ts));
     data.push(FIELD_1_LEN); // Command.write
     encode_varint(len as u64, &mut data);
     let mut tokens = Vec::with_capacity(ops.len());
     let mut batch = Batch {
         ops: Vec::with_capacity(ops.len()),
         origins: Vec::with_capacity(ops.len()),
+        ts,
     };
     for (t, p) in ops {
         data.push(FIELD_1_LEN); // WriteBatch.ops
@@ -1909,15 +1923,17 @@ fn join_batch(ops: Vec<(Token, Prepared)>) -> (Vec<u8>, Vec<Token>, Batch) {
         batch.ops.push(p.op);
         batch.origins.push(p.origin);
     }
-    debug_assert_eq!(data.len(), field(len));
+    data.push(11 << 3); // Command.ts, a varint
+    encode_varint(ts, &mut data);
     (data, tokens, batch)
 }
 
-fn batch_from_pb(index: u64, b: ipb::WriteBatch) -> io::Result<Batch> {
+fn batch_from_pb(index: u64, b: ipb::WriteBatch, ts: u64) -> io::Result<Batch> {
     let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
     let mut batch = Batch {
         ops: Vec::with_capacity(b.ops.len()),
         origins: Vec::with_capacity(b.ops.len()),
+        ts,
     };
     for op in b.ops {
         let origin = wire::origin_from_pb(op.origin.clone())
@@ -1940,7 +1956,7 @@ fn decode_batch(index: u64, data: &[u8]) -> io::Result<Option<Batch>> {
         )
     })?;
     match cmd.cmd {
-        Some(ipb::command::Cmd::Write(b)) => Ok(Some(batch_from_pb(index, b)?)),
+        Some(ipb::command::Cmd::Write(b)) => Ok(Some(batch_from_pb(index, b, cmd.ts)?)),
         _ => Ok(None),
     }
 }
@@ -1964,6 +1980,7 @@ mod tests {
             tuning: Tuning::default(),
             seed: 1,
             record_applied: false,
+            hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
         };
         let mut r = Replica::open(cfg, Arc::new(SimVfs::new())).unwrap();
         let settle = |r: &mut Replica| {
@@ -1995,6 +2012,7 @@ mod tests {
         let data = ipb::Command {
             cmd: Some(ipb::command::Cmd::Txn(wire::txn_to_pb(&txn))),
             origin: None,
+            ts: 0,
         }
         .encode_to_vec();
         r.node.propose(vec![], data).unwrap();

@@ -22,6 +22,9 @@ message Command {
   }
   // The transaction's place in its client session, if sent in one.
   zeta.v1.Origin origin = 10;
+  // The leader's HLC when it proposed the entry. Its commit timestamp is
+  // this, or one above the previous entry's if that is higher (R-TXN-10).
+  uint64 ts = 11;
 }
 
 // Writes and transactions from one or more clients, applied in order in

@@ -129,6 +129,7 @@ fn config(id: u64, seed: u64) -> ReplicaConfig {
         },
         seed,
         record_applied: false,
+        hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
     }
 }
 
@@ -1048,7 +1049,7 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     }
     let mut installs = 0;
     for r in RANGES {
-        let mut first: Option<(u64, Vec<Option<u64>>)> = None;
+        let mut first: Option<(Applied, Vec<Option<u64>>)> = None;
         for id in 1..=NODES {
             let x = sim.store(id).unwrap().replica(r).unwrap();
             installs += x.snapshots_installed();
@@ -1060,7 +1061,8 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
                         .map(|r| u64::from_be_bytes(r.value[..8].try_into().unwrap()))
                 })
                 .collect();
-            let state = (x.applied(), vals);
+            // Commit timestamps match on every replica too (R-TXN-10).
+            let state = ((x.applied(), x.db().commit_ts()), vals);
             match &first {
                 None => first = Some(state),
                 Some(f) => assert_eq!(f, &state, "{ctx}: range {r} diverged on node {id}"),
@@ -1100,6 +1102,9 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     }
     (installs, sim.crashes, ops, sim.transfers, sim.stats)
 }
+
+/// A replica's applied index and commit timestamp.
+type Applied = (u64, u64);
 
 /// Every range's accounts hold their funds plus exactly the transfers
 /// recorded as committed, on every replica (R-TXN-6, R-TXN-1).
