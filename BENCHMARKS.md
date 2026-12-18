@@ -96,17 +96,32 @@ Earlier the same morning Zeta read both balances first and committed on
 their versions, two round trips: 19.9 k transfers/s on one node (p99
 9.5 ms, max 331 ms) and 13.3 k on three (p99 10.8 ms, max 893 ms).
 
-## More clients (2026-12-17)
+## More clients (2026-12-18)
 
-One node, W2 and W7 only, the same build and containers, 20 s each
-(`WORKLOADS=w2,w7 scripts/bench-stage2.sh 20 200000 <clients> zeta1,postgres`).
-At 64 clients both systems wait on their commits: Zeta used half of its
-2 CPUs, Postgres all of them (E-0091).
+W2 and W7 only, the same build and containers, 20 s each, one run per
+cell (`WORKLOADS=w2,w7 scripts/bench-stage2.sh 20 200000 <clients>
+zeta1,zeta3,postgres,pgsync`). One node, and three: Zeta's Raft group
+against Postgres with two standbys and quorum commit. At 64 clients every
+system waits on its commits, and throughput is 64 divided by commit
+latency (E-0091, E-0093); 256 clients come closer to capacity.
 
-| ops/s (p99) | Zeta, 64 | Postgres, 64 | Zeta, 256 | Postgres, 256 |
-|---|---|---|---|---|
-| W2 insert | 14.9 k (14 ms) | **24.5 k** (25 ms) | **37.0 k** (18 ms) | 19.3 k (74 ms) |
-| W7 transfer | **24.6 k** (6.7 ms) | 20.9 k (32 ms) | **37.0 k** (14 ms) | 15.8 k (80 ms) |
+| ops/s (p99) | 64 clients | 256 clients |
+|---|---|---|
+| W2 insert, Zeta 1 node | 15.5 k (11 ms) | **42.6 k** (14 ms) |
+| W2 insert, Postgres 1 node | **24.4 k** (25 ms) | 20.5 k (70 ms) |
+| W2 insert, Zeta 3 nodes | 9.6 k (19 ms) | **23.5 k** (27 ms) |
+| W2 insert, Postgres 3 nodes | **11.2 k** (24 ms) | 16.1 k (72 ms) |
+| W7 transfer, Zeta 1 node | **23.2 k** (10 ms) | **33.9 k** (14 ms) |
+| W7 transfer, Postgres 1 node | 20.3 k (35 ms) | 16.8 k (76 ms) |
+| W7 transfer, Zeta 3 nodes | 13.0 k (20 ms) | **24.8 k** (22 ms) |
+| W7 transfer, Postgres 3 nodes | **13.3 k** (11 ms) | 14.2 k (67 ms) |
+
+Run-to-run spread on this host is about ±10% (W7, one node, 64 clients,
+ran 22.7-28.5 k across the alternating runs of E-0093), so 23.2 k against
+the 24.6 k of 2026-12-17 is no change. Zeta loses W2 at 64 clients
+because the engine's flushes and compactions share the one disk with the
+log and slow its fsyncs (E-0091, E-0094); a log on its own volume is
+meant to fix that, but this host has only one disk.
 
 ## One range against six (2026-12-17)
 
