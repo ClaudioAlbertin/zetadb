@@ -1916,7 +1916,8 @@ fn lease_overlap_experiment() {
 /// The read gate (E-0104) opens only under the leader's lease and only
 /// until the end given, stays closed on followers, and closes the moment a
 /// leadership transfer starts, before its TimeoutNow can leave (its target
-/// may win at once): a ticket taken before then no longer holds.
+/// may win at once), whether this node or another asked for it: a ticket
+/// taken before then no longer holds.
 // spec: R-HA-2, R-HA-2a
 #[test]
 fn the_read_gate_closes_before_a_transfer() {
@@ -1952,7 +1953,17 @@ fn the_read_gate_closes_before_a_transfer() {
             .unwrap_or_else(|| panic!("seed {seed}: closed under a lease"));
         assert!(gate.held(ticket, 999), "seed {seed}: lost within the lease");
         assert!(gate.open(1000).is_none(), "seed {seed}: open past its end");
-        x.transfer_leader(other);
+        if seed % 2 == 1 {
+            // A transfer another node asks for: the gate closes as the
+            // request is stepped, before any ready sends its TimeoutNow.
+            let mut m = Message::default();
+            m.set_msg_type(zeta_replica::raft::prelude::MessageType::MsgTransferLeader);
+            m.from = other;
+            m.to = leader;
+            x.step(m);
+        } else {
+            x.transfer_leader(other);
+        }
         assert!(gate.open(10).is_none(), "seed {seed}: open in a transfer");
         assert!(
             !gate.held(ticket, 10),

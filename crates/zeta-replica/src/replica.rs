@@ -764,6 +764,12 @@ impl Replica {
         // Errors here are messages from unknown peers or stale ones; Raft
         // tolerates losing them.
         let _ = self.node.step(msg);
+        if self.node.raft.lead_transferee.is_some() && self.transfer_term != self.term() {
+            // A transfer another node asked for: its TimeoutNow is queued
+            // already, and a tick may abort the transfer before the next
+            // ready, which would then send it without revoking.
+            self.revoke_lease_for_transfer();
+        }
         self.fix_election_timeout();
     }
 

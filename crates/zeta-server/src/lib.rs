@@ -568,9 +568,20 @@ impl Server {
     /// Stop gracefully: hand leadership to a follower first (R-HA-4).
     pub async fn stop(self) {
         let (tx, rx) = smpsc::channel();
+        // Every replica thread acknowledges once it has handed off its own
+        // ranges: wait for all of them, within one deadline.
+        let threads = self.input.0.len();
         if self.input.send(Input::Shutdown(tx)).is_ok() {
-            let _ =
-                tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5))).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                for _ in 0..threads {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if rx.recv_timeout(left).is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
         }
         self.accept.abort();
     }

@@ -84,6 +84,17 @@ How to use it:
   at 2, 4 and 8 cores on this host (10 cores) before choosing; keep the
   range-threads design as the default candidate, open to the others.
 
+- T-044 · 2026-12-18 · From the review of E-0103 and E-0104. (1) No
+  simulated test serves reads through the read gate: move `lease_until`
+  into zeta-replica behind the injected clock and have the simulator
+  serve some reads through `open`/`held`, so a seed can catch a stale
+  read. (2) With several replica threads, thread 0's maintenance locks
+  every range every 5 ms and may wait for the log's fsync meanwhile,
+  stalling every thread; measure its share of p99 and shorten the
+  critical section. (3) On stop, thread 0 stops the storage workers when
+  its own hand-off ends, while other threads may still be handing off.
+  (4) `Config::replica_threads` is a field for tests, not exposed to
+  operators; confirm that this is acceptable under R-K8S-4.
 - T-043 · 2026-12-18 · Blob files (E-0102), what is left. Reads cost
   2-10% more (W1, W4, W5): a second lookup and a second memory location
   per value, and its checksum on every read. Ideas: remember which
