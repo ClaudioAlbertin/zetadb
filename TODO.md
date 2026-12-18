@@ -101,6 +101,24 @@ How to use it:
   on the hot path: reuse buffers per connection, or hand them back to
   the thread that allocated them.
 
+- T-049 · 2026-12-18 · Explain a linearizability failure seen when the
+  simulator confirms gate reads on a later step (branch `exp/gate-delay`,
+  `ZETA_SEED=29`): a read of key 2 opened on the leader (node 1, term 8,
+  lease published to 8260) at 8214 ms and confirmed at 8217 returned
+  version 141, the newest acknowledged write (the next, 143, was invoked
+  at 8218), with the counters a Put leaves; yet the checker cannot place
+  it. Confirming at once passes, with either tick rule. Find whether the
+  gate, the model or the checker is wrong before trusting gate reads
+  that the scheduler delays, which the server's request tasks are. From
+  the review of the simulated gate reads, which noted that `held` never
+  sees time pass in the simulator as committed.
+- T-048 · 2026-12-18 · Simulate clocks that drift. Every node in the
+  simulator ticks in phase on one clock, so the margins that protect
+  leases and read gates against a clock running fast or ticks drifting
+  in phase (R-HA-2, R-HA-2a, `LEASE_MARGIN_TICKS`) are never tested:
+  give each node its own rate and offset within the bounds the spec
+  assumes, and check that reads stay linearizable. From the review of
+  the simulated gate reads.
 - T-046 · 2026-12-18 · Measure tail latency on a file system that does
   not stall every sync at once: on this host btrfs makes every fsync,
   the log's and the engine's alike, take 100-370 ms about every 5 s,

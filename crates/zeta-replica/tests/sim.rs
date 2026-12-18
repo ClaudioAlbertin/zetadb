@@ -446,6 +446,8 @@ struct Sim {
     reads: Vec<Read>,
     /// Whether this step's ticks were delivered yet.
     ticked: bool,
+    /// Draws for gate reads only, apart from `rng`.
+    gate_rng: SimRng,
     /// Attempts answered `NotLeader`.
     rejected: Vec<Token>,
     /// Every client operation as its client saw it.
@@ -473,8 +475,10 @@ struct Stats {
     partitions: u64,
     writes_acked: u64,
     reads_ok: u64,
-    /// Strong reads served through the read gate (E-0104).
+    /// Strong reads served through the read gate (E-0104), and those it
+    /// opened for but whose lease did not hold to the end.
     gate_reads: u64,
+    gate_refused: u64,
     not_leader: u64,
     timeouts: u64,
     snapshots: u64,
@@ -553,6 +557,7 @@ impl Sim {
             acks: Vec::new(),
             reads: Vec::new(),
             ticked: false,
+            gate_rng: SimRng::new(seed ^ 0x9e37_79b9_7f4a_7c15),
             rejected: Vec::new(),
             history: Vec::new(),
             txn_acks: Vec::new(),
@@ -635,6 +640,8 @@ impl Sim {
         }
         self.net.extend(waiting);
         if self.now.is_multiple_of(TICK_MS) {
+            // Each node's ready below follows its own tick at once.
+            self.ticked = true;
             for id in 1..=NODES {
                 let now = self.now;
                 let n = &mut self.nodes[(id - 1) as usize];
@@ -647,7 +654,6 @@ impl Sim {
                     self.ready(id);
                 }
             }
-            self.ticked = true;
         }
         self.drive_clients();
         for id in 1..=NODES {
@@ -837,7 +843,6 @@ impl Sim {
         }
     }
 
-    /// Process a replica's work and route its output.
     /// The time of the next tick a running node has not been given: every
     /// tick before now was delivered (a stalled node is caught up as it
     /// resumes), and this step's, if it has one, once `ticked`.
@@ -849,6 +854,7 @@ impl Sim {
         }
     }
 
+    /// Process a replica's work and route its output.
     fn ready(&mut self, id: u64) {
         let next_tick = self.next_tick();
         let r = self.nodes[(id - 1) as usize]
@@ -1322,7 +1328,11 @@ impl Sim {
                     // Half the reads try the gate first, as the server's
                     // request tasks do. It needs nothing from the replica's
                     // thread, so it serves even while that thread stalls.
-                    if self.rng.chance(1, 2) {
+                    // Their own generator, so that seeds replay the rest of
+                    // a run unchanged. Open, read and confirm happen at one
+                    // instant: reads confirmed on a later step fail one
+                    // seed, not yet explained (T-049).
+                    if self.gate_rng.chance(1, 2) {
                         let gate = r.read_gate();
                         if let Some(ticket) = gate.open(self.now) {
                             let rec = r.db().get(KS, &pk).expect("strong read");
@@ -1332,6 +1342,7 @@ impl Sim {
                                 self.served_read(c, pk, rec);
                                 continue;
                             }
+                            self.stats.gate_refused += 1;
                         }
                     }
                     self.tokens.insert(token, (c, 0));
@@ -1706,6 +1717,7 @@ fn replicated_group_is_consistent_under_faults() {
         total.writes_acked += s.writes_acked;
         total.reads_ok += s.reads_ok;
         total.gate_reads += s.gate_reads;
+        total.gate_refused += s.gate_refused;
         total.not_leader += s.not_leader;
         total.timeouts += s.timeouts;
         total.snapshots += s.snapshots;

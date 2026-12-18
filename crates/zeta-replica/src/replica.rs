@@ -345,8 +345,9 @@ impl ReadGate {
 /// ([`Replica::lease_ticks_left`]), on the clock of `next_tick`, the time
 /// of the next tick the replica has not yet been given, with ticks
 /// `tick` apart; 0 for none. The current tick started one period before
-/// `next_tick`, so the lease ends `left - 1` periods after it; one more
-/// period is taken off as a margin beyond the lease's own. Ticks keep the
+/// `next_tick`, so the lease ends `left - 1` periods after the current
+/// tick, `left - 2` after `next_tick`; one more period is taken off as a
+/// margin beyond the lease's own. Ticks keep the
 /// phase of `next_tick` however late the driver catches up, so the end is
 /// fixed in real time.
 pub fn lease_until(left: u64, next_tick: u64, tick: u64) -> u64 {
