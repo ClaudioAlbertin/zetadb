@@ -611,6 +611,15 @@ blocking apply (E-0037).
   remove a voter the leader no longer hears from once another voter of
   its slot is active. The status page lists each range's
   voters and learners.
+- **Commit timestamps (R-TXN-10, E-0123, E-0130).** Each node has one
+  HLC, from the wall clock in the server and from simulated time in the
+  simulator. A leader stamps each entry it proposes (`Command.ts`); every
+  replica commits it at the stamp, or one above the last commit if that
+  is higher, and moves its own clock up to it. A leader whose last commit
+  is more than a second behind its clock, with nothing in flight,
+  proposes an `Advance` entry, which commits nothing but its timestamp,
+  at most once a second: an idle range's resolved timestamp then trails
+  the clock by a second or so on every replica.
 - Graceful stop transfers leadership to another voter first (R-HA-4); a
   stopped node closes incoming peer connections, so peers reconnect to
   whatever replaces it.

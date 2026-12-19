@@ -19,6 +19,10 @@ message Command {
     zeta.v1.TxnRequest txn = 4;
     // Register a client session (R-API-6).
     zeta.v1.RegisterSessionRequest register_session = 5;
+    // Nothing but a commit timestamp: an idle range's leader proposes one
+    // so that the range's resolved timestamp keeps up with its clock
+    // (R-TXN-10).
+    Advance advance = 6;
   }
   // The transaction's place in its client session, if sent in one.
   zeta.v1.Origin origin = 10;
@@ -26,6 +30,9 @@ message Command {
   // this, or one above the previous entry's if that is higher (R-TXN-10).
   uint64 ts = 11;
 }
+
+// An entry that only moves the range's commit timestamp up to its stamp.
+message Advance {}
 
 // Writes and transactions from one or more clients, applied in order in
 // one commit. Each succeeds or fails on its own; a transaction is all or

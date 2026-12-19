@@ -403,6 +403,17 @@ How to use it:
     and clock with it; the leader could bound it by its clock before
     proposing. A recovery that meets contradictory timestamps stops
     silently rather than reporting the broken invariant;
+  - a leader whose own wall clock runs far ahead stamps entries far in
+    the future, and every replica's commit timestamp and clock follow
+    with no check (the peer-frame guard covers only clocks of other
+    nodes). Idle-range `Advance` entries (E-0130) make this happen with
+    no client write. A leader could refuse to stamp beyond its physical
+    clock plus the allowed jump;
+  - idle-range `Advance` entries cost one log entry per idle range per
+    second, with no budget, and every range a node leads fires on the
+    same tick after an election (no jitter). Measure once splits bring
+    many ranges per node; the per-node side transport is the
+    alternative (E-0130);
   - an install trusts that the sender's history extends the receiver's
     (snapshot timestamps never below the receiver's versions); nothing
     asserts it, and no simulation mixes cross-range transactions,

@@ -947,8 +947,10 @@ The system tolerates, with no data loss:
     timestamp among its unresolved cross-range parts: no change will ever
     commit at or below it. It serves as the range's closed timestamp
     (R-CONS-4) and CDC watermark (R-CDC-3). The leader of an idle range
-    proposes an empty entry once its resolved timestamp lags its clock by
-    more than a second.
+    proposes an empty entry once the range's last commit timestamp lags
+    its clock by more than a second, with nothing else in flight; an
+    unresolved part, which such an entry cannot move past, does not
+    trigger one.
 - **R-REPL-1** The transaction layer and the replication layer are separated
   by a narrow interface. Leaderless consensus (Accord/EPaxos) was rejected for
   now (E-0017) but can be revisited behind that interface.

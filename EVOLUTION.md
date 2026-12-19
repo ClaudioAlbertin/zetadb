@@ -4291,3 +4291,27 @@ versions of a key at the same timestamp are told apart only by which
 source holds them. Every commit now advances the commit timestamp,
 with or without a log index. The test that expected such writes to
 leave it alone changes with this entry.
+
+## E-0130 · 2026-12-19 · Decision · Idle ranges propose entries that only move time
+
+A replica learns that nothing more will commit at or below a timestamp
+only from the entries it applies, so an idle range's resolved
+timestamp stopped at its last write. Follower reads at a recent
+timestamp and CDC watermarks need it to keep up with the clock. The
+owner approved the approach of R-TXN-10: the leader of a range whose
+last commit is more than a second behind its clock, with nothing in
+flight, proposes an `Advance` entry, stamped like any other and
+committing nothing but its timestamp, at most once a second.
+
+The alternative, CockroachDB's per-node side transport, closes the
+timestamps of all of a node's idle ranges in one message per peer, so
+its cost grows with node pairs rather than ranges. It is a second path
+beside Raft with its own correctness argument, and with clusters of one
+range by default (R-PART-5) the per-range entries cost nothing
+measurable. Revisit once splits make thousands of idle ranges per node
+real, with a measurement.
+
+The ranges simulation now runs each node's clock on simulated time, a
+few milliseconds apart, so the entries fire there and replicas are
+checked to agree on every commit timestamp; it fails if the leader
+never proposes them.

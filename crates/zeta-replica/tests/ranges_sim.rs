@@ -52,6 +52,8 @@ const ALL_RANGES: [u32; 4] = [0, 1, 5, QUIET];
 const KEYS: u64 = 3;
 const CLIENTS_PER_RANGE: usize = 2;
 const TICK_MS: u64 = 10;
+/// Where the simulated wall clock starts.
+const WALL_START_MS: u64 = 1_000_000;
 const KS: &str = "k";
 /// Accounts per range, in keyspace `a<range>` of their range.
 const ACCOUNTS: u64 = 2;
@@ -106,7 +108,19 @@ fn seeds(n: u64) -> Vec<u64> {
     }
 }
 
-fn config(id: u64, seed: u64) -> ReplicaConfig {
+/// The simulated wall clock, in milliseconds, before each node's skew.
+type Clock = Arc<AtomicU64>;
+
+/// Node `id`'s view of the simulated wall clock: a few milliseconds off
+/// the others', as real clocks are.
+fn node_hlc(clock: &Clock, id: u64) -> Arc<zeta_core::hlc::Hlc> {
+    let clock = clock.clone();
+    Arc::new(zeta_core::hlc::Hlc::new(Arc::new(move || {
+        clock.load(Ordering::Relaxed) + 7 * id
+    })))
+}
+
+fn config(id: u64, seed: u64, clock: &Clock) -> ReplicaConfig {
     ReplicaConfig {
         id,
         voters: (1..=NODES).collect(),
@@ -129,7 +143,7 @@ fn config(id: u64, seed: u64) -> ReplicaConfig {
         },
         seed,
         record_applied: false,
-        hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
+        hlc: node_hlc(clock, id),
     }
 }
 
@@ -243,6 +257,7 @@ struct Sim {
     rng: SimRng,
     seed: u64,
     now: u64,
+    clock: Clock,
     nodes: Vec<Node>,
     net: Vec<(u64, u64, u32, NetMsg)>,
     seq: u64,
@@ -271,6 +286,7 @@ struct Sim {
 
 impl Sim {
     fn new(seed: u64) -> Sim {
+        let clock: Clock = Arc::new(AtomicU64::new(WALL_START_MS));
         let nodes = (1..=NODES)
             .map(|id| {
                 let vfs = SimVfs::new();
@@ -281,7 +297,7 @@ impl Sim {
                 };
                 let writer = Arc::new(QueueWriter::default());
                 let store = Store::open(
-                    &config(id, seed),
+                    &config(id, seed, &clock),
                     &ALL_RANGES,
                     Arc::new(vfs.clone()),
                     Arc::new(log_vfs.clone()),
@@ -313,6 +329,7 @@ impl Sim {
             rng,
             seed,
             now: 0,
+            clock,
             nodes,
             net: Vec::new(),
             seq: 0,
@@ -580,7 +597,7 @@ impl Sim {
             if n.store.is_none() && (self.now >= n.restart_at || !self.faults) {
                 n.boots += 1;
                 n.writer = Arc::new(QueueWriter::default());
-                let cfg = config(i as u64 + 1, self.seed ^ (n.boots << 48));
+                let cfg = config(i as u64 + 1, self.seed ^ (n.boots << 48), &self.clock);
                 n.store = Some(
                     Store::open(
                         &cfg,
@@ -597,6 +614,8 @@ impl Sim {
 
     fn step(&mut self) {
         self.now += 1;
+        self.clock
+            .store(WALL_START_MS + self.now, Ordering::Relaxed);
         self.restart_due();
         self.faults_step();
         if self.now.is_multiple_of(TICK_MS) {
@@ -1010,6 +1029,23 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     }
     let ctx = format!("seed {seed}");
     check_transfers(&mut sim, &ctx);
+    // Idle for seconds, every range's resolved timestamp still keeps up
+    // with the clock on every replica: its leader proposes entries that
+    // only move it (R-TXN-10).
+    let wall = WALL_START_MS + sim.now;
+    let recent = zeta_core::hlc::from_millis(wall - 2_000);
+    for r in ALL_RANGES {
+        for id in 1..=NODES {
+            let x = sim.store(id).unwrap().replica(r).unwrap();
+            let resolved = x.db().resolved_ts().unwrap();
+            assert!(
+                resolved >= recent,
+                "{ctx}: range {r} on node {id} resolved only up to {} ms, at {} ms",
+                zeta_core::hlc::millis(resolved),
+                wall
+            );
+        }
+    }
     // Settled, every range is led by its preferred node: voter r mod 3 in
     // id order (R-PART-3).
     for r in ALL_RANGES {

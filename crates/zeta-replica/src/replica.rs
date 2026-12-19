@@ -237,6 +237,11 @@ const FETCH_MAX_RETRIES: u32 = 10;
 /// A state pinned for a snapshot is released after this many ticks with no
 /// one fetching it.
 const PIN_IDLE_TICKS: u64 = 100;
+
+/// How far an idle range's last commit may fall behind its leader's clock
+/// before the leader proposes an `Advance` entry, and how often it does
+/// at most (R-TXN-10).
+const ADVANCE_AFTER_MS: u64 = 1_000;
 /// Snapshot chunks this replica serves per tick, at most (R-LAT-3): about
 /// 8 MiB, 80 MB/s at the server's 100 ms tick. Requests beyond it wait for
 /// the next tick, the latest one per peer.
@@ -321,6 +326,8 @@ pub struct Replica {
     fetched: Option<zeta_core::db::SnapshotStage>,
     /// When a peer last used this replica's pinned snapshot state.
     pin_used: u64,
+    /// As leader: the stamp of the last `Advance` entry proposed.
+    advanced_at: u64,
     /// As leader: each follower's last reported storage debt, and when it
     /// arrived.
     follower_debts: BTreeMap<u64, (u64, Debt)>,
@@ -547,6 +554,7 @@ impl Replica {
             fetch: None,
             fetched: None,
             pin_used: 0,
+            advanced_at: 0,
             follower_debts: BTreeMap::new(),
             chunk_budget: CHUNKS_PER_TICK,
             deferred_fetches: BTreeMap::new(),
@@ -688,6 +696,7 @@ impl Replica {
         };
         self.node.tick();
         self.fix_election_timeout();
+        self.advance_if_idle();
         self.try_install();
         if let Some(f) = &mut self.fetch
             && self.ticks >= f.asked + FETCH_RETRY_TICKS
@@ -1061,6 +1070,39 @@ impl Replica {
     /// With a shared engine: this range's state is durable up to `applied`.
     pub fn set_durable(&mut self, applied: u64) {
         self.durable_applied = self.durable_applied.max(applied);
+    }
+
+    /// As leader of a range whose last commit is more than
+    /// [`ADVANCE_AFTER_MS`] behind the clock, with nothing in flight that
+    /// would commit anyway, propose an entry that only moves the commit
+    /// timestamp up to the clock: the range's resolved timestamp then keeps
+    /// up with time, for reads at a timestamp and for CDC (R-TXN-10). At
+    /// most one a second, and none while the range is busy.
+    fn advance_if_idle(&mut self) {
+        if !self.is_leader() || self.paused() {
+            return;
+        }
+        let after = zeta_core::hlc::from_millis(ADVANCE_AFTER_MS);
+        // Read without advancing the clock: most ticks propose nothing.
+        let now = self.hlc.peek().max(self.hlc.wall());
+        if now.saturating_sub(self.db.commit_ts()) <= after
+            || now.saturating_sub(self.advanced_at) <= after
+            || !self.pending.is_empty()
+            || self.node.raft.raft_log.last_index() > self.applied
+        {
+            return;
+        }
+        let now = self.hlc.now();
+        self.advanced_at = now;
+        let data = ipb::Command {
+            cmd: Some(ipb::command::Cmd::Advance(ipb::Advance {})),
+            origin: None,
+            ts: now,
+        }
+        .encode_to_vec();
+        // Dropped (for instance during a leadership transfer): the next
+        // tick may try again after a second.
+        let _ = self.node.propose(vec![], data);
     }
 
     /// Whether applying is paused: a snapshot of this shared-engine range
@@ -1728,6 +1770,10 @@ impl Replica {
                     .map_err(io_err)?;
                 Applied::Write(results)
             }
+            Some(ipb::command::Cmd::Advance(_)) => {
+                self.db.advance_at(at).map_err(io_err)?;
+                Applied::Admin(Ok(()))
+            }
             Some(ipb::command::Cmd::RegisterSession(r)) => {
                 let id = wire::session_from_pb(&r.session)
                     .map_err(|e| bad(format!("bad session at {index}: {e}")))?;
@@ -2074,5 +2120,55 @@ mod tests {
             second.now() > committed,
             "the clock starts past the commits"
         );
+    }
+
+    /// An idle range's leader moves the commit timestamp up to its clock
+    /// once it falls more than a second behind, with one entry, and adds
+    /// none while the range is recent.
+    // spec: R-TXN-10
+    #[test]
+    fn an_idle_leader_keeps_the_commit_timestamp_up_with_its_clock() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use zeta_core::hlc::{Hlc, from_millis, millis};
+        let wall = Arc::new(AtomicU64::new(1_000_000));
+        let w = wall.clone();
+        let cfg = ReplicaConfig {
+            id: 1,
+            voters: vec![1],
+            db: DbOptions::default(),
+            tuning: Tuning::default(),
+            seed: 1,
+            record_applied: false,
+            hlc: Arc::new(Hlc::new(Arc::new(move || w.load(Ordering::Relaxed)))),
+        };
+        let mut r = Replica::open(cfg, Arc::new(SimVfs::new())).unwrap();
+        let step = |r: &mut Replica| {
+            r.tick();
+            for _ in 0..5 {
+                r.handle_ready().unwrap();
+            }
+        };
+        while !r.is_leader() {
+            step(&mut r);
+        }
+        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![]));
+        for _ in 0..5 {
+            step(&mut r);
+        }
+        // Recent: no entries, however many ticks.
+        let index = r.db().applied_index();
+        wall.fetch_add(900, Ordering::Relaxed);
+        for _ in 0..50 {
+            step(&mut r);
+        }
+        assert_eq!(r.db().applied_index(), index, "nothing while recent");
+        // Idle past a second: one entry brings it up to the clock.
+        wall.fetch_add(4_000, Ordering::Relaxed);
+        for _ in 0..50 {
+            step(&mut r);
+        }
+        assert_eq!(r.db().applied_index(), index + 1, "one entry");
+        assert_eq!(millis(r.db().commit_ts()), wall.load(Ordering::Relaxed));
+        assert!(r.db().resolved_ts().unwrap() >= from_millis(wall.load(Ordering::Relaxed)));
     }
 }

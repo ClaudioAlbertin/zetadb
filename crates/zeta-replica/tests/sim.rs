@@ -1693,6 +1693,8 @@ fn replay(
                     }
                 }
             }
+            // Moves only the commit timestamp, which the model has none of.
+            ipb::command::Cmd::Advance(_) => {}
             ipb::command::Cmd::RegisterSession(r) => {
                 model.register_session(wire::session_from_pb(&r.session).unwrap());
             }

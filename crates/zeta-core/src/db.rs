@@ -1166,6 +1166,22 @@ impl Db {
         Ok(results)
     }
 
+    /// Apply an entry that changes nothing but the commit timestamp, as the
+    /// command at log index `at`: an idle range's leader proposes one so
+    /// that the range's resolved timestamp keeps up (R-TXN-10).
+    pub fn advance_at(&self, at: Option<u64>) -> Result<()> {
+        let mut guard = self.lock_writer();
+        let ts = guard.next_ts();
+        self.store.make_room()?;
+        self.commit(ts, |w| record_applied(self.sys, w, at, ts))?;
+        guard.commit_ts = ts;
+        if let Some(i) = at {
+            guard.applied = i;
+            self.written(i, ts);
+        }
+        Ok(())
+    }
+
     /// Register a client session (R-API-6), as the command at log index
     /// `at`. Registering a known session only marks it used. When the table
     /// is full, the session used least recently is evicted with its replies.

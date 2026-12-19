@@ -74,6 +74,11 @@ impl Hlc {
         }
     }
 
+    /// The physical clock now, as a timestamp with no logical part.
+    pub fn wall(&self) -> u64 {
+        from_millis((self.physical)())
+    }
+
     /// The latest timestamp given or observed, without advancing.
     pub fn peek(&self) -> u64 {
         self.last.load(Ordering::Acquire)
