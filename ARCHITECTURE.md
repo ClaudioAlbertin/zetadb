@@ -12,8 +12,9 @@ or 3 nodes runs a fixed set of ranges, each its own Raft group over a
 shared log and engine, with transactions within and across ranges, HLC
 commit timestamps, MVCC reads as of a timestamp, read modes served by
 any replica fresh enough (strong, session, bounded, as of), and change
-feeds readable in the core. Range splits and the meta range, and change
-feeds on the wire, do not exist yet (see ROADMAP).
+feed subscriptions over several keyspaces, served by any replica. Range
+splits and the meta range, and change feed retention, do not exist yet
+(see ROADMAP).
 
 ## 1. Overview
 
@@ -59,13 +60,15 @@ What each box does:
 
 - **`zeta-client`**: one multiplexed connection per node. It sends each
   request to its range's leader, except a read in a mode other than
-  strong, which goes to each node in turn; it follows `NOT_LEADER`
-  redirects, retries what is safe to retry, and keeps the session's
-  latest timestamp (R-CONS-6).
+  strong and a change feed page, which go to each node in turn; it
+  follows `NOT_LEADER` redirects, retries what is safe to retry, keeps
+  the session's latest timestamp (R-CONS-6), and turns feed pages into
+  subscriptions (R-CDC-1).
 - **Network tasks**: a connection task reads frames and starts a
   per-request task (at most 1024 in flight per connection). Strong reads
   ask for a read permit, then run on a snapshot; reads in other modes run
-  on a resolved snapshot, with no permit. Writes and schema changes go to the
+  on a resolved snapshot, with no permit; change feed pages likewise,
+  within a budget of four at once per node. Writes and schema changes go to the
   input queue. `MSG_RAFT` frames from peers go there too.
 - **Input queue**: a bounded queue (16384) per replica thread.
 - **Replica threads**: one per core and at most one per range (range `r`
@@ -119,7 +122,7 @@ flowchart BT
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the request metrics it renders (`metrics.rs`: per-thread shards of atomic counters). The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator |
-| `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6). | zeta-core, zeta-proto, tokio |
+| `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1). | zeta-core, zeta-proto, tokio |
 | `zeta-bench` | Closed-loop load generator for W1–W7 (and W7z) against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
 
 Rule: the async runtime (tokio) and threads live only in shells
@@ -199,7 +202,8 @@ state comparison in the tests and both replica simulations run it.
 are final (defined in §3.5). A **watermark** is that timestamp, reported
 on the last page of a round: a consumer that has applied every change
 so far holds the keyspace exactly as it was at that timestamp. A
-round starts at the range's resolved timestamp `W` and reads, as of `W`,
+round starts at the range's resolved timestamp `W`, or at a `W` the
+request names, and reads, as of `W`,
 the entries after the round's start and at or before `W`, each live
 record at `W`, and ends with the watermark `W`. Its pages keep `W`,
 unless the round outlives the history window: then it carries on from
@@ -208,12 +212,35 @@ changed since, and ends exact with the watermark `W'`. A bootstrap (a
 read from the beginning) skips delete markers up to its first `W`. The
 cursor (format byte 2) holds the keyspace, the round's start, its
 current `W`, that first `W`, and the last entry read. `limit` bounds the
-entries visited, so a page may hold fewer changes. Not yet on the wire.
+entries visited, so a page may hold fewer changes. A request may name
+where a new round ends (`upto`), at most the resolved timestamp (moved
+up to the history floor if below it). Each change carries the cursor
+just after it, and each page the serving replica's resolved timestamp.
 A consumer much slower than the write rate can take long to reach a
 watermark, as each continuation adds what changed meanwhile. A cursor
 does not record the key bounds, and a replica behind a cursor answers
 `NotResolved`. One keyspace per call: merging
 keyspaces and ranges is the client's job.
+
+On the wire (E-0140), a `changes` request reads one page. Any node
+serves it from its own replica, without forwarding first; one behind
+the cursor or the round's end redirects or forwards it to the leader,
+which waits as for an `as_of` read. A node reads at most four pages at
+once and answers others `OVERLOADED` (R-CDC-6). The client's
+`subscribe` reads several keyspaces a page at a time, each from the next
+node in turn, and polls with a growing pause (up to 200 ms) while
+nothing comes. With several keyspaces it ends every round at one
+timestamp, the highest of their last watermarks or, if higher, the
+lowest resolved timestamp they reported, and delivers a watermark only
+when all of them stand at it: each keyspace is exact at its own
+watermark only, and a feed holds each record's latest state, not older
+ones, so a merge by the lowest watermark would not be exact. The first
+round has no common end: each keyspace ends it where it can, and the
+next brings them together. Its cursor holds each keyspace's position,
+not the key bounds, so it resumes only with the same bounds. A page
+that moves through entries counts as progress even if the bounds leave
+them all out; only a round ending where the last did makes the client
+pause.
 
 ### 3.3 Write path
 
@@ -873,7 +900,9 @@ protobuf message. Requests are multiplexed and may complete out of order.
 Bytes fields decode to `bytes::Bytes` (no copy out of the receive buffer); the
 conversion into core types currently copies values once. A write or
 transaction may carry an `Origin` (R-API-6), which the server passes into
-the log entry with the operation. Between nodes, `MSG_RAFT` and `MSG_PEER`
+the log entry with the operation. A read may carry a `ReadMode`
+(R-CONS-3), and every response a timestamp (`Response.ts`, R-CONS-4); a
+`changes` request (op 24) reads one page of a change feed. Between nodes, `MSG_RAFT` and `MSG_PEER`
 frames use the same header, its request id naming the range.
 
 ## 5. Bounding and overload (R-LAT-2, R-API-3)
@@ -894,6 +923,8 @@ each limit and what happens when it is reached.
 | Log size | 1 GiB | leader compacts even if a follower then needs a snapshot |
 | Request deadline | client-set, default 5 s | `DeadlineExceeded`; expired writes are never applied |
 | Scan page | 1000 records or 4 MiB | page ends; cursor returned |
+| Change feed pages read at once | 4 per node; a page visits at most 1000 entries (the client asks for 256) | `Overloaded`, retried by the client after 5 ms |
+| Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 
 ## 6. Testing architecture
 

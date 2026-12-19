@@ -237,6 +237,85 @@ pub fn index_def_from_pb(d: pb::IndexDef) -> IndexDef {
     }
 }
 
+pub fn changes_request_to_pb(r: &zeta_core::ChangesRequest) -> pb::ChangesRequest {
+    use pb::changes_request::From as F;
+    use zeta_core::ChangesFrom;
+    pb::ChangesRequest {
+        keyspace: r.keyspace.clone(),
+        start: Some(bound_to_pb(&r.start)),
+        end: Some(bound_to_pb(&r.end)),
+        from: Some(match &r.from {
+            ChangesFrom::Beginning => F::Beginning(pb::Empty {}),
+            ChangesFrom::Now => F::Now(pb::Empty {}),
+            ChangesFrom::Timestamp(t) => F::Timestamp(*t),
+            ChangesFrom::Cursor(c) => F::Cursor(Bytes::from(c.clone())),
+        }),
+        limit: r.limit,
+        upto: r.upto,
+    }
+}
+
+pub fn changes_request_from_pb(r: pb::ChangesRequest) -> Result<zeta_core::ChangesRequest, Error> {
+    use pb::changes_request::From as F;
+    use zeta_core::ChangesFrom;
+    Ok(zeta_core::ChangesRequest {
+        keyspace: r.keyspace,
+        start: bound_from_pb(r.start)?,
+        end: bound_from_pb(r.end)?,
+        from: match r.from {
+            None => {
+                return Err(Error::InvalidArgument(
+                    "a change feed read needs a start".into(),
+                ));
+            }
+            Some(F::Beginning(_)) => ChangesFrom::Beginning,
+            Some(F::Now(_)) => ChangesFrom::Now,
+            Some(F::Timestamp(t)) => ChangesFrom::Timestamp(t),
+            Some(F::Cursor(c)) => ChangesFrom::Cursor(c.to_vec()),
+        },
+        limit: r.limit,
+        upto: r.upto,
+    })
+}
+
+pub fn changes_page_to_pb(p: zeta_core::ChangesPage) -> pb::ChangesResponse {
+    pb::ChangesResponse {
+        changes: p
+            .changes
+            .into_iter()
+            .map(|c| pb::ChangeEvent {
+                pk: Some(tuple_to_pb(&c.pk)),
+                ts: c.ts,
+                record: c.record.map(record_to_pb),
+                cursor: Bytes::from(c.cursor),
+            })
+            .collect(),
+        watermark: p.watermark,
+        cursor: Bytes::from(p.cursor),
+        resolved: p.resolved,
+    }
+}
+
+pub fn changes_page_from_pb(p: pb::ChangesResponse) -> Result<zeta_core::ChangesPage, Error> {
+    Ok(zeta_core::ChangesPage {
+        changes: p
+            .changes
+            .into_iter()
+            .map(|c| {
+                Ok(zeta_core::Change {
+                    pk: tuple_from_pb(c.pk)?,
+                    ts: c.ts,
+                    record: c.record.map(record_from_pb).transpose()?,
+                    cursor: c.cursor.to_vec(),
+                })
+            })
+            .collect::<Result<_, Error>>()?,
+        watermark: p.watermark,
+        cursor: p.cursor.to_vec(),
+        resolved: p.resolved,
+    })
+}
+
 pub fn record_to_pb(r: Record) -> pb::Record {
     pb::Record {
         pk: Some(tuple_to_pb(&r.pk)),
@@ -627,6 +706,7 @@ pub fn request_range(op: &pb::request::Op, ranges: u32) -> Result<u32, Error> {
         Op::Get(g) => ks(&g.keyspace),
         Op::GetBy(g) => ks(&g.keyspace),
         Op::Scan(s) => ks(&s.keyspace),
+        Op::Changes(c) => ks(&c.keyspace),
         Op::Topology(_) => 0,
         Op::Cross(c) => {
             if c.range >= ranges {

@@ -22,15 +22,23 @@ How to use it:
   1. ~~the changes index and delete markers, maintained by every write
      path~~ done (E-0133);
   2. ~~`subscribe` in the core~~ done (E-0136);
-  3. the wire protocol and the server: streaming, served by followers
-     where possible, on a budget (R-CDC-6), and the client library's
-     merge of ranges by lowest watermark; a cursor on every event, not
-     only every page (R-CDC-4); and retrying `NotResolved` on a
-     follower;
+  3. ~~the wire protocol, the server and the client's `subscribe`~~
+     done (E-0140); a follower behind a cursor redirects to the leader,
+     which waits. Left: the client polls rather than the server pushing;
+     the page budget is a fixed count of four per node, not a measure of
+     the work, and has no test; a round's common end uses the resolved
+     timestamps of the last round, so watermarks trail by about a round;
+     cursors do not record the key bounds; and no test covers a
+     subscription from `now` or a timestamp, one whose round outlives the
+     history, or a follower forwarding a page;
   4. retention of delete markers and `CursorExpired`, including for a
      cursor in the middle of a round, whose deletions after the round's
      first timestamp must still be there;
-  5. the R-VER-7 conformance test in the simulator.
+  5. the R-VER-7 conformance test in the simulator, with leader changes
+     and restarts under a subscription.
+  Noticed while building step 3: the consumer test samples its cursor
+  restarts and round ends at random but never across a server restart
+  or leader change, which step 5 covers.
   Noticed while building step 1: a resolve looks up each record's keyspace with a
   linear scan of the catalog; and no test yet checks that a keyspace
   created without saying gets the cluster's default through the server.

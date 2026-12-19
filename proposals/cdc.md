@@ -78,7 +78,8 @@ cluster's default applies when it is unset (E-0132).
 
 A subscription to a range, from cursor timestamp `c`:
 
-1. `W` = the range's resolved timestamp (R-TXN-10); `Db::at(W)` gives a
+1. `W` = the range's resolved timestamp (R-TXN-10), or one the caller
+   names at or below it *(added by E-0140)*; `Db::at(W)` gives a
    view that no later commit changes (E-0127).
 2. Scan the chosen keyspaces' entries with `c < commit_ts ≤ W`, in
    timestamp order, read each live record at `W`, and emit it; emit a
@@ -99,7 +100,9 @@ cursor inside a round is (`W`, position).
 - **Followers** serve feeds: they resolve timestamps on their own,
   idle ranges included (E-0130).
 - **Several ranges:** the client library merges ranges and reports the
-  lowest of their watermarks.
+  lowest of their watermarks. *(Superseded by E-0140: not exact, as a range ahead
+  holds a later state; the rounds of all ranges end at one timestamp
+  instead.)*
 
 ### Retention
 

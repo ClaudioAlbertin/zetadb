@@ -15,7 +15,7 @@ use zeta_proto::pb::request::Op;
 
 /// Operation names, the `op` label. The last is a request without a
 /// decodable operation.
-pub const OPS: [&str; 15] = [
+pub const OPS: [&str; 16] = [
     "create_keyspace",
     "create_index",
     "put",
@@ -30,6 +30,7 @@ pub const OPS: [&str; 15] = [
     "add",
     "topology",
     "cross",
+    "changes",
     "invalid",
 ];
 
@@ -50,6 +51,7 @@ pub fn op_index(op: Option<&Op>) -> usize {
         Some(Op::Add(_)) => 11,
         Some(Op::Topology(_)) => 12,
         Some(Op::Cross(_)) => 13,
+        Some(Op::Changes(_)) => 14,
         None => INVALID,
     }
 }

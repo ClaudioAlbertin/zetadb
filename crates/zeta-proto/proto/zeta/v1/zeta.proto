@@ -178,6 +178,42 @@ message ScanRequest {
   bytes cursor = 7; // empty: start from the beginning
 }
 
+// One page of a keyspace's change feed (R-CDC-1..4). Any replica serves
+// it from what it has resolved; one that cannot redirects or forwards it
+// to the leader, as for a read in a mode (R-CDC-6).
+message ChangesRequest {
+  string keyspace = 1;
+  Bound start = 2;
+  Bound end = 3;
+  oneof from {
+    Empty beginning = 4;
+    Empty now = 5;
+    uint64 timestamp = 6;
+    bytes cursor = 7;
+  }
+  // Feed entries to visit at most (1 to 1000).
+  uint32 limit = 8;
+  // Where a round starting with this page ends; absent: the replica's
+  // resolved timestamp.
+  optional uint64 upto = 9;
+}
+
+message ChangeEvent {
+  Tuple pk = 1;
+  uint64 ts = 2;
+  Record record = 3; // absent: deleted
+  bytes cursor = 4;  // where to continue from just after this change
+}
+
+message ChangesResponse {
+  repeated ChangeEvent changes = 1;
+  // Present when the page ends a round (R-CDC-3).
+  optional uint64 watermark = 2;
+  bytes cursor = 3;
+  // The serving replica's resolved timestamp.
+  uint64 resolved = 4;
+}
+
 // How fresh a read must be (R-CONS-3); absent: strong. A replica that
 // cannot serve the mode answers NOT_LEADER (with the leader's address)
 // when asked not to forward, and otherwise forwards to the leader, which
@@ -216,6 +252,7 @@ message Request {
     RegisterSessionRequest register_session = 20;
     AddRequest add = 21;
     TopologyRequest topology = 22;
+    ChangesRequest changes = 24;
     // Between nodes only.
     CrossRequest cross = 23;
   }
@@ -432,5 +469,6 @@ message Response {
     TxnResponse txn = 6;
     TopologyResponse topology = 7;
     CrossResponse cross = 8;
+    ChangesResponse changes = 10;
   }
 }

@@ -2219,3 +2219,161 @@ async fn reads_in_every_mode() {
         n.kill();
     }
 }
+
+/// A subscription to keyspaces in several ranges, served by any replica,
+/// holds the database's state at every watermark, across them all: with
+/// cross-range transfers running, its balances always add up. Resumed
+/// from any event's cursor, it carries on (R-CDC-1..4, R-CDC-6).
+// spec: R-CDC-1, R-CDC-2, R-CDC-3, R-CDC-4, R-CDC-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_holds_the_state_at_each_watermark() {
+    use zeta_client::{Event, SubscribeFrom};
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        ranges: 4,
+        ..node_config(id, &peers, &data)
+    };
+    let nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let names = three_keyspaces_in_three_ranges(4);
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    const ACCOUNTS: u64 = 10;
+    const FUNDS: i64 = 1000;
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+        for a in 0..ACCOUNTS {
+            c.put(ks, tuple![a], Vec::new()).await.unwrap();
+            c.add(ks, tuple![a], &[CounterChange::new(0, FUNDS)])
+                .await
+                .unwrap();
+        }
+    }
+    let total = 3 * ACCOUNTS as i64 * FUNDS;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut tasks = Vec::new();
+    for w in 0..4u64 {
+        let (c, names, stop) = (c.clone(), names.clone(), stop.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut i = w;
+            while !stop.load(Ordering::Relaxed) {
+                i = i
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let from = (i >> 33) as usize % 3;
+                let to = (from + 1 + (i >> 40) as usize % 2) % 3;
+                let amount = 1 + (i >> 50) as i64 % 50;
+                let add = |ks: &str, a: u64, d: i64| WriteOp::Add {
+                    keyspace: ks.into(),
+                    pk: tuple![a],
+                    changes: vec![CounterChange::new(0, d).min(0)],
+                    cond: None,
+                };
+                let t = Txn {
+                    conditions: vec![],
+                    ops: vec![
+                        add(&names[from], (i >> 20) % ACCOUNTS, -amount),
+                        add(&names[to], (i >> 24) % ACCOUNTS, amount),
+                    ],
+                };
+                let _ = c.txn(&t).await;
+            }
+        }));
+    }
+    let keyspaces: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let subscribe = |from| {
+        c.subscribe(
+            &keyspaces,
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            from,
+        )
+    };
+    let mut sub = subscribe(SubscribeFrom::Beginning).await.unwrap();
+    let mut state: BTreeMap<(String, Tuple), i64> = BTreeMap::new();
+    let mut watermarks = Vec::new();
+    let mut resumed = false;
+    let mut events = 0u64;
+    let started = std::time::Instant::now();
+    while watermarks.len() < 12 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "watermarks keep coming"
+        );
+        match tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("an event within 10 s")
+            .unwrap()
+        {
+            Event::Change {
+                keyspace,
+                pk,
+                record,
+                cursor,
+                ..
+            } => {
+                match record {
+                    Some(r) => state.insert((keyspace, pk), r.counters[0]),
+                    None => state.remove(&(keyspace, pk)),
+                };
+                events += 1;
+                // Once, stop after a change and resume from its cursor.
+                if !resumed && watermarks.len() >= 4 {
+                    resumed = true;
+                    drop(sub);
+                    sub = subscribe(SubscribeFrom::Cursor(cursor)).await.unwrap();
+                }
+            }
+            Event::Watermark { ts, .. } => {
+                assert!(watermarks.last().is_none_or(|w| ts > *w));
+                assert_eq!(state.len(), 3 * ACCOUNTS as usize, "at {ts}");
+                assert_eq!(
+                    state.values().sum::<i64>(),
+                    total,
+                    "the balances add up at watermark {ts}"
+                );
+                watermarks.push(ts);
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert!(resumed && events > 3 * ACCOUNTS, "{events} events");
+    // Caught up past the last write, it holds the database's state.
+    let last = c.session_ts();
+    let w = loop {
+        match sub.next().await.unwrap() {
+            Event::Watermark { ts, .. } if ts >= last => break ts,
+            Event::Change {
+                keyspace,
+                pk,
+                record,
+                ..
+            } => {
+                match record {
+                    Some(r) => state.insert((keyspace, pk), r.counters[0]),
+                    None => state.remove(&(keyspace, pk)),
+                };
+            }
+            _ => {}
+        }
+    };
+    for ((ks, pk), v) in &state {
+        let then = c
+            .with_read_mode(zeta_client::ReadMode::AsOf(w))
+            .get(ks, pk)
+            .await
+            .unwrap()
+            .unwrap();
+        let r = c.get(ks, pk).await.unwrap().unwrap();
+        assert_eq!(then.counters[0], *v, "{ks} {pk:?} as of {w}");
+        assert_eq!(r.counters[0], *v, "{ks} {pk:?}");
+    }
+    for (_, n) in nodes {
+        n.kill();
+    }
+}

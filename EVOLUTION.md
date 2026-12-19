@@ -4568,3 +4568,39 @@ Rejected: a new error code for "not fresh enough", which would do what
 which costs a slow read its deadline when the follower is cut off.
 The strong read path gained the metadata read; benchmarks are paused, so
 its cost is unmeasured.
+
+## E-0140 · 2026-12-19 · Decision · Change feeds on the wire
+
+- **Pages, polled by the client.** A `changes` request reads one page,
+  as in the core; the client's `subscribe` turns pages into a stream,
+  polling with a pause that grows to 200 ms while nothing comes. A push
+  stream would need server state per subscriber and a new kind of
+  frame, against R-CDC-7's stateless server. Polling costs a delay of up
+  to the pause, small next to an idle range's one-second watermark
+  (E-0130).
+- **Any replica serves it,** as a read in a mode does (E-0139): a page
+  reads what that replica has resolved, and one behind a cursor goes to
+  the leader by redirect or forward. A node reads at most four pages at
+  once and refuses more as overloaded, which the client waits out; a
+  fixed count, not a measure of the work, for now.
+- **Watermarks across ranges.** The proposal (proposals/cdc.md) merged
+  ranges by their lowest watermark. That is not exact: a range ahead
+  holds a later state, and its feed cannot give back the older one, as
+  it keeps each record's latest state only. A request may now name where
+  its round ends (`upto`), and the client ends every keyspace's round at
+  one timestamp, the highest of their last watermarks or the lowest
+  resolved timestamp they reported, whichever is higher, delivering a
+  watermark only when all stand at it. The end-to-end test, with
+  transfers between keyspaces in three ranges, checks that the balances
+  add up at every watermark; it fails when rounds end independently.
+- **A cursor on every change** (R-CDC-4): the position just after that
+  entry in its round. The subscription's cursor holds each keyspace's
+  position; `now` is fixed to a timestamp before the first event, so no
+  cursor ever means "now" again. It does not record the key bounds, as
+  the core's does not: a resume takes the same bounds.
+- **From the review:** a page's place in the budget was held while it
+  was forwarded to the leader, so four slow pages could shut a node's
+  feeds; it now covers the read only. And the client paused after pages
+  that moved through entries without delivering any (a narrow filter),
+  crawling through large keyspaces; only a round ending where the last
+  did counts as idle now.

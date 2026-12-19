@@ -523,6 +523,11 @@ version.
   its state for the subscribed keyspaces and filter equals the database's
   at T. A consumer can therefore build a transactionally consistent view as
   of each watermark.
+  - **Across ranges** (E-0140). A range's feed is exact only at its own
+    watermarks, and holds each record's latest state rather than older
+    ones. A subscription over several ranges therefore ends their rounds
+    at one timestamp, and emits a watermark only when all of them have
+    reached it.
 - **R-CDC-4** **Resume without gaps.** Every event and watermark carries an
   opaque cursor. Reconnecting with a cursor continues from that point:
   delivery is at least once, and no change of state is missed.
@@ -537,6 +542,10 @@ version.
     is created. A keyspace without a feed cannot be subscribed to.
 - **R-CDC-6** CDC MUST NOT affect foreground latency (R-LAT-1). Subscriptions
   are served from followers where possible and run on a budget.
+  - (E-0140) Any replica serves a page of a feed from what it has
+    resolved, and sends one it cannot to the leader as R-WIRE-2 does. A
+    node reads a bounded number of pages at once and refuses others as
+    `OVERLOADED`.
 - **R-CDC-7** [DECIDED] **Clients keep their cursors** (E-0122). The server
   stays stateless: it keeps no subscriptions and no consumer positions, and a
   consumer resumes by presenting the last cursor it processed. Durable named

@@ -364,6 +364,8 @@ impl Input {
 struct Ctx {
     /// Each range's state, by range id.
     dbs: Vec<Arc<Db>>,
+    /// Change feed pages being read (R-CDC-6).
+    feed_reads: AtomicU64,
     input: Router,
     admission: Arc<Admission>,
     /// Each range's lease, for strong reads served on the request's task
@@ -786,6 +788,7 @@ impl Server {
                 .map_err(unavailable)?;
         }
         let ctx = Arc::new(Ctx {
+            feed_reads: AtomicU64::new(0),
             hlc: hlc.clone(),
             dbs,
             input: input.clone(),
@@ -2198,6 +2201,32 @@ async fn strong_read<T>(
     f()
 }
 
+/// Change feed pages a node reads at once, at most (R-CDC-6): each reads
+/// up to a thousand entries and their records, and a feed is never
+/// urgent. Others are refused as overloaded, to retry shortly.
+const MAX_FEED_READS: u64 = 4;
+
+/// A place among the feed pages being read, given back when dropped.
+struct FeedPermit<'a>(&'a AtomicU64);
+
+impl FeedPermit<'_> {
+    fn take(reads: &AtomicU64) -> Result<FeedPermit<'_>, Error> {
+        if reads.fetch_add(1, Ordering::AcqRel) >= MAX_FEED_READS {
+            reads.fetch_sub(1, Ordering::AcqRel);
+            return Err(Error::Overloaded {
+                retry_after_ms: Some(5),
+            });
+        }
+        Ok(FeedPermit(reads))
+    }
+}
+
+impl Drop for FeedPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A read mode other than strong (R-CONS-3).
 #[derive(Clone, Copy)]
 enum Mode {
@@ -2459,8 +2488,10 @@ async fn run(
     // asks for a redirect (R-WIRE-2). With no leader known, it runs here
     // and is answered `NotLeader`. A read that need not be strong runs
     // here first (R-CONS-3).
+    let feed = matches!(req.op, Some(Op::Changes(_)));
     if flags & FLAG_NO_FORWARD == 0
         && mode.is_none()
+        && !feed
         && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
     {
         let range = wire::request_range(op, ctx.cfg.ranges)?;
@@ -2475,7 +2506,7 @@ async fn run(
         }
     }
     // Kept to forward a read this replica is not fresh enough for.
-    let original = mode.map(|_| req.clone());
+    let original = (mode.is_some() || feed).then(|| req.clone());
     let origin = wire::origin_from_pb(req.origin)?;
     let op = req
         .op
@@ -2588,6 +2619,35 @@ async fn run(
                     items,
                     cursor: page.cursor.map(Bytes::from).unwrap_or_default(),
                 })),
+            });
+        }
+        Op::Changes(c) => {
+            let req = wire::changes_request_from_pb(c)?;
+            // On a budget, so that feeds never crowd out foreground
+            // requests (R-CDC-6).
+            // The permit covers the read only, not a forward.
+            let read = {
+                let _permit = FeedPermit::take(&ctx.feed_reads)?;
+                db.changes(&req)
+            };
+            let page = match read {
+                Ok(p) => p,
+                // Behind the cursor or the round's end: the leader waits
+                // for it; any other replica sends it there.
+                Err(e @ (Error::NotResolved { .. } | Error::Locked { .. }))
+                    if ctx.leaders[range as usize].load(Ordering::Relaxed) == ctx.id =>
+                {
+                    return Err(e);
+                }
+                Err(Error::NotResolved { .. } | Error::Locked { .. }) => {
+                    return redirect(ctx, range, original, flags, deadline).await;
+                }
+                Err(e) => return Err(e),
+            };
+            return Ok(pb::Response {
+                // A page reports its watermark instead.
+                ts: 0,
+                result: Some(R::Changes(wire::changes_page_to_pb(page))),
             });
         }
         Op::CreateKeyspace(c) => submit(
