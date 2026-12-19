@@ -238,7 +238,8 @@ Still to do:
   keeps unless created without one (E-0132).
   - ~~The changes index, maintained by every write~~: done (E-0133).
   - Subscribe from the beginning, now, a timestamp or a cursor; resume;
-    watermarks; retention of delete markers (R-CDC-1..6).
+    watermarks; retention of delete markers (R-CDC-1..6). Reading in the
+    core is done (E-0136); the wire, the server and retention are to do.
   - CDC conformance tests (R-VER-7).
 
 ## Stage 5 — Kubernetes and operations

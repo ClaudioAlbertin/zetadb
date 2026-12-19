@@ -402,6 +402,51 @@ pub struct ScanPage {
     pub cursor: Option<Vec<u8>>,
 }
 
+/// Where a change feed read starts (R-CDC-1).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChangesFrom {
+    /// Every live record, then the changes after them.
+    Beginning,
+    /// Only changes after the current resolved timestamp.
+    Now,
+    /// Every record whose state changed after this commit timestamp.
+    Timestamp(u64),
+    /// Where an earlier page ended.
+    Cursor(Vec<u8>),
+}
+
+/// One page of a keyspace's change feed (R-CDC-1..4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangesRequest {
+    pub keyspace: String,
+    /// Primary-key bounds, with the prefix semantics of [`ScanRequest`].
+    pub start: Bound<Tuple>,
+    pub end: Bound<Tuple>,
+    pub from: ChangesFrom,
+    /// Feed entries to visit at most; a page may hold fewer changes.
+    pub limit: u32,
+}
+
+/// A record's latest state, as of its commit timestamp `ts`: `record` is
+/// `None` for a deletion (R-CDC-2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub pk: Tuple,
+    pub ts: u64,
+    pub record: Option<Record>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangesPage {
+    /// In commit order within each record (R-CDC-3).
+    pub changes: Vec<Change>,
+    /// Set when the page ends a round: once a consumer has applied every
+    /// change so far, its state equals the database's at this timestamp.
+    pub watermark: Option<u64>,
+    /// Where to continue; always present, as the feed has no end.
+    pub cursor: Vec<u8>,
+}
+
 /// Does `key` fall within `[start, end]` under the prefix semantics of
 /// [`ScanRequest`]? Structural, independent of the byte encoding.
 pub fn in_bounds(key: &Tuple, start: &Bound<Tuple>, end: &Bound<Tuple>) -> bool {

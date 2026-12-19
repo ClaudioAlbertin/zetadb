@@ -1665,7 +1665,7 @@ impl Db {
 /// The range's state at one commit timestamp ([`Db::at`]).
 pub struct At<'a> {
     db: &'a Db,
-    view: crate::lsm::ReadView,
+    pub(crate) view: crate::lsm::ReadView,
     ts: u64,
 }
 
@@ -1854,7 +1854,11 @@ fn encode_key(t: &Tuple) -> Result<Vec<u8>> {
     Ok(enc)
 }
 
-fn read_record(view: &ReadView, ks: &KeyspaceDef, pk_enc: &[u8]) -> Result<Option<Record>> {
+pub(crate) fn read_record(
+    view: &ReadView,
+    ks: &KeyspaceDef,
+    pk_enc: &[u8],
+) -> Result<Option<Record>> {
     match view.get(&layout::record_key(ks.id, pk_enc))? {
         None => Ok(None),
         Some(b) => Ok(Some(to_record(

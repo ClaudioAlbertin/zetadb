@@ -10,6 +10,7 @@ pub mod crc;
 mod cross;
 pub mod db;
 pub mod error;
+mod feed;
 pub mod hlc;
 pub mod layout;
 pub mod limits;

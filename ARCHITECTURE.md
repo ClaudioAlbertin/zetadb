@@ -126,6 +126,14 @@ its resolve, at the transaction's timestamp, not at its prepare.
 `Db::check_changes` verifies the whole index against the records; every
 state comparison in the tests and both replica simulations run it.
 
+`Db::changes` (`feed.rs`) reads one keyspace's feed a page at a time. A
+round reads, as of the range's resolved timestamp `W`, the entries after
+the cursor's timestamp and at or before `W`, each live record at `W`,
+and ends with the watermark `W`; pages of a round keep its `W`. The
+cursor holds the keyspace, the round's start and `W`, and the last entry
+read. A read from the beginning skips delete markers; `limit` bounds the
+entries visited, so a page may hold fewer changes. Not yet on the wire.
+
 ### 3.3 Write path
 
 ```

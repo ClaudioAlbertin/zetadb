@@ -4450,3 +4450,34 @@ staying text that can be diffed and edited. Existing diagrams in the
 documents were converted; old EVOLUTION entries keep theirs as written,
 since the log is append-only. A layout Mermaid cannot draw faithfully,
 such as exact byte positions, stays as plain text.
+
+## E-0136 · 2026-12-19 · Decision · Reading a change feed in the core
+
+Step 2 of CDC (E-0131): `Db::changes` returns one page of one keyspace's
+feed. A round reads, as of the range's resolved timestamp `W`, the
+entries committed after the cursor's timestamp and at or before `W`, in
+timestamp order, with each live record as it is at `W`, and its last
+page carries the watermark `W`. The cursor keeps the round's `W` and the
+last entry read, so a round's pages see one state, as scan pages do.
+
+Choices made here, none of them visible beyond the core yet:
+- One keyspace per call. A subscription to several keyspaces, like one
+  spanning several ranges, is several streams merged by the lowest
+  watermark; that merge belongs in the client (R-CDC-7).
+- `limit` counts the entries visited, not the changes returned, so a
+  page that a key filter or skipped markers mostly empty still makes
+  bounded progress.
+- A read from the beginning skips delete markers: a consumer starting
+  empty has nothing to delete. From a timestamp or a cursor they are
+  deletes.
+- `Now` answers at once with the resolved timestamp as watermark and a
+  cursor from it.
+- A round under way past the history window fails with
+  `SnapshotExpired` (T-062); the consumer starts over.
+
+Checked by a randomized consumer test: consumers starting from the
+beginning, from now and from past timestamps, some filtered to a key
+prefix, read pages of random sizes between writes and transactions, and
+at every watermark equal the model as of it; each change is the record's
+state at its own timestamp, which changed it. Seven mutations of the
+reader are caught.

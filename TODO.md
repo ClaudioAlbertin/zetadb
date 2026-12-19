@@ -21,8 +21,7 @@ How to use it:
   proposals/cdc.md), in steps:
   1. ~~the changes index and delete markers, maintained by every write
      path~~ done (E-0133);
-  2. `subscribe` in the core: a round from a cursor up to the resolved
-     timestamp, paged at one timestamp, ending in a watermark;
+  2. ~~`subscribe` in the core~~ done (E-0136);
   3. the wire protocol and the server: streaming, served by followers
      where possible, on a budget (R-CDC-6), and the client library's
      merge of ranges by lowest watermark;

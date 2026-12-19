@@ -1,6 +1,15 @@
-//! Change feeds (R-CDC-1..6): which keyspaces keep one.
+//! Change feeds (R-CDC-1..6): which keyspaces keep one, and what a
+//! consumer reading one holds.
 
+mod common;
+
+use common::*;
+use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc;
+use zeta_core::hlc;
+use zeta_core::model::Model;
+use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 
@@ -35,4 +44,231 @@ fn a_keyspace_chooses_its_change_feed_when_created() {
     let db = open(&vfs);
     assert!(db.catalog().get("on").unwrap().changes);
     assert!(!db.catalog().get("off").unwrap().changes);
+}
+
+/// What a consumer of keyspace "a"'s feed holds, and where it reads.
+struct Consumer {
+    state: BTreeMap<Tuple, Record>,
+    from: ChangesFrom,
+    start: Bound<Tuple>,
+    end: Bound<Tuple>,
+    /// Each record's last change timestamp, to check commit order.
+    last: BTreeMap<Tuple, u64>,
+    /// Timestamp below which the feed delivers nothing more.
+    floor: u64,
+    watermarks: u64,
+}
+
+/// The records of keyspace "a" within the bounds, in the model.
+fn records(model: &Model, start: &Bound<Tuple>, end: &Bound<Tuple>) -> BTreeMap<Tuple, Record> {
+    let req = ScanRequest {
+        keyspace: "a".into(),
+        index: None,
+        start: start.clone(),
+        end: end.clone(),
+        reverse: false,
+        limit: 1,
+        cursor: None,
+    };
+    model
+        .scan_all(&req)
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.record.pk.clone(), i.record))
+        .collect()
+}
+
+/// The model as of timestamp `ts`: the last state committed at or below it.
+fn state_at(history: &[(u64, Model)], ts: u64) -> &Model {
+    let i = history.partition_point(|(t, _)| *t <= ts);
+    assert!(i > 0, "no state at {ts}");
+    &history[i - 1].1
+}
+
+/// Random writes and transactions, with consumers that start from the
+/// beginning, from now and from a past timestamp, some narrowed to a key
+/// prefix, reading pages of random sizes between writes. At every
+/// watermark a consumer's state equals the database's at that timestamp;
+/// each record's changes arrive in commit order, after the consumer's
+/// start and at or below the watermark.
+// spec: R-CDC-1, R-CDC-2, R-CDC-3, R-CDC-4
+#[test]
+fn a_consumer_holds_the_database_state_at_each_watermark() {
+    for seed in seeds(20) {
+        let mut rng = SimRng::new(seed);
+        let ctx = format!("seed {seed}");
+        let vfs = Arc::new(SimVfs::new());
+        let opts = DbOptions {
+            memtable_bytes: 16 << 10,
+            ..DbOptions::default()
+        };
+        let db = Db::open(vfs, "state", opts).unwrap();
+        let mut model = Model::new();
+        setup(&db, &mut model);
+        let mut history = vec![(db.commit_ts(), model.clone())];
+        let mut consumers: Vec<Consumer> = Vec::new();
+        let mut ms = 1_000_000u64;
+        let mut at = db.applied_index();
+        for step in 0..300 {
+            // Start a consumer now and then.
+            if consumers.len() < 4 && rng.chance(1, 30) {
+                let (start, end) = if rng.chance(1, 3) {
+                    let p = small_tuple(&mut rng, 1, 1);
+                    (Bound::Included(p.clone()), Bound::Included(p))
+                } else {
+                    (Bound::Unbounded, Bound::Unbounded)
+                };
+                let (from, state, floor) = match rng.below(3) {
+                    0 => (ChangesFrom::Beginning, BTreeMap::new(), 0),
+                    1 => {
+                        let t = db.commit_ts();
+                        let page = db
+                            .changes(&ChangesRequest {
+                                keyspace: "a".into(),
+                                start: start.clone(),
+                                end: end.clone(),
+                                from: ChangesFrom::Now,
+                                limit: 10,
+                            })
+                            .unwrap();
+                        assert!(page.changes.is_empty(), "{ctx}");
+                        assert_eq!(page.watermark, Some(t), "{ctx}: now is resolved");
+                        let s = records(state_at(&history, t), &start, &end);
+                        (ChangesFrom::Cursor(page.cursor), s, t)
+                    }
+                    _ => {
+                        let i = rng.below(history.len());
+                        let t = history[i].0;
+                        let s = records(&history[i].1, &start, &end);
+                        (ChangesFrom::Timestamp(t), s, t)
+                    }
+                };
+                consumers.push(Consumer {
+                    state,
+                    from,
+                    start,
+                    end,
+                    last: BTreeMap::new(),
+                    floor,
+                    watermarks: 0,
+                });
+            }
+            ms += rng.range(0, 300);
+            at += 1;
+            db.stamp_next(hlc::from_millis(ms));
+            if rng.chance(1, 4) {
+                let t = txn(&mut rng);
+                let a = db.write_txn_at(&t, Some(at)).unwrap();
+                assert!(same_txn(&a, &model.apply_txn(&t)), "{ctx}");
+            } else {
+                let ops: Vec<WriteOp> = (0..rng.range(1, 4)).map(|_| write_op(&mut rng)).collect();
+                for (g, op) in db.write_batch_at(&ops, Some(at)).unwrap().iter().zip(&ops) {
+                    assert!(same(g, &model.apply(op)), "{ctx}");
+                }
+            }
+            history.push((db.commit_ts(), model.clone()));
+            if rng.chance(1, 10) {
+                db.checkpoint().unwrap();
+                while db.background_work().unwrap() {}
+            }
+            for c in &mut consumers {
+                for _ in 0..rng.range(0, 4) {
+                    let page = db
+                        .changes(&ChangesRequest {
+                            keyspace: "a".into(),
+                            start: c.start.clone(),
+                            end: c.end.clone(),
+                            from: c.from.clone(),
+                            limit: rng.range(1, 6) as u32,
+                        })
+                        .unwrap();
+                    for ch in &page.changes {
+                        assert!(
+                            in_bounds(&ch.pk, &c.start, &c.end),
+                            "{ctx}: change outside the filter"
+                        );
+                        assert!(
+                            ch.ts > c.floor,
+                            "{ctx}: step {step}: change at {} not after {}",
+                            ch.ts,
+                            c.floor
+                        );
+                        // The change is the record's state as committed at
+                        // its timestamp, which changed it (R-CDC-2).
+                        let then = state_at(&history, ch.ts).get("a", &ch.pk).unwrap();
+                        assert_eq!(then, ch.record, "{ctx}: state at {}", ch.ts);
+                        let before = state_at(&history, ch.ts - 1).get("a", &ch.pk).unwrap();
+                        assert_ne!(before, then, "{ctx}: no change at {}", ch.ts);
+                        if let Some(l) = c.last.insert(ch.pk.clone(), ch.ts) {
+                            assert!(ch.ts > l, "{ctx}: {:?} out of commit order", ch.pk);
+                        }
+                        match &ch.record {
+                            Some(r) => {
+                                assert_eq!(r.pk, ch.pk, "{ctx}");
+                                c.state.insert(ch.pk.clone(), r.clone());
+                            }
+                            None => {
+                                c.state.remove(&ch.pk);
+                            }
+                        }
+                    }
+                    c.from = ChangesFrom::Cursor(page.cursor);
+                    if let Some(w) = page.watermark {
+                        for ch in &page.changes {
+                            assert!(ch.ts <= w, "{ctx}: change above the watermark");
+                        }
+                        let want = records(state_at(&history, w), &c.start, &c.end);
+                        assert!(
+                            c.state == want,
+                            "{ctx}: step {step}: at watermark {w}, consumer {:?}, database {:?}",
+                            c.state.keys().collect::<Vec<_>>(),
+                            want.keys().collect::<Vec<_>>()
+                        );
+                        c.floor = w;
+                        c.watermarks += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        for c in &consumers {
+            assert!(
+                c.watermarks > 0 || c.floor > 0,
+                "{ctx}: a consumer reached no watermark"
+            );
+        }
+    }
+}
+
+/// A keyspace without a feed refuses to be read, and a cursor works only
+/// for the keyspace it came from.
+// spec: R-CDC-4, R-CDC-5
+#[test]
+fn a_feed_read_checks_its_keyspace_and_cursor() {
+    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+    let mut model = Model::new();
+    setup(&db, &mut model);
+    db.create_keyspace("c", &[]).unwrap();
+    let req = |ks: &str, from: ChangesFrom| ChangesRequest {
+        keyspace: ks.into(),
+        start: Bound::Unbounded,
+        end: Bound::Unbounded,
+        from,
+        limit: 10,
+    };
+    assert!(matches!(
+        db.changes(&req("b", ChangesFrom::Beginning)),
+        Err(Error::InvalidArgument(_))
+    ));
+    let page = db.changes(&req("a", ChangesFrom::Beginning)).unwrap();
+    assert!(matches!(
+        db.changes(&req("c", ChangesFrom::Cursor(page.cursor.clone()))),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        db.changes(&req("a", ChangesFrom::Cursor(vec![1, 2, 3]))),
+        Err(Error::InvalidArgument(_))
+    ));
+    db.changes(&req("a", ChangesFrom::Cursor(page.cursor)))
+        .unwrap();
 }
