@@ -60,7 +60,7 @@ node):
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--ranges N` | 1 | How many ranges keyspaces are spread over, each with its own leader. More ranges let more nodes lead writes at once. It cannot change after the cluster is created, until ranges split by themselves (planned). |
+| `--ranges N` | 1 | How many ranges keyspaces are spread over, each with its own leader. Each new keyspace goes whole to the range holding the fewest. More ranges let more nodes lead writes at once. It cannot change after the cluster is created, until ranges split by themselves (planned). |
 | `--changes on\|off` | on | Whether a keyspace created without saying keeps a change feed. |
 
 Other flags:
