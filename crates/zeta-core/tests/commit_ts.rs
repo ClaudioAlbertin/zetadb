@@ -35,7 +35,8 @@ fn commit_timestamps_follow_stamps_and_always_increase() {
     assert_eq!(apply(50), 101, "a stamp below: just above the last");
     assert_eq!(apply(101), 102, "a stamp equal to the last: above it");
     assert_eq!(apply(500), 500);
-    // A write outside replication has no commit timestamp.
+    // A write outside replication commits just above the last too, so
+    // that a key's versions keep distinct, growing timestamps (E-0129).
     db.write_batch_at(
         &[WriteOp::Put {
             keyspace: "k".into(),
@@ -47,5 +48,6 @@ fn commit_timestamps_follow_stamps_and_always_increase() {
         None,
     )
     .unwrap();
-    assert_eq!(db.commit_ts(), 500);
+    assert_eq!(db.commit_ts(), 501);
+    assert_eq!(db.resolved_ts().unwrap(), 501, "and it is stored");
 }

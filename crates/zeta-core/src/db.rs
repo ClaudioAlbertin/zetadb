@@ -835,9 +835,10 @@ impl Db {
             tx.insert(&layout::catalog_key(self.sys, name), &def.encode())?;
             record_applied(self.sys, tx, at, ts)
         })?;
+        // With or without a log index: the next commit goes above it.
+        w.commit_ts = ts;
         if let Some(i) = at {
             w.applied = i;
-            w.commit_ts = ts;
             self.written(i, ts);
         }
         w.catalog_changes += 1;
@@ -881,9 +882,10 @@ impl Db {
             tx.insert(&layout::catalog_key(self.sys, keyspace), &def.encode())?;
             record_applied(self.sys, tx, at, ts)
         })?;
+        // With or without a log index: the next commit goes above it.
+        w.commit_ts = ts;
         if let Some(i) = at {
             w.applied = i;
-            w.commit_ts = ts;
             self.written(i, ts);
         }
         w.catalog_changes += 1;
@@ -1155,9 +1157,10 @@ impl Db {
         for (id, at) in touched {
             guard.sessions.touch(id, at);
         }
+        // With or without a log index: the next commit goes above it.
+        guard.commit_ts = ts;
         if let Some(i) = at {
             guard.applied = i;
-            guard.commit_ts = ts;
             self.written(i, ts);
         }
         Ok(results)
@@ -1208,9 +1211,10 @@ impl Db {
         }
         guard.sessions.clock = clock;
         guard.sessions.touch(id, clock);
+        // With or without a log index: the next commit goes above it.
+        guard.commit_ts = ts;
         if let Some(i) = at {
             guard.applied = i;
-            guard.commit_ts = ts;
             self.written(i, ts);
         }
         Ok(())

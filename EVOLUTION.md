@@ -4280,3 +4280,14 @@ Reading pages at a timestamp exposed two bugs in E-0127:
 - **Writes with no log index never stored their commit timestamp**, only
   advancing it in memory, so a cursor took a stale one and a reopen lost
   it. Every commit now stores it.
+
+## E-0129 · 2026-12-19 · Discovery · Every commit advances the commit timestamp
+
+A write with no log index (a database used without replication, and
+most tests) committed at one above the last commit timestamp but left
+that timestamp where it was, so consecutive such writes shared one
+timestamp. E-0128 made them store it, which exposed the gap: two
+versions of a key at the same timestamp are told apart only by which
+source holds them. Every commit now advances the commit timestamp,
+with or without a log index. The test that expected such writes to
+leave it alone changes with this entry.
