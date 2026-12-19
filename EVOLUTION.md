@@ -4440,3 +4440,13 @@ what the diff makes false; and each session ends with a cheap read-only
 audit of both documents against its commits. A mechanical lint (such as
 checking the layout table against `layout.rs`) was considered and left
 out: it catches only a narrow class of drift.
+
+## E-0135 · 2026-12-19 · Reversal · Diagrams in Mermaid instead of ASCII
+
+E-0026 set diagrams in plain ASCII, so they would read the same
+everywhere and diff cleanly. The owner reversed this: diagrams are now
+Mermaid, which renders as a diagram on GitHub and in most editors while
+staying text that can be diffed and edited. Existing diagrams in the
+documents were converted; old EVOLUTION entries keep theirs as written,
+since the log is append-only. A layout Mermaid cannot draw faithfully,
+such as exact byte positions, stays as plain text.

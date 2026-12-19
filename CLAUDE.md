@@ -26,9 +26,12 @@ Humans own the **intent** (the spec) and approve the changes listed in
    EVOLUTION.md record the outcome; a proposal stays as the reasoning,
    marked when superseded.
 
-Diagrams in these documents are **plain ASCII**, inside code blocks. No
-Mermaid, D2 or images: ASCII renders everywhere, and humans and agents can
-diff and edit it.
+Diagrams in these documents are **Mermaid**, in ```mermaid code blocks
+(E-0135): text that renders as a diagram on GitHub and in most editors,
+and that humans and agents can still diff and edit. Flowcharts for boxes
+and arrows, sequence diagrams for message exchanges, state diagrams for
+state machines. A layout Mermaid cannot draw faithfully, such as exact
+byte positions, stays as plain text in a code block. No images.
 
 If the code disagrees with the spec, either fix the code or propose a spec
 change. Never leave the two disagreeing.
