@@ -36,9 +36,16 @@ How to use it:
   A bootstrap of a large keyspace reads at one timestamp for longer
   than the 30 s of history kept, so it depends on T-062.
   The one approved benchmark run after step 1 is done (BENCHMARKS.md,
-  2026-12-19); it could not isolate the index's cost. Measuring it
-  needs `--changes on` against `off` on one build, interleaved, which
-  needs the owner's approval while benchmarks are paused.
+  2026-12-19); it could not isolate the index's cost (T-065).
+- T-065 · 2026-12-19 · Measure what the change feed index costs writes,
+  properly. The single run after E-0133 compared builds twenty commits
+  apart, one run each, on a host whose write numbers move by up to 40%,
+  so only W7's drop (three feed entries per transfer) stands out. Run
+  one build with `--changes on` against `--changes off`, every
+  workload, one and three nodes, five runs per configuration
+  interleaved, and report the difference with its spread; profile W7 if
+  it holds. Needs the owner's go-ahead while benchmarks are paused, and
+  enough free disk (about 13 GiB was free on 2026-12-19).
 
 - T-061 · 2026-12-18 · After Stage 4's commit timestamps, MVCC and CDC,
   build the meta range (M3 of `proposals/multi-raft.md`): the
