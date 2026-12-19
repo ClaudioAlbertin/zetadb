@@ -4533,3 +4533,38 @@ can still fail, retryably, if the floor races ahead of it. Rejected:
 capping a round's size, which bounds the time but not a slow consumer's.
 The cursor gained a field and its format byte went to 2; cursors are not
 yet on the wire or stored, so nothing held one.
+
+## E-0139 · 2026-12-19 · Decision · Read modes on the wire
+
+R-CONS-3..6 on the wire, with follower reads:
+- **No separate closed timestamp.** A replica's resolved timestamp is
+  already a promise that nothing will commit at or below it, applied
+  from the log on followers as on the leader, and idle ranges keep it
+  moving (E-0130). It is what a follower serves from.
+- **Where a read runs.** A read in a mode other than strong runs on the
+  node that gets it, before any forwarding. `session` and `bounded` read
+  at the replica's resolved timestamp if that is fresh enough; `as_of`
+  and a scan's later pages read at their own timestamp. A replica that
+  cannot (too far behind, a short history after a snapshot install, or
+  a cross-range lock above the resolved timestamp) sends the read to the
+  leader through the existing redirect or forward (R-WIRE-2), so the
+  client needs no new error. The leader serves `session` and `bounded`
+  as strong reads, always fresh enough, and makes `as_of` wait as before
+  (R-CONS-5). A follower never waits, and never starts a recovery of a
+  cross-range transaction it meets.
+- **Timestamps in responses.** Every response carries one (R-CONS-4). A
+  strong read reports its snapshot's commit timestamp, which costs one
+  more point read of a metadata key. A write reports the range's commit
+  timestamp after it applied, read without the writer's lock: at or
+  above the write's, which is all a session needs, and the replica code
+  is untouched. A cross-range transaction reports its own timestamp.
+- **The session** is the client handle and its clones: the highest
+  timestamp any of its responses reported. Reads in a mode go to each
+  node in turn, spreading the load; zones would let it pick the nearest
+  (T-066).
+
+Rejected: a new error code for "not fresh enough", which would do what
+`NOT_LEADER` already does; and waiting on a follower before redirecting,
+which costs a slow read its deadline when the follower is cut off.
+The strong read path gained the metadata read; benchmarks are paused, so
+its cost is unmeasured.

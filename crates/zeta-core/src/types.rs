@@ -398,6 +398,8 @@ pub struct ScanItem {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanPage {
     pub items: Vec<ScanItem>,
+    /// The commit timestamp of the state read (R-CONS-4).
+    pub ts: u64,
     /// Present when more results may follow; pass it back to continue.
     pub cursor: Option<Vec<u8>>,
 }

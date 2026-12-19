@@ -15,7 +15,7 @@ deterministic simulation, grows with the code from the start.
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
 | 3 | Multiple ranges, timestamps and transactions | mostly done (2026-12-18): fixed ranges, routing, cross-range transactions; meta range and splits to do |
-| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, the CDC index and reading feeds in the core; read modes and feeds on the wire to do |
+| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, the CDC index and reading feeds in the core; feeds on the wire to do |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
 
@@ -228,9 +228,10 @@ Still to do:
   a review of time-based history retention (T-062).
 
 - **Snapshots and follower reads.**
-  - Closed timestamps.
+  - ~~Closed timestamps~~: done, the resolved timestamp serves (E-0130).
   - Follower reads in the `session`, `bounded` and `as_of` modes
-    (R-CONS-3..6).
+    (R-CONS-3..6): partly done (E-0139), on the wire and tested end to
+    end; the simulator checks and the rest of T-066 remain.
   - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
     at the first page's timestamp (E-0128).
 - **Change data capture** (E-0131): a state feed, the current state then

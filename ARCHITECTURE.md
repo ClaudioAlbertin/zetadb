@@ -10,9 +10,10 @@
 **Current state (2026-12-19): stages 3 and 4 in progress.** A cluster of 1
 or 3 nodes runs a fixed set of ranges, each its own Raft group over a
 shared log and engine, with transactions within and across ranges, HLC
-commit timestamps, MVCC reads as of a timestamp, and change feeds readable in the core.
-Range splits and the meta range, read modes on the wire, and change
-feeds on the wire do not exist yet (see ROADMAP).
+commit timestamps, MVCC reads as of a timestamp, read modes served by
+any replica fresh enough (strong, session, bounded, as of), and change
+feeds readable in the core. Range splits and the meta range, and change
+feeds on the wire, do not exist yet (see ROADMAP).
 
 ## 1. Overview
 
@@ -57,11 +58,14 @@ flowchart TD
 What each box does:
 
 - **`zeta-client`**: one multiplexed connection per node. It sends each
-  request to its range's leader, follows `NOT_LEADER` redirects and retries
-  what is safe to retry.
+  request to its range's leader, except a read in a mode other than
+  strong, which goes to each node in turn; it follows `NOT_LEADER`
+  redirects, retries what is safe to retry, and keeps the session's
+  latest timestamp (R-CONS-6).
 - **Network tasks**: a connection task reads frames and starts a
-  per-request task (at most 1024 in flight per connection). Reads ask for a
-  read permit, then run on a snapshot. Writes and schema changes go to the
+  per-request task (at most 1024 in flight per connection). Strong reads
+  ask for a read permit, then run on a snapshot; reads in other modes run
+  on a resolved snapshot, with no permit. Writes and schema changes go to the
   input queue. `MSG_RAFT` frames from peers go there too.
 - **Input queue**: a bounded queue (16384) per replica thread.
 - **Replica threads**: one per core and at most one per range (range `r`
@@ -115,7 +119,7 @@ flowchart BT
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the request metrics it renders (`metrics.rs`: per-thread shards of atomic counters). The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator |
-| `zeta-client` | Rust client: multiplexed requests over one connection to the leader; redirects and retries (R-API-5). | zeta-core, zeta-proto, tokio |
+| `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6). | zeta-core, zeta-proto, tokio |
 | `zeta-bench` | Closed-loop load generator for W1–W7 (and W7z) against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
 
 Rule: the async runtime (tokio) and threads live only in shells
@@ -600,7 +604,26 @@ that, the read asks the replica thread for a **read permit**:
   machine has applied up to the current commit index, usually at once.
 - Otherwise the read waits for a ReadIndex round.
 
-A follower answers `NOT_LEADER` with the leader's address.
+A follower answers a strong read `NOT_LEADER` with the leader's address,
+or forwards it to the leader if the client did not ask for redirects.
+
+A read in another mode (R-CONS-3, E-0139) runs on whichever node gets
+it, without forwarding first (`fresh` in the server). `as_of` reads at
+its timestamp, a later page of a scan at its cursor's, and `session` and
+`bounded` at the replica's resolved timestamp, if that is at or after
+the session's timestamp, or within the staleness bound by the node's
+clock. A replica that cannot serve the read, because its resolved
+timestamp is too low or its history too short, redirects or forwards it
+to the leader, which serves `session` and `bounded` as strong reads and
+makes `as_of` wait until resolved. A follower never waits, and never
+starts the recovery of a cross-range transaction whose lock it meets.
+The request's `read` field carries the mode, and the response's `ts` the
+timestamp. Every response carries the timestamp
+it was served at: a strong read's is the snapshot's commit timestamp, a
+write's the range's commit timestamp after it applied, a cross-range
+transaction's its commit timestamp. The client keeps the highest it has
+seen, over all ranges, as its session timestamp, sends non-strong reads to each node in
+turn, and follows redirects as for any request.
 
 The read itself takes a store snapshot and runs on the request's own task,
 concurrently with everything else. Index scans read the index entries in

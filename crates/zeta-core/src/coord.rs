@@ -343,18 +343,7 @@ impl Attempt {
     /// every part is written at one timestamp, above each (R-TXN-10).
     pub fn resolves(&self, at: u64) -> Vec<(u32, CrossOp)> {
         let commit = self.decided.expect("resolves follow the decision");
-        let ts = if commit {
-            self.state
-                .iter()
-                .map(|s| match s {
-                    State::Prepared(_, ts) => *ts,
-                    _ => unreachable!("a commit follows every part's prepare"),
-                })
-                .max()
-                .expect("two parts or more")
-        } else {
-            0
-        };
+        let ts = self.commit_ts().unwrap_or(0);
         self.parts
             .iter()
             .map(|p| {
@@ -367,6 +356,23 @@ impl Attempt {
                 (p.range, op)
             })
             .collect()
+    }
+}
+
+impl Attempt {
+    /// The timestamp every part commits at, once decided to commit: the
+    /// highest of the parts' prepare timestamps (R-TXN-10).
+    pub fn commit_ts(&self) -> Option<u64> {
+        if self.decided != Some(true) {
+            return None;
+        }
+        self.state
+            .iter()
+            .map(|s| match s {
+                State::Prepared(_, ts) => *ts,
+                _ => unreachable!("a commit follows every part's prepare"),
+            })
+            .max()
     }
 }
 

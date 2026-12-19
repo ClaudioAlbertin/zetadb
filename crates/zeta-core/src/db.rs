@@ -1352,6 +1352,38 @@ impl Db {
         self.get_by_in(&self.store.read(), true, keyspace, index, key)
     }
 
+    /// The commit timestamp of the latest state applied, read without
+    /// waiting for the writer.
+    pub fn applied_ts(&self) -> Result<u64> {
+        meta_u64_in(&self.store.read(), self.sys, COMMIT_TS)
+    }
+
+    /// The snapshot timestamp a scan cursor reads at (R-CONS-2).
+    pub fn scan_cursor_ts(cursor: &[u8]) -> Result<u64> {
+        Ok(split_cursor(cursor)?.0)
+    }
+
+    /// [`Db::get`], with the commit timestamp of the state read
+    /// (R-CONS-4).
+    pub fn get_ts(&self, keyspace: &str, pk: &Tuple) -> Result<(Option<Record>, u64)> {
+        let view = self.store.read();
+        let r = self.get_in(&view, true, keyspace, pk)?;
+        Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
+    }
+
+    /// [`Db::get_by`], with the commit timestamp of the state read
+    /// (R-CONS-4).
+    pub fn get_by_ts(
+        &self,
+        keyspace: &str,
+        index: &str,
+        key: &Tuple,
+    ) -> Result<(Option<Record>, u64)> {
+        let view = self.store.read();
+        let r = self.get_by_in(&view, true, keyspace, index, key)?;
+        Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
+    }
+
     /// A page of a scan. Every page reads the state of the first one
     /// (R-CONS-2): its cursor carries that state's commit timestamp, and
     /// the next page reads at it ([`Db::at`]).
@@ -1653,6 +1685,7 @@ impl Db {
         let full = items.len() >= limit || bytes >= MAX_SCAN_BYTES;
         Ok(ScanPage {
             items,
+            ts,
             cursor: if full {
                 last_key.map(|k| [&ts.to_be_bytes()[..], &k].concat())
             } else {

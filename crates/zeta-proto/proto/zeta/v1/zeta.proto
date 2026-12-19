@@ -178,12 +178,30 @@ message ScanRequest {
   bytes cursor = 7; // empty: start from the beginning
 }
 
+// How fresh a read must be (R-CONS-3); absent: strong. A replica that
+// cannot serve the mode answers NOT_LEADER (with the leader's address)
+// when asked not to forward, and otherwise forwards to the leader, which
+// always can (R-CONS-5).
+message ReadMode {
+  oneof mode {
+    // At or after the session's latest timestamp: read-your-writes and
+    // monotonic reads.
+    uint64 session = 1;
+    // A snapshot no older than this many milliseconds.
+    uint32 bounded_ms = 2;
+    // A snapshot at exactly this timestamp.
+    uint64 as_of = 3;
+  }
+}
+
 message Request {
   // Relative deadline in milliseconds; 0 means the server default (R-API-3).
   uint32 timeout_ms = 1;
   // For a write or transaction sent in a client session (R-API-6): a retry
   // carries the same and is executed at most once.
   Origin origin = 2;
+  // Reads only: get, get_by and scan.
+  ReadMode read = 3;
   oneof op {
     CreateKeyspaceRequest create_keyspace = 10;
     CreateIndexRequest create_index = 11;
@@ -402,6 +420,9 @@ message Error {
 }
 
 message Response {
+  // A read's snapshot timestamp; a write's or transaction's commit
+  // timestamp, or a later one of its range; 0 if none (R-CONS-4).
+  uint64 ts = 9;
   oneof result {
     Error error = 1;
     Empty ok = 2;

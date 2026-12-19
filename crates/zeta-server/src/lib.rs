@@ -2068,6 +2068,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
             let resp = match execute(&ctx, Bytes::from(body), h.flags, &mut op).await {
                 Ok(r) => r,
                 Err(e) => pb::Response {
+                    ts: 0,
                     result: Some(pb::response::Result::Error(wire::error_to_pb(&e))),
                 },
             };
@@ -2195,6 +2196,120 @@ async fn strong_read<T>(
     }
     read_permit(ctx, range, deadline).await?;
     f()
+}
+
+/// A read mode other than strong (R-CONS-3).
+#[derive(Clone, Copy)]
+enum Mode {
+    /// At or after this timestamp.
+    Session(u64),
+    /// No older than this many milliseconds.
+    Bounded(u32),
+    /// At exactly this timestamp.
+    AsOf(u64),
+}
+
+/// The request's read mode; `None` for strong.
+fn read_mode(req: &pb::Request) -> Result<Option<Mode>, Error> {
+    use pb::read_mode::Mode as M;
+    use pb::request::Op;
+    let Some(m) = req.read.as_ref() else {
+        return Ok(None);
+    };
+    if !matches!(req.op, Some(Op::Get(_) | Op::GetBy(_) | Op::Scan(_))) {
+        return Err(Error::InvalidArgument("only reads take a read mode".into()));
+    }
+    Ok(match m.mode {
+        None => None,
+        Some(M::Session(t)) => Some(Mode::Session(t)),
+        Some(M::BoundedMs(ms)) => Some(Mode::Bounded(ms)),
+        Some(M::AsOf(t)) => Some(Mode::AsOf(t)),
+    })
+}
+
+/// Where a read is served.
+enum Fresh<'a> {
+    /// Here, at this snapshot.
+    At(zeta_core::db::At<'a>),
+    /// Here, as a strong read.
+    Strong,
+    /// At the range's leader.
+    Elsewhere,
+}
+
+/// Where to serve a read in `mode` (`None`: strong) of range `range`,
+/// whose scan cursor, if any, reads at `at_cursor` (R-CONS-3..5). Any
+/// replica serves it from a snapshot it has resolved; one that has not
+/// sends it to the leader, which serves a `session` or `bounded` read as
+/// a strong one, always fresh enough, and makes an exact timestamp wait
+/// until resolved.
+fn fresh<'a>(
+    ctx: &Ctx,
+    db: &'a Db,
+    range: u32,
+    mode: Option<Mode>,
+    at_cursor: Option<u64>,
+) -> Result<Fresh<'a>, Error> {
+    let Some(mode) = mode else {
+        return Ok(Fresh::Strong);
+    };
+    let leader = ctx.leaders[range as usize].load(Ordering::Relaxed) == ctx.id;
+    let exact = at_cursor.or(match mode {
+        Mode::AsOf(t) => Some(t),
+        _ => None,
+    });
+    let stale = |exact: bool, e: Error| match (leader, exact) {
+        (false, _) => Ok(Fresh::Elsewhere),
+        (true, false) => Ok(Fresh::Strong),
+        (true, true) => Err(e),
+    };
+    let ts = match exact {
+        Some(t) => t,
+        None => {
+            let resolved = db.resolved_ts()?;
+            let fresh_enough = match mode {
+                Mode::Session(t) => resolved >= t,
+                Mode::Bounded(ms) => {
+                    resolved >= zeta_core::hlc::from_millis(now_ms().saturating_sub(ms as u64))
+                }
+                Mode::AsOf(_) => unreachable!("an exact timestamp is handled above"),
+            };
+            if !fresh_enough {
+                return stale(false, Error::NotResolved { resolved });
+            }
+            resolved
+        }
+    };
+    match db.at(ts) {
+        Ok(at) => Ok(Fresh::At(at)),
+        // A `session` or `bounded` read never fails for freshness: the
+        // leader serves it as a strong read, even when a pending
+        // cross-range part holds its resolved timestamp below its history
+        // (R-CONS-5).
+        Err(e @ (Error::NotResolved { .. } | Error::Locked { .. } | Error::SnapshotExpired)) => {
+            stale(exact.is_some(), e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Send a read this replica cannot serve to the range's leader: forward
+/// it, or, if asked not to, answer `NotLeader` naming the leader.
+async fn redirect(
+    ctx: &Ctx,
+    range: u32,
+    req: Option<pb::Request>,
+    flags: u16,
+    deadline: Instant,
+) -> Result<pb::Response, Error> {
+    let leader = ctx.leaders[range as usize].load(Ordering::Relaxed);
+    let addr = ctx.peer_addr(slot_of(leader)).filter(|_| leader != ctx.id);
+    match (addr, req) {
+        (Some(addr), Some(req)) if flags & FLAG_NO_FORWARD == 0 => {
+            ctx.forwarder.forward(&addr, req, deadline).await
+        }
+        (addr, _) => Err(Error::NotLeader { leader: addr }),
+    }
 }
 
 /// Wait for a strong-read permit from the leader (R-HA-2).
@@ -2339,10 +2454,13 @@ async fn run(
 ) -> Result<pb::Response, Error> {
     use pb::request::Op;
     use pb::response::Result as R;
+    let mode = read_mode(&req)?;
     // A range another node leads: forward the request there, unless it
     // asks for a redirect (R-WIRE-2). With no leader known, it runs here
-    // and is answered `NotLeader`.
+    // and is answered `NotLeader`. A read that need not be strong runs
+    // here first (R-CONS-3).
     if flags & FLAG_NO_FORWARD == 0
+        && mode.is_none()
         && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
     {
         let range = wire::request_range(op, ctx.cfg.ranges)?;
@@ -2356,6 +2474,8 @@ async fn run(
             }
         }
     }
+    // Kept to forward a read this replica is not fresh enough for.
+    let original = mode.map(|_| req.clone());
     let origin = wire::origin_from_pb(req.origin)?;
     let op = req
         .op
@@ -2393,6 +2513,7 @@ async fn run(
                 })
                 .collect();
             return Ok(pb::Response {
+                ts: 0,
                 result: Some(R::Topology(pb::TopologyResponse {
                     ranges: ctx.cfg.ranges,
                     leaders,
@@ -2401,8 +2522,14 @@ async fn run(
         }
         Op::Get(g) => {
             let pk = wire::tuple_from_pb(g.pk)?;
-            let rec = strong_read(ctx, range, deadline, || db.get(&g.keyspace, &pk)).await?;
+            let strong = || db.get_ts(&g.keyspace, &pk);
+            let (rec, ts) = match fresh(ctx, db, range, mode, None)? {
+                Fresh::At(at) => (at.get(&g.keyspace, &pk)?, at.ts()),
+                Fresh::Strong => strong_read(ctx, range, deadline, strong).await?,
+                Fresh::Elsewhere => return redirect(ctx, range, original, flags, deadline).await,
+            };
             return Ok(pb::Response {
+                ts,
                 result: Some(R::Get(pb::GetResponse {
                     record: rec.map(wire::record_to_pb),
                 })),
@@ -2410,11 +2537,14 @@ async fn run(
         }
         Op::GetBy(g) => {
             let key = wire::tuple_from_pb(g.key)?;
-            let rec = strong_read(ctx, range, deadline, || {
-                db.get_by(&g.keyspace, &g.index, &key)
-            })
-            .await?;
+            let strong = || db.get_by_ts(&g.keyspace, &g.index, &key);
+            let (rec, ts) = match fresh(ctx, db, range, mode, None)? {
+                Fresh::At(at) => (at.get_by(&g.keyspace, &g.index, &key)?, at.ts()),
+                Fresh::Strong => strong_read(ctx, range, deadline, strong).await?,
+                Fresh::Elsewhere => return redirect(ctx, range, original, flags, deadline).await,
+            };
             return Ok(pb::Response {
+                ts,
                 result: Some(R::Get(pb::GetResponse {
                     record: rec.map(wire::record_to_pb),
                 })),
@@ -2438,7 +2568,12 @@ async fn run(
                     Some(s.cursor.to_vec())
                 },
             };
-            let page = strong_read(ctx, range, deadline, || db.scan(&req)).await?;
+            let at_cursor = req.cursor.as_deref().map(Db::scan_cursor_ts).transpose()?;
+            let page = match fresh(ctx, db, range, mode, at_cursor)? {
+                Fresh::At(at) => at.scan(&req)?,
+                Fresh::Strong => strong_read(ctx, range, deadline, || db.scan(&req)).await?,
+                Fresh::Elsewhere => return redirect(ctx, range, original, flags, deadline).await,
+            };
             let items = page
                 .items
                 .into_iter()
@@ -2448,6 +2583,7 @@ async fn run(
                 })
                 .collect();
             return Ok(pb::Response {
+                ts: page.ts,
                 result: Some(R::Scan(pb::ScanResponse {
                     items,
                     cursor: page.cursor.map(Bytes::from).unwrap_or_default(),
@@ -2492,8 +2628,9 @@ async fn run(
                 // Across ranges: this node coordinates (R-TXN-6). The
                 // origin is not used: such a transaction is not yet
                 // deduplicated by its session (T-059).
-                let o = coordinate(ctx, parts, deadline).await?;
+                let (o, ts) = coordinate(ctx, parts, deadline).await?;
                 return Ok(pb::Response {
+                    ts,
                     result: Some(R::Txn(wire::txn_outcome_to_pb(o))),
                 });
             }
@@ -2560,7 +2697,13 @@ async fn run(
         Ok(Err(_)) => return Err(unknown_outcome()),
         Err(_) => return Err(unknown_outcome()),
     };
+    // The write's commit timestamp, or a later one: enough for a session
+    // to read its writes (R-CONS-6).
+    // The write is in: a failure to read the timestamp only leaves the
+    // session's as it was.
+    let ts = db.applied_ts().unwrap_or(0);
     Ok(pb::Response {
+        ts,
         result: Some(match r {
             Reply::Write(w) => R::Write(wire::write_outcome_to_pb(w)),
             Reply::Ok => R::Ok(pb::Empty {}),
@@ -2638,14 +2781,17 @@ async fn cross_at(
                     .as_millis()
                     .max(1) as u32,
                 origin: None,
+                read: None,
                 op: Some(pb::request::Op::Cross(wire::cross_to_pb(&op, range))),
             };
             let r = match ctx.forwarder.forward(&tries[i], req, deadline).await {
                 Ok(pb::Response {
                     result: Some(R::Cross(c)),
+                    ..
                 }) => return wire::cross_outcome_from_pb(c),
                 Ok(pb::Response {
                     result: Some(R::Error(e)),
+                    ..
                 }) => wire::error_from_pb(e),
                 Ok(other) => Error::Unavailable(format!("unexpected reply {other:?}")),
                 Err(e) => e,
@@ -2820,11 +2966,12 @@ async fn decide(
 /// same age, while the deadline allows. An attempt still undecided at the
 /// deadline has an unknown outcome (R-API-5): it is finished in the
 /// background, so that its locks do not wait for a recovery.
+/// Returns the outcome and the commit timestamp (0 if not committed).
 async fn coordinate(
     ctx: &Arc<Ctx>,
     parts: Vec<coord::Part>,
     deadline: Instant,
-) -> Result<TxnOutcome, Error> {
+) -> Result<(TxnOutcome, u64), Error> {
     // Wall-clock milliseconds: across nodes, skew only shifts which of
     // two conflicting transactions counts as older.
     let age = now_ms();
@@ -2857,7 +3004,7 @@ async fn coordinate(
         };
         send_in_background(ctx, a.resolves(now_ms()));
         if !retry || Instant::now() + pause >= deadline {
-            return reply;
+            return reply.map(|o| (o, a.commit_ts().unwrap_or(0)));
         }
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_millis(50));

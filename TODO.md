@@ -36,6 +36,33 @@ How to use it:
   created without saying gets the cluster's default through the server.
   The one approved benchmark run after step 1 is done (BENCHMARKS.md,
   2026-12-19); it could not isolate the index's cost (T-065).
+- T-066 · 2026-12-19 · Finish read modes (E-0139). Left out of the
+  first cut:
+  - the simulator and the linearizability checker cover strong reads
+    only: add follower reads in every mode, checking read-your-writes and
+    monotonic reads in a session across failovers, and that `as_of` and
+    `bounded` reads are consistent snapshots (R-VER-2);
+  - the client picks a node in turn, not the nearest (R-CONS-3 says
+    nearest); zones would tell it which is near;
+  - `bounded` measures staleness by the serving node's clock, so clock
+    skew shifts it;
+  - the client reports a read's timestamp only for a scan page and
+    through `session_ts`, not for each `get`;
+  - a follower that is not fresh enough redirects at once rather than
+    waiting briefly, which R-CONS-5 also allows;
+  - the session timestamp spans all ranges, and an idle range's resolved
+    timestamp trails the clock by a second or more (E-0130), so after a
+    write to one range, `session` reads of an idle one mostly fall to its
+    leader, and `bounded` reads under a second or two always do; a
+    timestamp per range would fix the first;
+  - a deposed leader that still thinks it leads makes an `as_of` read
+    wait until the deadline instead of redirecting it;
+  - a `session` timestamp no response ever reported (a forged one) is
+    served by the leader as a strong read, older than asked;
+  - end-to-end gaps: a `session` read after a cross-range transaction,
+    a lock met on a follower or the leader, the leader's fallback on
+    `SnapshotExpired`, scan pages in a mode across nodes, whether a
+    `bounded` read keeps its bound, and a lagging follower.
 - T-065 · 2026-12-19 · Measure what the change feed index costs writes,
   properly. The single run after E-0133 compared builds twenty commits
   apart, one run each, on a host whose write numbers move by up to 40%,

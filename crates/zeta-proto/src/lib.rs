@@ -1214,6 +1214,7 @@ mod tests {
         let mut out = BytesMut::new();
         let msg = pb::Request {
             origin: None,
+            read: None,
             timeout_ms: 5,
             op: Some(pb::request::Op::Get(pb::GetRequest {
                 keyspace: "a".into(),

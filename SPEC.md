@@ -400,6 +400,17 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   error or older data.
 - **R-CONS-6** The client library tracks the session's latest commit timestamp
   automatically. The application only has to choose `session` mode.
+  - **On the wire** (E-0139). A read request carries its mode; a
+    `session` read carries the session's latest timestamp, the highest
+    any of its responses reported. Every response reports a timestamp: a
+    read's snapshot, or for a write the commit timestamp or a later one
+    of its range. Any replica serves a non-strong read from a snapshot at
+    or below its resolved timestamp: `session` and `bounded` at the
+    resolved timestamp itself, if fresh enough. One that cannot sends the
+    read to the leader as R-WIRE-2 does any request (a redirect or a
+    forward). The leader serves a `session` or `bounded` read it is not
+    fresh enough for as a strong read, and makes an `as_of` read wait
+    until its timestamp is resolved.
 
 ### 3.3 Transactions [PROPOSED]
 

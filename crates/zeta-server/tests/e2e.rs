@@ -561,16 +561,26 @@ async fn raw_call_flags(
     op: zeta_proto::pb::request::Op,
     flags: u16,
 ) -> zeta_proto::pb::Response {
+    use zeta_proto::{self as wire, pb};
+    let req = pb::Request {
+        timeout_ms: 5000,
+        origin: origin.map(wire::origin_to_pb),
+        read: None,
+        op: Some(op),
+    };
+    raw_request(s, &req, flags).await
+}
+
+async fn raw_request(
+    s: &mut tokio::net::TcpStream,
+    req: &zeta_proto::pb::Request,
+    flags: u16,
+) -> zeta_proto::pb::Response {
     use prost::Message;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zeta_proto::{self as wire, pb};
     let mut out = bytes::BytesMut::new();
-    let req = pb::Request {
-        timeout_ms: 5000,
-        origin: origin.map(wire::origin_to_pb),
-        op: Some(op),
-    };
-    wire::encode_frame_with(&mut out, 1, wire::MSG_REQUEST, flags, &req);
+    wire::encode_frame_with(&mut out, 1, wire::MSG_REQUEST, flags, req);
     s.write_all(&out).await.unwrap();
     let mut h = [0u8; wire::HEADER_LEN];
     s.read_exact(&mut h).await.unwrap();
@@ -622,7 +632,12 @@ async fn a_retried_write_is_applied_once() {
     let first = raw_call(server.addr, o, put(1)).await;
     let retry = raw_call(server.addr, o, put(2)).await;
     assert!(matches!(first.result, Some(pb::response::Result::Write(_))));
-    assert_eq!(first, retry, "the retry gets the first answer");
+    // The answer, with the range's timestamp then: no earlier (R-CONS-6).
+    assert_eq!(
+        first.result, retry.result,
+        "the retry gets the first answer"
+    );
+    assert!(retry.ts >= first.ts);
     let rec = c.get("k", &tuple![1u64]).await.unwrap().unwrap();
     assert_eq!(rec.value, vec![1]);
     // The next sequence number is a new request.
@@ -1674,9 +1689,10 @@ async fn a_forwarded_retry_is_applied_once() {
     for id in [2, 3] {
         let retry = raw_call_retrying(addr(id), o, put(id as u8)).await;
         assert_eq!(
-            first, retry,
+            first.result, retry.result,
             "the retry through node {id} gets the first answer"
         );
+        assert!(retry.ts >= first.ts);
     }
     let get = pb::request::Op::Get(pb::GetRequest {
         keyspace: ks.clone(),
@@ -2025,4 +2041,181 @@ async fn a_cluster_grows_by_a_node() {
     let c = Client::connect(nodes[&4].addr).await.unwrap();
     write_range(&c, 300, 400).await;
     check_values(&c, 400).await;
+}
+
+/// A read in a mode on node `addr`, with `flags`.
+async fn raw_read(
+    addr: std::net::SocketAddr,
+    mode: zeta_proto::pb::read_mode::Mode,
+    op: zeta_proto::pb::request::Op,
+    flags: u16,
+) -> zeta_proto::pb::Response {
+    use zeta_proto::pb;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = pb::Request {
+        timeout_ms: 5000,
+        origin: None,
+        read: Some(pb::ReadMode { mode: Some(mode) }),
+        op: Some(op),
+    };
+    raw_request(&mut s, &req, flags).await
+}
+
+/// Reads in every mode (R-CONS-3): a follower serves a snapshot it has
+/// resolved, and sends what it cannot serve to the leader, by a redirect
+/// or by forwarding; a session reads its own writes and never goes back;
+/// a read at a timestamp sees the state then, wherever it is served; and
+/// every response reports its timestamp (R-CONS-4..6).
+// spec: R-CONS-3, R-CONS-4, R-CONS-5, R-CONS-6
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_in_every_mode() {
+    use zeta_client::ReadMode;
+    use zeta_proto::{self as wire, pb};
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let nodes = start_nodes(
+        (1..=3)
+            .map(|id| (id, node_config(id, &peers, &data)))
+            .collect(),
+    )
+    .await;
+    let leader = wait_for_leader(&nodes).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let session = c.with_read_mode(ReadMode::Session);
+    // Read-your-writes and monotonic reads, from whichever replica.
+    let mut seen = 0;
+    let mut stamps = Vec::new();
+    for i in 1..=60u64 {
+        c.put("k", tuple![1u64], i.to_be_bytes().to_vec())
+            .await
+            .unwrap();
+        let t = c.session_ts();
+        assert!(t > seen, "a write's timestamp is reported and grows");
+        seen = t;
+        stamps.push((t, i));
+        let got = session.get("k", &tuple![1u64]).await.unwrap().unwrap();
+        assert_eq!(
+            got.value,
+            i.to_be_bytes().to_vec(),
+            "the session reads its write"
+        );
+        assert!(session.session_ts() >= t);
+    }
+    // A snapshot at an earlier timestamp is the state then, from any node.
+    for &(t, i) in stamps.iter().step_by(7) {
+        let r = c
+            .with_read_mode(ReadMode::AsOf(t))
+            .get("k", &tuple![1u64])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.value, i.to_be_bytes().to_vec(), "as of {t}");
+    }
+    // A bounded read gives one of the values written, never an unknown one.
+    let bounded = c.with_read_mode(ReadMode::Bounded(Duration::from_secs(5)));
+    for _ in 0..10 {
+        let r = bounded.get("k", &tuple![1u64]).await.unwrap().unwrap();
+        assert!(
+            stamps
+                .iter()
+                .any(|(_, i)| r.value == i.to_be_bytes().to_vec())
+        );
+    }
+    // A scan in a mode reports its snapshot's timestamp.
+    let page = c
+        .with_read_mode(ReadMode::AsOf(stamps[10].0))
+        .scan(&ScanRequest {
+            keyspace: "k".into(),
+            index: None,
+            start: std::ops::Bound::Unbounded,
+            end: std::ops::Bound::Unbounded,
+            reverse: false,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.ts, stamps[10].0);
+    assert_eq!(page.items[0].record.value, 11u64.to_be_bytes().to_vec());
+    // A follower serves a snapshot it has resolved itself.
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
+    let get = || {
+        pb::request::Op::Get(pb::GetRequest {
+            keyspace: "k".into(),
+            pk: Some(wire::tuple_to_pb(&tuple![1u64])),
+        })
+    };
+    let (t, _) = stamps[5];
+    let mut served = None;
+    for _ in 0..200 {
+        let r = raw_read(
+            addr(follower),
+            pb::read_mode::Mode::AsOf(t),
+            get(),
+            wire::FLAG_NO_FORWARD,
+        )
+        .await;
+        match r.result {
+            Some(pb::response::Result::Get(g)) => {
+                served = Some((g, r.ts));
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    let (g, ts) = served.expect("the follower resolves the timestamp");
+    assert_eq!(ts, t);
+    assert_eq!(
+        g.record.unwrap().value.to_vec(),
+        6u64.to_be_bytes().to_vec()
+    );
+    // One it is not fresh enough for goes to the leader: a redirect naming
+    // it, or forwarded there and served as a strong read.
+    let ahead = pb::read_mode::Mode::Session(u64::MAX / 2);
+    let r = raw_read(addr(follower), ahead, get(), wire::FLAG_NO_FORWARD).await;
+    let Some(pb::response::Result::Error(e)) = r.result else {
+        panic!("{r:?}")
+    };
+    assert_eq!(e.code, pb::ErrorCode::NotLeader as i32);
+    assert_eq!(e.message, peers[&leader]);
+    // So does a timestamp it has not resolved: never an older snapshot.
+    let later = pb::read_mode::Mode::AsOf(seen + hlc::from_millis(60_000));
+    let r = raw_read(addr(follower), later, get(), wire::FLAG_NO_FORWARD).await;
+    let Some(pb::response::Result::Error(e)) = r.result else {
+        panic!("{r:?}")
+    };
+    assert_eq!(e.code, pb::ErrorCode::NotLeader as i32);
+    let r = raw_read(addr(follower), ahead, get(), 0).await;
+    let Some(pb::response::Result::Get(g)) = r.result else {
+        panic!("{r:?}")
+    };
+    assert_eq!(
+        g.record.unwrap().value.to_vec(),
+        60u64.to_be_bytes().to_vec()
+    );
+    assert!(
+        r.ts >= seen,
+        "a strong read is at least as new as every write"
+    );
+    // Only reads take a mode.
+    let put = wire::write_op_to_pb(&WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![2u64],
+        value: vec![1],
+        keys: None,
+        cond: None,
+    });
+    let r = raw_read(addr(leader), pb::read_mode::Mode::AsOf(t), put, 0).await;
+    let Some(pb::response::Result::Error(e)) = r.result else {
+        panic!("{r:?}")
+    };
+    assert_eq!(e.code, pb::ErrorCode::InvalidArgument as i32);
+    for (_, n) in nodes {
+        n.kill();
+    }
 }

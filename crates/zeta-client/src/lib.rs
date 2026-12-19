@@ -52,10 +52,31 @@ type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
 pub struct Client {
     shared: Arc<Shared>,
     timeout: Duration,
+    read_mode: ReadMode,
+}
+
+/// How fresh a read must be (R-CONS-3). Every mode but `Strong` may be
+/// served by any replica fresh enough for it, and otherwise by the leader:
+/// a read never fails for freshness (R-CONS-5).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ReadMode {
+    /// Serializable, and sees every write acknowledged before it began.
+    #[default]
+    Strong,
+    /// Sees this client's own writes and never goes back in time from
+    /// what it has read: at or after [`Client::session_ts`] (R-CONS-6).
+    Session,
+    /// A consistent snapshot no older than this.
+    Bounded(Duration),
+    /// A consistent snapshot at exactly this timestamp.
+    AsOf(u64),
 }
 
 struct Shared {
     seeds: Vec<String>,
+    /// The latest timestamp any request of this client was served at
+    /// (R-CONS-6).
+    session_ts: AtomicU64,
     next_seed: AtomicUsize,
     /// The cluster's ranges, learned on connecting.
     ranges: AtomicU32,
@@ -229,12 +250,14 @@ impl Conn {
         self.pending.lock().expect("pending lock").is_none() || self.frames.is_closed()
     }
 
+    /// The response, and the timestamp it was served at.
     async fn call(
         &self,
         op: pb::request::Op,
         origin: Option<Origin>,
+        read: Option<pb::ReadMode>,
         timeout: Duration,
-    ) -> Result<pb::response::Result, CallError> {
+    ) -> Result<(pb::response::Result, u64), CallError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         let not_sent = |e| CallError {
@@ -249,6 +272,7 @@ impl Conn {
         let req = pb::Request {
             timeout_ms: timeout.as_millis().clamp(1, u32::MAX as u128) as u32,
             origin: origin.map(wire::origin_to_pb),
+            read,
             op: Some(op),
         };
         let mut frame = BytesMut::new();
@@ -270,7 +294,7 @@ impl Conn {
                     answered: true,
                     err: wire::error_from_pb(e),
                 }),
-                Some(r) => Ok(r),
+                Some(r) => Ok((r, resp.ts)),
                 None => Err(sent(unavailable("empty response"))),
             },
             Ok(Err(_)) => Err(sent(unavailable("connection closed"))),
@@ -302,6 +326,7 @@ impl Client {
             shared: Arc::new(Shared {
                 seeds: seeds.to_vec(),
                 next_seed: AtomicUsize::new(0),
+                session_ts: AtomicU64::new(0),
                 ranges: AtomicU32::new(1),
                 conns: Mutex::new(HashMap::new()),
                 leaders: Mutex::new(vec![None]),
@@ -310,6 +335,7 @@ impl Client {
                 seq_freed: Notify::new(),
             }),
             timeout: Duration::from_secs(5),
+            read_mode: ReadMode::Strong,
         };
         // Learn the ranges, and fail fast if no seed is reachable at all.
         let mut last = None;
@@ -327,8 +353,8 @@ impl Client {
     async fn topology(&self) -> Result<(), Error> {
         let c = self.conn(0, None).await?;
         let op = pb::request::Op::Topology(pb::TopologyRequest {});
-        let t = match c.call(op, None, self.timeout).await {
-            Ok(pb::response::Result::Topology(t)) => t,
+        let t = match c.call(op, None, None, self.timeout).await {
+            Ok((pb::response::Result::Topology(t), _)) => t,
             Ok(_) => return Err(unavailable("unexpected response to a topology request")),
             Err(e) => {
                 if !e.answered {
@@ -362,6 +388,25 @@ impl Client {
             timeout,
             ..self.clone()
         }
+    }
+
+    /// A handle whose reads use `mode` (R-CONS-3). It shares this one's
+    /// session: what either writes or reads, the other's `Session` reads
+    /// see.
+    pub fn with_read_mode(&self, mode: ReadMode) -> Client {
+        Client {
+            read_mode: mode,
+            ..self.clone()
+        }
+    }
+
+    /// The latest timestamp any request of this client, or of a handle
+    /// cloned from it, was served at: a write's commit, or a read's
+    /// snapshot (R-CONS-4, R-CONS-6). It spans every range, so a range
+    /// idle for a while may need to catch up before it can serve a read
+    /// at it.
+    pub fn session_ts(&self) -> u64 {
+        self.shared.session_ts.load(Ordering::Acquire)
     }
 
     /// A connection for `range`: to `to` (a leader hint), else to the
@@ -450,6 +495,11 @@ impl Client {
     }
 
     async fn call(&self, op: pb::request::Op) -> Result<pb::response::Result, Error> {
+        Ok(self.call_ts(op).await?.0)
+    }
+
+    /// The response, and the timestamp it was served at (R-CONS-4).
+    async fn call_ts(&self, op: pb::request::Op) -> Result<(pb::response::Result, u64), Error> {
         use pb::request::Op;
         let deadline = Instant::now() + self.timeout;
         let range = self.range(&op)?;
@@ -460,7 +510,20 @@ impl Client {
             | Op::Delete(_)
             | Op::Add(_)
             | Op::Txn(_) => self.call_in_session(op, range, deadline).await,
-            // Reads, and the idempotent admin requests (SPEC §3.1).
+            Op::Get(_) | Op::GetBy(_) | Op::Scan(_) => {
+                use pb::read_mode::Mode;
+                let mode = match self.read_mode {
+                    ReadMode::Strong => None,
+                    ReadMode::Session => Some(Mode::Session(self.session_ts())),
+                    ReadMode::Bounded(d) => {
+                        Some(Mode::BoundedMs(d.as_millis().min(u32::MAX as u128) as u32))
+                    }
+                    ReadMode::AsOf(t) => Some(Mode::AsOf(t)),
+                };
+                let read = mode.map(|m| pb::ReadMode { mode: Some(m) });
+                self.send_read(op, range, read, deadline).await
+            }
+            // The idempotent admin requests (SPEC §3.1).
             _ => self.send(op, range, None, deadline, &mut false).await,
         }
     }
@@ -472,7 +535,7 @@ impl Client {
         op: pb::request::Op,
         range: u32,
         deadline: Instant,
-    ) -> Result<pb::response::Result, Error> {
+    ) -> Result<(pb::response::Result, u64), Error> {
         loop {
             let (session, seq) = self.take_seq(range, deadline).await?;
             // Released however this ends, the caller dropping the future
@@ -602,11 +665,45 @@ impl Client {
         origin: Option<Origin>,
         deadline: Instant,
         maybe_executed: &mut bool,
-    ) -> Result<pb::response::Result, Error> {
+    ) -> Result<(pb::response::Result, u64), Error> {
+        self.send_to(op, range, origin, None, None, deadline, maybe_executed)
+            .await
+    }
+
+    /// Send a read in `read` mode (`None`: strong). One that need not be
+    /// strong goes to the next node in turn, spreading reads over the
+    /// replicas; one that is not fresh enough redirects it to the leader
+    /// (R-CONS-3, R-CONS-5).
+    async fn send_read(
+        &self,
+        op: pb::request::Op,
+        range: u32,
+        read: Option<pb::ReadMode>,
+        deadline: Instant,
+    ) -> Result<(pb::response::Result, u64), Error> {
+        let to = read.as_ref().map(|_| {
+            let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
+            self.shared.seeds[i % self.shared.seeds.len()].clone()
+        });
+        self.send_to(op, range, None, read, to, deadline, &mut false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_to(
+        &self,
+        op: pb::request::Op,
+        range: u32,
+        origin: Option<Origin>,
+        mode: Option<pb::ReadMode>,
+        to: Option<String>,
+        deadline: Instant,
+        maybe_executed: &mut bool,
+    ) -> Result<(pb::response::Result, u64), Error> {
         use pb::request::Op;
         let read = matches!(op, Op::Get(_) | Op::GetBy(_) | Op::Scan(_));
         let retry_after_send = read || origin.is_some() || matches!(op, Op::RegisterSession(_));
-        let mut hint: Option<String> = None;
+        let mut hint: Option<String> = to;
         let gave_up = |maybe_executed: bool| {
             if maybe_executed && !read {
                 Error::Unavailable(
@@ -632,8 +729,11 @@ impl Client {
                     continue;
                 }
             };
-            match c.call(op.clone(), origin, left).await {
-                Ok(r) => return Ok(r),
+            match c.call(op.clone(), origin, mode, left).await {
+                Ok((r, ts)) => {
+                    self.shared.session_ts.fetch_max(ts, Ordering::AcqRel);
+                    return Ok((r, ts));
+                }
                 Err(CallError {
                     err: Error::NotLeader { leader },
                     ..
@@ -835,8 +935,9 @@ impl Client {
                 .map(bytes::Bytes::from)
                 .unwrap_or_default(),
         });
-        match self.call(op).await? {
-            pb::response::Result::Scan(s) => Ok(ScanPage {
+        match self.call_ts(op).await? {
+            (pb::response::Result::Scan(s), ts) => Ok(ScanPage {
+                ts,
                 items: s
                     .items
                     .into_iter()
