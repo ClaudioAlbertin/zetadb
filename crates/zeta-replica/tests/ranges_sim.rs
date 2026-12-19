@@ -105,9 +105,16 @@ fn seeds(n: u64) -> Vec<u64> {
         .unwrap_or(1);
     match std::env::var("ZETA_SEED").ok().and_then(|s| s.parse().ok()) {
         Some(s) => vec![s],
-        None => (0..n * scale).collect(),
+        None => (0..n * scale)
+            .chain(REGRESSIONS.iter().copied().filter(|s| *s >= n * scale))
+            .collect(),
     }
 }
+
+/// Seeds that once found a bug, run with every scale (R-VER-6). 89: a
+/// leader kept proposals a later leader had truncated, and with them
+/// never advanced its idle range's commit timestamp.
+const REGRESSIONS: &[u64] = &[89];
 
 /// The simulated wall clock, in milliseconds, before each node's skew.
 type Clock = Arc<AtomicU64>;

@@ -4727,3 +4727,20 @@ step down within an election timeout, after which the request is
 redirected. A leadership check while waiting would shorten that from
 about two seconds to under one; it was built and taken out again, as
 complexity no measurement asked for.
+
+## E-0146 · 2026-12-19 · Discovery · A leader kept proposals a later leader had truncated
+
+A replica tracks its own proposals by log index until they apply. When
+it lost leadership before they committed, the next leader's log
+replaced them; they were failed only once some entry reached their
+index again. A range left idle never wrote one: the old proposals
+stayed pending after the node became leader once more, and a pending
+proposal stops an idle leader from proposing the entries that move its
+commit timestamp (E-0130). The range's resolved timestamp froze, and
+with it change feeds and follower reads of that range. The range
+simulator found it once its clients also made session reads, which
+changed the schedule (seed 89). Each tick, a replica now fails the
+proposals of an earlier term whose index its log no longer reaches or
+holds another term's entry at; those can never commit, so their clients
+may retry. A compacted index is left to the snapshot's install, which
+already reports an unknown outcome for what it covers.

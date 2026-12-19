@@ -701,6 +701,7 @@ impl Replica {
         };
         self.node.tick();
         self.fix_election_timeout();
+        self.drop_lost();
         self.advance_if_idle();
         self.try_install();
         if let Some(f) = &mut self.fetch
@@ -1075,6 +1076,34 @@ impl Replica {
     /// With a shared engine: this range's state is durable up to `applied`.
     pub fn set_durable(&mut self, applied: u64) {
         self.durable_applied = self.durable_applied.max(applied);
+    }
+
+    /// Fail the proposals of an earlier term that can no longer commit:
+    /// the log no longer reaches their index, or holds another term's
+    /// entry there. Applying would fail them once an entry reaches that
+    /// index, but an idle range never writes one, and a pending proposal
+    /// stops its leader from advancing the commit timestamp
+    /// ([`Replica::advance_if_idle`]), so the range's resolved timestamp
+    /// would never move again. Bounded by the proposals pending.
+    fn drop_lost(&mut self) {
+        let term = self.node.raft.term;
+        let log = &self.node.raft.raft_log;
+        let last = log.last_index();
+        let lost: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(i, p)| {
+                // A truncated log, or another term's entry: never ours. An
+                // index compacted away is left to the snapshot's install,
+                // which settles the proposals it covers.
+                p.term < term && (**i > last || log.term(**i).is_ok_and(|t| t != 0 && t != p.term))
+            })
+            .map(|(i, _)| *i)
+            .collect();
+        for i in lost {
+            let p = self.pending.remove(&i).expect("listed above");
+            self.fail(p.waiting, not_leader());
+        }
     }
 
     /// As leader of a range whose last commit is more than
