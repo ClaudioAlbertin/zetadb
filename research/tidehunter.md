@@ -8,23 +8,16 @@ Read: the arXiv HTML of Chursin, Kokoris-Kogias, Orlov, Sonnino, Zablotchi, "Tid
 
 ## 0. Overview
 
-```
- write(key,value)
-   |  1. atomic counter reserves space in the WAL        (one synchronous step)
-   |  2. writer copies entry into mmap'd WAL region      (parallel, no lock)
-   |  3. writer updates in-memory "Large Table" cell      (key -> WAL position)
-   v
- WAL files = THE permanent value store (values never rewritten by compaction)
-   async controllers: track completed positions, finalise maps, fsync, delete obsolete WAL files
-
- Large Table: keys hashed/prefixed into CELLS
-   cell state: Empty | Loaded | Unloaded | DirtyLoaded | DirtyUnloaded   (working set may exceed RAM)
-   dirty cell index flushed lazily, append-only, then pointer swung atomically
-   on-disk index: sorted array of 40-byte entries (32 B key + 8 B WAL position)
-   lookup: LRU cache -> bloom filter -> Large Table cell index -> read value from WAL
-   "optimistic index": estimate byte offset from key value (uniform keys), read an ~800-entry (~32 KB) window
- snapshots store only positions; recovery = load snapshot + replay WAL from the replay point
- relocation: re-append live entries, delete whole old WAL files (space only, affects no read latency)
+```mermaid
+flowchart TD
+  W["write(key,value)"] --> S1["1. atomic counter reserves space in the WAL (one synchronous step)"]
+  S1 --> S2["2. writer copies entry into mmap'd WAL region (parallel, no lock)"]
+  S2 --> S3["3. writer updates in-memory Large Table cell (key to WAL position)"]
+  S3 --> WF["WAL files = THE permanent value store (values never rewritten by compaction), async controllers: track completed positions, finalise maps, fsync, delete obsolete WAL files"]
+  LT["Large Table: keys hashed/prefixed into CELLS, cell state: Empty | Loaded | Unloaded | DirtyLoaded | DirtyUnloaded (working set may exceed RAM), dirty cell index flushed lazily, append-only, then pointer swung atomically, on-disk index: sorted array of 40-byte entries (32 B key + 8 B WAL position)"]
+  LK["lookup: LRU cache to bloom filter to Large Table cell index to read value from WAL, optimistic index: estimate byte offset from key value (uniform keys), read an ~800-entry (~32 KB) window"]
+  SN["snapshots store only positions, recovery = load snapshot + replay WAL from the replay point"]
+  RL["relocation: re-append live entries, delete whole old WAL files (space only, affects no read latency)"]
 ```
 
 ## 1. Architecture (source: the paper, via summary)

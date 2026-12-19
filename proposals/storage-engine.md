@@ -83,13 +83,15 @@ R-LAT). A7 is the largest and should follow A2-A3, which it builds on.
 
 ## 3. Proposal B: the Raft log as the value log (needs approval)
 
-```
- today:   Raft log (values) --apply--> memtable (values) --flush--> runs (values)
-                                                             --compact--> runs (values) ...
- B:       Raft log (values) --apply--> memtable (keys + log pointers)
-                                          --flush--> runs (keys + pointers, small)
-          values are read from the log; log segments live while referenced;
-          a GC relocates live values from old segments
+```mermaid
+flowchart LR
+  subgraph TODAY["today"]
+    T1["Raft log (values)"] -->|"apply"| T2["memtable (values)"] -->|"flush"| T3["runs (values)"] -->|"compact"| T4["runs (values) ..."]
+  end
+  subgraph B["B"]
+    B1["Raft log (values)"] -->|"apply"| B2["memtable (keys + log pointers)"] -->|"flush"| B3["runs (keys + pointers, small)"]
+  end
+  NOTE["values are read from the log#59; log segments live while referenced#59; a GC relocates live values from old segments"]
 ```
 
 Every value is already written once, durably, to the Raft log. Writing it

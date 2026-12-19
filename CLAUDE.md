@@ -26,9 +26,12 @@ Humans own the **intent** (the spec) and approve the changes listed in
    EVOLUTION.md record the outcome; a proposal stays as the reasoning,
    marked when superseded.
 
-Diagrams in these documents are **plain ASCII**, inside code blocks. No
-Mermaid, D2 or images: ASCII renders everywhere, and humans and agents can
-diff and edit it.
+Diagrams in these documents are **Mermaid**, in ```mermaid code blocks
+(E-0135): text that renders as a diagram on GitHub and in most editors,
+and that humans and agents can still diff and edit. Flowcharts for boxes
+and arrows, sequence diagrams for message exchanges, state diagrams for
+state machines. A layout Mermaid cannot draw faithfully, such as exact
+byte positions, stays as plain text in a code block. No images.
 
 If the code disagrees with the spec, either fix the code or propose a spec
 change. Never leave the two disagreeing.
@@ -49,6 +52,12 @@ measured.
    reversal gets an entry appended to EVOLUTION.md. If you spent more than a few
    minutes discovering something the next agent would otherwise rediscover,
    write it down.
+   **Keep the roadmap and architecture current in the same commit.** A
+   commit that builds a ROADMAP.md item marks it (done, or what is left)
+   and updates the stage table if the stage's status changed. A commit
+   that changes what exists updates ARCHITECTURE.md, including its
+   "Current state" summary, and replaces any sentence it makes false
+   instead of adding a new one beside it.
 3. **Respect the status markers.** Code may implement anything marked
    **[DECIDED]** or **[PROPOSED]**. For anything **[OPEN]**, do not quietly pick
    an answer: either keep the design neutral (an abstraction, a feature flag) or
@@ -143,7 +152,12 @@ to full rather than slowing down iteration.
   the perf-tier benchmarks it may affect.
 - To reproduce a randomized test failure, use `ZETA_SEED=<n>`. To scale up
   the seed count, use `ZETA_TEST_SCALE=<k>`.
-- SPEC.md and EVOLUTION.md are updated if they need to be.
+- SPEC.md and EVOLUTION.md are updated if they need to be, and so are
+  ROADMAP.md and ARCHITECTURE.md (rule 2 of "How to work").
+- At the end of a session, alongside the full tier, a cheap fresh agent
+  audits ROADMAP.md and ARCHITECTURE.md against the code and the
+  session's commits, read-only, and lists statements that are now false
+  or missing. Fix what it finds before the session ends.
 - The change is small enough to review. Split anything that touches more than
   one subsystem.
 
@@ -153,6 +167,10 @@ Review every non-trivial change with a fresh agent, one that did not write the
 code. Give it **only the spec and the diff**, and ask: "Does this conform to the
 spec? What spec requirement does it violate or leave untested?" This catches
 the case where the author agent's context has drifted from the spec.
+
+Also give it the sections of ROADMAP.md and ARCHITECTURE.md that the diff
+concerns, and ask: "Which statements in these does the diff make false,
+and which new facts are missing?"
 
 ## Commits
 

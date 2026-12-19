@@ -8,20 +8,11 @@ I fetched and read: the `lmdb.h` header on `mdb.master` (https://raw.githubuserc
 
 ## 0. Shape
 
-```
- readers (many, lock-free)                writer (exactly one, a mutex)
-   |  take a reader slot, pin               |  begin: pin newest root
-   |  the newest meta page's txn id         |  modify = copy page to a new page, copy parents up
-   v                                        v  to a new root ("path copying")
- +--------------------------------------------------------------+
- | one mmap'd file: [meta0][meta1][ pages: branch/leaf/overflow ]|
- |   meta = {root of main tree, root of free-page tree (GC),    |
- |           last page, txn id}                                 |
- |   commit = write dirty pages, fsync, write the *other* meta  |
- |   page, fsync (two syncs; flags relax this)                  |
- +--------------------------------------------------------------+
-   free pages tree: for txn N, the pages that txn N made obsolete;
-   reusable only when no reader pinned a txn <= N  (the reader table)
+```mermaid
+flowchart TD
+  R["readers (many, lock-free): take a reader slot, pin the newest meta page's txn id"] --> F["one mmap'd file: [meta0][meta1][pages: branch/leaf/overflow], meta = {root of main tree, root of free-page tree (GC), last page, txn id}, commit = write dirty pages, fsync, write the other meta page, fsync (two syncs, flags relax this)"]
+  W["writer (exactly one, a mutex): begin: pin newest root, modify = copy page to a new page, copy parents up to a new root (path copying)"] --> F
+  FP["free pages tree: for txn N, the pages that txn N made obsolete, reusable only when no reader pinned a txn <= N (the reader table)"]
 ```
 
 ## 1. Architecture

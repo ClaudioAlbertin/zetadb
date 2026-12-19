@@ -54,7 +54,16 @@ pub(crate) fn apply(
             commit,
             at,
             ts: commit_ts,
-        } => resolve(w, sys, *id, (*commit).then_some(*commit_ts), *at, locks),
+        } => resolve(
+            w,
+            sys,
+            cat,
+            ts,
+            *id,
+            (*commit).then_some(*commit_ts),
+            *at,
+            locks,
+        ),
         CrossOp::Recover { id, at } => recover(w, sys, *id, *at),
         CrossOp::Forget { ids } => {
             for id in ids {
@@ -97,7 +106,8 @@ fn prepare(
     let before = *version;
     w.track_reads();
     let sp = w.savepoint();
-    let r = crate::db::txn_in(w, cat, p.part, version);
+    // The part's writes reach the change feed at its resolve.
+    let r = crate::db::txn_in(w, cat, p.part, version, None);
     let reads = w.take_reads();
     let outcomes = match r {
         Ok(TxnOutcome::Committed(o)) => o,
@@ -163,9 +173,13 @@ fn prepare(
 }
 
 /// Commit the part at timestamp `commit` (`Some`), or drop it.
+/// `batch_ts` is the commit's own timestamp.
+#[allow(clippy::too_many_arguments)]
 fn resolve(
     w: &mut WriteView,
     sys: u32,
+    cat: &Catalog,
+    batch_ts: u64,
     id: u128,
     commit: Option<u64>,
     at: u64,
@@ -202,6 +216,19 @@ fn resolve(
             // commits at or above it, so later writes are above it too.
             w.write_ts(Some(ts));
             for (k, v) in &i.writes {
+                // Each record the part changes moves in its keyspace's
+                // change feed, at the one timestamp (R-CDC-1).
+                if let Some((ks, pk_enc)) = layout::parse_record_key(k)
+                    && cat.by_id(ks).is_some_and(|d| d.changes)
+                {
+                    // A key this commit wrote is at the commit's timestamp.
+                    let prev = w.get_ts_with(k, |b| b.map(|(t, _)| t.unwrap_or(batch_ts)))?;
+                    // Removing a record that is not there changes nothing.
+                    if v.is_some() || prev.is_some() {
+                        let c = crate::db::ChangeAt { ts, prev };
+                        crate::db::note_change(w, ks, pk_enc, &c, v.is_some())?;
+                    }
+                }
                 match v {
                     Some(v) => w.insert(k, v)?,
                     None => w.remove(k)?,

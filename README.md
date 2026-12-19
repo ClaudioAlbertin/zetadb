@@ -60,20 +60,35 @@ Details are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Early numbers
 
-Here is how one replicated range on one node (2 CPUs, all writes durable)
-compares with the same container setup for other databases. Figures are
-operations per second.
+Here is how one replicated range on one node (2 CPUs, 2 GiB, all writes
+durable) compares with the same container setup for other databases. 64
+clients with one request outstanding each, 200 k records of 1 KiB, 20 s
+per workload; operations per second, one run, 2026-12-18 (full results in
+[BENCHMARKS.md](BENCHMARKS.md)).
 
 | | Point read | Insert with 2 indexes | Update |
 |---|---|---|---|
-| Zeta | 161–179 k | 11–19 k | 11–13 k |
-| Postgres 17 | 69–74 k | 17–27 k | 23–26 k |
-| Redis 7 (AOF, fsync always) | 184 k | 12 k | 17 k |
-| TiKV 8.5 (transactional API) | 40 k | 4.4 k | 6 k |
+| Zeta | 177 k | 20.4 k | 15.0 k |
+| Postgres 17 | 66 k | 23.5 k | 11.9 k |
+| Redis 7 (AOF, fsync always) | 192 k | 14.2 k | 12.7 k |
+| TiKV 8.5 (transactional API) | 37 k | 3.8 k | 4.1 k |
 
-Reads are already fast. Writes, and especially their tail latency, are the
-current focus. The full comparison, including SQLite and what each system
-taught us, is in [EVOLUTION.md](EVOLUTION.md) (E-0037 and E-0038).
+With 16 requests outstanding per client, as an application with a
+connection pool and many concurrent requests would have (one node, same
+setup, one run each, 2026-12-18; Zeta from its rerun with jemalloc,
+Postgres from the run that moved its large values to blob files):
+
+| | Point read | Insert with 2 indexes |
+|---|---|---|
+| Zeta | 274 k | 78.6 k |
+| Postgres 17 | 130 k | 24.0 k |
+
+Write numbers on this host vary by up to about 40% between runs, because
+they follow the disk's fsync latency. With one request in flight per
+client, Postgres still leads on inserts; with more in flight Zeta pulls
+well ahead. The full comparison, including three-node clusters, SQLite,
+FoundationDB and the earlier history, is in [BENCHMARKS.md](BENCHMARKS.md)
+and [EVOLUTION.md](EVOLUTION.md).
 
 ## How the project works
 

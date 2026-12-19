@@ -9,6 +9,8 @@
 //! | Record | `prefix(ks, 0) · enc(pk) · SEP` | [`crate::record::StoredRecord`] |
 //! | Unique index entry | `prefix(ks, i) · enc(key) · SEP` | `enc(pk)` |
 //! | Non-unique index entry | `prefix(ks, i) · enc(key) · SEP · enc(pk)` | empty |
+//! | Change feed entry | `prefix(sys, 8) · ks · commit_ts · enc(pk)` | kind: live or deleted |
+//! | Delete marker | `prefix(sys, 9) · ks · enc(pk)` | commit_ts |
 //!
 //! `SEP` (0x02) is below every tuple tag, so an entry for tuple `t` sorts
 //! before entries for tuples that extend `t`, and exact lookups never match
@@ -80,7 +82,17 @@ pub const LOCK_INDEX: u16 = 4;
 pub const INTENT_INDEX: u16 = 5;
 pub const RECORD_INDEX: u16 = 6;
 pub const DONE_INDEX: u16 = 7;
+/// Change feeds (R-CDC-1..6), in a range's system keyspace: one entry per
+/// record of each keyspace that keeps a feed, `ks · commit_ts · enc(pk)`
+/// → [`CHANGE_LIVE`] or [`CHANGE_DELETED`], at the commit timestamp of
+/// the record's latest state.
+pub const CHANGES_INDEX: u16 = 8;
+/// Delete markers' timestamps, `ks · enc(pk)` → commit timestamp (u64
+/// BE), so that a later write of the key finds its marker.
+pub const DELETED_INDEX: u16 = 9;
 pub const PRIMARY_INDEX: u16 = 0;
+pub const CHANGE_LIVE: u8 = 0;
+pub const CHANGE_DELETED: u8 = 1;
 
 pub fn prefix(ks: u32, index: u16) -> Vec<u8> {
     let mut v = Vec::with_capacity(64);
@@ -107,6 +119,42 @@ pub fn record_key(ks: u32, pk_enc: &[u8]) -> Vec<u8> {
     let mut k = prefix(ks, PRIMARY_INDEX);
     k.extend_from_slice(pk_enc);
     k.push(SEP);
+    k
+}
+
+/// The keyspace and encoded primary key of a record's storage key, or
+/// `None` for any other key.
+pub fn parse_record_key(key: &[u8]) -> Option<(u32, &[u8])> {
+    let ks = u32::from_be_bytes(key.get(..4)?.try_into().ok()?);
+    let index = u16::from_be_bytes(key.get(4..PREFIX_LEN)?.try_into().ok()?);
+    let is_system = ks & ((1 << RANGE_SHIFT) - 1) == 0;
+    if is_system || index != PRIMARY_INDEX || key.last() != Some(&SEP) {
+        return None;
+    }
+    Some((ks, &key[PREFIX_LEN..key.len() - 1]))
+}
+
+/// A record's change feed entry (R-CDC-1): in its range's system
+/// keyspace, by keyspace, then commit timestamp, then primary key.
+pub fn change_key(ks: u32, ts: u64, pk_enc: &[u8]) -> Vec<u8> {
+    let mut k = change_prefix(ks);
+    k.extend_from_slice(&ts.to_be_bytes());
+    k.extend_from_slice(pk_enc);
+    k
+}
+
+/// Every change feed entry of keyspace `ks` starts with this.
+pub fn change_prefix(ks: u32) -> Vec<u8> {
+    let mut k = prefix(system_ks(range_of(ks)), CHANGES_INDEX);
+    k.extend_from_slice(&ks.to_be_bytes());
+    k
+}
+
+/// Where a deleted record's marker timestamp is kept.
+pub fn deleted_key(ks: u32, pk_enc: &[u8]) -> Vec<u8> {
+    let mut k = prefix(system_ks(range_of(ks)), DELETED_INDEX);
+    k.extend_from_slice(&ks.to_be_bytes());
+    k.extend_from_slice(pk_enc);
     k
 }
 

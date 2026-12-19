@@ -8,12 +8,19 @@ Read: WarpStream's launch post (https://www.warpstream.com/blog/kafka-is-dead-lo
 
 ## 0. Overview
 
-```
- WarpStream:  client --Kafka protocol--> any stateless agent (Go) ---> S3 (data, batched files)
-                                              \--> cloud control plane: batch order, offsets (the "log" metadata)
-              ack only after data is in S3 AND order committed in the control plane
- AutoMQ:      client --> broker (Kafka code, stateless) --> WAL (EBS or S3 WAL) --> async upload --> S3 (+ cache)
-              ack after WAL is durable; data later moves to S3; reassignment copies nothing
+```mermaid
+flowchart LR
+  subgraph WS["WarpStream"]
+    WC["client"] -->|"Kafka protocol"| WA["any stateless agent (Go)"]
+    WA -->|"data, batched files"| S3W["S3"]
+    WA -->|"batch order, offsets (the log metadata)"| CP["cloud control plane"]
+    WN["ack only after data is in S3 AND order committed in the control plane"]
+  end
+  subgraph AM["AutoMQ"]
+    AC["client"] --> AB["broker (Kafka code, stateless)"] --> WAL["WAL (EBS or S3 WAL)"]
+    WAL -->|"async upload"| S3A["S3 (+ cache)"]
+    AN["ack after WAL is durable, data later moves to S3, reassignment copies nothing"]
+  end
 ```
 
 ## 1. WarpStream

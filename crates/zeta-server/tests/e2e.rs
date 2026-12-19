@@ -561,16 +561,26 @@ async fn raw_call_flags(
     op: zeta_proto::pb::request::Op,
     flags: u16,
 ) -> zeta_proto::pb::Response {
+    use zeta_proto::{self as wire, pb};
+    let req = pb::Request {
+        timeout_ms: 5000,
+        origin: origin.map(wire::origin_to_pb),
+        read: None,
+        op: Some(op),
+    };
+    raw_request(s, &req, flags).await
+}
+
+async fn raw_request(
+    s: &mut tokio::net::TcpStream,
+    req: &zeta_proto::pb::Request,
+    flags: u16,
+) -> zeta_proto::pb::Response {
     use prost::Message;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zeta_proto::{self as wire, pb};
     let mut out = bytes::BytesMut::new();
-    let req = pb::Request {
-        timeout_ms: 5000,
-        origin: origin.map(wire::origin_to_pb),
-        op: Some(op),
-    };
-    wire::encode_frame_with(&mut out, 1, wire::MSG_REQUEST, flags, &req);
+    wire::encode_frame_with(&mut out, 1, wire::MSG_REQUEST, flags, req);
     s.write_all(&out).await.unwrap();
     let mut h = [0u8; wire::HEADER_LEN];
     s.read_exact(&mut h).await.unwrap();
@@ -622,7 +632,12 @@ async fn a_retried_write_is_applied_once() {
     let first = raw_call(server.addr, o, put(1)).await;
     let retry = raw_call(server.addr, o, put(2)).await;
     assert!(matches!(first.result, Some(pb::response::Result::Write(_))));
-    assert_eq!(first, retry, "the retry gets the first answer");
+    // The answer, with the range's timestamp then: no earlier (R-CONS-6).
+    assert_eq!(
+        first.result, retry.result,
+        "the retry gets the first answer"
+    );
+    assert!(retry.ts >= first.ts);
     let rec = c.get("k", &tuple![1u64]).await.unwrap().unwrap();
     assert_eq!(rec.value, vec![1]);
     // The next sequence number is a new request.
@@ -1674,9 +1689,10 @@ async fn a_forwarded_retry_is_applied_once() {
     for id in [2, 3] {
         let retry = raw_call_retrying(addr(id), o, put(id as u8)).await;
         assert_eq!(
-            first, retry,
+            first.result, retry.result,
             "the retry through node {id} gets the first answer"
         );
+        assert!(retry.ts >= first.ts);
     }
     let get = pb::request::Op::Get(pb::GetRequest {
         keyspace: ks.clone(),
@@ -2025,4 +2041,339 @@ async fn a_cluster_grows_by_a_node() {
     let c = Client::connect(nodes[&4].addr).await.unwrap();
     write_range(&c, 300, 400).await;
     check_values(&c, 400).await;
+}
+
+/// A read in a mode on node `addr`, with `flags`.
+async fn raw_read(
+    addr: std::net::SocketAddr,
+    mode: zeta_proto::pb::read_mode::Mode,
+    op: zeta_proto::pb::request::Op,
+    flags: u16,
+) -> zeta_proto::pb::Response {
+    use zeta_proto::pb;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = pb::Request {
+        timeout_ms: 5000,
+        origin: None,
+        read: Some(pb::ReadMode { mode: Some(mode) }),
+        op: Some(op),
+    };
+    raw_request(&mut s, &req, flags).await
+}
+
+/// Reads in every mode (R-CONS-3): a follower serves a snapshot it has
+/// resolved, and sends what it cannot serve to the leader, by a redirect
+/// or by forwarding; a session reads its own writes and never goes back;
+/// a read at a timestamp sees the state then, wherever it is served; and
+/// every response reports its timestamp (R-CONS-4..6).
+// spec: R-CONS-3, R-CONS-4, R-CONS-5, R-CONS-6
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_in_every_mode() {
+    use zeta_client::ReadMode;
+    use zeta_proto::{self as wire, pb};
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let nodes = start_nodes(
+        (1..=3)
+            .map(|id| (id, node_config(id, &peers, &data)))
+            .collect(),
+    )
+    .await;
+    let leader = wait_for_leader(&nodes).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let session = c.with_read_mode(ReadMode::Session);
+    // Read-your-writes and monotonic reads, from whichever replica.
+    let mut seen = 0;
+    let mut stamps = Vec::new();
+    for i in 1..=60u64 {
+        c.put("k", tuple![1u64], i.to_be_bytes().to_vec())
+            .await
+            .unwrap();
+        let t = c.session_ts();
+        assert!(t > seen, "a write's timestamp is reported and grows");
+        seen = t;
+        stamps.push((t, i));
+        let got = session.get("k", &tuple![1u64]).await.unwrap().unwrap();
+        assert_eq!(
+            got.value,
+            i.to_be_bytes().to_vec(),
+            "the session reads its write"
+        );
+        assert!(session.session_ts() >= t);
+    }
+    // A snapshot at an earlier timestamp is the state then, from any node.
+    for &(t, i) in stamps.iter().step_by(7) {
+        let r = c
+            .with_read_mode(ReadMode::AsOf(t))
+            .get("k", &tuple![1u64])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.value, i.to_be_bytes().to_vec(), "as of {t}");
+    }
+    // A bounded read gives one of the values written, never an unknown one.
+    let bounded = c.with_read_mode(ReadMode::Bounded(Duration::from_secs(5)));
+    for _ in 0..10 {
+        let r = bounded.get("k", &tuple![1u64]).await.unwrap().unwrap();
+        assert!(
+            stamps
+                .iter()
+                .any(|(_, i)| r.value == i.to_be_bytes().to_vec())
+        );
+    }
+    // A scan in a mode reports its snapshot's timestamp.
+    let page = c
+        .with_read_mode(ReadMode::AsOf(stamps[10].0))
+        .scan(&ScanRequest {
+            keyspace: "k".into(),
+            index: None,
+            start: std::ops::Bound::Unbounded,
+            end: std::ops::Bound::Unbounded,
+            reverse: false,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.ts, stamps[10].0);
+    assert_eq!(page.items[0].record.value, 11u64.to_be_bytes().to_vec());
+    // A follower serves a snapshot it has resolved itself.
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
+    let get = || {
+        pb::request::Op::Get(pb::GetRequest {
+            keyspace: "k".into(),
+            pk: Some(wire::tuple_to_pb(&tuple![1u64])),
+        })
+    };
+    let (t, _) = stamps[5];
+    let mut served = None;
+    for _ in 0..200 {
+        let r = raw_read(
+            addr(follower),
+            pb::read_mode::Mode::AsOf(t),
+            get(),
+            wire::FLAG_NO_FORWARD,
+        )
+        .await;
+        match r.result {
+            Some(pb::response::Result::Get(g)) => {
+                served = Some((g, r.ts));
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    let (g, ts) = served.expect("the follower resolves the timestamp");
+    assert_eq!(ts, t);
+    assert_eq!(
+        g.record.unwrap().value.to_vec(),
+        6u64.to_be_bytes().to_vec()
+    );
+    // One it is not fresh enough for goes to the leader: a redirect naming
+    // it, or forwarded there and served as a strong read.
+    let ahead = pb::read_mode::Mode::Session(u64::MAX / 2);
+    let r = raw_read(addr(follower), ahead, get(), wire::FLAG_NO_FORWARD).await;
+    let Some(pb::response::Result::Error(e)) = r.result else {
+        panic!("{r:?}")
+    };
+    assert_eq!(e.code, pb::ErrorCode::NotLeader as i32);
+    assert_eq!(e.message, peers[&leader]);
+    // So does a timestamp it has not resolved: never an older snapshot.
+    let later = pb::read_mode::Mode::AsOf(seen + hlc::from_millis(60_000));
+    let r = raw_read(addr(follower), later, get(), wire::FLAG_NO_FORWARD).await;
+    let Some(pb::response::Result::Error(e)) = r.result else {
+        panic!("{r:?}")
+    };
+    assert_eq!(e.code, pb::ErrorCode::NotLeader as i32);
+    let r = raw_read(addr(follower), ahead, get(), 0).await;
+    let Some(pb::response::Result::Get(g)) = r.result else {
+        panic!("{r:?}")
+    };
+    assert_eq!(
+        g.record.unwrap().value.to_vec(),
+        60u64.to_be_bytes().to_vec()
+    );
+    assert!(
+        r.ts >= seen,
+        "a strong read is at least as new as every write"
+    );
+    // Only reads take a mode.
+    let put = wire::write_op_to_pb(&WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![2u64],
+        value: vec![1],
+        keys: None,
+        cond: None,
+    });
+    let r = raw_read(addr(leader), pb::read_mode::Mode::AsOf(t), put, 0).await;
+    let Some(pb::response::Result::Error(e)) = r.result else {
+        panic!("{r:?}")
+    };
+    assert_eq!(e.code, pb::ErrorCode::InvalidArgument as i32);
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// A subscription to keyspaces in several ranges, served by any replica,
+/// holds the database's state at every watermark, across them all: with
+/// cross-range transfers running, its balances always add up. Resumed
+/// from any event's cursor, it carries on (R-CDC-1..4, R-CDC-6).
+// spec: R-CDC-1, R-CDC-2, R-CDC-3, R-CDC-4, R-CDC-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_holds_the_state_at_each_watermark() {
+    use zeta_client::{Event, SubscribeFrom};
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        ranges: 4,
+        ..node_config(id, &peers, &data)
+    };
+    let nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let names = three_keyspaces_in_three_ranges(4);
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    const ACCOUNTS: u64 = 10;
+    const FUNDS: i64 = 1000;
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+        for a in 0..ACCOUNTS {
+            c.put(ks, tuple![a], Vec::new()).await.unwrap();
+            c.add(ks, tuple![a], &[CounterChange::new(0, FUNDS)])
+                .await
+                .unwrap();
+        }
+    }
+    let total = 3 * ACCOUNTS as i64 * FUNDS;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut tasks = Vec::new();
+    for w in 0..4u64 {
+        let (c, names, stop) = (c.clone(), names.clone(), stop.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut i = w;
+            while !stop.load(Ordering::Relaxed) {
+                i = i
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let from = (i >> 33) as usize % 3;
+                let to = (from + 1 + (i >> 40) as usize % 2) % 3;
+                let amount = 1 + (i >> 50) as i64 % 50;
+                let add = |ks: &str, a: u64, d: i64| WriteOp::Add {
+                    keyspace: ks.into(),
+                    pk: tuple![a],
+                    changes: vec![CounterChange::new(0, d).min(0)],
+                    cond: None,
+                };
+                let t = Txn {
+                    conditions: vec![],
+                    ops: vec![
+                        add(&names[from], (i >> 20) % ACCOUNTS, -amount),
+                        add(&names[to], (i >> 24) % ACCOUNTS, amount),
+                    ],
+                };
+                let _ = c.txn(&t).await;
+            }
+        }));
+    }
+    let keyspaces: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let subscribe = |from| {
+        c.subscribe(
+            &keyspaces,
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            from,
+        )
+    };
+    let mut sub = subscribe(SubscribeFrom::Beginning).await.unwrap();
+    let mut state: BTreeMap<(String, Tuple), i64> = BTreeMap::new();
+    let mut watermarks = Vec::new();
+    let mut resumed = false;
+    let mut events = 0u64;
+    let started = std::time::Instant::now();
+    while watermarks.len() < 12 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "watermarks keep coming"
+        );
+        match tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("an event within 10 s")
+            .unwrap()
+        {
+            Event::Change {
+                keyspace,
+                pk,
+                record,
+                cursor,
+                ..
+            } => {
+                match record {
+                    Some(r) => state.insert((keyspace, pk), r.counters[0]),
+                    None => state.remove(&(keyspace, pk)),
+                };
+                events += 1;
+                // Once, stop after a change and resume from its cursor.
+                if !resumed && watermarks.len() >= 4 {
+                    resumed = true;
+                    drop(sub);
+                    sub = subscribe(SubscribeFrom::Cursor(cursor)).await.unwrap();
+                }
+            }
+            Event::Watermark { ts, .. } => {
+                assert!(watermarks.last().is_none_or(|w| ts > *w));
+                assert_eq!(state.len(), 3 * ACCOUNTS as usize, "at {ts}");
+                assert_eq!(
+                    state.values().sum::<i64>(),
+                    total,
+                    "the balances add up at watermark {ts}"
+                );
+                watermarks.push(ts);
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert!(resumed && events > 3 * ACCOUNTS, "{events} events");
+    // Caught up past the last write, it holds the database's state.
+    let last = c.session_ts();
+    let w = loop {
+        match sub.next().await.unwrap() {
+            Event::Watermark { ts, .. } if ts >= last => break ts,
+            Event::Change {
+                keyspace,
+                pk,
+                record,
+                ..
+            } => {
+                match record {
+                    Some(r) => state.insert((keyspace, pk), r.counters[0]),
+                    None => state.remove(&(keyspace, pk)),
+                };
+            }
+            _ => {}
+        }
+    };
+    for ((ks, pk), v) in &state {
+        let then = c
+            .with_read_mode(zeta_client::ReadMode::AsOf(w))
+            .get(ks, pk)
+            .await
+            .unwrap()
+            .unwrap();
+        let r = c.get(ks, pk).await.unwrap().unwrap();
+        assert_eq!(then.counters[0], *v, "{ks} {pk:?} as of {w}");
+        assert_eq!(r.counters[0], *v, "{ks} {pk:?}");
+    }
+    for (_, n) in nodes {
+        n.kill();
+    }
 }

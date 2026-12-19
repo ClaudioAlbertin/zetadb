@@ -1,0 +1,301 @@
+//! Reading a keyspace's change feed (R-CDC-1..4, E-0131).
+//!
+//! A round reads, as of the range's resolved timestamp `W`, every feed
+//! entry committed after the cursor's timestamp `c` and at or before `W`,
+//! with each record's state at `W`, and ends with the watermark `W`. A
+//! record changed again after `W` still has its entry at or below `W` in
+//! the view at `W`, so a round misses nothing, and the next one starts
+//! from `W`. Pages of one round share `W`, unless it expires:
+//!
+//! A round whose `W` falls out of the history window moves on to the
+//! oldest timestamp still kept, `W'`, and goes on past the last entry
+//! sent; the oldest, so the round takes on as little new work as it can.
+//! It may still fail if `W'` is unresolved or expires as it is read.
+//! Entries are in commit order, so every record not yet sent has its
+//! entry at `W'` past that point, and every record changed after `W`
+//! is sent again in its state at `W'`; the round then ends exact at
+//! `W'`, re-sending some changes as at-least-once delivery allows. A
+//! bootstrap round skips delete markers only up to its first `W`
+//! (`quiet`): a record sent from it and deleted later needs its delete.
+
+use std::ops::Bound;
+
+use crate::db::{Db, read_record};
+use crate::error::{Error, Result};
+use crate::layout;
+use crate::limits::MAX_SCAN_LIMIT;
+use crate::tuple::Tuple;
+use crate::types::{Change, ChangesFrom, ChangesPage, ChangesRequest, in_bounds};
+
+const CURSOR_FORMAT: u8 = 2;
+const CURSOR_HEAD: usize = 29;
+
+/// Where a feed read stands: changes after `from`, up to `upto` (the
+/// round's watermark, 0 before a round starts), past feed entry `after`.
+/// Delete markers at or below `quiet` are left out (a bootstrap's).
+struct Position {
+    ks: u32,
+    from: u64,
+    upto: u64,
+    quiet: u64,
+    after: Option<Vec<u8>>,
+}
+
+impl Position {
+    fn encode(&self) -> Vec<u8> {
+        let mut v = vec![CURSOR_FORMAT];
+        v.extend_from_slice(&self.ks.to_be_bytes());
+        v.extend_from_slice(&self.from.to_be_bytes());
+        v.extend_from_slice(&self.upto.to_be_bytes());
+        v.extend_from_slice(&self.quiet.to_be_bytes());
+        if let Some(a) = &self.after {
+            v.extend_from_slice(a);
+        }
+        v
+    }
+
+    fn decode(b: &[u8]) -> Result<Position> {
+        let bad = || Error::InvalidArgument("bad change feed cursor".into());
+        if b.len() < CURSOR_HEAD || b[0] != CURSOR_FORMAT {
+            return Err(bad());
+        }
+        let u64_at = |i: usize| u64::from_be_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+        let p = Position {
+            ks: u32::from_be_bytes(b[1..5].try_into().expect("4 bytes")),
+            from: u64_at(5),
+            upto: u64_at(13),
+            quiet: u64_at(21),
+            after: (b.len() > CURSOR_HEAD).then(|| b[CURSOR_HEAD..].to_vec()),
+        };
+        // A position inside a round lies within the round's span, and
+        // only a bootstrap round leaves markers out.
+        if p.upto != 0 && p.from > p.upto || p.quiet > p.upto || p.from != 0 && p.quiet != 0 {
+            return Err(bad());
+        }
+        if let Some(a) = &p.after {
+            // The last entry read lies within the round: after `from`.
+            let prefix = layout::change_prefix(p.ks);
+            let ts = a
+                .strip_prefix(prefix.as_slice())
+                .and_then(|r| r.get(..8))
+                .map(|t| u64::from_be_bytes(t.try_into().expect("8 bytes")));
+            if p.upto == 0 || !ts.is_some_and(|t| p.from < t && t <= p.upto) {
+                return Err(bad());
+            }
+        }
+        Ok(p)
+    }
+}
+
+impl Db {
+    /// One page of keyspace `req.keyspace`'s change feed (R-CDC-1..4).
+    pub fn changes(&self, req: &ChangesRequest) -> Result<ChangesPage> {
+        if req.limit == 0 || req.limit > MAX_SCAN_LIMIT {
+            return Err(Error::LimitExceeded("change feed page limit"));
+        }
+        let cat = self.catalog();
+        let ks = cat.get(&req.keyspace)?.clone();
+        let resolved = self.resolved_ts()?;
+        if !ks.changes {
+            return Err(Error::InvalidArgument(format!(
+                "keyspace {} keeps no change feed",
+                ks.name
+            )));
+        }
+        let pos = match &req.from {
+            ChangesFrom::Beginning => Position {
+                ks: ks.id,
+                from: 0,
+                upto: 0,
+                quiet: 0,
+                after: None,
+            },
+            ChangesFrom::Timestamp(t) => Position {
+                ks: ks.id,
+                from: *t,
+                upto: 0,
+                quiet: 0,
+                after: None,
+            },
+            ChangesFrom::Now => {
+                let w = resolved;
+                return Ok(ChangesPage {
+                    resolved,
+                    changes: Vec::new(),
+                    watermark: Some(w),
+                    cursor: Position {
+                        ks: ks.id,
+                        from: w,
+                        upto: 0,
+                        quiet: 0,
+                        after: None,
+                    }
+                    .encode(),
+                });
+            }
+            ChangesFrom::Cursor(c) => {
+                let p = Position::decode(c)?;
+                if p.ks != ks.id {
+                    return Err(Error::InvalidArgument(
+                        "change feed cursor of another keyspace".into(),
+                    ));
+                }
+                p
+            }
+        };
+        // A new round reads up to the resolved timestamp; a round under
+        // way keeps its own.
+        let upto = match pos.upto {
+            0 => {
+                // A start or an end this replica has not resolved (a
+                // timestamp from the future, or a cursor from a replica
+                // ahead of this one) cannot be answered with a watermark
+                // yet.
+                let upto = req.upto.unwrap_or(resolved);
+                if pos.from > resolved || upto > resolved {
+                    return Err(Error::NotResolved { resolved });
+                }
+                upto
+            }
+            w => w,
+        };
+        if upto <= pos.from {
+            // Nothing committed since: the consumer is exact at `from`.
+            return Ok(ChangesPage {
+                resolved,
+                changes: Vec::new(),
+                watermark: Some(pos.from),
+                cursor: Position {
+                    upto: 0,
+                    quiet: 0,
+                    after: None,
+                    ..pos
+                }
+                .encode(),
+            });
+        }
+        let (upto, at) = match self.at(upto) {
+            // The round outlived the history, or was asked to end below
+            // it: go on at the oldest state kept, which is above `upto`.
+            Err(Error::SnapshotExpired) if pos.upto != 0 || req.upto.is_some() => {
+                let floor = self.history_floor()?;
+                if floor <= upto {
+                    return Err(Error::SnapshotExpired);
+                }
+                (floor, self.at(floor)?)
+            }
+            r => (upto, r?),
+        };
+        // A bootstrap leaves out the deletions up to its first watermark.
+        let quiet = match (pos.from, pos.upto) {
+            (0, 0) => upto,
+            _ => pos.quiet,
+        };
+        let prefix = layout::change_prefix(ks.id);
+        let bound = |ts: u64| {
+            let mut k = prefix.clone();
+            k.extend_from_slice(&ts.to_be_bytes());
+            k
+        };
+        // Invariant: from < upto, so from + 1 does not overflow.
+        let lo_key = bound(pos.from + 1);
+        let hi_key = upto.checked_add(1).map(bound);
+        let lo = match &pos.after {
+            Some(a) => Bound::Excluded(a.as_slice()),
+            None => Bound::Included(lo_key.as_slice()),
+        };
+        let hi = match &hi_key {
+            Some(h) => Bound::Excluded(h.as_slice()),
+            None => Bound::Excluded(&prefix_end(&prefix)[..]),
+        };
+        let mut changes = Vec::new();
+        let mut visited = 0u32;
+        let mut last = None;
+        // Whether an entry follows the last one visited.
+        let mut more = false;
+        at.view.scan(lo, hi, false, |k, v| {
+            if visited == req.limit {
+                more = true;
+                return Ok(false);
+            }
+            visited += 1;
+            last = Some(k.to_vec());
+            let rest = &k[prefix.len()..];
+            let (ts, pk_enc) = rest.split_at(8);
+            let ts = u64::from_be_bytes(ts.try_into().expect("8 bytes"));
+            if v == [layout::CHANGE_DELETED] && ts <= quiet {
+                return Ok(true);
+            }
+            let pk = Tuple::decode(pk_enc)?;
+            if !in_bounds(&pk, &req.start, &req.end) {
+                return Ok(true);
+            }
+            let record = match v {
+                [layout::CHANGE_LIVE] => {
+                    // Invariant: an entry visible at `upto` names a record
+                    // live at `upto` (Db::check_changes).
+                    let r = read_record(&at.view, &ks, pk_enc)?;
+                    Some(r.ok_or_else(|| {
+                        Error::Corruption("a change feed entry names a missing record".into())
+                    })?)
+                }
+                [layout::CHANGE_DELETED] => None,
+                _ => return Err(Error::Corruption("bad change feed entry".into())),
+            };
+            let cursor = Position {
+                ks: ks.id,
+                from: pos.from,
+                upto,
+                quiet,
+                after: Some(k.to_vec()),
+            }
+            .encode();
+            changes.push(Change {
+                pk,
+                ts,
+                record,
+                cursor,
+            });
+            Ok(true)
+        })?;
+        Ok(if more {
+            ChangesPage {
+                resolved,
+                changes,
+                watermark: None,
+                cursor: Position {
+                    ks: ks.id,
+                    from: pos.from,
+                    upto,
+                    quiet,
+                    after: last,
+                }
+                .encode(),
+            }
+        } else {
+            ChangesPage {
+                resolved,
+                changes,
+                watermark: Some(upto),
+                cursor: Position {
+                    ks: ks.id,
+                    from: upto,
+                    upto: 0,
+                    quiet: 0,
+                    after: None,
+                }
+                .encode(),
+            }
+        })
+    }
+}
+
+/// The first key after every key that starts with `p`.
+fn prefix_end(p: &[u8]) -> Vec<u8> {
+    match layout::prefix_range(p).1 {
+        Bound::Excluded(e) => e,
+        // Invariant: a change prefix starts with a system keyspace id
+        // below the last, so it has a successor.
+        _ => unreachable!("a change prefix has a successor"),
+    }
+}

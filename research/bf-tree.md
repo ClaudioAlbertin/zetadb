@@ -8,27 +8,15 @@ Read in full text: Hao and Chandramouli, "Bf-Tree: A Modern Read-Write-Optimized
 
 ## 0. Overview
 
-```
- threads
-   |  traverse (optimistic latch coupling on pinned inner nodes, 8-byte version lock)
-   v
- +-------------------------------------------------------------------------+
- | inner nodes: pinned in memory, direct pointers, < 1% of tree size       |
- +----------------------------+--------------------------------------------+
-                              | page id (in last-level inner node)
-                              v
- mapping table (indirection array): page id -> { mini-page address | leaf disk offset }
-    each slot = 64-bit word: 48-bit address + 16-bit reader/writer lock
-                              |
-        +---------------------+-----------------------+
-        v                                             v
- circular buffer pool (variable length)         on-disk leaf pages, 4 KiB, sorted,
- mini-pages: 64 B ... 4 KiB, sorted records:     in-place overwritten on merge
-   insert / cache / tombstone / phantom
-   head ---- 10% second chance ---- 90% in-place ---- tail
-   (evict = merge dirty records into leaf page)       ^ allocation advances the tail
-        |
-   WAL (ARIES-style physiological, group flush 1 ms default) + snapshots (CPR style)
+```mermaid
+flowchart TD
+  TH["threads: traverse (optimistic latch coupling on pinned inner nodes, 8-byte version lock)"] --> IN["inner nodes: pinned in memory, direct pointers, < 1% of tree size"]
+  IN -->|"page id (in last-level inner node)"| MTB["mapping table (indirection array): page id to mini-page address or leaf disk offset. each slot = 64-bit word: 48-bit address + 16-bit reader/writer lock"]
+  MTB -->|"mini-page address"| CB["circular buffer pool (variable length), mini-pages: 64 B ... 4 KiB, sorted records: insert / cache / tombstone / phantom"]
+  MTB -->|"leaf disk offset"| LP["on-disk leaf pages, 4 KiB, sorted, in-place overwritten on merge"]
+  CB --> RING["head ---- 10% second chance ---- 90% in-place ---- tail, allocation advances the tail"]
+  CB -->|"evict: merge dirty records into leaf page"| LP
+  CB --> WAL["WAL (ARIES-style physiological, group flush 1 ms default) + snapshots (CPR style)"]
 ```
 
 The idea in one sentence: decouple the cache page from the disk page, so that memory holds a sorted, variable-length subset of a leaf page (buffered writes, hot records, "range gap" markers) and a write hits disk only when a mini-page is merged, which turns many record updates into one 4 KiB page write. BF24 section 1.

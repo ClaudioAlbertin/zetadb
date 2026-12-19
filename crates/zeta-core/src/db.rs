@@ -1071,7 +1071,7 @@ impl Db {
                         let before = version;
                         w.track_reads();
                         let sp = w.savepoint();
-                        let r = apply(w, &cat, op, &mut version);
+                        let r = apply(w, &cat, op, &mut version, Some(ts));
                         match self.settle(w, sp, r, |r| r.is_ok(), &mut version, before)? {
                             Err(e @ Error::Locked { .. }) => BatchResult::Write(Err(e)),
                             r => {
@@ -1083,7 +1083,7 @@ impl Db {
                         }
                     }
                     (BatchOp::Write(op), Admission::Execute) => {
-                        let r = apply(w, &cat, op, &mut version);
+                        let r = apply(w, &cat, op, &mut version, Some(ts));
                         // A storage error inside an op poisons the whole
                         // batch: nothing is committed.
                         if let Err(e) = &r
@@ -1103,7 +1103,7 @@ impl Db {
                                 let before = version;
                                 w.track_reads();
                                 let sp = w.savepoint();
-                                let r = txn_in(w, &cat, txn, &mut version);
+                                let r = txn_in(w, &cat, txn, &mut version, Some(ts));
                                 let keep = |r: &Result<TxnOutcome>| {
                                     matches!(r, Ok(TxnOutcome::Committed(_)))
                                 };
@@ -1118,7 +1118,7 @@ impl Db {
                             Ok(()) => {
                                 let before = version;
                                 let sp = w.savepoint();
-                                let r = txn_in(w, &cat, txn, &mut version)?;
+                                let r = txn_in(w, &cat, txn, &mut version, Some(ts))?;
                                 if let TxnOutcome::Aborted(_) = r {
                                     w.rollback(sp);
                                     version = before;
@@ -1352,6 +1352,38 @@ impl Db {
         self.get_by_in(&self.store.read(), true, keyspace, index, key)
     }
 
+    /// The commit timestamp of the latest state applied, read without
+    /// waiting for the writer.
+    pub fn applied_ts(&self) -> Result<u64> {
+        meta_u64_in(&self.store.read(), self.sys, COMMIT_TS)
+    }
+
+    /// The snapshot timestamp a scan cursor reads at (R-CONS-2).
+    pub fn scan_cursor_ts(cursor: &[u8]) -> Result<u64> {
+        Ok(split_cursor(cursor)?.0)
+    }
+
+    /// [`Db::get`], with the commit timestamp of the state read
+    /// (R-CONS-4).
+    pub fn get_ts(&self, keyspace: &str, pk: &Tuple) -> Result<(Option<Record>, u64)> {
+        let view = self.store.read();
+        let r = self.get_in(&view, true, keyspace, pk)?;
+        Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
+    }
+
+    /// [`Db::get_by`], with the commit timestamp of the state read
+    /// (R-CONS-4).
+    pub fn get_by_ts(
+        &self,
+        keyspace: &str,
+        index: &str,
+        key: &Tuple,
+    ) -> Result<(Option<Record>, u64)> {
+        let view = self.store.read();
+        let r = self.get_by_in(&view, true, keyspace, index, key)?;
+        Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
+    }
+
     /// A page of a scan. Every page reads the state of the first one
     /// (R-CONS-2): its cursor carries that state's commit timestamp, and
     /// the next page reads at it ([`Db::at`]).
@@ -1412,6 +1444,84 @@ impl Db {
     /// The oldest timestamp this replica can read the range at (R-STOR-4).
     pub fn history_floor(&self) -> Result<u64> {
         self.floor_in(&self.store.read())
+    }
+
+    /// Check the change feeds against the records, reading the whole range
+    /// (for tests and the simulator): in a keyspace that keeps a feed,
+    /// each live record has exactly one entry, live, at its version's
+    /// commit timestamp, and each deleted one at most one, a delete marker
+    /// at the timestamp its marker holds; other keyspaces have none
+    /// (R-CDC-1, R-CDC-5).
+    pub fn check_changes(&self) -> Result<()> {
+        use std::collections::BTreeMap;
+        let view = self.store.read();
+        let cat = self.catalog();
+        let bad = |m: String| Err(Error::Corruption(format!("change feed: {m}")));
+        // (ks, pk) -> the record's commit timestamp.
+        let mut records = BTreeMap::new();
+        // (ks, pk) -> [(ts, kind)].
+        type Entries = BTreeMap<(u32, Vec<u8>), Vec<(u64, u8)>>;
+        let mut entries = Entries::new();
+        let mut markers = BTreeMap::new();
+        let changes = layout::prefix(self.sys, layout::CHANGES_INDEX);
+        let deleted = layout::prefix(self.sys, layout::DELETED_INDEX);
+        let mut err = None;
+        self.scan_span(&view, None, |k, ts, v| {
+            let rest = |p: &[u8]| k.strip_prefix(p).filter(|r| r.len() >= 4);
+            if let Some((ks, pk)) = layout::parse_record_key(k) {
+                records.insert((ks, pk.to_vec()), ts);
+            } else if let Some(r) = rest(&changes) {
+                let ks = u32::from_be_bytes(r[..4].try_into().expect("4 bytes"));
+                match (r.get(4..12), v) {
+                    // An entry is committed at the timestamp it names, so
+                    // a read at any timestamp sees it with its record.
+                    (Some(t), [kind])
+                        if u64::from_be_bytes(t.try_into().expect("8 bytes")) == ts =>
+                    {
+                        entries
+                            .entry((ks, r[12..].to_vec()))
+                            .or_default()
+                            .push((ts, *kind))
+                    }
+                    _ => err = Some(format!("bad entry {k:02x?} at {ts}")),
+                }
+            } else if let Some(r) = rest(&deleted) {
+                let ks = u32::from_be_bytes(r[..4].try_into().expect("4 bytes"));
+                match <[u8; 8]>::try_from(v).map(u64::from_be_bytes) {
+                    Ok(t) if t == ts => {
+                        markers.insert((ks, r[4..].to_vec()), t);
+                    }
+                    _ => err = Some(format!("bad marker {k:02x?} at {ts}")),
+                }
+            }
+            Ok(true)
+        })?;
+        if let Some(e) = err {
+            return bad(e);
+        }
+        let feed = |ks: u32| cat.by_id(ks).is_some_and(|d| d.changes);
+        for (key, ts) in &records {
+            if !feed(key.0) {
+                continue;
+            }
+            match entries.remove(key).as_deref() {
+                Some([(t, layout::CHANGE_LIVE)]) if t == ts => {}
+                e => return bad(format!("record {key:02x?} at {ts}: entries {e:?}")),
+            }
+            if markers.contains_key(key) {
+                return bad(format!("live record {key:02x?} has a delete marker"));
+            }
+        }
+        for (key, ts) in &markers {
+            match entries.remove(key).as_deref() {
+                Some([(t, layout::CHANGE_DELETED)]) if t == ts && feed(key.0) => {}
+                e => return bad(format!("marker {key:02x?} at {ts}: entries {e:?}")),
+            }
+        }
+        match entries.into_iter().next() {
+            Some((key, e)) => bad(format!("entries {e:?} for {key:02x?}, with no record")),
+            None => Ok(()),
+        }
     }
 
     /// The last commit timestamp in `view`, or just below the lowest
@@ -1575,6 +1685,7 @@ impl Db {
         let full = items.len() >= limit || bytes >= MAX_SCAN_BYTES;
         Ok(ScanPage {
             items,
+            ts,
             cursor: if full {
                 last_key.map(|k| [&ts.to_be_bytes()[..], &k].concat())
             } else {
@@ -1587,7 +1698,7 @@ impl Db {
 /// The range's state at one commit timestamp ([`Db::at`]).
 pub struct At<'a> {
     db: &'a Db,
-    view: crate::lsm::ReadView,
+    pub(crate) view: crate::lsm::ReadView,
     ts: u64,
 }
 
@@ -1670,11 +1781,13 @@ fn remember(sys: u32, w: &mut WriteView, o: Origin, r: &Remembered) -> Result<()
 /// A well-formed transaction within one write. Storage errors are `Err`;
 /// everything else is an outcome, and an aborted one leaves writes in `w`
 /// for the caller to discard.
+/// `feed`: as for [`apply`].
 pub(crate) fn txn_in(
     w: &mut WriteView,
     cat: &Catalog,
     txn: &Txn,
     version: &mut u64,
+    feed: Option<u64>,
 ) -> Result<TxnOutcome> {
     let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
     let mut failed = Vec::new();
@@ -1697,7 +1810,7 @@ pub(crate) fn txn_in(
     }
     let mut outcomes = Vec::with_capacity(txn.ops.len());
     for (i, op) in txn.ops.iter().enumerate() {
-        match apply(w, cat, op, version) {
+        match apply(w, cat, op, version, feed) {
             Ok(o) => outcomes.push(o),
             Err(e) if fatal(&e) => return Err(e),
             Err(e) => return Ok(TxnOutcome::Aborted(vec![(TxnPart::Op(i), e)])),
@@ -1774,7 +1887,11 @@ fn encode_key(t: &Tuple) -> Result<Vec<u8>> {
     Ok(enc)
 }
 
-fn read_record(view: &ReadView, ks: &KeyspaceDef, pk_enc: &[u8]) -> Result<Option<Record>> {
+pub(crate) fn read_record(
+    view: &ReadView,
+    ks: &KeyspaceDef,
+    pk_enc: &[u8],
+) -> Result<Option<Record>> {
     match view.get(&layout::record_key(ks.id, pk_enc))? {
         None => Ok(None),
         Some(b) => Ok(Some(to_record(
@@ -1827,12 +1944,15 @@ fn resolve_keys(ks: &KeyspaceDef, keys: &[IndexKey]) -> Result<KeySet> {
 }
 
 /// Apply one op inside a write transaction. All validation happens before
-/// the first mutation, so a failed op leaves no trace.
+/// the first mutation, so a failed op leaves no trace. `feed` is the
+/// commit timestamp to record the change at in the keyspace's change feed
+/// (R-CDC-1); `None` in a cross-range prepare, whose resolve records it.
 fn apply(
     w: &mut WriteView,
     cat: &Catalog,
     op: &WriteOp,
     version: &mut u64,
+    feed: Option<u64>,
 ) -> Result<WriteOutcome> {
     let ks = cat.get(op.keyspace())?;
     let (pk, cond) = match op {
@@ -1862,8 +1982,18 @@ fn apply(
     };
     // Stateful checks.
     let rkey = layout::record_key(ks.id, &pk_enc);
-    let current = w.get_with(&rkey, |b| b.map(StoredRecord::decode).transpose())??;
+    let (current, current_ts) = w.get_ts_with(&rkey, |b| match b {
+        Some((t, b)) => StoredRecord::decode(b).map(|r| (Some(r), Some(t))),
+        None => Ok((None, None)),
+    })??;
     let current_version = current.as_ref().map(|r| r.version);
+    // The change feed entry to move, and where to (R-CDC-1): the record's
+    // latest state is at its version's commit timestamp, or this commit's
+    // if this commit wrote it.
+    let feed = feed.filter(|_| ks.changes).map(|ts| ChangeAt {
+        ts,
+        prev: current_ts.map(|t| t.unwrap_or(ts)),
+    });
     if let Some(c) = cond
         && !c.holds(current_version)
     {
@@ -1880,6 +2010,9 @@ fn apply(
         WriteOp::Add { changes, .. } => {
             let cur = current.ok_or(Error::NotFound)?;
             let counters = apply_changes(&cur.counters, changes)?;
+            if let Some(c) = &feed {
+                note_change(w, ks.id, &pk_enc, c, true)?;
+            }
             *version += 1;
             w.insert(
                 &rkey,
@@ -1920,11 +2053,23 @@ fn apply(
                 return Ok(WriteOutcome::Deleted { existed: false });
             }
             update_index_entries(w, ks, &pk_enc, &old_keys, &Vec::new())?;
+            if let Some(c) = &feed {
+                if current_ts == Some(None) && w.base().get(&rkey)?.is_none() {
+                    // Created by this commit and gone again: nothing
+                    // changed, so the feed stays as the commit found it.
+                    unnote_change(w, ks.id, &pk_enc, c.ts)?;
+                } else {
+                    note_change(w, ks.id, &pk_enc, c, false)?;
+                }
+            }
             w.remove(&rkey)?;
             return Ok(WriteOutcome::Deleted { existed: true });
         }
     };
     update_index_entries(w, ks, &pk_enc, &old_keys, &new_keys)?;
+    if let Some(c) = &feed {
+        note_change(w, ks.id, &pk_enc, c, true)?;
+    }
     *version += 1;
     w.insert(
         &rkey,
@@ -1937,6 +2082,78 @@ fn apply(
         .encode(),
     )?;
     Ok(WriteOutcome::Written { version: *version })
+}
+
+/// Where a record's change feed entry moves: to commit timestamp `ts`,
+/// from `prev`, the commit timestamp of its live version (`None`: it has
+/// none, and may have a delete marker).
+pub(crate) struct ChangeAt {
+    pub ts: u64,
+    pub prev: Option<u64>,
+}
+
+/// Put the change feed of keyspace `ks`'s record `pk_enc` back as the
+/// commit at `ts` found it, the record having been created and deleted in
+/// it: drop the entry at `ts`, and keep any older delete marker.
+fn unnote_change(w: &mut WriteView, ks: u32, pk_enc: &[u8], ts: u64) -> Result<()> {
+    w.revert(&layout::change_key(ks, ts, pk_enc));
+    let dk = layout::deleted_key(ks, pk_enc);
+    w.revert(&dk);
+    if let Some(m) = w.base().get(&dk)? {
+        let t = m
+            .as_slice()
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| Error::Corruption("bad delete marker".into()))?;
+        w.revert(&layout::change_key(ks, t, pk_enc));
+    }
+    Ok(())
+}
+
+/// Move the change feed entry of keyspace `ks`'s record `pk_enc` to the
+/// commit at `c.ts`, as `live` or deleted (R-CDC-1). A deletion leaves a
+/// marker; a later write of the key removes it. Called only for a record
+/// that changes.
+pub(crate) fn note_change(
+    w: &mut WriteView,
+    ks: u32,
+    pk_enc: &[u8],
+    c: &ChangeAt,
+    live: bool,
+) -> Result<()> {
+    let old = match c.prev {
+        Some(t) => Some(t),
+        None => {
+            let dk = layout::deleted_key(ks, pk_enc);
+            let marker = w.get_untracked(&dk)?;
+            if marker.is_some() && live {
+                w.remove(&dk)?;
+            }
+            marker
+                .map(|m| {
+                    m.as_slice()
+                        .try_into()
+                        .map(u64::from_be_bytes)
+                        .map_err(|_| Error::Corruption("bad delete marker".into()))
+                })
+                .transpose()?
+        }
+    };
+    if let Some(t) = old
+        && t != c.ts
+    {
+        w.remove(&layout::change_key(ks, t, pk_enc))?;
+    }
+    let kind = if live {
+        layout::CHANGE_LIVE
+    } else {
+        layout::CHANGE_DELETED
+    };
+    w.insert(&layout::change_key(ks, c.ts, pk_enc), &[kind])?;
+    if !live {
+        w.insert(&layout::deleted_key(ks, pk_enc), &c.ts.to_be_bytes())?;
+    }
+    Ok(())
 }
 
 /// Move the record's index entries from `old` to `new`. Checks unique

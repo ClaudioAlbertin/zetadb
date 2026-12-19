@@ -7,50 +7,114 @@
 > already constrains today's code. Update it in the same change as the code it
 > describes.
 
-**Current state: stage 2, one replicated range.** A group of 1 or 3 nodes
-replicates one range through Raft. Multiple ranges, transactions, CDC and
-read modes do not exist yet (see ROADMAP).
+**Current state (2026-12-19): stages 3 and 4 in progress.** A cluster of 1
+or 3 nodes runs a fixed set of ranges, each its own Raft group over a
+shared log and engine, with transactions within and across ranges, HLC
+commit timestamps, MVCC reads as of a timestamp, read modes served by
+any replica fresh enough (strong, session, bounded, as of), and change
+feed subscriptions over several keyspaces, served by any replica. Range
+splits and the meta range, and change feed retention, do not exist yet
+(see ROADMAP).
 
 ## 1. Overview
 
-```
-             client application
-                    │  zeta-client: one multiplexed connection per node; sends
-                    │  each request to its range's leader, follows NOT_LEADER
-                    │  redirects, retries what is safe
-                    ▼
-   ┌───────────────────────────── zeta-server (one node) ──────────────────────────┐
-   │ connection task: read frames ─► per-request task (≤1024 in flight)           │
-   │      │ MSG_RAFT frames             │ reads                  │ writes, schema   │
-   │      │ (from peers)                │ ask for a read permit, │                  │
-   │      │                             │ then run on a snapshot │                  │
-   │      ▼                             ▼                        ▼                  │
-   │   a bounded input queue (16384) per replica thread ──────────────────────┐    │
-   │                                                                          ▼    │
-   │   replica threads, one per core and at most one per range (range r on        │
-   │   thread r mod n), each: drain inputs ─► batch each range's writes           │
-   │   (≤1024 ops / 4 MiB) into one proposal ─► Raft tick/step ─► handle_ready    │
-   │   per range ─►                                                               │
-   │   the store's freeze rule ─► route the output:                               │
-   │   messages to peer queues, results and read permits to waiting requests      │
-   │      │                                                                        │
-   │      ▼                                                                        │
-   │   peer tasks: one outgoing connection per peer, bounded queue (4096); a full  │
-   │   queue drops messages (Raft retransmits)                                     │
-   └──────┬────────────────────────────────────────────────────────────────────────┘
-          ▼
-   ┌──────────────────────────── zeta-replica ───────────────────────────────────┐
-   │ Store: one Replica per range (range 0 alone: a standalone replica)           │
-   │ Replica: raft-rs RawNode + our read lease + proposal bookkeeping + apply     │
-   │ RaftLog: segmented, CRC-checked log; the node's ONLY fsynced WAL             │
-   └──────┬───────────────────────────────────────┬──────────────────────────────┘
-          ▼                                       ▼
-   raft-*.log segments (Vfs)          zeta-core Db on Zeta's LSM (Vfs): memtable,
-                                      background flush to sorted runs, no WAL
-                                      of its own (the Raft log is one)
+Zeta is a cluster of nodes. Each node accepts client requests, keeps a
+replicated log, and stores data in its own storage engine. This section is
+the map; the rest of the document zooms into each box.
+
+A **range** is a contiguous slice of the keyspace. Each range is its own
+Raft group, so its writes are agreed on by a majority of the nodes that
+hold a replica of it. A node holds one replica of each range, and all of
+them share one log and one engine.
+
+```mermaid
+flowchart TD
+  CL["client (zeta-client)"]
+  subgraph SRV["zeta-server: one node"]
+    NET["network tasks"]
+    RT["replica threads"]
+    PT["peer tasks"]
+  end
+  subgraph REPL["zeta-replica"]
+    ST["Store"]
+    RP["Replica, one per range"]
+    RL["RaftLog"]
+  end
+  subgraph CORE["zeta-core"]
+    DB["Db"]
+    LSM["LSM engine"]
+  end
+  CL -->|"requests"| NET
+  NET -->|"input queue"| RT
+  RT --> ST
+  ST --> RP
+  RP --> RL
+  RP --> DB
+  DB --> LSM
+  RT -->|"Raft messages"| PT
+  PT -->|"to other nodes"| PEER["peer nodes"]
+  PEER -->|"MSG_RAFT frames"| NET
 ```
 
+What each box does:
+
+- **`zeta-client`**: one multiplexed connection per node. It sends each
+  request to its range's leader, except a read in a mode other than
+  strong and a change feed page, which go to each node in turn; it
+  follows `NOT_LEADER` redirects, retries what is safe to retry, keeps
+  the session's latest timestamp (R-CONS-6), and turns feed pages into
+  subscriptions (R-CDC-1).
+- **Network tasks**: a connection task reads frames and starts a
+  per-request task (at most 1024 in flight per connection). Strong reads
+  ask for a read permit, then run on a snapshot; reads in other modes run
+  on a resolved snapshot, with no permit; change feed pages likewise,
+  within a budget of four at once per node. Writes and schema changes go to the
+  input queue. `MSG_RAFT` frames from peers go there too.
+- **Input queue**: a bounded queue (16384) per replica thread.
+- **Replica threads**: one per core and at most one per range (range `r`
+  runs on thread `r mod n`). Each thread drains its inputs, batches each
+  range's writes (at most 1024 ops or 4 MiB) into one proposal, ticks and
+  steps Raft, runs `handle_ready` per range and applies the store's freeze
+  rule. It then routes the output: messages to peer queues, results and
+  read permits to the waiting requests.
+- **Peer tasks**: one outgoing connection per peer with a bounded queue
+  (4096). A full queue drops messages, and Raft retransmits.
+- **`Store`**: one `Replica` per range (range 0 alone is a standalone
+  replica).
+- **`Replica`**: the raft-rs `RawNode`, our read lease, proposal
+  bookkeeping and apply.
+- **`RaftLog`**: a segmented, CRC-checked log (`raft-*.log` segments on a
+  `Vfs`). It is the node's only fsynced WAL.
+- **`zeta-core` `Db`**: sits on Zeta's LSM (on a `Vfs`): a memtable and
+  background flush to sorted runs. It has no WAL of its own, because the
+  Raft log is one.
+
 ## 2. Crates
+
+Zeta is a Cargo workspace of six crates. The split follows one rule:
+code that must be deterministic is kept apart from the code that talks to
+the network and the disk.
+
+```mermaid
+flowchart BT
+  subgraph DET["deterministic: runs under the simulator"]
+    CORE["zeta-core"]
+    PROTO["zeta-proto"]
+    REPLICA["zeta-replica"]
+  end
+  subgraph SHELL["shells: tokio and threads"]
+    SERVER["zeta-server"]
+    CLIENT["zeta-client"]
+    BENCH["zeta-bench"]
+  end
+  PROTO --> CORE
+  REPLICA --> PROTO
+  REPLICA --> CORE
+  SERVER --> REPLICA
+  CLIENT --> PROTO
+  CLIENT --> CORE
+  BENCH --> CLIENT
+```
 
 | Crate | Responsibility | Depends on |
 |---|---|---|
@@ -58,8 +122,8 @@ read modes do not exist yet (see ROADMAP).
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the request metrics it renders (`metrics.rs`: per-thread shards of atomic counters). The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator |
-| `zeta-client` | Rust client: multiplexed requests over one connection to the leader; redirects and retries (R-API-5). | zeta-core, zeta-proto, tokio |
-| `zeta-bench` | Closed-loop load generator for W1–W5 against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
+| `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1). | zeta-core, zeta-proto, tokio |
+| `zeta-bench` | Closed-loop load generator for W1–W7 (and W7z) against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
 
 Rule: the async runtime (tokio) and threads live only in shells
 (`zeta-server`, `zeta-client`, `zeta-bench`). Anything that must be
@@ -68,7 +132,13 @@ time and randomness as inputs.
 
 ## 3. Data model implementation
 
+This section follows the data from the key encoding, through the write
+and read paths, down to the storage engine and the replication details.
+
 ### 3.1 Keys
+
+A key is a tuple of typed components. Its byte encoding sorts the same way
+as the tuple does, so the storage engine can compare plain bytes.
 
 Tuples (`tuple.rs`) use a self-describing, order-preserving encoding:
 tag byte per component, escaped variable-length bytes/strings, fixed-width
@@ -79,6 +149,9 @@ structural `Ord` on `Tuple` is implemented independently of the encoding, and
 tests check that the two agree.
 
 ### 3.2 Storage layout (`layout.rs`)
+
+This part says how records, indexes and system data are laid out as keys
+and values in the engine, and how those keys are divided among ranges.
 
 Everything lives in **one ordered byte keyspace** (R-PART-1), cut into
 ranges by keyspace id (below):
@@ -92,8 +165,11 @@ ranges by keyspace id (below):
 | Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock` |
 | Session (R-API-6) | `sys · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
 | Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
+| Cross-range lock, intent, record, marker (§3.3a) | `sys · 4u16 · key`, `sys · {5,6,7}u16 · txn id` | the holder; the prepared part; the coordinator's record; the outcome |
+| Change feed entry (R-CDC-1) | `sys · 8u16 · ks(u32) · commit_ts(u64 BE) · enc(pk)` | kind: live (0) or deleted (1) |
+| Delete marker | `sys · 9u16 · ks(u32) · enc(pk)` | commit_ts (u64 BE) |
 
-Each range owns a block of 65,536 keyspace ids (E-0081): range `r` owns
+A **range** is the unit that one Raft group replicates. Each range owns a block of 65,536 keyspace ids (E-0081): range `r` owns
 `[r << 16, (r + 1) << 16)`. The first id of the block, `sys = r << 16`,
 holds the range's system data above; its keyspaces take the ids after
 it. So all of a range's keys form one contiguous span
@@ -109,24 +185,92 @@ and sorts a tuple before its extensions. Tuple bounds map to byte bounds in
 Each record stores its own key set, so deletes and key-set replacements can
 remove stale index entries without the client listing them (R-DATA-3).
 
+**Change feed.** A change feed is a per-keyspace, ordered index of what
+changed and when. In a keyspace that keeps one (E-0131, E-0132), every write of a
+record moves its one change feed entry to the commit's timestamp, in the
+same engine commit, as a secondary index entry moves (`db::note_change`).
+The entry it removes is found from the commit timestamp of the record's
+current version, which the engine's point read reports
+(`get_ts_with`), or from the key's delete marker; so the index costs no
+extra read for a live record. A cross-range part indexes its records at
+its resolve, at the transaction's timestamp, not at its prepare.
+`Db::check_changes` verifies the whole index against the records; every
+state comparison in the tests and both replica simulations run it.
+
+`Db::changes` (`feed.rs`) reads one keyspace's feed a page at a time. The
+**resolved timestamp** of a range is the timestamp up to which its commits
+are final (defined in §3.5). A **watermark** is that timestamp, reported
+on the last page of a round: a consumer that has applied every change
+so far holds the keyspace exactly as it was at that timestamp. A
+round starts at the range's resolved timestamp `W`, or at a `W` the
+request names, and reads, as of `W`,
+the entries after the round's start and at or before `W`, each live
+record at `W`, and ends with the watermark `W`. Its pages keep `W`,
+unless the round outlives the history window: then it carries on from
+its last entry at the oldest timestamp still kept, `W'`, re-sending what
+changed since, and ends exact with the watermark `W'`. A bootstrap (a
+read from the beginning) skips delete markers up to its first `W`. The
+cursor (format byte 2) holds the keyspace, the round's start, its
+current `W`, that first `W`, and the last entry read. `limit` bounds the
+entries visited, so a page may hold fewer changes. A request may name
+where a new round ends (`upto`), at most the resolved timestamp (moved
+up to the history floor if below it). Each change carries the cursor
+just after it, and each page the serving replica's resolved timestamp.
+A consumer much slower than the write rate can take long to reach a
+watermark, as each continuation adds what changed meanwhile. A cursor
+does not record the key bounds, and a replica behind a cursor answers
+`NotResolved`. One keyspace per call: merging
+keyspaces and ranges is the client's job.
+
+On the wire (E-0140), a `changes` request reads one page. Any node
+serves it from its own replica, without forwarding first; one behind
+the cursor or the round's end redirects or forwards it to the leader,
+which waits as for an `as_of` read. A node reads at most four pages at
+once and answers others `OVERLOADED` (R-CDC-6). The client's
+`subscribe` reads several keyspaces a page at a time, each from the next
+node in turn, and polls with a growing pause (up to 200 ms) while
+nothing comes. With several keyspaces it ends every round at one
+timestamp, the highest of their last watermarks or, if higher, the
+lowest resolved timestamp they reported, and delivers a watermark only
+when all of them stand at it: each keyspace is exact at its own
+watermark only, and a feed holds each record's latest state, not older
+ones, so a merge by the lowest watermark would not be exact. The first
+round has no common end: each keyspace ends it where it can, and the
+next brings them together. Its cursor holds each keyspace's position,
+not the key bounds, so it resumes only with the same bounds. A page
+that moves through entries counts as progress even if the bounds leave
+them all out; only a round ending where the last did makes the client
+pause.
+
 ### 3.3 Write path
 
+This part follows one write from the client to the storage engine. A
+write is first agreed on by a majority of replicas through the Raft log,
+and only then applied to the engine.
+
+```mermaid
+flowchart LR
+  C["client"] --> S["server"]
+  S --> IQ["input queue"]
+  IQ --> RT["replica thread"]
+  subgraph LEADER["leader"]
+    RT --> B["1. batch into one Command"]
+    B --> P["2. propose: append to log in memory"]
+    P -->|"hand off"| LW["log-writer thread: write and fsync"]
+    P --> F["3. send appends to followers"]
+  end
+  F --> M["4. majority durable: committed"]
+  LW -->|"wake replica thread"| M
+  M --> A["5. apply to the memtable"]
+  A --> R["results to the waiting requests"]
 ```
- client ─► server ─► input queue ─► replica thread ──────────────► log-writer thread
-                                     │ 1. batch waiting writes       │ write + fsync,
-                                     │    into one Command           │ one per batch of
-                                     │ 2. propose; Raft appends      │ queued jobs; then
-                                     │    to the log (in memory) ────┘ wake the replica
-                                     │ 3. send appends to followers     thread
-                                     │    at once
-                                     │ 4. any majority durable (the leader's
-                                     │    own disk is one vote) ─► committed
-                                     │ 5. apply at once: Db::apply_batch_from_at(index),
-                                     │    into the memtable
-                                     ▼
-                         results to the waiting requests,
-                         each entry's as soon as it is applied
-```
+
+In the diagram, the leader's own disk counts as one vote when deciding
+whether an entry is durable on a majority. The log-writer thread does one
+write and fsync per batch of queued jobs. Apply is
+`Db::apply_batch_from_at(index)` into the memtable, and each entry's
+results go back as soon as that entry is applied. The numbered list below
+gives the details.
 
 1. Writes and transactions queue in the bounded input queue. The replica
    thread drains all of them and proposes them, in arrival order, as **one
@@ -189,17 +333,18 @@ remove stale index entries without the client listing them (R-DATA-3).
 7. **Snapshots** are sent when a follower needs entries that were
    compacted away, and fetched in chunks (E-0077):
 
-   ```
-   leader                                  follower
-     │ Raft MsgSnapshot (index, term; no data)  │
-     │ ───────────────────────────────────────> │ held back from Raft
-     │ SnapshotFetch(index, after = none)       │
-     │ <─────────────────────────────────────── │
-     │ SnapshotChunk(entries, last key, done?)  │ checked, written into
-     │ ───────────────────────────────────────> │ new runs at once
-     │            ... one chunk in flight ...   │
-     │ SnapshotChunk(done)                      │ MsgSnapshot stepped into
-     │ ───────────────────────────────────────> │ Raft; the ready installs
+   ```mermaid
+   sequenceDiagram
+     participant L as leader
+     participant F as follower
+     L->>F: Raft MsgSnapshot (index, term, no data)
+     Note over F: held back from Raft
+     F->>L: SnapshotFetch (index, after = none)
+     L->>F: SnapshotChunk (entries, last key, done?)
+     Note over F: checked, written into new runs at once
+     Note over L,F: one chunk in flight at a time
+     L->>F: SnapshotChunk (done)
+     Note over F: MsgSnapshot stepped into Raft, the ready installs
    ```
 
    - The leader **pins** a read view at its applied index: no copy, and
@@ -231,15 +376,28 @@ remove stale index entries without the client listing them (R-DATA-3).
 durable tag, which is the applied index it records. The log replays
 everything after that.
 
-**Several ranges on a node** (`store.rs`, E-0082, E-0084). A `Store` drives one `Replica` per range over one shared engine
-and one shared log, range `r` being log group `r + 1`:
+**Several ranges on a node** (`store.rs`, E-0082, E-0084). A `Store` drives
+one `Replica` per range over one shared engine and one shared log, range
+`r` being log group `r + 1`:
 
+```mermaid
+flowchart TD
+  subgraph STORE["Store"]
+    R0["Replica: range 0"]
+    R1["Replica: range 1"]
+    R5["Replica: range 5 ..."]
+  end
+  R0 -->|"Db::open_range: its span of keys"| EN["engine: one Lsm"]
+  R1 --> EN
+  R5 --> EN
+  R0 -->|"RaftLog::group"| LG["log: one LogStore"]
+  R1 --> LG
+  R5 --> LG
 ```
-   Store ── replicas: range 0, range 1, range 5, ...  (one Raft group each)
-     │        each: Db::open_range (its span of keys), RaftLog::group
-     ├── engine (one Lsm): freezes only when the store says so
-     └── log (one LogStore): one flush job covers every group's appends
-```
+
+Each replica is one Raft group and opens its own span of keys in the
+engine. The engine freezes only when the store says so. In the log, one
+flush job covers every group's appends.
 
 - The store freezes the shared memtable only when every range's applied
   entries are durable in the log (the freeze rule), and only when the
@@ -265,11 +423,28 @@ replica threads' inputs carry their range; each range has its own write
 batch, leader, read permits and quorum debt, and the ranges share one
 pacer, as they share the engine.
 
-**Replica threads** (R-PERF-4, E-0103). A node runs one replica thread
+**Replica threads** (R-PERF-4, E-0103). A replica thread is the loop that
+drives the ranges assigned to it. A node runs one replica thread
 per core (`available_parallelism`, which follows a container's CPU
 quota), and no more than it has ranges; range `r` is driven by thread
 `r mod n`, with its own input queue, and each range sits behind a lock
-in the `Store`. A range's writes are built outside the engine's write
+in the `Store`. For example, with 2 threads and 4 ranges:
+
+```mermaid
+flowchart LR
+  subgraph T0["replica thread 0"]
+    R0["range 0"]
+    R2["range 2"]
+  end
+  subgraph T1["replica thread 1"]
+    R1["range 1"]
+    R3["range 3"]
+  end
+  T0 --> EN["shared engine"]
+  T1 --> EN
+```
+
+A range's writes are built outside the engine's write
 lock, which is held only to commit them (`Lsm::write_disjoint`): ranges
 own disjoint keys and each is applied by one thread. Thread 0 alone
 maintains the store (freezes and checkpoints), every 5 ms or when the
@@ -277,7 +452,9 @@ memtable is full, with every range locked, so no range applies while the
 memtable freezes and the applied indexes a freeze records are exact.
 Each thread publishes the quorum debt of the ranges it leads in its own
 slot; the pacer takes the worst. With one thread (one core, or one
-range) this is the single replica thread it was. Between nodes, the frame header's
+range) this is the single replica thread it was.
+
+Between nodes, the frame header's
 request id names the range, and each connection opens with a hello
 carrying the sender's range count; a node refuses a peer whose count
 differs. A client asks any node for the topology
@@ -301,11 +478,15 @@ leads nothing.
 
 ### 3.3a Transactions (R-TXN-1..4, one range)
 
+A transaction groups several operations and conditions so that they all
+take effect, or none does. Within one range this costs a single log entry.
+
 A transaction is one log entry (`Command::txn`), so it commits in one
 consensus round (R-TXN-3). Applying it (`Db::write_txn_at`) checks every
 condition against the current state, by primary key or through a unique
-index entry, then applies the operations in order in one engine write. If
-a condition fails, the result lists every failed condition with the
+index entry, then applies the operations in order in one engine write.
+
+If a condition fails, the result lists every failed condition with the
 record's current version; otherwise, if an operation fails, the first one
 with its error. An aborted transaction discards its writes but still
 records its log index. The server proposes a transaction in its own entry,
@@ -313,13 +494,25 @@ after the writes queued before it, and paces it like a write.
 
 ### 3.3a′ Cross-range transactions (R-TXN-6, E-0117, E-0118)
 
-```
- node receiving the txn (coordinator, coord::Attempt)
-   │ prepare each part, in parallel ──► each range's leader: one log entry
-   │◄─ Prepared / Aborted / Locked ──    (cross::apply: dry run on a
-   │                                      savepoint, lock every key read
-   │ all prepared: answer the client      or written, keep the writes)
-   └► resolve each part, in background ─► apply or drop; marker remembers
+A cross-range transaction touches keys in more than one range, so no
+single log entry can commit it. It uses two phases. First every range
+**prepares** its part: it locks the keys and keeps the writes as an
+**intent**, a prepared write that is not yet visible. Once all parts are
+prepared, the coordinator (the node that received the transaction) answers
+the client and then tells each range to **resolve**: apply the intent or
+drop it.
+
+```mermaid
+sequenceDiagram
+  participant C as coordinator
+  participant L as each range's leader
+  Note over C: coord::Attempt
+  C->>L: prepare each part, in parallel
+  Note over L: one log entry (cross::apply)<br/>dry run on a savepoint<br/>lock every key read or written<br/>keep the writes
+  L-->>C: Prepared, Aborted or Locked
+  Note over C: all prepared: answer the client
+  C->>L: resolve each part, in background
+  Note over L: apply or drop the intent<br/>a marker remembers the outcome
 ```
 
 - `coord::split` cuts a transaction by range; the anchor's part (first
@@ -351,6 +544,10 @@ after the writes queued before it, and paces it like a write.
   key's timestamps never go down.
 
 ### 3.3b Sessions and remembered replies (R-API-6)
+
+A session lets a client retry a write without running it twice. The
+server remembers the reply to each recent request, so a retry gets the
+same answer.
 
 A request may carry an origin, `(session, seq)`. Applying it
 (`Db::write_batch_from_at`, `Db::write_txn_from_at`) first admits it
@@ -384,6 +581,9 @@ anything but a write or transaction.
 
 ### 3.3c Counters and checked arithmetic (R-API-7)
 
+Counters are integers stored beside a record's value, changed by `add`
+with overflow checks.
+
 Each record has eight `i64` counters beside its value. The stored record
 carries them only when one is non-zero (format 2), so records that never
 use counters keep format 1, byte for byte. `add` reads the record, applies
@@ -396,6 +596,27 @@ is a transaction of two adds, which aborts as a whole if the debit would
 overdraw.
 
 ### 3.4 Read path
+
+A read returns data from one consistent snapshot. A strong read must also
+be sure that this node is still the leader, so it never returns stale
+data (R-CONS-1). The diagram shows the three ways a strong read gets that
+assurance, from fastest to slowest.
+
+```mermaid
+flowchart TD
+  R["strong read arrives"] --> G{"read gate open?<br/>lease held, floor applied"}
+  G -->|"yes"| FAST["run on its own task"]
+  FAST --> CHK{"lease still held afterwards?"}
+  CHK -->|"yes"| OK["return the result"]
+  CHK -->|"no"| PERMIT
+  G -->|"no"| PERMIT["ask the replica thread for a read permit"]
+  PERMIT --> L{"leader holds a lease?"}
+  L -->|"yes"| WAIT["permit once applied up to the commit index"]
+  L -->|"no"| RI["wait for a ReadIndex round"]
+  WAIT --> SNAP["take a store snapshot and read"]
+  RI --> SNAP
+  PERMIT -.->|"on a follower"| NL["NOT_LEADER with the leader's address"]
+```
 
 A strong read (R-CONS-1) first tries the range's **read gate** (E-0104):
 after each ready pass the replica thread publishes, for a range it leads
@@ -410,15 +631,39 @@ that, the read asks the replica thread for a **read permit**:
   machine has applied up to the current commit index, usually at once.
 - Otherwise the read waits for a ReadIndex round.
 
-A follower answers `NOT_LEADER` with the leader's address.
+A follower answers a strong read `NOT_LEADER` with the leader's address,
+or forwards it to the leader if the client did not ask for redirects.
+
+A read in another mode (R-CONS-3, E-0139) runs on whichever node gets
+it, without forwarding first (`fresh` in the server). `as_of` reads at
+its timestamp, a later page of a scan at its cursor's, and `session` and
+`bounded` at the replica's resolved timestamp, if that is at or after
+the session's timestamp, or within the staleness bound by the node's
+clock. A replica that cannot serve the read, because its resolved
+timestamp is too low or its history too short, redirects or forwards it
+to the leader, which serves `session` and `bounded` as strong reads and
+makes `as_of` wait until resolved. A follower never waits, and never
+starts the recovery of a cross-range transaction whose lock it meets.
+The request's `read` field carries the mode, and the response's `ts` the
+timestamp. Every response carries the timestamp
+it was served at: a strong read's is the snapshot's commit timestamp, a
+write's the range's commit timestamp after it applied, a cross-range
+transaction's its commit timestamp. The client keeps the highest it has
+seen, over all ranges, as its session timestamp, sends non-strong reads to each node in
+turn, and follows redirects as for any request.
 
 The read itself takes a store snapshot and runs on the request's own task,
 concurrently with everything else. Index scans read the index entries in
 order, then fetch each record by primary key from the same snapshot. A page
-is consistent, but **separate pages are separate snapshots** for now
-(R-CONS-2 is not yet met).
+is consistent, and later pages read at the first page's timestamp
+(R-CONS-2; see "Paged scans" below).
 
 ### 3.5 Storage engine
+
+The storage engine keeps each range's state on disk. It is a
+log-structured merge tree (LSM): writes go to an in-memory table, which is
+flushed to sorted files called **runs**, and runs are merged in the
+background.
 
 Zeta's own log-structured engine (`lsm/`, E-0042, decided in E-0046) holds
 the state machine, with no write-ahead log of its own. `Db` sits directly
@@ -427,22 +672,33 @@ on it: snapshot reads with `get` and ordered scans; atomic write batches;
 stage 1–2 engine, was removed: it could not become durable without
 blocking apply (E-0037).
 
+The write side: a write enters the active memtable. When a memtable is
+frozen, it waits to be flushed.
+
+```mermaid
+flowchart LR
+  AP["apply"] --> AM["active memtable<br/>(BTreeMap, each version tagged<br/>with a commit sequence no.)"]
+  AM -->|"freeze(tag)"| FM["frozen memtables<br/>(at most max_frozen)"]
+  FM -->|"flush: keys, small values, pointers"| L0["level 0 runs"]
+  FM -->|"flush: values of 512 B or more, once"| BLOB["blob file"]
 ```
- apply ──► active memtable ──freeze(tag)──► frozen memtables ──flush──► runs
-                                                                │  (keys, small values,
-                                                                │   pointers)
-                                                                └──► blob file (values
-                                                                     ≥ 512 B, once)
-           (BTreeMap, every               (≤ max_frozen; beyond         level 0
-            version tagged with            that the writer flushes       (runs overlap,
-            a commit sequence no.)         before its next commit)        newest first)
-                                                                              │ all of it, at 4 runs
-                                                      level 1: disjoint runs ◄┘
-                                                         │ one run at a time, over target
-                                                      level 2 (× size_ratio) ... level n
- MANIFEST-n: live runs with their levels + durable tag (= applied index of
- the newest flushed memtable), written and fsynced before it is installed.
+
+Beyond `max_frozen`, the writer flushes before its next commit. The levels
+below hold the flushed runs:
+
+```mermaid
+flowchart TD
+  L0["level 0: runs overlap, newest first"] -->|"all of it, at 4 runs"| L1["level 1: disjoint runs"]
+  L1 -->|"one run at a time, when over target"| L2["level 2: size_ratio times larger"]
+  L2 --> LN["... level n"]
+  MAN["MANIFEST-n: live runs with their levels,<br/>and the durable tag"]
+  L1 -.-> MAN
+  L2 -.-> MAN
 ```
+
+The manifest lists the live runs with their levels, and the durable tag
+(the applied index of the newest flushed memtable). It is written and
+fsynced before it is installed.
 
 - The memtable's B-tree holds each key's first 16 bytes inline, as a
   big-endian integer, beside the key: most comparisons end there without
@@ -460,7 +716,8 @@ blocking apply (E-0037).
   source than in the next (memtable, frozen, level 0 newest first, then
   levels), a point read stops at the first source with one, and a merge
   takes the first source on equal keys. Compactions merge every version
-  and keep, of each key, those newer than the **history horizon** and the
+  and keep, of each key, those newer than the **history horizon** (the
+  oldest timestamp that can still be read) and the
   newest at or below it (a tombstone there goes at the bottom level);
   flushes do the same, so reads are exact at any timestamp from the
   horizon on and `read_at` refuses older ones. `Db` raises the horizon to
@@ -470,10 +727,13 @@ blocking apply (E-0037).
   takes the timestamp of the version it hides (E-0125). A batch with no
   operations, which only records a new leader's empty entries as
   applied, keeps the commit timestamp.
-- **Reads at a timestamp (R-CONS-3, E-0127).** `Db::at(ts)` gives the
+- **Reads at a timestamp (R-CONS-3, E-0127).** A read may ask for the data
+  as it was at an earlier time. For example, a read at `ts` sees each key's
+  newest version at or below `ts`, whatever was written after. `Db::at(ts)` gives the
   range as of `ts`, with `get`, `get_by` and `scan`, which never meet
   locks. It takes one view and checks `ts` against two bounds read in
-  it. The **resolved timestamp** is the last commit timestamp, or just
+  it. The **resolved timestamp** (the time up to which the range's commits are
+  final) is the last commit timestamp, or just
   below the lowest prepare timestamp among the range's stored intents;
   above it the read fails with `NotResolved`, which stays between
   nodes. The **history floor** is the engine's horizon, or the range's
@@ -583,6 +843,10 @@ blocking apply (E-0037).
 
 ### 3.6 Replication details
 
+This part collects how the replicas of a range are configured, started
+and kept in step: Raft settings, cluster start-up and membership, and
+commit timestamps.
+
 - raft-rs 0.7, with check-quorum and pre-vote on and `Safe` read-only mode.
   Elections take 10–20 ticks; the server ticks every 100 ms (the tests use
   10 ms).
@@ -628,16 +892,24 @@ blocking apply (E-0037).
 
 ## 4. Wire protocol
 
+Clients and nodes talk over one framed protocol on one port.
+
 Defined in `crates/zeta-proto/proto/zeta/v1/zeta.proto`. Frames: 16-byte
 header (`u32 length · u64 request id · u16 type · u16 flags`) plus one
 protobuf message. Requests are multiplexed and may complete out of order.
 Bytes fields decode to `bytes::Bytes` (no copy out of the receive buffer); the
 conversion into core types currently copies values once. A write or
 transaction may carry an `Origin` (R-API-6), which the server passes into
-the log entry with the operation. Between nodes, `MSG_RAFT` and `MSG_PEER`
+the log entry with the operation. A read may carry a `ReadMode`
+(R-CONS-3), and every response a timestamp (`Response.ts`, R-CONS-4); a
+`changes` request (op 24) reads one page of a change feed. Between nodes, `MSG_RAFT` and `MSG_PEER`
 frames use the same header, its request id naming the range.
 
 ## 5. Bounding and overload (R-LAT-2, R-API-3)
+
+Every queue, buffer and batch has an explicit limit, so an overloaded node
+refuses or delays work instead of running out of memory. The table lists
+each limit and what happens when it is reached.
 
 | Resource | Bound | When exceeded |
 |---|---|---|
@@ -651,8 +923,14 @@ frames use the same header, its request id naming the range.
 | Log size | 1 GiB | leader compacts even if a follower then needs a snapshot |
 | Request deadline | client-set, default 5 s | `DeadlineExceeded`; expired writes are never applied |
 | Scan page | 1000 records or 4 MiB | page ends; cursor returned |
+| Change feed pages read at once | 4 per node; a page visits at most 1000 entries (the client asks for 256) | `Overloaded`, retried by the client after 5 ms |
+| Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 
 ## 6. Testing architecture
+
+Because the core crates are deterministic, most tests run a whole cluster
+in one process, with simulated disks and networks, from a single seed. The
+table lists each test and what it proves.
 
 | Test | Where | What it proves |
 |---|---|---|
@@ -665,7 +943,7 @@ frames use the same header, its request id naming the range.
 | Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes), clients writing, reading and sending transactions, each client in its own session and retrying writes with unknown outcomes (R-API-6): agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence, and linearizability of the clients' own history, checked black-box (below); tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost |
-| Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W5 vs Postgres, Redis, SQLite, TiKV and FoundationDB in identical containers |
+| Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W7 vs Postgres, Redis, SQLite, TiKV and FoundationDB in identical containers |
 
 The linearizability checker itself reads only client-side records, so it
 can check real clusters too. Its search places known outcomes first and
@@ -687,6 +965,8 @@ Tiers (SPEC §10.1): `scripts/test-quick.sh` (~30 s today),
 `scripts/test-full.sh` (scaled tests plus the Postgres benchmark).
 
 ## 7. Build and run
+
+How to build Zeta and start a node, a cluster or a Kubernetes deployment.
 
 - Toolchain pinned in `rust-toolchain.toml`.
 - One node: `cargo run -p zeta-server --release -- --listen 127.0.0.1:7400 --data zeta-data`

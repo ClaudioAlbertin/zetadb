@@ -17,20 +17,17 @@ Zeta today, for orientation: LSM with no WAL of its own (the applied Raft index 
 
 ## 0. Shape of the family
 
-```
- workers (one per core)                    page access = swip (64-bit word)
-   |  optimistic latch coupling              hot:    pointer to frame      -> no hash table
-   |  (version check, restart on conflict)   cooling: pointer + FIFO entry  -> second chance
-   v                                         cold:   page id on SSD         -> page fault
- B+tree pages  <------ buffer pool (frames, hot / cooling / free) ------>  eviction + dirty write
-   |                                                                          (page providers, or
-   |                                                                           tasks in workers, NVMe23)
-   v
- per-worker WAL chunks (physiological, GSN-ordered, RFA)  --stage-->  SSD log
- continuous checkpointer (one buffer-pool shard per WAL increment)    -->  pages in place
- NVMe23 I/O layer: user-space tasks, io_uring poll / SPDK, own RAID-0, 4 KiB pages
- vmcache: same page table = OS page table (anonymous mmap + madvise / exmap), state array 8 B per page
- Umbra: LeanStore swips + variable-size pages (size classes, one virtual region per class)
+```mermaid
+flowchart TD
+  W["workers (one per core)"] -->|"optimistic latch coupling (version check, restart on conflict)"| BT["B+tree pages"]
+  BT --- BP["buffer pool (frames, hot / cooling / free)"]
+  SW["page access = swip (64-bit word): hot: pointer to frame, no hash table, cooling: pointer + FIFO entry, second chance, cold: page id on SSD, page fault"]
+  BP -->|"eviction + dirty write (page providers, or tasks in workers, NVMe23)"| NV["NVMe23 I/O layer: user-space tasks, io_uring poll / SPDK, own RAID-0, 4 KiB pages"]
+  BT --> WAL["per-worker WAL chunks (physiological, GSN-ordered, RFA)"]
+  WAL -->|"stage"| LOG["SSD log"]
+  CK["continuous checkpointer (one buffer-pool shard per WAL increment)"] -->|"pages in place"| BP
+  VM["vmcache: same page table = OS page table (anonymous mmap + madvise / exmap), state array 8 B per page"]
+  UM["Umbra: LeanStore swips + variable-size pages (size classes, one virtual region per class)"]
 ```
 
 LeanStore is a research prototype: its README says so ("research prototype"), MIT licensed, C++ with CMake, needs libaio, liburing and TBB, with feature branches (`io`, `blob`, `latency`, `mvcc`, `btw`) beside master (REPO). Umbra is TUM's closed academic SQL system (the CIDR paper is the public description; its commercial form is CedarDB **[unverified]**). vmcache is a small C++ reference at https://github.com/viktorleis/vmcache (VM23).

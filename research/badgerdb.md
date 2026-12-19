@@ -19,27 +19,18 @@ I ran nothing. **[analysis]** marks my own reasoning.
 
 ## 0. Overview
 
-```
- txn.Commit
-    |  oracle: conflict check (read-set hashes vs committed write-set hashes since readTs)
-    |          assign commitTs, push to writeCh in commitTs order (writeChLock)
-    v
- writeCh (1000 requests) --> doWrites goroutine: batch up to 3000 requests, ONE batch in flight
-    |
-    v  writeRequests(reqs)
-    1. vlog.write(reqs): append large values to the active .vlog file (mmap'd), get pointers
-    2. for each request: ensureRoomForWrite(); writeToLSM():
-         value >= threshold ? memtable gets (key, valuePointer{fid,offset,len}) : (key, value)
-         memtable has its OWN WAL (SyncWAL if SyncWrites)
-    3. notify waiters, publish updates
-    v
- memtable (skiplist, 64 MiB) --full--> flushChan --> flushMemtable --> L0 table (SST, 4 KiB blocks, snappy)
-                                                                          |
-                                           leveled compaction, 4 compactors, 7 levels, ratio 10
-                                           compaction records "discard stats" per vlog file
- vlog files (.vlog, up to ~1 GiB each, entries: header, key, value, CRC32C)
-    GC: RunValueLogGC(ratio) picks the file with most discard, rewrites live entries through the normal
-        write path (db.batchSet), deletes the file when no iterator holds it
+```mermaid
+flowchart TD
+  TC["txn.Commit"] -->|"oracle: conflict check (read-set hashes vs committed write-set hashes since readTs), assign commitTs, push to writeCh in commitTs order (writeChLock)"| WC["writeCh (1000 requests)"]
+  WC -->|"doWrites goroutine: batch up to 3000 requests, ONE batch in flight"| WR["writeRequests(reqs)"]
+  WR --> S1["1. vlog.write(reqs): append large values to the active .vlog file (mmap'd), get pointers"]
+  S1 --> S2["2. for each request: ensureRoomForWrite(), writeToLSM(): value >= threshold, memtable gets (key, valuePointer fid offset len), else (key, value). memtable has its OWN WAL (SyncWAL if SyncWrites)"]
+  S2 --> S3["3. notify waiters, publish updates"]
+  S2 --> MT["memtable (skiplist, 64 MiB)"]
+  MT -->|"full"| FC["flushChan"] --> FM["flushMemtable"] --> L0["L0 table (SST, 4 KiB blocks, snappy)"]
+  L0 --> LC["leveled compaction, 4 compactors, 7 levels, ratio 10, compaction records discard stats per vlog file"]
+  S1 --> VL["vlog files (.vlog, up to ~1 GiB each, entries: header, key, value, CRC32C)"]
+  VL --> GC["GC: RunValueLogGC(ratio) picks the file with most discard, rewrites live entries through the normal write path (db.batchSet), deletes the file when no iterator holds it"]
 ```
 
 ## 1. Data layout

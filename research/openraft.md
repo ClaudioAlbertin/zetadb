@@ -8,21 +8,19 @@ Read on 2026-12-17: the [README](https://raw.githubusercontent.com/databendlabs/
 
 ## 0. Shape
 
-```
- client write ---> Raft::client_write() (async)
-                       |
-        +--------------v---------------+  one tokio-like task: RaftCore
-        | event-driven core: leader     |  (single owner of Raft state)
-        | state, replication streams    |
-        +--+-----------+-------------+--+
-           |           |             |
-   RaftLogStorage   RaftNetwork    RaftStateMachine     <- user traits
-   append(entries, IOFlushed cb)   send AppendEntries   apply(), snapshots
-   save_vote, truncate_after, purge
-           ^
-           | callback fires when durable; core counts a vote only then
-           |
-   AsyncRuntime trait: tokio | compio | monoio (single-threaded supported)
+```mermaid
+flowchart TD
+  CW["client write"] -->|"Raft::client_write() (async)"| CORE["RaftCore: one tokio-like task, event-driven core, leader state, replication streams (single owner of Raft state)"]
+  subgraph UT["user traits"]
+    LS["RaftLogStorage: append(entries, IOFlushed cb), save_vote, truncate_after, purge"]
+    NW["RaftNetwork: send AppendEntries"]
+    SM["RaftStateMachine: apply(), snapshots"]
+  end
+  CORE --> LS
+  CORE --> NW
+  CORE --> SM
+  LS -.->|"callback fires when durable, core counts a vote only then"| CORE
+  RT["AsyncRuntime trait: tokio | compio | monoio (single-threaded supported)"]
 ```
 
 ## 1. Status and cadence

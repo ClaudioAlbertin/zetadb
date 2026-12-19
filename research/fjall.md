@@ -8,25 +8,19 @@ I read the fjall README (https://github.com/fjall-rs/fjall), the lsm-tree README
 
 ## 0. Shape
 
-```
- write(batch)
-    |
-    v
- journal (fjall only; lsm-tree itself has no WAL)  --- appended, fsync only on persist()
-    |                                                   preallocated file (32 MiB per 2.3 post)
-    v
- keyspace (one LSM tree each) : active memtable --seal--> sealed memtables
-    |                                                       |
-    |   shared thread pool, bounded flume queues            v flush (may merge several sealed memtables)
-    |                                              L0 (runs may overlap) --compaction--> L1..L6
-    |   write stall: busy-wait when L0 runs in 20..30       |
-    |                                                       v
-    |   table (sst) = sfa archive: data blocks (prefix-truncated, optional hash index,
-    |                 LZ4 default), index (optionally partitioned), bloom filter, xxh3-128 checksums
-    |   Version = copy-on-write set of tables per level (like RocksDB SuperVersion), one RwLock
-    |   optional value log merged into lsm-tree: blobs separated by size, GC during compaction
-    v
- block cache (quick_cache), fd cache
+```mermaid
+flowchart TD
+  W["write(batch)"] --> J["journal (fjall only, lsm-tree itself has no WAL), appended, fsync only on persist(), preallocated file (32 MiB per 2.3 post)"]
+  J --> KS["keyspace (one LSM tree each): active memtable"]
+  KS -->|"seal"| SM["sealed memtables"]
+  SM -->|"flush (may merge several sealed memtables)"| L0["L0 (runs may overlap)"]
+  L0 -->|"compaction"| LN["L1..L6"]
+  POOL["shared thread pool, bounded flume queues"]
+  STALL["write stall: busy-wait when L0 runs in 20..30"]
+  SST["table (sst) = sfa archive: data blocks (prefix-truncated, optional hash index, LZ4 default), index (optionally partitioned), bloom filter, xxh3-128 checksums"]
+  VER["Version = copy-on-write set of tables per level (like RocksDB SuperVersion), one RwLock"]
+  VLOG["optional value log merged into lsm-tree: blobs separated by size, GC during compaction"]
+  KS --> BC["block cache (quick_cache), fd cache"]
 ```
 
 ## 1. Architecture

@@ -19,26 +19,67 @@ How to use it:
 
 - T-064 · 2026-12-19 · Build CDC as a state feed (E-0131,
   proposals/cdc.md), in steps:
-  1. the changes index and delete markers, maintained by every write
-     path (writes, transactions, cross-range resolves) of a keyspace
-     whose definition has a feed (E-0132), with model and
-     simulation checks that each record has exactly one entry, at its
-     commit timestamp;
-  2. `subscribe` in the core: a round from a cursor up to the resolved
-     timestamp, paged at one timestamp, ending in a watermark;
-  3. the wire protocol and the server: streaming, served by followers
-     where possible, on a budget (R-CDC-6), and the client library's
-     merge of ranges by lowest watermark;
-  4. retention of delete markers and `CursorExpired`;
-  5. the R-VER-7 conformance test in the simulator.
-  A bootstrap of a large keyspace reads at one timestamp for longer
-  than the 30 s of history kept, so it depends on T-062.
-  Once step 1 is in, the owner approved **one** benchmark run, despite
-  the pause on benchmarks: Zeta only, every workload, one run each, to
-  measure what maintaining the index costs. Then report a short table
-  comparing Zeta with the index against Zeta before it, Postgres and the
-  other databases, taking every number except the new run from
-  BENCHMARKS.md as they stand, without running anything else again.
+  1. ~~the changes index and delete markers, maintained by every write
+     path~~ done (E-0133);
+  2. ~~`subscribe` in the core~~ done (E-0136);
+  3. ~~the wire protocol, the server and the client's `subscribe`~~
+     done (E-0140); a follower behind a cursor redirects to the leader,
+     which waits. Left: the client polls rather than the server pushing;
+     the page budget is a fixed count of four per node, not a measure of
+     the work, and has no test; a round's common end uses the resolved
+     timestamps of the last round, so watermarks trail by about a round;
+     cursors do not record the key bounds; and no test covers a
+     subscription from `now` or a timestamp, one whose round outlives the
+     history, or a follower forwarding a page;
+  4. retention of delete markers and `CursorExpired`, including for a
+     cursor in the middle of a round, whose deletions after the round's
+     first timestamp must still be there;
+  5. the R-VER-7 conformance test in the simulator, with leader changes
+     and restarts under a subscription.
+  Noticed while building step 3: the consumer test samples its cursor
+  restarts and round ends at random but never across a server restart
+  or leader change, which step 5 covers.
+  Noticed while building step 1: a resolve looks up each record's keyspace with a
+  linear scan of the catalog; and no test yet checks that a keyspace
+  created without saying gets the cluster's default through the server.
+  The one approved benchmark run after step 1 is done (BENCHMARKS.md,
+  2026-12-19); it could not isolate the index's cost (T-065).
+- T-066 · 2026-12-19 · Finish read modes (E-0139). Left out of the
+  first cut:
+  - the simulator and the linearizability checker cover strong reads
+    only: add follower reads in every mode, checking read-your-writes and
+    monotonic reads in a session across failovers, and that `as_of` and
+    `bounded` reads are consistent snapshots (R-VER-2);
+  - the client picks a node in turn, not the nearest (R-CONS-3 says
+    nearest); zones would tell it which is near;
+  - `bounded` measures staleness by the serving node's clock, so clock
+    skew shifts it;
+  - the client reports a read's timestamp only for a scan page and
+    through `session_ts`, not for each `get`;
+  - a follower that is not fresh enough redirects at once rather than
+    waiting briefly, which R-CONS-5 also allows;
+  - the session timestamp spans all ranges, and an idle range's resolved
+    timestamp trails the clock by a second or more (E-0130), so after a
+    write to one range, `session` reads of an idle one mostly fall to its
+    leader, and `bounded` reads under a second or two always do; a
+    timestamp per range would fix the first;
+  - a deposed leader that still thinks it leads makes an `as_of` read
+    wait until the deadline instead of redirecting it;
+  - a `session` timestamp no response ever reported (a forged one) is
+    served by the leader as a strong read, older than asked;
+  - end-to-end gaps: a `session` read after a cross-range transaction,
+    a lock met on a follower or the leader, the leader's fallback on
+    `SnapshotExpired`, scan pages in a mode across nodes, whether a
+    `bounded` read keeps its bound, and a lagging follower.
+- T-065 · 2026-12-19 · Measure what the change feed index costs writes,
+  properly. The single run after E-0133 compared builds twenty commits
+  apart, one run each, on a host whose write numbers move by up to 40%,
+  so only W7's drop (three feed entries per transfer) stands out. Run
+  one build with `--changes on` against `--changes off`, every
+  workload, one and three nodes, five runs per configuration
+  interleaved, and report the difference with its spread; profile W7 if
+  it holds. Needs the owner's go-ahead while benchmarks are paused, and
+  enough free disk (about 13 GiB was free on 2026-12-19).
 
 - T-061 · 2026-12-18 · After Stage 4's commit timestamps, MVCC and CDC,
   build the meta range (M3 of `proposals/multi-raft.md`): the
@@ -282,8 +323,9 @@ How to use it:
 
 - T-062 · 2026-12-18 · Review how long history is kept. The horizon is
   30 s behind each commit (E-0124), a stand-in for what actually needs
-  history: scan cursors (R-CONS-2), bounded-staleness and cross-range
-  reads at the resolved timestamp, and CDC bootstrap. Thirty seconds is
+  history: scan cursors (R-CONS-2), and bounded-staleness and
+  cross-range reads at the resolved timestamp (a change feed round that
+  outlives it carries on, E-0138). Thirty seconds is
   too short for a scan's total time: a large export or a slow consumer
   fails with `SnapshotExpired` partway through. The window is fixed only
   because cursors hold no server state. The owner agrees this needs

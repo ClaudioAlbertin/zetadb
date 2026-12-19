@@ -6,22 +6,21 @@ Method and confidence: most facts come from the PingCAP/TiKV docs, RFCs and blog
 
 ## 0. Summary of the shape of TiKV
 
-```
- clients (TiDB / raw / txn client)
-        |  region cache, retry on RegionError / ServerIsBusy
-        v
- +----------------------------- TiKV store (one process per disk) -------------------+
- | gRPC pool -> Scheduler pool (latches, txn logic) -> Raftstore pool (raft-rs ticks, |
- |   proposals, Ready) -> StoreWriter pool (fsync raft log) -> Apply pool (RocksDB)   |
- |   Reads: UnifiedReadPool / LocalReader (lease) -> RocksDB snapshot                 |
- |   Raft log: Raft Engine (shared append-only log, 1 stream for all regions)         |
- |   State machine: ONE RocksDB for all regions (3 CFs: default/lock/write)           |
- +------------------------------------------------------------------------------------+
-        ^ store + region heartbeats (10 s / 1 min)         ^ TSO (start_ts, commit_ts)
-        |                                                   |
-      +--------------------- PD (3+ nodes, etcd-backed) -----------------+
-      | metadata, scheduling operators, TSO, ID allocation, dashboard     |
-      +-------------------------------------------------------------------+
+```mermaid
+flowchart TD
+  CL["clients (TiDB / raw / txn client), region cache, retry on RegionError / ServerIsBusy"] --> GRPC
+  subgraph STORE["TiKV store (one process per disk)"]
+    GRPC["gRPC pool"] --> SP["Scheduler pool (latches, txn logic)"]
+    SP --> RP["Raftstore pool (raft-rs ticks, proposals, Ready)"]
+    RP --> SW["StoreWriter pool (fsync raft log)"]
+    SW --> AP["Apply pool (RocksDB)"]
+    RD["Reads: UnifiedReadPool / LocalReader (lease) to RocksDB snapshot"]
+    RL["Raft log: Raft Engine (shared append-only log, 1 stream for all regions)"]
+    SM["State machine: ONE RocksDB for all regions (3 CFs: default/lock/write)"]
+  end
+  PD["PD (3+ nodes, etcd-backed): metadata, scheduling operators, TSO, ID allocation, dashboard"]
+  STORE -->|"store + region heartbeats (10 s / 1 min)"| PD
+  PD -->|"TSO (start_ts, commit_ts)"| STORE
 ```
 
 Defaults worth remembering (config reference: https://docs.pingcap.com/tidb/stable/tikv-configuration-file): `raft-base-tick-interval` 1 s, `raft-heartbeat-ticks` 2, `raft-election-timeout-ticks` 10 (so a 10 s election timeout), `hibernate-regions` true, `raft-entry-max-size` 8 MiB, `raft-log-gc-tick-interval` 3 s, `apply-pool-size` 2, `store-pool-size` 2, `store-io-pool-size` 1, region split size 256 MiB (was 96 MiB before v8.4). The config page alone lists roughly 250+ options.

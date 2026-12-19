@@ -173,6 +173,11 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// The keyspace with id `id`, if any.
+    pub fn by_id(&self, id: u32) -> Option<&Arc<KeyspaceDef>> {
+        self.by_name.values().find(|d| d.id == id)
+    }
+
     pub fn get(&self, name: &str) -> Result<&Arc<KeyspaceDef>> {
         self.by_name
             .get(name)

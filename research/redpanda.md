@@ -8,18 +8,15 @@ Read: Redpanda architecture docs (https://docs.redpanda.com/current/get-started/
 
 ## 0. Overview
 
-```
- Kafka API clients  --->  core 0 (accepts connection)
-                            | partition router (SPSC queue between cores)
-                            v
- +------ one process, one pinned thread per core (Seastar reactor) ------------+
- | core k owns partitions {p}: Raft group per partition, its own log segments, |
- |   memory (heap split per core), network polling, async disk I/O, timers     |
- |   write path: batch -> leader append  || send AppendEntries to followers    |
- |   ack=-1: majority has flushed (fdatasync) -> reply                         |
- |   write caching (opt-in): reply after majority has it in memory, flush later|
- +-----------------------------------------------------------------------------+
- controller partition (Raft over all brokers): topics, ACLs, config, snapshots
+```mermaid
+flowchart TD
+  KC["Kafka API clients"] -->|"core 0 (accepts connection)"| C0["core 0"]
+  subgraph PROC["one process, one pinned thread per core (Seastar reactor)"]
+    C0 -->|"partition router (SPSC queue between cores)"| CK["core k owns partitions {p}: Raft group per partition, its own log segments, memory (heap split per core), network polling, async disk I/O, timers"]
+    CK -->|"write path: batch to leader append, in parallel send AppendEntries to followers"| A1["ack=-1: majority has flushed (fdatasync), then reply"]
+    CK -->|"write path"| A2["write caching (opt-in): reply after majority has it in memory, flush later"]
+  end
+  CTRL["controller partition (Raft over all brokers): topics, ACLs, config, snapshots"]
 ```
 
 ## 1. Thread and I/O model

@@ -17,20 +17,21 @@ Sources:
 
 ## 0. Shape
 
-```
- SQL gateway (any node)                                  txn coordinator lives here:
-   DistSender: range cache (key span -> range -> leaseholder hint)   |  tracks write set,
-        |  batch of requests per range                                |  heartbeats record,
-        v                                                             |  refreshes reads
- +---------------- node (one process, several stores = disks) -------------+
- | admission queues (CPU slots, KV tokens, IO tokens per store)           |
- |   -> replica (range): latches, lock table, timestamp cache             |
- |   -> Raft group per range (leader == leaseholder with leader leases)   |
- |   -> store: Raft log + state in Pebble (LSM); closed timestamp side    |
- |      transport; store liveness fabric between stores                   |
- +------------------------------------------------------------------------+
- ranges: ~512 MiB default, split by size and load [unverified numbers];
- meta1/meta2 ranges map keys to ranges; allocator moves replicas and leases
+```mermaid
+flowchart TD
+  SG["SQL gateway (any node)"] -->|"batch of requests per range"| DS["DistSender: range cache (key span to range to leaseholder hint)"]
+  TC["txn coordinator lives here: tracks write set, heartbeats record, refreshes reads"]
+  SG -.-> TC
+  DS --> NODE
+  subgraph NODE["node (one process, several stores = disks)"]
+    AQ["admission queues (CPU slots, KV tokens, IO tokens per store)"]
+    RP["replica (range): latches, lock table, timestamp cache"]
+    RG["Raft group per range (leader == leaseholder with leader leases)"]
+    ST["store: Raft log + state in Pebble (LSM), closed timestamp side transport, store liveness fabric between stores"]
+    AQ --> RP --> RG --> ST
+  end
+  RNG["ranges: ~512 MiB default, split by size and load [unverified numbers]"]
+  META["meta1/meta2 ranges map keys to ranges, allocator moves replicas and leases"]
 ```
 
 ## 1. Ranges, leases and the leader

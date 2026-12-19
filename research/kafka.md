@@ -8,20 +8,20 @@ Read: the Kafka design documentation (https://kafka.apache.org/42/design/design/
 
 ## 0. Overview
 
-```
- producer (batches per partition, PID + epoch + per-partition sequence)
-    |  Produce(batch) to partition LEADER (found via Metadata, cached)
-    v
- +---------------- broker (JVM, thread pools: network, I/O, fetcher) ---------------+
- | partition log = segment files + sparse offset/time index                        |
- |   append -> OS page cache (no fsync by default)  --> background writeback       |
- |   follower fetchers PULL from leader (same Fetch API as consumers)              |
- |   high watermark = min log end over ISR; acks=all waits for ISR >= min.insync   |
- | consumers: Fetch served from page cache via sendfile (zero copy, not with TLS)  |
- +---------------------------------------------------------------------------------+
-    ^ metadata
- KRaft controller quorum (3 or 5 nodes, Raft over __cluster_metadata, snapshots)
- decides leader / ISR changes for every partition (ISR is NOT Raft per partition)
+```mermaid
+flowchart TD
+  P["producer (batches per partition, PID + epoch + per-partition sequence)"] -->|"Produce(batch) to partition LEADER (found via Metadata, cached)"| BR
+  subgraph BR["broker (JVM, thread pools: network, I/O, fetcher)"]
+    PL["partition log = segment files + sparse offset/time index"]
+    AP["append to OS page cache (no fsync by default)"]
+    WB["background writeback"]
+    FF["follower fetchers PULL from leader (same Fetch API as consumers)"]
+    HW["high watermark = min log end over ISR, acks=all waits for ISR >= min.insync"]
+    CS["consumers: Fetch served from page cache via sendfile (zero copy, not with TLS)"]
+    AP --> WB
+    PL --- AP
+  end
+  KR["KRaft controller quorum (3 or 5 nodes, Raft over __cluster_metadata, snapshots), decides leader / ISR changes for every partition (ISR is NOT Raft per partition)"] -->|"metadata"| BR
 ```
 
 ## 1. Log, page cache and fsync

@@ -4375,3 +4375,232 @@ This is a new configuration knob (R-K8S-4), justified by the owner's
 request; it is optional and the default needs no action. Nodes given
 different defaults only differ in which default a request gets, which
 depends on the node that receives it.
+
+## E-0133 · 2026-12-19 · Discovery · The change feed index finds old entries from the engine's version timestamps
+
+Building step 1 of CDC (E-0131): each write of a record in a keyspace
+with a feed removes the record's entry at its previous commit timestamp
+and adds one at the commit's. The previous timestamp is the commit
+timestamp of the record's current version, which the engine already
+keeps per version and keeps for the newest version through compaction
+and snapshots (E-0125). Point reads now report it (`get_ts_with`), and a
+write reads it in the same lookup that fetches the record, so a live
+record's entry costs no extra read: one removal and one insertion of a
+small key. A key with no live version is looked up in its delete marker
+instead. Within one commit, a record this commit already wrote is at the
+commit's own timestamp, or at the one `write_ts` gave it.
+
+A cross-range part is indexed at its resolve, not its prepare: the
+prepare does not know the transaction's timestamp, and its intent keeps
+only user keys anyway. The entries are written with the part's records
+under `write_ts`, at the transaction's timestamp. Written at the
+resolve entry's own, later timestamp instead, a read at a resolved
+timestamp between the two would see the records without their entries,
+and a feed round would miss them for good.
+
+`Db::check_changes` checks that each live record has exactly one entry,
+live, at its version's timestamp, each delete marker exactly one, and a
+keyspace without a feed none; and that every entry and marker is
+committed at the timestamp it names, so that a read at any timestamp
+sees an entry together with its record. The shared state comparison of the core
+tests and both replica simulations call it. Mutations caught: no
+removal of the old entry, a marker left after a rewrite, an unindexed
+counter change, a resolve not indexed or indexed at the wrong
+timestamp, the keyspace flag ignored. Mapping a write's own earlier
+write to timestamp 0 instead of the commit's survives, and is
+equivalent: the entry it would remove is the one it overwrites.
+
+The review found a bug older than the index: rolling back a savepoint
+restored the values written since, but not the timestamps `write_ts`
+had given the keys before it. A batch that resolves a cross-range part
+and then rolls back a later write of the same record (a transaction
+whose condition fails, or a write that meets a lock) committed the part
+at the batch's timestamp instead of the transaction's, against R-TXN-10;
+with the index, the record's entry was then left behind for good. The
+undo log now keeps each key's previous timestamp too. Regression test:
+`a_rollback_keeps_a_write_at_its_own_timestamp`, which fails without the
+fix.
+
+## E-0134 · 2026-12-19 · Decision · Three rules against stale roadmap and architecture docs
+
+An audit found ROADMAP.md and ARCHITECTURE.md behind the code: the stage
+table still showed stages 3 and 4 as not started, built Stage 4 items
+were unmarked, and ARCHITECTURE.md opened with a stage-2 summary and kept
+a sentence a later paragraph contradicted. Feature commits had updated
+SPEC.md and EVOLUTION.md, which CLAUDE.md required in the same change,
+but the roadmap only in later docs-only sweeps; summary lines far from
+the code being changed were never revisited; and the fresh reviewer saw
+only the spec and the diff, so it could not notice.
+
+The owner adopted three rules in CLAUDE.md: a commit updates the
+roadmap items and architecture text it affects, replacing false
+sentences rather than adding beside them; the fresh reviewer also gets
+the roadmap and architecture sections the diff concerns and is asked
+what the diff makes false; and each session ends with a cheap read-only
+audit of both documents against its commits. A mechanical lint (such as
+checking the layout table against `layout.rs`) was considered and left
+out: it catches only a narrow class of drift.
+
+## E-0135 · 2026-12-19 · Reversal · Diagrams in Mermaid instead of ASCII
+
+E-0026 set diagrams in plain ASCII, so they would read the same
+everywhere and diff cleanly. The owner reversed this: diagrams are now
+Mermaid, which renders as a diagram on GitHub and in most editors while
+staying text that can be diffed and edited. Existing diagrams in the
+documents were converted; old EVOLUTION entries keep theirs as written,
+since the log is append-only. A layout Mermaid cannot draw faithfully,
+such as exact byte positions, stays as plain text.
+
+## E-0136 · 2026-12-19 · Decision · Reading a change feed in the core
+
+Step 2 of CDC (E-0131): `Db::changes` returns one page of one keyspace's
+feed. A round reads, as of the range's resolved timestamp `W`, the
+entries committed after the cursor's timestamp and at or before `W`, in
+timestamp order, with each live record as it is at `W`, and its last
+page carries the watermark `W`. The cursor keeps the round's `W` and the
+last entry read, so a round's pages see one state, as scan pages do.
+
+Choices made here, none of them visible beyond the core yet:
+- One keyspace per call. A subscription to several keyspaces, like one
+  spanning several ranges, is several streams merged by the lowest
+  watermark; that merge belongs in the client (R-CDC-7).
+- `limit` counts the entries visited, not the changes returned, so a
+  page that a key filter or skipped markers mostly empty still makes
+  bounded progress.
+- A read from the beginning skips delete markers: a consumer starting
+  empty has nothing to delete. From a timestamp or a cursor they are
+  deletes.
+- `Now` answers at once with the resolved timestamp as watermark and a
+  cursor from it.
+- A round under way past the history window fails with
+  `SnapshotExpired` (T-062); the consumer starts over.
+
+Checked by a randomized consumer test: consumers starting from the
+beginning, from now and from past timestamps, some filtered to a key
+prefix, read pages of random sizes between writes and transactions, and
+at every watermark equal the model as of it; each change is the record's
+state at its own timestamp, which changed it. Seven mutations of the
+reader are caught.
+
+The fresh review of the reader found one bug: a start timestamp above
+the range's resolved timestamp (from the future, or a cursor from a
+replica ahead of this one) was answered with that timestamp as a
+watermark, claiming a state not yet resolved; `Timestamp(u64::MAX)`
+stuck a consumer for good. It now fails with `NotResolved`, tested. It
+also listed limits now documented rather than changed: a round fails
+past the history window (T-062), so restarting an unfinished bootstrap
+means discarding what was applied, as a bootstrap round leaves out
+deletions; a cursor does not record the key bounds; and pages, not
+events, carry cursors so far (R-CDC-4), for the wire step to add.
+
+## E-0137 · 2026-12-19 · Discovery · A record created and deleted in one commit is no change
+
+At eight times the usual seeds, the feed consumer test caught a delete
+event at a commit where the record had not changed: one commit wrote a
+key that did not exist and then deleted it. The index moved the record's
+entry, and any older delete marker, to that commit, so the feed reported
+a deletion there (R-CDC-2 says an event is the state a commit gave the
+record). Consumers still matched the database at every watermark, so it
+was a wrong timestamp and a needless event rather than lost data. A
+cross-range part had the same flaw, as a removal of an absent key.
+
+Now a delete of a record this commit created puts its feed keys back as
+the commit found them, by forgetting this commit's writes of them
+(`WriteView::revert`) rather than writing the old values again, which
+would restamp them; and a resolved part's removal of a record not there
+changes nothing. Both have regression tests that fail without the fix.
+
+## E-0138 · 2026-12-19 · Decision · A change feed round outlives the history window
+
+E-0136 left a round's pages reading at one timestamp, so a round had to
+finish within the 30 s history window or fail, and a consumer with a
+large backlog could fail for ever, each retry starting a larger round
+(found by the fresh review). R-CDC-4 allows no such failure.
+
+A round whose timestamp has fallen out of the history now goes on from
+its last entry at the oldest timestamp still kept, and ends exact there:
+the oldest, so it takes on as little new work as it can (the review
+noted that the newest would let a consumer slower than the writes never
+reach a watermark). Feed entries are in commit order, so a record not yet sent has its
+entry at the new timestamp after the last one sent, and a record changed
+since is sent again in its newer state; nothing is missed, and the extra
+sends are within at-least-once delivery. A bootstrap round leaves out
+delete markers only up to its first timestamp, which the cursor carries:
+a record it already sent and that was deleted since gets its delete. So a
+consumer never needs to discard state and start over, and a slow
+consumer no longer depends on the history window (T-062); a continuation
+can still fail, retryably, if the floor races ahead of it. Rejected:
+capping a round's size, which bounds the time but not a slow consumer's.
+The cursor gained a field and its format byte went to 2; cursors are not
+yet on the wire or stored, so nothing held one.
+
+## E-0139 · 2026-12-19 · Decision · Read modes on the wire
+
+R-CONS-3..6 on the wire, with follower reads:
+- **No separate closed timestamp.** A replica's resolved timestamp is
+  already a promise that nothing will commit at or below it, applied
+  from the log on followers as on the leader, and idle ranges keep it
+  moving (E-0130). It is what a follower serves from.
+- **Where a read runs.** A read in a mode other than strong runs on the
+  node that gets it, before any forwarding. `session` and `bounded` read
+  at the replica's resolved timestamp if that is fresh enough; `as_of`
+  and a scan's later pages read at their own timestamp. A replica that
+  cannot (too far behind, a short history after a snapshot install, or
+  a cross-range lock above the resolved timestamp) sends the read to the
+  leader through the existing redirect or forward (R-WIRE-2), so the
+  client needs no new error. The leader serves `session` and `bounded`
+  as strong reads, always fresh enough, and makes `as_of` wait as before
+  (R-CONS-5). A follower never waits, and never starts a recovery of a
+  cross-range transaction it meets.
+- **Timestamps in responses.** Every response carries one (R-CONS-4). A
+  strong read reports its snapshot's commit timestamp, which costs one
+  more point read of a metadata key. A write reports the range's commit
+  timestamp after it applied, read without the writer's lock: at or
+  above the write's, which is all a session needs, and the replica code
+  is untouched. A cross-range transaction reports its own timestamp.
+- **The session** is the client handle and its clones: the highest
+  timestamp any of its responses reported. Reads in a mode go to each
+  node in turn, spreading the load; zones would let it pick the nearest
+  (T-066).
+
+Rejected: a new error code for "not fresh enough", which would do what
+`NOT_LEADER` already does; and waiting on a follower before redirecting,
+which costs a slow read its deadline when the follower is cut off.
+The strong read path gained the metadata read; benchmarks are paused, so
+its cost is unmeasured.
+
+## E-0140 · 2026-12-19 · Decision · Change feeds on the wire
+
+- **Pages, polled by the client.** A `changes` request reads one page,
+  as in the core; the client's `subscribe` turns pages into a stream,
+  polling with a pause that grows to 200 ms while nothing comes. A push
+  stream would need server state per subscriber and a new kind of
+  frame, against R-CDC-7's stateless server. Polling costs a delay of up
+  to the pause, small next to an idle range's one-second watermark
+  (E-0130).
+- **Any replica serves it,** as a read in a mode does (E-0139): a page
+  reads what that replica has resolved, and one behind a cursor goes to
+  the leader by redirect or forward. A node reads at most four pages at
+  once and refuses more as overloaded, which the client waits out; a
+  fixed count, not a measure of the work, for now.
+- **Watermarks across ranges.** The proposal (proposals/cdc.md) merged
+  ranges by their lowest watermark. That is not exact: a range ahead
+  holds a later state, and its feed cannot give back the older one, as
+  it keeps each record's latest state only. A request may now name where
+  its round ends (`upto`), and the client ends every keyspace's round at
+  one timestamp, the highest of their last watermarks or the lowest
+  resolved timestamp they reported, whichever is higher, delivering a
+  watermark only when all stand at it. The end-to-end test, with
+  transfers between keyspaces in three ranges, checks that the balances
+  add up at every watermark; it fails when rounds end independently.
+- **A cursor on every change** (R-CDC-4): the position just after that
+  entry in its round. The subscription's cursor holds each keyspace's
+  position; `now` is fixed to a timestamp before the first event, so no
+  cursor ever means "now" again. It does not record the key bounds, as
+  the core's does not: a resume takes the same bounds.
+- **From the review:** a page's place in the budget was held while it
+  was forwarded to the leader, so four slow pages could shut a node's
+  feeds; it now covers the read only. And the client paused after pages
+  that moved through entries without delivering any (a narrow filter),
+  crawling through large keyspaces; only a round ending where the last
+  did counts as idle now.

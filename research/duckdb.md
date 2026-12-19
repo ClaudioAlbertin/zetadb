@@ -8,18 +8,13 @@ The DuckDB docs pages I tried (`duckdb.org/docs/stable/internals/overview.html`,
 
 ## 0. Overview
 
-```
- SQL -> parser -> binder -> optimizer -> physical plan (pipelines)
-                                              |
-        morsel-driven scheduler: worker threads pull ~100k-row morsels (row groups)
-                                              |
-        vectors of 2048 values flow through operators (push-based, pipeline breakers = hash build, sort)
-                                              |
- Storage: single file, 256 KiB blocks; table = row groups of 122,880 rows;
-          each column segment compressed per-segment (RLE, dictionary, FOR/bitpacking,
-          FSST, ALP, Chimp/Patas...); min/max zonemaps per segment
- Durability: WAL (+ checkpoint to the main file); MVCC with optimistic concurrency,
-             a single process, many threads
+```mermaid
+flowchart TD
+  SQL["SQL"] --> P["parser"] --> B["binder"] --> O["optimizer"] --> PP["physical plan (pipelines)"]
+  PP --> MS["morsel-driven scheduler: worker threads pull ~100k-row morsels (row groups)"]
+  MS --> V["vectors of 2048 values flow through operators (push-based, pipeline breakers = hash build, sort)"]
+  STG["Storage: single file, 256 KiB blocks, table = row groups of 122,880 rows, each column segment compressed per-segment (RLE, dictionary, FOR/bitpacking, FSST, ALP, Chimp/Patas...), min/max zonemaps per segment"]
+  DUR["Durability: WAL (+ checkpoint to the main file), MVCC with optimistic concurrency, a single process, many threads"]
 ```
 
 ## 1. Storage format **[unverified]**

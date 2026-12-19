@@ -8,19 +8,15 @@ Read: the ForestDB wiki home and Implementation Details (https://github.com/couc
 
 ## 0. Shape
 
-```
- mutation --> append to doc area of the file (log-structured, never in place)
-          --> in-memory WAL index: hash(key) -> offset, hash(seqno) -> offset
-              (flushed to main index when entry count passes a threshold)
- main index: HB+-trie
-     key split into fixed-size chunks (e.g. 8 bytes)
-     trie node k = a whole B+tree indexing chunk k of the keys that share
-                   the preceding chunks; leaves point to a doc or deeper tree
-     key "abcdefgh-ijklmnop" : tree0["abcdefgh"] -> tree1["ijklmnop"] -> doc
- file = append-only sequence of 4 KB blocks: docs, B+tree nodes, headers
-        every node/doc/header has CRC-32; each block ends with a type byte
- commit = append a DB header block; recovery = scan backwards to last valid header
- compaction = copy live docs/nodes to a new file, switch (auto, by stale ratio)
+```mermaid
+flowchart TD
+  M["mutation"] -->|"append to doc area of the file (log-structured, never in place)"| WI["in-memory WAL index: hash(key) to offset, hash(seqno) to offset"]
+  WI -->|"flushed to main index when entry count passes a threshold"| MI["main index: HB+-trie"]
+  MI --> TK["key split into fixed-size chunks (e.g. 8 bytes), trie node k = a whole B+tree indexing chunk k of the keys that share the preceding chunks, leaves point to a doc or deeper tree"]
+  TK --> EX["key abcdefgh-ijklmnop: tree0[abcdefgh] to tree1[ijklmnop] to doc"]
+  FILE["file = append-only sequence of 4 KB blocks: docs, B+tree nodes, headers, every node/doc/header has CRC-32, each block ends with a type byte"]
+  COMMIT["commit = append a DB header block, recovery = scan backwards to last valid header"]
+  COMP["compaction = copy live docs/nodes to a new file, switch (auto, by stale ratio)"]
 ```
 
 ## 1. Architecture

@@ -23,25 +23,21 @@ Everything below is **[analysis]** unless a source is named.
 
 ## 1. Target
 
-```
-                         node
- ┌───────────────────────────────────────────────────────────────┐
- │  replica thread                                               │
- │  ┌──────────┐ ┌──────────┐ ┌──────────┐                       │
- │  │ range 1  │ │ range 2  │ │ range 7  │   one RawNode each    │
- │  │ [a, f)   │ │ [f, m)   │ │ [m, ∞)   │   own applied index,  │
- │  └────┬─────┘ └────┬─────┘ └────┬─────┘   sessions, versions  │
- │       │ entries    │            │                             │
- │       ▼            ▼            ▼                             │
- │  ┌────────────────────────────────────┐  one fsync for every  │
- │  │ shared Raft log (group id per rec) │  group in the batch   │
- │  └────────────────────────────────────┘                       │
- │       │ committed entries, applied unsynced                   │
- │       ▼                                                       │
- │  ┌────────────────────────────────────┐  one LSM; each range  │
- │  │ shared engine: data + range meta   │  owns a key span      │
- │  └────────────────────────────────────┘                       │
- └───────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+  subgraph NODE["node"]
+    subgraph RTH["replica thread"]
+      R1["range 1 [a, f): one RawNode each, own applied index, sessions, versions"]
+      R2["range 2 [f, m): one RawNode each, own applied index, sessions, versions"]
+      R7["range 7 [m, ∞): one RawNode each, own applied index, sessions, versions"]
+    end
+    SL["shared Raft log (group id per rec): one fsync for every group in the batch"]
+    SE["shared engine: data + range meta (one LSM#59; each range owns a key span)"]
+    R1 -->|"entries"| SL
+    R2 -->|"entries"| SL
+    R7 -->|"entries"| SL
+    SL -->|"committed entries, applied unsynced"| SE
+  end
 ```
 
 - A **range** is a key span `[start, end)` of the engine's ordered

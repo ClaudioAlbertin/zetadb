@@ -1,7 +1,10 @@
 # Benchmarks
 
-The current results, summarized. Analysis and history live in
-[EVOLUTION.md](EVOLUTION.md) (E-0029, E-0037, E-0038, E-0044, E-0048, E-0049). Raw results are in
+The current results, summarized: "Current headline" below holds the newest
+full comparison, and the dated sections after it are the history, newest
+first where the date allows, each with its own setup. Analysis lives in
+[EVOLUTION.md](EVOLUTION.md) (E-0029, E-0037, E-0038, E-0044, E-0048, E-0049,
+E-0091, E-0095, E-0106). Raw results are in
 `bench-results/*.jsonl`. To reproduce, run `scripts/bench-stage2.sh` (it
 needs Docker).
 
@@ -10,7 +13,8 @@ needs Docker).
 - Every database runs in a Linux container (OrbStack VM, arm64), limited to
   **2 CPUs and 2 GiB** per node. The load generator gets 4 CPUs.
 - 200 k records with 1 KiB values, one non-unique and one unique secondary
-  key. 64 concurrent clients, 20 s per workload after 5 s of warm-up.
+  key. 64 concurrent clients, 20 s per workload after 5 s of warm-up. Each
+  client keeps one request outstanding unless a section says otherwise.
 - Every system acknowledges a write **only once it is durable**:
   - Zeta: Raft log fsync;
   - Postgres: `synchronous_commit=on`;
@@ -33,12 +37,80 @@ Workloads:
 | W5 | mix: 70% W1, 20% W3, 5% W2, 5% W4 |
 | W7 | ledger transfer: move 1–100 between two random accounts of 200,000 and record the transfer, all or nothing, never overdrawing (Zeta and Postgres only) |
 
-## Results (2026-12-17, stage 2)
+## Current headline (2026-12-18)
+
+The newest run of every system on W1 to W5 and W7: the full tier's
+comparison on the build after blob files, replica threads and read gates
+(`bench-results/stage2-20261218-085947.jsonl`, one run, 64 clients, one
+request in flight each). Throughput in operations per second, p99 latency
+in ms in brackets. TiKV reported 8 errors in W3 and 6 in W5; the other cells had none.
+
+| | W1 | W2 | W3 | W4 | W5 | W7 |
+|---|---|---|---|---|---|---|
+| **Zeta, 1 node** | 176.8 k (1.1) | 20.4 k (8.9) | 15.0 k (13) | 5.5 k (23) | 37.1 k (7.7) | 28.1 k (6.1) |
+| **Zeta, 3 nodes** | 174.8 k (1.1) | 9.7 k (20) | 8.6 k (24) | 5.6 k (24) | 26.4 k (13) | 11.0 k (14) |
+| Postgres 17, 1 node | 65.8 k (3.4) | 23.5 k (11) | 11.9 k (35) | 7.7 k (80) | 31.3 k (36) | 19.6 k (20) |
+| Postgres 17, quorum of 3 | 65.2 k (3.9) | 12.6 k (12) | 3.3 k (129) | 8.0 k (80) | 16.4 k (50) | 12.6 k (11) |
+| Redis 7, 1 node | 192.0 k (0.5) | 14.2 k (10) | 12.7 k (11) | 2.2 k (52) | 8.4 k (18) | |
+| Redis 7, 3 nodes | 159.6 k (1.0) | 3.5 k (39) | 3.8 k (38) | 2.2 k (38) | 5.7 k (39) | |
+| SQLite (in process) | 89.3 k (5.1) | 1.1 k (1,774) | 1.3 k (1,663) | 5.5 k (119) | 1.0 k (651) | |
+| TiKV 8.5, 1 store | 37.3 k (19) | 3.8 k (35) | 4.1 k (31) | 2.3 k (78) | 10.0 k (39) | |
+| FoundationDB 7.4, 1 process | 38.9 k (3.3) | 9.0 k (29) | 4.3 k (178) | 0.6 k (154) | 6.6 k (61) | |
+
+Against 2026-12-17 (below), Zeta's one-node W2 is higher (20.4 k against
+13.9-17.5 k) and W3 level (15.0 k against 16.8-17.3 k), while Postgres's W3
+fell from 23.7 k to 11.9 k, so Zeta now leads W3 and W5 but still trails
+on W2 at one request in flight. With three nodes Zeta leads W3 and W5 and
+trails Postgres's quorum of 3 on W2 and W7 (9.7 k against 12.6 k, and 11.0 k
+against 12.6 k).
+
+With 16 requests in flight per client, the newest cells are those of "With
+jemalloc" below (Zeta) set against Postgres's cells from "After blob files,
+replica threads and read gates" (Postgres was unchanged): one node, W1
+274 k against 130 k, W2 78.6 k against 24.0 k, W7 77.2 k against 20.1 k;
+three nodes, W2 45.1 k against 12.8 k, W7 51.4 k against 9.4 k (a rerun
+of that cell gave 64-65 k). More requests in flight per client are what
+let Zeta use its throughput: see the sections below.
+
+The Zeta rerun with jemalloc (2026-12-18, later the same day) is the
+newest measurement of Zeta alone; it covers W1, W2 and W7 only, and the
+newest W3, W4 and W5 cells are in the table above. The Zeta-only run
+after the change feed index is in "Zeta with the change feed index"
+below.
+
+## Zeta with the change feed index (2026-12-19)
+
+The one run the owner approved after the change feed index (E-0133),
+Zeta only, same setup as the headline (`bench-results/stage2-20261219-011957.jsonl`,
+64 clients, one request in flight, every keyspace keeping a feed).
+Throughput, p99 in ms in brackets, against Zeta's cells of the headline:
+
+| | W1 | W2 | W3 | W4 | W5 | W7 |
+|---|---|---|---|---|---|---|
+| Zeta, 1 node, with the index | 208.6 k (1.0) | 16.8 k (24) | 29.6 k (7.0) | 8.8 k (15) | 51.6 k (4.8) | 16.8 k (20) |
+| Zeta, 1 node, 2026-12-18 | 176.8 k (1.1) | 20.4 k (8.9) | 15.0 k (13) | 5.5 k (23) | 37.1 k (7.7) | 28.1 k (6.1) |
+| Zeta, 3 nodes, with the index | 205.1 k (1.0) | 17.1 k (13) | 13.8 k (18) | 8.9 k (15) | 24.8 k (30) | 7.9 k (43) |
+| Zeta, 3 nodes, 2026-12-18 | 174.8 k (1.1) | 9.7 k (20) | 8.6 k (24) | 5.6 k (24) | 26.4 k (13) | 11.0 k (14) |
+
+This does not isolate the index's cost. About twenty commits separate
+the two builds (HLC commit timestamps, MVCC history, idle-range entries,
+the index), each figure is one run on a host whose write numbers move by
+up to 40% between runs, and the reads, which the index does not touch,
+moved by 17%. The one consistent signal is W7, the transfer, which
+writes three records and so three feed entries per transaction: 40%
+and 29% lower, with a much longer tail (p99.9 245 ms on three nodes).
+The clean measurement is the same build with `--changes on` against
+`--changes off`, runs interleaved, which the cluster setting of E-0132
+now allows.
+
+## Results (2026-12-17, stage 2), superseded by the headline above
 
 Throughput in operations per second, with p99.9 latency in ms in brackets.
 Zeta runs on its own LSM engine (E-0046) with the asynchronous log
 (E-0048); two rounds, ranges where they differ. The other systems are
-from the full tier's run the same day; they have not changed since.
+from the full tier's run the same day. Superseded: every system was rerun
+on 2026-12-18 (headline above), and Postgres's W3 and the 3-node W7 and
+W2 cells moved a lot.
 
 | | W1 | W2 | W3 | W4 | W5 |
 |---|---|---|---|---|---|
@@ -75,8 +147,10 @@ they started as. All four rows were run back to back.
 | Zeta, 3 nodes | **14.5 k** | **3.8 ms** | **14 ms** | **60 ms** | **172 ms** |
 | Postgres 17, quorum of 3 | 12.3 k | 4.3 ms | 22 ms | 137 ms | 538 ms |
 
-Zeta now leads on throughput and on the tail up to p99.9 in both setups;
-Postgres keeps a slightly better one-node median and worst case. Accounts
+On 2026-12-17 Zeta led on throughput and on the tail up to p99.9 in both
+setups (the 2026-12-18 headline run has Postgres's quorum of 3 level with
+Zeta's three nodes at one request in flight: 12.6 k against 11.0 k);
+Postgres kept a slightly better one-node median and worst case. Accounts
 are drawn uniformly, so conflicts were rare even before; the gain is the
 saved round trip.
 
@@ -378,17 +452,20 @@ not to switch.
 
 ## Reading the numbers
 
-- **Reads are Zeta's strength.** Strong point reads match Redis and run at
-  2.3× Postgres with a far tighter tail. The leader's lease turns a
+- **Reads are Zeta's strength.** Strong point reads come within 8% of
+  Redis's and run at 2.7× Postgres's at one request in flight (2.1× at
+  16), with a far tighter tail. The leader's lease turns a
   consistent read into a local lookup.
 - **Writes are bound by the fsync.** On this host one fsync takes 1–3.5 ms
   and dominates the write path (E-0048); without it the same code does
-  57 k writes/s on one node. Single-row writes still trail Postgres;
-  the mixed workload is level with it, at a third of its p99.9.
+  57 k writes/s on one node. At one request in flight, inserts still trail Postgres
+  (20.4 k against 23.5 k) while updates and the mixed workload are ahead
+  of it (W5 37.1 k against 31.3 k, at a quarter of its p99.9); with more
+  requests in flight, Zeta's writes pull far ahead.
 - **FoundationDB** (E-0056) serves a read from one single-threaded storage
   process, so one `fdbserver` uses little more than 1 of its 2 CPUs. Reads
-  are level with TiKV and inserts twice as fast, but updates are slower with
-  a long tail, and a 100-record scan is 100 point reads plus a range read,
+  are level with TiKV and inserts more than twice as fast, but updates are
+  level with a far longer tail, and a 100-record scan is 100 point reads plus a range read,
   so W4 is its weakest workload.
 - **The 3-node numbers are pessimistic.** All three nodes share one host
   disk, so their fsyncs contend in a way they would not on separate machines.

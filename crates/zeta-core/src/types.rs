@@ -398,8 +398,74 @@ pub struct ScanItem {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanPage {
     pub items: Vec<ScanItem>,
+    /// The commit timestamp of the state read (R-CONS-4).
+    pub ts: u64,
     /// Present when more results may follow; pass it back to continue.
     pub cursor: Option<Vec<u8>>,
+}
+
+/// Where a change feed read starts (R-CDC-1).
+///
+/// A round's pages read at one timestamp; a round that outlives the
+/// history window goes on at the oldest one kept, re-sending some
+/// changes, and may then fail with `SnapshotExpired`, to be retried. A
+/// cursor does not record the key bounds: changing them mid-stream needs
+/// a new start. A replica behind the cursor answers `NotResolved`, to be
+/// retried.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChangesFrom {
+    /// Every live record, then the changes after them.
+    Beginning,
+    /// Only changes after the current resolved timestamp.
+    Now,
+    /// Every record whose state changed after this commit timestamp.
+    Timestamp(u64),
+    /// Where an earlier page ended.
+    Cursor(Vec<u8>),
+}
+
+/// One page of a keyspace's change feed (R-CDC-1..4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangesRequest {
+    pub keyspace: String,
+    /// Primary-key bounds, with the prefix semantics of [`ScanRequest`].
+    pub start: Bound<Tuple>,
+    pub end: Bound<Tuple>,
+    pub from: ChangesFrom,
+    /// Feed entries to visit at most; a page may hold fewer changes.
+    pub limit: u32,
+    /// Where a round that starts with this page ends: its watermark. At
+    /// most the range's resolved timestamp; unset, that timestamp; below
+    /// the history kept, the oldest timestamp kept instead. A
+    /// consumer of several ranges ends their rounds at one timestamp, so
+    /// that its state is exact there across all of them (R-CDC-3). A
+    /// round under way keeps its own.
+    pub upto: Option<u64>,
+}
+
+/// A record's latest state, as of its commit timestamp `ts`: `record` is
+/// `None` for a deletion (R-CDC-2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub pk: Tuple,
+    pub ts: u64,
+    pub record: Option<Record>,
+    /// Where to continue from just after this change (R-CDC-4).
+    pub cursor: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangesPage {
+    /// In commit order within each record (R-CDC-3).
+    pub changes: Vec<Change>,
+    /// Set when the page ends a round: once a consumer has applied every
+    /// change so far, its state equals the database's at this timestamp.
+    pub watermark: Option<u64>,
+    /// Where to continue; always present, as the feed has no end.
+    pub cursor: Vec<u8>,
+    /// The serving replica's resolved timestamp: how far a round could
+    /// reach there now.
+    pub resolved: u64,
 }
 
 /// Does `key` fall within `[start, end]` under the prefix semantics of

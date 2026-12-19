@@ -25,21 +25,18 @@ Sources:
 
 ## 0. Overview
 
-```
-  app / browser                      stateless API service (auth, batching)
-  (generates transfer id,   ----->   |  control plane: OLGP DB (names, metadata)
-   saves it, retries)                |  data plane:    TigerBeetle client (1 session,
-                                     |                 <=1 in-flight request, batches)
-                                     v
-        +--------------- TigerBeetle cluster (VSR, typically 3-6 replicas) -------------+
-        |  primary (view v)  -- prepare(op, timestamp, <=8189 events) --> backups       |
-        |     single core executes the state machine, one request at a time (strict      |
-        |     serializability); backups write prepare to WAL ring, prepare_ok            |
-        |  per replica:  superblock (4 copies) | WAL: 2 rings (headers, prepares)        |
-        |                grid (LSM blocks, checksummed, repairable from peers)           |
-        |  static memory, io_uring, no dependencies (Zig)                                |
-        +--------------------------------------------------------------------------------+
-        tested by VOPR (deterministic whole-cluster simulator) and Jepsen
+```mermaid
+flowchart TD
+  APP["app / browser (generates transfer id, saves it, retries)"] --> API["stateless API service (auth, batching)"]
+  API -->|"control plane: OLGP DB (names, metadata)"| CPDB["OLGP DB"]
+  API -->|"data plane: TigerBeetle client (1 session, at most 1 in-flight request, batches)"| CLU
+  subgraph CLU["TigerBeetle cluster (VSR, typically 3-6 replicas)"]
+    PR["primary (view v): prepare(op, timestamp, at most 8189 events) to backups"]
+    EX["single core executes the state machine, one request at a time (strict serializability), backups write prepare to WAL ring, prepare_ok"]
+    RP["per replica: superblock (4 copies) | WAL: 2 rings (headers, prepares) | grid (LSM blocks, checksummed, repairable from peers)"]
+    ST["static memory, io_uring, no dependencies (Zig)"]
+  end
+  TEST["tested by VOPR (deterministic whole-cluster simulator) and Jepsen"]
 ```
 
 ## 1. Replication: Viewstamped Replication, not Raft

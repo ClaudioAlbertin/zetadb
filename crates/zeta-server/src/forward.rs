@@ -255,6 +255,7 @@ mod tests {
         pb::Request {
             timeout_ms: 60_000,
             origin: None,
+            read: None,
             op: Some(pb::request::Op::Get(pb::GetRequest {
                 keyspace: "k".into(),
                 pk: None,
@@ -301,6 +302,7 @@ mod tests {
             let req = pb::Request::decode(&body[..]).unwrap();
             // Answer with the timeout received, as an error message.
             let resp = pb::Response {
+                ts: 0,
                 result: Some(pb::response::Result::Error(pb::Error {
                     message: req.timeout_ms.to_string(),
                     ..Default::default()

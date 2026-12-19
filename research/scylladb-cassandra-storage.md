@@ -21,19 +21,15 @@ I did not read ScyllaDB or Cassandra source code. I could not fetch the original
 
 ## 0. Overview
 
-```
- CQL/Thrift request -> coordinator -> replica shard (ScyllaDB: one shard per core, no sharing)
-                                         |
-   per shard:  commitlog segment (batch or periodic fsync, default periodic 10 s) 
-               memtable (Scylla: row cache + memtable; Cassandra 5: trie memtable, off-heap)
-                    | flush (memtable flush controller paces by dirty memory)
-                    v
-               SSTable set, per table:  Data + index + filter + statistics + checksums
-                    |  compaction strategy: STCS / LCS / TWCS / ICS (Scylla) / UCS (Cassandra 5)
-                    |  compaction controller: shares of CPU and I/O  =  f(backlog)
-                    v
-               Seastar I/O scheduler: per-shard queues, io classes (commitlog, query, compaction),
-               global capacity "rovers" shared by shards, bounded concurrency from Little's law
+```mermaid
+flowchart TD
+  REQ["CQL/Thrift request"] --> CO["coordinator"]
+  CO -->|"replica shard (ScyllaDB: one shard per core, no sharing)"| RS["per shard"]
+  RS --> CL["commitlog segment (batch or periodic fsync, default periodic 10 s)"]
+  RS --> MEM["memtable (Scylla: row cache + memtable#59; Cassandra 5: trie memtable, off-heap)"]
+  MEM -->|"flush (memtable flush controller paces by dirty memory)"| SS["SSTable set, per table: Data + index + filter + statistics + checksums"]
+  SS --> COMP["compaction strategy: STCS / LCS / TWCS / ICS (Scylla) / UCS (Cassandra 5), compaction controller: shares of CPU and I/O = f(backlog)"]
+  COMP --> SIO["Seastar I/O scheduler: per-shard queues, io classes (commitlog, query, compaction), global capacity rovers shared by shards, bounded concurrency from Little's law"]
 ```
 
 Both systems are wide-column stores whose replicas do not use consensus for writes (tunable consistency, hinted handoff, repair; LWT uses Paxos in Cassandra and Raft-based consensus in recent Scylla). What matters for Zeta is the storage layer, which has to keep write throughput high with the same compaction constraints as any LSM, but decides things very differently from RocksDB.

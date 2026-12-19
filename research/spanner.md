@@ -13,19 +13,14 @@ Anything from memory, or from secondary summaries, is marked **[unverified]**. M
 
 ## 0. Shape of Spanner
 
-```
- client library (session, location cache, leader-aware routing)
-        |
-        v
- zone (a set of spanservers)                        TrueTime masters (GPS + atomic clocks)
- +-----------------------------------------+        per datacenter; each spanserver polls them
- | spanserver: 100-1000 tablets            |        every 30 s [unverified]; TT.now() = [earliest, latest]
- |   per tablet: ONE Paxos state machine   |
- |     Paxos log + tablet metadata on Colossus  (log written twice: tablet log AND Paxos log, OSDI12)
- |     leader: lock table + transaction manager (for 2PC across groups)
- |     "directory" = unit of data movement, a contiguous key range
- +-----------------------------------------+
- placement driver / zonemasters / location proxies
+```mermaid
+flowchart TD
+  CL["client library (session, location cache, leader-aware routing)"] --> ZONE
+  subgraph ZONE["zone (a set of spanservers)"]
+    SS["spanserver: 100-1000 tablets, per tablet: ONE Paxos state machine, Paxos log + tablet metadata on Colossus (log written twice: tablet log AND Paxos log, OSDI12), leader: lock table + transaction manager (for 2PC across groups), directory = unit of data movement, a contiguous key range"]
+  end
+  TT["TrueTime masters (GPS + atomic clocks) per datacenter, each spanserver polls them every 30 s [unverified], TT.now() = [earliest, latest]"]
+  PDX["placement driver / zonemasters / location proxies"]
 ```
 
 Replication: Paxos group per split (tablet), typically 3-5 replicas in different zones; leader chosen with **10-second time-based leases** (OSDI12 §4.1.1).

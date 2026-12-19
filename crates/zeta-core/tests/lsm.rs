@@ -461,6 +461,30 @@ fn writes_carry_their_own_timestamp() {
     }
 }
 
+/// A write rolled back to a savepoint leaves an earlier write of the same
+/// key at the timestamp it had: a cross-range part, resolved in a batch
+/// whose later write of the key fails, stays at its transaction's
+/// timestamp. Regression: the rollback restored the value only, and the
+/// part committed at the batch's timestamp.
+// spec: R-TXN-10, R-CDC-1
+#[test]
+fn a_rollback_keeps_a_write_at_its_own_timestamp() {
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "state", LsmOptions::default()).unwrap();
+    lsm.write_at(10, |w| {
+        w.write_ts(Some(5));
+        w.insert(b"a", b"at 5")?;
+        w.write_ts(None);
+        let sp = w.savepoint();
+        w.insert(b"a", b"rolled back")?;
+        w.rollback(sp);
+        Ok(())
+    })
+    .unwrap();
+    let at = |ts: u64| lsm.read_at(ts).unwrap().get(b"a").unwrap();
+    assert_eq!(at(4), None);
+    assert_eq!(at(5), Some(b"at 5".to_vec()));
+}
+
 /// Under constant overwrites and deletes, compaction keeps the number of
 /// runs and the entries in them bounded.
 #[test]

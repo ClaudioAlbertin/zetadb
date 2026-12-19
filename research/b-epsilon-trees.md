@@ -8,15 +8,11 @@ I read: the abstract page of Bender et al., "An Introduction to Be-trees and Wri
 
 ## 0. Shape
 
-```
- Be-tree node (large, ~4 MiB in TokuDB [unverified])
- +------------------------------------------+
- | pivots (B^e children)  | message buffer  |   buffer holds pending inserts/deletes/upserts
- +------------------------------------------+
-        |  buffer full: flush the messages down to the child that gets the most
-        v
- child node ... leaf: sorted basement nodes holding the actual key-value pairs
- query: walk root->leaf, apply any pending messages for the key on the way
+```mermaid
+flowchart TD
+  N["Be-tree node (large, ~4 MiB in TokuDB [unverified]): pivots (B^e children) | message buffer (buffer holds pending inserts, deletes, upserts)"]
+  N -->|"buffer full: flush the messages down to the child that gets the most"| CH["child node ... leaf: sorted basement nodes holding the actual key-value pairs"]
+  Q["query: walk root to leaf, apply any pending messages for the key on the way"]
 ```
 
 ## 1. Architecture

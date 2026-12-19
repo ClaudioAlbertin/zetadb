@@ -8,18 +8,17 @@ Read: Pulsar architecture overview (https://pulsar.apache.org/docs/next/concepts
 
 ## 0. Overview
 
-```
- producer/consumer --> broker (stateless, owns a topic; managed ledger + cache)
-                          | write each entry to Qw bookies of the ledger's ensemble,
-                          | wait for Qa acks (ack quorum), single writer per ledger
-                          v
- +--------------------- bookie (storage node) --------------------------------+
- | journal: sequential WAL, group commit + fsync   (durability)               |
- | entry log: entries of many ledgers interleaved, written sequentially       |
- | ledger index (offsets) + in-memory cache; background flush, GC, compaction|
- | read path uses entry logs + index, NOT the journal (separate disks)        |
- +----------------------------------------------------------------------------+
- metadata (ledger lists, topic ownership): ZooKeeper / Oxia / RocksDB (standalone)
+```mermaid
+flowchart TD
+  PC["producer/consumer"] --> BR["broker (stateless, owns a topic, managed ledger + cache)"]
+  BR -->|"write each entry to Qw bookies of the ledger's ensemble, wait for Qa acks (ack quorum), single writer per ledger"| BK
+  subgraph BK["bookie (storage node)"]
+    J["journal: sequential WAL, group commit + fsync (durability)"]
+    EL["entry log: entries of many ledgers interleaved, written sequentially"]
+    LI["ledger index (offsets) + in-memory cache, background flush, GC, compaction"]
+    RP["read path uses entry logs + index, NOT the journal (separate disks)"]
+  end
+  MD["metadata (ledger lists, topic ownership): ZooKeeper / Oxia / RocksDB (standalone)"]
 ```
 
 ## 1. Architecture

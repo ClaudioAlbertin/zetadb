@@ -36,9 +36,11 @@ pub fn schema() -> Vec<(&'static str, Vec<IndexDef>)> {
     ]
 }
 
+/// Creates the schema; keyspace "b" keeps no change feed (R-CDC-5).
 pub fn setup(db: &Db, model: &mut Model) {
     for (name, idx) in schema() {
-        db.create_keyspace(name, &idx).unwrap();
+        db.create_keyspace_at(name, &idx, name != "b", None)
+            .unwrap();
         model.create_keyspace(name, &idx).unwrap();
     }
 }
@@ -294,6 +296,9 @@ pub fn state_diff(db: &Db, model: &Model) -> Option<String> {
             db.last_version(),
             model.last_version()
         ));
+    }
+    if let Err(e) = db.check_changes() {
+        return Some(e.to_string());
     }
     records_diff(|r| db.scan(r), model)
 }

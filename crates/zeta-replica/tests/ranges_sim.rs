@@ -1038,6 +1038,11 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
         for id in 1..=NODES {
             let x = sim.store(id).unwrap().replica(r).unwrap();
             let resolved = x.db().resolved_ts().unwrap();
+            // The change feed matches the records, cross-range parts
+            // and snapshots included (R-CDC-1).
+            if let Err(e) = x.db().check_changes() {
+                panic!("{ctx}: range {r} on node {id}: {e}");
+            }
             assert!(
                 resolved >= recent,
                 "{ctx}: range {r} on node {id} resolved only up to {} ms, at {} ms",
@@ -1085,6 +1090,18 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     }
     let mut installs = 0;
     for r in RANGES {
+        // Idle ranges keep committing entries that only move their commit
+        // timestamp (E-0130), so wait for a moment when every replica has
+        // applied the same entries before comparing them.
+        for _ in 0..1_000 {
+            let applied: Vec<_> = (1..=NODES)
+                .map(|id| sim.store(id).unwrap().replica(r).unwrap().applied())
+                .collect();
+            if applied.windows(2).all(|w| w[0] == w[1]) {
+                break;
+            }
+            sim.step();
+        }
         let mut first: Option<(Applied, Vec<Option<u64>>)> = None;
         for id in 1..=NODES {
             let x = sim.store(id).unwrap().replica(r).unwrap();

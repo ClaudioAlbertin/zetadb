@@ -103,25 +103,15 @@ New evidence since section 6, from [rust-consensus-crates.md](rust-consensus-cra
 
 ### 8.1 Scope: what the core must contain, and what Zeta already owns
 
-```
-                      Zeta already owns (stays outside any core)
- +-------------------------------------------------------------------------+
- | shared log writer + fsync batching | transport + store-level heartbeats  |
- | snapshot data (LSM checkpoints)    | ticks, timers, injected Rng, clock  |
- | apply to the engine                | lease rules (R-HA-2a, E-0036)       |
- | membership orchestration (stage 3) | persisted-write counting (E-0048)   |
- +------------------------------------+------------------------------------+
-                                      | events in, commands out
- +------------------------------------v------------------------------------+
- | Core a Zeta-owned implementation must supply                             |
- |  terms, votes, pre-vote, check-quorum, election timeouts from an Rng     |
- |  log matching, conflict backtracking, truncate/append rules              |
- |  per-follower progress (probe/replicate/snapshot), inflight by count AND |
- |   bytes, uncommitted-size limit, commit index from a quorum abstraction  |
- |  configuration change (joint consensus or one-at-a-time), learners       |
- |  leadership transfer; ReadIndex with per-leader sequence numbers         |
- |  the async-persistence contract (ack only what is durable)               |
- +--------------------------------------------------------------------------+
+```mermaid
+flowchart TD
+  subgraph ZETA["Zeta already owns (stays outside any core)"]
+    Z["shared log writer + fsync batching | transport + store-level heartbeats<br/>snapshot data (LSM checkpoints) | ticks, timers, injected Rng, clock<br/>apply to the engine | lease rules (R-HA-2a, E-0036)<br/>membership orchestration (stage 3) | persisted-write counting (E-0048)"]
+  end
+  subgraph CORE["Core a Zeta-owned implementation must supply"]
+    C["terms, votes, pre-vote, check-quorum, election timeouts from an Rng<br/>log matching, conflict backtracking, truncate/append rules<br/>per-follower progress (probe/replicate/snapshot), inflight by count AND bytes, uncommitted-size limit, commit index from a quorum abstraction<br/>configuration change (joint consensus or one-at-a-time), learners<br/>leadership transfer, ReadIndex with per-leader sequence numbers<br/>the async-persistence contract (ack only what is durable)"]
+  end
+  ZETA -->|"events in, commands out"| CORE
 ```
 
 - **Size.** The Verus port of raft-rs counts **6,563 lines of verified implementation** (non-blank, non-comment, excluding unverified functions), 1,318 lines of specification and 21,793 lines of proof ([ReFlex summary](https://github.com/reflex-prover/reflex/blob/main/docs/ghost-log/raftrs/verification-summary.md), counts of 2026-12-14). That fixes the earlier "3-6k lines" estimate (section 5) at the upper end for something with raft-rs's features, and noraft ("minimal, feature-complete", no pre-vote or check-quorum mentioned) at the lower. The *proof* is 3.3 times the code.

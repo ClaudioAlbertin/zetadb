@@ -22,24 +22,18 @@ Zeta for orientation: LSM without its own WAL, BTreeMap memtable, 4 KiB blocks w
 
 ## 0. Overview
 
-```
- batch (indexed, own skiplist)
-   |  commit pipeline: WAL write (mutex, one batch at a time) -> lock-free commit queue
-   v                    -> memtable apply (concurrent) -> publish visible seqno -> optional fsync
- WAL (1:1 with a memtable; optional failover to a second disk)
-   |
- memtable: fixed-size arena (4 MiB default, starts 256 KiB, doubles), off the Go heap
-   | oversized batch -> "flushable batch" (sorted once, read as a layer, flushed straight to L0)
-   v flush, split at keys into several files ("flush splitting")
- L0 organised as SUBLEVELS: each sublevel = non-overlapping files, newer sublevels shadow older
-   |   read amp = max files stacked on any key interval  (<= number of sublevels)
-   |   base compaction: tall thin slices of L0 -> Lbase (concurrent when intervals disjoint)
-   |   intra-L0 compaction: when base is blocked, squash a column of sublevels
-   v
- Lbase (default 64 MiB, dynamic) ... L6   point + range-del + range-key spans per file
-   |  sstable = columnar blocks (v2), 4 KiB blocks, bloom per level (progressive bits/key)
-   |  big/cold values -> blob files (value separation), handles in the sstable
- paced flush and compaction (debt-based), no artificial write delays, hard stop only at 12 sublevels
+```mermaid
+flowchart TD
+  B["batch (indexed, own skiplist)"] -->|"commit pipeline: WAL write (mutex, one batch at a time), lock-free commit queue, memtable apply (concurrent), publish visible seqno, optional fsync"| WAL["WAL (1:1 with a memtable, optional failover to a second disk)"]
+  WAL --> MT["memtable: fixed-size arena (4 MiB default, starts 256 KiB, doubles), off the Go heap"]
+  MT -->|"oversized batch: flushable batch (sorted once, read as a layer, flushed straight to L0)"| L0
+  MT -->|"flush, split at keys into several files (flush splitting)"| L0
+  L0["L0 organised as SUBLEVELS: each sublevel = non-overlapping files, newer sublevels shadow older. read amp = max files stacked on any key interval (<= number of sublevels)"]
+  L0 -->|"base compaction: tall thin slices of L0 to Lbase (concurrent when intervals disjoint)"| LB["Lbase (default 64 MiB, dynamic) ... L6: point + range-del + range-key spans per file"]
+  L0 -->|"intra-L0 compaction: when base is blocked, squash a column of sublevels"| L0
+  LB --> SST["sstable = columnar blocks (v2), 4 KiB blocks, bloom per level (progressive bits/key)"]
+  LB --> BLOB["big/cold values to blob files (value separation), handles in the sstable"]
+  PF["paced flush and compaction (debt-based), no artificial write delays, hard stop only at 12 sublevels"]
 ```
 
 ## 1. Why Cockroach replaced RocksDB
