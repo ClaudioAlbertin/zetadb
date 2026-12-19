@@ -529,15 +529,16 @@ impl Run {
             .saturating_sub(1)
     }
 
-    /// `f` of the run's newest version of `key` at or below `ts`, read in
-    /// place (`None` for a tombstone); `None` if the run has no such
-    /// version. `h` is `hash(key)`, computed once for all runs.
+    /// `f` of the run's newest version of `key` at or below `ts`, and of
+    /// its timestamp, read in place (`None` for a tombstone); `None` if the
+    /// run has no such version. `h` is `hash(key)`, computed once for all
+    /// runs.
     pub fn get_with<R>(
         &self,
         key: &[u8],
         h: u64,
         ts: u64,
-        f: &mut impl FnMut(Option<&[u8]>) -> R,
+        f: &mut impl FnMut(u64, Option<&[u8]>) -> R,
     ) -> Result<Option<R>> {
         if !self.bloom.may_contain(h) || self.index.is_empty() {
             return Ok(None);
@@ -565,10 +566,11 @@ impl Run {
             }
             i += 1;
         }
+        let t = block.ts(i);
         Ok(Some(match block.raw(i) {
-            Raw::Put(v) => f(Some(v)),
-            Raw::Delete => f(None),
-            Raw::Blob(p) => f(Some(self.blob_value(p, None)?.data())),
+            Raw::Put(v) => f(t, Some(v)),
+            Raw::Delete => f(t, None),
+            Raw::Blob(p) => f(t, Some(self.blob_value(p, None)?.data())),
         }))
     }
 }

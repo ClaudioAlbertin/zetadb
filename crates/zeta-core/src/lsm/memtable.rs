@@ -272,25 +272,26 @@ impl Memtable {
     }
 
     /// `f` of the newest version of `key` visible at `seq` with a
-    /// timestamp at or below `ts`, read in place under the lock (`None` for
-    /// a tombstone); `None` if this memtable has no such version.
+    /// timestamp at or below `ts`, and of its timestamp, read in place
+    /// under the lock (`None` for a tombstone); `None` if this memtable has
+    /// no such version.
     pub fn get_with<R>(
         &self,
         key: &[u8],
         seq: u64,
         ts: u64,
-        f: &mut impl FnMut(Option<&[u8]>) -> R,
+        f: &mut impl FnMut(u64, Option<&[u8]>) -> R,
     ) -> Option<R> {
         let inner = self.read();
         let probe = Probe::new(key);
-        let (_, _, v) = inner
+        let (_, t, v) = inner
             .map
             .get(&probe as &dyn View)?
             .as_slice()
             .iter()
             .rev()
             .find(|(s, t, _)| *s <= seq && *t <= ts)?;
-        Some(f(v.as_deref()))
+        Some(f(*t, v.as_deref()))
     }
 
     /// Up to `max` entries visible at `seq` and `ts` within the bounds, in
@@ -428,7 +429,7 @@ mod tests {
             assert_eq!(got, want, "seed {seed}: iteration order");
             for k in keys(seed + 1000, 300).iter().chain(&ks) {
                 let present = want.binary_search(k).is_ok();
-                let found = m.get_with(k, 1, u64::MAX, &mut |v| v.map(<[u8]>::to_vec));
+                let found = m.get_with(k, 1, u64::MAX, &mut |_, v| v.map(<[u8]>::to_vec));
                 assert_eq!(found, present.then(|| Some(k.clone())), "seed {seed}: get");
             }
             // Ranges between pairs of keys, both ways.

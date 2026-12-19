@@ -4375,3 +4375,48 @@ This is a new configuration knob (R-K8S-4), justified by the owner's
 request; it is optional and the default needs no action. Nodes given
 different defaults only differ in which default a request gets, which
 depends on the node that receives it.
+
+## E-0133 · 2026-12-19 · Discovery · The change feed index finds old entries from the engine's version timestamps
+
+Building step 1 of CDC (E-0131): each write of a record in a keyspace
+with a feed removes the record's entry at its previous commit timestamp
+and adds one at the commit's. The previous timestamp is the commit
+timestamp of the record's current version, which the engine already
+keeps per version and keeps for the newest version through compaction
+and snapshots (E-0125). Point reads now report it (`get_ts_with`), and a
+write reads it in the same lookup that fetches the record, so a live
+record's entry costs no extra read: one removal and one insertion of a
+small key. A key with no live version is looked up in its delete marker
+instead. Within one commit, a record this commit already wrote is at the
+commit's own timestamp, or at the one `write_ts` gave it.
+
+A cross-range part is indexed at its resolve, not its prepare: the
+prepare does not know the transaction's timestamp, and its intent keeps
+only user keys anyway. The entries are written with the part's records
+under `write_ts`, at the transaction's timestamp. Written at the
+resolve entry's own, later timestamp instead, a read at a resolved
+timestamp between the two would see the records without their entries,
+and a feed round would miss them for good.
+
+`Db::check_changes` checks that each live record has exactly one entry,
+live, at its version's timestamp, each delete marker exactly one, and a
+keyspace without a feed none; and that every entry and marker is
+committed at the timestamp it names, so that a read at any timestamp
+sees an entry together with its record. The shared state comparison of the core
+tests and both replica simulations call it. Mutations caught: no
+removal of the old entry, a marker left after a rewrite, an unindexed
+counter change, a resolve not indexed or indexed at the wrong
+timestamp, the keyspace flag ignored. Mapping a write's own earlier
+write to timestamp 0 instead of the commit's survives, and is
+equivalent: the entry it would remove is the one it overwrites.
+
+The review found a bug older than the index: rolling back a savepoint
+restored the values written since, but not the timestamps `write_ts`
+had given the keys before it. A batch that resolves a cross-range part
+and then rolls back a later write of the same record (a transaction
+whose condition fails, or a write that meets a lock) committed the part
+at the batch's timestamp instead of the transaction's, against R-TXN-10;
+with the index, the record's entry was then left behind for good. The
+undo log now keeps each key's previous timestamp too. Regression test:
+`a_rollback_keeps_a_write_at_its_own_timestamp`, which fails without the
+fix.

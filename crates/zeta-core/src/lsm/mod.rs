@@ -1665,6 +1665,17 @@ impl ReadView {
     /// `f` of `key`'s value, read in place without copying it (`None` if
     /// there is none).
     pub fn get_with<R>(&self, key: &[u8], mut f: impl FnMut(Option<&[u8]>) -> R) -> Result<R> {
+        self.get_ts_with(key, |v| f(v.map(|(_, v)| v)))
+    }
+
+    /// `f` of `key`'s value and the commit timestamp of that version, read
+    /// in place (`None` if there is none).
+    pub fn get_ts_with<R>(
+        &self,
+        key: &[u8],
+        mut g: impl FnMut(Option<(u64, &[u8])>) -> R,
+    ) -> Result<R> {
+        let mut f = |t: u64, v: Option<&[u8]>| g(v.map(|v| (t, v)));
         let v = &self.version;
         // A key's versions are newer in each source than in the next, so
         // the first source with one at or below `ts` has the newest.
@@ -1691,7 +1702,7 @@ impl ReadView {
                 return Ok(r);
             }
         }
-        Ok(f(None))
+        Ok(g(None))
     }
 
     /// Visit entries within the bounds in order (or reverse order) until
@@ -1774,7 +1785,8 @@ pub struct WriteView {
     /// While a savepoint is open (`undoing`): each write's key with what
     /// `writes` held for it before (`None`: nothing), newest last. Kept
     /// between savepoints, so a batch of transactions allocates it once.
-    undo: Vec<(Bytes, Option<Option<Bytes>>)>,
+    /// The third field is the timestamp `ts_of` held for the key before.
+    undo: Vec<(Bytes, Option<Option<Bytes>>, Option<u64>)>,
     undoing: bool,
     /// While on: every key read, for the locks of a cross-range
     /// transaction (R-TXN-6). Off on the common path.
@@ -1796,12 +1808,25 @@ impl WriteView {
 
     /// `f` of `key`'s value, this write's own included, read in place.
     pub fn get_with<R>(&self, key: &[u8], mut f: impl FnMut(Option<&[u8]>) -> R) -> Result<R> {
+        self.get_ts_with(key, |v| f(v.map(|(_, v)| v)))
+    }
+
+    /// `f` of `key`'s value and the commit timestamp of that version, this
+    /// write's own included: for a value this write wrote, the timestamp
+    /// [`WriteView::write_ts`] gave it, or `None` for the commit's own.
+    pub fn get_ts_with<R>(
+        &self,
+        key: &[u8],
+        mut f: impl FnMut(Option<(Option<u64>, &[u8])>) -> R,
+    ) -> Result<R> {
         if let Some(reads) = &self.reads {
             reads.borrow_mut().push(key.to_vec());
         }
         match self.writes.get(key) {
-            Some(s) => Ok(f(s.as_deref())),
-            None => self.base.get_with(key, f),
+            Some(s) => Ok(f(s.as_deref().map(|v| (self.ts_of.get(key).copied(), v)))),
+            None => self
+                .base
+                .get_ts_with(key, |v| f(v.map(|(t, v)| (Some(t), v)))),
         }
     }
 
@@ -1813,18 +1838,16 @@ impl WriteView {
     }
 
     fn put(&mut self, k: Bytes, v: Option<Bytes>) {
-        match self.write_ts {
-            Some(t) => {
-                self.ts_of.insert(k.clone(), t);
-            }
-            None if !self.ts_of.is_empty() => {
-                self.ts_of.remove(&k);
-            }
-            None => {}
-        }
+        let ts_before = match self.write_ts {
+            Some(t) => self.ts_of.insert(k.clone(), t),
+            None if !self.ts_of.is_empty() => self.ts_of.remove(&k),
+            None => None,
+        };
         if self.undoing {
+            // A rollback restores the key's timestamp too: a part written
+            // at its transaction's timestamp stays there (R-TXN-10).
             let before = self.writes.insert(k.clone(), v);
-            self.undo.push((k, before));
+            self.undo.push((k, before, ts_before));
         } else {
             self.writes.insert(k, v);
         }
@@ -1854,7 +1877,15 @@ impl WriteView {
     pub fn rollback(&mut self, _: Savepoint) {
         assert!(self.undoing, "a savepoint is open");
         self.undoing = false;
-        while let Some((k, before)) = self.undo.pop() {
+        while let Some((k, before, ts_before)) = self.undo.pop() {
+            match ts_before {
+                Some(t) => {
+                    self.ts_of.insert(k.clone(), t);
+                }
+                None => {
+                    self.ts_of.remove(&k);
+                }
+            }
             match before {
                 Some(v) => {
                     self.writes.insert(k, v);
@@ -1903,7 +1934,7 @@ impl WriteView {
     /// (`None`: removed), in key order.
     pub fn written(&self) -> Vec<(Bytes, Option<Bytes>)> {
         assert!(self.undoing, "a savepoint is open");
-        let keys: std::collections::BTreeSet<&Bytes> = self.undo.iter().map(|(k, _)| k).collect();
+        let keys: std::collections::BTreeSet<&Bytes> = self.undo.iter().map(|(k, ..)| k).collect();
         keys.into_iter()
             .map(|k| (k.clone(), self.writes.get(k).cloned().flatten()))
             .collect()

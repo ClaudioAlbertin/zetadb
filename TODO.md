@@ -19,11 +19,8 @@ How to use it:
 
 - T-064 · 2026-12-19 · Build CDC as a state feed (E-0131,
   proposals/cdc.md), in steps:
-  1. the changes index and delete markers, maintained by every write
-     path (writes, transactions, cross-range resolves) of a keyspace
-     whose definition has a feed (E-0132), with model and
-     simulation checks that each record has exactly one entry, at its
-     commit timestamp;
+  1. ~~the changes index and delete markers, maintained by every write
+     path~~ done (E-0133);
   2. `subscribe` in the core: a round from a cursor up to the resolved
      timestamp, paged at one timestamp, ending in a watermark;
   3. the wire protocol and the server: streaming, served by followers
@@ -31,6 +28,11 @@ How to use it:
      merge of ranges by lowest watermark;
   4. retention of delete markers and `CursorExpired`;
   5. the R-VER-7 conformance test in the simulator.
+  Noticed while building step 1: a record created and deleted in one
+  commit leaves a delete marker, so a feed later reports a delete of a
+  record nobody saw; a resolve looks up each record's keyspace with a
+  linear scan of the catalog; and no test yet checks that a keyspace
+  created without saying gets the cluster's default through the server.
   A bootstrap of a large keyspace reads at one timestamp for longer
   than the 30 s of history kept, so it depends on T-062.
   Once step 1 is in, the owner approved **one** benchmark run, despite

@@ -92,6 +92,8 @@ ranges by keyspace id (below):
 | Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock` |
 | Session (R-API-6) | `sys · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
 | Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
+| Change feed entry (R-CDC-1) | `sys · 8u16 · ks(u32) · commit_ts(u64 BE) · enc(pk)` | kind: live (0) or deleted (1) |
+| Delete marker | `sys · 9u16 · ks(u32) · enc(pk)` | commit_ts (u64 BE) |
 
 Each range owns a block of 65,536 keyspace ids (E-0081): range `r` owns
 `[r << 16, (r + 1) << 16)`. The first id of the block, `sys = r << 16`,
@@ -108,6 +110,17 @@ and sorts a tuple before its extensions. Tuple bounds map to byte bounds in
 
 Each record stores its own key set, so deletes and key-set replacements can
 remove stale index entries without the client listing them (R-DATA-3).
+
+In a keyspace that keeps a change feed (E-0131, E-0132), every write of a
+record moves its one change feed entry to the commit's timestamp, in the
+same engine commit, as a secondary index entry moves (`db::note_change`).
+The entry it removes is found from the commit timestamp of the record's
+current version, which the engine's point read reports
+(`get_ts_with`), or from the key's delete marker; so the index costs no
+extra read for a live record. A cross-range part indexes its records at
+its resolve, at the transaction's timestamp, not at its prepare.
+`Db::check_changes` verifies the whole index against the records; every
+state comparison in the tests and both replica simulations run it.
 
 ### 3.3 Write path
 

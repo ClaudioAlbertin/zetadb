@@ -1797,6 +1797,13 @@ fn run(seed: u64, ms: u64) -> Stats {
         .collect();
     let upto = sim.max_applied;
     let (model, results, history, txn_results) = replay(&sim.log, upto);
+    // Each replica's change feed matches its records, snapshots and
+    // restarts included (R-CDC-1).
+    for (i, n) in sim.nodes.iter().enumerate() {
+        if let Err(e) = n.replica.as_ref().unwrap().db().check_changes() {
+            panic!("{ctx}: node {}: {e}", i + 1);
+        }
+    }
     // NotLeader promises the attempt was not executed (R-API-5): its entry,
     // if it was appended at all, is not in the agreed log.
     for t in &sim.rejected {
