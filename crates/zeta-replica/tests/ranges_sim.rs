@@ -258,6 +258,13 @@ struct Client {
     /// key.
     waiting: Option<(Token, u64, u64, usize, u64)>,
     next_at: u64,
+    /// The latest timestamp any of its writes committed at or its
+    /// session reads were served at (R-CONS-6).
+    session: u64,
+    /// Per key: when its last acknowledged put was called, and when the
+    /// write its last session read saw was called.
+    wrote: BTreeMap<u64, u64>,
+    saw: BTreeMap<u64, u64>,
 }
 
 /// Where a consumer resumes: each feed's position, and what it held.
@@ -367,6 +374,9 @@ struct Sim {
     lock_waits: BTreeMap<u128, u32>,
     stats: BTreeMap<&'static str, u64>,
     consumer: Option<Consumer>,
+    /// Session reads served by some replica: range, key, snapshot
+    /// timestamp and value. Every replica must agree on each (R-CONS-4).
+    snapshots: Vec<(u32, u64, u64, Option<u64>)>,
 }
 
 impl Sim {
@@ -408,6 +418,9 @@ impl Sim {
                 guess: rng.range(1, NODES + 1),
                 waiting: None,
                 next_at: 0,
+                session: 0,
+                wrote: BTreeMap::new(),
+                saw: BTreeMap::new(),
             })
             .collect();
         Sim {
@@ -434,6 +447,7 @@ impl Sim {
             recoveries: Vec::new(),
             lock_waits: BTreeMap::new(),
             consumer: None,
+            snapshots: Vec::new(),
             stats: BTreeMap::new(),
         }
     }
@@ -539,6 +553,19 @@ impl Sim {
         c.next_at = now + 1;
         let (r, k, i) = self.places[h];
         let op = &mut self.history.get_mut(&(r, k)).unwrap()[i];
+        if res.is_ok() && !matches!(op.input, RegOp::Get) {
+            // The replica that answered has applied the write: its
+            // applied timestamp is at or above the write's commit.
+            let applied = self.nodes[(node - 1) as usize]
+                .store
+                .as_ref()
+                .and_then(|s| s.replica(r))
+                .map_or(0, |x| x.db().applied_ts().unwrap());
+            c.session = c.session.max(applied);
+            if matches!(op.input, RegOp::Put(_)) {
+                c.wrote.insert(k, op.call);
+            }
+        }
         match res {
             Ok(v) => {
                 op.ret = Some(now);
@@ -765,9 +792,90 @@ impl Sim {
             self.process(id);
         }
         self.start_requests();
+        self.session_read();
         self.start_transfer();
         self.send_steps();
         self.feed_step();
+    }
+
+    /// A client reads a key in `session` mode from a replica picked at
+    /// random, as a follower read (R-CONS-3..6): at the replica's resolved
+    /// timestamp, if that is at or above the client's session timestamp;
+    /// else the read would go to the leader, and is left out here. It must
+    /// see the client's own writes and never go back from what its
+    /// earlier reads saw.
+    fn session_read(&mut self) {
+        if !self.clients_on || !self.rng.chance(1, 3) {
+            return;
+        }
+        let c = self.rng.below(self.clients.len());
+        let key = self.rng.below(KEYS as usize) as u64;
+        let id = self.rng.range(1, NODES + 1);
+        let (range, session) = (self.clients[c].range, self.clients[c].session);
+        // Served here: the snapshot timestamp and value; `None` if the
+        // read would go to the leader.
+        let served = {
+            let Some(x) = self.nodes[(id - 1) as usize]
+                .store
+                .as_ref()
+                .and_then(|s| s.replica(range))
+            else {
+                return;
+            };
+            let Ok(resolved) = x.db().resolved_ts() else {
+                return;
+            };
+            // Behind the session, a pending cross-range part, an expired
+            // snapshot, or a replica that has not yet installed the
+            // keyspace: the leader's.
+            match x.db().at(resolved) {
+                Ok(at) if resolved >= session => match at.get(KS, &tuple![key]) {
+                    Ok(r) => Some((
+                        resolved,
+                        r.map(|r| u64::from_be_bytes(r.value[..8].try_into().unwrap())),
+                    )),
+                    Err(Error::KeyspaceNotFound(_)) => None,
+                    Err(e) => panic!("seed {}: {e}", self.seed),
+                },
+                _ => None,
+            }
+        };
+        let Some((resolved, v)) = served else {
+            self.stat("session_reads_to_leader");
+            return;
+        };
+        self.stat("session_reads");
+        let ctx = format!("seed {}: client {c} range {range} key {key}", self.seed);
+        let cl = &mut self.clients[c];
+        cl.session = resolved;
+        if self.snapshots.len() < 5_000 {
+            self.snapshots.push((range, key, resolved, v));
+        }
+        // The put whose value it saw: its call and return.
+        let Some(v) = v else { return };
+        let put = self.history[&(range, key)]
+            .iter()
+            .find(|o| matches!(o.input, RegOp::Put(w) if w == v))
+            .unwrap_or_else(|| panic!("{ctx}: read {v}, which nobody wrote"));
+        let (call, ret) = (put.call, put.ret);
+        // Read-your-writes: not a value whose write had returned before
+        // the client's own last write began.
+        if let Some(&mine) = cl.wrote.get(&key) {
+            assert!(
+                ret.is_none_or(|t| t >= mine),
+                "{ctx}: read {v}, older than its own write"
+            );
+        }
+        // Monotonic: not a value whose write had returned before the write
+        // it saw last began.
+        if let Some(&last) = cl.saw.get(&key) {
+            assert!(
+                ret.is_none_or(|t| t >= last),
+                "{ctx}: read {v}, older than what it read before"
+            );
+        }
+        let e = cl.saw.entry(key).or_insert(call);
+        *e = (*e).max(call);
     }
 
     /// The consumer reads one page of one feed, from a node picked at
@@ -1432,6 +1540,22 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
             });
         }
     }
+    // Every session read's snapshot, read again on every replica, as far
+    // as the history still holds it (R-CONS-4).
+    let mut rechecked = 0;
+    for (r, k, ts, v) in std::mem::take(&mut sim.snapshots) {
+        for id in 1..=NODES {
+            let x = sim.store(id).unwrap().replica(r).unwrap();
+            let Ok(at) = x.db().at(ts) else { continue };
+            let got = at
+                .get(KS, &tuple![k])
+                .unwrap_or_else(|e| panic!("{ctx}: range {r} at {ts} on node {id}: {e}"))
+                .map(|r| u64::from_be_bytes(r.value[..8].try_into().unwrap()));
+            assert_eq!(got, v, "{ctx}: range {r} key {k} at {ts} on node {id}");
+            rechecked += 1;
+        }
+    }
+    sim.stats.insert("session_snapshots_rechecked", rechecked);
     let mut ops = 0;
     for ((r, k), h) in &sim.history {
         let kept: Vec<RegHistOp> = h
