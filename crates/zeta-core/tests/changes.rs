@@ -109,6 +109,8 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
         let mut consumers: Vec<Consumer> = Vec::new();
         let mut ms = 1_000_000u64;
         let mut at = db.applied_index();
+        let mut expiries_possible = false;
+        let mut expiries = 0;
         for step in 0..300 {
             // Start a consumer now and then.
             if consumers.len() < 4 && rng.chance(1, 30) {
@@ -160,6 +162,12 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
             if rng.chance(1, 40) {
                 ms += 31_000;
             }
+            // Rarely, a pause past the retention of deletions: a consumer
+            // that needs a purged one starts again (R-CDC-5).
+            if rng.chance(1, 100) {
+                ms += 25 * 60 * 60 * 1000;
+                expiries_possible = true;
+            }
             at += 1;
             db.stamp_next(hlc::from_millis(ms));
             if rng.chance(1, 4) {
@@ -184,16 +192,25 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                     let upto = rng
                         .chance(1, 3)
                         .then(|| rng.range(c.floor, db.resolved_ts().unwrap() + 1));
-                    let page = db
-                        .changes(&ChangesRequest {
-                            keyspace: "a".into(),
-                            start: c.start.clone(),
-                            end: c.end.clone(),
-                            from: c.from.clone(),
-                            limit: rng.range(1, 6) as u32,
-                            upto,
-                        })
-                        .unwrap();
+                    let page = match db.changes(&ChangesRequest {
+                        keyspace: "a".into(),
+                        start: c.start.clone(),
+                        end: c.end.clone(),
+                        from: c.from.clone(),
+                        limit: rng.range(1, 6) as u32,
+                        upto,
+                    }) {
+                        Err(Error::CursorExpired) => {
+                            assert!(expiries_possible, "{ctx}: expired within the retention");
+                            expiries += 1;
+                            c.state.clear();
+                            c.last.clear();
+                            c.from = ChangesFrom::Beginning;
+                            c.floor = 0;
+                            break;
+                        }
+                        r => r.unwrap(),
+                    };
                     // Now and then the consumer stops after one change,
                     // and resumes from its cursor (R-CDC-4).
                     let stop = (!page.changes.is_empty() && rng.chance(1, 5))
@@ -252,6 +269,7 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                 }
             }
         }
+        eprintln!("{ctx}: {expiries} cursors expired");
         for c in &consumers {
             assert!(
                 c.watermarks > 0 || c.floor > 0,
@@ -634,4 +652,116 @@ fn a_round_outlives_the_history_window() {
             apply(120_000, 20, true);
         }
     }
+}
+
+/// Delete markers older than the retention are purged, a bounded number
+/// a second; a cursor or start that needs one gets `CursorExpired`, and
+/// deletions within the retention stay.
+// spec: R-CDC-5, R-LAT-3
+#[test]
+fn old_deletions_are_purged_and_old_cursors_expire() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+    setup(&db, &mut Model::new());
+    let pk = |i: i64| Tuple(vec![Component::I64(i)]);
+    let put = |i: i64| WriteOp::Put {
+        keyspace: "a".into(),
+        pk: pk(i),
+        value: b"v".to_vec(),
+        keys: None,
+        cond: None,
+    };
+    let del = |i: i64| WriteOp::Delete {
+        keyspace: "a".into(),
+        pk: pk(i),
+        cond: None,
+    };
+    let feed = |from, limit| {
+        db.changes(&ChangesRequest {
+            keyspace: "a".into(),
+            start: Bound::Unbounded,
+            end: Bound::Unbounded,
+            from,
+            limit,
+            upto: None,
+        })
+    };
+    let mut at = db.applied_index();
+    let mut commit = |ops: Vec<WriteOp>, ms: u64| {
+        at += 1;
+        db.stamp_next(hlc::from_millis(ms));
+        for r in db.write_batch_at(&ops, Some(at)).unwrap() {
+            r.unwrap();
+        }
+        db.commit_ts()
+    };
+    const N: i64 = 3000;
+    for c in 0..6 {
+        commit(
+            (c * 500..(c + 1) * 500).map(put).collect(),
+            1_000 + c as u64,
+        );
+    }
+    let before = db.commit_ts();
+    // A bootstrap under way, its first page read before the deletions.
+    let bootstrap = feed(ChangesFrom::Beginning, 1).unwrap().cursor;
+    let dels: Vec<u64> = (0..6)
+        .map(|c| {
+            commit(
+                (c * 500..(c + 1) * 500).map(del).collect(),
+                2_000 + c as u64,
+            )
+        })
+        .collect();
+    let markers = db.delete_markers("a").unwrap();
+    assert_eq!(markers, N as u64);
+    // Within the retention, nothing is purged.
+    let mut ms = 2_000 + DAY - 10_000;
+    commit(vec![put(N)], ms);
+    assert_eq!(db.delete_markers("a").unwrap(), markers);
+    assert!(feed(ChangesFrom::Timestamp(before), 10).is_ok());
+    // A day on, the first commit of a second purges at most 1024.
+    ms += 20_000;
+    commit(vec![put(N)], ms);
+    let left = db.delete_markers("a").unwrap();
+    assert!(left < markers && left >= markers - 1024, "{left}");
+    let r = feed(ChangesFrom::Timestamp(before), 10);
+    assert!(matches!(r, Err(Error::CursorExpired)), "{r:?}");
+    // The purge stopped within the third commit's deletions: a start
+    // just below it needs some it took, a start at it none.
+    assert_eq!(left, markers - 1024);
+    let r = feed(ChangesFrom::Timestamp(dels[2] - 1), 10);
+    assert!(matches!(r, Err(Error::CursorExpired)), "{r:?}");
+    assert!(feed(ChangesFrom::Timestamp(dels[2]), 10).is_ok());
+    // Another commit in the same second purges nothing.
+    commit(vec![put(N)], ms + 1);
+    assert_eq!(db.delete_markers("a").unwrap(), left);
+    // A deletion now is kept, and a purged key can come back.
+    let kept_from = db.commit_ts();
+    let kept = commit(vec![del(N), put(5)], ms + 2);
+    for _ in 0..4 {
+        ms += 1_000;
+        commit(vec![put(N + 1)], ms);
+    }
+    assert_eq!(db.delete_markers("a").unwrap(), 1, "only the recent one");
+    db.check_changes().unwrap();
+    let page = feed(ChangesFrom::Timestamp(kept_from), 100).unwrap();
+    let got: Vec<_> = page
+        .changes
+        .iter()
+        .filter(|c| c.ts == kept)
+        .map(|c| (c.pk.clone(), c.record.is_some()))
+        .collect();
+    assert_eq!(got, vec![(pk(5), true), (pk(N), false)]);
+    // A round under way goes on at the oldest history kept, which still
+    // held the markers while it was within the history window; past it,
+    // the round has expired too.
+    commit(vec![put(N + 1)], ms + 40_000);
+    let r = feed(ChangesFrom::Cursor(bootstrap), 10);
+    assert!(matches!(r, Err(Error::CursorExpired)), "{r:?}");
+    // From the beginning, the live records alone.
+    let page = feed(ChangesFrom::Beginning, 100).unwrap();
+    assert_eq!(page.watermark, Some(db.resolved_ts().unwrap()));
+    let live: Vec<_> = page.changes.iter().map(|c| c.pk.clone()).collect();
+    assert_eq!(live, vec![pk(5), pk(N + 1)]);
 }

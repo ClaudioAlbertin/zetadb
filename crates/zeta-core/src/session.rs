@@ -275,6 +275,7 @@ fn error(c: &mut Vec<Component>, e: &Error) {
         }
         Error::Conflict => c.push(Component::U64(18)),
         Error::SnapshotExpired => c.push(Component::U64(19)),
+        Error::CursorExpired => c.push(Component::U64(21)),
         Error::NotResolved { resolved } => {
             c.push(Component::U64(20));
             c.push(Component::U64(*resolved));
@@ -380,6 +381,7 @@ impl Reader {
             },
             18 => Error::Conflict,
             19 => Error::SnapshotExpired,
+            21 => Error::CursorExpired,
             20 => Error::NotResolved {
                 resolved: self.u64()?,
             },

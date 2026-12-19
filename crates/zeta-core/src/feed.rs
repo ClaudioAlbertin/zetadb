@@ -191,6 +191,13 @@ impl Db {
             (0, 0) => upto,
             _ => pos.quiet,
         };
+        // The round needs every delete marker above `from`, or above
+        // `quiet` in a bootstrap; those up to the purge's `E` may be gone
+        // (R-CDC-5).
+        let needs = if pos.from != 0 { pos.from } else { quiet };
+        if needs < purged_in(&at.view, ks.id)?.0 {
+            return Err(Error::CursorExpired);
+        }
         let prefix = layout::change_prefix(ks.id);
         let bound = |ts: u64| {
             let mut k = prefix.clone();
@@ -291,6 +298,122 @@ impl Db {
 }
 
 /// The first key after every key that starts with `p`.
+/// How long delete markers are kept (R-CDC-5).
+pub const CDC_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+/// Feed entries a range visits in one purge, which runs about once a
+/// second (R-LAT-3).
+const PURGE_VISITS: usize = 1024;
+
+/// Keyspace `ks`'s purge state in `view`: every delete marker above `E`
+/// is kept, and the purge goes on after the entry at `E` with this key.
+fn purged_in(view: &crate::lsm::ReadView, ks: u32) -> Result<(u64, Option<Vec<u8>>)> {
+    match view.get(&layout::purged_key(ks))? {
+        None => Ok((0, None)),
+        Some(v) if v.len() >= 8 => {
+            let e = u64::from_be_bytes(v[..8].try_into().expect("8 bytes"));
+            Ok((e, (v.len() > 8).then(|| v[8..].to_vec())))
+        }
+        Some(_) => Err(Error::Corruption("bad marker purge state".into())),
+    }
+}
+
+/// Whether a commit at `ts`, after one at `prev`, purges delete markers:
+/// the first in each second. Replicas commit the same entries at the
+/// same timestamps, so they purge alike.
+pub(crate) fn purge_due(prev: u64, ts: u64) -> bool {
+    crate::hlc::millis(prev) / 1000 != crate::hlc::millis(ts) / 1000
+}
+
+/// Remove, within this commit, delete markers at or below `cutoff` from
+/// the feeds of range `sys`'s keyspaces, visiting at most
+/// [`PURGE_VISITS`] feed entries (R-CDC-5). Each keyspace goes on from
+/// where its last purge stopped, so live records' entries are passed
+/// once.
+pub(crate) fn purge_markers(
+    w: &mut crate::lsm::WriteView,
+    sys: u32,
+    cat: &crate::catalog::Catalog,
+    cutoff: u64,
+) -> Result<()> {
+    if cutoff == 0 {
+        return Ok(());
+    }
+    let range = layout::range_of(sys);
+    let mut ids: Vec<u32> = cat
+        .by_name
+        .values()
+        .filter(|d| d.changes && layout::range_of(d.id) == range)
+        .map(|d| d.id)
+        .collect();
+    ids.sort_unstable();
+    let mut budget = PURGE_VISITS;
+    // Start at a different keyspace each second, so that one with a
+    // backlog does not hold the others back.
+    let first = if ids.is_empty() {
+        0
+    } else {
+        (crate::hlc::millis(cutoff) / 1000) as usize % ids.len()
+    };
+    for i in 0..ids.len() {
+        if budget == 0 {
+            break;
+        }
+        let ks = ids[(first + i) % ids.len()];
+        let (e, resume) = purged_in(w.base(), ks)?;
+        if e >= cutoff {
+            continue;
+        }
+        let prefix = layout::change_prefix(ks);
+        let lo_key = match &resume {
+            Some(pk) => layout::change_key(ks, e, pk),
+            // Invariant: e < cutoff, so e + 1 does not overflow.
+            None => layout::change_key(ks, e + 1, &[]),
+        };
+        let lo = match resume {
+            Some(_) => Bound::Excluded(lo_key.as_slice()),
+            None => Bound::Included(lo_key.as_slice()),
+        };
+        // Invariant: cutoff is a resolved timestamp, below u64::MAX.
+        let hi_key = layout::change_key(ks, cutoff + 1, &[]);
+        let mut seen: Vec<(u64, Vec<u8>, bool)> = Vec::new();
+        w.base()
+            .scan(lo, Bound::Excluded(hi_key.as_slice()), false, |k, v| {
+                if seen.len() == budget {
+                    return Ok(false);
+                }
+                let (ts, pk) = k[prefix.len()..].split_at(8);
+                let ts = u64::from_be_bytes(ts.try_into().expect("8 bytes"));
+                seen.push((ts, pk.to_vec(), v == [layout::CHANGE_DELETED]));
+                Ok(true)
+            })?;
+        // Nothing to visit: leave `E` where it is, sound and unwritten,
+        // so an idle range adds no write a second per keyspace.
+        if seen.is_empty() {
+            continue;
+        }
+        let done = seen.len() < budget;
+        budget -= seen.len();
+        for (ts, pk, deleted) in &seen {
+            if !*deleted {
+                continue;
+            }
+            w.remove(&layout::change_key(ks, *ts, pk))?;
+            // A write in this commit may have re-created the record and
+            // taken its marker already.
+            let dk = layout::deleted_key(ks, pk);
+            if w.get_untracked(&dk)?.as_deref() == Some(&ts.to_be_bytes()[..]) {
+                w.remove(&dk)?;
+            }
+        }
+        let state = match (done, seen.last()) {
+            (true, _) | (false, None) => cutoff.to_be_bytes().to_vec(),
+            (false, Some((ts, pk, _))) => [&ts.to_be_bytes()[..], pk].concat(),
+        };
+        w.insert(&layout::purged_key(ks), &state)?;
+    }
+    Ok(())
+}
+
 fn prefix_end(p: &[u8]) -> Vec<u8> {
     match layout::prefix_range(p).1 {
         Bound::Excluded(e) => e,

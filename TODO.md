@@ -31,9 +31,15 @@ How to use it:
      cursors do not record the key bounds; and no test covers a
      subscription from `now` or a timestamp, one whose round outlives the
      history, or a follower forwarding a page;
-  4. retention of delete markers and `CursorExpired`, including for a
-     cursor in the middle of a round, whose deletions after the round's
-     first timestamp must still be there;
+  4. ~~retention of delete markers and `CursorExpired`~~ done (E-0141);
+     left: R-CDC-5's disk budget, and `cdc_retention` as a setting
+     (a new knob, so the owner's call); a purge visits at most 1024
+     entries a second per range, so a range deleting faster than that,
+     or one keyspace with a large backlog of old live entries, falls
+     behind; untested: a purge in a commit that also re-creates or
+     creates-and-deletes a record, a mid-round cursor that crosses a
+     purge, several keyspaces sharing the budget, and the client's
+     handling of `CursorExpired`;
   5. the R-VER-7 conformance test in the simulator, with leader changes
      and restarts under a subscription.
   Noticed while building step 3: the consumer test samples its cursor

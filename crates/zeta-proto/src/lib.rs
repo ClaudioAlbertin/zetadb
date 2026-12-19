@@ -972,6 +972,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::Conflict => (C::Conflict, None),
         Error::Locked { .. } => (C::Locked, None),
         Error::SnapshotExpired => (C::SnapshotExpired, None),
+        Error::CursorExpired => (C::CursorExpired, None),
         Error::NotResolved { .. } => (C::NotResolved, None),
     };
     // The detail carried in each variant travels in `message`.
@@ -1054,6 +1055,7 @@ pub fn error_from_pb(e: pb::Error) -> Error {
             }
         }
         C::SnapshotExpired => Error::SnapshotExpired,
+        C::CursorExpired => Error::CursorExpired,
         C::NotResolved => match m.parse() {
             Ok(resolved) => Error::NotResolved { resolved },
             Err(_) => Error::Unavailable(format!("malformed NOT_RESOLVED error: {m}")),
@@ -1223,6 +1225,7 @@ mod tests {
                 age: 12,
             },
             Error::SnapshotExpired,
+            Error::CursorExpired,
             Error::NotResolved { resolved: u64::MAX },
         ] {
             assert_eq!(error_from_pb(error_to_pb(&e)), e);

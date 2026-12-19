@@ -4604,3 +4604,30 @@ its cost is unmeasured.
   that moved through entries without delivering any (a narrow filter),
   crawling through large keyspaces; only a round ending where the last
   did counts as idle now.
+
+## E-0141 · 2026-12-19 · Decision · Purging old delete markers
+
+- **When:** the first batch of writes or `Advance` a range applies in
+  each second of commit time purges in the same commit (a schema change
+  or session registration first in its second skips that second).
+  Finding nothing to visit, it writes nothing, so idle ranges pay one
+  seek per keyspace a second. Replicas apply the same entries at the same commit
+  timestamps, so their purges match, and a snapshot carries the purge
+  state with the rest. No background task, no extra Raft entries.
+- **How much:** at most 1024 feed entries visited per range per purge
+  (R-LAT-3). Each keyspace keeps where its purge stopped, so live
+  records' entries, which never go away, are passed once, not on every
+  purge. A range deleting more than about 1024 records a second keeps
+  markers longer than a day.
+- **What expires:** each keyspace records `E`, such that every marker
+  above `E` is kept. A round needs the markers above its start, or above
+  a bootstrap's first watermark, so it expires if that is below `E`.
+  `E` is read in the round's own view: a round reading at a timestamp
+  before the purge still sees the markers, so only rounds whose view
+  has left the history window expire. `E` is the purge's frontier, not
+  the oldest marker: a cursor below it expires even if no deletion in
+  between was purged, which R-CDC-5's wording ("older than the oldest
+  marker kept") reads more loosely.
+- **The retention** is a fixed day. R-CDC-5 names a setting,
+  `cdc_retention`, and a disk budget; both wait (T-064), the setting
+  because a new knob needs the owner's approval.

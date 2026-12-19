@@ -157,6 +157,37 @@ impl Db {
         }
     }
 
+    #[doc(hidden)]
+    /// How many delete markers keyspace `keyspace`'s feed holds, for
+    /// tests and diagnostics: a scan of them all.
+    pub fn delete_markers(&self, keyspace: &str) -> Result<u64> {
+        let id = self.catalog().get(keyspace)?.id;
+        let (lo, hi) = layout::prefix_range(&layout::deleted_key(id, &[]));
+        let mut n = 0;
+        self.store.read().scan(
+            lo.as_ref().map(|b| b.as_slice()),
+            hi.as_ref().map(|b| b.as_slice()),
+            false,
+            |_, _| {
+                n += 1;
+                Ok(true)
+            },
+        )?;
+        Ok(n)
+    }
+
+    /// In a commit at `ts` after one at `prev`, purge the delete markers
+    /// older than the retention (R-CDC-5), about once a second. Never
+    /// above the resolved timestamp, where a new round starts.
+    fn purge_markers(&self, w: &mut WriteView, cat: &Catalog, prev: u64, ts: u64) -> Result<()> {
+        if !crate::feed::purge_due(prev, ts) {
+            return Ok(());
+        }
+        let old = crate::hlc::millis(ts).saturating_sub(crate::feed::CDC_RETENTION_MS);
+        let cutoff = crate::hlc::from_millis(old).min(self.resolved_in(w.base())?.0);
+        crate::feed::purge_markers(w, self.sys, cat, cutoff)
+    }
+
     /// This range's keys in the engine: `[lo, hi)`, or to the end.
     fn span(&self) -> (Vec<u8>, Option<Vec<u8>>) {
         layout::range_span(layout::range_of(self.sys))
@@ -1012,6 +1043,7 @@ impl Db {
         let mut clock = guard.sessions.clock;
         let mut locks = guard.locks;
         let mut touched = Vec::new();
+        let prev = guard.commit_ts;
         self.store.make_room()?;
         let results = self.commit(ts, |w| {
             let mut results = Vec::with_capacity(ops.len());
@@ -1148,6 +1180,7 @@ impl Db {
                     &clock.to_be_bytes(),
                 )?;
             }
+            self.purge_markers(w, &cat, prev, ts)?;
             record_applied(self.sys, w, at, ts)?;
             Ok(results)
         })?;
@@ -1176,8 +1209,13 @@ impl Db {
     pub fn advance_at(&self, at: Option<u64>) -> Result<()> {
         let mut guard = self.lock_writer();
         let ts = guard.next_ts();
+        let prev = guard.commit_ts;
+        let cat = self.catalog();
         self.store.make_room()?;
-        self.commit(ts, |w| record_applied(self.sys, w, at, ts))?;
+        self.commit(ts, |w| {
+            self.purge_markers(w, &cat, prev, ts)?;
+            record_applied(self.sys, w, at, ts)
+        })?;
         guard.commit_ts = ts;
         if let Some(i) = at {
             guard.applied = i;

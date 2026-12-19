@@ -440,6 +440,9 @@ enum ErrorCode {
   // Between nodes only: a read at a timestamp this replica has not
   // resolved yet; `message` is the timestamp it has resolved (R-CONS-4).
   NOT_RESOLVED = 20;
+  // A change feed cursor or start older than the deletions kept: subscribe
+  // again from the beginning (R-CDC-5).
+  CURSOR_EXPIRED = 21;
 }
 
 message Error {

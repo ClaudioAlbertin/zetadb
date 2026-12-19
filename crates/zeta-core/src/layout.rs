@@ -90,6 +90,11 @@ pub const CHANGES_INDEX: u16 = 8;
 /// Delete markers' timestamps, `ks · enc(pk)` → commit timestamp (u64
 /// BE), so that a later write of the key finds its marker.
 pub const DELETED_INDEX: u16 = 9;
+/// How far each keyspace's old delete markers are purged (R-CDC-5),
+/// `ks` → `E` (u64 BE), then the encoded primary key of the last feed
+/// entry visited at `E` if the purge stopped there: every marker above
+/// `E` is still kept.
+pub const PURGED_INDEX: u16 = 10;
 pub const PRIMARY_INDEX: u16 = 0;
 pub const CHANGE_LIVE: u8 = 0;
 pub const CHANGE_DELETED: u8 = 1;
@@ -146,6 +151,13 @@ pub fn change_key(ks: u32, ts: u64, pk_enc: &[u8]) -> Vec<u8> {
 /// Every change feed entry of keyspace `ks` starts with this.
 pub fn change_prefix(ks: u32) -> Vec<u8> {
     let mut k = prefix(system_ks(range_of(ks)), CHANGES_INDEX);
+    k.extend_from_slice(&ks.to_be_bytes());
+    k
+}
+
+/// Where keyspace `ks`'s marker purge stands.
+pub fn purged_key(ks: u32) -> Vec<u8> {
+    let mut k = prefix(system_ks(range_of(ks)), PURGED_INDEX);
     k.extend_from_slice(&ks.to_be_bytes());
     k
 }

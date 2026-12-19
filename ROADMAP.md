@@ -15,7 +15,7 @@ deterministic simulation, grows with the code from the start.
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
 | 3 | Multiple ranges, timestamps and transactions | mostly done (2026-12-18): fixed ranges, routing, cross-range transactions; meta range and splits to do |
-| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, the CDC index and subscriptions; feed retention and the CDC conformance test to do |
+| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, the CDC index, subscriptions and retention; the CDC conformance test to do |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
 
@@ -240,8 +240,8 @@ Still to do:
   - ~~The changes index, maintained by every write~~: done (E-0133).
   - Subscribe from the beginning, now, a timestamp or a cursor; resume;
     watermarks; retention of delete markers (R-CDC-1..6). Reading in the
-    core (E-0136) and on the wire, served by any replica (E-0140), is
-    done; retention is to do.
+    core (E-0136), on the wire, served by any replica (E-0140), and
+    retention (E-0141) are done.
   - CDC conformance tests (R-VER-7).
 
 ## Stage 5 — Kubernetes and operations

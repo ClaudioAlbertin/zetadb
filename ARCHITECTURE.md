@@ -12,9 +12,9 @@ or 3 nodes runs a fixed set of ranges, each its own Raft group over a
 shared log and engine, with transactions within and across ranges, HLC
 commit timestamps, MVCC reads as of a timestamp, read modes served by
 any replica fresh enough (strong, session, bounded, as of), and change
-feed subscriptions over several keyspaces, served by any replica. Range
-splits and the meta range, and change feed retention, do not exist yet
-(see ROADMAP).
+feed subscriptions over several keyspaces, served by any replica, whose
+deletions are kept for a day. Range splits and the meta range do not
+exist yet (see ROADMAP).
 
 ## 1. Overview
 
@@ -167,7 +167,8 @@ ranges by keyspace id (below):
 | Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
 | Cross-range lock, intent, record, marker (§3.3a) | `sys · 4u16 · key`, `sys · {5,6,7}u16 · txn id` | the holder; the prepared part; the coordinator's record; the outcome |
 | Change feed entry (R-CDC-1) | `sys · 8u16 · ks(u32) · commit_ts(u64 BE) · enc(pk)` | kind: live (0) or deleted (1) |
-| Delete marker | `sys · 9u16 · ks(u32) · enc(pk)` | commit_ts (u64 BE) |
+| Delete marker | `sys · 9u16 · ks(u32) · enc(pk)` | commit_ts (u64 BE); purged with its feed entry after a day |
+| Marker purge (R-CDC-5) | `sys · 10u16 · ks(u32)` | `E` (u64 BE), then the pk of the last entry visited at `E`, if any |
 
 A **range** is the unit that one Raft group replicates. Each range owns a block of 65,536 keyspace ids (E-0081): range `r` owns
 `[r << 16, (r + 1) << 16)`. The first id of the block, `sys = r << 16`,
@@ -221,6 +222,21 @@ watermark, as each continuation adds what changed meanwhile. A cursor
 does not record the key bounds, and a replica behind a cursor answers
 `NotResolved`. One keyspace per call: merging
 keyspaces and ranges is the client's job.
+
+Delete markers are kept for a day (`CDC_RETENTION_MS`, R-CDC-5, E-0141).
+The first batch of writes or `Advance` a range applies in each second
+of commit time purges older ones (a schema change or session
+registration first in its second skips that second's purge): it
+goes on through each keyspace's feed entries in commit order from where
+it last stopped, up to a day before its commit timestamp and never past
+the resolved timestamp, visiting at most 1024 entries, and removes the
+markers among them; finding nothing to visit, it writes nothing. Each
+keyspace records how far it got, `E`: every
+marker above `E` is still there. A page whose round needs markers at or
+below `E` (above its start, or above a bootstrap's first `W`) fails with
+`CursorExpired`, as read in the round's own view, so a round still in
+the history window reads the markers as they were. Replicas apply the
+same entries at the same timestamps, so they purge alike.
 
 On the wire (E-0140), a `changes` request reads one page. Any node
 serves it from its own replica, without forwarding first; one behind
