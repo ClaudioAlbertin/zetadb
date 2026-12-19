@@ -410,7 +410,10 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     read to the leader as R-WIRE-2 does any request (a redirect or a
     forward). The leader serves a `session` or `bounded` read it is not
     fresh enough for as a strong read, and makes an `as_of` read wait
-    until its timestamp is resolved.
+    until its timestamp is resolved. A `session` or `as_of` timestamp more
+    than twice the clock bound (R-TXN-7) ahead of the serving node's
+    clock is refused as `INVALID_ARGUMENT`: no node gives one out, and no
+    wait would resolve it.
 
 ### 3.3 Transactions [PROPOSED]
 

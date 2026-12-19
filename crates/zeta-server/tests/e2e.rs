@@ -2198,7 +2198,11 @@ async fn reads_in_every_mode() {
     );
     // One it is not fresh enough for goes to the leader: a redirect naming
     // it, or forwarded there and served as a strong read.
-    let ahead = pb::read_mode::Mode::Session(u64::MAX / 2);
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let ahead = pb::read_mode::Mode::Session(hlc::from_millis(wall + 400));
     let r = raw_read(addr(follower), ahead, get(), wire::FLAG_NO_FORWARD).await;
     let Some(pb::response::Result::Error(e)) = r.result else {
         panic!("{r:?}")
@@ -2206,7 +2210,7 @@ async fn reads_in_every_mode() {
     assert_eq!(e.code, pb::ErrorCode::NotLeader as i32);
     assert_eq!(e.message, peers[&leader]);
     // So does a timestamp it has not resolved: never an older snapshot.
-    let later = pb::read_mode::Mode::AsOf(seen + hlc::from_millis(60_000));
+    let later = pb::read_mode::Mode::AsOf(hlc::from_millis(wall + 800));
     let r = raw_read(addr(follower), later, get(), wire::FLAG_NO_FORWARD).await;
     let Some(pb::response::Result::Error(e)) = r.result else {
         panic!("{r:?}")
@@ -2224,6 +2228,20 @@ async fn reads_in_every_mode() {
         r.ts >= seen,
         "a strong read is at least as new as every write"
     );
+    // A timestamp no node's clock could have given out is refused, by
+    // the leader as by a follower: no wait would resolve it (T-066).
+    for id in [leader, follower] {
+        for forged in [
+            pb::read_mode::Mode::Session(u64::MAX / 2),
+            pb::read_mode::Mode::AsOf(hlc::from_millis(wall + 60_000)),
+        ] {
+            let r = raw_read(addr(id), forged, get(), 0).await;
+            let Some(pb::response::Result::Error(e)) = r.result else {
+                panic!("{r:?}")
+            };
+            assert_eq!(e.code, pb::ErrorCode::InvalidArgument as i32);
+        }
+    }
     // Only reads take a mode.
     let put = wire::write_op_to_pb(&WriteOp::Put {
         keyspace: "k".into(),

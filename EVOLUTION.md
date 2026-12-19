@@ -4708,3 +4708,22 @@ How it is built, and why:
   that names keyspaces and returns their ranges; and the hash placement
   (`keyspace_range`) removed.
 
+
+## E-0145 · 2026-12-19 · Decision · Read timestamps from beyond every clock are refused
+
+A `session` read carrying a timestamp no response ever reported, say a
+forged or corrupted one, was served by the leader as a strong read, at a
+timestamp below the one asked; an `as_of` read that far ahead waited out
+its deadline. Neither can be what the client meant. A node now refuses a
+`session` or `as_of` timestamp more than twice `MAX_CLOCK_JUMP_MS` ahead
+of its own clock as invalid: every timestamp a node gives out is at most
+one clock bound ahead of the physical clocks, and the second bound
+allows for this node's own clock lagging. A genuine timestamp ahead of
+the serving node by less than that still goes to the leader or waits.
+
+A deposed leader's `as_of` wait, also listed in T-066, turned out to be
+bounded already: `check_quorum` makes a leader cut off from its quorum
+step down within an election timeout, after which the request is
+redirected. A leadership check while waiting would shorten that from
+about two seconds to under one; it was built and taken out again, as
+complexity no measurement asked for.

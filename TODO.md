@@ -71,9 +71,9 @@ How to use it:
     leader, and `bounded` reads under a second or two always do; a
     timestamp per range would fix the first;
   - a deposed leader that still thinks it leads makes an `as_of` read
-    wait until the deadline instead of redirecting it;
-  - a `session` timestamp no response ever reported (a forged one) is
-    served by the leader as a strong read, older than asked;
+    wait until it steps down, within an election timeout (`check_quorum`),
+    and only then redirects it. Shorter only with a leadership check while
+    waiting; not worth it unless measured;
   - end-to-end gaps: a `session` read after a cross-range transaction,
     a lock met on a follower or the leader, the leader's fallback on
     `SnapshotExpired`, scan pages in a mode across nodes, whether a

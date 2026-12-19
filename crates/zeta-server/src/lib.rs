@@ -2354,6 +2354,18 @@ fn fresh<'a>(
         Mode::AsOf(t) => Some(t),
         _ => None,
     });
+    // No node gives out a timestamp this far ahead of its clock (R-TXN-7):
+    // a request carrying one made it up, and no wait would resolve it.
+    let asked = match mode {
+        Mode::Session(t) | Mode::AsOf(t) => t,
+        Mode::Bounded(_) => 0,
+    };
+    let limit = zeta_core::hlc::from_millis(now_ms() + 2 * zeta_core::hlc::MAX_CLOCK_JUMP_MS);
+    if asked > limit {
+        return Err(Error::InvalidArgument(
+            "a read timestamp ahead of every node's clock".into(),
+        ));
+    }
     let stale = |exact: bool, e: Error| match (leader, exact) {
         (false, _) => Ok(Fresh::Elsewhere),
         (true, false) => Ok(Fresh::Strong),
