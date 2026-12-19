@@ -65,7 +65,7 @@ fn run(seed: u64, rounds: u64) -> Stats {
     // Index 1 creates the schema.
     let create_schema = |db: &Db, model: &mut Model| {
         for (name, idx) in schema() {
-            db.create_keyspace_at(name, &idx, Some(1)).unwrap();
+            db.create_keyspace_at(name, &idx, true, Some(1)).unwrap();
             model.create_keyspace(name, &idx).unwrap();
         }
     };

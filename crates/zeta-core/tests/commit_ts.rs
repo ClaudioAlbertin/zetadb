@@ -21,7 +21,7 @@ fn put(pk: u64) -> BatchOp {
 fn commit_timestamps_follow_stamps_and_always_increase() {
     let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
     db.stamp_next(0);
-    db.create_keyspace_at("k", &[], Some(1)).unwrap();
+    db.create_keyspace_at("k", &[], true, Some(1)).unwrap();
     assert_eq!(db.commit_ts(), 1);
     let mut index = 1;
     let mut apply = |stamp: u64| {

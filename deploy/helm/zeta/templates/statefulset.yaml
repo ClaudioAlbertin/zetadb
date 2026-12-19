@@ -81,6 +81,8 @@ spec:
             - /data
             - --ranges
             - {{ .Values.ranges | quote }}
+            - --changes
+            - {{ ternary "on" "off" .Values.changes | quote }}
             - --peer-service
             - {{ $name }}-peers
             - --cluster-size

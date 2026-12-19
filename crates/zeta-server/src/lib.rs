@@ -190,6 +190,9 @@ pub struct Config {
     /// Where the admin endpoint listens (R-WIRE-3): health, readiness,
     /// metrics and status. `None`: no endpoint.
     pub admin: Option<SocketAddr>,
+    /// Whether a keyspace created without saying keeps a change feed
+    /// (R-CDC-5). The cluster's setting: give every node the same.
+    pub changes: bool,
 }
 
 impl Default for Config {
@@ -211,6 +214,7 @@ impl Default for Config {
             ranges: 1,
             replica_threads: 0,
             admin: None,
+            changes: true,
         }
     }
 }
@@ -268,6 +272,7 @@ enum Input {
         u32,
         String,
         Vec<IndexDef>,
+        bool,
         oneshot::Sender<Result<Reply, Error>>,
     ),
     CreateIndex(u32, String, IndexDef, oneshot::Sender<Result<Reply, Error>>),
@@ -1201,9 +1206,9 @@ impl Driver {
                 }
                 self.batch(range, op, bytes, reply);
             }
-            Input::CreateKeyspace(range, name, idx, reply) => {
+            Input::CreateKeyspace(range, name, idx, changes, reply) => {
                 let t = self.token(Waiter::Write(reply));
-                self.propose(range, Proposal::CreateKeyspace(t, name, idx));
+                self.propose(range, Proposal::CreateKeyspace(t, name, idx, changes));
             }
             Input::CreateIndex(range, ks, idx, reply) => {
                 let t = self.token(Waiter::Write(reply));
@@ -2455,6 +2460,9 @@ async fn run(
                 range,
                 c.name,
                 c.indexes.into_iter().map(wire::index_def_from_pb).collect(),
+                // The node's default, resolved here so that the log entry
+                // says for every replica (R-CDC-5).
+                c.changes.unwrap_or(ctx.cfg.changes),
                 tx,
             ),
         )?,

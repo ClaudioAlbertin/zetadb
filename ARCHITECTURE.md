@@ -88,7 +88,7 @@ ranges by keyspace id (below):
 | Record | `ks_id(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte, version, key set, counters (format 2 only), value |
 | Unique index entry | `ks_id · idx_id(u16) · enc(key) · 0x02` | `enc(pk)` |
 | Non-unique index entry | `ks_id · idx_id · enc(key) · 0x02 · enc(pk)` | empty |
-| Catalog | `sys · 0u16 · name` | `KeyspaceDef` |
+| Catalog | `sys · 0u16 · name` | `KeyspaceDef`: format byte (2), id, name, indexes, change feed flag (format 1 had none: off) |
 | Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock` |
 | Session (R-API-6) | `sys · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
 | Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |

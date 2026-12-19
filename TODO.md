@@ -20,7 +20,8 @@ How to use it:
 - T-064 · 2026-12-19 · Build CDC as a state feed (E-0131,
   proposals/cdc.md), in steps:
   1. the changes index and delete markers, maintained by every write
-     path (writes, transactions, cross-range resolves), with model and
+     path (writes, transactions, cross-range resolves) of a keyspace
+     whose definition has a feed (E-0132), with model and
      simulation checks that each record has exactly one entry, at its
      commit timestamp;
   2. `subscribe` in the core: a round from a cursor up to the resolved

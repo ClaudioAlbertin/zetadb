@@ -50,6 +50,13 @@ fn main() {
                     << 20
             }
             "--ranges" => cfg.ranges = val().parse().unwrap_or_else(|_| usage("bad --ranges")),
+            "--changes" => {
+                cfg.changes = match val().as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => usage("bad --changes: on or off"),
+                }
+            }
             "--max-batch" => {
                 cfg.max_batch = val().parse().unwrap_or_else(|_| usage("bad --max-batch"))
             }
@@ -119,7 +126,7 @@ fn main() {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
     );
     std::process::exit(2)
 }

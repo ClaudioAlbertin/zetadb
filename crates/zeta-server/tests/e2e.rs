@@ -1329,6 +1329,7 @@ async fn any_node_forwards_to_the_range_leader() {
         let op = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
             name: ks.clone(),
             indexes: vec![],
+            changes: None,
         });
         let r = raw_call_retrying(addr(other), None, op).await;
         assert!(
@@ -1637,6 +1638,7 @@ async fn a_forwarded_retry_is_applied_once() {
     let create = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
         name: ks.clone(),
         indexes: vec![],
+        changes: None,
     });
     let r = raw_call_retrying(addr(1), None, create).await;
     assert!(

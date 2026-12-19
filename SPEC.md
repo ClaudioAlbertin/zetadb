@@ -133,7 +133,8 @@ conflict, the goal order in §1.2 settles it.
 ### 2.1 Keyspaces, records, keys [PROPOSED]
 
 - **R-DATA-1** Data lives in named **keyspaces** (roughly a table). A keyspace
-  defines its **indexes**. That is the only schema there is.
+  defines its **indexes**, and whether it keeps a change feed (R-CDC-5).
+  That is the only schema there is.
 - **R-DATA-2** A **record** has:
   - exactly one **primary key**, unique within the keyspace and never changed;
   - a **value**: an opaque byte blob;
@@ -518,8 +519,11 @@ version.
   markers for `cdc_retention` (default 24 h *(tbd)*), within a disk budget.
   If a cursor is older than the oldest marker kept, the subscription fails
   with `CursorExpired`, and the consumer subscribes again from `beginning`.
-  Every keyspace has a change feed, with no setting: it costs each write
-  about as much as one more secondary index.
+  - **Switching it off** (E-0132). A change feed costs each write about as
+    much as one more secondary index. `create_keyspace` takes an optional
+    `changes` flag saying whether the keyspace keeps one; unset, the
+    cluster's default applies, which is on. It is fixed when the keyspace
+    is created. A keyspace without a feed cannot be subscribed to.
 - **R-CDC-6** CDC MUST NOT affect foreground latency (R-LAT-1). Subscriptions
   are served from followers where possible and run on a budget.
 - **R-CDC-7** [DECIDED] **Clients keep their cursors** (E-0122). The server

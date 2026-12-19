@@ -137,7 +137,8 @@ pub enum Proposal {
     /// client session if sent in one (R-API-6). Each succeeds or fails on
     /// its own; a transaction is all or nothing (R-TXN-1, R-TXN-3).
     Write(Vec<(Token, Prepared)>),
-    CreateKeyspace(Token, String, Vec<IndexDef>),
+    /// A keyspace: its name, indexes, and whether it keeps a change feed.
+    CreateKeyspace(Token, String, Vec<IndexDef>, bool),
     CreateIndex(Token, String, IndexDef),
     /// Register a client session (R-API-6); answered with `Reply::Ok`.
     RegisterSession(Token, u128),
@@ -1248,10 +1249,11 @@ impl Replica {
                 self.propose_data(data, Waiting::Write(tokens), Some(batch));
                 return;
             }
-            Proposal::CreateKeyspace(t, name, idx) => (
+            Proposal::CreateKeyspace(t, name, idx, changes) => (
                 ipb::command::Cmd::CreateKeyspace(wire::pb::CreateKeyspaceRequest {
                     name,
                     indexes: wire::index_defs_to_pb(&idx),
+                    changes: Some(changes),
                 }),
                 Waiting::Admin(t),
             ),
@@ -1782,7 +1784,9 @@ impl Replica {
             }
             Some(ipb::command::Cmd::CreateKeyspace(c)) => {
                 let idx: Vec<_> = c.indexes.into_iter().map(wire::index_def_from_pb).collect();
-                let r = self.db.create_keyspace_at(&c.name, &idx, at);
+                // Always set by the proposer, which resolves the default.
+                let changes = c.changes.unwrap_or(true);
+                let r = self.db.create_keyspace_at(&c.name, &idx, changes, at);
                 if let Err(e) = &r
                     && fatal(e)
                 {
@@ -2048,7 +2052,7 @@ mod tests {
             settle(&mut r);
         }
         assert!(r.is_leader());
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![]));
+        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true));
         settle(&mut r);
         let put = |pk: u64, v: u8| WriteOp::Put {
             keyspace: "k".into(),
@@ -2102,7 +2106,7 @@ mod tests {
             }
         }
         assert!(r.is_leader());
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![]));
+        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true));
         for _ in 0..5 {
             r.handle_ready().unwrap();
         }
@@ -2151,7 +2155,7 @@ mod tests {
         while !r.is_leader() {
             step(&mut r);
         }
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![]));
+        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true));
         for _ in 0..5 {
             step(&mut r);
         }

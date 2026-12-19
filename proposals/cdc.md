@@ -1,7 +1,7 @@
 # Proposal: CDC as a state feed from a changes index
 
-2026-12-19. Status: chosen by the owner (option 1 below), to be built in
-Stage 4. Replaces the per-range change log of
+2026-12-19. Status: chosen and approved by the owner (option 1 below), to be
+built in Stage 4. Replaces the per-range change log of
 [hlc-mvcc-cdc.md](hlc-mvcc-cdc.md) §6. Spec:
 R-CDC-1..7, R-VER-7. Decision record: E-0131.
 
@@ -69,8 +69,10 @@ deleted:  sys · DELETED · ks(u32) · pk                      ->  commit_ts
 
 Cost per write: about one more secondary index (two small keys
 touched, no value copied); per delete, two more. Storage: one entry per
-live record, plus markers within retention. Cheap enough that **every
-keyspace has one**, with no setting (R-K8S-4).
+live record, plus markers within retention. Cheap enough to be **on by
+default**. The owner asked that it can be switched off for the cluster
+and per keyspace: `create_keyspace` takes an optional flag, and the
+cluster's default applies when it is unset (E-0132).
 
 ### Reading the feed
 

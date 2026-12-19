@@ -696,10 +696,24 @@ impl Client {
         }
     }
 
+    /// Create a keyspace; whether it keeps a change feed is the cluster's
+    /// default (R-CDC-5).
     pub async fn create_keyspace(&self, name: &str, indexes: &[IndexDef]) -> Result<(), Error> {
+        self.create_keyspace_with(name, indexes, None).await
+    }
+
+    /// Create a keyspace that keeps a change feed or not, as `changes` says,
+    /// or as the cluster's default if `None` (R-CDC-5).
+    pub async fn create_keyspace_with(
+        &self,
+        name: &str,
+        indexes: &[IndexDef],
+        changes: Option<bool>,
+    ) -> Result<(), Error> {
         self.call(pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
             name: name.into(),
             indexes: wire::index_defs_to_pb(indexes),
+            changes,
         }))
         .await
         .map(|_| ())

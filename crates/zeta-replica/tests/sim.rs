@@ -1591,6 +1591,7 @@ impl Sim {
                             0,
                             KS.into(),
                             vec![IndexDef::new(UNIQ, true)],
+                            true,
                         ));
                         // Each client's session (R-API-6).
                         for c in 0..CLIENTS {

@@ -67,6 +67,9 @@ message Bound {
 message CreateKeyspaceRequest {
   string name = 1;
   repeated IndexDef indexes = 2;
+  // Whether the keyspace keeps a change feed (R-CDC-5). Unset: the
+  // cluster's default. In a log entry it is always set.
+  optional bool changes = 3;
 }
 
 message CreateIndexRequest {

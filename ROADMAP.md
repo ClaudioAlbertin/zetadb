@@ -228,7 +228,8 @@ Still to do:
     (R-CONS-3..6).
   - Consistent multi-page scans (R-CONS-2).
 - **Change data capture** (E-0131): a state feed, the current state then
-  incremental changes, read from a changes index every keyspace keeps.
+  incremental changes, read from a changes index that each keyspace
+  keeps unless created without one (E-0132).
   - The changes index, maintained by every write.
   - Subscribe from the beginning, now, a timestamp or a cursor; resume;
     watermarks; retention of delete markers (R-CDC-1..6).

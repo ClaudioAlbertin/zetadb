@@ -15,6 +15,10 @@ replicas: 3
 # (provisional, until ranges split by themselves).
 ranges: 1
 
+# Whether a keyspace created without saying keeps a change feed (CDC,
+# SPEC R-CDC-5). A keyspace can still choose for itself when created.
+changes: true
+
 image:
   repository: zeta
   # Defaults to the chart's appVersion.

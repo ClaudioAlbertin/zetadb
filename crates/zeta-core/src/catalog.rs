@@ -18,6 +18,8 @@ pub struct KeyspaceDef {
     pub id: u32,
     pub name: String,
     pub indexes: Vec<IndexMeta>,
+    /// Whether the keyspace keeps a change feed (R-CDC-5).
+    pub changes: bool,
 }
 
 impl KeyspaceDef {
@@ -39,7 +41,7 @@ impl KeyspaceDef {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut v = Vec::new();
-        v.push(1u8); // format version
+        v.push(2u8); // format version
         v.extend_from_slice(&self.id.to_be_bytes());
         put_str(&mut v, &self.name);
         v.extend_from_slice(&(self.indexes.len() as u16).to_be_bytes());
@@ -48,12 +50,15 @@ impl KeyspaceDef {
             v.push(i.unique as u8);
             put_str(&mut v, &i.name);
         }
+        v.push(self.changes as u8);
         v
     }
 
     pub fn decode(b: &[u8]) -> Result<KeyspaceDef> {
         let mut r = Reader { b, pos: 0 };
-        if r.u8()? != 1 {
+        // Format 2 adds the change feed flag; format 1 kept every feed off.
+        let format = r.u8()?;
+        if format != 1 && format != 2 {
             return Err(Error::Corruption(
                 "unknown keyspace definition format".into(),
             ));
@@ -68,7 +73,47 @@ impl KeyspaceDef {
             let name = r.str()?;
             indexes.push(IndexMeta { id, name, unique });
         }
-        Ok(KeyspaceDef { id, name, indexes })
+        let changes = format == 2 && r.u8()? != 0;
+        Ok(KeyspaceDef {
+            id,
+            name,
+            indexes,
+            changes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod def_tests {
+    use super::*;
+
+    // spec: R-DATA-1, R-CDC-5
+    #[test]
+    fn a_keyspace_definition_keeps_its_change_feed_flag() {
+        for changes in [false, true] {
+            let def = KeyspaceDef {
+                id: 7,
+                name: "k".into(),
+                indexes: vec![IndexMeta {
+                    id: 1,
+                    name: "by_x".into(),
+                    unique: true,
+                }],
+                changes,
+            };
+            assert_eq!(KeyspaceDef::decode(&def.encode()).unwrap(), def);
+        }
+        // Format 1, written before the flag existed, reads as off.
+        let mut v1 = KeyspaceDef {
+            id: 7,
+            name: "k".into(),
+            indexes: vec![],
+            changes: true,
+        }
+        .encode();
+        v1[0] = 1;
+        v1.pop();
+        assert!(!KeyspaceDef::decode(&v1).unwrap().changes);
     }
 }
 

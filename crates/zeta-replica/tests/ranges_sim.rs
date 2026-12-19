@@ -962,9 +962,9 @@ impl Sim {
                         done[i] = true;
                     } else if x.is_leader() && propose {
                         if !cat.by_name.contains_key(KS) {
-                            x.propose(Proposal::CreateKeyspace(0, KS.into(), vec![]));
+                            x.propose(Proposal::CreateKeyspace(0, KS.into(), vec![], true));
                         } else if !cat.by_name.contains_key(&ks) {
-                            x.propose(Proposal::CreateKeyspace(0, ks, vec![]));
+                            x.propose(Proposal::CreateKeyspace(0, ks, vec![], true));
                         } else if x.db().get(&ks, &tuple![0u64]).ok().flatten().is_none() {
                             // Each account once, with its funds: a copy
                             // proposed while the first is in flight fails

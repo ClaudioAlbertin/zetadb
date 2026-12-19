@@ -4351,3 +4351,27 @@ only delete markers need retention.
 Given up: intermediate versions, transaction ids in events, and
 previous values (Q-17, proposed closed as no). R-CDC-1..6 are rewritten
 under their own ids, still [PROPOSED]; R-CDC-7 is unchanged.
+
+## E-0132 · 2026-12-19 · Decision · A change feed can be switched off, per keyspace or for the cluster
+
+The owner approved the CDC design of E-0131 and asked that the change
+feed can be turned off, at least for the whole cluster and preferably
+per keyspace. A feed costs every write about one more secondary index;
+a keyspace that no consumer will ever read, or one whose writes are
+latency-critical, should not have to pay it.
+
+`create_keyspace` takes an optional `changes` flag, stored in the
+keyspace's definition (catalog format 2; format 1 reads as off). When a
+request leaves it unset, the node that receives it fills in the
+cluster's default, `--changes on|off` (Helm value `changes`), before
+proposing, so the log entry states the choice and every replica applies
+the same one whatever its own default. The default is on, so a cluster
+with no configuration has feeds everywhere. The flag is fixed at
+creation and is part of the definition that `create_keyspace`'s
+idempotency compares. Changing it later would need a backfill of the
+index to turn on and a cleanup to turn off; nobody has asked for that.
+
+This is a new configuration knob (R-K8S-4), justified by the owner's
+request; it is optional and the default needs no action. Nodes given
+different defaults only differ in which default a request gets, which
+depends on the node that receives it.

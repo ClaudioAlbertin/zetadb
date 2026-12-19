@@ -778,14 +778,16 @@ impl Db {
     /// Create a keyspace. Idempotent if a keyspace with exactly these
     /// indexes already exists.
     pub fn create_keyspace(&self, name: &str, indexes: &[IndexDef]) -> Result<()> {
-        self.create_keyspace_at(name, indexes, None)
+        self.create_keyspace_at(name, indexes, true, None)
     }
 
-    /// [`Db::create_keyspace`] as the command at replicated log index `at`.
+    /// [`Db::create_keyspace`] as the command at replicated log index `at`;
+    /// `changes` says whether the keyspace keeps a change feed (R-CDC-5).
     pub fn create_keyspace_at(
         &self,
         name: &str,
         indexes: &[IndexDef],
+        changes: bool,
         at: Option<u64>,
     ) -> Result<()> {
         validate_name(name)?;
@@ -805,7 +807,8 @@ impl Db {
         let ts = w.next_ts();
         let cat = self.catalog();
         if let Some(existing) = cat.by_name.get(name) {
-            let same = existing.indexes.len() == indexes.len()
+            let same = existing.changes == changes
+                && existing.indexes.len() == indexes.len()
                 && existing
                     .indexes
                     .iter()
@@ -829,6 +832,7 @@ impl Db {
                     unique: d.unique,
                 })
                 .collect(),
+            changes,
         };
         self.store.make_room()?;
         self.commit(ts, |tx| {
