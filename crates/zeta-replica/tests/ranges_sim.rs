@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use zeta_core::catalog::KeyspaceDef;
 use zeta_core::linearize::{self, Op, Verdict};
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
@@ -1225,10 +1226,22 @@ impl Sim {
                     if cat.by_name.contains_key(KS) && funded {
                         done[i] = true;
                     } else if x.is_leader() && propose {
-                        if !cat.by_name.contains_key(KS) {
-                            x.propose(Proposal::CreateKeyspace(0, KS.into(), vec![], true));
-                        } else if !cat.by_name.contains_key(&ks) {
-                            x.propose(Proposal::CreateKeyspace(0, ks, vec![], true));
+                        if !cat.by_name.contains_key(KS) || !cat.by_name.contains_key(&ks) {
+                            // As the meta range's directory would place
+                            // them (R-PART-6): this range's own block.
+                            let sys = zeta_core::layout::system_ks(*r);
+                            let def = |id, name: &str| KeyspaceDef {
+                                id,
+                                name: name.into(),
+                                indexes: vec![],
+                                changes: true,
+                            };
+                            let after = x.db().catalog_installs();
+                            x.propose_install(&CatalogInstall {
+                                after,
+                                version: 1,
+                                defs: vec![def(sys + 1, KS), def(sys + 2, &ks)],
+                            });
                         } else if x.db().get(&ks, &tuple![0u64]).ok().flatten().is_none() {
                             // Each account once, with its funds: a copy
                             // proposed while the first is in flight fails

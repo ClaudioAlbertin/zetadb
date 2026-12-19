@@ -29,6 +29,9 @@ use zeta_proto::{self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_REQUEST, 
 
 pub use zeta_core::{Component, Condition, IndexKey, ScanItem, tuple};
 
+/// Keyspace placements a client remembers at most.
+const MAX_PLACEMENTS: usize = 1 << 16;
+
 /// Pause before retrying when no leader is known or a node is unreachable.
 const RETRY_PAUSE: Duration = Duration::from_millis(20);
 /// The longest pause a server's retry hint makes the client take.
@@ -86,6 +89,10 @@ struct Shared {
     conns: Mutex<HashMap<String, Conn>>,
     /// Each range's leader, as last heard.
     leaders: Mutex<Vec<Option<String>>>,
+    /// Each keyspace's range, as a node reported it. A keyspace never
+    /// moves until ranges split, so an entry never goes stale. At most
+    /// [`MAX_PLACEMENTS`] entries.
+    placements: Mutex<HashMap<String, u32>>,
     /// The client session in each range, once registered.
     sessions: Mutex<HashMap<u32, Session>>,
     /// One registration at a time.
@@ -332,6 +339,7 @@ impl Client {
                 ranges: AtomicU32::new(1),
                 conns: Mutex::new(HashMap::new()),
                 leaders: Mutex::new(vec![None]),
+                placements: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 registering: Mutex::new(HashMap::new()),
                 seq_freed: Notify::new(),
@@ -354,7 +362,7 @@ impl Client {
     /// them.
     async fn topology(&self) -> Result<(), Error> {
         let c = self.conn(0, None).await?;
-        let op = pb::request::Op::Topology(pb::TopologyRequest {});
+        let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
         let t = match c.call(op, None, None, self.timeout).await {
             Ok((pb::response::Result::Topology(t), _)) => t,
             Ok(_) => return Err(unavailable("unexpected response to a topology request")),
@@ -379,9 +387,77 @@ impl Client {
         Ok(())
     }
 
-    /// The range a request goes to.
-    fn range(&self, op: &pb::request::Op) -> Result<u32, Error> {
-        wire::request_range(op, self.shared.ranges.load(Ordering::Relaxed))
+    /// The range a request goes to. A keyspace this client has not met
+    /// yet is looked up first; one no node knows goes to the meta range,
+    /// which answers for it (R-PART-6).
+    async fn range(&self, op: &pb::request::Op) -> Result<u32, Error> {
+        if let Some(ks) = wire::request_keyspace(op)
+            && self.placement(ks).is_none()
+        {
+            self.look_up(ks).await?;
+        }
+        wire::request_range(op, self.shared.ranges.load(Ordering::Relaxed), |k| {
+            self.placement(k)
+        })
+    }
+
+    fn placement(&self, keyspace: &str) -> Option<u32> {
+        self.shared
+            .placements
+            .lock()
+            .expect("client lock")
+            .get(keyspace)
+            .copied()
+    }
+
+    /// Ask a node which range holds `keyspace`. If the node does not
+    /// know, the request goes to the meta range, which knows it if any node
+    /// does. A node that cannot be asked is an error, so that the request
+    /// is not answered `KEYSPACE_NOT_FOUND` for a keyspace that exists.
+    async fn look_up(&self, keyspace: &str) -> Result<(), Error> {
+        // Each node at most once, as a failed connection moves on to the
+        // next seed.
+        let mut last = None;
+        let mut found = None;
+        for _ in 0..=self.shared.seeds.len() {
+            let c = match self.conn(zeta_core::layout::META_RANGE, None).await {
+                Ok(c) => c,
+                Err(e) => {
+                    last = Some(e);
+                    continue;
+                }
+            };
+            let op = pb::request::Op::Topology(pb::TopologyRequest {
+                keyspaces: vec![keyspace.to_string()],
+            });
+            match c.call(op, None, None, self.timeout).await {
+                Ok((pb::response::Result::Topology(t), _)) => {
+                    found = Some(t);
+                    break;
+                }
+                Ok(_) => last = Some(unavailable("unexpected response to a topology request")),
+                Err(e) => {
+                    if !e.answered {
+                        self.forget(&c);
+                    }
+                    last = Some(e.err);
+                }
+            }
+        }
+        let Some(t) = found else {
+            return Err(last.unwrap_or_else(|| unavailable("no node to ask")));
+        };
+        let ranges = self.shared.ranges.load(Ordering::Relaxed);
+        let mut p = self.shared.placements.lock().expect("client lock");
+        for pl in t.placements {
+            if let Some(r) = pl.range.filter(|r| *r < ranges) {
+                if p.len() >= MAX_PLACEMENTS {
+                    p.clear();
+                }
+                p.insert(pl.keyspace, r);
+            }
+        }
+        Ok(())
     }
 
     /// A handle with a different request deadline (R-API-3).
@@ -504,7 +580,7 @@ impl Client {
     async fn call_ts(&self, op: pb::request::Op) -> Result<(pb::response::Result, u64), Error> {
         use pb::request::Op;
         let deadline = Instant::now() + self.timeout;
-        let range = self.range(&op)?;
+        let range = self.range(&op).await?;
         match op {
             Op::Put(_)
             | Op::AddKeys(_)

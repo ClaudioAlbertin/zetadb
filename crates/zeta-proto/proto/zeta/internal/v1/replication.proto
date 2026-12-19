@@ -23,12 +23,28 @@ message Command {
     // so that the range's resolved timestamp keeps up with its clock
     // (R-TXN-10).
     Advance advance = 6;
+    // Keyspace definitions from the meta range's directory, for this
+    // range's catalog (R-PART-6).
+    InstallCatalog install_catalog = 7;
   }
   // The transaction's place in its client session, if sent in one.
   zeta.v1.Origin origin = 10;
   // The leader's HLC when it proposed the entry. Its commit timestamp is
   // this, or one above the previous entry's if that is higher (R-TXN-10).
   uint64 ts = 11;
+  // For create_keyspace, which only the meta range applies: the cluster's
+  // range count, to place the keyspace in one of them (R-PART-6).
+  uint32 ranges = 12;
+}
+
+// Install keyspace definitions, and record that the catalog matches the
+// meta range's directory at `version`. Applies only if the range has
+// applied exactly `after` installs before it (Db::install_catalog_at).
+message InstallCatalog {
+  uint64 version = 1;
+  // Each an encoded zeta_core::catalog::KeyspaceDef.
+  repeated bytes defs = 2;
+  uint64 after = 3;
 }
 
 // An entry that only moves the range's commit timestamp up to its stamp.

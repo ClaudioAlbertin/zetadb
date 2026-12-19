@@ -46,20 +46,6 @@ pub fn range_of(ks: u32) -> u32 {
     ks >> RANGE_SHIFT
 }
 
-/// The range that holds keyspace `name` in a cluster of `ranges` fixed
-/// ranges (step M2 of the multi-range plan): a keyspace lives wholly in one
-/// range, picked by a hash of its name. FNV-1a, so every client and server
-/// agrees on it forever.
-pub fn keyspace_range(name: &str, ranges: u32) -> u32 {
-    assert!(ranges > 0, "a cluster has at least one range");
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in name.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    (h % u64::from(ranges)) as u32
-}
-
 /// Every storage key of range `range`: `[lo, hi)`, or to the end of the
 /// keyspace for the last range (`hi` is `None`).
 pub fn range_span(range: u32) -> (Vec<u8>, Option<Vec<u8>>) {
@@ -95,6 +81,13 @@ pub const DELETED_INDEX: u16 = 9;
 /// entry visited at `E` if the purge stopped there: every marker above
 /// `E` is still kept.
 pub const PURGED_INDEX: u16 = 10;
+/// The meta range's directory (R-PART-6): in range [`META_RANGE`]'s
+/// system keyspace, each keyspace's name → its definition, whose id names
+/// the range it lives in.
+pub const DIRECTORY_INDEX: u16 = 11;
+/// The range that holds the directory and the catalog of every keyspace
+/// (R-PART-6). It holds data too.
+pub const META_RANGE: u32 = 0;
 pub const PRIMARY_INDEX: u16 = 0;
 pub const CHANGE_LIVE: u8 = 0;
 pub const CHANGE_DELETED: u8 = 1;
@@ -152,6 +145,13 @@ pub fn change_key(ks: u32, ts: u64, pk_enc: &[u8]) -> Vec<u8> {
 pub fn change_prefix(ks: u32) -> Vec<u8> {
     let mut k = prefix(system_ks(range_of(ks)), CHANGES_INDEX);
     k.extend_from_slice(&ks.to_be_bytes());
+    k
+}
+
+/// Keyspace `name`'s entry in the meta range's directory.
+pub fn directory_key(name: &str) -> Vec<u8> {
+    let mut k = prefix(system_ks(META_RANGE), DIRECTORY_INDEX);
+    k.extend_from_slice(name.as_bytes());
     k
 }
 
@@ -278,21 +278,5 @@ mod tests {
         assert!(!inside(&prefix(7, 2)));
         assert_eq!(prefix_range(&[0xFF, 0xFF]).1, Bound::Unbounded);
         assert_eq!(prefix_range(&[1, 0xFF]).1, Bound::Excluded(vec![2]));
-    }
-
-    #[test]
-    fn keyspace_ranges_are_stable_and_spread() {
-        // Fixed forever: clients and servers of any version must agree.
-        assert_eq!(super::keyspace_range("accounts", 1), 0);
-        let fnv = super::keyspace_range("a", u32::MAX);
-        assert_eq!(
-            fnv,
-            (0xaf63_dc4c_8601_ec8c_u64 % u64::from(u32::MAX)) as u32
-        );
-        let mut seen = [0u32; 8];
-        for i in 0..800 {
-            seen[super::keyspace_range(&format!("ks{i}"), 8) as usize] += 1;
-        }
-        assert!(seen.iter().all(|&n| n > 50), "{seen:?}");
     }
 }

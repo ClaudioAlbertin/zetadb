@@ -1002,19 +1002,26 @@ async fn range_leaders(nodes: &BTreeMap<u64, Server>, ranges: u32) -> Vec<u64> {
     v
 }
 
-/// Keyspace names that land in three different ranges of `ranges`.
+/// Three keyspace names. Created in a cluster of at least three ranges
+/// that holds no other keyspaces, they land in three different ranges:
+/// the meta range places each in the range with the fewest (R-PART-6).
 fn three_keyspaces_in_three_ranges(ranges: u32) -> Vec<String> {
-    let mut by_range = BTreeMap::new();
-    for i in 0.. {
-        let name = format!("ks{i}");
-        by_range
-            .entry(zeta_core::layout::keyspace_range(&name, ranges))
-            .or_insert(name);
-        if by_range.len() == 3 {
-            break;
-        }
+    assert!(ranges >= 3);
+    (0..3).map(|i| format!("ks{i}")).collect()
+}
+
+/// The range node `addr` says keyspace `ks` lives in.
+async fn placed(addr: std::net::SocketAddr, ks: &str) -> u32 {
+    use zeta_proto::pb;
+    let op = pb::request::Op::Topology(pb::TopologyRequest {
+        keyspaces: vec![ks.to_string()],
+    });
+    match raw_call(addr, None, op).await.result {
+        Some(pb::response::Result::Topology(t)) => t.placements[0]
+            .range
+            .unwrap_or_else(|| panic!("{ks} is not placed")),
+        r => panic!("{r:?}"),
     }
-    by_range.into_values().collect()
 }
 
 async fn real_cluster_history(ranges: u32, threads: u32, keyspaces: &[&str]) {
@@ -1341,9 +1348,10 @@ async fn any_node_forwards_to_the_range_leader() {
     let leaders = range_leaders(&nodes, 4).await;
     let names = three_keyspaces_in_three_ranges(4);
     let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
-    // Each keyspace is created through a node that does not lead its range.
+    // Each keyspace is created through a node that does not lead the
+    // meta range, where schema changes go (R-PART-6).
     for ks in &names {
-        let range = zeta_core::layout::keyspace_range(ks, 4);
+        let range = zeta_core::layout::META_RANGE;
         let other = (1..=3).find(|id| *id != leaders[range as usize]).unwrap();
         let op = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
             name: ks.clone(),
@@ -1388,7 +1396,7 @@ async fn any_node_forwards_to_the_range_leader() {
     // Asking for a redirect gets one, naming the leader. Leaders move
     // until each range has its preferred one (R-PART-3), node r mod 3 + 1;
     // wait for that, and for another node to know it.
-    let range = zeta_core::layout::keyspace_range(&names[0], 4);
+    let range = placed(addr(1), &names[0]).await;
     let leader = 1 + u64::from(range) % 3;
     let other = (1..=3).find(|id| *id != leader).unwrap();
     for _ in 0..500 {
@@ -1512,7 +1520,8 @@ async fn ranges_survive_losing_their_leaders() {
     // and returns early only once it leads none. Waiting out its time
     // limit (3 s) means a hand-off failed.
     let leaders = range_leaders(&nodes, 4).await;
-    let leaving = leaders[zeta_core::layout::keyspace_range(&names[0], 4) as usize];
+    let range = placed(peers[&1].parse().unwrap(), &names[0]).await;
+    let leaving = leaders[range as usize];
     let started = std::time::Instant::now();
     nodes.remove(&leaving).unwrap().stop().await;
     assert!(
@@ -1653,7 +1662,6 @@ async fn a_forwarded_retry_is_applied_once() {
     range_leaders(&nodes, 4).await;
     let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
     let ks = three_keyspaces_in_three_ranges(4).swap_remove(1);
-    let range = zeta_core::layout::keyspace_range(&ks, 4);
     let create = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
         name: ks.clone(),
         indexes: vec![],
@@ -1664,6 +1672,7 @@ async fn a_forwarded_retry_is_applied_once() {
         matches!(r.result, Some(pb::response::Result::Ok(_))),
         "{r:?}"
     );
+    let range = placed(addr(1), &ks).await;
     let session = 0x5eed_u128;
     let register = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
         range,
@@ -1730,7 +1739,7 @@ async fn a_session_evicted_in_one_range_leaves_the_others() {
         c.put(ks, tuple![0u64], [0]).await.unwrap();
     }
     // Fill range a's session table with others, evicting the client's.
-    let range = zeta_core::layout::keyspace_range(a, 4);
+    let range = placed(server.addr, a).await;
     let mut tasks = Vec::new();
     let per = zeta_core::limits::MAX_SESSIONS as u128 / 64;
     for t in 0..64u128 {
@@ -2380,4 +2389,107 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
     for (_, n) in nodes {
         n.kill();
     }
+}
+
+/// The meta range places each new keyspace in the range with the fewest,
+/// whichever node the request reaches, and a keyspace or an index is in
+/// place in its range as soon as its creation is answered.
+// spec: R-PART-6
+#[tokio::test(flavor = "multi_thread")]
+async fn the_meta_range_places_keyspaces_and_their_ranges_install_them() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let mut starts = Vec::new();
+    for id in 1..=3 {
+        let cfg = Config {
+            ranges: 4,
+            ..node_config(id, &peers, &data)
+        };
+        starts.push((id, cfg));
+    }
+    let nodes = start_nodes(starts).await;
+    range_leaders(&nodes, 4).await;
+    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
+    // A client per node, each knowing only its own: creation goes through
+    // whichever node it reaches, and is forwarded to the meta range.
+    let mut clients = Vec::new();
+    for id in 1..=3u64 {
+        clients.push(Client::connect(addr(id)).await.unwrap());
+    }
+    let names: Vec<String> = (0..8).map(|i| format!("p{i}")).collect();
+    for (i, ks) in names.iter().enumerate() {
+        let c = &clients[i % 3];
+        c.create_keyspace(ks, &[]).await.unwrap();
+        // Written and read at once, through another node.
+        let other = &clients[(i + 1) % 3];
+        other.put(ks, tuple![1u64], [i as u8]).await.unwrap();
+        let rec = other.get(ks, &tuple![1u64]).await.unwrap().unwrap();
+        assert_eq!(rec.value, vec![i as u8]);
+    }
+    // Two in each range, and every node agrees once it has caught up.
+    let mut per_range = [0; 4];
+    for ks in &names {
+        per_range[placed(addr(1), ks).await as usize] += 1;
+    }
+    assert_eq!(per_range, [2; 4]);
+    for ks in &names {
+        let at = placed(addr(1), ks).await;
+        for id in 2..=3 {
+            for _ in 0..200 {
+                use zeta_proto::pb;
+                let op = pb::request::Op::Topology(pb::TopologyRequest {
+                    keyspaces: vec![ks.clone()],
+                });
+                if let Some(pb::response::Result::Topology(t)) =
+                    raw_call(addr(id), None, op).await.result
+                    && t.placements[0].range == Some(at)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(placed(addr(id), ks).await, at, "node {id} on {ks}");
+        }
+    }
+    // An index on a keyspace outside the meta range is usable at once.
+    let mut ks = None;
+    for k in &names {
+        if placed(addr(1), k).await != zeta_core::layout::META_RANGE {
+            ks = Some(k.clone());
+            break;
+        }
+    }
+    let ks = ks.unwrap();
+    let idx = IndexDef::new("by_x", true);
+    clients[2].create_index(&ks, &idx).await.unwrap();
+    clients[0]
+        .write(&WriteOp::Put {
+            keyspace: ks.clone(),
+            pk: tuple![2u64],
+            value: vec![9],
+            keys: Some(vec![IndexKey::new("by_x", tuple![5u64])]),
+            cond: None,
+        })
+        .await
+        .unwrap();
+    let rec = clients[1]
+        .get_by(&ks, "by_x", &tuple![5u64])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.value, vec![9]);
+    // The same definition again is fine; another one is refused.
+    clients[1].create_index(&ks, &idx).await.unwrap();
+    clients[0].create_keyspace(&names[0], &[]).await.unwrap();
+    assert!(matches!(
+        clients[0].create_keyspace(&names[0], &[idx]).await,
+        Err(zeta_core::Error::AlreadyExists(_))
+    ));
+    // An unknown keyspace is answered as such.
+    assert!(matches!(
+        clients[1].get("nowhere", &tuple![1u64]).await,
+        Err(zeta_core::Error::KeyspaceNotFound(_))
+    ));
 }

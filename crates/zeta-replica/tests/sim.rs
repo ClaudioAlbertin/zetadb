@@ -1595,6 +1595,8 @@ impl Sim {
                             KS.into(),
                             vec![IndexDef::new(UNIQ, true)],
                             true,
+                            // One range, the meta range: placed there.
+                            1,
                         ));
                         // Each client's session (R-API-6).
                         for c in 0..CLIENTS {
@@ -1702,7 +1704,9 @@ fn replay(
             ipb::command::Cmd::RegisterSession(r) => {
                 model.register_session(wire::session_from_pb(&r.session).unwrap());
             }
-            ipb::command::Cmd::CreateIndex(_) => unreachable!("not used here"),
+            ipb::command::Cmd::CreateIndex(_) | ipb::command::Cmd::InstallCatalog(_) => {
+                unreachable!("not used here")
+            }
         }
     }
     (model, results, history, txn_results)

@@ -14,7 +14,7 @@ deterministic simulation, grows with the code from the start.
 |---|---|---|
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
-| 3 | Multiple ranges, timestamps and transactions | mostly done (2026-12-18): fixed ranges, routing, cross-range transactions; meta range and splits to do |
+| 3 | Multiple ranges, timestamps and transactions | mostly done (2026-12-18): fixed ranges, routing, cross-range transactions, the meta range; splits to do |
 | 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; the read-mode gaps of T-066 to do |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
@@ -174,8 +174,8 @@ Still to do:
 
 ## Stage 3 — Multiple ranges, timestamps and transactions
 
-- **Ranges.** Ranges and the partition map (a meta range). Automatic splits
-  by size and by load (R-PART-1..2). The plan is in
+- **Ranges.** Ranges, the directory of keyspaces in a meta range, and
+  automatic splits by size and by load (R-PART-1..2). The plan is in
   `proposals/multi-raft.md`, steps M1 to M6. M1, one log shared by
   every group on a node, is done (E-0078). M2's storage half is done:
   each range has its own span of keys and state in the shared engine,
@@ -184,8 +184,10 @@ Still to do:
   (E-0082). The server runs a fixed set of ranges, created with the
   cluster, and the client routes each request to its keyspace's range
   leader (E-0084): M2 is done, short of its benchmark. Any node now
-  forwards a request to its range's leader (E-0087). Next: the meta range
-  (M3).
+  forwards a request to its range's leader (E-0087). The meta range (M3)
+  is done: range 0 holds every keyspace's definition, places new
+  keyspaces, and the other ranges install their definitions through
+  their own logs (E-0144). Next: splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
   - Cross-range parallel commit, ordered by locks (R-TXN-6, E-0117):

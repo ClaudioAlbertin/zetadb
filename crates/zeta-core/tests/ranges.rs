@@ -316,3 +316,121 @@ fn an_idle_range_reads_its_latest_state_past_the_horizon() {
     assert!(records_diff(|r| view.scan(r), &mi).is_none());
     assert_same_state(&idle, &mi, "paged scans of the idle range");
 }
+
+// spec: R-PART-6
+#[test]
+fn the_meta_range_places_keyspaces_and_ranges_install_them() {
+    let vfs = SimVfs::new();
+    let store = engine(&vfs);
+    let meta = Db::open_range(store.clone(), layout::META_RANGE).unwrap();
+    let other = Db::open_range(store.clone(), 1).unwrap();
+    let idx = [IndexDef {
+        name: "by_x".into(),
+        unique: false,
+    }];
+    // Only the meta range takes schema changes.
+    assert!(
+        other
+            .define_keyspace_at("a", &[], true, 2, Some(1))
+            .is_err()
+    );
+    // Fewest keyspaces first, lowest range on a tie.
+    let a = meta
+        .define_keyspace_at("a", &idx, true, 2, Some(1))
+        .unwrap();
+    let b = meta
+        .define_keyspace_at("b", &[], false, 2, Some(2))
+        .unwrap();
+    let c = meta.define_keyspace_at("c", &[], true, 2, Some(3)).unwrap();
+    assert_eq!(layout::range_of(a.id), 0);
+    assert_eq!(layout::range_of(b.id), 1);
+    assert_eq!(layout::range_of(c.id), 0);
+    assert_ne!(a.id, c.id);
+    // Idempotent for the same definition, refused for another.
+    assert_eq!(
+        meta.define_keyspace_at("b", &[], false, 2, Some(4))
+            .unwrap(),
+        b
+    );
+    assert!(matches!(
+        meta.define_keyspace_at("b", &idx, false, 2, Some(5)),
+        Err(Error::AlreadyExists(_))
+    ));
+    let dir = meta.directory();
+    assert_eq!(dir.version, 3);
+    assert_eq!(dir.locate("b").unwrap(), 1);
+    // The meta range's own keyspaces are in its catalog at once.
+    assert!(meta.catalog().get("a").is_ok() && meta.catalog().get("c").is_ok());
+    assert!(meta.catalog().get("b").is_err());
+    assert_eq!(meta.catalog_version(), 3);
+    assert!(meta.catalog_behind(&dir).unwrap().is_none());
+
+    // Range 1 is behind until it installs what is its own.
+    let i = other.catalog_behind(&dir).unwrap().unwrap();
+    assert_eq!(
+        (i.after, i.version, i.defs.clone()),
+        (0, 3, vec![b.clone()])
+    );
+    // A definition of another range is refused.
+    let wrong = CatalogInstall {
+        defs: vec![a.clone()],
+        ..i.clone()
+    };
+    assert!(other.install_catalog_at(&wrong, Some(1)).is_err());
+    other.install_catalog_at(&i, Some(1)).unwrap();
+    assert_eq!(other.catalog().get("b").unwrap().as_ref(), &b);
+    assert!(other.catalog_behind(&dir).unwrap().is_none());
+    let mut model = Model::new();
+    model.create_keyspace("b", &[]).unwrap();
+    let put = WriteOp::Put {
+        keyspace: "b".into(),
+        pk: zeta_core::tuple::Tuple(vec![zeta_core::tuple::Component::I64(1)]),
+        value: vec![1],
+        keys: None,
+        cond: None,
+    };
+    assert!(same(
+        &other
+            .write_batch_at(std::slice::from_ref(&put), Some(2))
+            .unwrap()[0],
+        &model.apply(&put)
+    ));
+
+    // An index added later reaches range 1 as a new version.
+    let b2 = meta.define_index_at("b", &idx[0], Some(6)).unwrap();
+    assert_eq!(b2.indexes.len(), 1);
+    let dir = meta.directory();
+    let i2 = other.catalog_behind(&dir).unwrap().unwrap();
+    assert_eq!(
+        (i2.after, i2.version, i2.defs.clone()),
+        (1, 4, vec![b2.clone()])
+    );
+    other.install_catalog_at(&i2, Some(3)).unwrap();
+    // An install computed before another applied changes nothing: here
+    // the first one again, which would take the index away.
+    other.install_catalog_at(&i, Some(4)).unwrap();
+    assert_eq!(other.catalog().get("b").unwrap().as_ref(), &b2);
+    assert_eq!(other.catalog_installs(), 2);
+    // Nor does one that names the right count but carries an older
+    // definition, as a leader whose directory lags would send.
+    let stale = CatalogInstall {
+        after: 2,
+        ..i.clone()
+    };
+    other.install_catalog_at(&stale, Some(5)).unwrap();
+    assert_eq!(other.catalog().get("b").unwrap().as_ref(), &b2);
+    assert!(other.catalog_behind(&dir).unwrap().is_none());
+
+    // Both survive a restart, the directory and the versions with them.
+    flush(&store);
+    drop((meta, other));
+    let store = engine(&vfs);
+    let meta = Db::open_range(store.clone(), layout::META_RANGE).unwrap();
+    let other = Db::open_range(store.clone(), 1).unwrap();
+    assert_eq!(meta.directory().version, 4);
+    assert_eq!(meta.directory().locate("a").unwrap(), 0);
+    assert_eq!(other.catalog_version(), 4);
+    assert_eq!(other.catalog_installs(), 3);
+    assert_eq!(other.catalog().get("b").unwrap().as_ref(), &b2);
+    assert!(other.catalog_behind(&meta.directory()).unwrap().is_none());
+}

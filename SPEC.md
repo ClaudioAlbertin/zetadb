@@ -770,15 +770,16 @@ The system tolerates, with no data loss:
     created (default 1). Every node holds a replica of every range, each
     range its own Raft group. A node refuses to start on data written with
     another count.
-  - **Placement.** A keyspace lives wholly in one range: range
-    FNV-1a-64(name) mod the count. Its records, index entries and catalog
-    entry are in that range, so a write never spans ranges because of an
-    index.
+  - **Placement.** A keyspace lives wholly in one range, which the meta
+    range chooses when the keyspace is created (R-PART-6). Its records,
+    index entries and catalog entry are in that range, so a write never
+    spans ranges because of an index.
   - **Routing.** A request goes to the leader of its keyspace's range. A
     node that does not lead that range forwards the request there, or
     answers `NOT_LEADER` with that range's leader if the request asks
-    not to be forwarded (R-WIRE-2). A client learns the count, and the
-    leaders a node knows of, with a topology request.
+    not to be forwarded (R-WIRE-2). A client learns the count, the
+    leaders a node knows of, and the ranges of the keyspaces it names,
+    with a topology request, and caches the ranges.
   - **Transactions.** A transaction whose keyspaces lie in different
     ranges goes to its anchor's range, the range of its first condition or
     else of its first operation, and the node that receives it coordinates
@@ -793,6 +794,30 @@ The system tolerates, with no data loss:
     A leader that has held a range for three election timeouts hands it
     to the preferred node once that node is active and has the whole
     log. Zones are not considered yet.
+- **R-PART-6** [DECIDED by the owner, 2026-12-19] **The meta range**
+  (step M3 of `proposals/multi-raft.md`, E-0144). Range 0 is the meta
+  range. It holds data like any range, and also the **directory**: every
+  keyspace's definition (its id, indexes and change-feed setting) and so
+  the range it lives in. There is one meta range, and it never splits.
+  - **Schema changes** go to the meta range, and nowhere else. Creating
+    a keyspace places it in the range that holds the fewest keyspaces,
+    the lowest-numbered on a tie, and gives it the next id of that
+    range's block. A change to a keyspace of the meta range takes effect
+    there in the same commit.
+  - **Installing.** Every other range installs the definitions of its own
+    keyspaces from the directory, as a command in its own log, so that
+    its replicas apply writes against the same definitions in the same
+    order. Its leader proposes the install once its replica of the meta
+    range shows the range behind. An install applies only after as many
+    installs as it names, so one computed before another applied changes
+    nothing, and never replaces a definition with an older one.
+  - **Answers.** A schema change is answered once the keyspace's range
+    has installed it, so a request after it finds it in place. A request
+    for a keyspace the directory holds but its range has not installed
+    yet waits for the install, up to its deadline. A request for a
+    keyspace a node's directory does not hold goes to the meta range,
+    whose leader answers `KEYSPACE_NOT_FOUND` only once its directory
+    holds every committed change and still lacks it.
 
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 

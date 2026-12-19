@@ -24,6 +24,10 @@ use crate::tuple::Tuple;
 use crate::types::*;
 use crate::vfs::Vfs;
 
+mod meta;
+pub use meta::{CatalogInstall, Directory};
+use meta::{load_catalog_version, load_directory};
+
 pub type DbOptions = LsmOptions;
 
 pub struct Db {
@@ -41,6 +45,12 @@ pub struct Db {
     /// indexes up to here: see [`Db::limit_freezes_to`].
     freeze_limit: std::sync::atomic::AtomicU64,
     catalog: RwLock<Arc<Catalog>>,
+    /// The meta range's directory: empty in every other range.
+    directory: RwLock<Arc<Directory>>,
+    /// The directory version this range's catalog matches (R-PART-6).
+    catalog_version: std::sync::atomic::AtomicU64,
+    /// How many installs this range's catalog has applied.
+    catalog_installs: std::sync::atomic::AtomicU64,
     /// Held for the duration of every write.
     writer: Mutex<WriterState>,
     /// How many keys cross-range transactions hold locked (R-TXN-6), for
@@ -100,6 +110,8 @@ impl Db {
         let store = Arc::new(Lsm::open(vfs, prefix, opts)?);
         let sys = layout::system_ks(0);
         let (catalog, state) = load_state(sys, &store)?;
+        let directory = load_directory(sys, &store)?;
+        let (catalog_version, catalog_installs) = load_catalog_version(sys, &store)?;
         // Each flushed memtable ends with the write that recorded its tag.
         let t = store.durable_tag();
         if t != state.applied {
@@ -115,6 +127,9 @@ impl Db {
             pinned: Mutex::new(None),
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             catalog: RwLock::new(Arc::new(catalog)),
+            directory: RwLock::new(Arc::new(directory)),
+            catalog_version: std::sync::atomic::AtomicU64::new(catalog_version),
+            catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),
             locks: std::sync::atomic::AtomicU64::new(state.locks),
             writer: Mutex::new(state),
         })
@@ -132,6 +147,8 @@ impl Db {
         }
         let sys = layout::system_ks(range);
         let (catalog, state) = load_state(sys, &store)?;
+        let directory = load_directory(sys, &store)?;
+        let (catalog_version, catalog_installs) = load_catalog_version(sys, &store)?;
         Ok(Db {
             store,
             shared: true,
@@ -139,6 +156,9 @@ impl Db {
             pinned: Mutex::new(None),
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             catalog: RwLock::new(Arc::new(catalog)),
+            directory: RwLock::new(Arc::new(directory)),
+            catalog_version: std::sync::atomic::AtomicU64::new(catalog_version),
+            catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),
             locks: std::sync::atomic::AtomicU64::new(state.locks),
             writer: Mutex::new(state),
         })
@@ -487,6 +507,13 @@ impl Db {
         let (catalog, state) = load_state(self.sys, &self.store)?;
         assert_eq!(state.applied, index, "snapshot install records its index");
         *self.catalog.write().expect("catalog lock poisoned") = Arc::new(catalog);
+        *self.directory.write().expect("directory lock poisoned") =
+            Arc::new(load_directory(self.sys, &self.store)?);
+        let (version, installs) = load_catalog_version(self.sys, &self.store)?;
+        self.catalog_version
+            .store(version, std::sync::atomic::Ordering::Release);
+        self.catalog_installs
+            .store(installs, std::sync::atomic::Ordering::Release);
         self.locks
             .store(state.locks, std::sync::atomic::Ordering::Release);
         *w = state;
@@ -812,7 +839,10 @@ impl Db {
         self.create_keyspace_at(name, indexes, true, None)
     }
 
-    /// [`Db::create_keyspace`] as the command at replicated log index `at`;
+    /// [`Db::create_keyspace`] as the command at replicated log index `at`.
+    /// For a database on its own: in a cluster, keyspaces are defined in
+    /// the meta range's directory ([`Db::define_keyspace_at`]) and
+    /// installed from there, and this would bypass the directory;
     /// `changes` says whether the keyspace keeps a change feed (R-CDC-5).
     pub fn create_keyspace_at(
         &self,

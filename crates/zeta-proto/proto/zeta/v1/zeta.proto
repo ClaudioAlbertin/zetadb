@@ -332,16 +332,29 @@ message CrossDecided {
 
 // How the cluster's keyspaces are split into ranges, and which node leads
 // each, as far as the answering node knows. Answered with `topology`.
-message TopologyRequest {}
+message TopologyRequest {
+  // Keyspaces whose ranges to report, at most 64.
+  repeated string keyspaces = 1;
+}
 
 message TopologyResponse {
   // The cluster's ranges, fixed when it was created. A keyspace lives
-  // wholly in range FNV-1a-64(name) mod `ranges`. Every request about a
-  // keyspace (and every operation of one transaction) goes to its range's
-  // leader; a transaction over keyspaces of different ranges is refused.
+  // wholly in one range, which the meta range (range 0) chose when the
+  // keyspace was created (R-PART-6). A request about a keyspace goes to
+  // its range's leader; a transaction to its anchor's (R-TXN-6). A
+  // schema change goes to the meta range.
   uint32 ranges = 1;
   // Each range's leader's client address; empty if unknown.
   repeated string leaders = 2;
+  // The requested keyspaces' ranges, in the order asked, as far as the
+  // node knows them.
+  repeated Placement placements = 3;
+}
+
+message Placement {
+  string keyspace = 1;
+  // Unset: the node knows no such keyspace (yet).
+  optional uint32 range = 2;
 }
 
 // A request's place in its client session (R-API-6).

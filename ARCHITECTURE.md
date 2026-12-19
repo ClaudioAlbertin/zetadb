@@ -13,8 +13,9 @@ shared log and engine, with transactions within and across ranges, HLC
 commit timestamps, MVCC reads as of a timestamp, read modes served by
 any replica fresh enough (strong, session, bounded, as of), and change
 feed subscriptions over several keyspaces, served by any replica, whose
-deletions are kept for a day. Range splits and the meta range do not
-exist yet (see ROADMAP).
+deletions are kept for a day. Range 0 is the meta range: it holds every
+keyspace's definition and places new keyspaces in the range with the
+fewest. Range splits do not exist yet (see ROADMAP).
 
 ## 1. Overview
 
@@ -161,14 +162,15 @@ ranges by keyspace id (below):
 | Record | `ks_id(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte, version, key set, counters (format 2 only), value |
 | Unique index entry | `ks_id · idx_id(u16) · enc(key) · 0x02` | `enc(pk)` |
 | Non-unique index entry | `ks_id · idx_id · enc(key) · 0x02 · enc(pk)` | empty |
-| Catalog | `sys · 0u16 · name` | `KeyspaceDef`: format byte (2), id, name, indexes, change feed flag (format 1 had none: off) |
-| Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock` |
+| Catalog | `sys · 0u16 · name` | `KeyspaceDef`: format byte (2), id, name, indexes, change feed flag (format 1 had none: off). Outside the meta range, written only by `InstallCatalog` |
+| Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock`, `catalog_version`, `catalog_installs`; in the meta range also `directory_version` |
 | Session (R-API-6) | `sys · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
 | Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
 | Cross-range lock, intent, record, marker (§3.3a) | `sys · 4u16 · key`, `sys · {5,6,7}u16 · txn id` | the holder; the prepared part; the coordinator's record; the outcome |
 | Change feed entry (R-CDC-1) | `sys · 8u16 · ks(u32) · commit_ts(u64 BE) · enc(pk)` | kind: live (0) or deleted (1) |
 | Delete marker | `sys · 9u16 · ks(u32) · enc(pk)` | commit_ts (u64 BE); purged with its feed entry after a day |
 | Marker purge (R-CDC-5) | `sys · 10u16 · ks(u32)` | `E` (u64 BE), then the pk of the last entry visited at `E`, if any |
+| Directory (R-PART-6) | `sys0 · 11u16 · name`, range 0 only | `KeyspaceDef`, as in the catalog; its id names the keyspace's range |
 
 A **range** is the unit that one Raft group replicates. Each range owns a block of 65,536 keyspace ids (E-0081): range `r` owns
 `[r << 16, (r + 1) << 16)`. The first id of the block, `sys = r << 16`,
@@ -436,12 +438,30 @@ flush job covers every group's appends.
 
 **Ranges in the server** (R-PART-5, E-0084). A cluster's range count is
 fixed when it is created (`Config::ranges`, kept in the data directory's
-`RANGES` file). A keyspace lives in range `keyspace_range(name)`, an
-FNV-1a hash; `zeta_proto::request_range` maps each request to its range
-for both server and client, and refuses a transaction across ranges. The
+`RANGES` file). A keyspace lives in the range the meta range chose for it
+(below); `zeta_proto::request_range` maps each request to its range for
+both server and client, given a lookup of keyspace ranges, and sends
+schema changes and unknown keyspaces to the meta range. The
 replica threads' inputs carry their range; each range has its own write
 batch, leader, read permits and quorum debt, and the ranges share one
 pacer, as they share the engine.
+
+**The meta range** (R-PART-6, E-0144). Range 0's system keyspace holds
+the directory (`DIRECTORY_INDEX`): every keyspace's definition, whose id
+names its range, and a version raised by each change
+(`zeta-core/src/db/meta.rs`). Creating a keyspace or an index is a
+command in range 0's log (`Db::define_keyspace_at`, `define_index_at`),
+which picks the range with the fewest keyspaces. Every range records the
+directory version its catalog matches and how many installs it applied.
+Each pass of a replica thread, the leader of a range whose catalog is
+behind its node's replica of the directory proposes an `InstallCatalog`
+command with what differs (`Db::catalog_behind`, `install_catalog_at`),
+one in flight per range. The meta range installs its own keyspaces in
+the directory's commit. The server routes by its replica of the
+directory (`Ctx::locate`), answers a schema change once the keyspace's
+range here has installed it, and holds a request for a keyspace that is
+in the directory but not yet in its range. A client caches each
+keyspace's range, asking a node with a topology request on a miss.
 
 **Replica threads** (R-PERF-4, E-0103). A replica thread is the loop that
 drives the ranges assigned to it. A node runs one replica thread
@@ -967,7 +987,7 @@ table lists each test and what it proves.
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
-| Range simulation | `zeta-replica/tests/ranges_sim.rs` | 3 nodes, each a `Store` of 3 ranges with the same keyspace name, under loss, duplication, delay, partitions and crashes with lost and torn log writes; small logs, so lagging ranges install snapshots of their own span: every key's history linearizable, every range's replicas converge (E-0082); a change feed consumer of six keyspaces in three ranges, reading from random replicas and resuming from saved places, matches an as-of read at every common watermark, with the funds of cross-range transfers adding up (R-VER-7, E-0142) |
+| Range simulation | `zeta-replica/tests/ranges_sim.rs` | 3 nodes, each a `Store` of 3 ranges with the same keyspace name, installed in each range by a hand-made `InstallCatalog` (the ranges are not numbered 0..n, so the directory's placement does not apply), under loss, duplication, delay, partitions and crashes with lost and torn log writes; small logs, so lagging ranges install snapshots of their own span: every key's history linearizable, every range's replicas converge (E-0082); a change feed consumer of six keyspaces in three ranges, reading from random replicas and resuming from saved places, matches an as-of read at every common watermark, with the funds of cross-range transfers adding up (R-VER-7, E-0142) |
 | Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes), clients writing, reading and sending transactions, each client in its own session and retrying writes with unknown outcomes (R-API-6): agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence, and linearizability of the clients' own history, checked black-box (below); tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges |

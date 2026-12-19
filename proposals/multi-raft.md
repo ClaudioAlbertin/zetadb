@@ -8,7 +8,10 @@ b) provisionally, and for question 5 not the proposed range tombstones
 but deletions in the installed run. Several groups run on a node under
 simulation (E-0082), and the server runs a fixed set of ranges with
 clients routing by keyspace (E-0084, R-PART-5): M2 is done, short of its
-benchmark. The questions in §6 still need the owner.
+benchmark. On 2026-12-19 the owner chose option (a) for question 3, with
+the meta range assigning placement and a single meta range that never
+splits; M3 is built that way (E-0144, R-PART-6). The other questions in
+§6 keep their provisional answers.
 
 Zeta today replicates one range: every node holds the whole keyspace in
 one Raft group. The spec asks for many ranges, each its own Raft group
@@ -102,7 +105,10 @@ measures.
 **M3. The partition map and routing.** A meta range holds the range
 descriptors. Clients cache it and route by key (R-WIRE-2). A wrong guess
 returns the right range's descriptor. Any node forwards a request it
-cannot serve.
+cannot serve. *As built (E-0144):* range 0 holds a directory of
+keyspaces, each placed whole in the range with the fewest, rather than
+range descriptors over the key space; clients cache each keyspace's
+range. Descriptors come with splits (M4).
 
 **M4. Splits.** A split is a Raft command in the range being split: it
 writes the new range's descriptor and meta, and both halves continue on
@@ -167,7 +173,9 @@ R-PART-3, P12).
      keyspaces. Simple and consistent, but one table cannot spread over
      several ranges, so single-table workloads do not scale.
 
-   Proposed: (b) for M2, (a) from M3.
+   Proposed: (b) for M2, (a) from M3. **Decided** by the owner on
+   2026-12-19: (a), with the meta range placing each new keyspace in the
+   range with the fewest, and one meta range (E-0144).
 4. **R-STOR-5 versus an engine per range.** Keep the shared engine
    (proposed), and revisit only with M2's measurements.
 5. **Installing one range's snapshot** into a shared engine must replace

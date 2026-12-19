@@ -96,10 +96,25 @@ How to use it:
   names, or let a node advertise a client address of its own, separate
   from its peer address (needed anyway for clients outside Kubernetes,
   behind NAT or a load balancer).
-- T-061 · 2026-12-18 · After Stage 4's commit timestamps, MVCC and CDC,
-  build the meta range (M3 of `proposals/multi-raft.md`): the
-  partition map held in a Raft group of its own, the step before
-  automatic splits. The owner set this order.
+- T-061 · 2026-12-18 · The meta range (M3) is built (E-0144). Left:
+  - a node whose replica of the meta range has not yet applied a new
+    keyspace routes requests for it to the meta range's leader, which
+    answers with a redirect if it does not lead the keyspace's range.
+    The meta leader confirms with a read permit before it answers
+    `KEYSPACE_NOT_FOUND`, but a node asked not to forward does not;
+  - a cross-range transaction's coordinator splits it by its own replica
+    of the directory: a keyspace created just before, which that replica
+    has not applied yet, goes to the meta range and fails there;
+  - a range's leader notices a directory change only on its loop's next
+    pass, up to a tick (100 ms) later: creating a keyspace outside the
+    meta range takes that long. Waking the ranges' threads when the
+    meta range applies a change would cut it;
+  - the range simulator installs hand-made definitions; no simulator
+    covers the directory with faults yet, nor the meta range's
+    directory after a snapshot install, nor installs past
+    `MAX_INSTALL` definitions;
+  - the directory has no cap beyond the ids per range, and each change
+    copies it whole.
 - T-035 · 2026-12-17 · Cut the hand-offs around a commit. Measured
   (E-0093): about 0.27 ms of 2.5 ms, most of it the wake-up of the request
   task from the replica thread; replies no longer wait for the whole

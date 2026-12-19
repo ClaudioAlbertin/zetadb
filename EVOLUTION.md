@@ -4658,3 +4658,53 @@ write with an unknown outcome had taken effect. Only operations that
 change no state at all may be fixed early. Models now say which those
 are (`Model::read_only`; reads, by default nothing). The database was
 right; the regression test is the reduced history.
+
+## E-0144 · 2026-12-19 · Decision · The meta range: one directory for every keyspace
+
+Step M3 of `proposals/multi-raft.md`, built at the owner's request, with
+the owner's answers to its questions (R-PART-6):
+
+- **The catalog lives in the meta range** (question 3, option a). Range 0
+  holds every keyspace's definition and assigns its id. A range applies
+  writes against definitions it installed through its own log, so its
+  replicas agree on them and on their order. Proposing a schema change
+  to every range on its own does not work: two concurrent changes could
+  be ordered differently in different ranges.
+- **The meta range assigns placement**, to the range with the fewest
+  keyspaces, instead of a hash of the name. Placement is then free to
+  change later (splits, moves) without clients computing it, and
+  keyspaces spread evenly however they are named. Clients learn a
+  keyspace's range with a topology request and cache it; until ranges
+  split or move, an entry never goes stale.
+- **One meta range that never splits.** The directory holds one small
+  entry per keyspace, so it fits one range for any plausible count.
+  CockroachDB's two-level meta1/meta2 addressing exists for range
+  descriptors in the millions ([cockroachdb.md](research/cockroachdb.md)
+  [unverified]); revisit if Zeta ever needs that.
+
+How it is built, and why:
+
+- **The meta range is range 0 and holds data too.** A single-range
+  cluster, the default, then needs no install step at all: a change to a
+  keyspace of the meta range is written to its catalog in the same
+  commit as the directory.
+- **Installs are reconciled, not pushed.** Each range records the
+  directory version its catalog matches. A range's leader compares it
+  with its own node's replica of the meta range, which every node holds,
+  and proposes what is missing. A crash between the directory commit and
+  an install loses nothing: the next leader sees the range behind.
+- **An install names how many installs came before it**, and applies
+  only on a match. Versions alone were not enough: after a leader
+  change, an install computed from an older directory could apply after
+  a newer one and take an index away. A range applying installs in
+  sequence cannot regress.
+- **A schema change waits for its range to install it** before it is
+  answered, and a request that finds a keyspace in the directory but not
+  yet in its range's catalog waits too, instead of failing. The owner
+  had allowed that failure to be a retryable error; waiting in the
+  server is simpler for clients and costs nothing in the normal case.
+- **Pre-release format and wire changes:** a log command to install
+  definitions and a range count on keyspace creation; a topology request
+  that names keyspaces and returns their ranges; and the hash placement
+  (`keyspace_range`) removed.
+

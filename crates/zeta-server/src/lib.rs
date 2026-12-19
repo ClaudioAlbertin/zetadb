@@ -476,6 +476,27 @@ pub struct Server {
 }
 
 impl Ctx {
+    /// The range holding keyspace `name`, as this node's replica of the
+    /// meta range's directory says (R-PART-6).
+    fn locate(&self, name: &str) -> Option<u32> {
+        self.dbs[layout::META_RANGE as usize]
+            .directory()
+            .locate(name)
+            .ok()
+    }
+
+    /// Whether keyspace `name` is in the directory, but its range's
+    /// replica here does not hold that definition yet.
+    fn installing(&self, name: &str) -> bool {
+        let dir = self.dbs[layout::META_RANGE as usize].directory();
+        let Ok(def) = dir.keyspaces.get(name) else {
+            return false;
+        };
+        let Some(db) = self.dbs.get(layout::range_of(def.id) as usize) else {
+            return false;
+        };
+        db.catalog().by_name.get(name) != Some(def)
+    }
     /// Nanoseconds since `epoch`, the clock of the read gates and the
     /// admin endpoint.
     fn started_ns(&self) -> u64 {
@@ -712,6 +733,8 @@ impl Server {
                 (x.db().clone(), x.read_gate())
             })
             .unzip();
+        let dbs: Vec<Arc<Db>> = dbs;
+        let meta = dbs[layout::META_RANGE as usize].clone();
         // The clock of read gates and the pacer.
         let epoch = Instant::now();
         let members: Members = Arc::default();
@@ -756,6 +779,8 @@ impl Server {
                 book: book.clone(),
                 book_seen: 0,
                 next_reconcile: Instant::now(),
+                meta: meta.clone(),
+                installs: HashMap::new(),
                 single,
                 cfg: cfg.clone(),
                 waiting: HashMap::new(),
@@ -950,6 +975,12 @@ struct Driver {
     book: Arc<PeerBook>,
     book_seen: u64,
     next_reconcile: Instant,
+    /// This node's replica of the meta range, whose directory the ranges
+    /// this thread leads install from (R-PART-6).
+    meta: Arc<Db>,
+    /// Each range's last install proposed: after how many installs, and
+    /// when.
+    installs: HashMap<u32, (u64, Instant)>,
     single: bool,
     cfg: Config,
     waiting: HashMap<Token, Waiter>,
@@ -1071,6 +1102,7 @@ impl Driver {
                 // Spread range leaders over the nodes (R-PART-3).
                 self.store.balance();
                 self.reconcile();
+                self.install_catalogs();
             }
             self.ready();
             if let Some((ack, until)) = &shutdown
@@ -1144,6 +1176,37 @@ impl Driver {
         }
     }
 
+    /// In each range this node leads, install what the meta range's
+    /// directory holds for it and its catalog lacks (R-PART-6). One
+    /// install in flight per range: another follows once it applied, or
+    /// after [`INSTALL_RETRY`] if it was lost.
+    fn install_catalogs(&mut self) {
+        let dir = self.meta.directory();
+        let now = Instant::now();
+        for (range, mut x) in self.store.replicas_mut() {
+            if !x.is_leader() || dir.version <= x.db().catalog_version() {
+                continue;
+            }
+            let after = x.db().catalog_installs();
+            if self
+                .installs
+                .get(&range)
+                .is_some_and(|(a, at)| *a == after && now.duration_since(*at) < INSTALL_RETRY)
+            {
+                continue;
+            }
+            match x.db().catalog_behind(&dir) {
+                Ok(Some(i)) => {
+                    if x.propose_install(&i) {
+                        self.installs.insert(range, (after, now));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("range {range}: cannot compare its catalog: {e}"),
+            }
+        }
+    }
+
     /// Tell the replica about every tick period that has ended.
     fn catch_up_clock(&mut self) {
         let now = Instant::now();
@@ -1211,7 +1274,11 @@ impl Driver {
             }
             Input::CreateKeyspace(range, name, idx, changes, reply) => {
                 let t = self.token(Waiter::Write(reply));
-                self.propose(range, Proposal::CreateKeyspace(t, name, idx, changes));
+                let ranges = self.cfg.ranges;
+                self.propose(
+                    range,
+                    Proposal::CreateKeyspace(t, name, idx, changes, ranges),
+                );
             }
             Input::CreateIndex(range, ks, idx, reply) => {
                 let t = self.token(Waiter::Write(reply));
@@ -2375,7 +2442,7 @@ async fn execute(
     let range = req
         .op
         .as_ref()
-        .and_then(|op| wire::request_range(op, ctx.cfg.ranges).ok())
+        .and_then(|op| wire::request_range(op, ctx.cfg.ranges, |k| ctx.locate(k)).ok())
         .unwrap_or(0);
     // A request that meets a cross-range transaction's lock did nothing:
     // wait for the lock and run it again, decoded afresh (R-TXN-6).
@@ -2384,6 +2451,7 @@ async fn execute(
     let mut req = Some(req);
     let mut waiting = None;
     let mut unresolved = Duration::from_millis(1);
+    let mut confirmed = false;
     loop {
         let req = match req.take() {
             Some(r) => r,
@@ -2401,8 +2469,63 @@ async fn execute(
                 tokio::time::sleep(unresolved.min(deadline - now)).await;
                 unresolved = (unresolved * 2).min(MAX_LOCK_PAUSE);
             }
+            Err(Error::KeyspaceNotFound(k)) if !confirmed && !ctx.installing(&k) => {
+                // Not in this node's directory. As the meta range's
+                // leader, make sure the directory here has every change
+                // committed before answering so (R-PART-6); elsewhere, the
+                // request reached this node without asking to be
+                // forwarded, and the answer stands.
+                confirmed = true;
+                let meta = layout::META_RANGE;
+                if ctx.leaders[meta as usize].load(Ordering::Relaxed) != ctx.id
+                    || read_permit(ctx, meta, deadline).await.is_err()
+                    || ctx.locate(&k).is_none()
+                {
+                    return Err(Error::KeyspaceNotFound(k));
+                }
+            }
+            Err(Error::KeyspaceNotFound(k)) if ctx.installing(&k) => {
+                // Created, but its range has not installed it yet: that
+                // range's leader is about to (R-PART-6).
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(unavailable(format!(
+                        "keyspace {k} is not yet installed in its range"
+                    )));
+                }
+                tokio::time::sleep(INSTALL_PAUSE.min(deadline - now)).await;
+            }
             r => return r,
         }
+    }
+}
+
+/// How long a range's leader waits for an install it proposed before it
+/// proposes another.
+const INSTALL_RETRY: Duration = Duration::from_millis(500);
+
+/// Keyspaces one topology request may ask the ranges of.
+const MAX_PLACEMENTS: usize = 64;
+
+/// The pause between two looks at whether a range has installed a
+/// keyspace definition.
+const INSTALL_PAUSE: Duration = Duration::from_millis(2);
+
+/// Wait until the range holding keyspace `name` has installed the
+/// directory's definition of it (R-PART-6). A schema change's reply waits
+/// for this, so that a request after it finds the change in place.
+async fn wait_installed(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), Error> {
+    loop {
+        if !ctx.installing(name) {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(unavailable(format!(
+                "keyspace {name} is defined, but not yet installed in its range"
+            )));
+        }
+        tokio::time::sleep(INSTALL_PAUSE.min(deadline - now)).await;
     }
 }
 
@@ -2494,7 +2617,7 @@ async fn run(
         && !feed
         && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
     {
-        let range = wire::request_range(op, ctx.cfg.ranges)?;
+        let range = wire::request_range(op, ctx.cfg.ranges, |k| ctx.locate(k))?;
         let leader = ctx.leaders[range as usize].load(Ordering::Relaxed);
         if leader != ctx.id {
             if let Some(addr) = ctx.cfg.peers.get(&slot_of(leader)) {
@@ -2528,12 +2651,19 @@ async fn run(
             "only writes and transactions carry an origin".into(),
         ));
     }
-    let range = wire::request_range(&op, ctx.cfg.ranges)?;
+    let range = wire::request_range(&op, ctx.cfg.ranges, |k| ctx.locate(k))?;
+    // A schema change's keyspace: the reply waits until its range has
+    // installed the change (R-PART-6).
+    let installs = match &op {
+        Op::CreateKeyspace(c) => Some(c.name.clone()),
+        Op::CreateIndex(c) => Some(c.keyspace.clone()),
+        _ => None,
+    };
     let db = &ctx.dbs[range as usize];
     let (tx, rx) = oneshot::channel();
     match op {
         Op::Topology(_) => {
-            let leaders = ctx
+            let leaders: Vec<String> = ctx
                 .leaders
                 .iter()
                 // Unknown, or a single node (which has no peer addresses):
@@ -2543,11 +2673,26 @@ async fn run(
                     ctx.peer_addr(slot_of(id)).unwrap_or_default()
                 })
                 .collect();
+            let Op::Topology(t) = op else {
+                unreachable!("matched above")
+            };
+            if t.keyspaces.len() > MAX_PLACEMENTS {
+                return Err(Error::LimitExceeded("keyspaces in a topology request"));
+            }
+            let placements = t
+                .keyspaces
+                .into_iter()
+                .map(|k| pb::Placement {
+                    range: ctx.locate(&k),
+                    keyspace: k,
+                })
+                .collect();
             return Ok(pb::Response {
                 ts: 0,
                 result: Some(R::Topology(pb::TopologyResponse {
                     ranges: ctx.cfg.ranges,
                     leaders,
+                    placements,
                 })),
             });
         }
@@ -2682,8 +2827,7 @@ async fn run(
             let bytes = t.encoded_len() + 64;
             let txn = wire::txn_from_pb(t)?;
             zeta_core::model::check_txn(&txn)?;
-            let ranges = ctx.cfg.ranges;
-            let parts = coord::split(&txn, |k| layout::keyspace_range(k, ranges));
+            let parts = coord::split(&txn, |k| ctx.locate(k).unwrap_or(layout::META_RANGE));
             if parts.len() > 1 {
                 // Across ranges: this node coordinates (R-TXN-6). The
                 // origin is not used: such a transaction is not yet
@@ -2757,6 +2901,9 @@ async fn run(
         Ok(Err(_)) => return Err(unknown_outcome()),
         Err(_) => return Err(unknown_outcome()),
     };
+    if let Some(name) = installs {
+        wait_installed(ctx, &name, deadline).await?;
+    }
     // The write's commit timestamp, or a later one: enough for a session
     // to read its writes (R-CONS-6).
     // The write is in: a failure to read the timestamp only leaves the

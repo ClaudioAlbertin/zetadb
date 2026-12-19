@@ -59,11 +59,13 @@ use raft::prelude::{
 use raft::{
     Config, GetEntriesContext, RawNode, ReadOnlyOption, SnapshotStatus, StateRole, Storage,
 };
+use zeta_core::catalog::KeyspaceDef;
 use zeta_core::lsm::pace::Debt;
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::Vfs;
 use zeta_core::{
-    BatchOp, BatchResult, Db, DbOptions, Error, IndexDef, Origin, TxnOutcome, WriteOutcome,
+    BatchOp, BatchResult, CatalogInstall, Db, DbOptions, Error, IndexDef, Origin, TxnOutcome,
+    WriteOutcome,
 };
 use zeta_proto::{self as wire, ipb};
 
@@ -138,7 +140,9 @@ pub enum Proposal {
     /// its own; a transaction is all or nothing (R-TXN-1, R-TXN-3).
     Write(Vec<(Token, Prepared)>),
     /// A keyspace: its name, indexes, and whether it keeps a change feed.
-    CreateKeyspace(Token, String, Vec<IndexDef>, bool),
+    /// In the meta range: name, indexes, whether it keeps a change feed,
+    /// and the cluster's range count to place it in (R-PART-6).
+    CreateKeyspace(Token, String, Vec<IndexDef>, bool, u32),
     CreateIndex(Token, String, IndexDef),
     /// Register a client session (R-API-6); answered with `Reply::Ok`.
     RegisterSession(Token, u128),
@@ -1099,6 +1103,7 @@ impl Replica {
             cmd: Some(ipb::command::Cmd::Advance(ipb::Advance {})),
             origin: None,
             ts: now,
+            ranges: 0,
         }
         .encode_to_vec();
         // Dropped (for instance during a leadership transfer): the next
@@ -1238,7 +1243,7 @@ impl Replica {
 
     /// Propose a command. Replies arrive in [`Output::replies`].
     pub fn propose(&mut self, p: Proposal) {
-        let (cmd, waiting) = match p {
+        let (cmd, waiting, ranges) = match p {
             Proposal::Write(ops) => {
                 if !self.is_leader() {
                     let tokens = ops.into_iter().map(|(t, _)| t).collect();
@@ -1249,13 +1254,14 @@ impl Replica {
                 self.propose_data(data, Waiting::Write(tokens), Some(batch));
                 return;
             }
-            Proposal::CreateKeyspace(t, name, idx, changes) => (
+            Proposal::CreateKeyspace(t, name, idx, changes, n) => (
                 ipb::command::Cmd::CreateKeyspace(wire::pb::CreateKeyspaceRequest {
                     name,
                     indexes: wire::index_defs_to_pb(&idx),
                     changes: Some(changes),
                 }),
                 Waiting::Admin(t),
+                n,
             ),
             Proposal::CreateIndex(t, keyspace, idx) => (
                 ipb::command::Cmd::CreateIndex(wire::pb::CreateIndexRequest {
@@ -1263,6 +1269,7 @@ impl Replica {
                     index: wire::index_defs_to_pb(std::slice::from_ref(&idx)).pop(),
                 }),
                 Waiting::Admin(t),
+                0,
             ),
             Proposal::RegisterSession(t, id) => (
                 ipb::command::Cmd::RegisterSession(wire::pb::RegisterSessionRequest {
@@ -1271,6 +1278,7 @@ impl Replica {
                     session: wire::session_to_pb(id),
                 }),
                 Waiting::Admin(t),
+                0,
             ),
         };
         if !self.is_leader() {
@@ -1282,9 +1290,32 @@ impl Replica {
             // Only older versions' single-transaction entries carry one.
             origin: None,
             ts: self.hlc.now(),
+            ranges,
         }
         .encode_to_vec();
         self.propose_data(data, waiting, None);
+    }
+
+    /// As leader, propose installing keyspace definitions from the meta
+    /// range's directory at `version` (R-PART-6). Nobody waits for it: the
+    /// caller sees it applied in [`Db::catalog_version`]. Whether it was
+    /// proposed.
+    pub fn propose_install(&mut self, i: &CatalogInstall) -> bool {
+        if !self.is_leader() || self.paused() {
+            return false;
+        }
+        let data = ipb::Command {
+            cmd: Some(ipb::command::Cmd::InstallCatalog(ipb::InstallCatalog {
+                version: i.version,
+                defs: i.defs.iter().map(|d| d.encode().into()).collect(),
+                after: i.after,
+            })),
+            origin: None,
+            ts: self.hlc.now(),
+            ranges: 0,
+        }
+        .encode_to_vec();
+        self.node.propose(vec![], data).is_ok()
     }
 
     fn propose_data(&mut self, data: Vec<u8>, waiting: Waiting, batch: Option<Batch>) {
@@ -1786,7 +1817,10 @@ impl Replica {
                 let idx: Vec<_> = c.indexes.into_iter().map(wire::index_def_from_pb).collect();
                 // Always set by the proposer, which resolves the default.
                 let changes = c.changes.unwrap_or(true);
-                let r = self.db.create_keyspace_at(&c.name, &idx, changes, at);
+                let r = self
+                    .db
+                    .define_keyspace_at(&c.name, &idx, changes, cmd.ranges, at)
+                    .map(drop);
                 if let Err(e) = &r
                     && fatal(e)
                 {
@@ -1796,12 +1830,32 @@ impl Replica {
             }
             Some(ipb::command::Cmd::CreateIndex(c)) => {
                 let r = match c.index {
-                    Some(i) => {
-                        self.db
-                            .create_index_at(&c.keyspace, &wire::index_def_from_pb(i), at)
-                    }
+                    Some(i) => self
+                        .db
+                        .define_index_at(&c.keyspace, &wire::index_def_from_pb(i), at)
+                        .map(drop),
                     None => Err(Error::InvalidArgument("missing index".into())),
                 };
+                if let Err(e) = &r
+                    && fatal(e)
+                {
+                    return Err(io_err(e));
+                }
+                Applied::Admin(r)
+            }
+            Some(ipb::command::Cmd::InstallCatalog(c)) => {
+                let defs = c
+                    .defs
+                    .iter()
+                    .map(|d| KeyspaceDef::decode(d))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| bad(format!("bad definition at {index}: {e}")))?;
+                let i = CatalogInstall {
+                    after: c.after,
+                    version: c.version,
+                    defs,
+                };
+                let r = self.db.install_catalog_at(&i, at);
                 if let Err(e) = &r
                     && fatal(e)
                 {
@@ -2052,7 +2106,7 @@ mod tests {
             settle(&mut r);
         }
         assert!(r.is_leader());
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true));
+        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
         settle(&mut r);
         let put = |pk: u64, v: u8| WriteOp::Put {
             keyspace: "k".into(),
@@ -2069,6 +2123,7 @@ mod tests {
             cmd: Some(ipb::command::Cmd::Txn(wire::txn_to_pb(&txn))),
             origin: None,
             ts: 0,
+            ranges: 0,
         }
         .encode_to_vec();
         r.node.propose(vec![], data).unwrap();
@@ -2106,7 +2161,7 @@ mod tests {
             }
         }
         assert!(r.is_leader());
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true));
+        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
         for _ in 0..5 {
             r.handle_ready().unwrap();
         }
@@ -2155,7 +2210,7 @@ mod tests {
         while !r.is_leader() {
             step(&mut r);
         }
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true));
+        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
         for _ in 0..5 {
             step(&mut r);
         }

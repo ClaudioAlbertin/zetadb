@@ -688,49 +688,25 @@ pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
     })
 }
 
-/// The range a request goes to in a cluster of `ranges` ranges: its
-/// keyspace's (`layout::keyspace_range`), or for a registration the one
-/// it names. A transaction goes to its anchor's (R-TXN-6); a topology
-/// request goes anywhere (range 0).
-pub fn request_range(op: &pb::request::Op, ranges: u32) -> Result<u32, Error> {
+/// The keyspace whose range a request goes to: its own, or for a
+/// transaction its anchor's, the keyspace of its first condition or else
+/// of its first operation (R-TXN-6). `None` for a request that names no
+/// keyspace, or a schema change.
+pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
     use pb::request::Op;
-    let ks = |name: &str| zeta_core::layout::keyspace_range(name, ranges);
-    Ok(match op {
-        Op::CreateKeyspace(c) => ks(&c.name),
-        Op::CreateIndex(c) => ks(&c.keyspace),
-        Op::Put(p) => ks(&p.keyspace),
-        Op::AddKeys(p) => ks(&p.keyspace),
-        Op::RemoveKeys(p) => ks(&p.keyspace),
-        Op::Delete(p) => ks(&p.keyspace),
-        Op::Add(p) => ks(&p.keyspace),
-        Op::Get(g) => ks(&g.keyspace),
-        Op::GetBy(g) => ks(&g.keyspace),
-        Op::Scan(s) => ks(&s.keyspace),
-        Op::Changes(c) => ks(&c.keyspace),
-        Op::Topology(_) => 0,
-        Op::Cross(c) => {
-            if c.range >= ranges {
-                return Err(Error::InvalidArgument(format!(
-                    "range {} does not exist; the cluster has {ranges}",
-                    c.range
-                )));
-            }
-            c.range
-        }
-        Op::RegisterSession(r) => {
-            if r.range >= ranges {
-                return Err(Error::InvalidArgument(format!(
-                    "range {} does not exist; the cluster has {ranges}",
-                    r.range
-                )));
-            }
-            r.range
-        }
+    Some(match op {
+        Op::Put(p) => &p.keyspace,
+        Op::AddKeys(p) => &p.keyspace,
+        Op::RemoveKeys(p) => &p.keyspace,
+        Op::Delete(p) => &p.keyspace,
+        Op::Add(p) => &p.keyspace,
+        Op::Get(g) => &g.keyspace,
+        Op::GetBy(g) => &g.keyspace,
+        Op::Scan(s) => &s.keyspace,
+        Op::Changes(c) => &c.keyspace,
         Op::Txn(t) => {
-            // A transaction across ranges goes to its anchor: the range of
-            // its first condition, or else of its first operation (R-TXN-6).
             use pb::txn_op::Op as T;
-            let first = t
+            return t
                 .conditions
                 .first()
                 .map(|c| c.keyspace.as_str())
@@ -745,10 +721,49 @@ pub fn request_range(op: &pb::request::Op, ranges: u32) -> Result<u32, Error> {
                         })
                     })
                 });
-            first.map_or(0, ks)
         }
+        Op::CreateKeyspace(_)
+        | Op::CreateIndex(_)
+        | Op::Topology(_)
+        | Op::Cross(_)
+        | Op::RegisterSession(_) => return None,
     })
 }
+
+/// The range a request goes to in a cluster of `ranges` ranges, where
+/// `locate` says which range holds a keyspace, as the meta range's
+/// directory does (R-PART-6): its keyspace's range, or for a registration
+/// the one it names. A schema change goes to the meta range, and so does
+/// a request about a keyspace `locate` does not know, where the directory
+/// is. A topology request goes anywhere (range 0).
+pub fn request_range(
+    op: &pb::request::Op,
+    ranges: u32,
+    locate: impl Fn(&str) -> Option<u32>,
+) -> Result<u32, Error> {
+    use pb::request::Op;
+    let named = |range: u32| {
+        if range >= ranges {
+            return Err(Error::InvalidArgument(format!(
+                "range {range} does not exist; the cluster has {ranges}"
+            )));
+        }
+        Ok(range)
+    };
+    match op {
+        Op::Cross(c) => return named(c.range),
+        Op::RegisterSession(r) => return named(r.range),
+        Op::CreateKeyspace(_) | Op::CreateIndex(_) => return Ok(META_RANGE),
+        Op::Topology(_) => return Ok(0),
+        _ => {}
+    }
+    Ok(request_keyspace(op)
+        .and_then(locate)
+        .filter(|r| *r < ranges)
+        .unwrap_or(META_RANGE))
+}
+
+pub use zeta_core::layout::META_RANGE;
 
 pub fn session_to_pb(id: u128) -> bytes::Bytes {
     bytes::Bytes::copy_from_slice(&id.to_be_bytes())
