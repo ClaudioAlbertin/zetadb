@@ -10,9 +10,9 @@
 **Current state (2026-12-19): stages 3 and 4 in progress.** A cluster of 1
 or 3 nodes runs a fixed set of ranges, each its own Raft group over a
 shared log and engine, with transactions within and across ranges, HLC
-commit timestamps, MVCC reads as of a timestamp, and the change feed
-index. Range splits and the meta range, read modes on the wire and CDC
-subscriptions do not exist yet (see ROADMAP).
+commit timestamps, MVCC reads as of a timestamp, and change feeds readable in the core.
+Range splits and the meta range, read modes on the wire, and change
+feeds on the wire do not exist yet (see ROADMAP).
 
 ## 1. Overview
 
@@ -201,6 +201,12 @@ and ends with the watermark `W`; pages of a round keep its `W`. The
 cursor holds the keyspace, the round's start and `W`, and the last entry
 read. A read from the beginning skips delete markers; `limit` bounds the
 entries visited, so a page may hold fewer changes. Not yet on the wire.
+A round must finish within the history window or its next page fails
+with `SnapshotExpired` (T-062); a cursor does not record the key bounds;
+a replica behind a cursor answers `NotResolved`; and a consumer that
+restarts an unfinished bootstrap discards what it applied, since a
+bootstrap round leaves out deletions. One keyspace per call: merging
+keyspaces and ranges is the client's job.
 
 ### 3.3 Write path
 

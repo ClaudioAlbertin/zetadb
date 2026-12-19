@@ -15,7 +15,7 @@ deterministic simulation, grows with the code from the start.
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
 | 3 | Multiple ranges, timestamps and transactions | mostly done (2026-12-18): fixed ranges, routing, cross-range transactions; meta range and splits to do |
-| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, the CDC index; read modes on the wire and CDC subscriptions to do |
+| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, the CDC index and reading feeds in the core; read modes and feeds on the wire to do |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
 

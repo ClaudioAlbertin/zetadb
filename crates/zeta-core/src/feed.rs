@@ -118,7 +118,16 @@ impl Db {
         // A new round reads up to the resolved timestamp; a round under
         // way keeps its own.
         let upto = match pos.upto {
-            0 => self.resolved_ts()?,
+            0 => {
+                let resolved = self.resolved_ts()?;
+                // A start this replica has not resolved (a timestamp from
+                // the future, or a cursor from a replica ahead of this
+                // one) cannot be answered with a watermark yet.
+                if pos.from > resolved {
+                    return Err(Error::NotResolved { resolved });
+                }
+                resolved
+            }
             w => w,
         };
         if upto <= pos.from {
@@ -155,9 +164,12 @@ impl Db {
         let mut changes = Vec::new();
         let mut visited = 0u32;
         let mut last = None;
+        // Whether an entry follows the last one visited.
+        let mut more = false;
         let bootstrap = pos.from == 0;
         at.view.scan(lo, hi, false, |k, v| {
             if visited == req.limit {
+                more = true;
                 return Ok(false);
             }
             visited += 1;
@@ -185,18 +197,6 @@ impl Db {
             changes.push(Change { pk, ts, record });
             Ok(true)
         })?;
-        // The page is full when the scan stopped on the limit: more may
-        // follow in this round.
-        let full = visited == req.limit && last.is_some();
-        let more = full && {
-            let after = last.as_deref().expect("set when full");
-            let mut any = false;
-            at.view.scan(Bound::Excluded(after), hi, false, |_, _| {
-                any = true;
-                Ok(false)
-            })?;
-            any
-        };
         Ok(if more {
             ChangesPage {
                 changes,

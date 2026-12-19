@@ -24,7 +24,10 @@ How to use it:
   2. ~~`subscribe` in the core~~ done (E-0136);
   3. the wire protocol and the server: streaming, served by followers
      where possible, on a budget (R-CDC-6), and the client library's
-     merge of ranges by lowest watermark;
+     merge of ranges by lowest watermark; a cursor on every event, not
+     only every page (R-CDC-4); retrying `NotResolved` on a follower;
+     and either a cursor that survives the history window mid-round or a
+     spec note that it does not (R-CDC-4, T-062);
   4. retention of delete markers and `CursorExpired`;
   5. the R-VER-7 conformance test in the simulator.
   Noticed while building step 1: a record created and deleted in one

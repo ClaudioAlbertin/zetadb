@@ -4481,3 +4481,14 @@ prefix, read pages of random sizes between writes and transactions, and
 at every watermark equal the model as of it; each change is the record's
 state at its own timestamp, which changed it. Seven mutations of the
 reader are caught.
+
+The fresh review of the reader found one bug: a start timestamp above
+the range's resolved timestamp (from the future, or a cursor from a
+replica ahead of this one) was answered with that timestamp as a
+watermark, claiming a state not yet resolved; `Timestamp(u64::MAX)`
+stuck a consumer for good. It now fails with `NotResolved`, tested. It
+also listed limits now documented rather than changed: a round fails
+past the history window (T-062), so restarting an unfinished bootstrap
+means discarding what was applied, as a bootstrap round leaves out
+deletions; a cursor does not record the key bounds; and pages, not
+events, carry cursors so far (R-CDC-4), for the wire step to add.

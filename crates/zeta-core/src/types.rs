@@ -403,6 +403,15 @@ pub struct ScanPage {
 }
 
 /// Where a change feed read starts (R-CDC-1).
+///
+/// A round's pages read at one timestamp, so a round must be finished
+/// within the history window, or its next page fails with
+/// `SnapshotExpired` (T-062). A consumer then continues from its last
+/// watermark's cursor; if it was still in its first round from
+/// `Beginning`, it discards what it applied and starts again, since that
+/// round leaves out deletions. A cursor does not record the key bounds:
+/// changing them mid-stream needs a new start. A replica behind the
+/// cursor answers `NotResolved`, to be retried.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChangesFrom {
     /// Every live record, then the changes after them.

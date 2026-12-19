@@ -271,4 +271,24 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
     ));
     db.changes(&req("a", ChangesFrom::Cursor(page.cursor)))
         .unwrap();
+    // A start the range has not resolved gets no watermark (R-CDC-3).
+    let resolved = db.resolved_ts().unwrap();
+    for t in [resolved + 1, u64::MAX] {
+        match db.changes(&req("a", ChangesFrom::Timestamp(t))) {
+            Err(Error::NotResolved { resolved: r }) => assert_eq!(r, resolved),
+            other => panic!("from {t}: {other:?}"),
+        }
+    }
+    let page = db
+        .changes(&req("a", ChangesFrom::Timestamp(resolved)))
+        .unwrap();
+    assert_eq!(page.watermark, Some(resolved));
+    // Page sizes are bounded.
+    for limit in [0, 1001] {
+        let r = ChangesRequest {
+            limit,
+            ..req("a", ChangesFrom::Beginning)
+        };
+        assert!(matches!(db.changes(&r), Err(Error::LimitExceeded(_))));
+    }
 }
