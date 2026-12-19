@@ -118,7 +118,7 @@ flowchart BT
 
 | Crate | Responsibility | Depends on |
 |---|---|---|
-| `zeta-core` | Tuple encoding, data model, engine (`Db`), the log-structured storage engine (`lsm/`), reference model, `Vfs` and simulated disk, CRC32C, deterministic PRNG. **No async runtime, no direct I/O** except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
+| `zeta-core` | Tuple encoding, data model, engine (`Db`), the log-structured storage engine (`lsm/`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. **No async runtime, no direct I/O** except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the request metrics it renders (`metrics.rs`: per-thread shards of atomic counters). The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator |
@@ -176,8 +176,9 @@ holds the range's system data above; its keyspaces take the ids after
 it. So all of a range's keys form one contiguous span
 (`layout::range_span`), which its snapshots copy and replace. Range 0 is
 `sys = 0` and keyspaces from 1: the layout from before ranges, so existing
-data is range 0 unchanged. Today a node runs range 0 alone; a `Db` opened
-with `Db::open_range` holds one range of an engine that others share.
+data is range 0 unchanged. A node runs a fixed set of ranges (`--ranges`,
+default 1), each a `Db` opened with `Db::open_range` on the engine they
+share.
 
 The `0x02` separator after a key makes exact lookups never match longer keys
 and sorts a tuple before its extensions. Tuple bounds map to byte bounds in
@@ -187,7 +188,10 @@ Each record stores its own key set, so deletes and key-set replacements can
 remove stale index entries without the client listing them (R-DATA-3).
 
 **Change feed.** A change feed is a per-keyspace, ordered index of what
-changed and when. In a keyspace that keeps one (E-0131, E-0132), every write of a
+changed and when. In a keyspace that keeps one (E-0131, E-0132; `create_keyspace` takes an
+optional `changes` flag, unset meaning the cluster's default, `--changes
+on|off`, on unless set; reading the feed of a keyspace without one is
+`InvalidArgument`), every write of a
 record moves its one change feed entry to the commit's timestamp, in the
 same engine commit, as a secondary index entry moves (`db::note_change`).
 The entry it removes is found from the commit timestamp of the record's
@@ -917,8 +921,15 @@ Bytes fields decode to `bytes::Bytes` (no copy out of the receive buffer); the
 conversion into core types currently copies values once. A write or
 transaction may carry an `Origin` (R-API-6), which the server passes into
 the log entry with the operation. A read may carry a `ReadMode`
-(R-CONS-3), and every response a timestamp (`Response.ts`, R-CONS-4); a
-`changes` request (op 24) reads one page of a change feed. Between nodes, `MSG_RAFT` and `MSG_PEER`
+(`session` timestamp, `bounded_ms` or `as_of`; none is strong, R-CONS-3),
+and every response a timestamp (`Response.ts`, R-CONS-4). A `changes`
+request (op 24) reads one page of a change feed: a keyspace, key
+bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a
+limit of 1 to 1000 entries and an optional round end `upto`; the
+response holds the changes, each with its cursor, the watermark if the
+round ended, the page's cursor and the replica's resolved timestamp.
+Error codes added with them: `SNAPSHOT_EXPIRED` (19), `NOT_RESOLVED`
+(20, between nodes only) and `CURSOR_EXPIRED` (21). Between nodes, `MSG_RAFT` and `MSG_PEER`
 frames use the same header, its request id naming the range.
 
 ## 5. Bounding and overload (R-LAT-2, R-API-3)
@@ -940,6 +951,7 @@ each limit and what happens when it is reached.
 | Request deadline | client-set, default 5 s | `DeadlineExceeded`; expired writes are never applied |
 | Scan page | 1000 records or 4 MiB | page ends; cursor returned |
 | Change feed pages read at once | 4 per node; a page visits at most 1000 entries (the client asks for 256) | `Overloaded`, retried by the client after 5 ms |
+| Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 
 ## 6. Testing architecture
@@ -958,7 +970,8 @@ table lists each test and what it proves.
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | 3 nodes, each a `Store` of 3 ranges with the same keyspace name, under loss, duplication, delay, partitions and crashes with lost and torn log writes; small logs, so lagging ranges install snapshots of their own span: every key's history linearizable, every range's replicas converge (E-0082); a change feed consumer of six keyspaces in three ranges, reading from random replicas and resuming from saved places, matches an as-of read at every common watermark, with the funds of cross-range transfers adding up (R-VER-7, E-0142) |
 | Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes), clients writing, reading and sending transactions, each client in its own session and retrying writes with unknown outcomes (R-API-6): agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence, and linearizability of the clients' own history, checked black-box (below); tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost |
+| Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark |
 | Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W7 vs Postgres, Redis, SQLite, TiKV and FoundationDB in identical containers |
 
 The linearizability checker itself reads only client-side records, so it
