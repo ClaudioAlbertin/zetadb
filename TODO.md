@@ -40,8 +40,9 @@ How to use it:
      creates-and-deletes a record, a mid-round cursor that crosses a
      purge, several keyspaces sharing the budget, and the client's
      handling of `CursorExpired`;
-  5. the R-VER-7 conformance test in the simulator, with leader changes
-     and restarts under a subscription.
+  5. ~~the R-VER-7 conformance test in the simulator~~ done (E-0142);
+     left: it reads replicas directly, not through the server and the
+     client's subscription, and never runs long enough to purge.
   Noticed while building step 3: the consumer test samples its cursor
   restarts and round ends at random but never across a server restart
   or leader change, which step 5 covers.

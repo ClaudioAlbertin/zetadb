@@ -222,6 +222,7 @@ struct Register;
 #[derive(Clone, Debug)]
 enum RegOp {
     Put(u64),
+    Delete,
     Get,
 }
 
@@ -233,6 +234,7 @@ impl linearize::Model for Register {
     fn step(&self, s: &Option<u64>, i: &RegOp, o: Option<&Option<u64>>) -> Option<Option<u64>> {
         match i {
             RegOp::Put(v) => Some(Some(*v)),
+            RegOp::Delete => Some(None),
             RegOp::Get => match o {
                 Some(seen) if seen != s => None,
                 _ => Some(*s),
@@ -251,6 +253,83 @@ struct Client {
     /// key.
     waiting: Option<(Token, u64, u64, usize, u64)>,
     next_at: u64,
+}
+
+/// Where a consumer resumes: each feed's position, and what it held.
+type Saved = (Vec<ChangesFrom>, Vec<BTreeMap<Tuple, Record>>);
+
+/// One change feed a consumer reads: a keyspace in a range.
+struct Feed {
+    range: u32,
+    keyspace: String,
+    from: ChangesFrom,
+    /// Where its current round ended, once it has.
+    watermark: Option<u64>,
+    done: bool,
+    /// The resolved timestamp its last page reported.
+    resolved: u64,
+}
+
+/// A consumer of change feeds across ranges (R-VER-7): it ends every
+/// feed's round at one timestamp, as the client's subscription does, and
+/// holds each feed's records. Now and then it loses what it read since
+/// its saved place, as a consumer that crashes would, and resumes there.
+struct Consumer {
+    feeds: Vec<Feed>,
+    state: Vec<BTreeMap<Tuple, Record>>,
+    target: Option<u64>,
+    emitted: u64,
+    saved: Option<Saved>,
+    next: usize,
+    checks: u64,
+}
+
+impl Consumer {
+    fn new() -> Consumer {
+        let feeds: Vec<Feed> = RANGES
+            .iter()
+            .flat_map(|r| [(*r, KS.to_string()), (*r, acct_ks(*r))])
+            .map(|(range, keyspace)| Feed {
+                range,
+                keyspace,
+                from: ChangesFrom::Beginning,
+                watermark: None,
+                done: false,
+                resolved: 0,
+            })
+            .collect();
+        Consumer {
+            state: vec![BTreeMap::new(); feeds.len()],
+            feeds,
+            target: None,
+            emitted: 0,
+            saved: None,
+            next: 0,
+            checks: 0,
+        }
+    }
+
+    /// Back to the saved place, or the beginning.
+    fn resume(&mut self) {
+        let (froms, state) = self.saved.clone().unwrap_or_else(|| {
+            (
+                vec![ChangesFrom::Beginning; self.feeds.len()],
+                vec![BTreeMap::new(); self.feeds.len()],
+            )
+        });
+        for (f, from) in self.feeds.iter_mut().zip(froms) {
+            f.from = from;
+            f.watermark = None;
+            f.done = false;
+        }
+        self.state = state;
+        self.target = None;
+    }
+
+    fn save(&mut self) {
+        let froms = self.feeds.iter().map(|f| f.from.clone()).collect();
+        self.saved = Some((froms, self.state.clone()));
+    }
 }
 
 struct Sim {
@@ -282,6 +361,7 @@ struct Sim {
     /// Per lock holder: how often a transaction waited or gave way to it.
     lock_waits: BTreeMap<u128, u32>,
     stats: BTreeMap<&'static str, u64>,
+    consumer: Option<Consumer>,
 }
 
 impl Sim {
@@ -348,6 +428,7 @@ impl Sim {
             moves: Vec::new(),
             recoveries: Vec::new(),
             lock_waits: BTreeMap::new(),
+            consumer: None,
             stats: BTreeMap::new(),
         }
     }
@@ -458,7 +539,7 @@ impl Sim {
                 op.ret = Some(now);
                 op.output = Some(match op.input {
                     RegOp::Get => v,
-                    RegOp::Put(_) => None,
+                    RegOp::Put(_) | RegOp::Delete => None,
                 });
             }
             Err(e) => {
@@ -500,12 +581,15 @@ impl Sim {
             let key = self.rng.below(KEYS as usize) as u64;
             let t = self.next_token;
             self.next_token += 1;
-            let put = self.rng.chance(1, 2);
-            let input = if put {
-                self.next_value += 1;
-                RegOp::Put(self.next_value)
-            } else {
-                RegOp::Get
+            // Deletions now and then, which change feeds keep as markers
+            // (R-CDC-1).
+            let input = match self.rng.below(8) {
+                0..=3 => {
+                    self.next_value += 1;
+                    RegOp::Put(self.next_value)
+                }
+                4 => RegOp::Delete,
+                _ => RegOp::Get,
             };
             let h = self.places.len();
             let list = self.history.entry((range, key)).or_default();
@@ -531,6 +615,17 @@ impl Sim {
                                 pk: tuple![key],
                                 value: v.to_be_bytes().to_vec(),
                                 keys: None,
+                                cond: None,
+                            }),
+                            None,
+                        ),
+                    )])),
+                    RegOp::Delete => x.propose(Proposal::Write(vec![(
+                        t,
+                        Prepared::new(
+                            BatchOp::Write(WriteOp::Delete {
+                                keyspace: KS.into(),
+                                pk: tuple![key],
                                 cond: None,
                             }),
                             None,
@@ -667,6 +762,171 @@ impl Sim {
         self.start_requests();
         self.start_transfer();
         self.send_steps();
+        self.feed_step();
+    }
+
+    /// The consumer reads one page of one feed, from a node picked at
+    /// random (R-VER-7).
+    fn feed_step(&mut self) {
+        let Some(mut c) = self.consumer.take() else {
+            return;
+        };
+        if self.rng.chance(1, 300) {
+            c.resume();
+            self.stat("feed_resumes");
+        }
+        if c.feeds.iter().all(|f| f.done) {
+            let w = c.feeds[0].watermark.unwrap();
+            if c.feeds.iter().all(|f| f.watermark == Some(w)) && w > c.emitted {
+                self.check_feeds(&mut c, w);
+                c.emitted = w;
+                if self.rng.chance(1, 2) {
+                    c.save();
+                }
+            }
+            let max = c.feeds.iter().filter_map(|f| f.watermark).max().unwrap();
+            let low = c.feeds.iter().map(|f| f.resolved).min().unwrap();
+            c.target = Some(max.max(low));
+            for f in &mut c.feeds {
+                f.done = false;
+            }
+        }
+        let n = c.feeds.len();
+        let i = (0..n)
+            .map(|k| (c.next + k) % n)
+            .find(|&k| !c.feeds[k].done)
+            .unwrap();
+        c.next = i + 1;
+        let node = self.rng.range(1, NODES + 1);
+        let limit = self.rng.range(1, 8) as u32;
+        let f = &c.feeds[i];
+        let req = ChangesRequest {
+            keyspace: f.keyspace.clone(),
+            start: std::ops::Bound::Unbounded,
+            end: std::ops::Bound::Unbounded,
+            from: f.from.clone(),
+            limit,
+            upto: c.target,
+        };
+        let res = match self.store(node).and_then(|s| s.replica(f.range)) {
+            Some(x) => x.db().changes(&req),
+            None => Err(Error::Unavailable("down".into())),
+        };
+        let page = match res {
+            Ok(p) => p,
+            // Elsewhere or later: a replica behind, a lock, a node down,
+            // a keyspace not yet created there.
+            Err(
+                Error::NotResolved { .. }
+                | Error::Locked { .. }
+                | Error::SnapshotExpired
+                | Error::Unavailable(_)
+                | Error::KeyspaceNotFound(_),
+            ) => {
+                self.consumer = Some(c);
+                return;
+            }
+            Err(e) => panic!("seed {}: feed {i}: {e:?}", self.seed),
+        };
+        let stop = (!page.changes.is_empty() && self.rng.chance(1, 5))
+            .then(|| self.rng.below(page.changes.len()));
+        for ch in &page.changes[..stop.map_or(page.changes.len(), |j| j + 1)] {
+            match &ch.record {
+                Some(r) => c.state[i].insert(ch.pk.clone(), r.clone()),
+                None => c.state[i].remove(&ch.pk),
+            };
+        }
+        let f = &mut c.feeds[i];
+        match stop {
+            Some(j) => f.from = ChangesFrom::Cursor(page.changes[j].cursor.clone()),
+            None => {
+                f.from = ChangesFrom::Cursor(page.cursor);
+                if let Some(w) = page.watermark {
+                    f.done = true;
+                    f.watermark = Some(w);
+                    f.resolved = page.resolved;
+                }
+            }
+        }
+        if self.rng.chance(1, 20) {
+            c.save();
+        }
+        self.consumer = Some(c);
+    }
+
+    /// At a watermark `w` common to all its feeds, the consumer holds
+    /// each feed's records as of `w`, read from any replica that can, and
+    /// the accounts' funds add up (R-VER-7, R-CDC-3).
+    fn check_feeds(&mut self, c: &mut Consumer, w: u64) {
+        let seed = self.seed;
+        for (i, f) in c.feeds.iter().enumerate() {
+            let mut want = None;
+            for id in 1..=NODES {
+                let Some(x) = self.store(id).and_then(|s| s.replica(f.range)) else {
+                    continue;
+                };
+                let Ok(at) = x.db().at(w) else {
+                    continue;
+                };
+                let mut m = BTreeMap::new();
+                let mut cursor = None;
+                loop {
+                    let page = match at.scan(&ScanRequest {
+                        keyspace: f.keyspace.clone(),
+                        index: None,
+                        start: std::ops::Bound::Unbounded,
+                        end: std::ops::Bound::Unbounded,
+                        reverse: false,
+                        limit: 1000,
+                        cursor,
+                    }) {
+                        Ok(p) => p,
+                        Err(Error::KeyspaceNotFound(_)) => break,
+                        Err(e) => panic!("seed {seed}: scan at {w}: {e:?}"),
+                    };
+                    m.extend(
+                        page.items
+                            .into_iter()
+                            .map(|i| (i.record.pk.clone(), i.record)),
+                    );
+                    match page.cursor {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
+                want = Some(m);
+                break;
+            }
+            match want {
+                Some(m) => assert_eq!(
+                    c.state[i], m,
+                    "seed {seed}: feed {} of range {} at watermark {w}",
+                    f.keyspace, f.range
+                ),
+                None => self.stat("feed_unchecked"),
+            }
+        }
+        // Transfers move funds between ranges: at a watermark common to
+        // all, once every account is there, they add up.
+        let accounts: Vec<i64> = c
+            .feeds
+            .iter()
+            .zip(&c.state)
+            .filter(|(f, _)| f.keyspace != KS)
+            .flat_map(|(_, s)| s.iter())
+            .filter(|(pk, _)| **pk < tuple![LOG_PK])
+            .map(|(_, r)| r.counters[0])
+            .collect();
+        if accounts.len() == RANGES.len() * ACCOUNTS as usize {
+            let total: i64 = accounts.iter().sum();
+            assert_eq!(
+                total,
+                FUNDS * accounts.len() as i64,
+                "seed {seed}: funds at watermark {w}"
+            );
+        }
+        c.checks += 1;
+        self.stat("feed_checks");
     }
 
     fn stat(&mut self, k: &'static str) {
@@ -1013,6 +1273,7 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     let mut sim = Sim::new(seed);
     sim.create_schema();
     sim.clients_on = true;
+    sim.consumer = Some(Consumer::new());
     for _ in 0..3_000 {
         sim.step();
     }
@@ -1029,6 +1290,27 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     }
     let ctx = format!("seed {seed}");
     check_transfers(&mut sim, &ctx);
+    // The feed consumer catches up with every write, checked against the
+    // database at each watermark on the way (R-VER-7).
+    let goal = RANGES
+        .iter()
+        .flat_map(|r| (1..=NODES).map(move |id| (*r, id)))
+        .map(|(r, id)| sim.store(id).unwrap().replica(r).unwrap().db().commit_ts())
+        .max()
+        .unwrap();
+    for _ in 0..20_000 {
+        if sim.consumer.as_ref().unwrap().emitted >= goal {
+            break;
+        }
+        sim.step();
+    }
+    let c = sim.consumer.as_ref().unwrap();
+    assert!(
+        c.emitted >= goal,
+        "{ctx}: the feed consumer reached only {} of {goal}, after {} checks",
+        c.emitted,
+        c.checks
+    );
     // Idle for seconds, every range's resolved timestamp still keeps up
     // with the clock on every replica: its leader proposes entries that
     // only move it (R-TXN-10).

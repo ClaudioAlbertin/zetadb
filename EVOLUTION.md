@@ -4631,3 +4631,18 @@ its cost is unmeasured.
 - **The retention** is a fixed day. R-CDC-5 names a setting,
   `cdc_retention`, and a disk budget; both wait (T-064), the setting
   because a new knob needs the owner's approval.
+
+## E-0142 · 2026-12-19 · Decision · The CDC conformance test
+
+R-VER-7 runs in the range simulator rather than a new one: it already
+has crashes, partitions, lost log writes, snapshots and cross-range
+transfers. Its clients now also delete keys, so feeds carry markers. A
+consumer reads six feeds (the register and account keyspaces of three
+ranges) one page a step from a random node, ending every round at one
+timestamp as the client's subscription does, and now and then goes back
+to a saved place, as a consumer that crashed would. At each common
+watermark every feed must equal an as-of read of its range on a replica
+that can serve one, and once all accounts exist their funds must add up.
+It reads replicas directly, not through the server, whose redirects the
+end-to-end tests cover. A mutant that drops deletions fails at once, and
+one that ignores the round's end never reaches a common watermark.
