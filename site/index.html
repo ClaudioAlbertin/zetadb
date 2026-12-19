@@ -3,195 +3,141 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>zetadb — a distributed key-value database that never loses an acknowledged write</title>
-<meta name="description" content="Zeta is a strongly consistent, distributed key-value database with explicit access paths, predictable tail latency and a test suite built on deterministic simulation. Written entirely by AI, against a spec.">
+<title>zetadb: a fast database that never loses a write</title>
+<meta name="description" content="Zeta is a distributed database that keeps your data safe when machines fail, stays fast under load, and is simple to run.">
 <meta name="theme-color" content="#0D0F14">
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjEyIDggNzYgMTMwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9InpldGFkYiI+CjxyZWN0IHg9IjE0IiB5PSIxMCIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iMTQiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9IjE4IiB3aWR0aD0iNzIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE0IiB5PSIyMiIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSI2Mi45MSIgeT0iMjYiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNTguNTciIHk9IjMwIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjU0LjIyIiB5PSIzNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSI0OS44NyIgeT0iMzgiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNDUuNTIiIHk9IjQyIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjQxLjE3IiB5PSI0NiIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIzNi44MyIgeT0iNTAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMzIuNDgiIHk9IjU0IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjI4LjEzIiB5PSI1OCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIyMy43OCIgeT0iNjIiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTkuNDMiIHk9IjY2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE1LjA5IiB5PSI3MCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iNzQiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9Ijc4IiB3aWR0aD0iNzIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE0IiB5PSI4MiIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iODYiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNjEuODMiIHk9IjkwIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjU3LjQ4IiB5PSI5NCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSI1My4xMyIgeT0iOTgiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iNDguNzgiIHk9IjEwMiIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSI0NC40MyIgeT0iMTA2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjQwLjA5IiB5PSIxMTAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMzUuNzQiIHk9IjExNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSIzMS4zOSIgeT0iMTE4IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjI3LjA0IiB5PSIxMjIiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMjIuNyIgeT0iMTI2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjE4LjM1IiB5PSIxMzAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9IjEzNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD4KPC9zdmc+">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Inter:wght@400;500;600&family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-:root{
-  --bg:#0D0F14; --bg2:#12151c; --line:#222733; --paper:#F3F1EC; --mute:#9AA0AE; --dim:#6b7183; --acc:#4C6FFF; --ok:#6fd3a0; --bad:#ff7a7a;
-  --inter:'Inter',system-ui,sans-serif; --sans:'Space Grotesk',system-ui,sans-serif; --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
-}
+:root{--bg:#0D0F14;--bg2:#12151c;--line:#222733;--paper:#F3F1EC;--mute:#9AA0AE;--dim:#6b7183;--acc:#4C6FFF;--ok:#6fd3a0;--bad:#ff7a7a;
+--sans:'Inter',system-ui,sans-serif;--disp:'Space Grotesk',system-ui,sans-serif;--mono:'JetBrains Mono',ui-monospace,Menlo,monospace}
 *{box-sizing:border-box;margin:0}
 html{scroll-behavior:smooth;background:var(--bg)}
-body{background:var(--bg);color:var(--paper);font:400 16px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
+body{background:var(--bg);color:var(--paper);font:400 16px/1.65 var(--sans);-webkit-font-smoothing:antialiased}
 a{color:inherit}
-code,pre,.mono{font-family:var(--mono)}
-.wrap{max-width:1120px;margin:0 auto;padding:0 28px}
-/* the Z is built from 2px lines every 4px: reuse that as the page's texture */
-.scan{background:repeating-linear-gradient(to bottom,rgba(243,241,236,.07) 0 2px,transparent 2px 4px)}
-nav{position:sticky;top:0;z-index:10;background:rgba(13,15,20,.82);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
-nav .wrap{display:flex;align-items:center;gap:28px;height:60px}
-nav .mark{height:30px;width:auto;display:block}
-nav .links{display:flex;gap:22px;margin-left:auto;font-size:14px;color:var(--mute)}
+.wrap{max-width:1040px;margin:0 auto;padding:0 28px}
+nav{position:sticky;top:0;z-index:10;background:rgba(13,15,20,.85);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;align-items:center;gap:28px;height:58px}
+nav .mark{height:28px;width:auto;display:block}
+nav .links{display:flex;gap:24px;margin-left:auto;font-size:14px;color:var(--mute)}
 nav .links a{text-decoration:none}nav .links a:hover{color:var(--paper)}
 .pill{font:500 12px var(--mono);color:var(--acc);border:1px solid rgba(76,111,255,.4);padding:3px 10px;border-radius:99px;white-space:nowrap}
-@media(max-width:820px){nav .links{display:none}nav .pill{margin-left:auto}}
+@media(max-width:760px){nav .links{display:none}nav .pill{margin-left:auto}}
 
-.hero{position:relative;padding:72px 0 72px;overflow:hidden}
-.hero::before{content:"";position:absolute;inset:0;background:repeating-linear-gradient(to bottom,rgba(243,241,236,.06) 0 2px,transparent 2px 4px);
-  -webkit-mask-image:radial-gradient(ellipse 70% 90% at 85% 0%,#000,transparent 70%);mask-image:radial-gradient(ellipse 70% 90% at 85% 0%,#000,transparent 70%)}
+.hero{position:relative;padding:76px 0 72px;overflow:hidden}
+.hero::before{content:"";position:absolute;inset:0;background:repeating-linear-gradient(to bottom,rgba(243,241,236,.06) 0 2px,transparent 2px 4px);-webkit-mask-image:radial-gradient(ellipse 70% 90% at 85% 0%,#000,transparent 70%);mask-image:radial-gradient(ellipse 70% 90% at 85% 0%,#000,transparent 70%)}
 .hero .wrap{position:relative}
-.hero .logo{width:min(340px,70%);display:block;margin:0 0 44px -6px}
+.hero .logo{width:min(280px,65%);margin:0 0 40px -4px}
 .hero .logo svg{width:100%;height:auto;display:block}
-h1{font:600 clamp(30px,4vw,48px)/1.1 var(--inter);letter-spacing:-.03em;max-width:18em}
+h1{font:600 clamp(32px,4.4vw,52px)/1.1 var(--sans);letter-spacing:-.035em;max-width:14em}
 h1 em{font-style:normal;color:var(--acc)}
-.lede{font:400 clamp(16px,1.5vw,18px)/1.65 var(--inter);color:var(--mute);max-width:42em;margin-top:22px}
-.lede b{color:var(--paper);font-weight:500}
-.cta{display:flex;gap:14px;flex-wrap:wrap;margin-top:38px}
-.btn{font:500 15px var(--sans);text-decoration:none;padding:12px 22px;border-radius:8px;border:1px solid var(--line);color:var(--paper)}
+.lede{font-size:clamp(17px,1.6vw,19px);color:var(--mute);max-width:36em;margin-top:22px}
+.cta{display:flex;gap:12px;flex-wrap:wrap;margin-top:32px}
+.btn{font:500 15px var(--sans);text-decoration:none;padding:11px 20px;border-radius:8px;border:1px solid var(--line)}
 .btn.p{background:var(--paper);color:var(--bg);border-color:var(--paper)}
 .btn:hover{border-color:var(--paper)}
-.facts{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-top:68px}
-.facts div{background:var(--bg);padding:22px 24px}
-.facts b{display:block;font:600 28px/1.1 var(--sans);letter-spacing:-.03em}
-.facts span{font-size:13.5px;color:var(--mute)}
-@media(max-width:760px){.facts{grid-template-columns:1fr 1fr}}
 
-section{padding:80px 0;border-top:1px solid var(--line)}
-.eyebrow{font:500 12px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--acc);margin-bottom:16px}
-h2{font:600 clamp(24px,3vw,34px)/1.15 var(--sans);letter-spacing:-.03em;max-width:22em}
-.sub{color:var(--mute);max-width:46em;margin-top:16px;font-size:16.5px}
-h3{font:600 18px/1.25 var(--sans);letter-spacing:-.02em;margin-bottom:8px}
-p+p{margin-top:14px}
-.grid{display:grid;gap:18px;margin-top:48px}
+section{padding:76px 0;border-top:1px solid var(--line)}
+.eyebrow{font:500 12px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--acc);margin-bottom:14px}
+h2{font:600 clamp(24px,3vw,34px)/1.15 var(--disp);letter-spacing:-.03em;max-width:20em}
+.sub{color:var(--mute);max-width:40em;margin-top:14px;font-size:17px}
+h3{font:600 18px/1.3 var(--disp);letter-spacing:-.015em;margin-bottom:6px}
+.grid{display:grid;gap:16px;margin-top:40px}
 .g2{grid-template-columns:repeat(2,1fr)}.g3{grid-template-columns:repeat(3,1fr)}
-@media(max-width:900px){.g3{grid-template-columns:1fr 1fr}}
-@media(max-width:640px){.g2,.g3{grid-template-columns:1fr}}
-.card{background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:26px 26px 28px;position:relative}
-.card p{color:var(--mute);font-size:15.5px}
-.card .tag{font:500 11px var(--mono);color:var(--dim);letter-spacing:.08em;text-transform:uppercase;margin-bottom:14px;display:block}
-.card .tag i{font-style:normal;color:var(--acc)}
-.card code{font-size:13px;color:var(--paper);background:rgba(243,241,236,.06);padding:1px 6px;border-radius:4px}
+@media(max-width:860px){.g3{grid-template-columns:1fr 1fr}}
+@media(max-width:620px){.g2,.g3{grid-template-columns:1fr}}
+.card{background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:24px}
+.card p{color:var(--mute);font-size:15px}
+.card .k{font:500 11px var(--mono);color:var(--acc);letter-spacing:.08em;text-transform:uppercase;display:block;margin-bottom:12px}
+code{font:13px var(--mono);background:rgba(243,241,236,.07);padding:1px 6px;border-radius:4px;color:var(--paper)}
 
-/* compare */
-.cmp{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:48px}
-@media(max-width:760px){.cmp{grid-template-columns:1fr}}
-.cmp .col{border:1px solid var(--line);border-radius:12px;padding:26px;background:var(--bg2)}
-.cmp .col.us{border-color:rgba(76,111,255,.5);box-shadow:0 0 0 1px rgba(76,111,255,.15) inset}
-.cmp ul{list-style:none;padding:0;margin-top:14px}
-.cmp li{padding:9px 0 9px 26px;position:relative;color:var(--mute);font-size:15.5px;border-top:1px solid var(--line)}
-.cmp li:first-child{border-top:0}
-.cmp li::before{content:"";position:absolute;left:2px;top:19px;width:12px;height:2px;background:var(--dim)}
-.cmp .us li::before{background:var(--acc)}
-.cmp li b{color:var(--paper);font-weight:500}
-
-/* code */
-pre{background:#0a0c10;border:1px solid var(--line);border-radius:12px;padding:22px 24px;overflow-x:auto;font-size:13.5px;line-height:1.7;color:#cfd3dc;tab-size:2}
-pre .c{color:var(--dim)}pre .k{color:#8ea2ff}pre .s{color:#e6c88a}pre .f{color:var(--paper)}
-.split{display:grid;grid-template-columns:1.05fr 1fr;gap:44px;align-items:start;margin-top:48px}
-@media(max-width:900px){.split{grid-template-columns:1fr;gap:28px}}
-.split .copy p{color:var(--mute)}
-.split .copy p b{color:var(--paper);font-weight:500}
-.split .copy ul{margin:16px 0 0;padding:0;list-style:none}
-.split .copy li{color:var(--mute);padding:7px 0 7px 22px;position:relative;font-size:16px}
-.split .copy li::before{content:"";position:absolute;left:0;top:19px;width:10px;height:2px;background:var(--acc)}
-.split .copy li b{color:var(--paper);font-weight:500}
-
-/* table */
-.tbl{width:100%;border-collapse:collapse;margin-top:44px;font-size:15px}
-.tbl th{font:500 12px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--dim);text-align:left;padding:0 18px 12px 0}
-.tbl td{padding:15px 18px 15px 0;border-top:1px solid var(--line);vertical-align:top;color:var(--mute)}
-.tbl td:first-child{color:var(--paper);width:26%;font-weight:500}
-@media(max-width:700px){.tbl,.tbl tbody,.tbl tr,.tbl td{display:block;width:100%!important}.tbl thead{display:none}.tbl tr{padding:14px 0;border-top:1px solid var(--line)}.tbl td{border:0;padding:2px 0}}
-
-/* architecture */
-.arch{margin-top:48px;border:1px solid var(--line);border-radius:14px;background:var(--bg2);padding:30px;display:grid;grid-template-columns:200px 1fr;gap:28px}
-@media(max-width:760px){.arch{grid-template-columns:1fr}}
-.arch .side{display:flex;flex-direction:column;gap:12px;justify-content:center}
-.box{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:12px 14px;font-size:14px}
-.box b{display:block;font:500 12px var(--mono);color:var(--mute);margin-bottom:2px}
-.box.hl{border-color:rgba(76,111,255,.6)}
-.node{border:1px dashed #3a4152;border-radius:12px;padding:18px;display:grid;gap:12px}
-.node>.lbl{font:500 11px var(--mono);letter-spacing:.12em;color:var(--dim);text-transform:uppercase}
-.ranges{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-.ranges .box{text-align:center;font-size:13px}
-.ranges .box small{display:block;color:var(--dim);font:400 11px var(--mono)}
-.arrow{color:var(--acc);font:500 12px var(--mono);text-align:center}
-.shared{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.det{border-top:1px dashed #3a4152;margin-top:4px;padding-top:12px;font:400 12px var(--mono);color:var(--mute)}
-.det b{color:var(--acc);font-weight:500}
-
-/* fault toy */
-.toy{border:1px solid var(--line);border-radius:14px;background:var(--bg2);padding:28px;margin-top:0}
-.toy svg{width:100%;height:auto;display:block;max-height:300px}
-.toy .nd{cursor:pointer}
-.toy .nd rect{transition:all .25s}
-.toy .nd.dead rect{stroke:var(--bad);fill:rgba(255,122,122,.07)}
-.toy .nd.dead text{fill:var(--dim)}
-.toy .nd:focus-visible rect{stroke:var(--paper)}
-.toy .st{margin-top:14px;padding:14px 16px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font:400 13.5px/1.55 var(--mono);color:var(--mute);min-height:94px}
-.toy .st b{color:var(--paper);font-weight:500}
-.toy .st .ok{color:var(--ok)}.toy .st .no{color:var(--bad)}
-.toy .hint{font:400 12px var(--mono);color:var(--dim);margin-bottom:10px}
-.toy button{margin-top:12px;font:500 13px var(--mono);background:none;color:var(--mute);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
-.toy button:hover{color:var(--paper);border-color:var(--paper)}
+/* big three */
+.big{display:grid;grid-template-columns:repeat(3,1fr);gap:0;margin-top:44px;border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.big div{padding:30px 28px;background:var(--bg2);border-left:1px solid var(--line)}
+.big div:first-child{border-left:0}
+.big b{display:block;font:600 22px/1.2 var(--disp);letter-spacing:-.02em;margin-bottom:10px}
+.big p{color:var(--mute);font-size:15px}
+@media(max-width:760px){.big{grid-template-columns:1fr}.big div{border-left:0;border-top:1px solid var(--line)}.big div:first-child{border-top:0}}
 
 /* bars */
-.bars{margin-top:44px;display:grid;gap:34px}
-.bars h4{font:500 12px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin-bottom:14px}
-.bar{display:grid;grid-template-columns:150px 1fr 62px;gap:14px;align-items:center;margin:7px 0;font-size:14.5px;color:var(--mute)}
-.bar .t{height:14px;border-radius:2px;background:repeating-linear-gradient(to bottom,#3a4152 0 2px,transparent 2px 3px)}
+.row3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:40px}
+@media(max-width:860px){.row3{grid-template-columns:1fr}}
+.pf{background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:24px}
+.pf .x{font:600 40px/1 var(--disp);letter-spacing:-.03em;color:var(--acc)}
+.pf h3{margin:10px 0 16px}
+.bar{display:grid;grid-template-columns:84px 1fr 56px;gap:10px;align-items:center;margin:7px 0;font-size:13.5px;color:var(--mute)}
+.bar .t{height:12px;background:repeating-linear-gradient(to bottom,#3a4152 0 2px,transparent 2px 3px)}
 .bar .t i{display:block;height:100%;background:repeating-linear-gradient(to bottom,#7d8396 0 2px,transparent 2px 3px)}
 .bar.z{color:var(--paper)}
 .bar.z .t i{background:repeating-linear-gradient(to bottom,var(--acc) 0 2px,transparent 2px 3px)}
-.bar .v{font:500 13px var(--mono);text-align:right}
-.tail .bar{grid-template-columns:110px 1fr 58px}
-@media(max-width:560px){.bar{grid-template-columns:96px 1fr 52px;gap:8px;font-size:13px}}
-.note{font-size:14px;color:var(--dim);margin-top:26px;max-width:52em;line-height:1.55}
-.note b{color:var(--mute);font-weight:500}
+.bar .v{font:500 12px var(--mono);text-align:right}
+.pf p{font-size:13.5px;color:var(--dim);margin-top:14px;line-height:1.5}
+.note{font-size:13.5px;color:var(--dim);margin-top:22px;max-width:48em}
+details{margin-top:28px;border:1px solid var(--line);border-radius:12px;background:var(--bg2)}
+details summary{cursor:pointer;padding:16px 22px;font:500 15px var(--sans);list-style:none;display:flex;justify-content:space-between;gap:12px}
+details summary::-webkit-details-marker{display:none}
+details summary::after{content:"+";color:var(--acc);font:500 18px var(--mono)}
+details[open] summary::after{content:"–"}
+details .in{padding:0 22px 22px}
+.scroll{overflow-x:auto}
+.tbl{border-collapse:collapse;width:100%;min-width:700px;font-size:14px}
+.tbl th{font:500 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--dim);text-align:left;padding:0 12px 10px 0}
+.tbl tbody th{font:500 14px var(--sans);text-transform:none;letter-spacing:0;color:var(--mute);padding:12px 12px 12px 0;border-top:1px solid var(--line);white-space:nowrap}
+.tbl td{padding:12px 12px 12px 0;border-top:1px solid var(--line);font:500 13.5px var(--mono)}
+.tbl td small{display:block;font:400 11px var(--mono);color:var(--dim)}
+.tbl td.best{color:var(--acc)}
+.tbl tr.zr th{color:var(--paper)}
 
+/* engineers */
+.eng{display:grid;grid-template-columns:repeat(2,1fr);gap:0 44px;margin-top:36px}
+@media(max-width:760px){.eng{grid-template-columns:1fr}}
+.eng div{padding:18px 0;border-top:1px solid var(--line)}
+.eng b{font:600 15.5px var(--disp);display:block;margin-bottom:3px}
+.eng span{color:var(--mute);font-size:14.5px}
 
-.scroll{overflow-x:auto;margin-top:22px}
-.tbl.perf{margin-top:0;min-width:760px}
-.tbl.perf th{padding:0 12px 12px 0;vertical-align:bottom}
-.tbl.perf thead th{font-size:11px}
-.tbl.perf tbody th{font:500 14.5px var(--sans);text-align:left;color:var(--mute);padding:14px 12px 14px 0;border-top:1px solid var(--line);white-space:nowrap;letter-spacing:0;text-transform:none}
-.tbl.perf td{width:auto!important;padding:14px 12px 14px 0;font:500 14px var(--mono);color:var(--paper)}
-.tbl.perf td small{display:block;font:400 11px var(--mono);color:var(--dim);margin-top:2px}
-.tbl.perf td.best{color:var(--acc)}
-.tbl.perf tr.zr th{color:var(--paper)}
-.tbl.perf tr.zr{background:rgba(76,111,255,.06)}
-@media(max-width:700px){.tbl.perf{display:table}.tbl.perf thead{display:table-header-group}.tbl.perf tbody{display:table-row-group}.tbl.perf tr{display:table-row;padding:0;border:0}.tbl.perf td,.tbl.perf th{display:table-cell}.tbl.perf td{border-top:1px solid var(--line)}}
-/* stages */
-.stages{margin-top:44px;display:grid;gap:0;border:1px solid var(--line);border-radius:12px;overflow:hidden}
-.stage{display:grid;grid-template-columns:44px 1fr 1.4fr;gap:20px;padding:18px 24px;background:var(--bg2);border-top:1px solid var(--line);align-items:center;font-size:15px}
-.stage:first-child{border-top:0}
-.stage .n{font:500 13px var(--mono);color:var(--dim)}
-.stage .t{font-weight:500}
-.stage .s{color:var(--mute);font-size:14.5px}
-.stage .s::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:10px;background:var(--line)}
-.stage.done .s::before{background:var(--ok)}.stage.wip .s::before{background:var(--acc)}
-@media(max-width:700px){.stage{grid-template-columns:34px 1fr}.stage .s{grid-column:2}}
+/* toy */
+.split{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:center;margin-top:40px}
+@media(max-width:860px){.split{grid-template-columns:1fr}}
+.toy{border:1px solid var(--line);border-radius:14px;background:var(--bg2);padding:24px}
+.toy svg{width:100%;height:auto;display:block;max-height:250px}
+.toy .nd{cursor:pointer}.toy .nd rect{transition:all .25s}
+.toy .nd.dead rect{stroke:var(--bad);fill:rgba(255,122,122,.07)}
+.toy .nd.dead text{fill:var(--dim)}
+.toy .st{margin-top:12px;padding:14px 16px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:14.5px;color:var(--mute);min-height:92px}
+.toy .st b{color:var(--paper);font-weight:500}.toy .st .ok{color:var(--ok)}.toy .st .no{color:var(--bad)}
+.toy .hint{font:400 12px var(--mono);color:var(--dim);margin-bottom:8px}
+.toy button{margin-top:12px;font:500 13px var(--mono);background:none;color:var(--mute);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
+.toy button:hover{color:var(--paper);border-color:var(--paper)}
+.list{list-style:none;padding:0;margin-top:18px}
+.list li{color:var(--mute);padding:8px 0 8px 22px;position:relative}
+.list li::before{content:"";position:absolute;left:0;top:20px;width:10px;height:2px;background:var(--acc)}
+.list li b{color:var(--paper);font-weight:500}
 
-footer{border-top:1px solid var(--line);padding:56px 0 72px;color:var(--dim);font-size:14px}
-footer .wrap{display:flex;gap:28px;align-items:center;flex-wrap:wrap}
-footer .mark{height:34px}
-footer p{max-width:44em}
+.chips{display:flex;flex-wrap:wrap;gap:10px;margin-top:28px}
+.chip{font-size:14px;color:var(--mute);border:1px solid var(--line);border-radius:99px;padding:6px 14px;background:var(--bg2)}
+.chip.on{color:var(--paper);border-color:rgba(76,111,255,.5)}
+.chip.on::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:8px}
+.chip.wip::before{background:var(--acc)}
+footer{border-top:1px solid var(--line);padding:48px 0 64px;color:var(--dim);font-size:14px}
+footer .wrap{display:flex;gap:24px;align-items:center;flex-wrap:wrap}
+footer .mark{height:32px}
 :focus-visible{outline:2px solid var(--acc);outline-offset:3px}
-@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
 </style>
 </head>
 <body>
-
-<nav>
-  <div class="wrap">
-    <a href="#top" aria-label="zetadb home"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="12 8 76 130" role="img" aria-label="zetadb">
+<nav><div class="wrap">
+  <a href="#top" aria-label="zetadb home"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="12 8 76 130" role="img" aria-label="zetadb">
 <rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect>
 </svg></a>
-    <div class="links">
-      <a href="#performance">Performance</a><a href="#fit">Why Zeta</a><a href="#idea">The idea</a><a href="#novel">What's new</a><a href="#latency">Latency</a><a href="#inside">Inside</a><a href="#proof">Proof</a><a href="#status">Status</a>
-    </div>
-    <span class="pill">early development</span>
-  </div>
-</nav>
+  <div class="links"><a href="#why">Why Zeta</a><a href="#features">Features</a><a href="#performance">Performance</a><a href="#trust">Reliability</a><a href="#engineers">Under the hood</a><a href="#status">Status</a></div>
+  <span class="pill">early development</span>
+</div></nav>
 
-<header class="hero" id="top">
-  <div class="wrap">
-    <div class="logo"><svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 19.7 428 127.5" role="img" aria-label="zetadb" style="--zdb-paper: #F3F1EC; --zdb-acc: #4C6FFF">
+<header class="hero" id="top"><div class="wrap">
+  <div class="logo"><svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 19.7 428 127.5" role="img" aria-label="zetadb" style="--zdb-paper: #F3F1EC; --zdb-acc: #4C6FFF">
 <style>
 @keyframes zdb-c4{0%{opacity:.55;fill:var(--zdb-paper)}12.5%{opacity:1;fill:var(--zdb-acc)}17%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c4{animation:zdb-c4 2s step-end 1 both}
 @keyframes zdb-c5{0%{opacity:.55;fill:var(--zdb-paper)}14.75%{opacity:1;fill:var(--zdb-acc)}19.25%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c5{animation:zdb-c5 2s step-end 1 both}
@@ -213,298 +159,156 @@ footer p{max-width:44em}
 </style>
 <g transform="translate(-13.7 11.9) scale(0.98)"><rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c4" x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c5" x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c6" x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c7" x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c8" x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c9" x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c10" x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c11" x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c12" x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c13" x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c14" x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c15" x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c16" x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c17" x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c18" x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c19" x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect></g><text x="90.45" y="98" font-size="106" style="font-family: 'Space Grotesk', sans-serif; letter-spacing: -0.045em"><tspan font-weight="600" fill="#F3F1EC">zeta</tspan><tspan font-weight="600" fill="#9AA0AE">db</tspan></text>
 </svg></div>
-    <h1>Built for speed. <em>Durable</em> before it answers.</h1>
-    <p class="lede">Zeta is a distributed, strongly consistent key-value database that does not trade correctness for throughput. On the same two CPUs, with every write fsynced, it serves <b>2× the point reads and up to 4× the inserts of Postgres</b>, and it stays fast where Postgres queues: under concurrency and on hot rows. The tail stays flat. Built to be the default system of record for modern distributed applications. Written entirely by AI against a spec that humans own.</p>
-    <div class="cta">
-      <a class="btn p" href="#performance">See the numbers</a>
-      <a class="btn" href="#fit">Why distributed apps</a>
+  <h1>A fast database that <em>never loses</em> a write.</h1>
+  <p class="lede">Zeta keeps your data safe when machines or whole data centers fail, answers quickly even when it is busy, and is simple to run. It is built for applications that already know how they look their data up.</p>
+  <div class="cta"><a class="btn p" href="#why">Why Zeta</a><a class="btn" href="#performance">See the numbers</a></div>
+</div></header>
+
+<section id="why"><div class="wrap">
+  <div class="eyebrow">Why Zeta</div>
+  <h2>Three things you shouldn't have to give up.</h2>
+  <div class="big">
+    <div><b>Your data is safe</b><p>A write is only confirmed once it is stored safely on a majority of machines in different zones. Lose a machine, or a whole zone, and nothing you were told was saved goes missing.</p></div>
+    <div><b>It stays fast</b><p>Fast on average, and fast for the slowest requests too. No pauses when the database tidies up behind the scenes, and no query that suddenly gets slow.</p></div>
+    <div><b>It's easy to run</b><p>One program to run, and nothing else to set up beside it. It runs on Kubernetes with a single chart, and you add machines to give it more room.</p></div>
+  </div>
+</div></section>
+
+<section id="features"><div class="wrap">
+  <div class="eyebrow">Features</div>
+  <h2>Simple on the outside, careful on the inside.</h2>
+  <p class="sub">Zeta is a key-value database. You store records and look them up by key or by an index you define. There is no query language to learn and no query planner to surprise you.</p>
+  <div class="grid g3">
+    <div class="card"><span class="k">Always current</span><h3>Reads never return stale data</h3><p>Once a write is confirmed, every later read sees it, whichever machine answers. Indexes always agree with the records they point to.</p></div>
+    <div class="card"><span class="k">Read modes</span><h3>Choose how fresh a read must be</h3><p>Ask for the latest data, your own latest writes, data at most a few seconds old, or data as of a moment in time. The relaxed modes spread reads across every machine.</p></div>
+    <div class="card"><span class="k">Predictable</span><h3>No query planner</h3><p>Every request names how it finds its data: by key, or through an index. What a request costs is clear from the request itself.</p></div>
+    <div class="card"><span class="k">Change feed</span><h3>Follow every change</h3><p>Subscribe to see the current data, then each change as it happens. Markers in the stream tell you when your copy matches the database exactly.</p></div>
+    <div class="card"><span class="k">Safe updates</span><h3>Conditions, counters, transactions</h3><p>Update only if a record is unchanged. Add to a balance without reading it first. Change several records, on several machines, all or nothing.</p></div>
+    <div class="card"><span class="k">Scale</span><h3>More machines, more capacity</h3><p>Data is divided into ranges, each with its own leader, spread across the cluster. Reads, writes and storage all grow as you add machines.</p></div>
+  </div>
+</div></section>
+
+<section id="performance"><div class="wrap">
+  <div class="eyebrow">Performance</div>
+  <h2>Quick, and quick all the time.</h2>
+  <p class="sub">Compared with Postgres on the same hardware, with every write stored safely before it is confirmed.</p>
+  <div class="row3">
+    <div class="pf"><div class="x">2.1×</div><h3>Reads</h3>
+      <div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">274 k</span></div>
+      <div class="bar"><span>Postgres</span><div class="t"><i style="width:47%"></i></div><span class="v">130 k</span></div>
+      <p>Records read per second from one node with 2 CPUs.</p></div>
+    <div class="pf"><div class="x">4×</div><h3>Writes under load</h3>
+      <div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">117 k</span></div>
+      <div class="bar"><span>Postgres</span><div class="t"><i style="width:25%"></i></div><span class="v">29.5 k</span></div>
+      <p>Inserts per second, each with two indexes, with thousands of requests at once. Both on 4 CPUs.</p></div>
+    <div class="pf"><div class="x">6×</div><h3>Busy records</h3>
+      <div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">26.5 k</span></div>
+      <div class="bar"><span>Postgres</span><div class="t"><i style="width:17%"></i></div><span class="v">4.4 k</span></div>
+      <p>Money transfers per second when a few accounts get most of the traffic.</p></div>
+  </div>
+
+  <div class="row3" style="margin-top:16px;grid-template-columns:1.2fr 1fr">
+    <div class="pf"><h3 style="margin-top:0">Steady, not just fast on average</h3>
+      <p style="margin:0 0 16px;font-size:14.5px;color:var(--mute)">Time within which 99 of every 100 requests finished. Lower is better.</p>
+      <div class="bar z"><span>Zeta, read</span><div class="t"><i style="width:4%"></i></div><span class="v">1.1 ms</span></div>
+      <div class="bar"><span>Postgres</span><div class="t"><i style="width:14%"></i></div><span class="v">3.4 ms</span></div>
+      <div class="bar z" style="margin-top:18px"><span>Zeta, mixed</span><div class="t"><i style="width:21%"></i></div><span class="v">7.7 ms</span></div>
+      <div class="bar"><span>Postgres</span><div class="t"><i style="width:100%"></i></div><span class="v">36 ms</span></div>
+      <div class="bar z" style="margin-top:18px"><span>Zeta, busy</span><div class="t"><i style="width:3%"></i></div><span class="v">7.7 ms</span></div>
+      <div class="bar"><span>Postgres</span><div class="t"><i style="width:100%"></i></div><span class="v">291 ms</span></div>
     </div>
-    <div class="facts">
-      <div><b>274 k</b><span>point reads per second from one node on 2 CPUs, at 2.1× Postgres. p99 of 1.1 ms at 177 k.</span></div>
-      <div><b>4×</b><span>Postgres's durable insert rate at high concurrency: 117 k against 29.5 k per node, at a quarter of its latency.</span></div>
-      <div><b>6×</b><span>Postgres on transfers between hot accounts, with a p99 of 7.7 ms where Postgres's is 291 ms.</span></div>
-      <div><b>RPO = 0</b><span>Every acknowledged write is fsynced on a majority. Never traded for speed.</span></div>
+    <div class="pf"><h3 style="margin-top:0">Why the tail stays short</h3>
+      <ul class="list" style="margin-top:0"><li>Background work such as tidying storage runs on a fixed budget, never in bursts.</li><li>Work is capped everywhere. When overloaded, Zeta says no quickly instead of queueing.</li><li>Writes from many clients are saved together.</li></ul></div>
+  </div>
+
+  <details><summary>All the numbers, and how to read them</summary><div class="in">
+    <p class="note" style="margin-top:0">Operations per second, with the 99th-percentile latency under each. 200,000 records of 1 KiB, 2 CPUs and 2 GiB per node, 64 clients with one request each, run in containers on 2026-12-18. The best result in each column is highlighted.</p>
+    <div class="scroll" style="margin-top:18px"><table class="tbl">
+      <thead><tr><th></th><th>Read one</th><th>Insert</th><th>Update</th><th>Scan 100</th><th>Mixed</th><th>Transfer</th></tr></thead>
+      <tbody><tr class="zr"><th scope="row">Zeta, 1 node</th><td>176.8 k<small>p99 1.1 ms</small></td><td>20.4 k<small>p99 8.9 ms</small></td><td class="best">15.0 k<small>p99 13 ms</small></td><td>5.5 k<small>p99 23 ms</small></td><td class="best">37.1 k<small>p99 7.7 ms</small></td><td class="best">28.1 k<small>p99 6.1 ms</small></td></tr><tr class="zr"><th scope="row">Zeta, 3 nodes</th><td>174.8 k<small>p99 1.1 ms</small></td><td>9.7 k<small>p99 20 ms</small></td><td>8.6 k<small>p99 24 ms</small></td><td>5.6 k<small>p99 24 ms</small></td><td>26.4 k<small>p99 13 ms</small></td><td>11.0 k<small>p99 14 ms</small></td></tr><tr><th scope="row">Postgres 17, 1 node</th><td>65.8 k<small>p99 3.4 ms</small></td><td class="best">23.5 k<small>p99 11 ms</small></td><td>11.9 k<small>p99 35 ms</small></td><td class="best">7.7 k<small>p99 80 ms</small></td><td>31.3 k<small>p99 36 ms</small></td><td>19.6 k<small>p99 20 ms</small></td></tr><tr><th scope="row">Postgres 17, 3 nodes</th><td>65.2 k<small>p99 3.9 ms</small></td><td>12.6 k<small>p99 12 ms</small></td><td>3.3 k<small>p99 129 ms</small></td><td>8.0 k<small>p99 80 ms</small></td><td>16.4 k<small>p99 50 ms</small></td><td>12.6 k<small>p99 11 ms</small></td></tr><tr><th scope="row">Redis 7, 1 node</th><td class="best">192.0 k<small>p99 0.5 ms</small></td><td>14.2 k<small>p99 10 ms</small></td><td>12.7 k<small>p99 11 ms</small></td><td>2.2 k<small>p99 52 ms</small></td><td>8.4 k<small>p99 18 ms</small></td><td>–<small></small></td></tr><tr><th scope="row">TiKV 8.5</th><td>37.3 k<small>p99 19 ms</small></td><td>3.8 k<small>p99 35 ms</small></td><td>4.1 k<small>p99 31 ms</small></td><td>2.3 k<small>p99 78 ms</small></td><td>10.0 k<small>p99 39 ms</small></td><td>–<small></small></td></tr><tr><th scope="row">FoundationDB 7.4</th><td>38.9 k<small>p99 3.3 ms</small></td><td>9.0 k<small>p99 29 ms</small></td><td>4.3 k<small>p99 178 ms</small></td><td>0.6 k<small>p99 154 ms</small></td><td>6.6 k<small>p99 61 ms</small></td><td>–<small></small></td></tr><tr><th scope="row">SQLite</th><td>89.3 k<small>p99 5.1 ms</small></td><td>1.1 k<small>p99 1,774 ms</small></td><td>1.3 k<small>p99 1,663 ms</small></td><td>5.5 k<small>p99 119 ms</small></td><td>1.0 k<small>p99 651 ms</small></td><td>–<small></small></td></tr></tbody></table></div>
+    <p class="note">With many requests in flight, Zeta's write numbers climb (one node: 78.6 k inserts per second at 16 at once against Postgres's 24.0 k; on three nodes 48.0 k against 12.8 k). With a single request in flight per client, Postgres is ahead on single-record inserts (23.5 k against 20.4 k), because each Zeta write then waits for its own safe store. Figures are single runs on a laptop-class machine, where write speed varies by up to about 40% between runs. Full results and the script to reproduce them are in the repository.</p>
+  </div></details>
+</div></section>
+
+<section id="trust"><div class="wrap">
+  <div class="eyebrow">Reliability</div>
+  <h2>We break it on purpose, constantly.</h2>
+  <p class="sub">Nobody reads Zeta's code line by line, so its tests have to be unusually good. The whole cluster, including disks, network and clocks, runs inside one test program, where failures are injected at random. Any failure it finds can be replayed exactly from a single number.</p>
+  <div class="split">
+    <div class="toy">
+      <div class="hint">Try it: click a node to crash it.</div>
+      <svg viewBox="0 0 560 230" role="group" aria-label="Three nodes in three zones">
+        <g stroke="#3a4152" stroke-width="2" stroke-dasharray="2 4"><line x1="140" y1="95" x2="420" y2="95"/><line x1="140" y1="95" x2="280" y2="170"/><line x1="420" y1="95" x2="280" y2="170"/></g>
+        <g id="nodes" font-family="JetBrains Mono, monospace" font-size="13" text-anchor="middle"></g>
+      </svg>
+      <div class="st" id="st" aria-live="polite"></div>
+      <button id="reset" type="button">reset</button>
+    </div>
+    <div>
+      <ul class="list" style="margin-top:0">
+        <li><b>Crashes in the middle of a write.</b> After a restart, every confirmed write is still there.</li>
+        <li><b>Network trouble.</b> Lost, duplicated, delayed and reordered messages, and machines that can't reach each other.</li>
+        <li><b>A checker that watches.</b> Every client's history is checked for stale or impossible results.</li>
+        <li><b>A simple twin.</b> A tiny reference version of the database runs the same random operations, and the answers must match.</li>
+        <li><b>Corruption is never served.</b> Damaged data is detected and repaired from another copy.</li>
+      </ul>
     </div>
   </div>
-</header>
+</div></section>
 
-<section id="performance">
-  <div class="wrap">
-    <div class="eyebrow">Performance</div>
-    <h2>Speed is a core feature, not a later optimization.</h2>
-    <p class="sub">A known, avoidable slowdown is a defect in Zeta, not a backlog item. Every layer is designed for it from the start: data layout, copies, allocations, round trips and fsyncs. And none of it is bought with weaker durability. Every system below acknowledges a write only once it is on stable storage.</p>
-    <div class="bars"><div>
-      <h4>Under load: 64 clients, 16 requests in flight each, as an application with a connection pool would have</h4>
-      <div class="mono" style="font-size:12px;color:var(--dim);margin:0 0 6px">Point read · one node · ops/s</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">274 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:47%"></i></div><span class="v">130 k</span></div><div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">Insert with 2 secondary indexes · one node</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">78.6 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:31%"></i></div><span class="v">24.0 k</span></div><div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">Ledger transfer, all or nothing, never overdrawn · one node</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">77.2 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:26%"></i></div><span class="v">20.1 k</span></div><div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">Insert · three nodes, quorum replication</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">48.0 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:27%"></i></div><span class="v">12.8 k</span></div><div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">Ledger transfer · three nodes, quorum replication</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">51.4 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:18%"></i></div><span class="v">9.4 k</span></div>
-    </div></div>
-    <h3 style="margin-top:64px">Inserts keep scaling where Postgres plateaus</h3><p class="sub" style="margin-top:6px;font-size:16px">Insert with two secondary indexes, every write durable, 64 connections, rising numbers of requests in flight (an application with a pool and many concurrent requests). Postgres reaches its ceiling at about 25 k with two CPUs and 30 k with four, bound by its WAL flushes. Zeta uses the extra requests to fill each fsync.</p><div class="bars" style="margin-top:28px"><div><div class="mono" style="font-size:12px;color:var(--dim);margin:0 0 6px">1 in flight</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:13%"></i></div><span class="v">15.4 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:21%"></i></div><span class="v">24.2 k</span></div><div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">4 in flight</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:40%"></i></div><span class="v">46.9 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:22%"></i></div><span class="v">25.9 k</span></div><div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">16 in flight</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:67%"></i></div><span class="v">78.6 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:21%"></i></div><span class="v">24 k</span></div><div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">1,024 in flight</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:85%"></i></div><span class="v">99.9 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:23%"></i></div><span class="v">26.6 k</span></div><div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">4,096 in flight</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">117 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:25%"></i></div><span class="v">29.5 k</span></div></div></div><p class="note" style="margin-top:14px">One node. At 4 in flight Zeta is already 1.8× Postgres, at 16 it is 3.3×, and at 4,096 in flight 4× with a quarter of its median latency (29 ms against 137 ms). The last two rows are four CPUs per node and eight ranges; the others are two CPUs. A larger client pool without pipelining shows the same shape: with 256 clients, one request each, Zeta does 42.6 k inserts per second against Postgres's 20.5 k, and 23.5 k against 16.1 k for a three-node quorum.</p><h3 style="margin-top:64px">Hot rows: where locks queue, Zeta does not wait</h3><p class="sub" style="margin-top:6px;font-size:16px">Ledger transfers between two accounts drawn from a skewed distribution, so the busiest account is in about 8% of transfers. Postgres's row locks queue up behind the hot rows. Zeta's counter adds do not wait for each other: they apply in log order.</p>
-    <div class="grid g2" style="margin-top:28px;gap:34px 44px">
-      <div><div class="mono" style="font-size:12px;color:var(--dim);margin:0 0 6px">Transfers per second · one node</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">26.5 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:17%"></i></div><span class="v">4.4 k</span></div><div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">Three nodes, quorum replication</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">14.9 k</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:12%"></i></div><span class="v">1.8 k</span></div></div>
-      <div><div class="mono" style="font-size:12px;color:var(--dim);margin:0 0 6px">p99 latency · one node (lower is better)</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:3%"></i></div><span class="v">7.7 ms</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:100%"></i></div><span class="v">291 ms</span></div><div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">p99 latency · three nodes</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:2%"></i></div><span class="v">15 ms</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:100%"></i></div><span class="v">698 ms</span></div></div>
-    </div>
-    <p class="note" style="margin-top:14px">That is 6× and 8× the throughput, with tails 38× and 47× shorter. Postgres's worst transfer took 2.2 s on one node and 2.9 s on three, against Zeta's 130 ms and 89 ms.</p>
-    <h3 style="margin-top:64px">The wider field, one request in flight per client</h3>
-    <p class="sub" style="margin-top:6px;font-size:16px">Operations per second with p99 latency beneath. 200k records of 1 KiB, 2 CPUs and 2 GiB per node, 64 clients, all in containers, 2026-12-18. The best cell in each column is marked.</p>
-    <div class="scroll"><table class="tbl perf">
-      <thead><tr><th></th><th>W1 point read</th><th>W2 insert, 2 idx</th><th>W3 update</th><th>W4 index scan ×100</th><th>W5 mixed</th><th>W7 transfer</th></tr></thead>
-      <tbody><tr class="zr"><th scope="row">Zeta, 1 node</th><td>176.8 k<small>p99 1.1 ms</small></td><td>20.4 k<small>p99 8.9 ms</small></td><td class="best">15.0 k<small>p99 13 ms</small></td><td>5.5 k<small>p99 23 ms</small></td><td class="best">37.1 k<small>p99 7.7 ms</small></td><td class="best">28.1 k<small>p99 6.1 ms</small></td></tr><tr class="zr"><th scope="row">Zeta, 3 nodes</th><td>174.8 k<small>p99 1.1 ms</small></td><td>9.7 k<small>p99 20 ms</small></td><td>8.6 k<small>p99 24 ms</small></td><td>5.6 k<small>p99 24 ms</small></td><td>26.4 k<small>p99 13 ms</small></td><td>11.0 k<small>p99 14 ms</small></td></tr><tr><th scope="row">Postgres 17, 1 node</th><td>65.8 k<small>p99 3.4 ms</small></td><td class="best">23.5 k<small>p99 11 ms</small></td><td>11.9 k<small>p99 35 ms</small></td><td class="best">7.7 k<small>p99 80 ms</small></td><td>31.3 k<small>p99 36 ms</small></td><td>19.6 k<small>p99 20 ms</small></td></tr><tr><th scope="row">Postgres 17, quorum of 3</th><td>65.2 k<small>p99 3.9 ms</small></td><td>12.6 k<small>p99 12 ms</small></td><td>3.3 k<small>p99 129 ms</small></td><td>8.0 k<small>p99 80 ms</small></td><td>16.4 k<small>p99 50 ms</small></td><td>12.6 k<small>p99 11 ms</small></td></tr><tr><th scope="row">Redis 7, 1 node</th><td class="best">192.0 k<small>p99 0.5 ms</small></td><td>14.2 k<small>p99 10 ms</small></td><td>12.7 k<small>p99 11 ms</small></td><td>2.2 k<small>p99 52 ms</small></td><td>8.4 k<small>p99 18 ms</small></td><td>–<small></small></td></tr><tr><th scope="row">TiKV 8.5, 1 store</th><td>37.3 k<small>p99 19 ms</small></td><td>3.8 k<small>p99 35 ms</small></td><td>4.1 k<small>p99 31 ms</small></td><td>2.3 k<small>p99 78 ms</small></td><td>10.0 k<small>p99 39 ms</small></td><td>–<small></small></td></tr><tr><th scope="row">FoundationDB 7.4</th><td>38.9 k<small>p99 3.3 ms</small></td><td>9.0 k<small>p99 29 ms</small></td><td>4.3 k<small>p99 178 ms</small></td><td>0.6 k<small>p99 154 ms</small></td><td>6.6 k<small>p99 61 ms</small></td><td>–<small></small></td></tr><tr><th scope="row">SQLite, in process</th><td>89.3 k<small>p99 5.1 ms</small></td><td>1.1 k<small>p99 1,774 ms</small></td><td>1.3 k<small>p99 1,663 ms</small></td><td>5.5 k<small>p99 119 ms</small></td><td>1.0 k<small>p99 651 ms</small></td><td>–<small></small></td></tr></tbody>
-    </table></div>
-    <p class="note" style="margin-top:14px">The tails are where it shows: a point read at p99 of 1.1 ms against 3.4 for Postgres and 19 for TiKV; the mixed workload at 7.7 ms against 36 and 39. The design target is that a stable p99.9 beats a better median.</p>
-    <div class="tail" style="margin-top:72px">
-      <div class="eyebrow">Stable, ultra-low tail latency</div>
-      <h3 style="font-size:22px;max-width:24em">The median is easy. Zeta is built around the p99.9.</h3>
-      <p class="sub" style="font-size:16px">Averages hide the requests users actually feel. Zeta's reads answer in about a millisecond at p99 even with 64 clients hammering one node. Lower is better; p99 latency, one request in flight per client, one node.</p>
-      <div class="grid g2" style="margin-top:32px;gap:34px 44px">
-        <div><div class="mono" style="font-size:12px;color:var(--dim);margin:0 0 6px">Point read</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:6%"></i></div><span class="v">1.1 ms</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:18%"></i></div><span class="v">3.4 ms</span></div><div class="bar"><span>TiKV 8.5</span><div class="t"><i style="width:100%"></i></div><span class="v">19 ms</span></div></div><div><div class="mono" style="font-size:12px;color:var(--dim);margin:0 0 6px">Mixed workload: 70% read, 20% update, 5% insert, 5% scan</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:20%"></i></div><span class="v">7.7 ms</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:92%"></i></div><span class="v">36 ms</span></div><div class="bar"><span>TiKV 8.5</span><div class="t"><i style="width:100%"></i></div><span class="v">39 ms</span></div></div><div><div class="mono" style="font-size:12px;color:var(--dim);margin:0 0 6px">Update</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:7%"></i></div><span class="v">13 ms</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:20%"></i></div><span class="v">35 ms</span></div><div class="bar"><span>FoundationDB</span><div class="t"><i style="width:100%"></i></div><span class="v">178 ms</span></div></div><div><div class="mono" style="font-size:12px;color:var(--dim);margin:0 0 6px">Ledger transfer, all or nothing</div><div class="bar z"><span>Zeta</span><div class="t"><i style="width:30%"></i></div><span class="v">6.1 ms</span></div><div class="bar"><span>Postgres 17</span><div class="t"><i style="width:100%"></i></div><span class="v">20 ms</span></div></div>
-      </div>
-      <div class="facts" style="margin-top:40px;grid-template-columns:repeat(3,1fr)">
-        <div><b>1.8 ms</b><span>Zeta's point-read p99.9 on 2026-12-17, against 71 ms for Postgres under the same load.</span></div>
-        <div><b>Budgeted</b><span>The spec forbids unbudgeted background work: compaction, flushes and reclaim must each have a bounded budget.</span></div>
-        <div><b>Smooth</b><span>When storage falls behind, admission slows gradually, or rejects at once with <code>Overloaded</code>. It never stalls.</span></div>
-      </div>
-      <p class="note">Redis answers point reads faster (0.5 ms p99), as an in-memory store would; Zeta gets within about a millisecond of it while staying a durable, replicated, ordered database. On writes, p99 is still tens of milliseconds on three nodes, and tightening that is the work of the performance stage ahead. These are single runs.</p>
-    </div>
-
-    <div class="grid g3" id="fast" style="margin-top:72px">
-      <div class="card"><span class="tag"><i>01</i> · writes</span><h3>One fsync, many writes</h3><p>The Raft log is the only write-ahead log, and a batch of writes shares one fsync (group commit). The storage engine writes nothing extra to be durable, so there is no double write. This is why throughput climbs with concurrency instead of flattening.</p></div>
-      <div class="card"><span class="tag"><i>02</i> · reads</span><h3>Strong reads with no round trip</h3><p>The leader serves a strong read from a lease, not a quorum round. Other read modes are answered by any replica that is fresh enough, which spreads read load across the whole cluster.</p></div>
-      <div class="card"><span class="tag"><i>03</i> · no query layer</span><h3>No parser, no planner</h3><p>A request is already an access path: a key lookup or an ordered range. There is nothing to parse, optimize or re-plan, so a request costs what its shape says it costs.</p></div>
-      <div class="card"><span class="tag"><i>04</i> · storage</span><h3>An LSM that keeps values out of the way</h3><p>Values of 512 bytes or more go to blob files once, and the tree holds a checksummed pointer, so compaction moves keys and pointers rather than whole values. Compaction runs on a bounded budget so it cannot stall writes.</p></div>
-      <div class="card"><span class="tag"><i>05</i> · execution</span><h3>Threads own their ranges</h3><p>Each range is driven by a replica thread, fed by bounded queues from the network tasks. Memory is bounded and allocated up front, with jemalloc underneath, and hot paths do not allocate after startup.</p></div>
-      <div class="card"><span class="tag"><i>06</i> · protocol</span><h3>One multiplexed connection</h3><p>The client keeps one connection per node, pipelines many requests over it, and routes each straight to its range's leader. Transfers need one round trip and no read: bounded counters change on the server.</p></div>
-    </div>
-    <p class="note"><b>How to read these.</b> Figures are single runs from 2026-12-18 (the scaling rows from interleaved repeats) on a laptop-class host, where write throughput moves by up to about 40% between runs with the disk's fsync latency; the three-node numbers also share one disk. With one request in flight per client Postgres still leads on single-record inserts, because each Zeta commit then waits on its own fsync. The gap above is what happens as soon as an application has any concurrency. Everything is in the repository, with the script to reproduce it.</p>
+<section id="engineers"><div class="wrap">
+  <div class="eyebrow">Under the hood</div>
+  <h2>For the people who like to look inside.</h2>
+  <p class="sub">Zeta is written in Rust. The core runs without direct access to disks, network or clocks, which is what lets it run inside the simulator.</p>
+  <div class="eng">
+    <div><b>Multi-Raft</b><span>Every range is its own Raft group, with three replicas in different zones. There is no single leader for the whole cluster.</span></div>
+    <div><b>Leases for reads</b><span>The leader answers strong reads from a lease, with no network round trip. The lease ends before another node could take over.</span></div>
+    <div><b>One log per node</b><span>The replication log is also the storage engine's write-ahead log, so data is written once and many writes share one commit.</span></div>
+    <div><b>LSM with MVCC</b><span>Every version carries a commit timestamp, so reads can run at any recent point in time. Large values are stored apart from the tree to keep compaction cheap.</span></div>
+    <div><b>Nothing unbounded</b><span>Every queue, buffer and retry loop has a limit, and background work has a budget. Overloaded nodes reject work immediately.</span></div>
+    <div><b>No special clocks</b><span>Commit timestamps come from hybrid logical clocks. Correctness never depends on clock accuracy, and the simulator injects large clock skew to prove it.</span></div>
+    <div><b>Cross-range transactions</b><span>Serializable across ranges without a central timestamp service. Single-range operations are linearizable.</span></div>
+    <div><b>Consistent change feeds</b><span>Resolved-timestamp watermarks across ranges. A consumer that applies everything up to one holds the database's exact state at that time.</span></div>
   </div>
-</section>
+</div></section>
 
-<section id="fit">
-  <div class="wrap">
-    <div class="eyebrow">Why Zeta</div>
-    <h2>Designed to be the default for modern distributed systems.</h2>
-    <p class="sub">Modern applications run across zones, scale out, deploy on Kubernetes and feed other systems. A single-leader relational database handles each of those with a bolt-on: replicas, a failover manager, a change-capture pipeline, a cache. Zeta makes them properties of one binary.</p>
-    <div class="grid g2">
-      <div class="card"><span class="tag"><i>zones</i></span><h3>Survives a zone without losing a write</h3><p>Each range keeps three replicas in different zones, and a write is acknowledged only once a majority has it on stable storage. Losing a whole zone loses nothing acknowledged, and the cluster recovers by itself. Across regions the goal is at most about a second of writes lost and service back within about a minute.</p></div>
-      <div class="card"><span class="tag"><i>scale</i></span><h3>No single leader for the whole cluster</h3><p>Data is split into ranges, each its own Raft group with its own leader, spread over every node. Every node serves traffic, so throughput scales by adding nodes instead of buying a bigger primary. Ranges are designed to split automatically by load as well as size, so a hot key range does not stay hot.</p></div>
-      <div class="card"><span class="tag"><i>correctness</i></span><h3>Strong consistency across the whole cluster</h3><p>Serializable and never stale by default, across ranges and across the indexes of a record, with no atomic clocks and no central timestamp oracle to run, pay for or lose. The eventually consistent shortcuts of many distributed stores are opt-in read modes with a stated bound, never the default.</p></div>
-      <div class="card"><span class="tag"><i>operations</i></span><h3>One binary, one chart</h3><p>Nothing else to run alongside it: no external coordinator, no sidecar, no separate log service. The target is a single Helm chart on Kubernetes with close to zero configuration, and the same properties make it practical for a cloud provider to offer as a managed service. A small footprint means it is as comfortable on a laptop or in CI as in a cluster.</p></div>
-      <div class="card"><span class="tag"><i>integration</i></span><h3>Change capture is built in</h3><p>Subscribe to a keyspace for its current state and then every change, with watermarks at which a downstream copy provably equals the database. No separate pipeline to run, and no dual-write between your database and your event bus.</p></div>
-      <div class="card"><span class="tag"><i>fit</i></span><h3>Made for applications that know their access patterns</h3><p>If your code already enforces the schema and looks records up by id, by a few keys and by ranges, you pay for none of the dynamic machinery of SQL. You get predictable cost per request, which is what lets a service meet its latency objectives under load.</p></div>
-    </div>
-    <p class="note"><b>A design claim, not a track record.</b> This is what Zeta is built to be, and each point maps to a requirement in the spec that the test suite checks. Zeta runs today as one or three nodes over a fixed set of ranges; range splits, the meta range and the managed-service parts are still ahead (see Status).</p>
+<section id="built"><div class="wrap">
+  <div class="eyebrow">How it's built</div>
+  <h2>Written entirely by AI, to a spec that people own.</h2>
+  <p class="sub">Humans decide what Zeta must do and approve the changes that matter most: how copies of data agree, new settings, and any relaxed safety rule. AI agents write all of the code, and a second agent reviews each change against the specification.</p>
+</div></section>
+
+<section id="status"><div class="wrap">
+  <div class="eyebrow">Status</div>
+  <h2>Early days.</h2>
+  <p class="sub">Zeta isn't ready for production use yet. It runs today as one or three nodes, with transactions, read modes and change feeds. Splitting ranges automatically, and the full Kubernetes and managed-service story, are still ahead. Figures on this page come from early test runs.</p>
+  <div class="chips">
+    <span class="chip on">Storage and wire protocol</span><span class="chip on">Replication</span><span class="chip on wip">Multiple ranges and transactions</span><span class="chip on wip">Read modes and change feeds</span><span class="chip on wip">Kubernetes</span><span class="chip">Performance tuning</span>
   </div>
-</section>
+</div></section>
 
-<section id="idea">
-  <div class="wrap">
-    <div class="eyebrow">The idea</div>
-    <h2>Keep what applications use. Drop what causes the incidents.</h2>
-    <p class="sub">Most applications look records up by id, by a few secondary keys, and by ranges like “this tenant's orders, newest first”. They rarely need what makes a relational database hard to run: a query planner, columns, and queries that quietly stop using an index. Zeta removes those and makes the rest explicit.</p>
-    <div class="cmp">
-      <div class="col"><div class="eyebrow" style="color:var(--dim)">A typical relational database</div>
-        <ul>
-          <li>A planner picks an access path, and may pick a different one tomorrow.</li>
-          <li>Any query is allowed, including ones that scan the table.</li>
-          <li>Autovacuum, checkpoints and plan flips cause latency spikes.</li>
-          <li>Read replicas serve stale data with no stated bound.</li>
-        </ul></div>
-      <div class="col us"><div class="eyebrow">Zeta</div>
-        <ul>
-          <li><b>Every request names its access path:</b> primary key, or a declared index. Cost is predictable from the call.</li>
-          <li><b>Queries without an index are impossible,</b> not merely discouraged.</li>
-          <li><b>Background work has a fixed budget,</b> on the same deterministic scheduler as foreground work.</li>
-          <li><b>Staleness is explicit and bounded,</b> or there is none.</li>
-        </ul></div>
-    </div>
-    <div class="split">
-      <div class="copy">
-        <p>A record is a <b>primary key</b>, an <b>opaque value</b> (your code owns the schema), eight server-side <b>counters</b>, a set of <b>secondary keys</b> you supply, and a version that rises with every change.</p>
-        <ul>
-          <li><b>Atomic single operations,</b> including every index update, even when index entries live on other nodes.</li>
-          <li><b>Compare-and-set</b> by condition: <code>version == v</code>, <code>exists</code>, <code>not_exists</code>.</li>
-          <li><b>Transactions</b> within and across ranges, non-interactive so no client can hold a lock.</li>
-          <li><b>Safe retries:</b> a redirect guarantees the request did not run, and sessions make writes idempotent.</li>
-        </ul>
-      </div>
-<pre><span class="c">// illustrative: operations as specified in SPEC §3.1</span>
-<span class="f">put</span>(<span class="s">"orders"</span>, pk=(tenant, id), value,
-    keys=[<span class="s">"by_customer"</span>(cust, ts)],
-    cond=<span class="k">not_exists</span>)
-
-<span class="f">get_by</span>(<span class="s">"users"</span>, <span class="s">"email"</span>, <span class="s">"ada@example.com"</span>)
-
-<span class="f">scan</span>(<span class="s">"orders"</span>, <span class="s">"by_customer"</span>,
-     range=(cust, ts_from..), dir=<span class="k">desc</span>, limit=<span class="k">50</span>)
-
-<span class="f">add</span>(<span class="s">"accounts"</span>, pk, [(<span class="k">0</span>, -250)])  <span class="c">// bounded counter,</span>
-                                       <span class="c">// no read-modify-write</span></pre>
-    </div>
-  </div>
-</section>
-
-<section id="novel">
-  <div class="wrap">
-    <div class="eyebrow">What's new</div>
-    <h2>Strong guarantees, without the usual price.</h2>
-    <p class="sub">Several things that are normally traded off against each other, held together by a design that stays small.</p>
-    <div class="grid g3">
-      <div class="card"><span class="tag"><i>01</i> · consistency</span><h3>Serializable, never stale, no special clocks</h3><p>Every read sees every acknowledged write, whichever client or node. No atomic clocks, no commit-wait, no central timestamp oracle: those would cost latency or a single point of failure.</p></div>
-      <div class="card"><span class="tag"><i>02</i> · indexes</span><h3>Secondary indexes that are never wrong</h3><p>An index read never shows a key the record no longer has and never misses one it has, even across nodes. Unlike DynamoDB's global secondary indexes, which are eventually consistent.</p></div>
-      <div class="card"><span class="tag"><i>03</i> · reads</span><h3>Four read modes, one honest contract</h3><p><code>strong</code>, <code>session</code>, <code>bounded(staleness)</code> and <code>as_of(ts)</code>. Non-strong reads are always consistent snapshots, spread over every replica, and never fail for freshness: they fall back to the leader.</p></div>
-      <div class="card"><span class="tag"><i>04</i> · change feeds</span><h3>Change capture with watermarks</h3><p>Subscribe to a keyspace and get current state, then changes, with <em>resolved-timestamp watermarks</em>. Apply everything before one and your copy equals the database at that instant, across ranges.</p></div>
-      <div class="card"><span class="tag"><i>05</i> · storage</span><h3>The replication log is the write-ahead log</h3><p>The storage engine has no log of its own. It records which log index each commit reached, and after a crash holds exactly that state while the Raft log replays the rest. One fsync serves many writes.</p></div>
-      <div class="card"><span class="tag"><i>06</i> · honesty</span><h3>One anomaly, named and fenced off</h3><p>Two transactions on disjoint ranges that never touch each other's data may be ordered differently by a concurrent reader. The spec states exactly when, how to avoid it with a condition, and the checker is told to allow that and flag anything more.</p></div>
-    </div>
-  </div>
-</section>
-
-<section id="latency">
-  <div class="wrap">
-    <div class="eyebrow">Predictable latency</div>
-    <h2>A stable p99.9 beats a better median.</h2>
-    <p class="sub">Each source of tail latency we know from other databases has a named answer in the design, not a tuning guide.</p>
-    <table class="tbl">
-      <thead><tr><th>Hazard</th><th>How Zeta removes it</th></tr></thead>
-      <tbody>
-        <tr><td>Query plan changes</td><td>There is no planner. A request names its access path.</td></tr>
-        <tr><td>Queries without an index</td><td>Impossible: every read goes through the primary key or a declared index.</td></tr>
-        <tr><td>Autovacuum and GC debt</td><td>Old versions are reclaimed by paced work tied to the write rate, so debt cannot build up silently.</td></tr>
-        <tr><td>Checkpoint storms and LSM stalls</td><td>Flushes and compaction run on a fixed budget per unit of foreground work. Writes are slowed smoothly to the rate storage absorbs, or rejected at once with <code>Overloaded</code>.</td></tr>
-        <tr><td>Lock waits behind slow clients</td><td>Transactions are non-interactive.</td></tr>
-        <tr><td>GC pauses and allocator stalls</td><td>Rust, with bounded memory and no allocation on hot paths after startup.</td></tr>
-        <tr><td>Unbounded queueing</td><td>Every queue, buffer and retry loop has a limit. Overload is rejected quickly, never absorbed. Work past its deadline is dropped, not finished.</td></tr>
-        <tr><td>Strong-read round trips</td><td>The leader serves reads from a lease with no network round trip. The lease always ends before another node could be elected, so a read is never stale.</td></tr>
-      </tbody>
-    </table>
-  </div>
-</section>
-
-<section id="inside">
-  <div class="wrap">
-    <div class="eyebrow">Under the hood</div>
-    <h2>Multi-Raft, one log per node, and a core that runs inside a simulator.</h2>
-    <p class="sub">Data is split into ranges. Each range is its own Raft group with three replicas in different zones. A node holds one replica of every range, and all of them share one log and one storage engine, so there are no per-range files and no per-range fsync.</p>
-    <div class="arch">
-      <div class="side">
-        <div class="box"><b>zeta-client</b>One multiplexed connection per node. Finds leaders itself, follows redirects, retries only what is safe, tracks the session timestamp.</div>
-        <div class="arrow">framed protobuf / TCP ↓</div>
-      </div>
-      <div class="node">
-        <div class="lbl">zeta-server · one node, one binary</div>
-        <div class="box"><b>network tasks → bounded input queue → replica threads</b>At most 1,024 requests in flight per connection. Load is shed at the queue.</div>
-        <div class="ranges">
-          <div class="box hl"><b>range A</b>Raft group<small>leader</small></div>
-          <div class="box hl"><b>range B</b>Raft group<small>follower</small></div>
-          <div class="box hl"><b>range C</b>Raft group<small>follower</small></div>
-        </div>
-        <div class="shared">
-          <div class="box"><b>shared Raft log</b>The only WAL. Group commit.</div>
-          <div class="box"><b>LSM engine, MVCC</b>Large values split into blob files. Checksummed everywhere.</div>
-        </div>
-        <div class="det"><b>zeta-core</b> and <b>zeta-replica</b> take all I/O, time and randomness through injected interfaces, so the same code runs on real disks or a simulated cluster.</div>
-      </div>
-    </div>
-    <div class="grid g3">
-      <div class="card"><span class="tag">time</span><h3>Hybrid logical clocks</h3><p>Commit timestamps come from an HLC. Safety never depends on clock accuracy: the simulator injects large clock skew on purpose to prove it.</p></div>
-      <div class="card"><span class="tag">storage</span><h3>LSM with MVCC</h3><p>Every version carries its commit timestamp. Snapshot reads at any timestamp inside the retention window, with a history floor that fails reads below it explicitly. Corruption is detected and reported, never returned.</p></div>
-      <div class="card"><span class="tag">operations</span><h3>One chart, near-zero config</h3><p>Designed to deploy on Kubernetes as a single Helm chart and to recover from node and zone loss by itself. Every new configuration knob needs a human sign-off.</p></div>
-    </div>
-  </div>
-</section>
-
-<section id="proof">
-  <div class="wrap">
-    <div class="eyebrow">How we know it's correct</div>
-    <h2>Testing is the backbone, because no human is reading the code.</h2>
-    <p class="sub">The conformance suite is part of the spec: a rewrite from the spec must pass it. The whole cluster (nodes, disks, network, clocks) runs in one process from a single seed with faults injected, and a failing seed reproduces exactly.</p>
-    <div class="split">
-      <div class="toy">
-        <div class="hint">Try it: click a node to crash it. (Illustrative model of the failure behaviour in SPEC §6.)</div>
-        <svg viewBox="0 0 560 250" role="group" aria-label="Three nodes in three zones">
-          <g stroke="#3a4152" stroke-width="2" stroke-dasharray="2 4"><line x1="140" y1="120" x2="420" y2="120"/><line x1="140" y1="120" x2="280" y2="200"/><line x1="420" y1="120" x2="280" y2="200"/></g>
-          <g id="nodes" font-family="JetBrains Mono, monospace" font-size="13" text-anchor="middle"></g>
-          <text x="280" y="30" fill="#6b7183" font-family="JetBrains Mono, monospace" font-size="11" text-anchor="middle" letter-spacing="2">ONE RAFT GROUP · 3 ZONES</text>
-        </svg>
-        <div class="st" id="st" aria-live="polite"></div>
-        <button id="reset" type="button">reset</button>
-      </div>
-      <div class="copy">
-        <p>Zeta chooses consistency over availability when it must: with a majority gone, writes stop. They never diverge. That is easy to say and hard to show, so the test suite attacks it from every side:</p>
-        <ul>
-          <li><b>Model-based tests.</b> A few-hundred-line in-memory reference model runs random operation sequences beside the real system. Results must match.</li>
-          <li><b>Deterministic simulation.</b> Packet loss, duplication, reordering, partitions, crashes with torn writes at 512-byte sectors, slow disks, clock jumps.</li>
-          <li><b>Black-box linearizability checking</b> of every client's recorded history, and no-stale-read checks on every read.</li>
-          <li><b>Crash consistency.</b> After a crash the log reopens to exactly its last synced state; flipped bits are reported, never served.</li>
-          <li><b>CDC conformance.</b> A consumer rebuilt from a subscription, through forced disconnects, must equal the database at every watermark.</li>
-          <li><b>Every fixed bug</b> ships with a regression seed or model case, and the rules forbid weakening a test to make it pass.</li>
-        </ul>
-      </div>
-    </div>
-    <div class="grid g3" style="margin-top:56px">
-      <div class="card"><span class="tag">tier · quick</span><h3>≤ 5 minutes</h3><p>Formatting, clippy with warnings denied, unit tests, model-based tests, a small fixed seed set. After every significant change.</p></div>
-      <div class="card"><span class="tag">tier · full</span><h3>≤ 60 minutes</h3><p>The large fixed seed set, consistency checking, crash runs, CDC conformance. Before any session's work is merged.</p></div>
-      <div class="card"><span class="tag">tier · extended</span><h3>Hours</h3><p>Fresh-seed fuzzing and the soak test. Any seed that fails is added to the fixed sets.</p></div>
-    </div>
-  </div>
-</section>
-
-<section id="agents">
-  <div class="wrap">
-    <div class="eyebrow">How it's built</div>
-    <h2>Humans own the intent. Agents write all of the code.</h2>
-    <p class="sub">Zeta is an experiment in whether AI can build serious infrastructure if the process is strict enough. Every requirement has an identifier, and the tests that check it cite it.</p>
-    <div class="grid g2">
-      <div class="card"><span class="tag">source of truth</span><h3>The spec wins</h3><p><code>SPEC.md</code> says what Zeta is. The conformance suite is its executable form. The code is one disposable implementation of the two. A behaviour change without a spec change is a bug.</p></div>
-      <div class="card"><span class="tag">traceable</span><h3>Every requirement is tested</h3><p>Requirements carry stable identifiers, and each test names the ones it checks. A test is never weakened to make it pass: if an expectation is wrong, the spec changes first.</p></div>
-      <div class="card"><span class="tag">gates</span><h3>Humans approve what is high-stakes</h3><p>Moving a decision to <i>decided</i>, consensus and replication logic, any new <code>unsafe</code> block, a new config knob, and relaxing a latency gate or simulation invariant all stop for explicit sign-off.</p></div>
-      <div class="card"><span class="tag">review</span><h3>A fresh agent reviews every change</h3><p>The reviewer gets only the spec and the diff, and asks one question: does this conform? That catches an author whose context has drifted from the spec.</p></div>
-    </div>
-  </div>
-</section>
-
-<section id="status">
-  <div class="wrap">
-    <div class="eyebrow">Status</div>
-    <h2>Early development. Not ready for use.</h2>
-    <p class="sub">Zeta runs today as a cluster of one or three nodes with a fixed set of ranges, transactions across them, MVCC reads, the four read modes and change feeds. Range splits, the meta range and feed retention do not exist yet.</p>
-    <div class="stages">
-      <div class="stage done"><span class="n">01</span><span class="t">Single-node MVP</span><span class="s">First pass done: data model, storage, wire protocol</span></div>
-      <div class="stage done"><span class="n">02</span><span class="t">Replication</span><span class="s">First pass done: Raft over three nodes, log-based write path</span></div>
-      <div class="stage wip"><span class="n">03</span><span class="t">Ranges and transactions</span><span class="s">Mostly done: routing and cross-range transactions. Splits next</span></div>
-      <div class="stage wip"><span class="n">04</span><span class="t">Read modes and change capture</span><span class="s">Begun: HLC, MVCC, read modes, change feeds</span></div>
-      <div class="stage wip"><span class="n">05</span><span class="t">Kubernetes and operations</span><span class="s">Begun</span></div>
-      <div class="stage"><span class="n">06</span><span class="t">Performance and hardening</span><span class="s">Not started</span></div>
-    </div>
-  </div>
-</section>
-
-<footer>
-  <div class="wrap">
-    <svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="12 8 76 130" role="img" aria-label="zetadb">
+<footer><div class="wrap"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="12 8 76 130" role="img" aria-label="zetadb">
 <rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect>
-</svg>
-    <p>zetadb is in early development. The license is not decided yet. Benchmark figures are single runs from 2026-12-18 on one host (see BENCHMARKS.md).</p>
-  </div>
-</footer>
+</svg><span>zetadb. License not decided yet.</span></div></footer>
 
 <script>
 (function(){
-  var zones=[{n:'zone a',x:140,y:120},{n:'zone b',x:420,y:120},{n:'zone c',x:280,y:200}];
-  var dead=[false,false,false], g=document.getElementById('nodes'), st=document.getElementById('st'), els=[];
-  var NS='http://www.w3.org/2000/svg';
+  var zones=[{n:'zone a',x:140,y:95},{n:'zone b',x:420,y:95},{n:'zone c',x:280,y:170}];
+  var dead=[false,false,false],g=document.getElementById('nodes'),st=document.getElementById('st'),els=[],NS='http://www.w3.org/2000/svg';
   zones.forEach(function(z,i){
-    var e=document.createElementNS(NS,'g'); e.setAttribute('class','nd'); e.setAttribute('tabindex','0'); e.setAttribute('role','button');
+    var e=document.createElementNS(NS,'g');e.setAttribute('class','nd');e.setAttribute('tabindex','0');e.setAttribute('role','button');
     e.innerHTML='<rect x="'+(z.x-62)+'" y="'+(z.y-30)+'" width="124" height="60" rx="10" fill="#0D0F14" stroke="#4C6FFF" stroke-width="1.5"/><text x="'+z.x+'" y="'+(z.y-4)+'" fill="#F3F1EC">node '+(i+1)+'</text><text x="'+z.x+'" y="'+(z.y+16)+'" fill="#6b7183" font-size="11">'+z.n+'</text>';
     e.addEventListener('click',function(){dead[i]=!dead[i];draw()});
     e.addEventListener('keydown',function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();dead[i]=!dead[i];draw()}});
-    g.appendChild(e); els.push(e);
+    g.appendChild(e);els.push(e);
   });
   function draw(){
-    var up=dead.filter(function(d){return !d}).length, m='';
-    els.forEach(function(e,i){e.classList.toggle('dead',dead[i]);e.setAttribute('aria-label','node '+(i+1)+(dead[i]?', crashed':', running')+'. Toggle.')});
-    if(up===3) m='<b class="ok">3 of 3 up.</b> A write is acknowledged once a majority has it on stable storage. The leader serves strong reads from its lease, with no network round trip.';
-    else if(up===2) m='<b class="ok">2 of 3 up: a majority remains.</b> If the leader was lost, another replica is elected, and its lease starts only after the old one has ended. Every acknowledged write is already on both survivors, so nothing is lost (RPO = 0). Reads stay fresh.';
-    else if(up===1) m='<b class="no">1 of 3 up: no majority.</b> Writes and strong reads are refused with an explicit error. The survivor never guesses and never serves stale data as if it were fresh. A <b>bounded</b> read can still be answered within its stated staleness.';
-    else m='<b class="no">0 of 3 up.</b> Nothing is served. On restart each node reopens to exactly its last synced state; torn tails are discarded, corruption is reported, and acknowledged writes are replayed from the log.';
+    var up=dead.filter(function(d){return !d}).length,m;
+    els.forEach(function(e,i){e.classList.toggle('dead',dead[i]);e.setAttribute('aria-label','node '+(i+1)+(dead[i]?', crashed':', running'))});
+    if(up===3)m='<b class="ok">All three running.</b> A write is confirmed once two of the three have it safely stored.';
+    else if(up===2)m='<b class="ok">Two of three running.</b> Still a majority, so reads and writes continue. Every confirmed write is already on both survivors.';
+    else if(up===1)m='<b class="no">One of three running.</b> No majority, so Zeta refuses writes instead of risking a wrong answer. Nothing is lost, and service resumes when a second node returns.';
+    else m='<b class="no">All stopped.</b> On restart, each node recovers every confirmed write.';
     st.innerHTML=m;
   }
   document.getElementById('reset').onclick=function(){dead=[false,false,false];draw()};
