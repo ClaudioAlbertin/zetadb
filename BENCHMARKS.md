@@ -74,9 +74,34 @@ let Zeta use its throughput: see the sections below.
 
 The Zeta rerun with jemalloc (2026-12-18, later the same day) is the
 newest measurement of Zeta alone; it covers W1, W2 and W7 only, and the
-newest W3, W4 and W5 cells are in the table above. A further Zeta-only
-run on every workload, after the change index for CDC, was approved but
-no results are recorded yet (TODO.md).
+newest W3, W4 and W5 cells are in the table above. The Zeta-only run
+after the change feed index is in "Zeta with the change feed index"
+below.
+
+## Zeta with the change feed index (2026-12-19)
+
+The one run the owner approved after the change feed index (E-0133),
+Zeta only, same setup as the headline (`bench-results/stage2-20261219-011957.jsonl`,
+64 clients, one request in flight, every keyspace keeping a feed).
+Throughput, p99 in ms in brackets, against Zeta's cells of the headline:
+
+| | W1 | W2 | W3 | W4 | W5 | W7 |
+|---|---|---|---|---|---|---|
+| Zeta, 1 node, with the index | 208.6 k (1.0) | 16.8 k (24) | 29.6 k (7.0) | 8.8 k (15) | 51.6 k (4.8) | 16.8 k (20) |
+| Zeta, 1 node, 2026-12-18 | 176.8 k (1.1) | 20.4 k (8.9) | 15.0 k (13) | 5.5 k (23) | 37.1 k (7.7) | 28.1 k (6.1) |
+| Zeta, 3 nodes, with the index | 205.1 k (1.0) | 17.1 k (13) | 13.8 k (18) | 8.9 k (15) | 24.8 k (30) | 7.9 k (43) |
+| Zeta, 3 nodes, 2026-12-18 | 174.8 k (1.1) | 9.7 k (20) | 8.6 k (24) | 5.6 k (24) | 26.4 k (13) | 11.0 k (14) |
+
+This does not isolate the index's cost. About twenty commits separate
+the two builds (HLC commit timestamps, MVCC history, idle-range entries,
+the index), each figure is one run on a host whose write numbers move by
+up to 40% between runs, and the reads, which the index does not touch,
+moved by 17%. The one consistent signal is W7, the transfer, which
+writes three records and so three feed entries per transaction: 40%
+and 29% lower, with a much longer tail (p99.9 245 ms on three nodes).
+The clean measurement is the same build with `--changes on` against
+`--changes off`, runs interleaved, which the cluster setting of E-0132
+now allows.
 
 ## Results (2026-12-17, stage 2), superseded by the headline above
 

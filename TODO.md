@@ -35,12 +35,10 @@ How to use it:
   created without saying gets the cluster's default through the server.
   A bootstrap of a large keyspace reads at one timestamp for longer
   than the 30 s of history kept, so it depends on T-062.
-  Once step 1 is in, the owner approved **one** benchmark run, despite
-  the pause on benchmarks: Zeta only, every workload, one run each, to
-  measure what maintaining the index costs. Then report a short table
-  comparing Zeta with the index against Zeta before it, Postgres and the
-  other databases, taking every number except the new run from
-  BENCHMARKS.md as they stand, without running anything else again.
+  The one approved benchmark run after step 1 is done (BENCHMARKS.md,
+  2026-12-19); it could not isolate the index's cost. Measuring it
+  needs `--changes on` against `off` on one build, interleaved, which
+  needs the owner's approval while benchmarks are paused.
 
 - T-061 · 2026-12-18 · After Stage 4's commit timestamps, MVCC and CDC,
   build the meta range (M3 of `proposals/multi-raft.md`): the
