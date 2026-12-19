@@ -351,7 +351,11 @@ gives the details.
    with state in one directory and no log in the other.
 6. A proposal is keyed by (log index, term). If another term's entry ends up
    at that index, the proposal was lost and the client gets `NOT_LEADER`,
-   which means "not executed": safe to retry.
+   which means "not executed": safe to retry. Each tick also fails the
+   proposals of an earlier term whose index the log no longer reaches or
+   holds another term's entry at (`drop_lost`, E-0146): an idle range
+   would otherwise keep them, and a pending proposal stops its leader
+   from advancing the commit timestamp.
 7. **Snapshots** are sent when a follower needs entries that were
    compacted away, and fetched in chunks (E-0077):
 
@@ -499,7 +503,9 @@ request id names the range, and each connection opens with a hello
 carrying the sender's range count; a node refuses a peer whose count
 differs. A client asks any node for the topology
 (range count and known leaders) on connecting, then keeps a leader hint
-and a session per range and one connection per node.
+and a session per range and one connection per node. A topology request
+may also name up to 64 keyspaces; the response gives each one's range as
+the node's directory knows it, and the client caches what it learns.
 
 A node that does not lead a request's range forwards it to the leader it
 knows of (`forward.rs`, R-WIRE-2), over one multiplexed connection per
@@ -682,7 +688,9 @@ the session's timestamp, or within the staleness bound by the node's
 clock. A replica that cannot serve the read, because its resolved
 timestamp is too low or its history too short, redirects or forwards it
 to the leader, which serves `session` and `bounded` as strong reads and
-makes `as_of` wait until resolved. A follower never waits, and never
+makes `as_of` wait until resolved. A `session` or `as_of` timestamp
+more than twice `MAX_CLOCK_JUMP_MS` ahead of the node's clock is refused
+as invalid (E-0145). A follower never waits, and never
 starts the recovery of a cross-range transaction whose lock it meets.
 The request's `read` field carries the mode, and the response's `ts` the
 timestamp. Every response carries the timestamp

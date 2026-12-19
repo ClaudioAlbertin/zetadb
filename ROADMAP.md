@@ -232,8 +232,10 @@ Still to do:
 - **Snapshots and follower reads.**
   - ~~Closed timestamps~~: done, the resolved timestamp serves (E-0130).
   - Follower reads in the `session`, `bounded` and `as_of` modes
-    (R-CONS-3..6): partly done (E-0139), on the wire and tested end to
-    end; the simulator checks and the rest of T-066 remain.
+    (R-CONS-3..6): mostly done (E-0139), on the wire, tested end to end,
+    and checked in every mode by the range simulator under faults;
+    the rest of T-066 remains (nearest replica, the single-range
+    simulator, a per-range session timestamp for the owner).
   - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
     at the first page's timestamp (E-0128).
 - **Change data capture** (E-0131): a state feed, the current state then
