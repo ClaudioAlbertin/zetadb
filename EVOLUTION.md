@@ -4420,3 +4420,23 @@ with the index, the record's entry was then left behind for good. The
 undo log now keeps each key's previous timestamp too. Regression test:
 `a_rollback_keeps_a_write_at_its_own_timestamp`, which fails without the
 fix.
+
+## E-0134 · 2026-12-19 · Decision · Three rules against stale roadmap and architecture docs
+
+An audit found ROADMAP.md and ARCHITECTURE.md behind the code: the stage
+table still showed stages 3 and 4 as not started, built Stage 4 items
+were unmarked, and ARCHITECTURE.md opened with a stage-2 summary and kept
+a sentence a later paragraph contradicted. Feature commits had updated
+SPEC.md and EVOLUTION.md, which CLAUDE.md required in the same change,
+but the roadmap only in later docs-only sweeps; summary lines far from
+the code being changed were never revisited; and the fresh reviewer saw
+only the spec and the diff, so it could not notice.
+
+The owner adopted three rules in CLAUDE.md: a commit updates the
+roadmap items and architecture text it affects, replacing false
+sentences rather than adding beside them; the fresh reviewer also gets
+the roadmap and architecture sections the diff concerns and is asked
+what the diff makes false; and each session ends with a cheap read-only
+audit of both documents against its commits. A mechanical lint (such as
+checking the layout table against `layout.rs`) was considered and left
+out: it catches only a narrow class of drift.
