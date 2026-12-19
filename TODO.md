@@ -69,8 +69,13 @@ How to use it:
   - the session timestamp spans all ranges, and an idle range's resolved
     timestamp trails the clock by a second or more (E-0130), so after a
     write to one range, `session` reads of an idle one mostly fall to its
-    leader, and `bounded` reads under a second or two always do; a
-    timestamp per range would fix the first;
+    leader, and `bounded` reads under a second or two always do (the
+    range simulator shows it: about half its follower reads go to the
+    leader). A timestamp per range would fix the first, but then a
+    session read of one range need not see a write the session made in
+    another, which R-CONS-4's snapshots "even across ranges" rule out:
+    a spec question for the owner, not a fix. Advancing idle ranges
+    more often would help both, at the cost of more log entries;
   - a deposed leader that still thinks it leads makes an `as_of` read
     wait until it steps down, within an election timeout (`check_quorum`),
     and only then redirects it. Shorter only with a leadership check while
