@@ -434,6 +434,13 @@ pub struct ChangesRequest {
     pub from: ChangesFrom,
     /// Feed entries to visit at most; a page may hold fewer changes.
     pub limit: u32,
+    /// Where a round that starts with this page ends: its watermark. At
+    /// most the range's resolved timestamp; unset, that timestamp; below
+    /// the history kept, the oldest timestamp kept instead. A
+    /// consumer of several ranges ends their rounds at one timestamp, so
+    /// that its state is exact there across all of them (R-CDC-3). A
+    /// round under way keeps its own.
+    pub upto: Option<u64>,
 }
 
 /// A record's latest state, as of its commit timestamp `ts`: `record` is
@@ -443,6 +450,8 @@ pub struct Change {
     pub pk: Tuple,
     pub ts: u64,
     pub record: Option<Record>,
+    /// Where to continue from just after this change (R-CDC-4).
+    pub cursor: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -454,6 +463,9 @@ pub struct ChangesPage {
     pub watermark: Option<u64>,
     /// Where to continue; always present, as the feed has no end.
     pub cursor: Vec<u8>,
+    /// The serving replica's resolved timestamp: how far a round could
+    /// reach there now.
+    pub resolved: u64,
 }
 
 /// Does `key` fall within `[start, end]` under the prefix semantics of

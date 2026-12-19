@@ -95,6 +95,7 @@ impl Db {
         }
         let cat = self.catalog();
         let ks = cat.get(&req.keyspace)?.clone();
+        let resolved = self.resolved_ts()?;
         if !ks.changes {
             return Err(Error::InvalidArgument(format!(
                 "keyspace {} keeps no change feed",
@@ -117,8 +118,9 @@ impl Db {
                 after: None,
             },
             ChangesFrom::Now => {
-                let w = self.resolved_ts()?;
+                let w = resolved;
                 return Ok(ChangesPage {
+                    resolved,
                     changes: Vec::new(),
                     watermark: Some(w),
                     cursor: Position {
@@ -145,20 +147,22 @@ impl Db {
         // way keeps its own.
         let upto = match pos.upto {
             0 => {
-                let resolved = self.resolved_ts()?;
-                // A start this replica has not resolved (a timestamp from
-                // the future, or a cursor from a replica ahead of this
-                // one) cannot be answered with a watermark yet.
-                if pos.from > resolved {
+                // A start or an end this replica has not resolved (a
+                // timestamp from the future, or a cursor from a replica
+                // ahead of this one) cannot be answered with a watermark
+                // yet.
+                let upto = req.upto.unwrap_or(resolved);
+                if pos.from > resolved || upto > resolved {
                     return Err(Error::NotResolved { resolved });
                 }
-                resolved
+                upto
             }
             w => w,
         };
         if upto <= pos.from {
             // Nothing committed since: the consumer is exact at `from`.
             return Ok(ChangesPage {
+                resolved,
                 changes: Vec::new(),
                 watermark: Some(pos.from),
                 cursor: Position {
@@ -171,9 +175,9 @@ impl Db {
             });
         }
         let (upto, at) = match self.at(upto) {
-            // The round outlived the history: go on at the oldest state
-            // kept, which is above `upto`.
-            Err(Error::SnapshotExpired) if pos.upto != 0 => {
+            // The round outlived the history, or was asked to end below
+            // it: go on at the oldest state kept, which is above `upto`.
+            Err(Error::SnapshotExpired) if pos.upto != 0 || req.upto.is_some() => {
                 let floor = self.history_floor()?;
                 if floor <= upto {
                     return Err(Error::SnapshotExpired);
@@ -238,11 +242,25 @@ impl Db {
                 [layout::CHANGE_DELETED] => None,
                 _ => return Err(Error::Corruption("bad change feed entry".into())),
             };
-            changes.push(Change { pk, ts, record });
+            let cursor = Position {
+                ks: ks.id,
+                from: pos.from,
+                upto,
+                quiet,
+                after: Some(k.to_vec()),
+            }
+            .encode();
+            changes.push(Change {
+                pk,
+                ts,
+                record,
+                cursor,
+            });
             Ok(true)
         })?;
         Ok(if more {
             ChangesPage {
+                resolved,
                 changes,
                 watermark: None,
                 cursor: Position {
@@ -256,6 +274,7 @@ impl Db {
             }
         } else {
             ChangesPage {
+                resolved,
                 changes,
                 watermark: Some(upto),
                 cursor: Position {

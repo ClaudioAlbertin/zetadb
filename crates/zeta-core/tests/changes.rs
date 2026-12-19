@@ -129,6 +129,7 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                                 end: end.clone(),
                                 from: ChangesFrom::Now,
                                 limit: 10,
+                                upto: None,
                             })
                             .unwrap();
                         assert!(page.changes.is_empty(), "{ctx}");
@@ -178,6 +179,11 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
             }
             for c in &mut consumers {
                 for _ in 0..rng.range(0, 4) {
+                    // Now and then a round ending below the resolved
+                    // timestamp, as one of several ranges would.
+                    let upto = rng
+                        .chance(1, 3)
+                        .then(|| rng.range(c.floor, db.resolved_ts().unwrap() + 1));
                     let page = db
                         .changes(&ChangesRequest {
                             keyspace: "a".into(),
@@ -185,9 +191,15 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                             end: c.end.clone(),
                             from: c.from.clone(),
                             limit: rng.range(1, 6) as u32,
+                            upto,
                         })
                         .unwrap();
-                    for ch in &page.changes {
+                    // Now and then the consumer stops after one change,
+                    // and resumes from its cursor (R-CDC-4).
+                    let stop = (!page.changes.is_empty() && rng.chance(1, 5))
+                        .then(|| rng.below(page.changes.len()));
+                    let applied = &page.changes[..stop.map_or(page.changes.len(), |j| j + 1)];
+                    for ch in applied {
                         assert!(
                             in_bounds(&ch.pk, &c.start, &c.end),
                             "{ctx}: change outside the filter"
@@ -216,6 +228,10 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                                 c.state.remove(&ch.pk);
                             }
                         }
+                    }
+                    if let Some(j) = stop {
+                        c.from = ChangesFrom::Cursor(page.changes[j].cursor.clone());
+                        continue;
                     }
                     c.from = ChangesFrom::Cursor(page.cursor);
                     if let Some(w) = page.watermark {
@@ -260,6 +276,7 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
         end: Bound::Unbounded,
         from,
         limit: 10,
+        upto: None,
     };
     assert!(matches!(
         db.changes(&req("b", ChangesFrom::Beginning)),
@@ -291,6 +308,7 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
     let mid = db
         .changes(&ChangesRequest {
             limit: 1,
+            upto: None,
             ..req("a", ChangesFrom::Beginning)
         })
         .unwrap()
@@ -342,6 +360,18 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
         );
     }
     db.changes(&req("a", ChangesFrom::Cursor(mid))).unwrap();
+    // A round ends where asked, if resolved there (R-CDC-3).
+    let resolved = db.resolved_ts().unwrap();
+    let ask = |upto| {
+        db.changes(&ChangesRequest {
+            upto: Some(upto),
+            ..req("a", ChangesFrom::Beginning)
+        })
+    };
+    assert!(matches!(ask(resolved + 1), Err(Error::NotResolved { .. })));
+    let page = ask(resolved - 1).unwrap();
+    assert_eq!(page.watermark, Some(resolved - 1));
+    assert_eq!(page.resolved, resolved);
     // A start the range has not resolved gets no watermark (R-CDC-3).
     let resolved = db.resolved_ts().unwrap();
     for t in [resolved + 1, u64::MAX] {
@@ -392,6 +422,7 @@ fn a_record_created_and_deleted_in_one_commit_is_no_change() {
             end: Bound::Unbounded,
             from,
             limit: 100,
+            upto: None,
         })
         .unwrap()
     };
@@ -489,6 +520,7 @@ fn a_part_that_creates_and_deletes_a_record_is_no_change() {
             end: Bound::Unbounded,
             from: ChangesFrom::Timestamp(t0),
             limit: 100,
+            upto: None,
         })
         .unwrap();
     let got: Vec<_> = page
@@ -551,6 +583,7 @@ fn a_round_outlives_the_history_window() {
         end: Bound::Unbounded,
         from,
         limit: 2,
+        upto: None,
     };
     let mut state = BTreeSet::new();
     let read = |from: ChangesFrom, state: &mut BTreeSet<u64>| {
