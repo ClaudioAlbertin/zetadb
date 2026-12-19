@@ -14,8 +14,8 @@ deterministic simulation, grows with the code from the start.
 |---|---|---|
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
-| 3 | Multiple ranges, timestamps and transactions | — |
-| 4 | Read modes and change data capture | — |
+| 3 | Multiple ranges, timestamps and transactions | mostly done (2026-12-18): fixed ranges, routing, cross-range transactions; meta range and splits to do |
+| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, the CDC index; read modes on the wire and CDC subscriptions to do |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
 
@@ -219,18 +219,24 @@ Still to do:
 
 - **Timestamps.** HLC timestamps and MVCC in storage (R-TXN-7, R-STOR-4),
   moved here from Stage 3 (E-0117): the features below are the first to
-  need a timestamp comparable across ranges. With them comes the R-CONS-1
-  checker that allows the R-CONS-7 anomaly, with clock skew injected.
+  need a timestamp comparable across ranges. Done: HLC commit timestamps,
+  one timestamp per cross-range transaction (E-0125), versions kept for a
+  history window, reads of a range as of a timestamp with resolved
+  timestamps and history floors (E-0127), and entries that keep an idle
+  range's commit timestamp moving (E-0130). Still to do: the R-CONS-1
+  checker that allows the R-CONS-7 anomaly, with clock skew injected, and
+  a review of time-based history retention (T-062).
 
 - **Snapshots and follower reads.**
   - Closed timestamps.
   - Follower reads in the `session`, `bounded` and `as_of` modes
     (R-CONS-3..6).
-  - Consistent multi-page scans (R-CONS-2).
+  - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
+    at the first page's timestamp (E-0128).
 - **Change data capture** (E-0131): a state feed, the current state then
   incremental changes, read from a changes index that each keyspace
   keeps unless created without one (E-0132).
-  - The changes index, maintained by every write.
+  - ~~The changes index, maintained by every write~~: done (E-0133).
   - Subscribe from the beginning, now, a timestamp or a cursor; resume;
     watermarks; retention of delete markers (R-CDC-1..6).
   - CDC conformance tests (R-VER-7).

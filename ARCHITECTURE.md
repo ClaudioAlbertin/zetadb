@@ -7,9 +7,12 @@
 > already constrains today's code. Update it in the same change as the code it
 > describes.
 
-**Current state: stage 2, one replicated range.** A group of 1 or 3 nodes
-replicates one range through Raft. Multiple ranges, transactions, CDC and
-read modes do not exist yet (see ROADMAP).
+**Current state (2026-12-19): stages 3 and 4 in progress.** A cluster of 1
+or 3 nodes runs a fixed set of ranges, each its own Raft group over a
+shared log and engine, with transactions within and across ranges, HLC
+commit timestamps, MVCC reads as of a timestamp, and the change feed
+index. Range splits and the meta range, read modes on the wire and CDC
+subscriptions do not exist yet (see ROADMAP).
 
 ## 1. Overview
 
@@ -59,7 +62,7 @@ read modes do not exist yet (see ROADMAP).
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the request metrics it renders (`metrics.rs`: per-thread shards of atomic counters). The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator |
 | `zeta-client` | Rust client: multiplexed requests over one connection to the leader; redirects and retries (R-API-5). | zeta-core, zeta-proto, tokio |
-| `zeta-bench` | Closed-loop load generator for W1–W5 against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
+| `zeta-bench` | Closed-loop load generator for W1–W7 (and W7z) against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
 
 Rule: the async runtime (tokio) and threads live only in shells
 (`zeta-server`, `zeta-client`, `zeta-bench`). Anything that must be
@@ -92,6 +95,7 @@ ranges by keyspace id (below):
 | Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock` |
 | Session (R-API-6) | `sys · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
 | Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
+| Cross-range lock, intent, record, marker (§3.3a) | `sys · 4u16 · key`, `sys · {5,6,7}u16 · txn id` | the holder; the prepared part; the coordinator's record; the outcome |
 | Change feed entry (R-CDC-1) | `sys · 8u16 · ks(u32) · commit_ts(u64 BE) · enc(pk)` | kind: live (0) or deleted (1) |
 | Delete marker | `sys · 9u16 · ks(u32) · enc(pk)` | commit_ts (u64 BE) |
 
@@ -428,8 +432,8 @@ A follower answers `NOT_LEADER` with the leader's address.
 The read itself takes a store snapshot and runs on the request's own task,
 concurrently with everything else. Index scans read the index entries in
 order, then fetch each record by primary key from the same snapshot. A page
-is consistent, but **separate pages are separate snapshots** for now
-(R-CONS-2 is not yet met).
+is consistent, and later pages read at the first page's timestamp
+(R-CONS-2; see "Paged scans" below).
 
 ### 3.5 Storage engine
 
@@ -678,7 +682,7 @@ frames use the same header, its request id naming the range.
 | Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes), clients writing, reading and sending transactions, each client in its own session and retrying writes with unknown outcomes (R-API-6): agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence, and linearizability of the clients' own history, checked black-box (below); tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost |
-| Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W5 vs Postgres, Redis, SQLite, TiKV and FoundationDB in identical containers |
+| Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W7 vs Postgres, Redis, SQLite, TiKV and FoundationDB in identical containers |
 
 The linearizability checker itself reads only client-side records, so it
 can check real clusters too. Its search places known outcomes first and
