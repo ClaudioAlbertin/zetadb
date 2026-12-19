@@ -9,8 +9,14 @@ Zeta targets the workloads that today default to Postgres or DynamoDB,
 including those with the strictest correctness requirements. It is meant to be equally practical to self-host on
 Kubernetes and to offer as a managed cloud service.
 
-**Status: early development, not ready for use.** Zeta currently runs as a
-single replicated range, on one node or three. See [ROADMAP.md](ROADMAP.md).
+**Status: early development, not ready for use.** Zeta runs a fixed set
+of replicated ranges on one node or more, with transactions across them,
+read modes served by any replica, and change feeds. Ranges do not yet
+split or move by themselves, and there are no backups. See
+[ROADMAP.md](ROADMAP.md).
+
+To use it: [the client guide](docs/client.md) and [deploying and
+operating Zeta](docs/operations.md).
 
 ## The idea
 
@@ -27,8 +33,10 @@ Zeta keeps the first and drops the second:
 - **Strong consistency by default.** Reads are serializable and never stale,
   and need no special clocks.
 - **Atomic single operations**, including all of their index updates.
-  Conditional writes give compare-and-set. Multi-key transactions are
-  planned.
+  Conditional writes give compare-and-set, and transactions span any
+  keys, across ranges.
+- **Change feeds** stream every change, with watermarks at which a
+  consumer holds a consistent copy.
 
 ## Goals, in priority order
 

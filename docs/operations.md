@@ -1,0 +1,190 @@
+# Deploying and operating Zeta
+
+This guide covers running Zeta as a single node, as a cluster of
+machines you manage yourself, and on Kubernetes with the Helm chart. It
+then covers day-to-day operation: health, metrics, restarts, upgrades,
+growing the cluster and replacing a lost disk.
+
+Zeta is early software. It has no backups yet (SPEC Q-19), so do not
+yet keep data in it that exists nowhere else.
+
+## What a node needs
+
+- **One binary**, `zeta-server`, built with
+  `cargo build --release -p zeta-server`, or the container image built
+  from `deploy/Dockerfile`:
+
+  ```bash
+  docker build -f deploy/Dockerfile -t zeta:dev .
+  ```
+
+- **One data directory** on a durable disk. Every write is fsynced
+  before it is acknowledged, so the disk's sync latency is the floor of
+  write latency: local NVMe is best, network block storage works.
+- **Two ports**: 7400 for clients and peers (one framed protocol for
+  both), and the admin endpoint on the client port plus 1000 (8400),
+  for health checks, metrics and a status page.
+
+Zeta is designed to need no tuning. Memory use is bounded by fixed
+limits; the one setting that trades memory for speed is the block cache
+(`--cache-mb`, 256 MiB by default).
+
+## A single node
+
+```bash
+zeta-server --listen 0.0.0.0:7400 --data /var/lib/zeta
+```
+
+A single node is one replica of every range. It is durable on its own
+disk but has no failover. Use it for development and tests.
+
+## A cluster you manage yourself
+
+Run three nodes, ideally in three availability zones. Give each its id
+and the full list of peers, itself included, in the same form on every
+node:
+
+```bash
+# on host1, host2 and host3, with --id 1, 2 and 3 respectively
+zeta-server --listen 0.0.0.0:7400 --data /var/lib/zeta \
+  --id 1 --peers 1=host1:7400,2=host2:7400,3=host3:7400
+```
+
+The nodes find each other, form the cluster and elect a leader for each
+range. Clients connect to any of them. A cluster of three survives the
+loss of any one node, or of one zone, without losing an acknowledged
+write.
+
+Options fixed when the cluster is created (set them the same on every
+node):
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--ranges N` | 1 | How many ranges keyspaces are spread over, each with its own leader. More ranges let more nodes lead writes at once. It cannot change after the cluster is created, until ranges split by themselves (planned). |
+| `--changes on\|off` | on | Whether a keyspace created without saying keeps a change feed. |
+
+Other flags:
+
+| Flag | Meaning |
+|---|---|
+| `--log-dir DIR` | Keep the replication log on a separate volume, so the storage engine's background writes do not slow the log's fsyncs. The log directory and the data directory belong together; move or delete them together. |
+| `--admin ADDR` or `--admin off` | Where the admin endpoint listens, instead of the client port plus 1000. The chart's probes need it, so keep it on under Kubernetes. |
+| `--cache-mb N` | Block cache size. |
+
+Run the process under a supervisor that restarts it (systemd, for
+example). It stops gracefully on SIGTERM: it hands leadership of its
+ranges to a peer first, so clients see no errors.
+
+## Kubernetes
+
+The Helm chart in `deploy/helm/zeta` runs a cluster as one StatefulSet:
+
+```bash
+helm install zeta deploy/helm/zeta --set image.repository=<registry>/zeta --set image.tag=<tag>
+```
+
+Clients connect to the Service `zeta.<namespace>.svc:7400` (in general
+`<release>-zeta`, or the release's name if it contains "zeta"). For now
+clients must run in the same namespace: nodes tell clients where
+leaders are by the pods' short names (`zeta-0.zeta-peers`), which
+resolve only there. Clients outside the cluster are not supported yet.
+
+The chart sets up:
+
+- a **StatefulSet** whose pods derive their id and peers from their own
+  names, so no address list is needed;
+- a headless **peer Service**, which publishes pods before they are
+  ready (no node can be ready before a majority of nodes runs);
+- a **client Service**;
+- a **PodDisruptionBudget** of one, so drains and upgrades take down
+  one node at a time and every range keeps a majority;
+- **topology spread** of at most one pod per zone and per node;
+- **probes** on the admin endpoint (below).
+
+Values:
+
+| Value | Default | Meaning |
+|---|---|---|
+| `replicas` | 3 | Nodes. Can grow, never shrink (the chart refuses). |
+| `storage.size`, `storage.className` | 10Gi, the cluster default | Each node's volume. |
+| `ranges` | 1 | Fixed at creation; the chart refuses a change. |
+| `changes` | true | Change feeds on by default for new keyspaces. |
+| `spread.zones`, `spread.nodes` | DoNotSchedule | Set to `ScheduleAnyway` on a single-zone or single-node test cluster. |
+| `resources` | none | Requests and limits for the pods. |
+
+`scripts/k8s-smoke.sh` tests the chart on a local Kubernetes cluster.
+It runs a workload through a rolling restart, the loss of a leader, the
+loss of a volume and a scale-up, and checks that no request failed.
+
+## Health and monitoring
+
+The admin endpoint (port 8400) answers plain HTTP:
+
+| Path | Answers |
+|---|---|
+| `/healthz` | 200 while the process runs. It never checks replication, so a slow or cut-off node is not restarted for it. Use it for liveness. |
+| `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and is the only voter of its slot in every range (a node that replaced a lost disk is not ready until its old self is removed); 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
+| `/metrics` | Prometheus metrics. |
+| `/status` (or `/`) | A readable summary: the node, its ranges, their leaders and progress, and its storage. |
+
+Main metrics:
+
+- `zeta_request_duration_seconds` (histogram) and
+  `zeta_request_errors_total`, by operation and error code: latency and
+  error rate as clients see them.
+- `zeta_range_leader{range}`: each range's leader as this node knows
+  it, 0 if none. A range with no leader for more than a few seconds
+  cannot take writes.
+- `zeta_range_*{range}`: each range's replication progress on this
+  node.
+- `zeta_ready`: the same as `/readyz`.
+- `zeta_admitted_requests` and `zeta_admitted_bytes`: work admitted and
+  in progress.
+- `zeta_storage_*`: memtable, level sizes and compaction debt. When
+  `zeta_storage_debt_pressure` rises, writes are being slowed so that
+  compaction keeps up. A high value under steady load means the disk is
+  too slow for the write rate.
+
+When a node is overloaded it refuses work with `Overloaded` rather than
+queueing it without bound. A rising rate of that error in
+`zeta_request_errors_total` means the cluster needs more capacity.
+
+## Routine operations
+
+**Restarting or upgrading.** Restart one node at a time, and wait until
+its `/readyz` returns 200 before the next. On Kubernetes a rolling update
+does this by itself. Each node hands off its leaderships before it stops.
+
+**Growing the cluster.** On Kubernetes, raise `replicas`. Outside it,
+start the new node with the next id and the full peer list including
+itself, then restart the existing nodes one at a time with the new list
+so they can reach it. The new node joins every range, copies its data
+from the others, and becomes a voter once caught up. For now every node
+holds a replica of every range, so growing adds copies rather than
+spreading data. Grow by one node per zone at a time, so that no zone
+ever holds half the nodes. A cluster cannot shrink.
+
+**A lost disk.** A node whose data is gone (a failed disk, a deleted
+volume) is restarted with the same id and an empty data directory. It
+rejoins as a new replica under a new identity, copies its data, and
+replaces its old self. It must never be restored from an old copy of
+its own data directory: a node that has forgotten its recent votes
+could let two leaders be elected. On Kubernetes, deleting the pod's
+volume claim and the pod does all of this.
+
+**A lost node.** Nothing needs doing while the remaining nodes hold a
+majority: they elect new leaders within one to two seconds and carry on.
+Bring the node back, or replace its disk as above.
+
+**Disk space.** Deleted and overwritten data is reclaimed by
+compaction. Change feeds keep each deletion for a day.
+
+## What is not there yet
+
+- Backups and point-in-time recovery.
+- Ranges that split and move by themselves; until then the range count
+  is fixed when the cluster is created, and every node holds every
+  range.
+- Removing nodes (shrinking).
+- Authentication and TLS: run Zeta on a private network only.
+- Clients outside the cluster's Kubernetes namespace (T-067).

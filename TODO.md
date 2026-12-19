@@ -88,6 +88,14 @@ How to use it:
   it holds. Needs the owner's go-ahead while benchmarks are paused, and
   enough free disk (about 13 GiB was free on 2026-12-19).
 
+- T-067 · 2026-12-19 · Clients outside the cluster's Kubernetes
+  namespace cannot follow leaders: nodes report leaders by their peer
+  addresses, which the chart makes short pod names
+  (`zeta-0.zeta-peers:7400`) that resolve only in the namespace. Found
+  while writing docs/operations.md. Options: give peers fully qualified
+  names, or let a node advertise a client address of its own, separate
+  from its peer address (needed anyway for clients outside Kubernetes,
+  behind NAT or a load balancer).
 - T-061 · 2026-12-18 · After Stage 4's commit timestamps, MVCC and CDC,
   build the meta range (M3 of `proposals/multi-raft.md`): the
   partition map held in a Raft group of its own, the step before
