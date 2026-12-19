@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zetadb — a distributed key-value database that never loses an acknowledged write</title>
+<meta name="description" content="Zeta is a strongly consistent, distributed key-value database with explicit access paths, predictable tail latency and a test suite built on deterministic simulation. Written entirely by AI, against a spec.">
+<meta name="theme-color" content="#0D0F14">
+<link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjEyIDggNzYgMTMwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9InpldGFkYiI+CjxyZWN0IHg9IjE0IiB5PSIxMCIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iMTQiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9IjE4IiB3aWR0aD0iNzIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE0IiB5PSIyMiIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSI2Mi45MSIgeT0iMjYiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNTguNTciIHk9IjMwIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjU0LjIyIiB5PSIzNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSI0OS44NyIgeT0iMzgiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNDUuNTIiIHk9IjQyIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjQxLjE3IiB5PSI0NiIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIzNi44MyIgeT0iNTAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMzIuNDgiIHk9IjU0IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjI4LjEzIiB5PSI1OCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIyMy43OCIgeT0iNjIiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTkuNDMiIHk9IjY2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE1LjA5IiB5PSI3MCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iNzQiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9Ijc4IiB3aWR0aD0iNzIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE0IiB5PSI4MiIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iODYiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNjEuODMiIHk9IjkwIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjU3LjQ4IiB5PSI5NCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSI1My4xMyIgeT0iOTgiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iNDguNzgiIHk9IjEwMiIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSI0NC40MyIgeT0iMTA2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjQwLjA5IiB5PSIxMTAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMzUuNzQiIHk9IjExNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSIzMS4zOSIgeT0iMTE4IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjI3LjA0IiB5PSIxMjIiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMjIuNyIgeT0iMTI2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjE4LjM1IiB5PSIxMzAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9IjEzNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD4KPC9zdmc+">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#0D0F14; --bg2:#12151c; --line:#222733; --paper:#F3F1EC; --mute:#9AA0AE; --dim:#6b7183; --acc:#4C6FFF; --ok:#6fd3a0; --bad:#ff7a7a;
+  --sans:'Space Grotesk',system-ui,sans-serif; --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+*{box-sizing:border-box;margin:0}
+html{scroll-behavior:smooth;background:var(--bg)}
+body{background:var(--bg);color:var(--paper);font:400 17px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
+a{color:inherit}
+code,pre,.mono{font-family:var(--mono)}
+.wrap{max-width:1120px;margin:0 auto;padding:0 28px}
+/* the Z is built from 2px lines every 4px: reuse that as the page's texture */
+.scan{background:repeating-linear-gradient(to bottom,rgba(243,241,236,.07) 0 2px,transparent 2px 4px)}
+nav{position:sticky;top:0;z-index:10;background:rgba(13,15,20,.82);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;align-items:center;gap:28px;height:60px}
+nav .mark{height:30px;width:auto;display:block}
+nav .links{display:flex;gap:22px;margin-left:auto;font-size:14px;color:var(--mute)}
+nav .links a{text-decoration:none}nav .links a:hover{color:var(--paper)}
+.pill{font:500 12px var(--mono);color:var(--acc);border:1px solid rgba(76,111,255,.4);padding:3px 10px;border-radius:99px;white-space:nowrap}
+@media(max-width:820px){nav .links{display:none}nav .pill{margin-left:auto}}
+
+.hero{position:relative;padding:96px 0 88px;overflow:hidden}
+.hero::before{content:"";position:absolute;inset:0;background:repeating-linear-gradient(to bottom,rgba(243,241,236,.06) 0 2px,transparent 2px 4px);
+  -webkit-mask-image:radial-gradient(ellipse 70% 90% at 85% 0%,#000,transparent 70%);mask-image:radial-gradient(ellipse 70% 90% at 85% 0%,#000,transparent 70%)}
+.hero .wrap{position:relative}
+.hero .logo{width:min(440px,80%);display:block;margin:0 0 44px -6px}
+.hero .logo svg{width:100%;height:auto;display:block}
+h1{font:600 clamp(36px,5.6vw,68px)/1.04 var(--sans);letter-spacing:-.04em;max-width:15em}
+h1 em{font-style:normal;color:var(--acc)}
+.lede{font-size:clamp(18px,2vw,21px);color:var(--mute);max-width:40em;margin-top:26px}
+.lede b{color:var(--paper);font-weight:500}
+.cta{display:flex;gap:14px;flex-wrap:wrap;margin-top:38px}
+.btn{font:500 15px var(--sans);text-decoration:none;padding:12px 22px;border-radius:8px;border:1px solid var(--line);color:var(--paper)}
+.btn.p{background:var(--paper);color:var(--bg);border-color:var(--paper)}
+.btn:hover{border-color:var(--paper)}
+.facts{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-top:68px}
+.facts div{background:var(--bg);padding:22px 24px}
+.facts b{display:block;font:600 34px/1.1 var(--sans);letter-spacing:-.03em}
+.facts span{font-size:14px;color:var(--mute)}
+@media(max-width:760px){.facts{grid-template-columns:1fr 1fr}}
+
+section{padding:96px 0;border-top:1px solid var(--line)}
+.eyebrow{font:500 12px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--acc);margin-bottom:16px}
+h2{font:600 clamp(28px,3.8vw,44px)/1.1 var(--sans);letter-spacing:-.035em;max-width:20em}
+.sub{color:var(--mute);max-width:44em;margin-top:18px;font-size:18px}
+h3{font:600 20px/1.25 var(--sans);letter-spacing:-.02em;margin-bottom:8px}
+p+p{margin-top:14px}
+.grid{display:grid;gap:18px;margin-top:48px}
+.g2{grid-template-columns:repeat(2,1fr)}.g3{grid-template-columns:repeat(3,1fr)}
+@media(max-width:900px){.g3{grid-template-columns:1fr 1fr}}
+@media(max-width:640px){.g2,.g3{grid-template-columns:1fr}}
+.card{background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:26px 26px 28px;position:relative}
+.card p{color:var(--mute);font-size:15.5px}
+.card .tag{font:500 11px var(--mono);color:var(--dim);letter-spacing:.08em;text-transform:uppercase;margin-bottom:14px;display:block}
+.card .tag i{font-style:normal;color:var(--acc)}
+.card code{font-size:13px;color:var(--paper);background:rgba(243,241,236,.06);padding:1px 6px;border-radius:4px}
+
+/* compare */
+.cmp{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:48px}
+@media(max-width:760px){.cmp{grid-template-columns:1fr}}
+.cmp .col{border:1px solid var(--line);border-radius:12px;padding:26px;background:var(--bg2)}
+.cmp .col.us{border-color:rgba(76,111,255,.5);box-shadow:0 0 0 1px rgba(76,111,255,.15) inset}
+.cmp ul{list-style:none;padding:0;margin-top:14px}
+.cmp li{padding:9px 0 9px 26px;position:relative;color:var(--mute);font-size:15.5px;border-top:1px solid var(--line)}
+.cmp li:first-child{border-top:0}
+.cmp li::before{content:"";position:absolute;left:2px;top:19px;width:12px;height:2px;background:var(--dim)}
+.cmp .us li::before{background:var(--acc)}
+.cmp li b{color:var(--paper);font-weight:500}
+
+/* code */
+pre{background:#0a0c10;border:1px solid var(--line);border-radius:12px;padding:22px 24px;overflow-x:auto;font-size:13.5px;line-height:1.7;color:#cfd3dc;tab-size:2}
+pre .c{color:var(--dim)}pre .k{color:#8ea2ff}pre .s{color:#e6c88a}pre .f{color:var(--paper)}
+.split{display:grid;grid-template-columns:1.05fr 1fr;gap:44px;align-items:start;margin-top:48px}
+@media(max-width:900px){.split{grid-template-columns:1fr;gap:28px}}
+.split .copy p{color:var(--mute)}
+.split .copy p b{color:var(--paper);font-weight:500}
+.split .copy ul{margin:16px 0 0;padding:0;list-style:none}
+.split .copy li{color:var(--mute);padding:7px 0 7px 22px;position:relative;font-size:16px}
+.split .copy li::before{content:"";position:absolute;left:0;top:19px;width:10px;height:2px;background:var(--acc)}
+.split .copy li b{color:var(--paper);font-weight:500}
+
+/* table */
+.tbl{width:100%;border-collapse:collapse;margin-top:44px;font-size:15px}
+.tbl th{font:500 12px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--dim);text-align:left;padding:0 18px 12px 0}
+.tbl td{padding:15px 18px 15px 0;border-top:1px solid var(--line);vertical-align:top;color:var(--mute)}
+.tbl td:first-child{color:var(--paper);width:26%;font-weight:500}
+@media(max-width:700px){.tbl,.tbl tbody,.tbl tr,.tbl td{display:block;width:100%!important}.tbl thead{display:none}.tbl tr{padding:14px 0;border-top:1px solid var(--line)}.tbl td{border:0;padding:2px 0}}
+
+/* architecture */
+.arch{margin-top:48px;border:1px solid var(--line);border-radius:14px;background:var(--bg2);padding:30px;display:grid;grid-template-columns:200px 1fr;gap:28px}
+@media(max-width:760px){.arch{grid-template-columns:1fr}}
+.arch .side{display:flex;flex-direction:column;gap:12px;justify-content:center}
+.box{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:12px 14px;font-size:14px}
+.box b{display:block;font:500 12px var(--mono);color:var(--mute);margin-bottom:2px}
+.box.hl{border-color:rgba(76,111,255,.6)}
+.node{border:1px dashed #3a4152;border-radius:12px;padding:18px;display:grid;gap:12px}
+.node>.lbl{font:500 11px var(--mono);letter-spacing:.12em;color:var(--dim);text-transform:uppercase}
+.ranges{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.ranges .box{text-align:center;font-size:13px}
+.ranges .box small{display:block;color:var(--dim);font:400 11px var(--mono)}
+.arrow{color:var(--acc);font:500 12px var(--mono);text-align:center}
+.shared{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.det{border-top:1px dashed #3a4152;margin-top:4px;padding-top:12px;font:400 12px var(--mono);color:var(--mute)}
+.det b{color:var(--acc);font-weight:500}
+
+/* fault toy */
+.toy{border:1px solid var(--line);border-radius:14px;background:var(--bg2);padding:28px;margin-top:0}
+.toy svg{width:100%;height:auto;display:block;max-height:300px}
+.toy .nd{cursor:pointer}
+.toy .nd rect{transition:all .25s}
+.toy .nd.dead rect{stroke:var(--bad);fill:rgba(255,122,122,.07)}
+.toy .nd.dead text{fill:var(--dim)}
+.toy .nd:focus-visible rect{stroke:var(--paper)}
+.toy .st{margin-top:14px;padding:14px 16px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font:400 13.5px/1.55 var(--mono);color:var(--mute);min-height:94px}
+.toy .st b{color:var(--paper);font-weight:500}
+.toy .st .ok{color:var(--ok)}.toy .st .no{color:var(--bad)}
+.toy .hint{font:400 12px var(--mono);color:var(--dim);margin-bottom:10px}
+.toy button{margin-top:12px;font:500 13px var(--mono);background:none;color:var(--mute);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
+.toy button:hover{color:var(--paper);border-color:var(--paper)}
+
+/* bars */
+.bars{margin-top:44px;display:grid;gap:34px}
+.bars h4{font:500 12px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin-bottom:14px}
+.bar{display:grid;grid-template-columns:150px 1fr 62px;gap:14px;align-items:center;margin:7px 0;font-size:14.5px;color:var(--mute)}
+.bar .t{height:14px;border-radius:2px;background:repeating-linear-gradient(to bottom,#3a4152 0 2px,transparent 2px 3px)}
+.bar .t i{display:block;height:100%;background:repeating-linear-gradient(to bottom,#7d8396 0 2px,transparent 2px 3px)}
+.bar.z{color:var(--paper)}
+.bar.z .t i{background:repeating-linear-gradient(to bottom,var(--acc) 0 2px,transparent 2px 3px)}
+.bar .v{font:500 13px var(--mono);text-align:right}
+@media(max-width:560px){.bar{grid-template-columns:96px 1fr 52px;gap:8px;font-size:13px}}
+.note{font-size:14px;color:var(--dim);margin-top:26px;max-width:52em;line-height:1.55}
+.note b{color:var(--mute);font-weight:500}
+
+/* stages */
+.stages{margin-top:44px;display:grid;gap:0;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.stage{display:grid;grid-template-columns:44px 1fr 1.4fr;gap:20px;padding:18px 24px;background:var(--bg2);border-top:1px solid var(--line);align-items:center;font-size:15px}
+.stage:first-child{border-top:0}
+.stage .n{font:500 13px var(--mono);color:var(--dim)}
+.stage .t{font-weight:500}
+.stage .s{color:var(--mute);font-size:14.5px}
+.stage .s::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:10px;background:var(--line)}
+.stage.done .s::before{background:var(--ok)}.stage.wip .s::before{background:var(--acc)}
+@media(max-width:700px){.stage{grid-template-columns:34px 1fr}.stage .s{grid-column:2}}
+
+footer{border-top:1px solid var(--line);padding:56px 0 72px;color:var(--dim);font-size:14px}
+footer .wrap{display:flex;gap:28px;align-items:center;flex-wrap:wrap}
+footer .mark{height:34px}
+footer p{max-width:44em}
+:focus-visible{outline:2px solid var(--acc);outline-offset:3px}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a href="#top" aria-label="zetadb home"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="12 8 76 130" role="img" aria-label="zetadb">
+<rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect>
+</svg></a>
+    <div class="links">
+      <a href="#idea">The idea</a><a href="#novel">What's new</a><a href="#latency">Latency</a><a href="#inside">Inside</a><a href="#proof">Proof</a><a href="#numbers">Numbers</a><a href="#status">Status</a>
+    </div>
+    <span class="pill">early development</span>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="wrap">
+    <div class="logo"><svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 19.7 428 127.5" role="img" aria-label="zetadb" style="--zdb-paper: #F3F1EC; --zdb-acc: #4C6FFF">
+<style>
+@keyframes zdb-c4{0%{opacity:.55;fill:var(--zdb-paper)}12.5%{opacity:1;fill:var(--zdb-acc)}17%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c4{animation:zdb-c4 2s step-end 1 both}
+@keyframes zdb-c5{0%{opacity:.55;fill:var(--zdb-paper)}14.75%{opacity:1;fill:var(--zdb-acc)}19.25%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c5{animation:zdb-c5 2s step-end 1 both}
+@keyframes zdb-c6{0%{opacity:.55;fill:var(--zdb-paper)}17%{opacity:1;fill:var(--zdb-acc)}21.5%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c6{animation:zdb-c6 2s step-end 1 both}
+@keyframes zdb-c7{0%{opacity:.55;fill:var(--zdb-paper)}19.25%{opacity:1;fill:var(--zdb-acc)}23.75%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c7{animation:zdb-c7 2s step-end 1 both}
+@keyframes zdb-c8{0%{opacity:.55;fill:var(--zdb-paper)}21.5%{opacity:1;fill:var(--zdb-acc)}26%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c8{animation:zdb-c8 2s step-end 1 both}
+@keyframes zdb-c9{0%{opacity:.55;fill:var(--zdb-paper)}23.75%{opacity:1;fill:var(--zdb-acc)}28.25%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c9{animation:zdb-c9 2s step-end 1 both}
+@keyframes zdb-c10{0%{opacity:.55;fill:var(--zdb-paper)}26%{opacity:1;fill:var(--zdb-acc)}30.5%{opacity:.15;fill:var(--zdb-paper)}32.75%{opacity:.55;fill:var(--zdb-paper)}35%{opacity:1;fill:var(--zdb-acc)}39.5%{opacity:.15;fill:var(--zdb-paper)}41.75%{opacity:.55;fill:var(--zdb-paper)}44%{opacity:1;fill:var(--zdb-acc)}48.5%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c10{animation:zdb-c10 2s step-end 1 both}
+@keyframes zdb-c11{0%{opacity:.55;fill:var(--zdb-paper)}28.25%{opacity:1;fill:var(--zdb-acc)}32.75%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c11{animation:zdb-c11 2s step-end 1 both}
+@keyframes zdb-c12{0%{opacity:.55;fill:var(--zdb-paper)}30.5%{opacity:1;fill:var(--zdb-acc)}35%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c12{animation:zdb-c12 2s step-end 1 both}
+@keyframes zdb-c13{0%{opacity:.55;fill:var(--zdb-paper)}32.75%{opacity:1;fill:var(--zdb-acc)}37.25%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c13{animation:zdb-c13 2s step-end 1 both}
+@keyframes zdb-c14{0%{opacity:.55;fill:var(--zdb-paper)}35%{opacity:1;fill:var(--zdb-acc)}39.5%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c14{animation:zdb-c14 2s step-end 1 both}
+@keyframes zdb-c15{0%{opacity:.55;fill:var(--zdb-paper)}37.25%{opacity:1;fill:var(--zdb-acc)}41.75%{opacity:.15;fill:var(--zdb-paper)}44%{opacity:.55;fill:var(--zdb-paper)}46.25%{opacity:1;fill:var(--zdb-acc)}50.75%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c15{animation:zdb-c15 2s step-end 1 both}
+@keyframes zdb-c16{0%{opacity:.55;fill:var(--zdb-paper)}39.5%{opacity:1;fill:var(--zdb-acc)}44%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c16{animation:zdb-c16 2s step-end 1 both}
+@keyframes zdb-c17{0%{opacity:.55;fill:var(--zdb-paper)}41.75%{opacity:1;fill:var(--zdb-acc)}46.25%{opacity:.15;fill:var(--zdb-paper)}48.5%{opacity:.55;fill:var(--zdb-paper)}50.75%{opacity:1;fill:var(--zdb-acc)}55.25%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c17{animation:zdb-c17 2s step-end 1 both}
+@keyframes zdb-c18{0%{opacity:.55;fill:var(--zdb-paper)}44%{opacity:1;fill:var(--zdb-acc)}48.5%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c18{animation:zdb-c18 2s step-end 1 both}
+@keyframes zdb-c19{0%{opacity:.55;fill:var(--zdb-paper)}46.25%{opacity:1;fill:var(--zdb-acc)}50.75%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c19{animation:zdb-c19 2s step-end 1 both}
+@media (prefers-reduced-motion: reduce){[class^=zdb-c]{animation:none;opacity:1}}
+</style>
+<g transform="translate(-13.7 11.9) scale(0.98)"><rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c4" x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c5" x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c6" x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c7" x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c8" x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c9" x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c10" x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c11" x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c12" x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c13" x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c14" x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c15" x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c16" x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c17" x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c18" x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c19" x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect></g><text x="90.45" y="98" font-size="106" style="font-family: 'Space Grotesk', sans-serif; letter-spacing: -0.045em"><tspan font-weight="600" fill="#F3F1EC">zeta</tspan><tspan font-weight="600" fill="#9AA0AE">db</tspan></text>
+</svg></div>
+    <h1>The database that <em>commits</em> only what it can prove it kept.</h1>
+    <p class="lede">Zeta is a distributed, strongly consistent key-value database for applications that <b>know their access patterns</b>. No SQL, no planner, no surprise slow queries. Every write is on stable storage in a majority of zones before you hear back, and the tail latency stays flat. Every line of code is written by AI against a spec that humans own.</p>
+    <div class="cta">
+      <a class="btn p" href="#inside">See how it works</a>
+      <a class="btn" href="#proof">How we know it's correct</a>
+    </div>
+    <div class="facts">
+      <div><b>RPO = 0</b><span>Losing a whole availability zone loses no acknowledged write.</span></div>
+      <div><b>~36k lines</b><span>Of Rust, in six crates. One binary, no external coordinator.</span></div>
+      <div><b>140</b><span>Recorded design decisions, dead ends and reversals.</span></div>
+      <div><b>1 seed</b><span>Reproduces any simulated cluster failure, exactly.</span></div>
+    </div>
+  </div>
+</header>
+
+<section id="idea">
+  <div class="wrap">
+    <div class="eyebrow">The idea</div>
+    <h2>Keep what applications use. Drop what causes the incidents.</h2>
+    <p class="sub">Most applications look records up by id, by a few secondary keys, and by ranges like “this tenant's orders, newest first”. They rarely need what makes a relational database hard to run: a query planner, columns, and queries that quietly stop using an index. Zeta removes those and makes the rest explicit.</p>
+    <div class="cmp">
+      <div class="col"><div class="eyebrow" style="color:var(--dim)">A typical relational database</div>
+        <ul>
+          <li>A planner picks an access path, and may pick a different one tomorrow.</li>
+          <li>Any query is allowed, including ones that scan the table.</li>
+          <li>Autovacuum, checkpoints and plan flips cause latency spikes.</li>
+          <li>Read replicas serve stale data with no stated bound.</li>
+        </ul></div>
+      <div class="col us"><div class="eyebrow">Zeta</div>
+        <ul>
+          <li><b>Every request names its access path:</b> primary key, or a declared index. Cost is predictable from the call.</li>
+          <li><b>Queries without an index are impossible,</b> not merely discouraged.</li>
+          <li><b>Background work has a fixed budget,</b> on the same deterministic scheduler as foreground work.</li>
+          <li><b>Staleness is explicit and bounded,</b> or there is none.</li>
+        </ul></div>
+    </div>
+    <div class="split">
+      <div class="copy">
+        <p>A record is a <b>primary key</b>, an <b>opaque value</b> (your code owns the schema), eight server-side <b>counters</b>, a set of <b>secondary keys</b> you supply, and a version that rises with every change.</p>
+        <ul>
+          <li><b>Atomic single operations,</b> including every index update, even when index entries live on other nodes.</li>
+          <li><b>Compare-and-set</b> by condition: <code>version == v</code>, <code>exists</code>, <code>not_exists</code>.</li>
+          <li><b>Transactions</b> within and across ranges, non-interactive so no client can hold a lock.</li>
+          <li><b>Safe retries:</b> a redirect guarantees the request did not run, and sessions make writes idempotent.</li>
+        </ul>
+      </div>
+<pre><span class="c">// illustrative: operations as specified in SPEC §3.1</span>
+<span class="f">put</span>(<span class="s">"orders"</span>, pk=(tenant, id), value,
+    keys=[<span class="s">"by_customer"</span>(cust, ts)],
+    cond=<span class="k">not_exists</span>)
+
+<span class="f">get_by</span>(<span class="s">"users"</span>, <span class="s">"email"</span>, <span class="s">"ada@example.com"</span>)
+
+<span class="f">scan</span>(<span class="s">"orders"</span>, <span class="s">"by_customer"</span>,
+     range=(cust, ts_from..), dir=<span class="k">desc</span>, limit=<span class="k">50</span>)
+
+<span class="f">add</span>(<span class="s">"accounts"</span>, pk, [(<span class="k">0</span>, -250)])  <span class="c">// bounded counter,</span>
+                                       <span class="c">// no read-modify-write</span></pre>
+    </div>
+  </div>
+</section>
+
+<section id="novel">
+  <div class="wrap">
+    <div class="eyebrow">What's new</div>
+    <h2>Strong guarantees, without the usual price.</h2>
+    <p class="sub">Several things that are normally traded off against each other, held together by a design that stays small.</p>
+    <div class="grid g3">
+      <div class="card"><span class="tag"><i>01</i> · consistency</span><h3>Serializable, never stale, no special clocks</h3><p>Every read sees every acknowledged write, whichever client or node. No atomic clocks, no commit-wait, no central timestamp oracle: those would cost latency or a single point of failure.</p></div>
+      <div class="card"><span class="tag"><i>02</i> · indexes</span><h3>Secondary indexes that are never wrong</h3><p>An index read never shows a key the record no longer has and never misses one it has, even across nodes. Unlike DynamoDB's global secondary indexes, which are eventually consistent.</p></div>
+      <div class="card"><span class="tag"><i>03</i> · reads</span><h3>Four read modes, one honest contract</h3><p><code>strong</code>, <code>session</code>, <code>bounded(staleness)</code> and <code>as_of(ts)</code>. Non-strong reads are always consistent snapshots, spread over every replica, and never fail for freshness: they fall back to the leader.</p></div>
+      <div class="card"><span class="tag"><i>04</i> · change feeds</span><h3>Change capture with watermarks</h3><p>Subscribe to a keyspace and get current state, then changes, with <em>resolved-timestamp watermarks</em>. Apply everything before one and your copy equals the database at that instant, across ranges.</p></div>
+      <div class="card"><span class="tag"><i>05</i> · storage</span><h3>The replication log is the write-ahead log</h3><p>The storage engine has no log of its own. It records which log index each commit reached, and after a crash holds exactly that state while the Raft log replays the rest. One fsync serves many writes.</p></div>
+      <div class="card"><span class="tag"><i>06</i> · honesty</span><h3>One anomaly, named and fenced off</h3><p>Two transactions on disjoint ranges that never touch each other's data may be ordered differently by a concurrent reader. The spec states exactly when, how to avoid it with a condition, and the checker is told to allow that and flag anything more.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="latency">
+  <div class="wrap">
+    <div class="eyebrow">Predictable latency</div>
+    <h2>A stable p99.9 beats a better median.</h2>
+    <p class="sub">Each source of tail latency we know from other databases has a named answer in the design, not a tuning guide.</p>
+    <table class="tbl">
+      <thead><tr><th>Hazard</th><th>How Zeta removes it</th></tr></thead>
+      <tbody>
+        <tr><td>Query plan changes</td><td>There is no planner. A request names its access path.</td></tr>
+        <tr><td>Queries without an index</td><td>Impossible: every read goes through the primary key or a declared index.</td></tr>
+        <tr><td>Autovacuum and GC debt</td><td>Old versions are reclaimed by paced work tied to the write rate, so debt cannot build up silently.</td></tr>
+        <tr><td>Checkpoint storms and LSM stalls</td><td>Flushes and compaction run on a fixed budget per unit of foreground work. Writes are slowed smoothly to the rate storage absorbs, or rejected at once with <code>Overloaded</code>.</td></tr>
+        <tr><td>Lock waits behind slow clients</td><td>Transactions are non-interactive.</td></tr>
+        <tr><td>GC pauses and allocator stalls</td><td>Rust, with bounded memory and no allocation on hot paths after startup.</td></tr>
+        <tr><td>Unbounded queueing</td><td>Every queue, buffer and retry loop has a limit. Overload is rejected quickly, never absorbed. Work past its deadline is dropped, not finished.</td></tr>
+        <tr><td>Strong-read round trips</td><td>The leader serves reads from a lease with no network round trip. The lease always ends before another node could be elected, a bug our simulator caught in a stock Raft library's own lease mode.</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="inside">
+  <div class="wrap">
+    <div class="eyebrow">Under the hood</div>
+    <h2>Multi-Raft, one log per node, and a core that runs inside a simulator.</h2>
+    <p class="sub">Data is split into ranges. Each range is its own Raft group with three replicas in different zones. A node holds one replica of every range, and all of them share one log and one storage engine, so there are no per-range files and no per-range fsync.</p>
+    <div class="arch">
+      <div class="side">
+        <div class="box"><b>zeta-client</b>One multiplexed connection per node. Finds leaders itself, follows redirects, retries only what is safe, tracks the session timestamp.</div>
+        <div class="arrow">framed protobuf / TCP ↓</div>
+      </div>
+      <div class="node">
+        <div class="lbl">zeta-server · one node, one binary</div>
+        <div class="box"><b>network tasks → bounded input queue → replica threads</b>At most 1,024 requests in flight per connection. Load is shed at the queue.</div>
+        <div class="ranges">
+          <div class="box hl"><b>range A</b>Raft group<small>leader</small></div>
+          <div class="box hl"><b>range B</b>Raft group<small>follower</small></div>
+          <div class="box hl"><b>range C</b>Raft group<small>follower</small></div>
+        </div>
+        <div class="shared">
+          <div class="box"><b>shared Raft log</b>The only WAL. Group commit.</div>
+          <div class="box"><b>LSM engine, MVCC</b>Large values split into blob files. Checksummed everywhere.</div>
+        </div>
+        <div class="det"><b>zeta-core</b> and <b>zeta-replica</b> take all I/O, time and randomness through injected interfaces, so the same code runs on real disks or a simulated cluster.</div>
+      </div>
+    </div>
+    <div class="grid g3">
+      <div class="card"><span class="tag">time</span><h3>Hybrid logical clocks</h3><p>Commit timestamps come from an HLC. Safety never depends on clock accuracy: the simulator injects large clock skew on purpose to prove it.</p></div>
+      <div class="card"><span class="tag">storage</span><h3>LSM with MVCC</h3><p>Every version carries its commit timestamp. Snapshot reads at any timestamp inside the retention window, with a history floor that fails reads below it explicitly. Corruption is detected and reported, never returned.</p></div>
+      <div class="card"><span class="tag">operations</span><h3>One chart, near-zero config</h3><p>Designed to deploy on Kubernetes as a single Helm chart and to recover from node and zone loss by itself. Every new configuration knob needs a human sign-off.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="proof">
+  <div class="wrap">
+    <div class="eyebrow">How we know it's correct</div>
+    <h2>Testing is the backbone, because no human is reading the code.</h2>
+    <p class="sub">The conformance suite is part of the spec: a rewrite from the spec must pass it. The whole cluster (nodes, disks, network, clocks) runs in one process from a single seed with faults injected, and a failing seed reproduces exactly.</p>
+    <div class="split">
+      <div class="toy">
+        <div class="hint">Try it: click a node to crash it. (Illustrative model of the failure behaviour in SPEC §6.)</div>
+        <svg viewBox="0 0 560 250" role="group" aria-label="Three nodes in three zones">
+          <g stroke="#3a4152" stroke-width="2" stroke-dasharray="2 4"><line x1="140" y1="120" x2="420" y2="120"/><line x1="140" y1="120" x2="280" y2="200"/><line x1="420" y1="120" x2="280" y2="200"/></g>
+          <g id="nodes" font-family="JetBrains Mono, monospace" font-size="13" text-anchor="middle"></g>
+          <text x="280" y="30" fill="#6b7183" font-family="JetBrains Mono, monospace" font-size="11" text-anchor="middle" letter-spacing="2">ONE RAFT GROUP · 3 ZONES</text>
+        </svg>
+        <div class="st" id="st" aria-live="polite"></div>
+        <button id="reset" type="button">reset</button>
+      </div>
+      <div class="copy">
+        <p>Zeta chooses consistency over availability when it must: with a majority gone, writes stop. They never diverge. That is easy to say and hard to show, so the test suite attacks it from every side:</p>
+        <ul>
+          <li><b>Model-based tests.</b> A few-hundred-line in-memory reference model runs random operation sequences beside the real system. Results must match.</li>
+          <li><b>Deterministic simulation.</b> Packet loss, duplication, reordering, partitions, crashes with torn writes at 512-byte sectors, slow disks, clock jumps.</li>
+          <li><b>Black-box linearizability checking</b> of every client's recorded history, and no-stale-read checks on every read.</li>
+          <li><b>Crash consistency.</b> After a crash the log reopens to exactly its last synced state; flipped bits are reported, never served.</li>
+          <li><b>CDC conformance.</b> A consumer rebuilt from a subscription, through forced disconnects, must equal the database at every watermark.</li>
+          <li><b>Every fixed bug</b> ships with a regression seed or model case, and the rules forbid weakening a test to make it pass.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="grid g3" style="margin-top:56px">
+      <div class="card"><span class="tag">tier · quick</span><h3>≤ 5 minutes</h3><p>Formatting, clippy with warnings denied, unit tests, model-based tests, a small fixed seed set. After every significant change.</p></div>
+      <div class="card"><span class="tag">tier · full</span><h3>≤ 60 minutes</h3><p>The large fixed seed set, consistency checking, crash runs, CDC conformance. Before any session's work is merged.</p></div>
+      <div class="card"><span class="tag">tier · extended</span><h3>Hours</h3><p>Fresh-seed fuzzing and the soak test. Any seed that fails is added to the fixed sets.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="numbers">
+  <div class="wrap">
+    <div class="eyebrow">Early numbers</div>
+    <h2>Fast where it was designed to be. Honest where it isn't yet.</h2>
+    <p class="sub">One replicated range on one node (2 CPUs, 2 GiB, every write durable), against other databases in the same container setup. 200k records of 1 KiB, operations per second, 2026-12-18.</p>
+    <div class="bars">
+      <div>
+        <h4>64 clients, 1 request in flight each</h4>
+        <div class="mono" style="font-size:12px;color:var(--dim);margin:0 0 6px">Point read</div>
+        <div class="bar z"><span>Zeta</span><div class="t"><i style="width:92%"></i></div><span class="v">177 k</span></div>
+        <div class="bar"><span>Redis 7 · AOF</span><div class="t"><i style="width:100%"></i></div><span class="v">192 k</span></div>
+        <div class="bar"><span>Postgres 17</span><div class="t"><i style="width:34%"></i></div><span class="v">66 k</span></div>
+        <div class="bar"><span>TiKV 8.5</span><div class="t"><i style="width:19%"></i></div><span class="v">37 k</span></div>
+        <div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">Insert with 2 indexes</div>
+        <div class="bar"><span>Postgres 17</span><div class="t"><i style="width:100%"></i></div><span class="v">23.5 k</span></div>
+        <div class="bar z"><span>Zeta</span><div class="t"><i style="width:87%"></i></div><span class="v">20.4 k</span></div>
+        <div class="bar"><span>Redis 7 · AOF</span><div class="t"><i style="width:60%"></i></div><span class="v">14.2 k</span></div>
+        <div class="bar"><span>TiKV 8.5</span><div class="t"><i style="width:16%"></i></div><span class="v">3.8 k</span></div>
+      </div>
+      <div>
+        <h4>With 16 requests in flight per client, as a connection pool would</h4>
+        <div class="mono" style="font-size:12px;color:var(--dim);margin:0 0 6px">Point read</div>
+        <div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">274 k</span></div>
+        <div class="bar"><span>Postgres 17</span><div class="t"><i style="width:47%"></i></div><span class="v">130 k</span></div>
+        <div class="mono" style="font-size:12px;color:var(--dim);margin:18px 0 6px">Insert with 2 indexes</div>
+        <div class="bar z"><span>Zeta</span><div class="t"><i style="width:100%"></i></div><span class="v">78.6 k</span></div>
+        <div class="bar"><span>Postgres 17</span><div class="t"><i style="width:31%"></i></div><span class="v">24.0 k</span></div>
+      </div>
+    </div>
+    <p class="note"><b>Read these with care.</b> One run each. Write numbers on this host vary by up to about 40% between runs because they follow the disk's fsync latency. With one request in flight per client, Postgres still leads on inserts. Zeta pulls ahead as concurrency rises, because group commit shares fsyncs. These are early, single-node figures, not a promise; the goal (SPEC §4.1) is to beat Postgres on equivalent hardware and durability, and the benchmark history, including what went wrong, is kept in the repository.</p>
+  </div>
+</section>
+
+<section id="agents">
+  <div class="wrap">
+    <div class="eyebrow">How it's built</div>
+    <h2>Humans own the intent. Agents write all of the code.</h2>
+    <p class="sub">Zeta is an experiment in whether AI can build serious infrastructure if the process is strict enough. The answer so far is a paper trail you can read.</p>
+    <div class="grid g2">
+      <div class="card"><span class="tag">source of truth</span><h3>The spec wins</h3><p><code>SPEC.md</code> says what Zeta is. The conformance suite is its executable form. The code is one disposable implementation of the two. A behaviour change without a spec change is a bug.</p></div>
+      <div class="card"><span class="tag">memory</span><h3>Every why is written down</h3><p><code>EVOLUTION.md</code> is append-only: decisions, discoveries, dead ends and reversals. Agents read it before changing direction, so the next one doesn't rediscover what the last one paid for.</p></div>
+      <div class="card"><span class="tag">gates</span><h3>Humans approve what is high-stakes</h3><p>Moving a decision to <i>decided</i>, consensus and replication logic, any new <code>unsafe</code> block, a new config knob, and relaxing a latency gate or simulation invariant all stop for explicit sign-off.</p></div>
+      <div class="card"><span class="tag">review</span><h3>A fresh agent reviews every change</h3><p>The reviewer gets only the spec and the diff, and asks one question: does this conform? That catches an author whose context has drifted from the spec.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="status">
+  <div class="wrap">
+    <div class="eyebrow">Status</div>
+    <h2>Early development. Not ready for use.</h2>
+    <p class="sub">Zeta runs today as a cluster of one or three nodes with a fixed set of ranges, transactions across them, MVCC reads, the four read modes and change feeds. Range splits, the meta range and feed retention do not exist yet.</p>
+    <div class="stages">
+      <div class="stage done"><span class="n">01</span><span class="t">Single-node MVP</span><span class="s">First pass done: data model, storage, wire protocol</span></div>
+      <div class="stage done"><span class="n">02</span><span class="t">Replication</span><span class="s">First pass done: Raft over three nodes, log-based write path</span></div>
+      <div class="stage wip"><span class="n">03</span><span class="t">Ranges and transactions</span><span class="s">Mostly done: routing and cross-range transactions. Splits next</span></div>
+      <div class="stage wip"><span class="n">04</span><span class="t">Read modes and change capture</span><span class="s">Begun: HLC, MVCC, read modes, change feeds</span></div>
+      <div class="stage wip"><span class="n">05</span><span class="t">Kubernetes and operations</span><span class="s">Begun</span></div>
+      <div class="stage"><span class="n">06</span><span class="t">Performance and hardening</span><span class="s">Not started</span></div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="12 8 76 130" role="img" aria-label="zetadb">
+<rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect>
+</svg>
+    <p>zetadb is in early development. The license is not decided yet. Benchmark figures are single runs from 2026-12-18 on one host.</p>
+  </div>
+</footer>
+
+<script>
+(function(){
+  var zones=[{n:'zone a',x:140,y:120},{n:'zone b',x:420,y:120},{n:'zone c',x:280,y:200}];
+  var dead=[false,false,false], g=document.getElementById('nodes'), st=document.getElementById('st'), els=[];
+  var NS='http://www.w3.org/2000/svg';
+  zones.forEach(function(z,i){
+    var e=document.createElementNS(NS,'g'); e.setAttribute('class','nd'); e.setAttribute('tabindex','0'); e.setAttribute('role','button');
+    e.innerHTML='<rect x="'+(z.x-62)+'" y="'+(z.y-30)+'" width="124" height="60" rx="10" fill="#0D0F14" stroke="#4C6FFF" stroke-width="1.5"/><text x="'+z.x+'" y="'+(z.y-4)+'" fill="#F3F1EC">node '+(i+1)+'</text><text x="'+z.x+'" y="'+(z.y+16)+'" fill="#6b7183" font-size="11">'+z.n+'</text>';
+    e.addEventListener('click',function(){dead[i]=!dead[i];draw()});
+    e.addEventListener('keydown',function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();dead[i]=!dead[i];draw()}});
+    g.appendChild(e); els.push(e);
+  });
+  function draw(){
+    var up=dead.filter(function(d){return !d}).length, m='';
+    els.forEach(function(e,i){e.classList.toggle('dead',dead[i]);e.setAttribute('aria-label','node '+(i+1)+(dead[i]?', crashed':', running')+'. Toggle.')});
+    if(up===3) m='<b class="ok">3 of 3 up.</b> A write is acknowledged once a majority has it on stable storage. The leader serves strong reads from its lease, with no network round trip.';
+    else if(up===2) m='<b class="ok">2 of 3 up: a majority remains.</b> If the leader was lost, another replica is elected, and its lease starts only after the old one has ended. Every acknowledged write is already on both survivors, so nothing is lost (RPO = 0). Reads stay fresh.';
+    else if(up===1) m='<b class="no">1 of 3 up: no majority.</b> Writes and strong reads are refused with an explicit error. The survivor never guesses and never serves stale data as if it were fresh. A <b>bounded</b> read can still be answered within its stated staleness.';
+    else m='<b class="no">0 of 3 up.</b> Nothing is served. On restart each node reopens to exactly its last synced state; torn tails are discarded, corruption is reported, and acknowledged writes are replayed from the log.';
+    st.innerHTML=m;
+  }
+  document.getElementById('reset').onclick=function(){dead=[false,false,false];draw()};
+  draw();
+})();
+</script>
+</body>
+</html>
