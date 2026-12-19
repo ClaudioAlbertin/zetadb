@@ -2,8 +2,8 @@
 
 2026-12-19. Status: the plan Stage 4 follows, except CDC (§6, superseded). Requirements: R-TXN-7
 [DECIDED], R-STOR-4, R-CONS-2..4, R-CDC-1..7. Prior notes:
-[cockroachdb.md](cockroachdb.md) (closed timestamps), [tikv.md](tikv.md)
-(resolved ts), [spanner.md](spanner.md) (safe time), E-0045 and T-018
+[cockroachdb.md](../research/cockroachdb.md) (closed timestamps), [tikv.md](../research/tikv.md)
+(resolved ts), [spanner.md](../research/spanner.md) (safe time), E-0045 and T-018
 (the run format already has a `ts` field).
 
 ## 1. What each piece is for
@@ -86,7 +86,7 @@ per second per idle range, only while idle.
 
 > **Superseded (2026-12-19, E-0131):** the owner chose a state feed
 > read from a changes index instead of this change log; see
-> [proposal-cdc.md](proposal-cdc.md). Kept for the record.
+> [cdc.md](cdc.md). Kept for the record.
 
 - **Change log.** Applying a commit writes one event per changed record
   into the range's system keyspace, keyed by (commit timestamp, position),

@@ -176,7 +176,7 @@ Still to do:
 
 - **Ranges.** Ranges and the partition map (a meta range). Automatic splits
   by size and by load (R-PART-1..2). The plan is in
-  `research/proposal-multi-raft.md`, steps M1 to M6. M1, one log shared by
+  `proposals/multi-raft.md`, steps M1 to M6. M1, one log shared by
   every group on a node, is done (E-0078). M2's storage half is done:
   each range has its own span of keys and state in the shared engine,
   and a snapshot replaces one range alone (E-0081). Several Raft groups

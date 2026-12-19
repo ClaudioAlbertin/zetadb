@@ -1,0 +1,22 @@
+# Proposals
+
+Designs for Zeta that ask the owner for decisions: each one weighs
+options, recommends one, and names the questions left open. They build
+on the notes in [research/](../research/README.md), which record what we
+learned from other systems; a proposal records what we intend to do
+about it. Once decided, [SPEC.md](../SPEC.md) holds the requirements and
+[EVOLUTION.md](../EVOLUTION.md) the decision; a proposal stays as the
+reasoning behind them, marked when superseded.
+
+Each proposal is dated, marks its own reasoning **[analysis]** and facts
+from memory **[unverified]**, and is updated in place rather than
+replaced.
+
+| Proposal | Subject | Updated |
+|---|---|---|
+| [storage-engine.md](storage-engine.md) | Keep, combine or adopt: what to do with Zeta's storage engine | 2026-12-17 |
+| [architecture.md](architecture.md) | Consensus, an API for transfers and checked counters, latency under load, availability, verification | 2026-12-17 |
+| [multi-raft.md](multi-raft.md) | Many ranges per node: shared log, shared engine, steps M1-M6, questions for the owner | 2026-12-17 |
+| [hlc-mvcc-cdc.md](hlc-mvcc-cdc.md) | Stage 4 plan: HLC commit timestamps, resolved timestamps from the log, MVCC retention in the engine, a change log per range for CDC (superseded by cdc.md) | 2026-12-19 |
+| [cdc.md](cdc.md) | CDC as a state feed: a changes index with one entry per record, bootstrap from the beginning, retention of delete markers only; options compared | 2026-12-19 |
+| [cross-range-txns.md](cross-range-txns.md) | Cross-range transactions (M5): HLC, MVCC, parallel commit with intents, wait-die, recovery; the gated changes it needs | 2026-12-18 |

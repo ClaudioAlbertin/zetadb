@@ -114,7 +114,7 @@ A relay or delegate holds a *copy of the log suffix on behalf of the leader*: wh
 
 | Case | Why | Shape | When |
 |---|---|---|---|
-| **Learners / log-only replicas / CDC consumers** (P4, P13 in [proposal-architecture.md](proposal-architecture.md)) | many non-voting readers of one log; they are off the commit path, so a slow relay cannot stall commits | pull or relay from the nearest follower | stage 3+, measure first |
+| **Learners / log-only replicas / CDC consumers** (P4, P13 in [proposals/architecture.md](../proposals/architecture.md)) | many non-voting readers of one log; they are off the commit path, so a slow relay cannot stall commits | pull or relay from the nearest follower | stage 3+, measure first |
 | **Snapshot transfer to a replacement node** | the leader's NIC and cache are protected; CockroachDB does it | send from nearest follower, fall back to leader | when snapshots stop being a full dump (ROADMAP gap) |
 | **Groups of 5+ voters or several voters per zone** (cross-region SPEC items) | the TiKV 3+2 case; real cross-region byte savings | delegate per region | only if cross-region groups ship |
 | **Follower reads** | read bytes, not write bytes | read from the same zone | already in the spec |

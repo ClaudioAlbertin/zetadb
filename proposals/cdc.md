@@ -2,7 +2,7 @@
 
 2026-12-19. Status: chosen by the owner (option 1 below), to be built in
 Stage 4. Replaces the per-range change log of
-[proposal-hlc-mvcc-cdc.md](proposal-hlc-mvcc-cdc.md) §6. Spec:
+[hlc-mvcc-cdc.md](hlc-mvcc-cdc.md) §6. Spec:
 R-CDC-1..7, R-VER-7. Decision record: E-0131.
 
 ## 1. What CDC is for

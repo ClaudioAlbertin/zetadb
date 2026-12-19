@@ -1,6 +1,6 @@
 //! Deterministic simulation of several ranges, each its own Raft group,
 //! sharing each node's engine and log ([`zeta_replica::store::Store`],
-//! R-STOR-5, step M2 of research/proposal-multi-raft.md).
+//! R-STOR-5, step M2 of proposals/multi-raft.md).
 //!
 //! Three nodes hold three ranges each. Every range has a keyspace of the
 //! same name, so the same name has a different id in each. Clients read

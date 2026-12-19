@@ -16,9 +16,9 @@ one Raft group. The spec asks for many ranges, each its own Raft group
 log per node (R-STOR-5). This note proposes how to get there in steps.
 Each step can be merged, tested and benchmarked on its own.
 
-Sources: [tikv.md](tikv.md) §1 and §3, [cockroachdb.md](cockroachdb.md),
-[raft-implementations.md](raft-implementations.md) §12, and
-[raft-rs.md](raft-rs.md) §1 (raft-rs has no multi-group support).
+Sources: [tikv.md](../research/tikv.md) §1 and §3, [cockroachdb.md](../research/cockroachdb.md),
+[raft-implementations.md](../research/raft-implementations.md) §12, and
+[raft-rs.md](../research/raft-rs.md) §1 (raft-rs has no multi-group support).
 Everything below is **[analysis]** unless a source is named.
 
 ## 1. Target
@@ -50,7 +50,7 @@ Everything below is **[analysis]** unless a source is named.
 - A node's replica thread drives every range it holds. One pass collects
   every ready range's entries, writes them to the shared log in one job,
   sends messages, and applies committed entries: group commit across
-  ranges, as TiKV's raftstore does ([tikv.md](tikv.md) §1.1).
+  ranges, as TiKV's raftstore does ([tikv.md](../research/tikv.md) §1.1).
 - Per range, the state machine keeps what the single group keeps today:
   applied index, last version, client sessions, snapshot marker. They
   move from global meta keys to range-local ones.
@@ -112,7 +112,7 @@ cannot serve.
 writes the new range's descriptor and meta, and both halves continue on
 the same replicas. Splits by size first, then by load (R-PART-2).
 Merges come later; TiKV calls them the most intricate part
-([tikv.md](tikv.md) §3).
+([tikv.md](../research/tikv.md) §3).
 
 **M5. Cross-range transactions and reads.** Parallel commits (R-TXN-6)
 and multi-range strong reads (R-TXN-7). These need HLC timestamps and
@@ -136,7 +136,7 @@ R-PART-3, P12).
 - **The shared engine couples ranges.** One range's compaction debt
   paces every range's writes (R-LAT-4), and one hot range can fill the
   shared memtable. TiKV moved to an engine per range to escape this
-  (RFC 0093, [tikv.md](tikv.md) §1.2). R-STOR-5 rules that out for now;
+  (RFC 0093, [tikv.md](../research/tikv.md) §1.2). R-STOR-5 rules that out for now;
   M2's benchmark should show whether it matters.
 - **Applied ahead of the log** (E-0048) across many groups may delay
   freezes: every range has to be behind the log writer at once.

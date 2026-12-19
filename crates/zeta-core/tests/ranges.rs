@@ -1,5 +1,5 @@
 //! Several ranges sharing one storage engine (R-STOR-5, step M2 of
-//! research/proposal-multi-raft.md): each keeps its own catalog, versions,
+//! proposals/multi-raft.md): each keeps its own catalog, versions,
 //! sessions and applied index in its own span of keys, recovers apart, and
 //! a snapshot of one replaces that range's keys and nothing else.
 

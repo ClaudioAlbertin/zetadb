@@ -1,8 +1,8 @@
 # Proposal: cross-range transactions (M5)
 
 2026-12-18 · Status: approved by the owner, with the HLC and MVCC moved to
-Stage 4 (E-0117). Implements R-TXN-6 and R-TXN-9. Draws on [cockroachdb.md](cockroachdb.md) (parallel commits)
-and [tikv.md](tikv.md) (Percolator, async commit).
+Stage 4 (E-0117). Implements R-TXN-6 and R-TXN-9. Draws on [cockroachdb.md](../research/cockroachdb.md) (parallel commits)
+and [tikv.md](../research/tikv.md) (Percolator, async commit).
 
 ## 1. Where we are
 
@@ -15,7 +15,7 @@ and [tikv.md](tikv.md) (Percolator, async commit).
   (T-018). There is no HLC.
 
 The order of M3 (meta range), M4 (splits) and M5 in
-[proposal-multi-raft.md](proposal-multi-raft.md) need not hold:
+[multi-raft.md](multi-raft.md) need not hold:
 transactions across keyspaces in different fixed ranges exist today and
 need M5 alone. M5 keeps working unchanged once ranges split, since it
 deals in ranges, not keyspaces.

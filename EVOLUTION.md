@@ -1644,7 +1644,7 @@ would be an explicit choice per index.
 ## E-0061 · 2026-12-16 · Decision · The research proposals are approved
 
 Affects: SPEC §5, Q-21, R-STOR-2, R-REPL-2; the proposals in
-research/proposal-storage-engine.md and research/proposal-architecture.md.
+proposals/storage-engine.md and proposals/architecture.md.
 
 The owner approved both proposals written from the research survey, and
 is open to further ideas from it. In their terms:
@@ -2290,7 +2290,7 @@ as configuration (R-K8S-4), like the `db` options beside it.
 **Context.** The spec asks for many ranges per node, each its own Raft
 group, sharing one write-ahead log so that one fsync covers every group
 (R-STOR-5, R-REPL-2). The log held exactly one group.
-`research/proposal-multi-raft.md` plans the way there in six steps; this
+`proposals/multi-raft.md` plans the way there in six steps; this
 is the first, M1.
 
 **Decision.** The log becomes a store shared by groups. Every record
@@ -2429,7 +2429,7 @@ checks need long runs with injected faults (T-024).
 
 ## E-0081 · 2026-12-17 · Decision · A range's state in a shared engine
 
-**Context.** Step M2 of `research/proposal-multi-raft.md` runs several
+**Context.** Step M2 of `proposals/multi-raft.md` runs several
 Raft groups on one node over one shared engine (R-STOR-5, [DECIDED]).
 Each range needs its own catalog, versions, sessions and applied index,
 and a snapshot of one range must replace that range's keys and nothing
@@ -2631,7 +2631,7 @@ candidates (fewer copies inside the merge itself, larger reads) remain.
 
 ## E-0084 · 2026-12-17 · Decision · A cluster of fixed ranges, routed by keyspace
 
-**Context.** M2 of `research/proposal-multi-raft.md`: the storage and
+**Context.** M2 of `proposals/multi-raft.md`: the storage and
 replica halves (E-0081, E-0082) let several Raft groups share a node,
 but the server still ran one. The proposal's questions 1 to 3 (sessions,
 versions, the catalog) needed answers to run more; the owner approved
@@ -4129,7 +4129,7 @@ Kafka, NATS or webhooks.
 ## E-0123 · 2026-12-18 · Design · Commit timestamps, MVCC and CDC: the plan
 
 Stage 4 starts with the timestamps R-TXN-7 decided, then MVCC, then CDC
-(`research/proposal-hlc-mvcc-cdc.md`). The choices that are not in the
+(`proposals/hlc-mvcc-cdc.md`). The choices that are not in the
 decided text:
 
 - **Commit timestamps are fixed at apply**, as `max(leader's stamp,
@@ -4328,7 +4328,7 @@ log again plus a dependency that can stall writes. Such adapters stay
 outside the core (R-CDC-7).
 
 That definition removes the reason for the change log the Stage 4 plan
-proposed (proposal-hlc-mvcc-cdc.md §6). With the server keeping no
+proposed (proposals/hlc-mvcc-cdc.md §6). With the server keeping no
 subscriptions, a log must keep every change for the whole retention
 window, so its size follows the write rate: about 170 GB per replica
 for 24 h at 10,000 writes/s of 200 bytes, and 86 million events a day
@@ -4336,7 +4336,7 @@ for one counter updated 1,000 times a second. The owner had been asked
 whether every keyspace should pay that or only those that opt in.
 
 Five ways to serve current state then changes were compared
-(research/proposal-cdc.md): a changes index, a scan skipping old
+(proposals/cdc.md): a changes index, a scan skipping old
 blocks, a compacted log, hash-tree sync and a learner replica. The
 owner chose the **changes index**: one entry per record, keyed by its
 latest commit timestamp and moved by each write in the same commit, as

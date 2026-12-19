@@ -21,6 +21,10 @@ Humans own the **intent** (the spec) and approve the changes listed in
 7. **[research/](research/README.md)** records what we learned from other
    systems and from components we might adopt. It informs decisions and
    never overrides the spec.
+8. **[proposals/](proposals/README.md)** holds designs that ask the owner
+   for decisions, built on the research notes. Once decided, the spec and
+   EVOLUTION.md record the outcome; a proposal stays as the reasoning,
+   marked when superseded.
 
 Diagrams in these documents are **plain ASCII**, inside code blocks. No
 Mermaid, D2 or images: ASCII renders everywhere, and humans and agents can
@@ -67,7 +71,10 @@ measured.
    reasoning **[analysis]**, and end with what Zeta should and should not
    take. When you learn more, update the note and its date rather than
    starting another. Before designing a subsystem, read the notes on
-   systems that solve the same problem.
+   systems that solve the same problem. A design that asks for decisions
+   goes in `proposals/<name>.md` instead, listed in
+   [proposals/README.md](proposals/README.md), with the same dating and
+   markings.
 
 ## Human-gated changes
 

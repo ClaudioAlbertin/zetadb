@@ -1,5 +1,5 @@
 //! A node's ranges over one shared engine and one shared log (R-STOR-5,
-//! step M2 of research/proposal-multi-raft.md).
+//! step M2 of proposals/multi-raft.md).
 //!
 //! Each range is a [`Replica`] of its own Raft group. They share the
 //! storage engine, whose keys each range owns a span of

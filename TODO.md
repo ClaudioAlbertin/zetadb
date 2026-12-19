@@ -18,7 +18,7 @@ How to use it:
 ## Now
 
 - T-064 · 2026-12-19 · Build CDC as a state feed (E-0131,
-  research/proposal-cdc.md), in steps:
+  proposals/cdc.md), in steps:
   1. the changes index and delete markers, maintained by every write
      path (writes, transactions, cross-range resolves), with model and
      simulation checks that each record has exactly one entry, at its
@@ -40,7 +40,7 @@ How to use it:
   BENCHMARKS.md as they stand, without running anything else again.
 
 - T-061 · 2026-12-18 · After Stage 4's commit timestamps, MVCC and CDC,
-  build the meta range (M3 of `research/proposal-multi-raft.md`): the
+  build the meta range (M3 of `proposals/multi-raft.md`): the
   partition map held in a Raft group of its own, the step before
   automatic splits. The owner set this order.
 - T-035 · 2026-12-17 · Cut the hand-offs around a commit. Measured

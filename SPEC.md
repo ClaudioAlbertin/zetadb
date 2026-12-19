@@ -491,7 +491,7 @@ keeps the guarantee of R-CONS-1.
 ### 3.5 Change data capture [PROPOSED]
 
 CDC lets a consumer hold the same state as the database: the current state
-first, then incremental changes (E-0131, `research/proposal-cdc.md`). It
+first, then incremental changes (E-0131, `proposals/cdc.md`). It
 delivers each record's latest state, not necessarily every intermediate
 version.
 
@@ -735,7 +735,7 @@ The system tolerates, with no data loss:
   hot tenant being unable to split past its prefix. Revisit after the W6
   benchmarks.
 - **R-PART-5** [PROPOSED] **Fixed ranges, until splits exist** (step M2 of
-  `research/proposal-multi-raft.md`, E-0084). Until R-PART-2:
+  `proposals/multi-raft.md`, E-0084). Until R-PART-2:
   - **Count.** A cluster has a fixed number of ranges, set when it is
     created (default 1). Every node holds a replica of every range, each
     range its own Raft group. A node refuses to start on data written with
@@ -935,7 +935,7 @@ The system tolerates, with no data loss:
     example AWS ClockBound), an opt-in Spanner-style commit-wait could upgrade
     R-CONS-1 to full strict serializability. Not in v1.
 - **R-TXN-10** [PROPOSED] **How commit timestamps are assigned**
-  (`research/proposal-hlc-mvcc-cdc.md`, E-0123).
+  (`proposals/hlc-mvcc-cdc.md`, E-0123).
   - **Format.** A timestamp is 64 bits: wall-clock milliseconds in the high
     48, a logical counter in the low 16.
   - **One range.** The leader stamps each log entry with its HLC when it
