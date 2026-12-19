@@ -260,7 +260,7 @@ footer .mark{height:32px}
 <section id="trust"><div class="wrap">
   <div class="eyebrow">Reliability</div>
   <h2>Tested by breaking it on purpose.</h2>
-  <p class="sub">Zeta's code is written by AI, so its tests carry the proof. Whole clusters run inside one deterministic simulator, with disks, network and clocks under its control and failures injected at random. Any failure it finds replays exactly from a single seed.</p>
+  <p class="sub">Correctness is proven by testing, not by reading code. Whole clusters run inside one deterministic simulator, with disks, network and clocks under its control and failures injected at random. Any failure it finds replays exactly from a single seed.</p>
   <div class="split">
     <div class="toy">
       <div class="hint">Try it: click a node to crash it.</div>
@@ -310,12 +310,6 @@ footer .mark{height:32px}
     <div><b>Model-based tests</b><span>A few-hundred-line reference model runs random operation sequences next to the real system, and results must match.</span></div>
     <div><b>Crash consistency</b><span>The log reopens to exactly its last synced state after crashes with torn and lost writes. Flipped bits are reported, never returned.</span></div>
   </div>
-</div></section>
-
-<section id="built"><div class="wrap">
-  <div class="eyebrow">How it's built</div>
-  <h2>Written entirely by AI, to a spec that people own.</h2>
-  <p class="sub">Humans decide what Zeta must do and approve the changes that matter most: how copies of data agree, new settings, and any relaxed safety rule. AI agents write all of the code, and a second agent reviews each change against the specification.</p>
 </div></section>
 
 <section id="status"><div class="wrap">
