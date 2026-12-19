@@ -223,8 +223,11 @@ fn resolve(
                 {
                     // A key this commit wrote is at the commit's timestamp.
                     let prev = w.get_ts_with(k, |b| b.map(|(t, _)| t.unwrap_or(batch_ts)))?;
-                    let c = crate::db::ChangeAt { ts, prev };
-                    crate::db::note_change(w, ks, pk_enc, &c, v.is_some())?;
+                    // Removing a record that is not there changes nothing.
+                    if v.is_some() || prev.is_some() {
+                        let c = crate::db::ChangeAt { ts, prev };
+                        crate::db::note_change(w, ks, pk_enc, &c, v.is_some())?;
+                    }
                 }
                 match v {
                     Some(v) => w.insert(k, v)?,

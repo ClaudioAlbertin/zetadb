@@ -292,3 +292,143 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
         assert!(matches!(db.changes(&r), Err(Error::LimitExceeded(_))));
     }
 }
+
+/// A record created and deleted in one commit never changed: the feed
+/// shows nothing at that commit, and keeps the record's older deletion
+/// where it was (R-CDC-2).
+// spec: R-CDC-1, R-CDC-2
+#[test]
+fn a_record_created_and_deleted_in_one_commit_is_no_change() {
+    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+    setup(&db, &mut Model::new());
+    let pk = Tuple(vec![Component::I64(7)]);
+    let put = WriteOp::Put {
+        keyspace: "a".into(),
+        pk: pk.clone(),
+        value: b"v".to_vec(),
+        keys: None,
+        cond: None,
+    };
+    let del = WriteOp::Delete {
+        keyspace: "a".into(),
+        pk: pk.clone(),
+        cond: None,
+    };
+    let feed = |from| {
+        db.changes(&ChangesRequest {
+            keyspace: "a".into(),
+            start: Bound::Unbounded,
+            end: Bound::Unbounded,
+            from,
+            limit: 100,
+        })
+        .unwrap()
+    };
+    let mut at = db.applied_index();
+    let mut commit = |ops: Vec<WriteOp>, ms: u64| {
+        at += 1;
+        db.stamp_next(hlc::from_millis(ms));
+        let out = db.write_txn_at(
+            &Txn {
+                conditions: Vec::new(),
+                ops,
+            },
+            Some(at),
+        );
+        assert!(matches!(out, Ok(Ok(TxnOutcome::Committed(_)))), "{out:?}");
+        db.commit_ts()
+    };
+    // Never there before, and once deleted before.
+    let t0 = commit(vec![put.clone(), del.clone()], 1_000);
+    assert!(feed(ChangesFrom::Timestamp(0)).changes.is_empty());
+    commit(vec![put.clone()], 2_000);
+    let deleted = commit(vec![del.clone()], 3_000);
+    let t1 = commit(vec![put, del], 4_000);
+    db.check_changes().unwrap();
+    let page = feed(ChangesFrom::Timestamp(t0));
+    let got: Vec<_> = page
+        .changes
+        .iter()
+        .map(|c| (c.ts, c.record.is_none()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(deleted, true)],
+        "the deletion stays at {deleted}"
+    );
+    assert_eq!(page.watermark, Some(t1));
+}
+
+/// The same holds for a cross-range transaction's part, indexed when it
+/// is resolved.
+// spec: R-CDC-1, R-CDC-2, R-TXN-10
+#[test]
+fn a_part_that_creates_and_deletes_a_record_is_no_change() {
+    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+    setup(&db, &mut Model::new());
+    let pk = zeta_core::tuple![7u64];
+    let put = WriteOp::Put {
+        keyspace: "a".into(),
+        pk: pk.clone(),
+        value: b"v".to_vec(),
+        keys: None,
+        cond: None,
+    };
+    let del = WriteOp::Delete {
+        keyspace: "a".into(),
+        pk,
+        cond: None,
+    };
+    let mut at = db.applied_index();
+    let mut apply = |stamp: u64, op: BatchOp| {
+        at += 1;
+        db.stamp_next(stamp);
+        db.apply_batch_from_at(&[op], &[], Some(at)).unwrap();
+        db.commit_ts()
+    };
+    let t0 = apply(100, BatchOp::Write(put.clone()));
+    let deleted = apply(200, BatchOp::Write(del.clone()));
+    apply(
+        300,
+        BatchOp::Cross(CrossOp::Prepare {
+            id: 5,
+            anchor: 1,
+            age: 1,
+            part: Txn {
+                conditions: Vec::new(),
+                ops: vec![put, del],
+            },
+            participants: Vec::new(),
+        }),
+    );
+    let t1 = apply(
+        400,
+        BatchOp::Cross(CrossOp::Resolve {
+            id: 5,
+            commit: true,
+            at: 0,
+            ts: 350,
+        }),
+    );
+    db.check_changes().unwrap();
+    let page = db
+        .changes(&ChangesRequest {
+            keyspace: "a".into(),
+            start: Bound::Unbounded,
+            end: Bound::Unbounded,
+            from: ChangesFrom::Timestamp(t0),
+            limit: 100,
+        })
+        .unwrap();
+    let got: Vec<_> = page
+        .changes
+        .iter()
+        .map(|c| (c.ts, c.record.is_none()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(deleted, true)],
+        "the deletion stays at {deleted}"
+    );
+    assert_eq!(page.watermark, Some(t1));
+}

@@ -4492,3 +4492,20 @@ past the history window (T-062), so restarting an unfinished bootstrap
 means discarding what was applied, as a bootstrap round leaves out
 deletions; a cursor does not record the key bounds; and pages, not
 events, carry cursors so far (R-CDC-4), for the wire step to add.
+
+## E-0137 · 2026-12-19 · Discovery · A record created and deleted in one commit is no change
+
+At eight times the usual seeds, the feed consumer test caught a delete
+event at a commit where the record had not changed: one commit wrote a
+key that did not exist and then deleted it. The index moved the record's
+entry, and any older delete marker, to that commit, so the feed reported
+a deletion there (R-CDC-2 says an event is the state a commit gave the
+record). Consumers still matched the database at every watermark, so it
+was a wrong timestamp and a needless event rather than lost data. A
+cross-range part had the same flaw, as a removal of an absent key.
+
+Now a delete of a record this commit created puts its feed keys back as
+the commit found them, by forgetting this commit's writes of them
+(`WriteView::revert`) rather than writing the old values again, which
+would restamp them; and a resolved part's removal of a record not there
+changes nothing. Both have regression tests that fail without the fix.

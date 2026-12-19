@@ -2021,7 +2021,13 @@ fn apply(
             }
             update_index_entries(w, ks, &pk_enc, &old_keys, &Vec::new())?;
             if let Some(c) = &feed {
-                note_change(w, ks.id, &pk_enc, c, false)?;
+                if current_ts == Some(None) && w.base().get(&rkey)?.is_none() {
+                    // Created by this commit and gone again: nothing
+                    // changed, so the feed stays as the commit found it.
+                    unnote_change(w, ks.id, &pk_enc, c.ts)?;
+                } else {
+                    note_change(w, ks.id, &pk_enc, c, false)?;
+                }
             }
             w.remove(&rkey)?;
             return Ok(WriteOutcome::Deleted { existed: true });
@@ -2051,6 +2057,24 @@ fn apply(
 pub(crate) struct ChangeAt {
     pub ts: u64,
     pub prev: Option<u64>,
+}
+
+/// Put the change feed of keyspace `ks`'s record `pk_enc` back as the
+/// commit at `ts` found it, the record having been created and deleted in
+/// it: drop the entry at `ts`, and keep any older delete marker.
+fn unnote_change(w: &mut WriteView, ks: u32, pk_enc: &[u8], ts: u64) -> Result<()> {
+    w.revert(&layout::change_key(ks, ts, pk_enc));
+    let dk = layout::deleted_key(ks, pk_enc);
+    w.revert(&dk);
+    if let Some(m) = w.base().get(&dk)? {
+        let t = m
+            .as_slice()
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| Error::Corruption("bad delete marker".into()))?;
+        w.revert(&layout::change_key(ks, t, pk_enc));
+    }
+    Ok(())
 }
 
 /// Move the change feed entry of keyspace `ks`'s record `pk_enc` to the

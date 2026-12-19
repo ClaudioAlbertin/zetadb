@@ -1909,6 +1909,21 @@ impl WriteView {
         Ok(())
     }
 
+    /// Forget this commit's write of `key`, if any, so the state the
+    /// commit started from shows through again. A rollback undoes it like
+    /// a write.
+    pub fn revert(&mut self, key: &[u8]) {
+        let ts_before = self.ts_of.remove(key);
+        let entry = self.writes.remove_entry(key);
+        if self.undoing && (entry.is_some() || ts_before.is_some()) {
+            let (k, before) = match entry {
+                Some((k, v)) => (k, Some(v)),
+                None => (self.chunk.copy(key), None),
+            };
+            self.undo.push((k, before, ts_before));
+        }
+    }
+
     /// Start recording the keys read, until [`WriteView::take_reads`].
     pub fn track_reads(&mut self) {
         self.reads = Some(Default::default());
