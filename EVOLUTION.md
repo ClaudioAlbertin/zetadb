@@ -4646,3 +4646,15 @@ that can serve one, and once all accounts exist their funds must add up.
 It reads replicas directly, not through the server, whose redirects the
 end-to-end tests cover. A mutant that drops deletions fails at once, and
 one that ignores the round's end never reaches a common watermark.
+
+## E-0143 · 2026-12-19 · Discovery · The linearizability checker fixed blind writes too early
+
+The checker placed for good any operation that left the state unchanged,
+to cut backtracking past reads. A write can leave one state unchanged
+and change another: deleting an absent key. Once the range simulator's
+clients deleted keys, seed 318 failed. A delete that happened to fit
+first was fixed there, though a valid order needed it later, after a
+write with an unknown outcome had taken effect. Only operations that
+change no state at all may be fixed early. Models now say which those
+are (`Model::read_only`; reads, by default nothing). The database was
+right; the regression test is the reduced history.

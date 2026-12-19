@@ -395,6 +395,9 @@ impl linearize::Model for Spec {
     type State = SpecState;
     type Input = Req;
     type Output = Seen;
+    fn read_only(&self, input: &Req, _: Option<&Seen>) -> bool {
+        matches!(input, Req::Read(_))
+    }
     fn step(&self, s: &SpecState, input: &Req, seen: Option<&Seen>) -> Option<SpecState> {
         match input {
             Req::Write(op) => {

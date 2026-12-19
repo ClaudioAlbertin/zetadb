@@ -241,6 +241,10 @@ impl linearize::Model for Register {
             },
         }
     }
+
+    fn read_only(&self, i: &RegOp, _: Option<&Option<u64>>) -> bool {
+        matches!(i, RegOp::Get)
+    }
 }
 
 /// One operation on a register, as its client saw it.

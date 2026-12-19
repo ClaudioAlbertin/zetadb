@@ -951,6 +951,10 @@ impl zeta_core::linearize::Model for Register {
             },
         }
     }
+
+    fn read_only(&self, i: &RegOp, _: Option<&Option<u64>>) -> bool {
+        matches!(i, RegOp::Get)
+    }
 }
 
 /// Clients with their own sessions read and overwrite a few keys on a real

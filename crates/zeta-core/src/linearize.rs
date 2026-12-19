@@ -31,6 +31,15 @@ pub trait Model {
         input: &Self::Input,
         output: Option<&Self::Output>,
     ) -> Option<Self::State>;
+
+    /// Whether `input`, seen to give `output`, leaves every state as it
+    /// found it: a read, or a write whose condition failed. Only such an
+    /// operation is placed for good as soon as it can be. One that merely
+    /// leaves the current state unchanged, such as a delete of an absent
+    /// key, may change a later one, so it answers false (the default).
+    fn read_only(&self, _input: &Self::Input, _output: Option<&Self::Output>) -> bool {
+        false
+    }
 }
 
 /// One operation of a history.
@@ -84,11 +93,13 @@ struct Choice<S> {
 /// they stay candidates to the end, and are placed only when a known
 /// operation cannot go next without one of them.
 ///
-/// An operation that leaves the state unchanged (a read, a write whose
-/// condition failed) is placed as soon as it can be, and that choice is
-/// never undone: in any valid order it could move to this point, since it
-/// changes nothing and every operation that must precede it is already
-/// placed. Without this, each such operation doubles the work of every
+/// An operation that changes no state at all ([`Model::read_only`]) and
+/// leaves this one valid is placed as soon as it can be, and that choice
+/// is never undone: in any valid order it could move to this point, since
+/// it changes nothing and every operation that must precede it is already
+/// placed. A write that only happens to leave this state unchanged gets no
+/// such shortcut: placed here for good, it could not come later, where it
+/// would change the state. Without this, each such operation doubles the work of every
 /// backtrack past it.
 pub fn check<M: Model>(
     model: &M,
@@ -199,7 +210,7 @@ pub fn check<M: Model>(
             let Some(after) = model.step(&state, &op.input, op.output.as_ref()) else {
                 continue;
             };
-            let forced = after == state;
+            let forced = after == state && model.read_only(&op.input, op.output.as_ref());
             flip(&mut done, i);
             if !cache.insert((done.clone(), after.clone())) {
                 flip(&mut done, i);
@@ -278,6 +289,31 @@ mod tests {
                 },
             }
         }
+        fn read_only(&self, i: &In, _: Option<&u32>) -> bool {
+            matches!(i, In::Read)
+        }
+    }
+
+    /// A write that leaves the state as it is now may still have to come
+    /// later, where it changes it: the checker once fixed it at the first
+    /// point it fitted (found with deletes in the range simulator, seed
+    /// 318).
+    // spec: R-VER-3
+    #[test]
+    fn a_write_that_changes_nothing_yet_can_come_later() {
+        let h = [
+            Op {
+                call: 1,
+                ret: None,
+                input: In::Write(7),
+                output: None,
+            },
+            op(10, 20, In::Write(0), 0),
+            op(11, 11, In::Read, 7),
+            op(12, 30, In::Write(9), 0),
+            op(21, 21, In::Read, 0),
+        ];
+        assert_eq!(check_reg(&h), Verdict::Linearizable);
     }
 
     fn op(call: u64, ret: u64, input: In, output: u32) -> Op<In, u32> {
