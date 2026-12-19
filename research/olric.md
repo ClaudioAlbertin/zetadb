@@ -13,16 +13,11 @@ A distributed, in-memory key/value store and cache in Go. It runs either embedde
 
 ### Architecture
 
-```
- key --hash--> partID = hash MOD partitionCount
-                   |
-                   v
- consistent hashing (buraksezer/consistent) --> primary owner + backups
-                   |
- coordinator = oldest member: owns the partition table, pushes it
- to the cluster periodically, recomputes it on join/leave
-                   |
- every node: rebalancer moves/merges partitions in the background
+```mermaid
+flowchart TD
+  K["key"] -->|"hash: partID = hash MOD partitionCount"| CH["consistent hashing (buraksezer/consistent) to primary owner + backups"]
+  CH --> CO["coordinator = oldest member: owns the partition table, pushes it to the cluster periodically, recomputes it on join/leave"]
+  CO --> RB["every node: rebalancer moves/merges partitions in the background"]
 ```
 
 - **Partitioning.** Fixed partition count; key to partition by hash modulo; partition to member by consistent hashing. This is the standard "many small fixed partitions" design. Zeta's Multi-Raft ranges are the same idea with the opposite choice (ordered ranges rather than hash), which Zeta needs for range scans.

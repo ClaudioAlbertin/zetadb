@@ -17,26 +17,19 @@ Sources:
 
 ## 0. Shape
 
-```
- client (fdb client lib: location cache, retries, 5 s txn clock)
-   |  1. GRV            2. reads (direct)              3. commit
-   v                         v                          v
- +------------+      +----------------+        +----------------+
- | GRV proxy  |      | storage server |        | commit proxy   |
- | (rate-lim. |      | (key range;    |        | batches txns   |
- |  by Rate-  |      |  5 s MVCC in   |        +---+--------+---+
- |  keeper)   |      |  memory; B-tree|            |        |
- +-----+------+      |  or RocksDB)   |   commit   |        | conflict
-       |             +-------^--------+   version  v        v ranges
-       |  latest             | pulls     +-----------+  +-----------+
-       |  committed          | mutations | sequencer |  | resolvers |
-       v  version            |  (master) |  +-----------+  | (last 5 s |
- +-----------+        +------+-------+                    |  of writes)|
- | sequencer |        | tlogs: fsync |<---- mutations ----+-----------+
- +-----------+        | append-only  |      after resolvers say OK
-                      +--------------+
- control plane: coordinators (Paxos-like, store cluster state) -> cluster controller
-   -> recruits sequencer, proxies, resolvers, tlogs; singletons: data distributor, ratekeeper
+```mermaid
+flowchart TD
+  C["client (fdb client lib: location cache, retries, 5 s txn clock)"]
+  C -->|"1. GRV"| GRV["GRV proxy (rate-limited by Ratekeeper)"]
+  C -->|"2. reads (direct)"| SS["storage server (key range, 5 s MVCC in memory, B-tree or RocksDB)"]
+  C -->|"3. commit"| CP["commit proxy: batches txns"]
+  GRV -->|"latest committed version"| SEQ["sequencer (master)"]
+  CP -->|"commit version"| SEQ
+  CP -->|"conflict ranges"| RES["resolvers (last 5 s of writes)"]
+  CP -->|"mutations, after resolvers say OK"| TL["tlogs: fsync, append-only"]
+  SS -->|"pulls mutations"| TL
+  CC["control plane: coordinators (Paxos-like, store cluster state)"] -->|"cluster controller"| CCN["cluster controller"]
+  CCN -->|"recruits sequencer, proxies, resolvers, tlogs#59; singletons: data distributor, ratekeeper"| SEQ
 ```
 
 The stateless transaction subsystem (sequencer, proxies, resolvers) is replaced as a whole on any failure; only tlogs and storage servers hold state.

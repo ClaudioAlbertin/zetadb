@@ -10,26 +10,19 @@ Two cautions up front. TigerBeetle is a *specialised* ledger database, not a gen
 
 ## 0. Summary of the shape
 
-```
- clients (batches of up to 8,190 objects; 1 MiB message)
-        |
-        v
- VSR primary: prepare -> replicate to backups -> commit (op number n)
-        |  WAL = ring of 1024 "prepare" slots (the replication log, fsynced)
-        v
- state machine execute(op n) on ONE thread, no background threads
-        |                                   each commit = one "beat"
-        v
- +--- LSM forest (one per replica; trees grouped into "grooves" per object type) ----+
- |  mutable table (RAM)  --swap at bar end--> immutable table (RAM)                  |
- |                                                 |  flush = part of level-0 compaction
- |  L0 .. L6  tables (key ranges disjoint within a level+snapshot, growth factor 8)  |
- |  a table = 1 index block + sorted value blocks (+ filter blocks)                  |
- |  manifest log: linked list of blocks, compacted every half-bar                    |
- +-----------------------------------------------------------------------------------+
-        |  io_uring, direct I/O                          ^ grid cache (default 1 GiB)
-        v
- data file = [ superblock x4 copies | WAL ring | grid: array of 512 KiB blocks ]
+```mermaid
+flowchart TD
+  CL["clients (batches of up to 8,190 objects#59; 1 MiB message)"] --> VSR["VSR primary: prepare, replicate to backups, commit (op number n)"]
+  VSR -->|"WAL = ring of 1024 prepare slots (the replication log, fsynced)"| SM["state machine execute(op n) on ONE thread, no background threads, each commit = one beat"]
+  SM --> FOREST
+  subgraph FOREST["LSM forest (one per replica, trees grouped into grooves per object type)"]
+    MT["mutable table (RAM)"] -->|"swap at bar end"| IT["immutable table (RAM)"]
+    IT -->|"flush = part of level-0 compaction"| LV["L0 .. L6 tables (key ranges disjoint within a level + snapshot, growth factor 8)"]
+    LV --> TB["a table = 1 index block + sorted value blocks (+ filter blocks)"]
+    ML["manifest log: linked list of blocks, compacted every half-bar"]
+  end
+  FOREST -->|"io_uring, direct I/O"| DF["data file = [superblock x4 copies | WAL ring | grid: array of 512 KiB blocks]"]
+  GC["grid cache (default 1 GiB)"] -.-> FOREST
 ```
 
 The bar and beat clock:

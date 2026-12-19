@@ -14,23 +14,19 @@ DynamoDB is a closed managed service. The architecture below is what AWS has pub
 
 ## 0. Shape of DynamoDB
 
-```
- client / SDK (SigV4 auth, retries with backoff)
-       |
-       v
- request routers (stateless; authenticate with IAM/KMS caches; admission control
-       |          via local token buckets refilled from GAC; partition map cache fed by MemDS)
-       |  \-- GAC (global admission control): hash ring of token-bucket servers, ephemeral state
-       v
- storage nodes: each hosts thousands of partition replicas
-   replication group (3 replicas, spread over 3 AZs), Multi-Paxos, ONE leader w/ lease
-     storage replica = write-ahead log + B-tree        (2 of the 3 normally)
-     log replica     = recent WAL entries only, no B-tree (added on failure to restore a quorum fast)
-   leader: strongly consistent reads + writes;  any replica: eventually consistent reads
-   WAL archived to S3 periodically; snapshots to S3 for point-in-time restore
- metadata: MemDS (in-memory replicated Perkle tree: partition -> storage nodes), fed by storage nodes
- autoadmin: fleet/partition health, replace unhealthy replicas, scaling, splits
- transactions: transaction coordinators (TC) + replicated ledger; global tables: replicators
+```mermaid
+flowchart TD
+  CL["client / SDK (SigV4 auth, retries with backoff)"] --> RR["request routers (stateless, authenticate with IAM/KMS caches, admission control via local token buckets refilled from GAC, partition map cache fed by MemDS)"]
+  RR -.-> GAC["GAC (global admission control): hash ring of token-bucket servers, ephemeral state"]
+  RR --> SN["storage nodes: each hosts thousands of partition replicas"]
+  SN --> RG["replication group (3 replicas, spread over 3 AZs), Multi-Paxos, ONE leader w/ lease"]
+  RG --> SR["storage replica = write-ahead log + B-tree (2 of the 3 normally)"]
+  RG --> LR["log replica = recent WAL entries only, no B-tree (added on failure to restore a quorum fast)"]
+  SR --> S3["WAL archived to S3 periodically, snapshots to S3 for point-in-time restore"]
+  LD["leader: strongly consistent reads + writes, any replica: eventually consistent reads"]
+  SN -->|"fed by storage nodes"| MD["metadata: MemDS (in-memory replicated Perkle tree: partition to storage nodes)"]
+  AA["autoadmin: fleet/partition health, replace unhealthy replicas, scaling, splits"]
+  TX["transactions: transaction coordinators (TC) + replicated ledger, global tables: replicators"]
 ```
 
 ## 1. Consensus and leadership

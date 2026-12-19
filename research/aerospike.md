@@ -8,24 +8,23 @@ Read (as fetched pages, summarised by a small model, so exact figures deserve a 
 
 ## 0. Overview
 
-```
- smart client (C, Java, Go, C#, Python, Node.js; keeps partition map, per-node pools)
-      |   one hop to the node that owns the partition
-      v
- +--------------------------- Aerospike node (shared-nothing, no master) ---------------------+
- |  cluster mgmt: gossip + Paxos-style voting; 4096 partitions [unverified]; rebalance by      |
- |  "migrations" after a membership change                                                    |
- |                                                                                             |
- |  namespace (a storage and policy domain; configured per namespace)                          |
- |   primary index, in RAM: one entry of 64 bytes per record copy  (hash digest -> location)   |
- |   data, "hybrid memory": raw SSD / NVMe devices, log-structured                              |
- |        write buffer (write block, default 1 MiB [unverified]) -> flush -> device            |
- |        copy-on-write: every new version of a record is written to a new place               |
- |        defragmenter: per-block live-byte accounting, rewrite blocks below a threshold       |
- |   alternatives: all data in RAM (optionally persisted), or index on flash ("all flash")     |
- +----------------------------------------------------------------------------------------------+
- replication: sync to replicas inside the cluster; strong consistency mode (Enterprise)
-   uses roster + regimes + LARK per-key logical clocks, not a Raft log
+```mermaid
+flowchart TD
+  SC["smart client (C, Java, Go, C#, Python, Node.js, keeps partition map, per-node pools)"] -->|"one hop to the node that owns the partition"| NODE
+  subgraph NODE["Aerospike node (shared-nothing, no master)"]
+    CM["cluster mgmt: gossip + Paxos-style voting, 4096 partitions [unverified], rebalance by migrations after a membership change"]
+    subgraph NS["namespace (a storage and policy domain, configured per namespace)"]
+      PI["primary index, in RAM: one entry of 64 bytes per record copy (hash digest to location)"]
+      D["data, hybrid memory: raw SSD / NVMe devices, log-structured"]
+      WB["write buffer (write block, default 1 MiB [unverified])"]
+      DEV["device"]
+      CW["copy-on-write: every new version of a record is written to a new place"]
+      DF["defragmenter: per-block live-byte accounting, rewrite blocks below a threshold"]
+      ALT["alternatives: all data in RAM (optionally persisted), or index on flash (all flash)"]
+      D --> WB --> DEV
+    end
+  end
+  REP["replication: sync to replicas inside the cluster, strong consistency mode (Enterprise) uses roster + regimes + LARK per-key logical clocks, not a Raft log"]
 ```
 
 ## 1. Architecture

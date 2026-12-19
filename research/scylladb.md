@@ -17,23 +17,18 @@ I did not read the Seastar paper or source, nor the Scylla source. Everything on
 
 ## 0. Shape of ScyllaDB
 
-```
- CQL client (token-aware + shard-aware driver; tablet-aware in new versions)
-     |  connect to shard-aware port 19042; client's SOURCE PORT selects the shard:
-     |  shard = source_port % shards_on_node          (so the right core gets the connection)
-     v
- +-------------------- node: Seastar, one thread per core ("shard"), no shared state --------------+
- | shard 0 | shard 1 | ... | shard N-1     each owns: memtables, cache, SSTables, a slice of tokens |
- |   cross-shard calls = explicit message passing queues; own userspace I/O scheduler [unverified]  |
- |   coordinator role: any node/shard that receives a request coordinates it                        |
- +---------------------------------------------------------------------------------------------------+
-     |  leaderless replication: coordinator sends to all RF replicas, waits for CL replies
-     |  (CL = ONE / QUORUM / LOCAL_QUORUM / ALL ...), hinted handoff, read repair, repair
-     v
- metadata & topology: Raft "group 0" (all nodes; schema, topology, tablet map)  [since 6.x]
- data placement: TABLETS (~5 GB each) mapped to (node, shard) replicas; load balancer moves them
- LWT: Paxos per partition (4 steps, 3 synchronous rounds); new: Raft group PER TABLET for
-      "strongly consistent tables" (experimental in 2026.2, leader-aware drivers planned 2026.3)
+```mermaid
+flowchart TD
+  CC["CQL client (token-aware + shard-aware driver#59; tablet-aware in new versions)"] -->|"connect to shard-aware port 19042, client's SOURCE PORT selects the shard: shard = source_port % shards_on_node (so the right core gets the connection)"| NODE
+  subgraph NODE["node: Seastar, one thread per core (shard), no shared state"]
+    SH["shard 0 | shard 1 | ... | shard N-1: each owns memtables, cache, SSTables, a slice of tokens"]
+    XS["cross-shard calls = explicit message passing queues, own userspace I/O scheduler [unverified]"]
+    CR["coordinator role: any node/shard that receives a request coordinates it"]
+  end
+  NODE -->|"leaderless replication: coordinator sends to all RF replicas, waits for CL replies (CL = ONE / QUORUM / LOCAL_QUORUM / ALL ...), hinted handoff, read repair, repair"| RF["replicas (RF)"]
+  MT["metadata and topology: Raft group 0 (all nodes#59; schema, topology, tablet map) [since 6.x]"]
+  DP["data placement: TABLETS (~5 GB each) mapped to (node, shard) replicas, load balancer moves them"]
+  LWT["LWT: Paxos per partition (4 steps, 3 synchronous rounds), new: Raft group PER TABLET for strongly consistent tables (experimental in 2026.2, leader-aware drivers planned 2026.3)"]
 ```
 
 ## 1. Consensus and leadership

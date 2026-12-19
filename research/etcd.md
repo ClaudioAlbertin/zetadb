@@ -8,17 +8,16 @@ Read (via a summarising fetch tool): performance https://etcd.io/docs/v3.5/op-gu
 
 ## 0. Shape
 
-```
- clients (gRPC, etcd client library: round-robin / failover over endpoints)
-     |  Put / Range / Txn (compare-and-swap, one Raft entry) / Watch / Lease
-     v
- +---------------- etcd member ---------------------------------------------+
- | gRPC server -> etcd raft (etcd-io/raft, library; origin of tikv/raft-rs)  |
- |   WAL (fsync per Ready batch)   +   snapshots (every 10,000 entries)      |
- |   applied entries -> MVCC layer -> bbolt (single-writer B+tree file),     |
- |                       committed in batches (not per entry) [unverified]   |
- +---------------------------------------------------------------------------+
- ONE Raft group for the whole keyspace; 3 or 5 members; learners for safe joins [unverified]
+```mermaid
+flowchart TD
+  CLI["clients (gRPC, etcd client library: round-robin / failover over endpoints)"] -->|"Put / Range / Txn (compare-and-swap, one Raft entry) / Watch / Lease"| SRV
+  subgraph MEM["etcd member"]
+    SRV["gRPC server"] --> RAFT["etcd raft (etcd-io/raft, library, origin of tikv/raft-rs)"]
+    RAFT --> WAL["WAL (fsync per Ready batch) + snapshots (every 10,000 entries)"]
+    RAFT -->|"applied entries"| MVCC["MVCC layer"]
+    MVCC --> BOLT["bbolt (single-writer B+tree file), committed in batches (not per entry) [unverified]"]
+  end
+  N["ONE Raft group for the whole keyspace, 3 or 5 members, learners for safe joins [unverified]"]
 ```
 
 ## 1. Consensus, leadership, failover

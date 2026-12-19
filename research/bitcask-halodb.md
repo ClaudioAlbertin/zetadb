@@ -8,19 +8,15 @@ Read in full: the Bitcask paper by Sheehy and Smith, 2010 (https://riak.com/asse
 
 ## 0. Shape
 
-```
- put(k,v)                                       get(k)
-   |                                              |
-   v                                              v
- append entry to ACTIVE file ----------+     keydir / index (RAM, hash table)
- [crc|ts|ksz|vsz|key|value]            |       key -> (file id, offset, size[, ts])
-   |  (rotate at size threshold)       |          |
-   v                                   |          v  ONE read, no tree walk
- immutable files  f1 f2 f3 ...  <------+--------- pread(file, offset, size)
-   |
-   | merge / compaction (background): rewrite only live entries of
-   v  stale-heavy files into new files; write hint file (key,offset,size, no values)
- hint files  --> fast keydir rebuild at startup (no value reads)
+```mermaid
+flowchart TD
+  PUT["put(k,v): append entry to ACTIVE file, entry = [crc|ts|ksz|vsz|key|value] (rotate at size threshold)"] --> ACT["ACTIVE file"]
+  ACT --> IMM["immutable files f1 f2 f3 ..."]
+  ACT -->|"update index"| KD["keydir / index (RAM, hash table): key to (file id, offset, size[, ts])"]
+  GET["get(k): ONE read, no tree walk"] --> KD
+  KD -->|"pread(file, offset, size)"| IMM
+  IMM -->|"merge / compaction (background): rewrite only live entries of stale-heavy files into new files, write hint file (key, offset, size, no values)"| HINT["hint files"]
+  HINT -->|"fast keydir rebuild at startup (no value reads)"| KD
 ```
 
 ## 1. Bitcask architecture

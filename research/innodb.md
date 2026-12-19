@@ -17,20 +17,18 @@ InnoDB is the classic reference, not a candidate: it exists only inside MySQL an
 
 ## 0. Shape
 
-```
- SQL layer (MySQL server)  --row ops-->  InnoDB
-                                           |
-   clustered B+tree per table (primary key = row), 16 KiB pages by default
-     leaf record = key + DB_TRX_ID (6 B) + DB_ROLL_PTR (7 B) + columns         (updated in place)
-   secondary B+trees: key + PK, no hidden fields, delete-mark then insert
-                                           |
-   buffer pool: LRU, midpoint insertion (old sublist 3/8), flush lists, page cleaners
-     + adaptive hash index (hash of index-key prefix -> record)   + change buffer (secondary-index changes)
-                                           |
-   write path:  mini-transaction -> redo log buffer -> redo files (#ib_redo*) --(group commit, fsync)
-                dirty pages -> doublewrite files (sequential, one fsync) -> data files (in place)
-   undo logs (rollback segments in undo tablespaces): old row versions for MVCC and rollback; purge later
-   checkpoint LSN advances as page cleaners flush ("fuzzy"); recovery = redo from checkpoint LSN, then undo
+```mermaid
+flowchart TD
+  SQL["SQL layer (MySQL server)"] -->|"row ops"| IDB["InnoDB"]
+  IDB --> CB["clustered B+tree per table (primary key = row), 16 KiB pages by default, leaf record = key + DB_TRX_ID (6 B) + DB_ROLL_PTR (7 B) + columns (updated in place)"]
+  IDB --> SB["secondary B+trees: key + PK, no hidden fields, delete-mark then insert"]
+  IDB --> BP["buffer pool: LRU, midpoint insertion (old sublist 3/8), flush lists, page cleaners, adaptive hash index (hash of index-key prefix to record), change buffer (secondary-index changes)"]
+  MT["mini-transaction"] --> RLB["redo log buffer"]
+  RLB -->|"group commit, fsync"| RF["redo files (#ib_redo*)"]
+  DP["dirty pages"] --> DW["doublewrite files (sequential, one fsync)"]
+  DW --> DF["data files (in place)"]
+  UNDO["undo logs (rollback segments in undo tablespaces): old row versions for MVCC and rollback, purge later"]
+  CKPT["checkpoint LSN advances as page cleaners flush (fuzzy), recovery = redo from checkpoint LSN, then undo"]
 ```
 
 ## 1. Redo log, LSN and checkpoints

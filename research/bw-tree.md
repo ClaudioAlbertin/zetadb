@@ -8,25 +8,11 @@ Read in full text: Levandoski, Lomet, Sengupta, "The Bw-Tree: A B-tree for New H
 
 ## 0. Overview
 
-```
- threads (no latches; every update is one CAS on the mapping table)
-   |
-   v
- Bw-tree layer: B+-tree of logical pages; pointers between nodes are PAGE IDs
-   |
-   v   mapping table: page id -> physical address (memory pointer or flash offset)
- +----------------------------------------------------------------------+
- |   PID 17 --CAS--> [delta: insert k5] -> [delta: delete k9] -> [base page, sorted]
- |   delta chain grows at the head; search walks the chain, then the base page
- |   consolidation: build a new base page, CAS the mapping table slot (old chain
- |   freed later by epoch GC)
- |   split / merge: multi-step SMOs, each step one CAS; any thread seeing a
- |   half-done SMO helps finish it
- +----------------------------------------------------------------------+
-   |
-   v   cache layer + LLAMA: flushes pages and deltas to
- log-structured store (LSS): append-only flash writes of page deltas,
-   flash cleaning (GC) re-packs pages; mapping table recovered from checkpoints + log
+```mermaid
+flowchart TD
+  TH["threads (no latches, every update is one CAS on the mapping table)"] --> BW["Bw-tree layer: B+-tree of logical pages, pointers between nodes are PAGE IDs"]
+  BW -->|"mapping table: page id to physical address (memory pointer or flash offset)"| MT["PID 17 --CAS--> [delta: insert k5] --> [delta: delete k9] --> [base page, sorted]<br/>delta chain grows at the head, search walks the chain, then the base page<br/>consolidation: build a new base page, CAS the mapping table slot (old chain freed later by epoch GC)<br/>split / merge: multi-step SMOs, each step one CAS, any thread seeing a half-done SMO helps finish it"]
+  MT --> CL["cache layer + LLAMA: flushes pages and deltas to log-structured store (LSS), append-only flash writes of page deltas, flash cleaning (GC) re-packs pages, mapping table recovered from checkpoints + log"]
 ```
 
 ## 1. Architecture

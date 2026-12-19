@@ -8,22 +8,18 @@ SlateDB: the README (https://github.com/slatedb/slatedb), the site home page (ht
 
 ## 0. Shape of SlateDB
 
-```
-  put()/delete()  (single writer process; fenced against older writers)
-      |
-      v
-  batch-writer task: collect writes for flush_interval
-      |
-      +--> WAL object  (sequential PUT to object storage)   <- durable ack (await_durable)
-      |
-      v
-  mutable memtable --freeze--> immutable memtable --flush--> L0 SST object (l0_sst_size_bytes)
-                                                         \
-  manifest object (versioned, atomic replace)  <---------- records SSTs, sorted runs,
-                                                           WAL replay start point, checkpoints
-  compactor (embedded or separate process): L0 -> range-partitioned sorted runs
-  readers: any number; memtable -> L0 -> sorted runs; local disk cache (mirror/foyer) + memory cache
-  object store = S3, GCS, ABS, MinIO, Tigris, any `object_store` crate impl
+```mermaid
+flowchart TD
+  PW["put() / delete() (single writer process, fenced against older writers)"] --> BW["batch-writer task: collect writes for flush_interval"]
+  BW --> WALO["WAL object (sequential PUT to object storage) <- durable ack (await_durable)"]
+  WALO --> MM["mutable memtable"]
+  MM -->|"freeze"| IM["immutable memtable"]
+  IM -->|"flush"| L0["L0 SST object (l0_sst_size_bytes)"]
+  MF["manifest object (versioned, atomic replace): records SSTs, sorted runs, WAL replay start point, checkpoints"]
+  L0 -.-> MF
+  CP["compactor (embedded or separate process): L0 to range-partitioned sorted runs"]
+  RD["readers (any number): memtable to L0 to sorted runs, local disk cache (mirror/foyer) + memory cache"]
+  OS["object store = S3, GCS, ABS, MinIO, Tigris, any object_store crate impl"]
 ```
 
 ## 1. SlateDB architecture

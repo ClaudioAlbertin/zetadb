@@ -38,17 +38,24 @@ CDC, which need a timestamp comparable across ranges.
 
 ## 3. The commit protocol
 
-```
- client ──► coordinator (any node)
-              │  prepare(txn, its keys, participants), in parallel
-              ├──────────────► range A leaseholder (the anchor):
-              │                 record STAGING + intents, one log entry
-              ├──────────────► range B leaseholder: intents, one log entry
-              │◄── ok/abort ── each, once durable
- client ◄─────┘  acknowledged: one consensus round
-              │  async, on a budget (R-LAT-3):
-              └──► resolve(txn, commit | abort) to every participant;
-                   the anchor marks the record COMMITTED or ABORTED
+```mermaid
+sequenceDiagram
+  participant CL as client
+  participant CO as coordinator (any node)
+  participant A as range A leaseholder (the anchor)
+  participant B as range B leaseholder
+  CL->>CO: txn
+  CO->>A: prepare(txn, its keys, participants), in parallel
+  CO->>B: prepare(txn, its keys, participants), in parallel
+  Note over A: record STAGING + intents, one log entry
+  Note over B: intents, one log entry
+  A-->>CO: ok/abort, each, once durable
+  B-->>CO: ok/abort, each, once durable
+  CO-->>CL: acknowledged: one consensus round
+  Note over CO,B: async, on a budget (R-LAT-3)
+  CO->>A: resolve(txn, commit #124#59; abort) to every participant
+  CO->>B: resolve(txn, commit #124#59; abort) to every participant
+  Note over A: the anchor marks the record COMMITTED or ABORTED
 ```
 
 - **Prepare.** Each participant checks its share of the conditions

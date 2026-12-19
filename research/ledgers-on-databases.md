@@ -17,18 +17,19 @@ Sources:
 
 ## 0. Overview
 
-```
- API (idempotency key per request)
-   |
-   v
- ledger service (stateless)  --- transaction = N entries, sum(debits) == sum(credits)
-   |   one DB transaction:
-   |     1. INSERT idempotency key  (unique index -> duplicate retry detected)
-   |     2. INSERT entries (immutable, append-only)
-   |     3. UPDATE balance row(s)   (cached running totals)  <-- hot-row contention
-   |     4. conditional check (version == v  |  balance >= 0)
-   v
- Postgres (primary + sync standbys)           async path: queue -> batched balance updates
+```mermaid
+flowchart TD
+  API["API (idempotency key per request)"] --> LS["ledger service (stateless)"]
+  LS -->|"transaction = N entries, sum(debits) == sum(credits)"| TXN
+  subgraph TXN["one DB transaction"]
+    S1["1. INSERT idempotency key (unique index, duplicate retry detected)"]
+    S2["2. INSERT entries (immutable, append-only)"]
+    S3["3. UPDATE balance row(s) (cached running totals), hot-row contention"]
+    S4["4. conditional check (version == v, balance >= 0)"]
+    S1 --> S2 --> S3 --> S4
+  end
+  TXN --> PG["Postgres (primary + sync standbys)"]
+  PG -.-> AS["async path: queue to batched balance updates"]
 ```
 
 ## 1. What a ledger needs from a database

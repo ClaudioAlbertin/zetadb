@@ -10,17 +10,11 @@ One correction to the premise of this research task: raft-rs **does** have joint
 
 ## 0. Shape
 
-```
- application (Zeta Replica)                       raft-rs (pure state machine)
- +-----------------------------+   tick/step/propose   +----------------------+
- | owns: log storage (Storage  | --------------------> | RawNode              |
- |  trait), transport, timers, |                       |  Raft<Storage>       |
- |  apply, leases, threads     | <-------------------- |   progress, inflights|
- +-----------------------------+   Ready / LightReady  |   read_only, votes   |
-        |  persist entries+hard state, then send msgs   +----------------------+
-        |  async mode: advance_append_async + on_persist_ready
-        v
-   Vfs log, sockets, LSM
+```mermaid
+flowchart TD
+  APP["application (Zeta Replica): owns log storage (Storage trait), transport, timers, apply, leases, threads"] -->|"tick/step/propose"| RN["raft-rs (pure state machine): RawNode, Raft(Storage), progress, inflights, read_only, votes"]
+  RN -->|"Ready / LightReady"| APP
+  APP -->|"persist entries+hard state, then send msgs, async mode: advance_append_async + on_persist_ready"| VF["Vfs log, sockets, LSM"]
 ```
 
 raft-rs implements only the core consensus module. Storage, transport, clock and threads belong to the user, which is exactly why E-0022 chose it: it does no I/O, so it runs under Zeta's simulator unchanged.

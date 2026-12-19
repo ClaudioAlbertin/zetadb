@@ -16,22 +16,20 @@ What I read, and what I could not read:
 
 ## 0. Overview
 
-```
- inserts
-   |
-   v
- memtable (concurrent B-tree, up to 24 MB) --full--> becomes a "branch" at the trunk root
-                                                       (a quotient filter is built for it at that moment)
- trunk tree (a B-tree-like tree of "trunk nodes", fanout ~8-16):
-
-        [ root trunk node ]  branches: b1 b2 b3 ...   (each branch = sorted B-tree + quotient filter)
-          /     |      \
-   [child] [child] [child]   each holds its own list of branches for its key range
-     ...
- node full (branches hold ~F x memtable of active data)
-   -> FLUSH: hand references to the branches down to the child with most pending data (pointer swing, no data copy)
-   -> then COMPACT: merge the node's branches into one new branch (background job)
- query: walk root->leaf; in each node probe branch filters newest-first, read at most the branches whose filter hits
+```mermaid
+flowchart TD
+  IN["inserts"] --> MT["memtable (concurrent B-tree, up to 24 MB), full: becomes a branch at the trunk root (a quotient filter is built for it at that moment)"]
+  MT --> ROOT
+  subgraph TT["trunk tree (a B-tree-like tree of trunk nodes, fanout ~8-16)"]
+    ROOT["root trunk node, branches: b1 b2 b3 ... (each branch = sorted B-tree + quotient filter)"]
+    ROOT --> C1["child"]
+    ROOT --> C2["child"]
+    ROOT --> C3["child"]
+    C1 -.-> CD["each child holds its own list of branches for its key range"]
+    NF["node full (branches hold ~F x memtable of active data)"] -->|"FLUSH: hand references to the branches down to the child with most pending data (pointer swing, no data copy)"| C1
+    NF --> CMP["COMPACT: merge the node's branches into one new branch (background job)"]
+  end
+  Q["query: walk root to leaf, in each node probe branch filters newest-first, read at most the branches whose filter hits"]
 ```
 
 ## 1. Architecture

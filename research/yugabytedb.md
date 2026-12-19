@@ -21,26 +21,21 @@ Sources:
 
 ## 0. Shape of YugabyteDB
 
-```
- client (YSQL = PostgreSQL wire, or YCQL = Cassandra wire; "smart" drivers know the topology)
-   |
-   v
- +---------------------- YB-TServer (one per node) ------------------------------+
- | Query layer: PostgreSQL fork (YSQL) or CQL layer. Acts as TRANSACTION MANAGER  |
- |   - picks ht_read, sends reads to tablet leaders, writes intents, commits      |
- | DocDB: many tablets per node; each tablet = 1 Raft group (RF 3)                |
- |   +-- tablet peer --------------------------------------------------------+   |
- |   | Raft log (WAL, fsync policy: see 5.2)                                  |   |
- |   | RegularDB  (RocksDB fork, WAL off, MVCC by hybrid time in the key)     |   |
- |   | IntentsDB  (second RocksDB: provisional records of in-flight txns)     |   |
- |   +------------------------------------------------------------------------+   |
- |   server-global block cache, server-global memstore limit                      |
- +--------------------------------------------------------------------------------+
-   ^                                             ^
-   | heartbeats (tablet reports)                 | transaction status tablets
- YB-Master (3 nodes, itself a Raft group): catalog, tablet placement, load balancer,
-   tablet splitting decisions
- Optional: read-replica cluster (non-voting observers, async, timeline consistent)
+```mermaid
+flowchart TD
+  CLI["client (YSQL = PostgreSQL wire, or YCQL = Cassandra wire, smart drivers know the topology)"] --> TS
+  subgraph TS["YB-TServer (one per node)"]
+    QL["Query layer: PostgreSQL fork (YSQL) or CQL layer, acts as TRANSACTION MANAGER: picks ht_read, sends reads to tablet leaders, writes intents, commits"]
+    subgraph TP["DocDB: many tablets per node, each tablet = 1 Raft group (RF 3), tablet peer"]
+      RL["Raft log (WAL, fsync policy: see 5.2)"]
+      RDB["RegularDB (RocksDB fork, WAL off, MVCC by hybrid time in the key)"]
+      IDB["IntentsDB (second RocksDB: provisional records of in-flight txns)"]
+    end
+    BC["server-global block cache, server-global memstore limit"]
+  end
+  TS -->|"heartbeats (tablet reports)"| MA
+  MA["YB-Master (3 nodes, itself a Raft group): catalog, tablet placement, load balancer, tablet splitting decisions"] -->|"transaction status tablets"| TS
+  OPT["Optional: read-replica cluster (non-voting observers, async, timeline consistent)"]
 ```
 
 It resembles a TiKV/CockroachDB hybrid: Raft per tablet, a shared (server-wide) cache but one RocksDB per tablet, HLC-style "hybrid time", and a transaction manager living in the node that serves the query.

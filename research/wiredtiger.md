@@ -16,22 +16,21 @@ Sources used:
 
 ## 0. Shape of WiredTiger
 
-```
- session / cursor API (key-value, with transactions, snapshot isolation, timestamps)
-        |
-        v
- in-memory B-tree (cache)                      on-disk B-tree file (one .wt file per table)
-   WT_REF -> WT_PAGE: image of the disk page       block = page header + data, no overwrite
-   + insert skiplists per key gap                  block address cookie = offset, size, checksum
-   + per-key update chains (MVCC, newest first)    checkpoint = root + 3 extent lists (alloc/avail/discard)
-        |                                                ^
-        | eviction (server + worker threads)             | reconciliation: in-memory page -> disk image
-        | app threads help above trigger                 |   newest committed value to page, older to
-        v                                                |   history store (a B-tree itself)
-   history store (older versions)  <-----------------------+
- write-ahead log ("journal"): logical records, optional per table   [unverified]
- checkpoint: consistent snapshot, dirty pages reconciled, metadata + "turtle" file point to it
- recovery = load last checkpoint (+ rollback to stable timestamp) + replay log (if enabled)
+```mermaid
+flowchart TD
+  API["session / cursor API (key-value, with transactions, snapshot isolation, timestamps)"] --> MEM
+  subgraph MEM["in-memory B-tree (cache)"]
+    WR["WT_REF to WT_PAGE: image of the disk page, + insert skiplists per key gap, + per-key update chains (MVCC, newest first)"]
+  end
+  subgraph DISK["on-disk B-tree file (one .wt file per table)"]
+    BLK["block = page header + data, no overwrite, block address cookie = offset, size, checksum, checkpoint = root + 3 extent lists (alloc/avail/discard)"]
+  end
+  MEM -->|"reconciliation: in-memory page to disk image, newest committed value to page, older to history store (a B-tree itself)"| DISK
+  MEM -->|"eviction (server + worker threads), app threads help above trigger"| HS["history store (older versions)"]
+  HS -.-> DISK
+  WAL["write-ahead log (journal): logical records, optional per table [unverified]"]
+  CKPT["checkpoint: consistent snapshot, dirty pages reconciled, metadata + turtle file point to it"]
+  REC["recovery = load last checkpoint (+ rollback to stable timestamp) + replay log (if enabled)"]
 ```
 
 WiredTiger is a library (C, GPL2/GPL3 dual licence **[unverified]**) developed since 2008, the default MongoDB storage engine since 3.2 (2015) and now maintained by MongoDB.

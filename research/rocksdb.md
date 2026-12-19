@@ -8,24 +8,17 @@ Zeta today, for orientation (SPEC §5, ARCHITECTURE §3.5): LSM without its own 
 
 ## 0. Summary of the shape of RocksDB
 
-```
- writers
-   | (write group: leader batches followers' WriteBatches)
-   v
- +-- WAL (log::Writer, 32 KiB blocks, CRC per fragment) --- fsync per sync write or never (disableWAL)
-   |
-   v
- active memtable (inline skiplist, arena, seqno per entry) --full--> immutable memtables
-   ^ reads: memtable -> immutables -> L0 (newest first) -> L1..Ln (one file per level via binary search)
-   |                                         |
-   |                       flush (HIGH pool, IO_HIGH)   merges >= min_write_buffer_number_to_merge memtables
-   |                                         v
-   |      L0: overlapping files  --compaction (LOW pool)--> L1 ... Ln (sorted, non-overlapping, ratio 10)
-   |                                         |
-   |      SST = data blocks (4 KiB, restarts every 16 keys) + filter + index + footer + checksums
-   |      MANIFEST = append-only log of VersionEdits; CURRENT points at the live MANIFEST
-   v
- block cache (LRU or HyperClock) + OS page cache; WriteController slows/stops writers on debt
+```mermaid
+flowchart TD
+  W["writers"] -->|"write group: leader batches followers' WriteBatches"| WAL["WAL (log::Writer, 32 KiB blocks, CRC per fragment), fsync per sync write or never (disableWAL)"]
+  WAL --> AM["active memtable (inline skiplist, arena, seqno per entry)"]
+  AM -->|"full"| IM["immutable memtables"]
+  IM -->|"flush (HIGH pool, IO_HIGH), merges >= min_write_buffer_number_to_merge memtables"| L0["L0: overlapping files"]
+  L0 -->|"compaction (LOW pool)"| LN["L1 ... Ln (sorted, non-overlapping, ratio 10)"]
+  RD["reads: memtable, then immutables, then L0 (newest first), then L1..Ln (one file per level via binary search)"]
+  SST["SST = data blocks (4 KiB, restarts every 16 keys) + filter + index + footer + checksums"]
+  MAN["MANIFEST = append-only log of VersionEdits, CURRENT points at the live MANIFEST"]
+  BC["block cache (LRU or HyperClock) + OS page cache, WriteController slows/stops writers on debt"]
 ```
 
 Scale of the thing: `options.h` plus the column-family and table options number in the hundreds. FAST21 sampled 39 ZippyDB deployments at Meta and found over 25 distinct configurations. That is the opposite of Zeta's zero-config goal (R-K8S-4) and the main lesson of section 9.

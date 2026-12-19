@@ -8,17 +8,15 @@ Read: the bbolt README (https://raw.githubusercontent.com/etcd-io/bbolt/main/REA
 
 ## 0. Shape
 
-```
- etcd MVCC layer (revisions, key index in memory B-tree)
-        |  every write = new revision: key "rev" -> value, history kept until compaction
-        v
- +-- bbolt: one file, mmap'd, 4 KiB pages ----------------------------+
- |  meta0 | meta1 | freelist | branch/leaf pages ... (nested buckets) |
- |  1 writer / N lock-free readers; commit = write dirty pages + fsync |
- |  then write checksummed meta + fsync                                |
- +---------------------------------------------------------------------+
- etcd batches many raft entries into one bbolt transaction (batch interval 100 ms or 10 000 ops)
- compaction (delete old revisions) -> free pages inside file -> only "defrag" shrinks the file
+```mermaid
+flowchart TD
+  EM["etcd MVCC layer (revisions, key index in memory B-tree)"] -->|"every write = new revision: key 'rev' to value, history kept until compaction"| BB
+  subgraph BB["bbolt: one file, mmap'd, 4 KiB pages"]
+    PG["meta0 | meta1 | freelist | branch/leaf pages ... (nested buckets)"]
+    CM["1 writer / N lock-free readers, commit = write dirty pages + fsync, then write checksummed meta + fsync"]
+  end
+  N1["etcd batches many raft entries into one bbolt transaction (batch interval 100 ms or 10 000 ops)"]
+  N2["compaction (delete old revisions) to free pages inside file, only defrag shrinks the file"]
 ```
 
 ## 1. Architecture

@@ -11,19 +11,12 @@ Read: Neon's architecture overview, its WAL service document in the repository, 
 
 ## 0. Overview
 
-```
- compute (stock Postgres, stateless, local cache RAM + NVMe)
-    |  WAL stream (proposer = background worker in Postgres)
-    v
- safekeepers x3 (Paxos acceptors, each keeps full recent WAL on local disk)
-    |  commit = majority have flushed WAL            -- the only latency-critical write
-    v
- pageserver(s): ingest WAL -> in-memory -> ~1 GB delta layers; background image layers;
-                compaction + GC; serve GetPage@LSN (walk layers back to an image, replay WAL)
-    |
-    v
- object storage (S3 / GCS): immutable layer files, long-term WAL; source of durability
- compute --GetPage(page, LSN)--> pageserver on cache miss
+```mermaid
+flowchart TD
+  CMP["compute (stock Postgres, stateless, local cache RAM + NVMe)"] -->|"WAL stream (proposer = background worker in Postgres)"| SK["safekeepers x3 (Paxos acceptors, each keeps full recent WAL on local disk)"]
+  SK -->|"commit = majority have flushed WAL, the only latency-critical write"| PS["pageserver(s): ingest WAL to in-memory to ~1 GB delta layers, background image layers, compaction + GC, serve GetPage@LSN (walk layers back to an image, replay WAL)"]
+  PS --> OS["object storage (S3 / GCS): immutable layer files, long-term WAL, source of durability"]
+  CMP -->|"GetPage(page, LSN) on cache miss"| PS
 ```
 
 ## 1. How it works
