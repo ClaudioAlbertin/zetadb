@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 use zeta_core::hlc;
@@ -154,6 +154,11 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                 });
             }
             ms += rng.range(0, 300);
+            // Now and then, a pause past the history window, which a
+            // round under way outlives (R-CDC-4).
+            if rng.chance(1, 40) {
+                ms += 31_000;
+            }
             at += 1;
             db.stamp_next(hlc::from_millis(ms));
             if rng.chance(1, 4) {
@@ -271,6 +276,72 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
     ));
     db.changes(&req("a", ChangesFrom::Cursor(page.cursor)))
         .unwrap();
+    // A cursor inside a round is checked field by field: a forged one
+    // could otherwise claim a watermark for changes never sent.
+    for pk in 0..3u64 {
+        db.write_batch(&[WriteOp::Put {
+            keyspace: "a".into(),
+            pk: zeta_core::tuple![pk],
+            value: vec![1],
+            keys: None,
+            cond: None,
+        }])
+        .unwrap();
+    }
+    let mid = db
+        .changes(&ChangesRequest {
+            limit: 1,
+            ..req("a", ChangesFrom::Beginning)
+        })
+        .unwrap()
+        .cursor;
+    let u64_at = |c: &[u8], i: usize| u64::from_be_bytes(c[i..i + 8].try_into().unwrap());
+    let set = |c: &mut Vec<u8>, i: usize, v: u64| c[i..i + 8].copy_from_slice(&v.to_be_bytes());
+    let (upto, after_ts) = (u64_at(&mid, 13), u64_at(&mid, 29 + 10));
+    assert!(
+        after_ts <= upto && u64_at(&mid, 21) == upto,
+        "a bootstrap's quiet is its W"
+    );
+    let forged: Vec<Vec<u8>> = vec![
+        // An older format.
+        [&[1u8][..], &mid[1..]].concat(),
+        // Deletions left out past the round's timestamp.
+        {
+            let mut c = mid.clone();
+            set(&mut c, 21, upto + 1);
+            c
+        },
+        // Deletions left out of a round that is not a bootstrap.
+        {
+            let mut c = mid.clone();
+            set(&mut c, 5, 1);
+            c
+        },
+        // A last entry past the round's timestamp.
+        {
+            let mut c = mid.clone();
+            set(&mut c, 13, after_ts - 1);
+            set(&mut c, 21, 0);
+            c
+        },
+        // A last entry before the round's start.
+        {
+            let mut c = mid.clone();
+            set(&mut c, 5, after_ts);
+            set(&mut c, 21, 0);
+            c
+        },
+    ];
+    for (i, c) in forged.into_iter().enumerate() {
+        assert!(
+            matches!(
+                db.changes(&req("a", ChangesFrom::Cursor(c))),
+                Err(Error::InvalidArgument(_))
+            ),
+            "forged cursor {i}"
+        );
+    }
+    db.changes(&req("a", ChangesFrom::Cursor(mid))).unwrap();
     // A start the range has not resolved gets no watermark (R-CDC-3).
     let resolved = db.resolved_ts().unwrap();
     for t in [resolved + 1, u64::MAX] {
@@ -431,4 +502,103 @@ fn a_part_that_creates_and_deletes_a_record_is_no_change() {
         "the deletion stays at {deleted}"
     );
     assert_eq!(page.watermark, Some(t1));
+}
+
+/// A round that outlives the history window goes on at the oldest
+/// timestamp still kept, and still ends exact at its watermark: a
+/// bootstrap delivers the deletions of records it already sent, and so
+/// does a round that is not a bootstrap (R-CDC-3, R-CDC-4).
+// spec: R-CDC-1, R-CDC-3, R-CDC-4
+#[test]
+fn a_round_outlives_the_history_window() {
+    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+    setup(&db, &mut Model::new());
+    // The live primary keys after each commit.
+    let history: std::cell::RefCell<Vec<(u64, BTreeSet<u64>)>> =
+        std::cell::RefCell::new(vec![(0, BTreeSet::new())]);
+    let mut at = db.applied_index();
+    let mut apply = |ms: u64, pk: u64, live: bool| {
+        at += 1;
+        db.stamp_next(hlc::from_millis(ms));
+        let op = if live {
+            WriteOp::Put {
+                keyspace: "a".into(),
+                pk: zeta_core::tuple![pk],
+                value: vec![1],
+                keys: None,
+                cond: None,
+            }
+        } else {
+            WriteOp::Delete {
+                keyspace: "a".into(),
+                pk: zeta_core::tuple![pk],
+                cond: None,
+            }
+        };
+        db.write_batch_at(&[op], Some(at)).unwrap();
+        let mut history = history.borrow_mut();
+        let mut now = history.last().unwrap().1.clone();
+        if live {
+            now.insert(pk);
+        } else {
+            now.remove(&pk);
+        }
+        history.push((db.commit_ts(), now));
+    };
+    let req = |from| ChangesRequest {
+        keyspace: "a".into(),
+        start: Bound::Unbounded,
+        end: Bound::Unbounded,
+        from,
+        limit: 2,
+    };
+    let mut state = BTreeSet::new();
+    let read = |from: ChangesFrom, state: &mut BTreeSet<u64>| {
+        let page = db.changes(&req(from)).unwrap();
+        for c in &page.changes {
+            let Component::U64(pk) = c.pk.0[0] else {
+                panic!("a u64 key")
+            };
+            match c.record {
+                Some(_) => state.insert(pk),
+                None => state.remove(&pk),
+            };
+        }
+        (page.watermark, ChangesFrom::Cursor(page.cursor))
+    };
+    for pk in 0..6 {
+        apply(1_000 + pk, pk, true);
+    }
+    // A bootstrap sends some records; one of them is deleted, then the
+    // history moves past the round's timestamp.
+    let (w, mut from) = read(ChangesFrom::Beginning, &mut state);
+    assert_eq!(w, None, "the round goes on");
+    let sent = *state.first().unwrap();
+    apply(2_000, sent, false);
+    apply(60_000, 9, true);
+    // A round that is not a bootstrap, the same way.
+    for round in 0..2 {
+        let w = loop {
+            let (w, f) = read(from, &mut state);
+            from = f;
+            if let Some(w) = w {
+                break w;
+            }
+        };
+        let history = history.borrow();
+        let i = history.partition_point(|h| h.0 <= w) - 1;
+        assert_eq!(state, history[i].1, "round {round}: exact at {w}");
+        drop(history);
+        if round == 0 {
+            assert!(!state.contains(&sent), "the deletion was delivered");
+            for pk in 10..16 {
+                apply(61_000 + pk, pk, true);
+            }
+            let (w, f) = read(from, &mut state);
+            from = f;
+            assert_eq!(w, None, "the round goes on");
+            apply(62_000, *state.iter().rev().nth(1).unwrap(), false);
+            apply(120_000, 20, true);
+        }
+    }
 }

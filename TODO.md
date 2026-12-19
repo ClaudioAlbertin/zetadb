@@ -25,18 +25,15 @@ How to use it:
   3. the wire protocol and the server: streaming, served by followers
      where possible, on a budget (R-CDC-6), and the client library's
      merge of ranges by lowest watermark; a cursor on every event, not
-     only every page (R-CDC-4); retrying `NotResolved` on a follower;
-     and either a cursor that survives the history window mid-round or a
-     spec note that it does not (R-CDC-4, T-062);
-  4. retention of delete markers and `CursorExpired`;
+     only every page (R-CDC-4); and retrying `NotResolved` on a
+     follower;
+  4. retention of delete markers and `CursorExpired`, including for a
+     cursor in the middle of a round, whose deletions after the round's
+     first timestamp must still be there;
   5. the R-VER-7 conformance test in the simulator.
-  Noticed while building step 1: a record created and deleted in one
-  commit leaves a delete marker, so a feed later reports a delete of a
-  record nobody saw; a resolve looks up each record's keyspace with a
+  Noticed while building step 1: a resolve looks up each record's keyspace with a
   linear scan of the catalog; and no test yet checks that a keyspace
   created without saying gets the cluster's default through the server.
-  A bootstrap of a large keyspace reads at one timestamp for longer
-  than the 30 s of history kept, so it depends on T-062.
   The one approved benchmark run after step 1 is done (BENCHMARKS.md,
   2026-12-19); it could not isolate the index's cost (T-065).
 - T-065 · 2026-12-19 · Measure what the change feed index costs writes,
@@ -291,8 +288,9 @@ How to use it:
 
 - T-062 · 2026-12-18 · Review how long history is kept. The horizon is
   30 s behind each commit (E-0124), a stand-in for what actually needs
-  history: scan cursors (R-CONS-2), bounded-staleness and cross-range
-  reads at the resolved timestamp, and CDC bootstrap. Thirty seconds is
+  history: scan cursors (R-CONS-2), and bounded-staleness and
+  cross-range reads at the resolved timestamp (a change feed round that
+  outlives it carries on, E-0138). Thirty seconds is
   too short for a scan's total time: a large export or a slow consumer
   fails with `SnapshotExpired` partway through. The window is fixed only
   because cursors hold no server state. The owner agrees this needs

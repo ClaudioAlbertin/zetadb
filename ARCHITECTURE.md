@@ -195,17 +195,20 @@ state comparison in the tests and both replica simulations run it.
 are final (defined in §3.5). A **watermark** is that timestamp, reported
 on the last page of a round: a consumer that has applied every change
 so far holds the keyspace exactly as it was at that timestamp. A
-round reads, as of the range's resolved timestamp `W`, the entries after
-the cursor's timestamp and at or before `W`, each live record at `W`,
-and ends with the watermark `W`; pages of a round keep its `W`. The
-cursor holds the keyspace, the round's start and `W`, and the last entry
-read. A read from the beginning skips delete markers; `limit` bounds the
+round starts at the range's resolved timestamp `W` and reads, as of `W`,
+the entries after the round's start and at or before `W`, each live
+record at `W`, and ends with the watermark `W`. Its pages keep `W`,
+unless the round outlives the history window: then it carries on from
+its last entry at the oldest timestamp still kept, `W'`, re-sending what
+changed since, and ends exact with the watermark `W'`. A bootstrap (a
+read from the beginning) skips delete markers up to its first `W`. The
+cursor (format byte 2) holds the keyspace, the round's start, its
+current `W`, that first `W`, and the last entry read. `limit` bounds the
 entries visited, so a page may hold fewer changes. Not yet on the wire.
-A round must finish within the history window or its next page fails
-with `SnapshotExpired` (T-062); a cursor does not record the key bounds;
-a replica behind a cursor answers `NotResolved`; and a consumer that
-restarts an unfinished bootstrap discards what it applied, since a
-bootstrap round leaves out deletions. One keyspace per call: merging
+A consumer much slower than the write rate can take long to reach a
+watermark, as each continuation adds what changed meanwhile. A cursor
+does not record the key bounds, and a replica behind a cursor answers
+`NotResolved`. One keyspace per call: merging
 keyspaces and ranges is the client's job.
 
 ### 3.3 Write path

@@ -4509,3 +4509,27 @@ the commit found them, by forgetting this commit's writes of them
 (`WriteView::revert`) rather than writing the old values again, which
 would restamp them; and a resolved part's removal of a record not there
 changes nothing. Both have regression tests that fail without the fix.
+
+## E-0138 · 2026-12-19 · Decision · A change feed round outlives the history window
+
+E-0136 left a round's pages reading at one timestamp, so a round had to
+finish within the 30 s history window or fail, and a consumer with a
+large backlog could fail for ever, each retry starting a larger round
+(found by the fresh review). R-CDC-4 allows no such failure.
+
+A round whose timestamp has fallen out of the history now goes on from
+its last entry at the oldest timestamp still kept, and ends exact there:
+the oldest, so it takes on as little new work as it can (the review
+noted that the newest would let a consumer slower than the writes never
+reach a watermark). Feed entries are in commit order, so a record not yet sent has its
+entry at the new timestamp after the last one sent, and a record changed
+since is sent again in its newer state; nothing is missed, and the extra
+sends are within at-least-once delivery. A bootstrap round leaves out
+delete markers only up to its first timestamp, which the cursor carries:
+a record it already sent and that was deleted since gets its delete. So a
+consumer never needs to discard state and start over, and a slow
+consumer no longer depends on the history window (T-062); a continuation
+can still fail, retryably, if the floor races ahead of it. Rejected:
+capping a round's size, which bounds the time but not a slow consumer's.
+The cursor gained a field and its format byte went to 2; cursors are not
+yet on the wire or stored, so nothing held one.

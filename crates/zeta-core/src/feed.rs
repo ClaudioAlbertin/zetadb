@@ -5,7 +5,18 @@
 //! with each record's state at `W`, and ends with the watermark `W`. A
 //! record changed again after `W` still has its entry at or below `W` in
 //! the view at `W`, so a round misses nothing, and the next one starts
-//! from `W`. Pages of one round share `W`.
+//! from `W`. Pages of one round share `W`, unless it expires:
+//!
+//! A round whose `W` falls out of the history window moves on to the
+//! oldest timestamp still kept, `W'`, and goes on past the last entry
+//! sent; the oldest, so the round takes on as little new work as it can.
+//! It may still fail if `W'` is unresolved or expires as it is read.
+//! Entries are in commit order, so every record not yet sent has its
+//! entry at `W'` past that point, and every record changed after `W`
+//! is sent again in its state at `W'`; the round then ends exact at
+//! `W'`, re-sending some changes as at-least-once delivery allows. A
+//! bootstrap round skips delete markers only up to its first `W`
+//! (`quiet`): a record sent from it and deleted later needs its delete.
 
 use std::ops::Bound;
 
@@ -16,14 +27,17 @@ use crate::limits::MAX_SCAN_LIMIT;
 use crate::tuple::Tuple;
 use crate::types::{Change, ChangesFrom, ChangesPage, ChangesRequest, in_bounds};
 
-const CURSOR_FORMAT: u8 = 1;
+const CURSOR_FORMAT: u8 = 2;
+const CURSOR_HEAD: usize = 29;
 
 /// Where a feed read stands: changes after `from`, up to `upto` (the
 /// round's watermark, 0 before a round starts), past feed entry `after`.
+/// Delete markers at or below `quiet` are left out (a bootstrap's).
 struct Position {
     ks: u32,
     from: u64,
     upto: u64,
+    quiet: u64,
     after: Option<Vec<u8>>,
 }
 
@@ -33,6 +47,7 @@ impl Position {
         v.extend_from_slice(&self.ks.to_be_bytes());
         v.extend_from_slice(&self.from.to_be_bytes());
         v.extend_from_slice(&self.upto.to_be_bytes());
+        v.extend_from_slice(&self.quiet.to_be_bytes());
         if let Some(a) = &self.after {
             v.extend_from_slice(a);
         }
@@ -41,7 +56,7 @@ impl Position {
 
     fn decode(b: &[u8]) -> Result<Position> {
         let bad = || Error::InvalidArgument("bad change feed cursor".into());
-        if b.len() < 21 || b[0] != CURSOR_FORMAT {
+        if b.len() < CURSOR_HEAD || b[0] != CURSOR_FORMAT {
             return Err(bad());
         }
         let u64_at = |i: usize| u64::from_be_bytes(b[i..i + 8].try_into().expect("8 bytes"));
@@ -49,16 +64,24 @@ impl Position {
             ks: u32::from_be_bytes(b[1..5].try_into().expect("4 bytes")),
             from: u64_at(5),
             upto: u64_at(13),
-            after: (b.len() > 21).then(|| b[21..].to_vec()),
+            quiet: u64_at(21),
+            after: (b.len() > CURSOR_HEAD).then(|| b[CURSOR_HEAD..].to_vec()),
         };
-        // A position inside a round lies within the round's span.
-        if p.upto != 0 && p.from > p.upto {
+        // A position inside a round lies within the round's span, and
+        // only a bootstrap round leaves markers out.
+        if p.upto != 0 && p.from > p.upto || p.quiet > p.upto || p.from != 0 && p.quiet != 0 {
             return Err(bad());
         }
-        if let Some(a) = &p.after
-            && (p.upto == 0 || !a.starts_with(&layout::change_prefix(p.ks)))
-        {
-            return Err(bad());
+        if let Some(a) = &p.after {
+            // The last entry read lies within the round: after `from`.
+            let prefix = layout::change_prefix(p.ks);
+            let ts = a
+                .strip_prefix(prefix.as_slice())
+                .and_then(|r| r.get(..8))
+                .map(|t| u64::from_be_bytes(t.try_into().expect("8 bytes")));
+            if p.upto == 0 || !ts.is_some_and(|t| p.from < t && t <= p.upto) {
+                return Err(bad());
+            }
         }
         Ok(p)
     }
@@ -83,12 +106,14 @@ impl Db {
                 ks: ks.id,
                 from: 0,
                 upto: 0,
+                quiet: 0,
                 after: None,
             },
             ChangesFrom::Timestamp(t) => Position {
                 ks: ks.id,
                 from: *t,
                 upto: 0,
+                quiet: 0,
                 after: None,
             },
             ChangesFrom::Now => {
@@ -100,6 +125,7 @@ impl Db {
                         ks: ks.id,
                         from: w,
                         upto: 0,
+                        quiet: 0,
                         after: None,
                     }
                     .encode(),
@@ -137,13 +163,30 @@ impl Db {
                 watermark: Some(pos.from),
                 cursor: Position {
                     upto: 0,
+                    quiet: 0,
                     after: None,
                     ..pos
                 }
                 .encode(),
             });
         }
-        let at = self.at(upto)?;
+        let (upto, at) = match self.at(upto) {
+            // The round outlived the history: go on at the oldest state
+            // kept, which is above `upto`.
+            Err(Error::SnapshotExpired) if pos.upto != 0 => {
+                let floor = self.history_floor()?;
+                if floor <= upto {
+                    return Err(Error::SnapshotExpired);
+                }
+                (floor, self.at(floor)?)
+            }
+            r => (upto, r?),
+        };
+        // A bootstrap leaves out the deletions up to its first watermark.
+        let quiet = match (pos.from, pos.upto) {
+            (0, 0) => upto,
+            _ => pos.quiet,
+        };
         let prefix = layout::change_prefix(ks.id);
         let bound = |ts: u64| {
             let mut k = prefix.clone();
@@ -166,7 +209,6 @@ impl Db {
         let mut last = None;
         // Whether an entry follows the last one visited.
         let mut more = false;
-        let bootstrap = pos.from == 0;
         at.view.scan(lo, hi, false, |k, v| {
             if visited == req.limit {
                 more = true;
@@ -177,6 +219,9 @@ impl Db {
             let rest = &k[prefix.len()..];
             let (ts, pk_enc) = rest.split_at(8);
             let ts = u64::from_be_bytes(ts.try_into().expect("8 bytes"));
+            if v == [layout::CHANGE_DELETED] && ts <= quiet {
+                return Ok(true);
+            }
             let pk = Tuple::decode(pk_enc)?;
             if !in_bounds(&pk, &req.start, &req.end) {
                 return Ok(true);
@@ -190,7 +235,6 @@ impl Db {
                         Error::Corruption("a change feed entry names a missing record".into())
                     })?)
                 }
-                [layout::CHANGE_DELETED] if bootstrap => return Ok(true),
                 [layout::CHANGE_DELETED] => None,
                 _ => return Err(Error::Corruption("bad change feed entry".into())),
             };
@@ -205,6 +249,7 @@ impl Db {
                     ks: ks.id,
                     from: pos.from,
                     upto,
+                    quiet,
                     after: last,
                 }
                 .encode(),
@@ -217,6 +262,7 @@ impl Db {
                     ks: ks.id,
                     from: upto,
                     upto: 0,
+                    quiet: 0,
                     after: None,
                 }
                 .encode(),
