@@ -70,6 +70,16 @@ fn acct_ks(range: u32) -> String {
     format!("a{range}")
 }
 
+/// A read mode, as a follower serves it (R-CONS-3): `Bounded` by
+/// milliseconds; `AsOf` milliseconds before 100 ms past the replica's
+/// resolved timestamp.
+#[derive(Clone, Copy)]
+enum Mode {
+    Session,
+    Bounded(u64),
+    AsOf(u64),
+}
+
 /// A cross-range step in flight, and whose reply it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum StepFor {
@@ -381,7 +391,7 @@ struct Sim {
     lock_waits: BTreeMap<u128, u32>,
     stats: BTreeMap<&'static str, u64>,
     consumer: Option<Consumer>,
-    /// Session reads served by some replica: range, key, snapshot
+    /// Follower reads served by some replica: range, key, snapshot
     /// timestamp and value. Every replica must agree on each (R-CONS-4).
     snapshots: Vec<(u32, u64, u64, Option<u64>)>,
 }
@@ -819,6 +829,14 @@ impl Sim {
         let key = self.rng.below(KEYS as usize) as u64;
         let id = self.rng.range(1, NODES + 1);
         let (range, session) = (self.clients[c].range, self.clients[c].session);
+        // Mostly `session`; else `bounded` by up to 1.5 s of the clock, or
+        // `as_of` a timestamp near the replica's resolved one, either side.
+        let mode = match self.rng.below(4) {
+            0 | 1 => Mode::Session,
+            2 => Mode::Bounded(self.rng.range(1, 1_500)),
+            _ => Mode::AsOf(self.rng.range(0, 2_100)),
+        };
+        let wall = self.clock.load(Ordering::Relaxed);
         // Served here: the snapshot timestamp and value; `None` if the
         // read would go to the leader.
         let served = {
@@ -835,10 +853,22 @@ impl Sim {
             // Behind the session, a pending cross-range part, an expired
             // snapshot, or a replica that has not yet installed the
             // keyspace: the leader's.
-            match x.db().at(resolved) {
-                Ok(at) if resolved >= session => match at.get(KS, &tuple![key]) {
+            let ts = match mode {
+                Mode::Session => (resolved >= session).then_some(resolved),
+                Mode::Bounded(ms) => (resolved
+                    >= zeta_core::hlc::from_millis(wall.saturating_sub(ms)))
+                .then_some(resolved),
+                // Up to 2 s back, or up to 100 ms ahead: not resolved yet.
+                Mode::AsOf(back) => {
+                    let t = (resolved + zeta_core::hlc::from_millis(100))
+                        .saturating_sub(zeta_core::hlc::from_millis(back));
+                    (t <= resolved).then_some(t)
+                }
+            };
+            match ts.map(|t| (t, x.db().at(t))) {
+                Some((ts, Ok(at))) => match at.get(KS, &tuple![key]) {
                     Ok(r) => Some((
-                        resolved,
+                        ts,
                         r.map(|r| u64::from_be_bytes(r.value[..8].try_into().unwrap())),
                     )),
                     Err(Error::KeyspaceNotFound(_)) => None,
@@ -848,16 +878,20 @@ impl Sim {
             }
         };
         let Some((resolved, v)) = served else {
-            self.stat("session_reads_to_leader");
+            self.stat("follower_reads_to_leader");
             return;
         };
-        self.stat("session_reads");
-        let ctx = format!("seed {}: client {c} range {range} key {key}", self.seed);
-        let cl = &mut self.clients[c];
-        cl.session = resolved;
         if self.snapshots.len() < 5_000 {
             self.snapshots.push((range, key, resolved, v));
         }
+        if !matches!(mode, Mode::Session) {
+            self.stat("follower_reads_other");
+            return;
+        }
+        self.stat("follower_reads_session");
+        let ctx = format!("seed {}: client {c} range {range} key {key}", self.seed);
+        let cl = &mut self.clients[c];
+        cl.session = resolved;
         // The put whose value it saw: its call and return.
         let Some(v) = v else { return };
         let put = self.history[&(range, key)]
@@ -1562,7 +1596,7 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
             rechecked += 1;
         }
     }
-    sim.stats.insert("session_snapshots_rechecked", rechecked);
+    sim.stats.insert("follower_snapshots_rechecked", rechecked);
     let mut ops = 0;
     for ((r, k), h) in &sim.history {
         let kept: Vec<RegHistOp> = h

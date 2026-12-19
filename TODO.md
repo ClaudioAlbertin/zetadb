@@ -53,10 +53,11 @@ How to use it:
   2026-12-19); it could not isolate the index's cost (T-065).
 - T-066 · 2026-12-19 · Finish read modes (E-0139). Left out of the
   first cut:
-  - the range simulator checks `session` reads from any replica
-    (read-your-writes, monotonic reads, and snapshots every replica
-    agrees on) across faults; `bounded` and `as_of` reads are not
-    simulated yet (R-VER-2);
+  - the range simulator checks reads from any replica in every mode
+    across faults: `session` reads see the client's writes and never go
+    back, and every replica agrees on each snapshot served. Left: the
+    single-range simulator and the linearizability checker still see
+    strong reads only (R-VER-2);
   - the client picks a node in turn, not the nearest (R-CONS-3 says
     nearest); zones would tell it which is near;
   - `bounded` measures staleness by the serving node's clock, so clock
