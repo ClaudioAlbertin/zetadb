@@ -2094,7 +2094,16 @@ async fn reads_in_every_mode() {
             .collect(),
     )
     .await;
-    let leader = wait_for_leader(&nodes).await;
+    // The range's preferred leader, node 1 (R-PART-5): another would hand
+    // it over midway, and the redirects below would name a stale one.
+    let leader = 1;
+    for _ in 0..1500 {
+        if nodes.values().all(|s| s.leader_of(0) == leader) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(nodes.values().all(|s| s.leader_of(0) == leader));
     let seeds: Vec<String> = peers.values().cloned().collect();
     let c = Client::connect_cluster(&seeds).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
