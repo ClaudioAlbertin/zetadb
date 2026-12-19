@@ -17,6 +17,22 @@ How to use it:
 
 ## Now
 
+- T-064 · 2026-12-19 · Build CDC as a state feed (E-0131,
+  research/proposal-cdc.md), in steps:
+  1. the changes index and delete markers, maintained by every write
+     path (writes, transactions, cross-range resolves), with model and
+     simulation checks that each record has exactly one entry, at its
+     commit timestamp;
+  2. `subscribe` in the core: a round from a cursor up to the resolved
+     timestamp, paged at one timestamp, ending in a watermark;
+  3. the wire protocol and the server: streaming, served by followers
+     where possible, on a budget (R-CDC-6), and the client library's
+     merge of ranges by lowest watermark;
+  4. retention of delete markers and `CursorExpired`;
+  5. the R-VER-7 conformance test in the simulator.
+  A bootstrap of a large keyspace reads at one timestamp for longer
+  than the 30 s of history kept, so it depends on T-062.
+
 - T-061 · 2026-12-18 · After Stage 4's commit timestamps, MVCC and CDC,
   build the meta range (M3 of `research/proposal-multi-raft.md`): the
   partition map held in a Raft group of its own, the step before

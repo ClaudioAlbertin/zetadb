@@ -227,9 +227,11 @@ Still to do:
   - Follower reads in the `session`, `bounded` and `as_of` modes
     (R-CONS-3..6).
   - Consistent multi-page scans (R-CONS-2).
-- **Change data capture.**
-  - Subscribe, resume, watermarks and retention.
-  - "Snapshot, then stream" bootstrap (R-CDC-1..6).
+- **Change data capture** (E-0131): a state feed, the current state then
+  incremental changes, read from a changes index every keyspace keeps.
+  - The changes index, maintained by every write.
+  - Subscribe from the beginning, now, a timestamp or a cursor; resume;
+    watermarks; retention of delete markers (R-CDC-1..6).
   - CDC conformance tests (R-VER-7).
 
 ## Stage 5 — Kubernetes and operations

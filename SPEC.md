@@ -490,27 +490,36 @@ keeps the guarantee of R-CONS-1.
 
 ### 3.5 Change data capture [PROPOSED]
 
-- **R-CDC-1** `subscribe(keyspaces[], filter?, from)` streams every committed
-  change to the chosen keyspaces. `filter` can narrow it to a primary-key
-  prefix or range. `from` is `now`, a timestamp, or a cursor.
-- **R-CDC-2** Each event carries: keyspace, primary key, kind (`put`,
-  `keys_changed` or `delete`), the new value and key set, the version, the
-  commit timestamp, and a transaction id. [OPEN] Whether the previous value can
-  be included as well.
-- **R-CDC-3** **Ordering.** Events for one record arrive in commit order. Events
-  from one transaction share a transaction id and a commit timestamp. The
-  stream regularly emits **resolved-timestamp watermarks**: a watermark T
-  guarantees that every event with a commit timestamp ≤ T has already been
-  delivered. A consumer can therefore build a transactionally consistent view
-  of the data as of T.
+CDC lets a consumer hold the same state as the database: the current state
+first, then incremental changes (E-0131, `research/proposal-cdc.md`). It
+delivers each record's latest state, not necessarily every intermediate
+version.
+
+- **R-CDC-1** `subscribe(keyspaces[], filter?, from)` streams the state of the
+  chosen keyspaces. `filter` can narrow it to a primary-key prefix or range.
+  `from` is `beginning` (every live record, then changes), `now`, a
+  timestamp, or a cursor. After a cursor, it delivers every record whose
+  state changed since, at its latest state; a record changed several times
+  between two watermarks may be delivered once.
+- **R-CDC-2** Each event carries: keyspace, primary key, kind (`put` or
+  `delete`), and for a `put` the record's value, key set, counters and
+  version; and the commit timestamp of that state. Events carry no
+  transaction id and no previous value.
+- **R-CDC-3** **Ordering and watermarks.** Events for one record arrive in
+  commit order. The stream regularly emits **resolved-timestamp
+  watermarks**: once a consumer has applied every event before watermark T,
+  its state for the subscribed keyspaces and filter equals the database's
+  at T. A consumer can therefore build a transactionally consistent view as
+  of each watermark.
 - **R-CDC-4** **Resume without gaps.** Every event and watermark carries an
-  opaque cursor. Reconnecting with a cursor continues from exactly that point,
-  so delivery is at least once and has no gaps.
-- **R-CDC-5** **Retention.** Changes are kept for `cdc_retention` (default
-  24 h *(tbd)*), within a disk budget. If a cursor is older than that, the
-  subscription fails with `CursorExpired`. The client then recovers with no
-  gap: it scans a snapshot at timestamp T (R-CONS-2), then subscribes from T.
-  The client library offers this "snapshot, then stream" bootstrap as one call.
+  opaque cursor. Reconnecting with a cursor continues from that point:
+  delivery is at least once, and no change of state is missed.
+- **R-CDC-5** **Retention.** Live records need none. Deletions are kept as
+  markers for `cdc_retention` (default 24 h *(tbd)*), within a disk budget.
+  If a cursor is older than the oldest marker kept, the subscription fails
+  with `CursorExpired`, and the consumer subscribes again from `beginning`.
+  Every keyspace has a change feed, with no setting: it costs each write
+  about as much as one more secondary index.
 - **R-CDC-6** CDC MUST NOT affect foreground latency (R-LAT-1). Subscriptions
   are served from followers where possible and run on a budget.
 - **R-CDC-7** [DECIDED] **Clients keep their cursors** (E-0122). The server
@@ -650,7 +659,7 @@ Requirements, whatever the design:
     majority in memory or the leader alone, the bound on the lag, and how
     the mode is chosen without adding configuration (R-K8S-4) (E-0070).
 - **R-STOR-4** It supports snapshot reads at a timestamp (MVCC), as R-CONS-2,
-  R-CONS-3 and R-CDC-5 require.
+  R-CONS-3 and R-CDC-3 require.
   - [PROPOSED] Every version carries its commit timestamp (R-TXN-10). Storage
     keeps every version newer than `snapshot_retention` (R-CONS-2) behind the
     range's last commit timestamp, plus each key's newest version older than that. A replica
@@ -1168,7 +1177,7 @@ tier.
 | Q-14 | Optimistic interactive transactions | §3.3 | Open, later |
 | Q-15 | Client languages | §3.4 | Open |
 | Q-16 | Co-located indexes | §6.2 | Open, after the W6 benchmarks |
-| Q-17 | Should CDC events include the previous value? | §3.5 | Open |
+| Q-17 | Should CDC events include the previous value? | §3.5 | Proposed: no, the feed delivers latest states (R-CDC-2, E-0131) |
 | Q-19 | Backups and point-in-time recovery: required before anyone runs critical production data on Zeta | — | Open |
 | Q-20 | Multi-tenancy, isolation, quotas and metering for managed offerings | §1.3 | Open, later; must not be ruled out |
 | Q-21 | Idempotent requests, so that a retry after a timeout never applies a write twice | §3.1 | Proposed: sessions with remembered replies, R-API-6 (E-0075) |

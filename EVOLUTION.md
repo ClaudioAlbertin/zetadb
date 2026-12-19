@@ -4315,3 +4315,39 @@ The ranges simulation now runs each node's clock on simulated time, a
 few milliseconds apart, so the entries fire there and replicas are
 checked to agree on every commit timestamp; it fails if the leader
 never proposes them.
+
+## E-0131 · 2026-12-19 · Decision · CDC is a state feed, read from a changes index
+
+The owner defined CDC's purpose as letting a consumer hold the same
+state as the database: the current state, then incremental changes,
+without necessarily every intermediate version. Pushing events into
+Kafka or NATS from the core was raised as a way to simplify, and
+rejected: delivering every event needs durable, replicated tracking of
+what was sent and a buffer for broker outages, which is the change
+log again plus a dependency that can stall writes. Such adapters stay
+outside the core (R-CDC-7).
+
+That definition removes the reason for the change log the Stage 4 plan
+proposed (proposal-hlc-mvcc-cdc.md §6). With the server keeping no
+subscriptions, a log must keep every change for the whole retention
+window, so its size follows the write rate: about 170 GB per replica
+for 24 h at 10,000 writes/s of 200 bytes, and 86 million events a day
+for one counter updated 1,000 times a second. The owner had been asked
+whether every keyspace should pay that or only those that opt in.
+
+Five ways to serve current state then changes were compared
+(research/proposal-cdc.md): a changes index, a scan skipping old
+blocks, a compacted log, hash-tree sync and a learner replica. The
+owner chose the **changes index**: one entry per record, keyed by its
+latest commit timestamp and moved by each write in the same commit, as
+a secondary index is; deletes leave markers. A subscription reads the
+entries after its cursor up to the range's resolved timestamp, reads
+those records at it, and emits it as a watermark, at which the
+consumer's state equals the database's. Bootstrap is a subscription
+from the beginning. It costs a write about one more secondary index and
+stores one entry per record, so every keyspace has one with no setting;
+only delete markers need retention.
+
+Given up: intermediate versions, transaction ids in events, and
+previous values (Q-17, proposed closed as no). R-CDC-1..6 are rewritten
+under their own ids, still [PROPOSED]; R-CDC-7 is unchanged.
