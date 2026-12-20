@@ -1,8 +1,14 @@
 # zetadb website
 
 One static page, `index.html`: HTML, CSS and a little inline JavaScript, with
-the logo SVGs from `assets/logo/` inlined. There is nothing to build, and it
-has no relative asset paths, so it works under a GitHub Pages project subpath.
+the logo SVGs from `assets/logo/` inlined. There is nothing to build. Assets
+are referenced by relative path, so it works under a GitHub Pages project
+subpath. `fonts/` holds the self-hosted Inter, Space Grotesk (needed by the
+logo wordmark) and JetBrains Mono; `og.png` is the social preview, and its
+absolute URL in `index.html` assumes the Pages address
+`https://claudioalbertin.github.io/zetadb/`. Preview locally with
+`python3 -m http.server` inside `site/`, since opening the file directly
+breaks the relative font paths.
 
 ## Hosting
 
