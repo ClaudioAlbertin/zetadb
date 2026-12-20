@@ -957,8 +957,21 @@ impl Sim {
         if !self.removed_any() {
             return;
         }
+        // Only the newest term's leader, and not on the removed slot: a
+        // deposed leader, or the removed node itself, may still believe it
+        // leads with a configuration from before the removal.
+        let term = self
+            .nodes
+            .iter()
+            .filter_map(|n| n.replica.as_ref().filter(|r| r.is_leader()))
+            .map(|r| r.term())
+            .max();
         for n in &self.nodes {
-            let Some(r) = n.replica.as_ref().filter(|r| r.is_leader()) else {
+            let Some(r) = n
+                .replica
+                .as_ref()
+                .filter(|r| r.is_leader() && Some(r.term()) == term && slot_of(n.id) != REMOVED)
+            else {
                 continue;
             };
             let (voters, learners) = r.conf();
