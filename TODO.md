@@ -282,9 +282,9 @@ How to use it:
   (2) zone detection (R-K8S-3): read `topology.kubernetes.io/zone` of
   the pod's node (minimal RBAC) or take an environment override, once
   placement or `zone evacuate` reads it; (3) publish the image from CI;
-  (4) structured logs (R-OBS-2); (5) metrics still missing from R-OBS-1:
-  queue depth per replica thread, background-work budget use, writes
-  paced, CDC lag; (6) a second volume for the log (T-005).
+  (4) done: structured logs (E-0147); (5) done: queue depths,
+  background-work time, writes paced, resolved-timestamp lag (E-0147);
+  (6) a second volume for the log (T-005).
 - T-053 · 2026-12-18 · Light-load commit latency: measured. At 64 in
   flight Zeta's log fsyncs take 2.6-3.1 ms against Postgres's 1.0 ms,
   with the same batching, because each lands past the file's end: on

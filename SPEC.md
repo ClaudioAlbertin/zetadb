@@ -1112,7 +1112,10 @@ The system tolerates, with no data loss:
 
 - **R-OBS-1** Prometheus metrics, including latency **histograms** (not
   averages) per operation, plus queue depths, background-work budget use,
-  replication state, CDC lag per subscription, and load-shedding counts.
+  replication state, CDC lag, and load-shedding counts. The server keeps
+  no subscriptions (R-CDC-1), so it reports CDC lag as how far each
+  range's resolved timestamp trails its clock, which bounds every feed's
+  lag; a consumer's own lag is the age of its last watermark (E-0147).
 - **R-OBS-2** Structured logs. Logging on the hot path is rate-limited and
   never blocks.
 - **R-OBS-3** A built-in endpoint for cluster and partition status. No

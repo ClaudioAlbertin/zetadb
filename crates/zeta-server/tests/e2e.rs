@@ -1840,6 +1840,18 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
         // 0 for a moment if a range's leadership moves meanwhile.
         assert!(m.contains("\nzeta_ready "), "{m}");
         assert!(m.contains("zeta_range_leader{range=\"1\"}"), "{m}");
+        // Queues, background work, pacing and how far each range's
+        // resolved timestamp trails the clock (R-OBS-1).
+        for series in [
+            "zeta_replica_queue_depth{thread=\"0\"} ",
+            "\nzeta_storage_background_seconds_total ",
+            "\nzeta_storage_background_workers 3\n",
+            "\nzeta_paced_writes_total ",
+            "\nzeta_paced_seconds_total ",
+            "zeta_range_resolved_lag_seconds{range=\"1\"} ",
+        ] {
+            assert!(m.contains(series), "{series} missing from {m}");
+        }
         metrics.push(m);
     }
     let total = |series: &str| -> u64 {

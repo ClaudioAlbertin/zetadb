@@ -99,19 +99,24 @@ fn main() {
         cfg.id = id;
         cfg.peers = peers;
     }
+    let log = init_logs();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
-    rt.block_on(async {
-        let server = Server::start(cfg.clone()).await.unwrap_or_else(|e| {
-            eprintln!("failed to start: {e}");
-            std::process::exit(1)
-        });
-        eprintln!(
-            "zeta-server listening on {} (data: {})",
-            server.addr,
-            cfg.data.display()
+    let started = rt.block_on(async {
+        let server = match Server::start(cfg.clone()).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to start");
+                return false;
+            }
+        };
+        tracing::info!(
+            addr = %server.addr,
+            data = %cfg.data.display(),
+            node = cfg.id,
+            "listening"
         );
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("install SIGTERM handler");
@@ -119,9 +124,34 @@ fn main() {
             _ = term.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
         }
-        eprintln!("stopping: handing off leadership");
+        tracing::info!("stopping: handing off leadership");
         server.stop().await;
+        true
     });
+    // Dropping the guard writes out the lines still queued.
+    drop(log);
+    if !started {
+        std::process::exit(1);
+    }
+}
+
+/// Structured logs (R-OBS-2): one JSON object per line on stderr, written
+/// by a background thread. When it falls behind, lines are dropped rather
+/// than block the thread that logs.
+fn init_logs() -> tracing_appender::non_blocking::WorkerGuard {
+    let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .lossy(true)
+        .buffered_lines_limit(10_000)
+        .finish(std::io::stderr());
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_current_span(false)
+        .with_span_list(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(writer)
+        .init();
+    guard
 }
 
 fn usage(msg: &str) -> ! {

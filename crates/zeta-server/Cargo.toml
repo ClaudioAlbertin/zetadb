@@ -16,6 +16,9 @@ bytes.workspace = true
 tokio.workspace = true
 socket2.workspace = true
 tikv-jemallocator.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
 
 [dev-dependencies]
 zeta-client.workspace = true

@@ -38,7 +38,7 @@ pub(crate) fn spawn(listener: TcpListener, ctx: Arc<Ctx>) -> tokio::task::JoinHa
             let stream = match listener.accept().await {
                 Ok((s, _)) => s,
                 Err(e) => {
-                    eprintln!("admin accept failed: {e}");
+                    tracing::warn!(error = %e, "accepting an admin connection failed");
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -225,6 +225,52 @@ fn metrics(ctx: &Ctx) -> String {
         ctx.admission.count.load(Ordering::Relaxed),
         ctx.admission.bytes.load(Ordering::Relaxed),
     );
+    let g = &ctx.gauges;
+    let _ = writeln!(
+        out,
+        "# HELP zeta_replica_queue_depth Inputs waiting in a replica thread's queue when it last drained it.\n\
+         # TYPE zeta_replica_queue_depth gauge"
+    );
+    for (t, d) in g.queue_depth.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "zeta_replica_queue_depth{{thread=\"{t}\"}} {}",
+            d.load(Ordering::Relaxed)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP zeta_storage_background_seconds_total Time the storage workers spent flushing and merging, summed over the {workers} workers.\n\
+         # TYPE zeta_storage_background_seconds_total counter\nzeta_storage_background_seconds_total {}\n\
+         # HELP zeta_storage_background_workers Storage workers: the background budget, in seconds per second.\n\
+         # TYPE zeta_storage_background_workers gauge\nzeta_storage_background_workers {workers}\n\
+         # HELP zeta_paced_writes_total Writes delayed by write pacing (R-LAT-4).\n\
+         # TYPE zeta_paced_writes_total counter\nzeta_paced_writes_total {}\n\
+         # HELP zeta_paced_seconds_total Time writes spent delayed by write pacing.\n\
+         # TYPE zeta_paced_seconds_total counter\nzeta_paced_seconds_total {}",
+        crate::metrics::format_seconds(g.storage_busy_ns.load(Ordering::Relaxed) / 1000),
+        g.paced.load(Ordering::Relaxed),
+        crate::metrics::format_seconds(g.paced_ns.load(Ordering::Relaxed) / 1000),
+        workers = crate::STORAGE_WORKERS,
+    );
+    let wall_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let _ = writeln!(
+        out,
+        "# HELP zeta_range_resolved_lag_seconds How far the range's resolved timestamp trails this node's clock: how stale a change feed or follower read of it can be (R-CDC-3).\n\
+         # TYPE zeta_range_resolved_lag_seconds gauge"
+    );
+    for (r, db) in ctx.dbs.iter().enumerate() {
+        if let Ok(ts) = db.resolved_ts() {
+            let lag_ms = wall_ms.saturating_sub(zeta_core::hlc::millis(ts));
+            let _ = writeln!(
+                out,
+                "zeta_range_resolved_lag_seconds{{range=\"{r}\"}} {}",
+                crate::metrics::format_seconds(lag_ms * 1000)
+            );
+        }
+    }
     let ranges: [RangeGauge; 5] = [
         ("term", "The range's Raft term.", |s| {
             s.term.load(Ordering::Relaxed)

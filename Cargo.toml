@@ -39,6 +39,11 @@ foundationdb = { version = "0.12", default-features = false, features = ["embedd
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
 slog = "2"
 protobuf = "2"
+# Structured logs from the server binary (R-OBS-2): JSON lines written by a
+# background thread that drops lines rather than block.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
+tracing-appender = "0.2"
 
 [profile.release]
 debug = 1

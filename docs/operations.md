@@ -144,6 +144,27 @@ Main metrics:
   `zeta_storage_debt_pressure` rises, writes are being slowed so that
   compaction keeps up. A high value under steady load means the disk is
   too slow for the write rate.
+- `zeta_paced_writes_total` and `zeta_paced_seconds_total`: writes
+  delayed by that slowing, and for how long.
+- `zeta_storage_background_seconds_total` against
+  `zeta_storage_background_workers`: how much of the background budget
+  flushes and merges use. A rate near the worker count means compaction
+  is saturated.
+- `zeta_replica_queue_depth{thread}`: inputs waiting for each replica
+  thread when it last drained its queue. Persistently high values mean
+  the node's cores are the bottleneck.
+- `zeta_range_resolved_lag_seconds{range}`: how far each range's
+  resolved timestamp trails the clock, and so how stale a change feed or
+  a follower read of it can be. Normally about a second; growing values
+  mean the range cannot advance, for example because it has no leader.
+
+### Logs
+
+Each node writes structured logs to stderr: one JSON object per line,
+with `timestamp`, `level`, `message` and fields such as `range`, `node`
+or `error`. Lines that repeat in a loop are limited to one a second, and
+a node that writes faster than its log is read drops lines rather than
+slowing down.
 
 When a node is overloaded it refuses work with `Overloaded` rather than
 queueing it without bound. A rising rate of that error in

@@ -385,6 +385,7 @@ struct Ctx {
     forwarder: forward::Forwarder,
     /// Request metrics for the admin endpoint (R-OBS-1).
     metrics: metrics::Metrics,
+    gauges: Arc<metrics::Gauges>,
     /// Each range's replication state, as its replica thread last
     /// published it (R-OBS-3).
     status: Arc<Vec<metrics::RangeStatus>>,
@@ -436,7 +437,7 @@ impl PeerBook {
             None if peers.len() >= MAX_LEARNED_PEERS => return,
             _ => {}
         }
-        eprintln!("peer {slot} is at {addr}");
+        tracing::info!(slot, addr = %addr, "learned a peer's address");
         peers.insert(
             slot,
             (
@@ -709,9 +710,10 @@ impl Server {
             .voters();
         for &v in &stored {
             if v != id && !cfg.peers.contains_key(&slot_of(v)) {
-                eprintln!(
-                    "voter {v} (slot {}) has no address: this node cannot reach it",
-                    slot_of(v)
+                tracing::warn!(
+                    voter = v,
+                    slot = slot_of(v),
+                    "a voter has no address: this node cannot reach it"
                 );
             }
         }
@@ -757,6 +759,7 @@ impl Server {
                 .map(|_| metrics::RangeStatus::default())
                 .collect(),
         );
+        let gauges = Arc::new(metrics::Gauges::new(threads as usize));
         for (i, ((store, rx), wake_queued)) in store
             .split(threads)
             .into_iter()
@@ -767,6 +770,7 @@ impl Server {
             let driver = Driver {
                 leaders: leaders.clone(),
                 status: status.clone(),
+                gauges: gauges.clone(),
                 quorum_debt: quorum_debt.clone(),
                 wake_queued,
                 admission: admission.clone(),
@@ -825,6 +829,7 @@ impl Server {
             quorum_debt,
             forwarder: forward::Forwarder::default(),
             metrics: metrics::Metrics::default(),
+            gauges,
             status,
             caught_up: AtomicBool::new(false),
             started: Instant::now(),
@@ -851,7 +856,7 @@ impl Server {
             {
                 Ok((admin_addr, l)) => Some((admin::spawn(l, ctx.clone()), admin_addr)),
                 Err(e) => {
-                    eprintln!("no admin endpoint: cannot listen on {a}: {e}");
+                    tracing::error!(addr = %a, error = %e, "no admin endpoint: cannot listen");
                     None
                 }
             },
@@ -869,7 +874,9 @@ impl Server {
                             conns.spawn(handle_conn(stream, ctx.clone()));
                         }
                         Err(e) => {
-                            eprintln!("accept failed: {e}");
+                            if once_per_second(&ACCEPT_FAILED) {
+                                tracing::warn!(error = %e, "accepting a connection failed");
+                            }
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     },
@@ -954,6 +961,7 @@ struct Driver {
     leaders: Arc<Vec<AtomicU64>>,
     /// Each range's replication state, published for the admin endpoint.
     status: Arc<Vec<metrics::RangeStatus>>,
+    gauges: Arc<metrics::Gauges>,
     quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
     /// This thread's number, its slot in `quorum_debt`.
     thread: usize,
@@ -1012,13 +1020,17 @@ const STORAGE_WORKERS: usize = 3;
 
 /// Runs the storage engine's background work (flushes, merges) until
 /// `stop`, off the replica thread so it never delays apply (E-0042).
-fn storage_loop(engine: &Lsm, stop: &AtomicBool) {
+fn storage_loop(engine: &Lsm, stop: &AtomicBool, gauges: &metrics::Gauges) {
     while !stop.load(Ordering::Relaxed) {
+        let began = Instant::now();
         match engine.background_work() {
-            Ok(true) => {}
+            Ok(true) => {
+                let ns = began.elapsed().as_nanos() as u64;
+                gauges.storage_busy_ns.fetch_add(ns, Ordering::Relaxed);
+            }
             Ok(false) => std::thread::sleep(Duration::from_millis(5)),
             Err(e) => {
-                eprintln!("storage background work failed: {e}");
+                tracing::error!(error = %e, "storage background work failed");
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
@@ -1034,10 +1046,12 @@ impl Driver {
             .map(|i| {
                 let engine = self.store.engine().clone();
                 let stop = stop.clone();
+                let gauges = self.gauges.clone();
                 std::thread::Builder::new()
                     .name(format!("zeta-storage-{i}"))
                     .spawn(move || {
-                        let run = std::panic::AssertUnwindSafe(|| storage_loop(&engine, &stop));
+                        let run =
+                            std::panic::AssertUnwindSafe(|| storage_loop(&engine, &stop, &gauges));
                         if std::panic::catch_unwind(run).is_err() {
                             // A failed assertion in the storage engine is
                             // fatal to the node (R-IMPL-3); the message is
@@ -1054,7 +1068,7 @@ impl Driver {
                 Ok(h) => {
                     let _ = h.join();
                 }
-                Err(e) => eprintln!("could not start a storage thread: {e}"),
+                Err(e) => tracing::error!(error = %e, "could not start a storage thread"),
             }
         }
     }
@@ -1082,16 +1096,21 @@ impl Driver {
                     }
                     // Drain whatever else is waiting, so it shares one
                     // proposal and one fsync.
+                    let mut drained = 1;
                     while let Ok(i) = rx.try_recv() {
                         if matches!(i, Input::Kill) {
                             return;
                         }
+                        drained += 1;
                         if let Some(ack) = self.input(i) {
                             shutdown = Some((ack, Instant::now() + Duration::from_secs(3)));
                         }
                     }
+                    self.gauges.queue_depth[self.thread].store(drained, Ordering::Relaxed);
                 }
-                Err(smpsc::RecvTimeoutError::Timeout) => {}
+                Err(smpsc::RecvTimeoutError::Timeout) => {
+                    self.gauges.queue_depth[self.thread].store(0, Ordering::Relaxed);
+                }
                 Err(smpsc::RecvTimeoutError::Disconnected) => return,
             }
             self.flush_batches();
@@ -1171,7 +1190,7 @@ impl Driver {
                 last,
             ) && x.propose_conf_change(c)
             {
-                eprintln!("range {range}: {c:?}");
+                tracing::info!(range, change = ?c, "proposed a membership change");
             }
         }
     }
@@ -1202,7 +1221,7 @@ impl Driver {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => eprintln!("range {range}: cannot compare its catalog: {e}"),
+                Err(e) => tracing::warn!(range, error = %e, "cannot compare a range's catalog"),
             }
         }
     }
@@ -1427,7 +1446,7 @@ impl Driver {
             if let Err(e) = x.handle_ready_with(Some(&mut send), Some(&mut reply)) {
                 // Invariant: a replica whose storage failed must not continue
                 // (it may have lost data it acknowledged to its peers).
-                eprintln!("fatal storage error: {e}");
+                fatal(&e);
                 std::process::abort();
             }
             // The status first, then the leader with Release: a reader
@@ -1485,7 +1504,7 @@ impl Driver {
         *next_maintain = now + *maintain_every;
         if let Err(e) = store.maintain() {
             // Invariant: as above, a failed log or engine is fatal.
-            eprintln!("fatal storage error: {e}");
+            fatal(&e);
             std::process::abort();
         }
     }
@@ -1662,7 +1681,7 @@ async fn identity(cfg: &Config, listener: &TcpListener) -> Result<u64, Error> {
     } else {
         match probe_until_decided(cfg, listener).await {
             Start::Found => {
-                eprintln!("node {}: founding the cluster", cfg.id);
+                tracing::info!(node = cfg.id, "founding the cluster");
                 cfg.id
             }
             _ => {
@@ -1675,9 +1694,10 @@ async fn identity(cfg: &Config, listener: &TcpListener) -> Result<u64, Error> {
                 // A 32-bit incarnation, never 0: ids stay readable, and a
                 // slot's replicas collide with odds of one in two billion.
                 let id = cfg.id | (u64::from(r as u32) | 1) << SLOT_BITS;
-                eprintln!(
-                    "node {}: its data is empty and the cluster exists: joining as replica {id}",
-                    cfg.id
+                tracing::info!(
+                    node = cfg.id,
+                    replica = id,
+                    "data is empty and the cluster exists: joining as a new replica"
                 );
                 id
             }
@@ -1744,10 +1764,11 @@ async fn probe_until_decided(cfg: &Config, listener: &TcpListener) -> Start {
                 Start::Wait => {
                     if said.elapsed() >= Duration::from_secs(10) {
                         let n = replies.iter().flatten().count();
-                        eprintln!(
-                            "node {}: waiting for every peer before founding the cluster: {n} of {} answered",
-                            cfg.id,
-                            replies.len()
+                        tracing::info!(
+                            node = cfg.id,
+                            answered = n,
+                            peers = replies.len(),
+                            "waiting for every peer before founding the cluster"
                         );
                         said = Instant::now();
                     }
@@ -1983,11 +2004,11 @@ fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Sender<PeerMsg>
 /// node's clock, at most once a second: a bad clock sends many.
 fn clock_jump(ahead: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    if LAST.swap(now, Ordering::Relaxed) != now {
-        eprintln!("dropped a peer message: its clock is {ahead} ms ahead of ours");
+    if once_per_second(&LAST) {
+        tracing::warn!(
+            ahead_ms = ahead,
+            "dropped a peer message: its clock is ahead of ours"
+        );
     }
 }
 
@@ -2079,10 +2100,10 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
             if hello.ranges != ctx.cfg.ranges {
                 // A configuration error, which no retry repairs: refuse the
                 // peer rather than let the two place keyspaces differently.
-                eprintln!(
-                    "a peer has {} ranges, but this node has {}: every node of a cluster \
-                     needs the same --ranges",
-                    hello.ranges, ctx.cfg.ranges
+                tracing::error!(
+                    peer_ranges = hello.ranges,
+                    ranges = ctx.cfg.ranges,
+                    "a peer has another range count: every node of a cluster needs the same --ranges"
                 );
                 break;
             }
@@ -2193,6 +2214,8 @@ async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<
         }),
         Some(0) => Ok(()),
         Some(w) => {
+            ctx.gauges.paced.fetch_add(1, Ordering::Relaxed);
+            ctx.gauges.paced_ns.fetch_add(w, Ordering::Relaxed);
             tokio::time::sleep_until((now + Duration::from_nanos(w)).into()).await;
             Ok(())
         }
@@ -3276,6 +3299,24 @@ async fn recover(ctx: &Arc<Ctx>, (anchor, id): (u32, u128), met: u32) {
         next = r.on_recover(range, out, now_ms());
     }
 }
+/// Report a storage failure that stops the node, and give the log writer a
+/// moment to write it before the process aborts.
+fn fatal(e: &dyn std::fmt::Display) {
+    tracing::error!(error = %e, "fatal storage error");
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+static ACCEPT_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// Rate-limit a log line repeated in a loop (R-OBS-2): true at most once a
+/// second per `last`, which holds the second it last said yes.
+fn once_per_second(last: &AtomicU64) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    last.swap(now, Ordering::Relaxed) != now
+}
+
 #[cfg(test)]
 mod tests {
     /// A peer that closes its end, as a restarting one does, is redialed

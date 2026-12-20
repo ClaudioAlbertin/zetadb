@@ -231,13 +231,38 @@ impl Metrics {
 }
 
 /// Microseconds as seconds, exactly, without trailing zeros.
-fn format_seconds(us: u64) -> String {
+pub fn format_seconds(us: u64) -> String {
     let (s, frac) = (us / 1_000_000, us % 1_000_000);
     if frac == 0 {
         return s.to_string();
     }
     let f = format!("{frac:06}");
     format!("{s}.{}", f.trim_end_matches('0'))
+}
+
+/// Node-wide gauges and counters that the replica, storage and network
+/// threads update with relaxed atomic stores (R-OBS-1).
+pub struct Gauges {
+    /// Each replica thread's input queue as it last drained it: how many
+    /// inputs were waiting.
+    pub queue_depth: Vec<AtomicU64>,
+    /// Nanoseconds the storage workers spent on background work (flushes
+    /// and merges), summed over the workers.
+    pub storage_busy_ns: AtomicU64,
+    /// Writes that write pacing delayed (R-LAT-4), and how long in all.
+    pub paced: AtomicU64,
+    pub paced_ns: AtomicU64,
+}
+
+impl Gauges {
+    pub fn new(threads: usize) -> Gauges {
+        Gauges {
+            queue_depth: (0..threads).map(|_| AtomicU64::new(0)).collect(),
+            storage_busy_ns: AtomicU64::new(0),
+            paced: AtomicU64::new(0),
+            paced_ns: AtomicU64::new(0),
+        }
+    }
 }
 
 /// A range's replication state as its replica thread last published it,

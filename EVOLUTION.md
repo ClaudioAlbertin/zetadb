@@ -4750,3 +4750,31 @@ proposals of an earlier term whose index its log no longer reaches or
 holds another term's entry at; those can never commit, so their clients
 may retry. A compacted index is left to the snapshot's install, which
 already reports an unknown outcome for what it covers.
+
+## E-0147 · 2026-12-20 · Decision · Structured logs and the remaining node metrics
+
+**Logs (R-OBS-2).** The server wrote free text to stderr with
+`eprintln!`, which blocks when stderr is a full pipe. It now logs
+through `tracing`: one JSON object per line, with the message and named
+fields (`range`, `node`, `error`, ...), so a log pipeline can filter
+without parsing prose. `tracing-appender` writes from a background
+thread with a bounded queue of 10,000 lines and drops lines when it is
+full, so logging never blocks a replica or network thread. Lines that
+can repeat in a loop (a failing accept, a peer whose clock is ahead) are
+limited to one a second. The level is fixed at info; a setting for it
+would be a configuration knob (R-K8S-4) that nobody has asked for.
+Three crates were added, the standard ones for this; writing a JSON
+encoder and a lossy writer ourselves would have been more code than
+they cost.
+
+**Metrics (R-OBS-1).** Added: each replica thread's queue depth,
+sampled as the number of inputs it found waiting when it last drained
+its queue (the queue is a standard channel with no length, and
+counting on both sides would miss the log writer's wake-ups); the
+storage workers' busy time against their number, which is the
+background budget; writes delayed by pacing and their total delay; and
+each range's resolved-timestamp lag. Load shedding was already counted,
+as `OVERLOADED` in the error counter. The server keeps no change-feed
+subscriptions, so per-subscription lag cannot be reported by it; the
+resolved-timestamp lag bounds every feed's lag, computed when
+`/metrics` is read, at no cost to requests.
