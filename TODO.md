@@ -281,7 +281,9 @@ How to use it:
   and a node drain under load, and measure the blip against R-HA-4;
   (2) zone detection (R-K8S-3): read `topology.kubernetes.io/zone` of
   the pod's node (minimal RBAC) or take an environment override, once
-  placement or `zone evacuate` reads it; (3) publish the image from CI;
+  placement or `zone evacuate` reads it; (3) done: CI publishes the
+  image to ghcr.io on pushes to main and version tags, linux/amd64 only
+  (arm64 needs native runners or cross-compiling, not emulation);
   (4) done: structured logs (E-0147); (5) done: queue depths,
   background-work time, writes paced, resolved-timestamp lag (E-0147);
   (6) a second volume for the log (T-005).

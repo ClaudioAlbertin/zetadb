@@ -20,8 +20,10 @@ ranges: 1
 changes: true
 
 image:
-  repository: zeta
-  # Defaults to the chart's appVersion.
+  # Published by CI (.github/workflows/image.yml).
+  repository: ghcr.io/claudioalbertin/zetadb
+  # Defaults to the chart's appVersion, published once that version is
+  # tagged; `main` is the latest build of the main branch.
   tag: ""
   pullPolicy: IfNotPresent
 

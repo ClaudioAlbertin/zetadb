@@ -11,8 +11,10 @@ yet keep data in it that exists nowhere else.
 ## What a node needs
 
 - **One binary**, `zeta-server`, built with
-  `cargo build --release -p zeta-server`, or the container image built
-  from `deploy/Dockerfile`:
+  `cargo build --release -p zeta-server`, or the container image. CI
+  publishes it as `ghcr.io/claudioalbertin/zetadb`: tag `main` for the
+  latest build of the main branch, and `X.Y.Z` for each release
+  (linux/amd64). To build it yourself:
 
   ```bash
   docker build -f deploy/Dockerfile -t zeta:dev .
@@ -80,8 +82,12 @@ ranges to a peer first, so clients see no errors.
 The Helm chart in `deploy/helm/zeta` runs a cluster as one StatefulSet:
 
 ```bash
-helm install zeta deploy/helm/zeta --set image.repository=<registry>/zeta --set image.tag=<tag>
+helm install zeta deploy/helm/zeta --set image.tag=main
 ```
+
+The chart pulls the published image; `image.tag` defaults to the chart's
+version, which exists once that version is released. Set
+`image.repository` to use an image of your own.
 
 Clients connect to the Service `zeta.<namespace>.svc:7400` (in general
 `<release>-zeta`, or the release's name if it contains "zeta"). For now
