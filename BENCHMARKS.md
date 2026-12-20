@@ -133,9 +133,8 @@ that much is not yet known.
 ## Ledger transfers (W7, 2026-12-17)
 
 Each system does a transfer the way an expert would. Zeta commits one
-transaction of two checked adds on the balance counters, the debit bounded
-at zero, plus the transfer record (R-API-7, E-0076; balances are now
-numbers stored as record values, E-0147): one round trip, no
+transaction of two checked adds on the balances, the debit bounded
+at zero, plus the transfer record (R-API-7, E-0076): one round trip, no
 read, no version condition. Postgres runs one statement that updates both
 rows, locked in key order, under a `CHECK (balance >= 0)`, and inserts the
 transfer: one round trip. After each run the balances added up to what

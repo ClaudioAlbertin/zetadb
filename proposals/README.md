@@ -15,7 +15,7 @@ replaced.
 | Proposal | Subject | Updated |
 |---|---|---|
 | [storage-engine.md](storage-engine.md) | Keep, combine or adopt: what to do with Zeta's storage engine | 2026-12-17 |
-| [architecture.md](architecture.md) | Consensus, an API for transfers and checked counters, latency under load, availability, verification | 2026-12-17 |
+| [architecture.md](architecture.md) | Consensus, an API for transfers and checked arithmetic, latency under load, availability, verification | 2026-12-17 |
 | [multi-raft.md](multi-raft.md) | Many ranges per node: shared log, shared engine, steps M1-M6, questions for the owner | 2026-12-17 |
 | [hlc-mvcc-cdc.md](hlc-mvcc-cdc.md) | Stage 4 plan: HLC commit timestamps, resolved timestamps from the log, MVCC retention in the engine, a change log per range for CDC (superseded by cdc.md) | 2026-12-19 |
 | [cdc.md](cdc.md) | CDC as a state feed: a changes index with one entry per record, bootstrap from the beginning, retention of delete markers only; options compared | 2026-12-19 |

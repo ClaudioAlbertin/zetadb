@@ -94,7 +94,7 @@ per second per idle range, only while idle.
   travels in range snapshots. A cross-range part's events are written at
   its resolve, at `T`, which is above the resolved timestamp (§4).
 - **Event:** keyspace, primary key, kind (`put`, `keys_changed`,
-  `delete`), the new value, keys and counters, the version, the commit
+  `delete`), the new value, keys, the version, the commit
   timestamp and the transaction id (R-CDC-2). Whether the previous value
   is included stays open (R-CDC-2, Q-17); the format leaves room for it.
 - **Subscribe** reads a range's log from a cursor (range, commit

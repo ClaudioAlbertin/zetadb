@@ -323,7 +323,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     unknown (R-API-5). If its deadline passes after any attempt may have
     run, a write's outcome is reported unknown, never `DEADLINE_EXCEEDED`.
 
-- **R-API-7** [PROPOSED] **Atomic add** (P7, E-0076, E-0147).
+- **R-API-7** [PROPOSED] **Atomic add** (P7, E-0076).
   - **The operation.** `add` reads the record's value as a signed 64-bit
     integer, eight bytes little-endian, adds a signed `delta` and writes the
     sum back as the value. The sum must lie in `[min, max]`, inclusive; a

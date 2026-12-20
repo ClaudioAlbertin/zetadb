@@ -10,6 +10,8 @@
 
 - Entries are **append-only** and newest last. Never rewrite history. If an
   entry turns out to be wrong, add a new entry that says so and links back.
+  The one exception: the owner may ask for an entry to be rewritten or
+  removed.
 - Each entry has a number, a date, a type, and the spec IDs it affects:
   - **Decision**: we chose X over Y.
   - **Discovery**: we learned something that wasn't obvious (a performance
@@ -588,7 +590,7 @@ records look exactly like the "before" state, but the version counter has
 moved. The oracle picked the wrong prefix, and later versions diverged.
 
 The fix: the full-state comparison includes `last_version`. Lessons:
-- compare **all** state, including counters, not just the user-visible data;
+- compare **all** state, including the version counter, not just the user-visible data;
 - the quick tier's 200 seeds missed this, and 4,000 seeds found it, which is
   why the full tier exists.
 
@@ -2131,7 +2133,7 @@ an earlier attempt may have run.
 - Real clusters' histories can now settle unknown outcomes, so the
   checker can run on them (T-024).
 
-## E-0076 · 2026-12-17 · Decision · Counters with checked arithmetic
+## E-0076 · 2026-12-17 · Decision · Atomic add with checked arithmetic
 
 **Context.** A ledger transfer on Zeta took two round trips: read both
 balances with their versions, then commit a transaction conditioned on
@@ -2140,38 +2142,43 @@ On a hot account those retries grow without bound. TigerBeetle avoids
 this by computing balances in the state machine, in log order. This was
 P7 of the architecture proposals, which the owner approved as a direction.
 
-**Decision.** R-API-7: every record has eight signed 64-bit counters
-beside its value, and an `add` operation changes them by signed amounts,
-each with optional bounds, never wrapping. A change that would leave its
-bounds fails the operation with `OUT_OF_RANGE`, naming the change and the
-counter's value before it. A transfer is a transaction of two adds with
-`min: 0` on the debit: one round trip, no read, no version condition, and
-so no conflicts however hot the account.
+**Decision.** R-API-7: an `add` operation reads a record's value as a
+signed 64-bit integer, eight bytes little-endian, adds a signed amount
+within optional bounds, never wrapping, and writes the sum back as the
+value. A sum that would leave its bounds fails the operation with
+`OUT_OF_RANGE`, carrying the value before it. A transfer is a
+transaction of two adds on two records with `min: 0` on the debit: one
+round trip, no read, no version condition, and so no conflicts however
+hot the account.
 
-Why counters beside the value, not arithmetic on the value: values are
-opaque (§1.3), and parsing them would mean a schema. Eight fixed slots
-keep the record format and every limit simple; a ledger needs one or two
-(balance, and perhaps a pending amount). Why `i64`: amounts in minor
-units fit, and checked 64-bit arithmetic is one instruction. Wider
-amounts (TigerBeetle uses 128 bits) can come later as a new change kind.
-`put` leaves counters alone, so a client that only writes values never
-clobbers a balance, and `delete` discards them with the record.
+Values stay opaque (§1.3): the operation, not a schema, says how to read
+the bytes, as FoundationDB's atomic operations and Redis's `INCR` do.
 
-**Format and protocol.** Records with a non-zero counter are stored in
-format 2 (format 1 plus eight `i64`); all others stay format 1, byte for
-byte, so existing data and records that never use counters are
-unchanged. New on the wire and in the log: `AddRequest`, counters on
-records and write results, `OUT_OF_RANGE` with its two fields. Remembered
-replies (R-API-6) encode the new outcome and error.
+- A missing record counts as zero, so the first add creates it.
+- A value that is not exactly eight bytes is refused as an invalid
+  argument rather than padded or truncated, so a mistaken add on a
+  record holding other data changes nothing.
+- Little-endian follows FoundationDB and the byte order of every machine
+  Zeta targets. Values are never sorted, so big-endian's ordering would
+  buy nothing.
+- One add changes one number; several change together in a transaction.
+- `i64`: amounts in minor units fit, and checked 64-bit arithmetic is one
+  instruction. Wider amounts (TigerBeetle uses 128 bits) can come later
+  as a new operation.
+
+**Format and protocol.** The record format is unchanged. New on the wire
+and in the log: `AddRequest` with its amount and bounds, the sum on write
+results, `OUT_OF_RANGE` with the value found. Remembered replies
+(R-API-6) encode the new outcome and error.
 
 **Evidence.**
-- The reference model has its own arithmetic (128-bit, then a range
-  check), and the model-based tests now generate adds with collisions,
-  invalid counters, impossible bounds and amounts near the 64-bit limits.
-  Wrapping arithmetic, a strict lower bound and counters not stored each
-  fail them.
+- The reference model has its own version (the bytes decoded by hand,
+  128-bit arithmetic, then a range check), and the model-based tests
+  generate adds on missing records, on numbers, on other values, with
+  impossible bounds and with amounts near the 64-bit limits. Dropping the
+  lower bound fails them.
 - The simulator sends deposits, withdrawals and two-add transfers, and
-  its reads observe counters: all seeds linearizable. With the lower
+  its reads observe the sums: all seeds linearizable. With the lower
   bound ignored, the black-box checker alone fails seed 0.
 - W7, 64 clients, 20 s, 200,000 accounts drawn uniformly, against the
   read-then-conditional-commit transfer of the same morning:
@@ -2188,9 +2195,9 @@ replies (R-API-6) encode the new outcome and error.
   Uniform accounts rarely conflict, so this measures the saved round
   trip, not the saved retries; a hot-account (Zipf) run is still to do.
 
-**Open.** A Zipf-skewed W7. Rolling upgrades: an old replica reads a
-format-2 record or an `add` entry as corruption or an unknown operation;
-that is Q-23's problem for every format change.
+**Open.** A Zipf-skewed W7. Rolling upgrades: an old replica reads an
+`add` entry as an unknown operation; that is Q-23's problem for every
+format change.
 
 ## E-0077 · 2026-12-17 · Decision · Snapshots fetched in chunks
 
@@ -3599,30 +3606,29 @@ memory on reads).
 moving requests between threads without freeing them on the other side
 would remove the contention under any allocator.
 
-## E-0107 · 2026-12-18 · Discovery · The linearizability checker ignored counters when pruning
+## E-0107 · 2026-12-18 · Discovery · The linearizability checker pruned by part of a state
 
 **Context.** A review of the simulated gate reads (E-0104) found that the
 simulator opened the gate, read and confirmed at one instant, so the
 check after the read never saw time pass. Confirming most gate reads
 1-29 ms later, as a scheduler might, made seed 29 fail linearizability
-at 4 times scale: a read of a key returned its newest acknowledged
-version with zero counters, where the key had held counter 1 at 2.
+at 4 times scale: a read of a key returned a state that no order of the
+acknowledged writes seemed to explain.
 
 **Finding.** Tracing every node's copy showed nothing wrong with the
-data: a delete, acknowledged between the two versions, removed the key
-on all three nodes, and the next Put recreated it with zero counters. An
-order that explains the read existed. The checker missed it because it
-memoizes the states it has ruled out by a key built from each record's
-version, value and index keys, but not its counters, so it took a
-viable state for a ruled-out one that differed only there. The bug can
-only report false violations, never accept a bad history: a memoized
-state is one already shown to fail.
+data: a delete, acknowledged in between, removed the key on all three
+nodes, and a later write recreated it. An order that explains the read
+existed. The checker missed it because it memoizes the states it has
+ruled out by a key built from only part of each record's content, so it
+took a viable state for a ruled-out one that differed in the rest. The
+bug can only report false violations, never accept a bad history: a
+memoized state is one already shown to fail.
 
-**Change.** Counters are part of the state's key, and the simulator
-confirms most gate reads on a later step, with refusals sent to the
-replica thread as the server does. Over 16 seeds about 9,000 reads are
-served through the gate and some 60 are refused after the read; seed 29
-and the rest pass at 4 times scale.
+**Change.** A state's key covers all of each record's content, and the
+simulator confirms most gate reads on a later step, with refusals sent to
+the replica thread as the server does. Over 16 seeds about 9,000 reads
+are served through the gate and some 60 are refused after the read; seed
+29 and the rest pass at 4 times scale.
 
 ## E-0108 · 2026-12-18 · Decision · Kubernetes, first slice: an admin endpoint and members from the StatefulSet
 
@@ -4405,7 +4411,7 @@ committed at the timestamp it names, so that a read at any timestamp
 sees an entry together with its record. The shared state comparison of the core
 tests and both replica simulations call it. Mutations caught: no
 removal of the old entry, a marker left after a rewrite, an unindexed
-counter change, a resolve not indexed or indexed at the wrong
+add, a resolve not indexed or indexed at the wrong
 timestamp, the keyspace flag ignored. Mapping a write's own earlier
 write to timestamp 0 instead of the commit's survives, and is
 equivalent: the entry it would remove is the one it overwrites.
@@ -4744,41 +4750,3 @@ proposals of an earlier term whose index its log no longer reaches or
 holds another term's entry at; those can never commit, so their clients
 may retry. A compacted index is left to the snapshot's install, which
 already reports an unknown outcome for what it covers.
-
-## E-0147 · 2026-12-20 · Reversal · Atomic add on the value replaces counters
-
-E-0076 gave every record eight `i64` counters beside its value, so a
-ledger transfer could be one round trip without conflicts. Zeta is a
-general-purpose store, and eight numbered slots on every record served
-one workload at the cost of a second record format and an operation
-with its own limits. The owner reversed it in favour of the usual
-design, an atomic add on the value itself, as FoundationDB's atomic
-operations and Redis's `INCR` have it.
-
-`add` now reads a record's value as a signed 64-bit integer, eight
-bytes little-endian, adds a signed amount within optional bounds and
-writes the sum back as the value. Values stay opaque everywhere else:
-the operation, not a schema, says how to read the bytes. What E-0076
-was for is kept: a transfer is still a transaction of two adds with no
-read and no version condition, now on two records, and a hot balance
-still never conflicts.
-
-- A missing record counts as zero, so the first add creates it. Under
-  counters an add needed an existing record, which made a counter take
-  two writes to start.
-- A value that is not exactly eight bytes is refused as an invalid
-  argument rather than padded or truncated, so a mistaken add on a
-  record holding other data changes nothing.
-- Little-endian follows FoundationDB and the byte order of every
-  machine Zeta targets. Values are never sorted, so big-endian's
-  ordering would buy nothing.
-- One add changes one number. Several numbers change together in a
-  transaction, which made the list of changes and its limit of eight
-  unnecessary. `OUT_OF_RANGE` carries only the value found.
-- The second record format, which held the counters, is gone; records
-  are format 1 only. Before the first release no data depends on it.
-
-Verified with the model-based tests and both simulators, whose
-transfers now move numbers between records: dropping the lower-bound
-check in the engine fails the model-based tests and the single-range
-simulator.

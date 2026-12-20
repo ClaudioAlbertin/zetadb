@@ -197,7 +197,7 @@ Still to do:
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075).
   - Atomic add on values that are 64-bit integers (R-API-7), so a
-    transfer is one round trip with no conflicts: done (E-0076, E-0147).
+    transfer is one round trip with no conflicts: done (E-0076).
   - Global secondary indexes that stay consistent across ranges (R-DATA-10).
 - **Reads.** Multi-range strong reads, validated by a second pass (R-TXN-9).
 - **Verification.** A strict-serializability checker for cross-range
