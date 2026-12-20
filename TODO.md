@@ -328,8 +328,7 @@ How to use it:
   for good, which needs an explicit command: a missing node looks the
   same as a removed one); evacuating a zone (R-HA-5), which moves
   replicas between live nodes and may want joint consensus; an
-  identity marker in the log directory too (see T-005), so a data
-  directory paired with another node's log is refused.
+  identity marker in the log directory too: done (E-0148).
 
 - T-003 · 2026-12-17 · Scans at 5 M keys: 2.3-3.9 k ops/s against
   RocksDB's 5.2 k, point reads close. Profile; likely the block cache
@@ -341,9 +340,8 @@ How to use it:
 - T-005 · 2026-12-17 · Log fsyncs slowed by the engine's writes on the
   same disk (E-0091). Priority from user space did not help on the
   benchmark host (E-0094); the log may now have its own volume
-  (`--log-dir`). Left: an identity marker in the data and log directories,
-  so a log from another node is refused too (on-disk format, needs
-  approval); measure W2 with the log on a second volume, on
+  (`--log-dir`). The two directories carry one store id, so another
+  node's log is refused (E-0148). Left: measure W2 with the log on a second volume, on
   hardware that has one; put the second volume claim in the Helm chart
   (R-K8S-1) when there is one; consider a longer checkpoint interval
   than 64 MiB of log, which would cut how often the engine flushes.

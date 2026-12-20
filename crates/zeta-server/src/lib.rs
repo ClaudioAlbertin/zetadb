@@ -607,6 +607,7 @@ impl Server {
             )));
         }
         check_log_dir(&cfg)?;
+        pair_log_dir(&cfg)?;
         check_ranges(&cfg)?;
         let vfs: Arc<dyn zeta_core::vfs::Vfs> =
             Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
@@ -1564,6 +1565,54 @@ fn check_log_dir(cfg: &Config) -> Result<(), Error> {
         }
         _ => Ok(()),
     }
+}
+
+/// With the log apart, mark both directories with one random store id
+/// when they are new, and refuse two that carry different ones: each
+/// holds a valid store, but of different nodes or clusters, and the state
+/// would be replayed against another node's log.
+fn pair_log_dir(cfg: &Config) -> Result<(), Error> {
+    let Some(log_dir) = &cfg.log_dir else {
+        return Ok(());
+    };
+    let read = |dir: &std::path::Path| -> Result<Option<String>, Error> {
+        match std::fs::read_to_string(dir.join("STORE")) {
+            Ok(s) => Ok(Some(s.trim().to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(unavailable(e)),
+        }
+    };
+    let (data, log) = (read(&cfg.data)?, read(log_dir)?);
+    let id = match (&data, &log) {
+        (Some(d), Some(l)) if d == l => return Ok(()),
+        (Some(d), Some(l)) => {
+            return Err(Error::InvalidArgument(format!(
+                "the data directory {} belongs to store {d} and the log directory {} to store {l}: \
+                 they are not one node's",
+                cfg.data.display(),
+                log_dir.display()
+            )));
+        }
+        // One side marked: the other is new (check_log_dir refused state
+        // without a log and a log without state).
+        (Some(id), None) | (None, Some(id)) => id.clone(),
+        (None, None) => {
+            use std::hash::BuildHasher;
+            let r = std::collections::hash_map::RandomState::new().hash_one(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos()),
+            );
+            format!("{r:016x}")
+        }
+    };
+    if data.is_none() {
+        write_file(&cfg.data, "STORE", &format!("{id}\n"))?;
+    }
+    if log.is_none() {
+        write_file(log_dir, "STORE", &format!("{id}\n"))?;
+    }
+    Ok(())
 }
 
 /// Refuse to start on data written with another number of ranges: the

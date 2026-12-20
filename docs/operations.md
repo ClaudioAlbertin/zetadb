@@ -69,7 +69,7 @@ Other flags:
 
 | Flag | Meaning |
 |---|---|
-| `--log-dir DIR` | Keep the replication log on a separate volume, so the storage engine's background writes do not slow the log's fsyncs. The log directory and the data directory belong together; move or delete them together. |
+| `--log-dir DIR` | Keep the replication log on a separate volume, so the storage engine's background writes do not slow the log's fsyncs. The log directory and the data directory belong together; move or delete them together. Both carry the same random store id, and a node refuses a pair that does not match. |
 | `--admin ADDR` or `--admin off` | Where the admin endpoint listens, instead of the client port plus 1000. The chart's probes need it, so keep it on under Kubernetes. |
 | `--cache-mb N` | Block cache size. |
 

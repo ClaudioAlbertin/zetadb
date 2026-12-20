@@ -347,8 +347,10 @@ gives the details.
    The log's segments live in the data directory, or in `--log-dir` if
    given: a volume of its own, so that flushes and compactions do not
    slow the log's fsyncs (E-0094). The two directories belong together: a
-   node refuses to start with log segments left in its data directory, or
-   with state in one directory and no log in the other.
+   node refuses to start with log segments left in its data directory,
+   with state in one directory and no log in the other, or with two
+   directories whose `STORE` files, a random id written into both when
+   they are created, differ.
 6. A proposal is keyed by (log index, term). If another term's entry ends up
    at that index, the proposal was lost and the client gets `NOT_LEADER`,
    which means "not executed": safe to retry. Each tick also fails the

@@ -4778,3 +4778,17 @@ as `OVERLOADED` in the error counter. The server keeps no change-feed
 subscriptions, so per-subscription lag cannot be reported by it; the
 resolved-timestamp lag bounds every feed's lag, computed when
 `/metrics` is read, at no cost to requests.
+
+## E-0148 · 2026-12-20 · Decision · A store id pairs the data and log directories
+
+With the log on its own volume (`--log-dir`), a node already refused a
+log left in its data directory and state without a log, or a log
+without state. It could not tell another node's log from its own: both
+directories would hold valid stores. The replica id in `NODE` does not
+help, since every single-node cluster is replica 1. Both directories now
+carry a `STORE` file holding one random 64-bit id, written when they are
+first used together, and a node refuses a pair whose ids differ. When
+only one side is marked, the other is new (the earlier checks refused
+every other case) and receives the same id. A pre-release change to
+what the directories hold: data written before it gets its marks on the
+next start, which cannot catch a pairing that was already wrong.

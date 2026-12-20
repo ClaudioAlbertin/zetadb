@@ -221,7 +221,22 @@ async fn a_log_directory_that_does_not_match_is_refused() {
     let m = refused(Server::start(lost_data).await);
     assert!(m.contains("no state"), "{m}");
     // Both together still start.
-    Server::start(cfg).await.unwrap().kill();
+    Server::start(cfg.clone()).await.unwrap().kill();
+    // Another node's log, though each directory holds a valid store.
+    let other = Config {
+        log_dir: Some(temp_path()),
+        ..single_node_config()
+    };
+    let server = Server::start(other.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    server.kill();
+    let swapped = Config {
+        log_dir: other.log_dir.clone(),
+        ..cfg.clone()
+    };
+    let m = refused(Server::start(swapped).await);
+    assert!(m.contains("not one node's"), "{m}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
