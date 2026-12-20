@@ -31,7 +31,7 @@ example program has them all:
 
 ```rust
 use std::ops::Bound;
-use zeta_client::{Client, Event, ReadMode, SubscribeFrom};
+use zeta_client::{Client, Event, ReadMode, SubscribeFrom, decode_number, encode_number};
 use zeta_core::{Condition, Error, IndexDef, IndexKey, ScanRequest,
                 Target, Txn, TxnCondition, TxnOutcome, WriteOp, tuple};
 ```

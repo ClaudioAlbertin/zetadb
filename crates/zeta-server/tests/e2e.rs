@@ -777,6 +777,23 @@ async fn transfers_with_atomic_add() {
         .await
         .unwrap();
     assert_eq!(balance, 100, "a missing record counts as zero");
+    let a = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();
+    assert!(a.keys.is_empty(), "created with no keys");
+    assert_eq!(
+        c.add("accounts", tuple![1u64], -101, Some(0), None).await,
+        Err(Error::OutOfRange { value: 100 })
+    );
+    assert_eq!(
+        c.add("accounts", tuple![1u64], i64::MAX, None, None).await,
+        Err(Error::OutOfRange { value: 100 }),
+        "never wraps"
+    );
+    assert!(matches!(
+        c.add("accounts", tuple![1u64], 1, Some(5), Some(4)).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    let again = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();
+    assert_eq!(again, a, "refused adds change nothing");
     let transfer = |amount: i64| Txn {
         conditions: vec![],
         ops: vec![

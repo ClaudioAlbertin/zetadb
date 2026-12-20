@@ -635,8 +635,13 @@ checked arithmetic and applies the bounds; on any failure nothing is
 written. Otherwise the record is written back with the sum as its value,
 a new version and the same keys. The reference model has its own
 version, which decodes the bytes by hand and adds in 128-bit integers, so
-a shared bug cannot hide. A transfer is a transaction of two adds on two
-records, which aborts as a whole if the debit would overdraw.
+a shared bug cannot hide. `add` runs in the same apply step as every
+other write, so it is atomic with the change feed, which notes an add
+that creates a record as a new record, and with cross-range transactions.
+On the wire, `AddRequest` carries `delta`, `min` and `max`; the sum comes
+back in `WriteResult.value`, and the value found in `Error.value` for
+`OUT_OF_RANGE`. A transfer is a transaction of two adds on two records,
+which aborts as a whole if the debit would overdraw.
 
 ### 3.4 Read path
 

@@ -47,8 +47,9 @@ const TICK_MS: u64 = 10;
 const CLIENTS: usize = 4;
 const KS: &str = "k";
 const UNIQ: &str = "u";
-/// Every put's value ends with `TAG` then a number unique to its request,
-/// so reads tell requests apart.
+/// Every put's value, unless it is an eight-byte number for adds, ends
+/// with `TAG` then a number unique to its request, so reads tell requests
+/// apart.
 const TAG: u64 = 0x7a65_7461_7461_6721;
 const TAG_LEN: usize = 16;
 
@@ -1355,10 +1356,17 @@ impl Sim {
             1 => Some(Condition::VersionIs(rng.range(1, 40))),
             _ => None,
         };
-        // Room for the attempt tag, added when the request is sent.
-        let vlen = rng.below(40);
-        let mut value = rng.bytes(vlen);
-        value.extend_from_slice(&[0; TAG_LEN]);
+        // Room for the attempt tag, added when the request is sent; or,
+        // now and then, a number that adds can work on (R-API-7), which
+        // goes untagged.
+        let value = if rng.chance(1, 6) {
+            encode_number(rng.range(0, 21) as i64 - 10).to_vec()
+        } else {
+            let vlen = rng.below(40);
+            let mut value = rng.bytes(vlen);
+            value.extend_from_slice(&[0; TAG_LEN]);
+            value
+        };
         Req::Write(if rng.chance(1, 5) {
             // Deposits and withdrawals, some bounded.
             let delta = rng.range(0, 11) as i64 - 5;
@@ -1451,7 +1459,9 @@ impl Sim {
                         Req::Read(_) => Vec::new(),
                     };
                     for op in ops {
-                        if let WriteOp::Put { value, .. } = op {
+                        if let WriteOp::Put { value, .. } = op
+                            && value.len() != 8
+                        {
                             value.truncate(value.len().saturating_sub(TAG_LEN));
                             value.extend_from_slice(&TAG.to_be_bytes());
                             value.extend_from_slice(&self.next_tag.to_be_bytes());
