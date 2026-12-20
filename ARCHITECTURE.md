@@ -7,7 +7,7 @@
 > already constrains today's code. Update it in the same change as the code it
 > describes.
 
-**Current state (2026-12-19): stages 3 and 4 in progress.** A cluster of 1
+**Current state (2026-12-20): stages 3, 4 and 5 in progress.** A cluster of 1
 or 3 nodes runs a fixed set of ranges, each its own Raft group over a
 shared log and engine, with transactions within and across ranges, HLC
 commit timestamps, MVCC reads as of a timestamp, read modes served by
@@ -15,7 +15,9 @@ any replica fresh enough (strong, session, bounded, as of), and change
 feed subscriptions over several keyspaces, served by any replica, whose
 deletions are kept for a day. Range 0 is the meta range: it holds every
 keyspace's definition and places new keyspaces in the range with the
-fewest. Range splits do not exist yet (see ROADMAP).
+fewest. Nodes learn their zone, and can be removed for good, admitted
+again, or removed by zone, with the `zeta` command (R-REPL-4b, R-HA-5).
+Range splits do not exist yet (see ROADMAP).
 
 ## 1. Overview
 
@@ -92,7 +94,7 @@ What each box does:
 
 ## 2. Crates
 
-Zeta is a Cargo workspace of six crates. The split follows one rule:
+Zeta is a Cargo workspace of seven crates. The split follows one rule:
 code that must be deterministic is kept apart from the code that talks to
 the network and the disk.
 
@@ -107,6 +109,7 @@ flowchart BT
     SERVER["zeta-server"]
     CLIENT["zeta-client"]
     BENCH["zeta-bench"]
+    CLI["zeta-cli"]
   end
   PROTO --> CORE
   REPLICA --> PROTO
@@ -115,6 +118,7 @@ flowchart BT
   CLIENT --> PROTO
   CLIENT --> CORE
   BENCH --> CLIENT
+  CLI --> CLIENT
 ```
 
 | Crate | Responsibility | Depends on |
@@ -122,7 +126,7 @@ flowchart BT
 | `zeta-core` | Tuple encoding, data model, engine (`Db`), the log-structured storage engine (`lsm/`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. **No async runtime, no direct I/O** except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
-| `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the metrics it renders (`metrics.rs`: per-thread shards of atomic request counters, plus node gauges for replica queues, storage background time and write pacing). Structured logs as JSON lines on stderr, through `tracing` and a lossy background writer (R-OBS-2). The node's zone (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or its Kubernetes node's zone label read from the API server at startup. The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator, tracing |
+| `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the metrics it renders (`metrics.rs`: per-thread shards of atomic request counters, plus node gauges for replica queues, storage background time and write pacing). Structured logs as JSON lines on stderr, through `tracing` and a lossy background writer (R-OBS-2). The node's zone (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or its Kubernetes node's zone label read from the API server at startup. The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json |
 | `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1). | zeta-core, zeta-proto, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone (R-REPL-4b, R-HA-5), through any node. In the server image. | zeta-client, tokio |
 | `zeta-bench` | Closed-loop load generator for W1–W7 (and W7z) against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |

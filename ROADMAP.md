@@ -255,7 +255,7 @@ Still to do:
   detection (R-K8S-1..5). Begun (E-0108): an image, a chart with one
   StatefulSet whose members derive their peers from their names
   (R-K8S-6), probes on the admin endpoint, a PodDisruptionBudget and
-  zone spreading. Membership changes (E-0113, E-0114): a pod that lost
+  zone spreading; CI publishes the image to ghcr.io. Membership changes (E-0113, E-0114): a pod that lost
   its volume rejoins as a new replica, and the cluster grows when the
   size is raised. Zone detection (E-0149) and removing nodes for good
   (E-0150). Next: a run on a real multi-zone cluster (T-050).
@@ -263,12 +263,15 @@ Still to do:
   - Rebalancing, and leader balancing by zone and load (leaders already
     spread over nodes by a fixed preference, E-0089).
   - `zeta zone evacuate` (R-HA-5): done while every node holds every
-    range (E-0150); with placed replicas (T-056) it must also rebuild
-    the zone's replicas elsewhere.
+    range (E-0150), with both `--surviving` and `--to` removing the
+    zone's nodes; with placed replicas (T-056) it must also rebuild the
+    zone's replicas elsewhere.
   - Graceful drains.
 - **Interfaces.** Metrics, the status endpoint and the gRPC gateway (R-OBS-*,
   R-WIRE-3, R-WIRE-5). Begun (E-0108): the admin endpoint serves
-  health, readiness, Prometheus metrics and a status page.
+  health, readiness, Prometheus metrics (including the node's zone) and
+  a status page; logs are JSON lines on stderr (R-OBS-2, E-0147). The
+  gRPC gateway does not exist yet (T-069).
 - **Benchmarks.** The real R-PERF-1 comparison on a 3-zone cluster: against
   Postgres with a synchronous standby.
 
