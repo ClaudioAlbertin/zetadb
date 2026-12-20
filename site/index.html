@@ -343,7 +343,7 @@ footer .mark{height:32px}
       <div class="cap">Request latency over time. Databases that do housekeeping alongside requests see periodic spikes. Zeta gives that work a fixed budget.</div>
       <canvas class="tr" id="tlc" aria-label="Illustrative latency traces"></canvas>
       <div class="lg"><span><i style="background:#9AA0AE"></i>housekeeping competes with requests</span><span><i style="background:#4C6FFF"></i>Zeta: housekeeping on a budget</span></div>
-      <div class="cap" style="font-size:12.5px;color:var(--dim);margin-top:0">An illustration of the design goal, not a measurement.</div>
+      <div class="cap" style="font-size:12.5px;color:var(--dim);margin-top:0">Illustrative, not measured data.</div>
     </div>
     <div class="lab" id="gc">
       <h3>Sharing the commit</h3>
@@ -366,24 +366,25 @@ footer .mark{height:32px}
 <section id="trust"><div class="wrap">
   <div class="eyebrow">Reliability</div>
   <h2>Tested by breaking it on purpose.</h2>
-  <p class="sub">Correctness is proven by testing, not by reading code. Whole clusters run inside one deterministic simulator, with disks, network and clocks under its control and failures injected at random. Any failure it finds replays exactly from a single seed.</p>
+  <p class="sub">Correctness is proven by testing, not by reading code. Whole clusters run inside one deterministic simulator, with disks, network and clocks under its control and failures injected at random. Any failure it finds replays exactly from a single seed. Reads are put through the same trials as writes.</p>
   <div class="split">
     <div class="toy">
-      <div class="hint">Try it: send a write, then click nodes to crash them and send another.</div>
+      <div class="hint">Try it: send a write or a read, then click nodes to crash them and try again.</div>
       <svg viewBox="0 0 560 230" role="group" aria-label="Three nodes in three zones">
         <g stroke="#3a4152" stroke-width="2" stroke-dasharray="2 4"><line x1="140" y1="95" x2="420" y2="95"/><line x1="140" y1="95" x2="280" y2="170"/><line x1="420" y1="95" x2="280" y2="170"/></g>
         <g id="nodes" font-family="JetBrains Mono, monospace" font-size="13" text-anchor="middle"></g>
       </svg>
       <div class="st" id="st" aria-live="polite"></div>
-      <div class="act" style="margin-top:12px"><button id="wr" type="button" style="margin:0">send a write</button><button id="reset" type="button" style="margin:0">reset</button></div>
+      <div class="act" style="margin-top:12px"><button id="wr" type="button" style="margin:0">send a write</button><button id="rd" type="button" style="margin:0">send a read</button><button id="reset" type="button" style="margin:0">reset</button></div>
     </div>
     <div>
       <ul class="list" style="margin-top:0">
-        <li><b>Crashes in the middle of a write.</b> After a restart, every confirmed write is still there.</li>
-        <li><b>Network trouble.</b> Lost, duplicated, delayed and reordered messages, and machines that can't reach each other.</li>
-        <li><b>A checker that watches.</b> Every client's history is checked for stale or impossible results.</li>
-        <li><b>A simple twin.</b> A tiny reference version of the database runs the same random operations, and the answers must match.</li>
-        <li><b>Corruption is never served.</b> Damaged data is detected and repaired from another copy.</li>
+        <li><b>Crashes at any moment.</b> After a restart, every confirmed write is still there and reads return a consistent state.</li>
+        <li><b>Network trouble.</b> Lost, duplicated, delayed and reordered messages, and machines that can't reach each other. Reads and writes must both stay correct.</li>
+        <li><b>A checker that watches every read.</b> Each client's history is checked for stale, torn or impossible results, including reads served by follower replicas and snapshots that span ranges.</li>
+        <li><b>A simple twin.</b> A tiny reference version of the database runs the same random reads and writes, and the answers must match.</li>
+        <li><b>Clock trouble.</b> Large clock skew and jumps are injected, because correctness never depends on clocks.</li>
+        <li><b>Corruption is never served.</b> Damaged data is detected on the read path and repaired from another copy.</li>
       </ul>
     </div>
   </div>
@@ -404,7 +405,7 @@ footer .mark{height:32px}
 <section id="engineers"><div class="wrap">
   <div class="eyebrow">Under the hood</div>
   <h2>The engineering.</h2>
-  <p class="sub">The parts engineers usually ask about, grouped. Each one corresponds to a requirement in the spec and a test that checks it.</p>
+  <p class="sub">How Zeta replicates, stores, schedules and verifies data.</p>
   <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
   <div class="eng">
     <h4>Replication and consensus</h4>
@@ -457,10 +458,10 @@ footer .mark{height:32px}
   function draw(){
     var up=dead.filter(function(d){return !d}).length,m;
     els.forEach(function(e,i){e.classList.toggle('dead',dead[i]);e.setAttribute('aria-label','node '+(i+1)+(dead[i]?', crashed':', running'))});
-    if(up===3)m='<b class="ok">All three running.</b> A write is confirmed once two of the three have it safely stored.';
+    if(up===3)m='<b class="ok">All three running.</b> A write is confirmed once two of the three have it safely stored, and a read is answered by the leader, always current.';
     else if(up===2)m='<b class="ok">Two of three running.</b> Still a majority, so reads and writes continue. Every confirmed write is already on both survivors.';
-    else if(up===1)m='<b class="ok">One of three running.</b> Writes pause until a second node returns, and everything confirmed so far is safe. Zeta waits rather than risk a wrong answer.';
-    else m='<b class="no">All stopped.</b> On restart, each node recovers every confirmed write.';
+    else if(up===1)m='<b class="ok">One of three running.</b> Reads and writes pause until a second node returns, and everything confirmed so far is safe. A node that cannot prove it is current does not answer.';
+    else m='<b class="no">All stopped.</b> On restart, each node recovers every confirmed write, and reads see them.';
     st.innerHTML=m;
   }
   document.getElementById('reset').onclick=function(){dead=[false,false,false];draw()};
@@ -521,6 +522,20 @@ footer .mark{height:32px}
         out.innerHTML='<b class="ok">Confirmed.</b> A majority (2 of 3) is enough, and '+(others.length+1)+' have it stored, so the client gets its answer. A crash from here on cannot lose it.';
         var d2=mk('#6fd3a0');tween(d2,pos[ld],[280,10],450,fin)}})})});
     out.innerHTML='Write sent to the leader (node '+(alive[0]+1)+'), which copies it to the others…'};
+
+  var rb=$('#rd');
+  rb.onclick=function(){if(busy)return;var els=svg.querySelectorAll('.nd'),alive=[];els.forEach(function(e,i){if(!e.classList.contains('dead'))alive.push(i)});
+    var out=document.getElementById('st');
+    if(!alive.length){out.innerHTML='<b class="no">All stopped.</b> Nothing can answer. Reset to try again.';return}
+    busy=true;wb.disabled=true;rb.disabled=true;var ld=alive[0];
+    function mk(c){var d=document.createElementNS(NS,'circle');d.setAttribute('r','6');d.setAttribute('fill',c);svg.appendChild(d);return d}
+    function tw(d,a,b,ms,done){var s=performance.now();(function f(n){var k=Math.min(1,(n-s)/ms);d.setAttribute('cx',a[0]+(b[0]-a[0])*k);d.setAttribute('cy',a[1]+(b[1]-a[1])*k);if(k<1)requestAnimationFrame(f);else done&&done()})(s)}
+    function fin(){setTimeout(function(){svg.querySelectorAll('circle').forEach(function(c){c.remove()});busy=false;wb.disabled=false;rb.disabled=false},900)}
+    var d=mk('#F3F1EC');out.innerHTML='Read sent to the leader (node '+(ld+1)+')…';
+    tw(d,[280,10],pos[ld],450,function(){
+      if(alive.length<2){out.innerHTML='<b class="no">Waiting.</b> Node '+(ld+1)+' cannot confirm it is still current without a majority, so it does not answer. A stale answer would be worse than a short wait.';fin();return}
+      out.innerHTML='<b class="ok">Answered.</b> The leader (node '+(ld+1)+') answers from its lease, with no extra round trip. The result includes every confirmed write.';
+      var d2=mk('#6fd3a0');tw(d2,pos[ld],[280,10],450,fin)})};
   /* reveal on scroll */
   var rv=document.querySelectorAll('.card,.big div,.pf,.lab,.eng div,.mini div');
   if('IntersectionObserver' in window&&!matchMedia('(prefers-reduced-motion:reduce)').matches){
