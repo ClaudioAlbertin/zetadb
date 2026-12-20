@@ -4792,3 +4792,18 @@ only one side is marked, the other is new (the earlier checks refused
 every other case) and receives the same id. A pre-release change to
 what the directories hold: data written before it gets its marks on the
 next start, which cannot catch a pairing that was already wrong.
+
+## E-0149 · 2026-12-20 · Decision · How a node learns its zone
+
+R-K8S-3 asks for the zone label of the pod's Kubernetes node, with an
+environment override. The downward API exposes a pod's own labels but
+not its node's, so the node reads its Node object from the API server
+once at startup: the chart passes the node's name (`spec.nodeName`) as
+`NODE_NAME` and gives the pods a service account bound to a ClusterRole
+that allows `get` on nodes and nothing else. `ZETA_ZONE` overrides it
+and serves other platforms. The request needs HTTPS against the
+cluster's own CA, so the server binary gained `ureq` with rustls; an
+init container with `curl` would have needed a second image and a
+shell script that parses JSON. A zone that cannot be found is logged
+and the node runs without one: no behaviour depends on it yet, and a
+missing permission should not stop a database from starting.

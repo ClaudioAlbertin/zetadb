@@ -73,6 +73,10 @@ Other flags:
 | `--admin ADDR` or `--admin off` | Where the admin endpoint listens, instead of the client port plus 1000. The chart's probes need it, so keep it on under Kubernetes. |
 | `--cache-mb N` | Block cache size. |
 
+A node learns its zone from the environment variable `ZETA_ZONE`, or
+under Kubernetes from its node's `topology.kubernetes.io/zone` label. It
+shows the zone on `/status` and as `zeta_node_zone` in its metrics.
+
 Run the process under a supervisor that restarts it (systemd, for
 example). It stops gracefully on SIGTERM: it hands leadership of its
 ranges to a peer first, so clients see no errors.
@@ -105,6 +109,8 @@ The chart sets up:
 - a **PodDisruptionBudget** of one, so drains and upgrades take down
   one node at a time and every range keeps a majority;
 - **topology spread** of at most one pod per zone and per node;
+- a **ServiceAccount** allowed to read nodes and nothing else, so each
+  pod can read its node's zone label;
 - **probes** on the admin endpoint (below).
 
 Values:

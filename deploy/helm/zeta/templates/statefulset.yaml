@@ -45,6 +45,8 @@ spec:
       # A node hands its leaderships to the others before it stops
       # (R-HA-4), which takes a few election timeouts at most.
       terminationGracePeriodSeconds: 30
+      # Reads the zone label of the node the pod runs on (R-K8S-3).
+      serviceAccountName: {{ $name }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -72,6 +74,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
           args:
             - --listen
             - 0.0.0.0:7400

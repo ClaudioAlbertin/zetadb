@@ -19,6 +19,8 @@ tikv-jemallocator.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
+ureq.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 zeta-client.workspace = true

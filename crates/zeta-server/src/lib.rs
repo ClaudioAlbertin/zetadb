@@ -33,6 +33,7 @@ mod forward;
 mod logwriter;
 mod metrics;
 pub mod vfs;
+pub mod zone;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -193,6 +194,8 @@ pub struct Config {
     /// Whether a keyspace created without saying keeps a change feed
     /// (R-CDC-5). The cluster's setting: give every node the same.
     pub changes: bool,
+    /// The zone this node runs in (R-K8S-3), if known: see [`zone`].
+    pub zone: Option<String>,
 }
 
 impl Default for Config {
@@ -215,6 +218,7 @@ impl Default for Config {
             replica_threads: 0,
             admin: None,
             changes: true,
+            zone: None,
         }
     }
 }

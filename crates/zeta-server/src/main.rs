@@ -100,6 +100,13 @@ fn main() {
         cfg.peers = peers;
     }
     let log = init_logs();
+    cfg.zone = match zeta_server::zone::detect() {
+        Ok(z) => z,
+        Err(e) => {
+            tracing::warn!(error = %e, "running without a zone");
+            None
+        }
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

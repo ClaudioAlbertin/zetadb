@@ -203,6 +203,14 @@ fn metrics(ctx: &Ctx) -> String {
         "# HELP zeta_node_id This node's id.\n# TYPE zeta_node_id gauge\nzeta_node_id {}",
         ctx.cfg.id
     );
+    if let Some(zone) = &ctx.cfg.zone {
+        let _ = writeln!(
+            out,
+            "# HELP zeta_node_zone The zone this node runs in (R-K8S-3).\n\
+             # TYPE zeta_node_zone gauge\nzeta_node_zone{{zone=\"{}\"}} 1",
+            zone.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+    }
     let _ = writeln!(
         out,
         "# HELP zeta_ready Whether the node is ready to serve (R-K8S-5).\n\
@@ -358,10 +366,11 @@ fn status(ctx: &Ctx) -> String {
     let up = ctx.started.elapsed().as_secs();
     let _ = writeln!(
         out,
-        "zeta {} · node {} · replica {} · up {}h {}m {}s",
+        "zeta {} · node {} · replica {} · zone {} · up {}h {}m {}s",
         env!("CARGO_PKG_VERSION"),
         ctx.cfg.id,
         ctx.id,
+        ctx.cfg.zone.as_deref().unwrap_or("unknown"),
         up / 3600,
         up / 60 % 60,
         up % 60

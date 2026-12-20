@@ -279,9 +279,8 @@ How to use it:
 - T-050 · 2026-12-18 · Kubernetes, after the first slice (E-0108):
   (1) run the chart on a real multi-zone cluster, with a rolling upgrade
   and a node drain under load, and measure the blip against R-HA-4;
-  (2) zone detection (R-K8S-3): read `topology.kubernetes.io/zone` of
-  the pod's node (minimal RBAC) or take an environment override, once
-  placement or `zone evacuate` reads it; (3) done: CI publishes the
+  (2) zone detection (R-K8S-3): done (E-0149), shown on the status page
+  and in metrics; nothing places by zone yet; (3) done: CI publishes the
   image to ghcr.io on pushes to main and version tags, linux/amd64 only
   (arm64 needs native runners or cross-compiling, not emulation);
   (4) done: structured logs (E-0147); (5) done: queue depths,

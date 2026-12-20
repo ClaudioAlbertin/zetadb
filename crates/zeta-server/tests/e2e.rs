@@ -2553,3 +2553,34 @@ async fn the_meta_range_places_keyspaces_and_their_ranges_install_them() {
         Err(zeta_core::Error::KeyspaceNotFound(_))
     ));
 }
+
+/// A node reports the zone it was given on its status page and in its
+/// metrics; one without a zone says so.
+// spec: R-K8S-3, R-OBS-3
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_reports_its_zone() {
+    let server = Server::start(Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        zone: Some("eu-west-1b".into()),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let admin = server.admin_addr.unwrap();
+    let (_, status) = admin_get(admin, "/status").await;
+    assert!(status.contains("zone eu-west-1b"), "{status}");
+    let (_, m) = admin_get(admin, "/metrics").await;
+    assert!(m.contains("zeta_node_zone{zone=\"eu-west-1b\"} 1"), "{m}");
+    server.kill();
+    let server = Server::start(Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let admin = server.admin_addr.unwrap();
+    let (_, status) = admin_get(admin, "/status").await;
+    assert!(status.contains("zone unknown"), "{status}");
+    let (_, m) = admin_get(admin, "/metrics").await;
+    assert!(!m.contains("zeta_node_zone"), "{m}");
+}
