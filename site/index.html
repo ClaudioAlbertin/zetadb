@@ -62,6 +62,44 @@ code{font:13px var(--mono);background:rgba(243,241,236,.07);padding:1px 6px;bord
 .mini b{display:block;font:600 24px/1.1 var(--disp);letter-spacing:-.02em;color:var(--paper)}
 .mini span{font-size:13.5px;color:var(--mute);display:block;margin-top:6px;line-height:1.45}
 @media(max-width:860px){.mini{grid-template-columns:1fr 1fr}.mini div:nth-child(3){border-left:0}.mini div:nth-child(n+3){border-top:1px solid var(--line)}}
+
+/* interactive labs */
+.lab{background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:24px;display:flex;flex-direction:column;gap:14px}
+.lab h3{margin:0}
+.lab .cap{color:var(--mute);font-size:14.5px;margin-top:-6px}
+.tabs{display:flex;flex-wrap:wrap;gap:8px}
+.tabs button,.act button{font:500 13px var(--mono);background:none;color:var(--mute);border:1px solid var(--line);border-radius:8px;padding:7px 12px;cursor:pointer;transition:all .15s}
+.tabs button:hover,.act button:hover{color:var(--paper);border-color:var(--paper)}
+.tabs button[aria-pressed=true]{color:var(--paper);border-color:var(--acc);background:rgba(76,111,255,.12)}
+.act{display:flex;flex-wrap:wrap;gap:8px}
+.lab .out{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px 14px;font-size:14.5px;color:var(--mute);min-height:78px}
+.lab .out b{color:var(--paper);font-weight:500}
+.rp rect{transition:all .25s}
+.rp.on rect{stroke:var(--acc);fill:rgba(76,111,255,.14)}
+.rp.off{opacity:.4}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:560px){.two{grid-template-columns:1fr}}
+.mt{font:12.5px/1.5 var(--mono);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-height:150px}
+.mt h5{font:500 11px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin-bottom:6px}
+.mt div{display:flex;justify-content:space-between;gap:10px;color:var(--mute);padding:1px 0}
+.mt div.new{color:var(--paper);animation:fl 1s}
+.mt .wm{color:var(--acc);justify-content:center;border-top:1px dashed rgba(76,111,255,.5);margin-top:4px;padding-top:4px}
+.mt .pend{opacity:.45}
+@keyframes fl{from{background:rgba(76,111,255,.3)}to{background:transparent}}
+.nodes9{display:grid;grid-template-columns:repeat(auto-fit,minmax(78px,1fr));gap:10px}
+.nb{border:1px solid var(--line);border-radius:8px;padding:8px;background:var(--bg)}
+.nb b{display:block;font:500 11px var(--mono);color:var(--mute);margin-bottom:6px}
+.nb .ch{display:flex;flex-wrap:wrap;gap:3px}
+.nb .ch i{font:500 10px var(--mono);font-style:normal;width:22px;height:20px;display:grid;place-items:center;border:1px solid #3a4152;border-radius:4px;color:var(--dim);transition:all .2s}
+.nb .ch i.l{background:var(--acc);border-color:var(--acc);color:#fff}
+.rng{display:flex;align-items:center;gap:14px;font:500 13px var(--mono);color:var(--mute)}
+.rng input{flex:1;accent-color:var(--acc)}
+.cap2{display:flex;gap:6px;align-items:center;font:500 12px var(--mono);color:var(--mute)}
+.cap2 .bb{flex:1;height:12px;background:repeating-linear-gradient(to bottom,#3a4152 0 2px,transparent 2px 3px)}
+.cap2 .bb i{display:block;height:100%;background:repeating-linear-gradient(to bottom,var(--acc) 0 2px,transparent 2px 3px);transition:width .3s}
+.rv{opacity:0;transform:translateY(14px);transition:opacity .6s,transform .6s}
+.rv.in{opacity:1;transform:none}
+@media(prefers-reduced-motion:reduce){.rv{opacity:1;transform:none}}
 /* big three */
 .big{display:grid;grid-template-columns:repeat(3,1fr);gap:0;margin-top:44px;border:1px solid var(--line);border-radius:14px;overflow:hidden}
 .big div{padding:30px 28px;background:var(--bg2);border-left:1px solid var(--line)}
@@ -206,6 +244,37 @@ footer .mark{height:32px}
     <div class="card"><span class="k">Predictability</span><h3>Bounded by design</h3><p>Every queue, buffer and retry loop has a limit. Requests carry deadlines, and work past its deadline is dropped. Overload is rejected at once with an explicit error rather than queued.</p></div>
     <div class="card"><span class="k">Integrity</span><h3>Checksummed, repaired, never served</h3><p>Every on-disk structure is checksummed. Corruption is detected, reported and repaired from a replica, and is never returned to a client.</p></div>
   </div>
+  <div class="eyebrow" style="margin-top:80px">Try it</div>
+  <h2>See how it behaves.</h2>
+  <div class="grid g2" style="margin-top:32px">
+    <div class="lab" id="rm">
+      <h3>Read modes</h3>
+      <div class="cap">Choose how fresh a read must be, and see which replicas can answer it.</div>
+      <div class="tabs" role="group" aria-label="Read mode"><button type="button" data-m="strong" aria-pressed="true">strong</button><button type="button" data-m="session" aria-pressed="false">session</button><button type="button" data-m="bounded" aria-pressed="false">bounded(5 s)</button><button type="button" data-m="asof" aria-pressed="false">as_of(ts)</button></div>
+      <svg viewBox="0 0 400 130" aria-hidden="true" font-family="JetBrains Mono, monospace" font-size="12" text-anchor="middle">
+        <g class="rp" data-r="0"><rect x="10" y="40" width="112" height="70" rx="10" fill="#0D0F14" stroke="#3a4152" stroke-width="1.5"/><text x="66" y="68" fill="#F3F1EC">node 1</text><text x="66" y="86" fill="#6b7183" font-size="10.5">leader · current</text></g>
+        <g class="rp" data-r="1"><rect x="144" y="40" width="112" height="70" rx="10" fill="#0D0F14" stroke="#3a4152" stroke-width="1.5"/><text x="200" y="68" fill="#F3F1EC">node 2</text><text x="200" y="86" fill="#6b7183" font-size="10.5">0.1 s behind</text></g>
+        <g class="rp" data-r="2"><rect x="278" y="40" width="112" height="70" rx="10" fill="#0D0F14" stroke="#3a4152" stroke-width="1.5"/><text x="334" y="68" fill="#F3F1EC">node 3</text><text x="334" y="86" fill="#6b7183" font-size="10.5">3 s behind</text></g>
+        <text x="200" y="22" fill="#6b7183" font-size="10.5" letter-spacing="2">REPLICAS OF ONE RANGE</text>
+      </svg>
+      <div class="out" id="rmo" aria-live="polite"></div>
+    </div>
+    <div class="lab" id="cf">
+      <h3>Change feed</h3>
+      <div class="cap">Make changes. Your copy catches up at each watermark, and matches the database exactly there.</div>
+      <div class="act"><button type="button" data-a="put">update a record</button><button type="button" data-a="ins">insert</button><button type="button" data-a="del">delete</button></div>
+      <div class="two"><div class="mt" id="cfdb"></div><div class="mt" id="cflog"></div></div>
+      <div class="out" id="cfo" aria-live="polite" style="min-height:48px"></div>
+    </div>
+  </div>
+  <div class="lab" id="sc" style="margin-top:16px">
+    <h3>Scaling out</h3>
+    <div class="cap">Twelve ranges, three replicas each, spread over the nodes. Every node leads some of them, so every node serves reads and writes.</div>
+    <div class="rng"><span>nodes</span><input id="scr" type="range" min="3" max="9" value="3" aria-label="Number of nodes"><span id="scn">3</span></div>
+    <div class="nodes9" id="scg"></div>
+    <div class="cap2"><span style="width:120px">capacity</span><div class="bb"><i id="scb" style="width:33%"></i></div><span id="scx" style="width:60px;text-align:right">1×</span></div>
+    <div class="out" id="sco" style="min-height:48px"></div>
+  </div>
 </div></section>
 
 <section id="performance"><div class="wrap">
@@ -263,13 +332,13 @@ footer .mark{height:32px}
   <p class="sub">Correctness is proven by testing, not by reading code. Whole clusters run inside one deterministic simulator, with disks, network and clocks under its control and failures injected at random. Any failure it finds replays exactly from a single seed.</p>
   <div class="split">
     <div class="toy">
-      <div class="hint">Try it: click a node to crash it.</div>
+      <div class="hint">Try it: send a write, then click nodes to crash them and send another.</div>
       <svg viewBox="0 0 560 230" role="group" aria-label="Three nodes in three zones">
         <g stroke="#3a4152" stroke-width="2" stroke-dasharray="2 4"><line x1="140" y1="95" x2="420" y2="95"/><line x1="140" y1="95" x2="280" y2="170"/><line x1="420" y1="95" x2="280" y2="170"/></g>
         <g id="nodes" font-family="JetBrains Mono, monospace" font-size="13" text-anchor="middle"></g>
       </svg>
       <div class="st" id="st" aria-live="polite"></div>
-      <button id="reset" type="button">reset</button>
+      <div class="act" style="margin-top:12px"><button id="wr" type="button" style="margin:0">send a write</button><button id="reset" type="button" style="margin:0">reset</button></div>
     </div>
     <div>
       <ul class="list" style="margin-top:0">
@@ -347,6 +416,67 @@ footer .mark{height:32px}
   }
   document.getElementById('reset').onclick=function(){dead=[false,false,false];draw()};
   draw();
+})();
+
+(function(){
+  var $=function(s,r){return (r||document).querySelector(s)};
+  /* read modes */
+  var rm=$('#rm'),reps=rm.querySelectorAll('.rp');
+  var M={strong:{on:[0],t:'<b>Strong.</b> Served by the leader from its lease, with no extra round trip. Sees every confirmed write.'},
+    session:{on:[0,1],t:'<b>Session.</b> Any replica that has applied your session\'s latest write. You read your own writes, and reads never go backwards. The client tracks the timestamp for you.'},
+    bounded:{on:[0,1,2],t:'<b>Bounded staleness.</b> Any replica within 5 seconds of current, so all three can answer. If none were fresh enough, the read would go to the leader instead of returning older data.'},
+    asof:{on:[0,1],t:'<b>As of a timestamp.</b> A consistent snapshot at exactly that moment, from any replica that has closed it. Node 3 has not yet, so it sits this one out.'}};
+  function rmSet(k){rm.querySelectorAll('.tabs button').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.m===k)});
+    reps.forEach(function(g,i){var on=M[k].on.indexOf(i)>=0;g.classList.toggle('on',on);g.classList.toggle('off',!on)});$('#rmo').innerHTML=M[k].t}
+  rm.querySelectorAll('.tabs button').forEach(function(b){b.onclick=function(){rmSet(b.dataset.m)}});rmSet('strong');
+  /* change feed */
+  var db={'user:1':'ada','user:2':'grace','user:3':'edsger'},copy=JSON.parse(JSON.stringify(db)),ts=100,wmts=100,nid=4,pend=[],log=[],names=['alan','barbara','linus','margaret','ken','dennis'],ni=0;
+  function row(k,v,c){return '<div'+(c?' class="'+c+'"':'')+'><span>'+k+'</span><span>'+v+'</span></div>'}
+  function cfDraw(){
+    var a='<h5>Database · live</h5>',b='<h5>Your copy · as of t='+wmts+'</h5>',l='<h5>Feed</h5>';
+    Object.keys(db).forEach(function(k){a+=row(k,db[k])});Object.keys(copy).forEach(function(k){b+=row(k,copy[k])});
+    $('#cfdb').innerHTML=a+'<div style="margin-top:10px;display:block">'+b.replace('<h5>','<h5 style="margin-top:6px">')+'</div>';
+    log.slice(-7).forEach(function(e){l+=e.wm?'<div class="wm">watermark t='+e.ts+'</div>':row('t='+e.ts+' '+e.kind,e.k,e.p?'pend':(e.n?'new':''))});
+    $('#cflog').innerHTML=l;
+  }
+  var tmr;function cfEvent(kind,k,v){ts++;var e={ts:ts,kind:kind,k:k,v:v,p:true,n:true};log.push(e);pend.push(e);cfDraw();
+    $('#cfo').innerHTML='Change recorded at t='+ts+'. Waiting for the watermark.';
+    clearTimeout(tmr);tmr=setTimeout(function(){pend.forEach(function(x){x.p=false;if(x.kind==='delete')delete copy[x.k];else copy[x.k]=x.v});pend=[];wmts=ts;log.push({wm:1,ts:ts});cfDraw();
+      $('#cfo').innerHTML='<b style="color:var(--ok)">Watermark t='+ts+'.</b> Apply everything up to here and your copy equals the database at that instant.'},900)}
+  $('#cf .act').addEventListener('click',function(ev){var a=ev.target.dataset&&ev.target.dataset.a;if(!a)return;var ks=Object.keys(db);
+    if(a==='put'&&ks.length){var k=ks[Math.floor(Math.random()*ks.length)];db[k]=names[ni++%names.length];cfEvent('put',k,db[k])}
+    else if(a==='ins'&&ks.length<6){var k2='user:'+(nid++);db[k2]=names[ni++%names.length];cfEvent('put',k2,db[k2])}
+    else if(a==='del'&&ks.length>1){var k3=ks[ks.length-1];delete db[k3];cfEvent('delete',k3)}});
+  cfDraw();$('#cfo').textContent='Try an update.';
+  /* scale out */
+  var R=12,sg=$('#scg'),sr=$('#scr');
+  function scDraw(){var n=+sr.value,h='',per=[];for(var i=0;i<n;i++)per.push([]);
+    for(var r=0;r<R;r++){for(var j=0;j<3;j++)per[(r+j)%n].push({r:r,l:j===0})}
+    per.forEach(function(rs,i){h+='<div class="nb"><b>node '+(i+1)+'</b><div class="ch">'+rs.map(function(x){return '<i'+(x.l?' class="l"':'')+'>'+(x.r+1)+'</i>'}).join('')+'</div></div>'});
+    sg.innerHTML=h;$('#scn').textContent=n;$('#scb').style.width=(n/9*100)+'%';$('#scx').textContent=(n/3).toFixed(n%3?1:0)+'×';
+    var lead=(R/n).toFixed(1).replace('.0',''),hold=(R*3/n).toFixed(1).replace('.0','');
+    $('#sco').innerHTML='<b>'+n+' nodes.</b> Each leads about '+lead+' ranges and holds about '+hold+' replicas. Reads, writes and storage are shared out over '+n+' machines, with no single leader for the whole cluster. Filled squares are leaders.'}
+  sr.oninput=scDraw;scDraw();
+  /* send a write */
+  var wb=$('#wr'),svg=$('.toy svg'),busy=false,NS='http://www.w3.org/2000/svg',pos=[[140,95],[420,95],[280,170]];
+  wb.onclick=function(){if(busy)return;var alive=[];var els=svg.querySelectorAll('.nd');els.forEach(function(e,i){if(!e.classList.contains('dead'))alive.push(i)});
+    var out=document.getElementById('st');
+    if(!alive.length){out.innerHTML='<b class="no">All stopped.</b> Nothing can take the write. Reset to try again.';return}
+    busy=true;wb.disabled=true;var ld=alive[0],others=alive.slice(1),dots=[];
+    function mk(c){var d=document.createElementNS(NS,'circle');d.setAttribute('r','6');d.setAttribute('fill',c||'#4C6FFF');svg.appendChild(d);return d}
+    function tween(d,a,b,ms,done){var s=performance.now();(function f(n){var k=Math.min(1,(n-s)/ms);d.setAttribute('cx',a[0]+(b[0]-a[0])*k);d.setAttribute('cy',a[1]+(b[1]-a[1])*k);if(k<1)requestAnimationFrame(f);else done&&done()})(s)}
+    var d0=mk();tween(d0,[280,10],pos[ld],450,function(){
+      var acks=1,need=2,fin=function(){setTimeout(function(){svg.querySelectorAll('circle').forEach(function(c){c.remove()});busy=false;wb.disabled=false},900)};
+      if(alive.length<2){out.innerHTML='<b class="no">Waiting.</b> The write reached node '+(ld+1)+', but a majority is not available. Nothing is confirmed, and nothing is lost.';fin();return}
+      var left=others.length;others.forEach(function(o){var d=mk('#9AA0AE');tween(d,pos[ld],pos[o],450,function(){left--;if(left===0){
+        out.innerHTML='<b class="ok">Confirmed.</b> A majority (2 of 3) is enough, and '+(others.length+1)+' have it stored, so the client gets its answer. A crash from here on cannot lose it.';
+        var d2=mk('#6fd3a0');tween(d2,pos[ld],[280,10],450,fin)}})})});
+    out.innerHTML='Write sent to the leader (node '+(alive[0]+1)+'), which copies it to the others…'};
+  /* reveal on scroll */
+  var rv=document.querySelectorAll('.card,.big div,.pf,.lab,.eng div,.mini div');
+  if('IntersectionObserver' in window&&!matchMedia('(prefers-reduced-motion:reduce)').matches){
+    var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.08});
+    rv.forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
 </body>
