@@ -100,6 +100,26 @@ code{font:13px var(--mono);background:rgba(243,241,236,.07);padding:1px 6px;bord
 .rv{opacity:0;transform:translateY(14px);transition:opacity .6s,transform .6s}
 .rv.in{opacity:1;transform:none}
 @media(prefers-reduced-motion:reduce){.rv{opacity:1;transform:none}}
+
+canvas.tr{width:100%;height:120px;display:block;background:var(--bg);border:1px solid var(--line);border-radius:8px}
+.lg{display:flex;flex-wrap:wrap;gap:16px;font:500 12px var(--mono);color:var(--mute)}
+.lg i{display:inline-block;width:14px;height:3px;margin-right:7px;vertical-align:middle}
+.qd{display:flex;flex-wrap:wrap;gap:3px;min-height:46px;align-content:flex-start;padding:8px;background:var(--bg);border:1px solid var(--line);border-radius:8px}
+.qd b{width:10px;height:10px;background:#7d8396;border-radius:2px}
+.cb{height:10px;background:repeating-linear-gradient(to bottom,#3a4152 0 2px,transparent 2px 3px)}
+.cb i{display:block;height:100%;width:0;background:repeating-linear-gradient(to bottom,var(--acc) 0 2px,transparent 2px 3px)}
+.kv{display:flex;gap:24px;font:500 13px var(--mono);color:var(--mute)}
+.kv b{color:var(--paper);font-weight:500;font-size:18px;display:block}
+.fo .nd2 rect{transition:all .3s;fill:#0D0F14;stroke:#4C6FFF;stroke-width:1.5}
+.fo .nd2.lead rect{fill:rgba(76,111,255,.18);stroke-width:2.5}
+.fo .nd2.down rect{stroke:var(--bad);fill:rgba(255,122,122,.07)}
+.fo .nd2.down text{fill:var(--dim)}
+.fo .nd2.cand rect{stroke:var(--paper);stroke-dasharray:4 3}
+.steps{list-style:none;padding:0;display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+@media(max-width:760px){.steps{grid-template-columns:1fr}}
+.steps li{font-size:13.5px;color:var(--dim);border:1px solid var(--line);border-radius:8px;padding:10px 12px;transition:all .3s}
+.steps li.on{color:var(--paper);border-color:var(--acc);background:rgba(76,111,255,.1)}
+.steps li span{font:500 11px var(--mono);color:var(--acc);display:block;margin-bottom:2px}
 /* big three */
 .big{display:grid;grid-template-columns:repeat(3,1fr);gap:0;margin-top:44px;border:1px solid var(--line);border-radius:14px;overflow:hidden}
 .big div{padding:30px 28px;background:var(--bg2);border-left:1px solid var(--line)}
@@ -209,7 +229,6 @@ footer .mark{height:32px}
 </svg></div>
   <h1>Fast. Durable. <em>Built for modern applications.</em></h1>
   <p class="lede">Zeta is a distributed, strongly consistent key-value database. It is designed for high throughput with a flat, predictable tail latency, and for never losing a confirmed write, even when a node or a whole availability zone fails. It runs across zones, scales out by adding nodes, streams changes to the rest of your system, and deploys on Kubernetes as a single binary.</p>
-  <div class="tags"><span>serializable</span><span>multi-Raft</span><span>zero data loss across zones</span><span>p99.9 latency</span><span>change data capture</span><span>Kubernetes</span><span>Rust</span></div>
   <div class="cta"><a class="btn p" href="#performance">See the numbers</a><a class="btn" href="#why">Why Zeta</a></div>
 <div class="mini" style="margin-top:44px">
     <div><b>Fast</b><span>Built for throughput and a flat tail. No planner, no unbudgeted background work, and reads served by every replica.</span></div>
@@ -317,6 +336,24 @@ footer .mark{height:32px}
       <ul class="list" style="margin-top:0"><li>Background work has an explicit budget on the same scheduler as foreground work.</li><li>Write admission follows what storage can absorb, so load never builds into stalls.</li><li>Writes from many clients share one commit (group commit).</li><li>Strong reads are served from a leader lease with no network round trip.</li></ul></div>
   </div>
 
+
+  <div class="grid g2" style="margin-top:16px">
+    <div class="lab" id="tl">
+      <h3>Why the tail stays flat</h3>
+      <div class="cap">Request latency over time. Databases that do housekeeping alongside requests see periodic spikes. Zeta gives that work a fixed budget.</div>
+      <canvas class="tr" id="tlc" aria-label="Illustrative latency traces"></canvas>
+      <div class="lg"><span><i style="background:#9AA0AE"></i>housekeeping competes with requests</span><span><i style="background:#4C6FFF"></i>Zeta: housekeeping on a budget</span></div>
+      <div class="cap" style="font-size:12.5px;color:var(--dim);margin-top:0">An illustration of the design goal, not a measurement.</div>
+    </div>
+    <div class="lab" id="gc">
+      <h3>Sharing the commit</h3>
+      <div class="cap">Making a write safe takes a fixed amount of time. Zeta lets every write waiting at that moment share one commit.</div>
+      <div class="tabs" role="group" aria-label="Commit mode"><button type="button" data-g="one" aria-pressed="false">one commit per write</button><button type="button" data-g="grp" aria-pressed="true">shared commit</button></div>
+      <div class="qd" id="gcq" aria-label="Writes waiting"></div>
+      <div class="cb"><i id="gcb"></i></div>
+      <div class="kv"><span><b id="gca">0</b>confirmed</span><span><b id="gcr">0</b>per second</span><span><b id="gcw">0</b>waiting</span></div>
+    </div>
+  </div>
   <details><summary>All the numbers, and how to read them</summary><div class="in">
     <p class="note" style="margin-top:0">Operations per second, with the 99th-percentile latency under each. 200,000 records of 1 KiB, 2 CPUs and 2 GiB per node, 64 clients with one request each, run in containers on 2026-12-18. The best result in each column is highlighted.</p>
     <div class="scroll" style="margin-top:18px"><table class="tbl">
@@ -349,6 +386,18 @@ footer .mark{height:32px}
         <li><b>Corruption is never served.</b> Damaged data is detected and repaired from another copy.</li>
       </ul>
     </div>
+  </div>
+
+  <div class="lab fo" id="fo" style="margin-top:16px">
+    <h3>When a leader fails</h3>
+    <div class="cap">The loop plays on its own. Nothing confirmed is lost, and the new leader never serves stale reads.</div>
+    <svg viewBox="0 0 560 170" role="img" aria-label="A leader fails and another node takes over" font-family="JetBrains Mono, monospace" font-size="13" text-anchor="middle">
+      <g stroke="#3a4152" stroke-width="2" stroke-dasharray="2 4"><line x1="110" y1="85" x2="280" y2="85"/><line x1="280" y1="85" x2="450" y2="85"/><path d="M110 60 Q280 -10 450 60" fill="none"/></g>
+      <g class="nd2 lead" data-i="0"><rect x="48" y="55" width="124" height="60" rx="10"/><text x="110" y="82" fill="#F3F1EC">node 1</text><text x="110" y="100" fill="#6b7183" font-size="11" class="sl">leader</text></g>
+      <g class="nd2" data-i="1"><rect x="218" y="55" width="124" height="60" rx="10"/><text x="280" y="82" fill="#F3F1EC">node 2</text><text x="280" y="100" fill="#6b7183" font-size="11" class="sl">follower</text></g>
+      <g class="nd2" data-i="2"><rect x="388" y="55" width="124" height="60" rx="10"/><text x="450" y="82" fill="#F3F1EC">node 3</text><text x="450" y="100" fill="#6b7183" font-size="11" class="sl">follower</text></g>
+    </svg>
+    <ol class="steps" id="fos"></ol>
   </div>
 </div></section>
 
@@ -477,6 +526,56 @@ footer .mark{height:32px}
   if('IntersectionObserver' in window&&!matchMedia('(prefers-reduced-motion:reduce)').matches){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.08});
     rv.forEach(function(e){e.classList.add('rv');io.observe(e)})}
+})();
+
+(function(){
+  var $=function(s){return document.querySelector(s)},RM=matchMedia('(prefers-reduced-motion:reduce)').matches;
+  function vis(el,on,off){if(!('IntersectionObserver' in window)){on();return}new IntersectionObserver(function(es){es.forEach(function(e){e.isIntersecting?on():off&&off()})},{threshold:.15}).observe(el)}
+  /* latency traces */
+  var cv=$('#tlc'),cx=cv.getContext('2d'),run=false,t0=performance.now(),WIN=12;
+  var lab=['checkpoint','vacuum','plan change'];
+  function n1(t){return Math.sin(t*7.1)*.5+Math.sin(t*13.7+1)*.3+Math.sin(t*29.3+2)*.2}
+  function typ(t){var p=t%5.5,k=Math.floor(t/5.5),v=22+4*n1(t);if(p<.7){var s=Math.sin(Math.PI*p/.7);v+=(34+18*((k*7)%3))*s*s}return v}
+  function zt(t){var p=t%5.5,v=18+2.5*n1(t+9);if(p<.7){var s=Math.sin(Math.PI*p/.7);v+=4*s}return v}
+  function draw(now){var dpr=devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;if(cv.width!==W*dpr){cv.width=W*dpr;cv.height=H*dpr}
+    cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,W,H);var T=(now-t0)/1000+2;
+    cx.strokeStyle='#222733';cx.lineWidth=1;for(var g=1;g<4;g++){cx.beginPath();cx.moveTo(0,H*g/4);cx.lineTo(W,H*g/4);cx.stroke()}
+    function line(f,c){cx.strokeStyle=c;cx.lineWidth=2;cx.beginPath();for(var x=0;x<=W;x+=2){var tt=T-(W-x)/W*WIN,y=H-8-(f(tt)/100)*(H-16);x?cx.lineTo(x,y):cx.moveTo(x,y)}cx.stroke()}
+    line(typ,'#9AA0AE');line(zt,'#4C6FFF');
+    cx.font='11px JetBrains Mono, monospace';cx.fillStyle='#ff7a7a';cx.textAlign='center';
+    for(var k=Math.floor((T-WIN)/5.5);k<=Math.floor(T/5.5);k++){var tp=k*5.5+.35,x=W-(T-tp)/WIN*W;if(x>30&&x<W-30)cx.fillText(lab[((k%3)+3)%3],x,14)}
+    cx.fillStyle='#6b7183';cx.textAlign='left';cx.fillText('latency',6,H-4);cx.textAlign='right';cx.fillText('time →',W-6,H-4)}
+  function loop(n){if(!run)return;draw(n);requestAnimationFrame(loop)}
+  if(RM)draw(t0+6200);else vis(cv,function(){if(!run){run=true;requestAnimationFrame(loop)}},function(){run=false});
+  /* group commit */
+  var gm='grp',st,gq=$('#gcq'),gb=$('#gcb'),grun=false,last=0,C=450;
+  function greset(){st={q:0,ack:0,fly:0,end:0,acc:0,hist:[],t:0}}greset();
+  document.querySelectorAll('#gc [data-g]').forEach(function(b){b.onclick=function(){gm=b.dataset.g;document.querySelectorAll('#gc [data-g]').forEach(function(x){x.setAttribute('aria-pressed',x===b)});greset()}});
+  function gstep(now){var dt=Math.min(.1,(now-last)/1000);last=now;st.t+=dt;st.acc+=dt*60;
+    while(st.acc>=1){st.acc-=1;if(Math.random()<.2&&st.q<200)st.q++}   /* about 12 arrivals per second */
+    if(st.fly&&st.t>=st.end){st.ack+=st.fly;for(var i=0;i<st.fly;i++)st.hist.push(st.t);st.fly=0}
+    if(!st.fly&&st.q>0){st.fly=gm==='grp'?st.q:1;st.q-=st.fly;st.start=st.t;st.end=st.t+C/1000}
+    st.hist=st.hist.filter(function(x){return st.t-x<3});
+    var h='';for(var j=0;j<Math.min(st.q,70);j++)h+='<b></b>';gq.innerHTML=h;
+    gb.style.width=st.fly?(Math.min(1,(st.t-st.start)/(C/1000))*100)+'%':'0';
+    $('#gca').textContent=st.ack;$('#gcr').textContent=(st.hist.length/Math.min(3,Math.max(st.t,1))).toFixed(1);$('#gcw').textContent=st.q}
+  function gloop(n){if(!grun)return;gstep(n);requestAnimationFrame(gloop)}
+  if(RM){gq.textContent='';}else vis($('#gc'),function(){if(!grun){grun=true;last=performance.now();requestAnimationFrame(gloop)}},function(){grun=false});
+  /* failover loop */
+  var nodes=document.querySelectorAll('#fo .nd2'),S=[
+   ['Normal','Node 1 leads. A write is confirmed once a majority has it.',function(){set(0,'lead','leader');set(1,'','follower');set(2,'','follower')}],
+   ['Failure','Node 1 stops responding.',function(){set(0,'down','down')}],
+   ['Election','Nodes 2 and 3 miss heartbeats and hold an election.',function(){set(1,'cand','candidate');set(2,'cand','candidate')}],
+   ['New leader','Node 2 wins. It waits for the old leader\'s lease to end, so no read can be stale.',function(){set(1,'lead','leader');set(2,'','follower')}],
+   ['Writes resume','Everything confirmed was already on node 2 or 3, so nothing is lost.',function(){}],
+   ['Recovery','Node 1 restarts and catches up from the log as a follower.',function(){set(0,'','follower')}]],
+   ol=$('#fos'),fi=0,fr=false,ft;
+  function set(i,c,l){nodes[i].setAttribute('class','nd2 '+c);nodes[i].querySelector('.sl').textContent=l}
+  ol.innerHTML=S.map(function(s,i){return '<li><span>'+(i+1)+' · '+s[0]+'</span>'+s[1]+'</li>'}).join('');
+  var lis=ol.children;
+  function fstep(){if(!fr)return;for(var i=0;i<lis.length;i++)lis[i].classList.toggle('on',i===fi);S[fi][2]();fi=(fi+1)%S.length;ft=setTimeout(fstep,fi===1?1800:2400)}
+  if(RM){S.forEach(function(s,i){lis[i].classList.add('on')})}
+  else vis($('#fo'),function(){if(!fr){fr=true;fstep()}},function(){fr=false;clearTimeout(ft)});
 })();
 </script>
 </body>
