@@ -4744,3 +4744,41 @@ proposals of an earlier term whose index its log no longer reaches or
 holds another term's entry at; those can never commit, so their clients
 may retry. A compacted index is left to the snapshot's install, which
 already reports an unknown outcome for what it covers.
+
+## E-0147 · 2026-12-20 · Reversal · Atomic add on the value replaces counters
+
+E-0076 gave every record eight `i64` counters beside its value, so a
+ledger transfer could be one round trip without conflicts. Zeta is a
+general-purpose store, and eight numbered slots on every record served
+one workload at the cost of a second record format and an operation
+with its own limits. The owner reversed it in favour of the usual
+design, an atomic add on the value itself, as FoundationDB's atomic
+operations and Redis's `INCR` have it.
+
+`add` now reads a record's value as a signed 64-bit integer, eight
+bytes little-endian, adds a signed amount within optional bounds and
+writes the sum back as the value. Values stay opaque everywhere else:
+the operation, not a schema, says how to read the bytes. What E-0076
+was for is kept: a transfer is still a transaction of two adds with no
+read and no version condition, now on two records, and a hot balance
+still never conflicts.
+
+- A missing record counts as zero, so the first add creates it. Under
+  counters an add needed an existing record, which made a counter take
+  two writes to start.
+- A value that is not exactly eight bytes is refused as an invalid
+  argument rather than padded or truncated, so a mistaken add on a
+  record holding other data changes nothing.
+- Little-endian follows FoundationDB and the byte order of every
+  machine Zeta targets. Values are never sorted, so big-endian's
+  ordering would buy nothing.
+- One add changes one number. Several numbers change together in a
+  transaction, which made the list of changes and its limit of eight
+  unnecessary. `OUT_OF_RANGE` carries only the value found.
+- The second record format, which held the counters, is gone; records
+  are format 1 only. Before the first release no data depends on it.
+
+Verified with the model-based tests and both simulators, whose
+transfers now move numbers between records: dropping the lower-bound
+check in the engine fails the model-based tests and the single-range
+simulator.

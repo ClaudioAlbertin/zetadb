@@ -95,6 +95,9 @@ pub fn cond(rng: &mut SimRng) -> Option<Condition> {
 pub fn value(rng: &mut SimRng) -> Vec<u8> {
     if rng.chance(1, 1000) {
         vec![7; zeta_core::limits::MAX_VALUE_BYTES + 1]
+    } else if rng.chance(1, 4) {
+        // A number, so an `add` can work on what a `put` wrote (R-API-7).
+        zeta_core::encode_number(rng.range(0, 21) as i64 - 10).to_vec()
     } else {
         let n = rng.below(48);
         rng.bytes(n)
@@ -106,12 +109,17 @@ pub fn write_op(rng: &mut SimRng) -> WriteOp {
     let pk = pk(rng);
     let cond = cond(rng);
     match rng.below(13) {
-        10..=12 => WriteOp::Add {
-            keyspace,
-            pk,
-            changes: changes(rng),
-            cond,
-        },
+        10..=12 => {
+            let (delta, min, max) = add(rng);
+            WriteOp::Add {
+                keyspace,
+                pk,
+                delta,
+                min,
+                max,
+                cond,
+            }
+        }
         0..=3 => WriteOp::Put {
             keyspace,
             pk,
@@ -135,38 +143,16 @@ pub fn write_op(rng: &mut SimRng) -> WriteOp {
     }
 }
 
-/// An `add`'s changes (R-API-7): mostly valid, sometimes too many, none,
-/// a counter that does not exist, bounds that cannot hold, or amounts near
-/// the ends of the 64-bit range.
-pub fn changes(rng: &mut SimRng) -> Vec<CounterChange> {
-    let n = if rng.chance(1, 20) {
-        rng.below(12)
-    } else {
-        rng.range(1, 4) as usize
+/// An `add`'s amount and bounds (R-API-7): mostly small, now and then
+/// near the ends of the 64-bit range, and sometimes bounds that cannot hold.
+pub fn add(rng: &mut SimRng) -> (i64, Option<i64>, Option<i64>) {
+    let delta = match rng.below(20) {
+        0 => i64::MAX - rng.below(3) as i64,
+        1 => i64::MIN + rng.below(3) as i64,
+        _ => rng.range(0, 21) as i64 - 10,
     };
-    (0..n)
-        .map(|_| {
-            // Mostly three counters, so changes collide; now and then any
-            // of the eight, or one that does not exist.
-            let counter = match rng.below(30) {
-                0 => 8,
-                1..=4 => rng.below(8) as u32,
-                _ => rng.below(3) as u32,
-            };
-            let delta = match rng.below(20) {
-                0 => i64::MAX - rng.below(3) as i64,
-                1 => i64::MIN + rng.below(3) as i64,
-                _ => rng.range(0, 21) as i64 - 10,
-            };
-            let bound = |rng: &mut SimRng| rng.chance(1, 3).then(|| rng.range(0, 31) as i64 - 15);
-            CounterChange {
-                counter,
-                delta,
-                min: bound(rng),
-                max: bound(rng),
-            }
-        })
-        .collect()
+    let bound = |rng: &mut SimRng| rng.chance(1, 3).then(|| rng.range(0, 31) as i64 - 15);
+    (delta, bound(rng), bound(rng))
 }
 
 pub fn bound(rng: &mut SimRng) -> Bound<Tuple> {

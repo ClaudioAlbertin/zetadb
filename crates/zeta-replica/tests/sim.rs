@@ -322,7 +322,7 @@ struct Ack {
 #[derive(Clone, Debug)]
 enum Seen {
     Write(Result<WriteOutcome, std::mem::Discriminant<Error>>),
-    Read(Option<(u64, Vec<u8>, Counters)>),
+    Read(Option<(u64, Vec<u8>)>),
     Txn(TxnSeen),
 }
 
@@ -362,13 +362,12 @@ impl SpecState {
                 Some(r) => {
                     // Versions alone could match on different paths that
                     // gave one version to different writes; the content
-                    // tells them apart, counters included: without them
-                    // the search took a state for one it had already
+                    // tells them apart, sums of adds included: without
+                    // them the search took a state for one it had already
                     // ruled out and reported a false violation (E-0107).
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     r.value.hash(&mut h);
                     format!("{:?}", r.keys).hash(&mut h);
-                    r.counters.hash(&mut h);
                     key.push(1);
                     key.extend_from_slice(&r.version.to_be_bytes());
                     key.extend_from_slice(&h.finish().to_be_bytes());
@@ -421,11 +420,7 @@ impl linearize::Model for Spec {
                 Some(SpecState::new(m))
             }
             Req::Read(pk) => {
-                let r = s
-                    .model
-                    .get(KS, pk)
-                    .unwrap()
-                    .map(|r| (r.version, r.value, r.counters));
+                let r = s.model.get(KS, pk).unwrap().map(|r| (r.version, r.value));
                 match seen {
                     Some(Seen::Read(v)) if *v != r => None,
                     _ => Some(s.clone()),
@@ -1245,8 +1240,7 @@ impl Sim {
             ret: Some(self.now),
             input: Req::Read(pk.clone()),
             output: Some(Seen::Read(
-                rec.as_ref()
-                    .map(|r| (r.version, r.value.clone(), r.counters)),
+                rec.as_ref().map(|r| (r.version, r.value.clone())),
             )),
         });
         self.reads.push(Read {
@@ -1289,9 +1283,10 @@ impl Sim {
                 })
                 .collect();
             if rng.chance(1, 3) {
-                // A transfer by checked arithmetic (R-API-7): no read, no
-                // version condition; it aborts if the debit would go
-                // below zero or either record is missing.
+                // A transfer by atomic add (R-API-7): no read, no version
+                // condition; it aborts if the debit would go below zero
+                // (a missing record counts as zero) or either record holds
+                // a value that is not a number, as a put leaves it.
                 let amount = rng.range(1, 6) as i64;
                 let (from, to) = (key(rng), key(rng));
                 return Req::Txn(Txn {
@@ -1300,13 +1295,17 @@ impl Sim {
                         WriteOp::Add {
                             keyspace: KS.into(),
                             pk: from,
-                            changes: vec![CounterChange::new(0, -amount).min(0)],
+                            delta: -amount,
+                            min: Some(0),
+                            max: None,
                             cond: None,
                         },
                         WriteOp::Add {
                             keyspace: KS.into(),
                             pk: to,
-                            changes: vec![CounterChange::new(0, amount)],
+                            delta: amount,
+                            min: None,
+                            max: None,
                             cond: None,
                         },
                     ],
@@ -1319,7 +1318,9 @@ impl Sim {
                         WriteOp::Add {
                             keyspace: KS.into(),
                             pk,
-                            changes: vec![CounterChange::new(rng.below(2) as u32, 3)],
+                            delta: 3,
+                            min: None,
+                            max: None,
                             cond: None,
                         }
                     } else if rng.chance(1, 5) {
@@ -1361,15 +1362,13 @@ impl Sim {
         Req::Write(if rng.chance(1, 5) {
             // Deposits and withdrawals, some bounded.
             let delta = rng.range(0, 11) as i64 - 5;
-            let change = CounterChange::new(rng.below(2) as u32, delta);
+            let bounded = rng.chance(1, 2);
             WriteOp::Add {
                 keyspace: KS.into(),
                 pk,
-                changes: vec![if rng.chance(1, 2) {
-                    change.min(0).max(20)
-                } else {
-                    change
-                }],
+                delta,
+                min: bounded.then_some(0),
+                max: bounded.then_some(20),
                 cond,
             }
         } else if rng.chance(1, 5) {

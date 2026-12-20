@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use zeta_client::{Client, Event, ReadMode, SubscribeFrom};
 use zeta_core::{
-    Condition, CounterChange, Error, IndexDef, IndexKey, ScanRequest, Target, Txn, TxnCondition,
-    TxnOutcome, WriteOp, WriteOutcome, tuple,
+    Condition, Error, IndexDef, IndexKey, ScanRequest, Target, Txn, TxnCondition, TxnOutcome,
+    WriteOp, WriteOutcome, tuple,
 };
 
 #[tokio::main]
@@ -83,20 +83,13 @@ async fn main() -> Result<(), Error> {
         }
     }
 
-    // --- Counters -----------------------------------------------------------
-    // Every record has eight i64 counters the server adds to atomically,
-    // here kept from going below zero.
-    db.put("stock", tuple!["widget"], Vec::new()).await?;
-    db.add("stock", tuple!["widget"], &[CounterChange::new(0, 10)])
-        .await?;
-    let (_, counters) = db
-        .add(
-            "stock",
-            tuple!["widget"],
-            &[CounterChange::new(0, -3).min(0)],
-        )
-        .await?;
-    println!("widgets left: {}", counters[0]);
+    // --- Atomic add ---------------------------------------------------------
+    // A value that is a 64-bit integer can be added to atomically, with no
+    // read first; a missing record counts as zero. Here the stock is kept
+    // from going below zero.
+    db.add("stock", tuple!["widget"], 10, None, None).await?;
+    let (_, left) = db.add("stock", tuple!["widget"], -3, Some(0), None).await?;
+    println!("widgets left: {left}");
 
     // --- A transaction --------------------------------------------------------
     // All or nothing, across keyspaces and ranges: place an order if the
@@ -111,7 +104,9 @@ async fn main() -> Result<(), Error> {
             WriteOp::Add {
                 keyspace: "stock".into(),
                 pk: tuple!["widget"],
-                changes: vec![CounterChange::new(0, -1).min(0)],
+                delta: -1,
+                min: Some(0),
+                max: None,
                 cond: None,
             },
             WriteOp::Put {

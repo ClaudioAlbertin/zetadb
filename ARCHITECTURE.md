@@ -159,7 +159,7 @@ ranges by keyspace id (below):
 
 | Entry | Key | Value |
 |---|---|---|
-| Record | `ks_id(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte, version, key set, counters (format 2 only), value |
+| Record | `ks_id(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte (1), version, key set, value |
 | Unique index entry | `ks_id · idx_id(u16) · enc(key) · 0x02` | `enc(pk)` |
 | Non-unique index entry | `ks_id · idx_id · enc(key) · 0x02 · enc(pk)` | empty |
 | Catalog | `sys · 0u16 · name` | `KeyspaceDef`: format byte (2), id, name, indexes, change feed flag (format 1 had none: off). Outside the meta range, written only by `InstallCatalog` |
@@ -625,21 +625,18 @@ write only if no earlier attempt may have run; otherwise, as at the
 deadline, the outcome is reported unknown. The server refuses an origin on
 anything but a write or transaction.
 
-### 3.3c Counters and checked arithmetic (R-API-7)
+### 3.3c Atomic add (R-API-7)
 
-Counters are integers stored beside a record's value, changed by `add`
-with overflow checks.
-
-Each record has eight `i64` counters beside its value. The stored record
-carries them only when one is non-zero (format 2), so records that never
-use counters keep format 1, byte for byte. `add` reads the record, applies
-its changes in order with checked arithmetic (`types::apply_changes`), and
-fails with `OutOfRange` before writing anything if a result leaves its
-bounds; otherwise it writes the record back with a new version and the
-same value and keys. The reference model has its own version of the
-arithmetic, in 128-bit integers, so a shared bug cannot hide. A transfer
-is a transaction of two adds, which aborts as a whole if the debit would
-overdraw.
+`add` treats a record's value as a signed 64-bit integer, eight bytes
+little-endian (`types::encode_number`, `decode_number`), for that one
+operation; nothing else in the engine reads values. A missing record
+counts as zero. `types::apply_add` checks the value's length, adds with
+checked arithmetic and applies the bounds; on any failure nothing is
+written. Otherwise the record is written back with the sum as its value,
+a new version and the same keys. The reference model has its own
+version, which decodes the bytes by hand and adds in 128-bit integers, so
+a shared bug cannot hide. A transfer is a transaction of two adds on two
+records, which aborts as a whole if the debit would overdraw.
 
 ### 3.4 Read path
 

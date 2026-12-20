@@ -1990,7 +1990,6 @@ fn to_record(ks: &KeyspaceDef, pk: Tuple, s: StoredRecord) -> Result<Record> {
         value: s.value,
         version: s.version,
         keys,
-        counters: s.counters,
     })
 }
 
@@ -2042,8 +2041,8 @@ fn apply(
         WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => {
             Some(resolve_keys(ks, keys)?)
         }
-        WriteOp::Add { changes, .. } => {
-            check_changes(changes)?;
+        WriteOp::Add { min, max, .. } => {
+            check_add(*min, *max)?;
             None
         }
         WriteOp::Delete { .. } => None,
@@ -2068,16 +2067,15 @@ fn apply(
         return Err(Error::ConditionFailed { current_version });
     }
     let old_keys: KeySet = current.as_ref().map(|r| r.keys.clone()).unwrap_or_default();
-    let counters = current.as_ref().map(|r| r.counters).unwrap_or_default();
-    let (new_keys, value, counters) = match op {
+    let (new_keys, value) = match op {
         WriteOp::Put { value, .. } => (
             request_keys.unwrap_or_else(|| old_keys.clone()),
             value.clone(),
-            counters,
         ),
-        WriteOp::Add { changes, .. } => {
-            let cur = current.ok_or(Error::NotFound)?;
-            let counters = apply_changes(&cur.counters, changes)?;
+        WriteOp::Add {
+            delta, min, max, ..
+        } => {
+            let sum = apply_add(current.as_ref().map(|r| &r.value[..]), *delta, *min, *max)?;
             if let Some(c) = &feed {
                 note_change(w, ks.id, &pk_enc, c, true)?;
             }
@@ -2086,15 +2084,14 @@ fn apply(
                 &rkey,
                 &StoredRecord {
                     version: *version,
-                    keys: cur.keys,
-                    value: cur.value,
-                    counters,
+                    keys: old_keys,
+                    value: encode_number(sum).to_vec(),
                 }
                 .encode(),
             )?;
             return Ok(WriteOutcome::Added {
                 version: *version,
-                counters,
+                value: sum,
             });
         }
         WriteOp::AddKeys { .. } | WriteOp::RemoveKeys { .. } => {
@@ -2114,7 +2111,7 @@ fn apply(
             if merged.len() > MAX_KEYS_PER_RECORD {
                 return Err(Error::LimitExceeded("keys per record"));
             }
-            (merged, cur.value, counters)
+            (merged, cur.value)
         }
         WriteOp::Delete { .. } => {
             if current.is_none() {
@@ -2145,7 +2142,6 @@ fn apply(
             version: *version,
             keys: new_keys,
             value,
-            counters,
         }
         .encode(),
     )?;

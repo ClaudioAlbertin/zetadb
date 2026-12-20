@@ -32,7 +32,7 @@ example program has them all:
 ```rust
 use std::ops::Bound;
 use zeta_client::{Client, Event, ReadMode, SubscribeFrom};
-use zeta_core::{Condition, CounterChange, Error, IndexDef, IndexKey, ScanRequest,
+use zeta_core::{Condition, Error, IndexDef, IndexKey, ScanRequest,
                 Target, Txn, TxnCondition, TxnOutcome, WriteOp, tuple};
 ```
 
@@ -40,8 +40,7 @@ use zeta_core::{Condition, CounterChange, Error, IndexDef, IndexKey, ScanRequest
 
 - A **keyspace** is a set of records, like a table, with secondary
   indexes defined when it is created.
-- A **record** has a **primary key**, a **value** of opaque bytes, eight
-  **counters** (signed 64-bit integers the server can add to), a
+- A **record** has a **primary key**, a **value** of opaque bytes, a
   **version** that grows on every write, and its **index keys**.
 - Keys are **tuples** of typed components (`u64`, `i64`, strings, bytes,
   booleans, floats, UUIDs, timestamps), built with `tuple![...]`. They
@@ -113,12 +112,11 @@ db.write(&WriteOp::Put {
 ```
 
 - **`Put`** inserts or replaces the value. `keys: Some(...)` replaces the
-  record's whole set of index keys; `None` leaves them as they are. A
-  put keeps the record's counters.
+  record's whole set of index keys; `None` leaves them as they are.
 - **`AddKeys`** and **`RemoveKeys`** change some index keys of an
   existing record.
 - **`Delete`** removes the record and its index entries.
-- **`Add`** adds to counters (below).
+- **`Add`** adds to a value that is a number (below).
 
 `db.put(keyspace, pk, value)` is a shorthand for an unconditional put.
 
@@ -147,20 +145,25 @@ loop {
 }
 ```
 
-### Counters
+### Atomic add
 
-Every record has eight `i64` counters, numbered 0 to 7. The server adds
-to them atomically, with optional bounds, so concurrent increments need
-no compare-and-set loop. `add` works on an existing record.
+A record whose value is a signed 64-bit integer, eight bytes
+little-endian, can be added to atomically, with optional bounds, so
+concurrent increments need no compare-and-set loop. A missing record
+counts as zero, so the first `add` creates it. `encode_number` and
+`decode_number` convert between numbers and values; `put` with
+`encode_number(n)` sets a number outright.
 
 ```rust
-let (_, counters) = db
-    .add("stock", tuple!["widget"], &[CounterChange::new(0, -3).min(0)])
-    .await?;
+// add(keyspace, pk, delta, min, max) → (version, new value)
+let (_, left) = db.add("stock", tuple!["widget"], -3, Some(0), None).await?;
 ```
 
-A change that would leave its bounds fails with `Error::OutOfRange`,
-and the record is unchanged.
+An add whose result would leave its bounds fails with
+`Error::OutOfRange`, carrying the value it found; one on a value that is
+not eight bytes fails with `Error::InvalidArgument`. Either way the
+record is unchanged. Keep a number in a record of its own, for example
+`tuple![account, "balance"]`, beside the records that describe it.
 
 ## Reading
 
@@ -213,7 +216,7 @@ let order = Txn {
     }],
     ops: vec![
         WriteOp::Add { keyspace: "stock".into(), pk: tuple!["widget"],
-                       changes: vec![CounterChange::new(0, -1).min(0)], cond: None },
+                       delta: -1, min: Some(0), max: None, cond: None },
         WriteOp::Put { keyspace: "orders".into(), pk: tuple![1u64, 1001u64],
                        value: order_json,
                        keys: Some(vec![IndexKey::new("by_user", tuple![1u64])]),

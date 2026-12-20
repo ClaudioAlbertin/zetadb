@@ -22,12 +22,14 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 use zeta_core::limits::SESSION_WINDOW;
 use zeta_core::{
-    ChangesFrom, ChangesPage, ChangesRequest, CounterChange, Counters, Error, IndexDef, Origin,
-    Record, ScanPage, ScanRequest, Tuple, Txn, TxnOutcome, WriteOp, WriteOutcome,
+    ChangesFrom, ChangesPage, ChangesRequest, Error, IndexDef, Origin, Record, ScanPage,
+    ScanRequest, Tuple, Txn, TxnOutcome, WriteOp, WriteOutcome,
 };
 use zeta_proto::{self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_REQUEST, MSG_RESPONSE, pb};
 
-pub use zeta_core::{Component, Condition, IndexKey, ScanItem, tuple};
+pub use zeta_core::{
+    Component, Condition, IndexKey, ScanItem, decode_number, encode_number, tuple,
+};
 
 /// Keyspace placements a client remembers at most.
 const MAX_PLACEMENTS: usize = 1 << 16;
@@ -954,22 +956,28 @@ impl Client {
         }
     }
 
-    /// Add to an existing record's counters, each change within its bounds
-    /// (R-API-7). Returns the record's new version and all its counters.
+    /// Add `delta` to a record whose value is a 64-bit integer (see
+    /// [`encode_number`]), keeping the sum within `[min, max]`; a missing
+    /// record counts as zero (R-API-7). Returns the record's new version and
+    /// value.
     pub async fn add(
         &self,
         keyspace: &str,
         pk: Tuple,
-        changes: &[CounterChange],
-    ) -> Result<(u64, Counters), Error> {
+        delta: i64,
+        min: Option<i64>,
+        max: Option<i64>,
+    ) -> Result<(u64, i64), Error> {
         let op = WriteOp::Add {
             keyspace: keyspace.into(),
             pk,
-            changes: changes.to_vec(),
+            delta,
+            min,
+            max,
             cond: None,
         };
         match self.write(&op).await? {
-            WriteOutcome::Added { version, counters } => Ok((version, counters)),
+            WriteOutcome::Added { version, value } => Ok((version, value)),
             _ => Err(unavailable("unexpected response type")),
         }
     }

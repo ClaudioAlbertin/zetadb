@@ -762,37 +762,38 @@ async fn a_client_recovers_from_an_evicted_session() {
     assert_eq!(c.get("k", &tuple![1u64]).await.unwrap().unwrap().value, [1]);
 }
 
-/// Balances as counters: a deposit, then transfers as transactions of two
-/// adds with no read and no version condition. The transfer that would
-/// overdraw aborts with the balance it found, and changes nothing.
-// spec: R-API-7, R-DATA-2, R-TXN-8
+/// Balances as numbers: a deposit creates the account, then transfers are
+/// transactions of two adds with no read and no version condition. The
+/// transfer that would overdraw aborts with the balance it found, and
+/// changes nothing. A number written by `put` can be added to; any other
+/// value is refused and left as it was.
+// spec: R-API-7, R-TXN-8
 #[tokio::test(flavor = "multi_thread")]
-async fn transfers_with_checked_arithmetic() {
+async fn transfers_with_atomic_add() {
     let (_server, c) = start().await;
     c.create_keyspace("accounts", &[]).await.unwrap();
-    for pk in [1u64, 2] {
-        c.put("accounts", tuple![pk], b"meta".to_vec())
-            .await
-            .unwrap();
-    }
-    let (_, counters) = c
-        .add("accounts", tuple![1u64], &[CounterChange::new(0, 100)])
+    let (_, balance) = c
+        .add("accounts", tuple![1u64], 100, None, None)
         .await
         .unwrap();
-    assert_eq!(counters[0], 100);
+    assert_eq!(balance, 100, "a missing record counts as zero");
     let transfer = |amount: i64| Txn {
         conditions: vec![],
         ops: vec![
             WriteOp::Add {
                 keyspace: "accounts".into(),
                 pk: tuple![1u64],
-                changes: vec![CounterChange::new(0, -amount).min(0)],
+                delta: -amount,
+                min: Some(0),
+                max: None,
                 cond: None,
             },
             WriteOp::Add {
                 keyspace: "accounts".into(),
                 pk: tuple![2u64],
-                changes: vec![CounterChange::new(0, amount)],
+                delta: amount,
+                min: None,
+                max: None,
                 cond: None,
             },
         ],
@@ -800,58 +801,39 @@ async fn transfers_with_checked_arithmetic() {
     let TxnOutcome::Committed(out) = c.txn(&transfer(70)).await.unwrap() else {
         panic!("the transfer should commit");
     };
-    assert!(matches!(out[1], WriteOutcome::Added { counters, .. } if counters[0] == 70));
+    assert!(matches!(out[1], WriteOutcome::Added { value: 70, .. }));
     match c.txn(&transfer(70)).await.unwrap() {
         TxnOutcome::Aborted(failed) => assert_eq!(
             failed,
-            vec![(
-                TxnPart::Op(0),
-                Error::OutOfRange {
-                    change: 0,
-                    value: 30
-                }
-            )]
+            vec![(TxnPart::Op(0), Error::OutOfRange { value: 30 })]
         ),
         o => panic!("expected an abort, got {o:?}"),
     }
     let a = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();
     let b = c.get("accounts", &tuple![2u64]).await.unwrap().unwrap();
-    assert_eq!((a.counters[0], b.counters[0]), (30, 70));
-    assert_eq!(a.value, b"meta", "the value is untouched");
-    // Put keeps the counters; delete discards them, so a record created
-    // again starts from zero.
-    let v = c
-        .put("accounts", tuple![1u64], b"new".to_vec())
+    assert_eq!(
+        (a.value.as_slice(), b.value.as_slice()),
+        (&encode_number(30)[..], &encode_number(70)[..])
+    );
+    c.put("accounts", tuple![1u64], encode_number(5).to_vec())
         .await
         .unwrap();
-    let a = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();
-    assert_eq!((a.version, a.counters[0]), (v, 30));
-    c.write(&WriteOp::Delete {
-        keyspace: "accounts".into(),
-        pk: tuple![1u64],
-        cond: None,
-    })
-    .await
-    .unwrap();
-    c.put("accounts", tuple![1u64], b"again".to_vec())
+    let (version, balance) = c
+        .add("accounts", tuple![1u64], 1, None, Some(6))
         .await
         .unwrap();
+    assert_eq!(balance, 6);
     let a = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();
-    assert_eq!(a.counters, [0; 8]);
-    // An add on a missing record, and one past the 64-bit range.
-    assert_eq!(
-        c.add("accounts", tuple![9u64], &[CounterChange::new(0, 1)])
-            .await,
-        Err(Error::NotFound)
-    );
-    assert_eq!(
-        c.add("accounts", tuple![2u64], &[CounterChange::new(0, i64::MAX)])
-            .await,
-        Err(Error::OutOfRange {
-            change: 0,
-            value: 70
-        })
-    );
+    assert_eq!((a.version, decode_number(&a.value)), (version, Some(6)));
+    c.put("accounts", tuple![1u64], b"meta".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(
+        c.add("accounts", tuple![1u64], 1, None, None).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    let a = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();
+    assert_eq!(a.value, b"meta", "a refused add changes nothing");
 }
 
 async fn write_values(c: &Client, from: u64, to: u64) {
@@ -1568,8 +1550,7 @@ async fn transfers_across_ranges_keep_the_total_through_a_crash() {
     for ks in &names {
         c.create_keyspace(ks, &[]).await.unwrap();
         for a in 0..ACCOUNTS {
-            c.put(ks, tuple![a], Vec::new()).await.unwrap();
-            c.add(ks, tuple![a], &[CounterChange::new(0, FUNDS)])
+            c.put(ks, tuple![a], encode_number(FUNDS).to_vec())
                 .await
                 .unwrap();
         }
@@ -1592,7 +1573,9 @@ async fn transfers_across_ranges_keep_the_total_through_a_crash() {
                 let add = |ks: &str, a: u64, d: i64| WriteOp::Add {
                     keyspace: ks.into(),
                     pk: tuple![a],
-                    changes: vec![CounterChange::new(0, d).min(0)],
+                    delta: d,
+                    min: Some(0),
+                    max: None,
                     cond: None,
                 };
                 let t = Txn {
@@ -1629,8 +1612,9 @@ async fn transfers_across_ranges_keep_the_total_through_a_crash() {
     for ks in &names {
         for a in 0..ACCOUNTS {
             let r = c.get(ks, &tuple![a]).await.unwrap().unwrap();
-            assert!(r.counters[0] >= 0, "{ks} {a} overdrawn");
-            total += r.counters[0];
+            let bal = decode_number(&r.value).unwrap();
+            assert!(bal >= 0, "{ks} {a} overdrawn");
+            total += bal;
         }
     }
     assert_eq!(
@@ -2285,8 +2269,7 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
     for ks in &names {
         c.create_keyspace(ks, &[]).await.unwrap();
         for a in 0..ACCOUNTS {
-            c.put(ks, tuple![a], Vec::new()).await.unwrap();
-            c.add(ks, tuple![a], &[CounterChange::new(0, FUNDS)])
+            c.put(ks, tuple![a], encode_number(FUNDS).to_vec())
                 .await
                 .unwrap();
         }
@@ -2308,7 +2291,9 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
                 let add = |ks: &str, a: u64, d: i64| WriteOp::Add {
                     keyspace: ks.into(),
                     pk: tuple![a],
-                    changes: vec![CounterChange::new(0, d).min(0)],
+                    delta: d,
+                    min: Some(0),
+                    max: None,
                     cond: None,
                 };
                 let t = Txn {
@@ -2355,7 +2340,7 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
                 ..
             } => {
                 match record {
-                    Some(r) => state.insert((keyspace, pk), r.counters[0]),
+                    Some(r) => state.insert((keyspace, pk), decode_number(&r.value).unwrap()),
                     None => state.remove(&(keyspace, pk)),
                 };
                 events += 1;
@@ -2395,7 +2380,7 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
                 ..
             } => {
                 match record {
-                    Some(r) => state.insert((keyspace, pk), r.counters[0]),
+                    Some(r) => state.insert((keyspace, pk), decode_number(&r.value).unwrap()),
                     None => state.remove(&(keyspace, pk)),
                 };
             }
@@ -2410,8 +2395,12 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
             .unwrap()
             .unwrap();
         let r = c.get(ks, pk).await.unwrap().unwrap();
-        assert_eq!(then.counters[0], *v, "{ks} {pk:?} as of {w}");
-        assert_eq!(r.counters[0], *v, "{ks} {pk:?}");
+        assert_eq!(
+            decode_number(&then.value),
+            Some(*v),
+            "{ks} {pk:?} as of {w}"
+        );
+        assert_eq!(decode_number(&r.value), Some(*v), "{ks} {pk:?}");
     }
     for (_, n) in nodes {
         n.kill();

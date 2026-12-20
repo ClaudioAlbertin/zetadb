@@ -215,104 +215,59 @@ pub enum WriteOp {
         pk: Tuple,
         cond: Option<Condition>,
     },
-    /// Add to an existing record's counters, within bounds (R-API-7).
+    /// Add `delta` to a record whose value is a 64-bit integer, within
+    /// `[min, max]`; a missing record counts as zero (R-API-7).
     Add {
         keyspace: String,
         pk: Tuple,
-        changes: Vec<CounterChange>,
+        delta: i64,
+        min: Option<i64>,
+        max: Option<i64>,
         cond: Option<Condition>,
     },
 }
 
-/// A record's counters (R-DATA-2).
-pub type Counters = [i64; crate::limits::COUNTERS];
-
-/// One change of an `add` (R-API-7): `delta` added to counter `counter`,
-/// whose new value must lie in `[min, max]`; a missing bound is the end of
-/// the 64-bit range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CounterChange {
-    pub counter: u32,
-    pub delta: i64,
-    pub min: Option<i64>,
-    pub max: Option<i64>,
+/// A number as `add` reads and writes it in a record's value (R-API-7):
+/// eight bytes, little-endian.
+pub fn encode_number(n: i64) -> [u8; 8] {
+    n.to_le_bytes()
 }
 
-impl CounterChange {
-    /// Add `delta` to `counter`, with no bounds but the 64-bit range.
-    pub fn new(counter: u32, delta: i64) -> CounterChange {
-        CounterChange {
-            counter,
-            delta,
-            min: None,
-            max: None,
-        }
-    }
-
-    pub fn min(self, min: i64) -> CounterChange {
-        CounterChange {
-            min: Some(min),
-            ..self
-        }
-    }
-
-    pub fn max(self, max: i64) -> CounterChange {
-        CounterChange {
-            max: Some(max),
-            ..self
-        }
-    }
+/// The number a value holds, or `None` if it is not exactly eight bytes.
+pub fn decode_number(value: &[u8]) -> Option<i64> {
+    value.try_into().ok().map(i64::from_le_bytes)
 }
 
-/// Check an `add`'s changes without the record: how many, which counters,
-/// and bounds that can hold.
-pub fn check_changes(changes: &[CounterChange]) -> crate::error::Result<()> {
-    use crate::error::Error;
-    if changes.is_empty() {
-        return Err(Error::InvalidArgument("an add without changes".into()));
-    }
-    if changes.len() > crate::limits::MAX_ADD_CHANGES {
-        return Err(Error::LimitExceeded("changes per add"));
-    }
-    for c in changes {
-        if c.counter as usize >= crate::limits::COUNTERS {
-            return Err(Error::InvalidArgument(format!(
-                "no counter {}: counters are numbered 0 to {}",
-                c.counter,
-                crate::limits::COUNTERS - 1
-            )));
-        }
-        if c.min.unwrap_or(i64::MIN) > c.max.unwrap_or(i64::MAX) {
-            return Err(Error::InvalidArgument(
-                "a change's minimum exceeds its maximum".into(),
-            ));
-        }
+/// Check an `add`'s bounds without the record: `min` must not exceed `max`.
+pub fn check_add(min: Option<i64>, max: Option<i64>) -> crate::error::Result<()> {
+    if min.unwrap_or(i64::MIN) > max.unwrap_or(i64::MAX) {
+        return Err(crate::error::Error::InvalidArgument(
+            "an add's minimum exceeds its maximum".into(),
+        ));
     }
     Ok(())
 }
 
-/// Apply an `add`'s checked changes to `counters` (R-API-7), all or none.
-pub fn apply_changes(
-    counters: &Counters,
-    changes: &[CounterChange],
-) -> crate::error::Result<Counters> {
-    let mut out = *counters;
-    for (i, c) in changes.iter().enumerate() {
-        let slot = &mut out[c.counter as usize];
-        let value = *slot;
-        match value.checked_add(c.delta) {
-            Some(v) if v >= c.min.unwrap_or(i64::MIN) && v <= c.max.unwrap_or(i64::MAX) => {
-                *slot = v
-            }
-            _ => {
-                return Err(crate::error::Error::OutOfRange {
-                    change: i as u32,
-                    value,
-                });
-            }
-        }
+/// The sum an `add` writes (R-API-7), given the record's current value
+/// (`None`: no record, which counts as zero).
+pub fn apply_add(
+    value: Option<&[u8]>,
+    delta: i64,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> crate::error::Result<i64> {
+    let before = match value {
+        None => 0,
+        Some(v) => decode_number(v).ok_or_else(|| {
+            crate::error::Error::InvalidArgument(
+                "the record's value is not a 64-bit integer (eight bytes)".into(),
+            )
+        })?,
+    };
+    match before.checked_add(delta) {
+        Some(v) if v >= min.unwrap_or(i64::MIN) && v <= max.unwrap_or(i64::MAX) => Ok(v),
+        _ => Err(crate::error::Error::OutOfRange { value: before }),
     }
-    Ok(out)
 }
 
 impl WriteOp {
@@ -333,8 +288,8 @@ pub enum WriteOutcome {
     Written { version: u64 },
     /// A delete completed; `existed` says whether there was a record.
     Deleted { existed: bool },
-    /// An `add` completed: the record's new version and counters.
-    Added { version: u64, counters: Counters },
+    /// An `add` completed: the record's new version and value.
+    Added { version: u64, value: i64 },
 }
 
 /// A record as returned by reads. `keys` is sorted by (index name, key) and
@@ -345,7 +300,6 @@ pub struct Record {
     pub value: Vec<u8>,
     pub version: u64,
     pub keys: Vec<IndexKey>,
-    pub counters: Counters,
 }
 
 /// An ordered range over the primary key or a secondary index (R-DATA-6).
@@ -482,4 +436,47 @@ pub fn in_bounds(key: &Tuple, start: &Bound<Tuple>, end: &Bound<Tuple>) -> bool 
         Bound::Excluded(t) => key < t,
     };
     after_start && before_end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+
+    /// `add` reads eight little-endian bytes, counts a missing record as
+    /// zero, refuses any other value, and never wraps or leaves its bounds.
+    // spec: R-API-7
+    #[test]
+    fn add_reads_the_value_as_a_number() {
+        assert_eq!(
+            encode_number(-2),
+            [0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        );
+        assert_eq!(decode_number(&encode_number(i64::MIN)), Some(i64::MIN));
+        assert_eq!(decode_number(b"seven"), None);
+        assert_eq!(apply_add(None, 5, None, None), Ok(5));
+        assert_eq!(apply_add(Some(&encode_number(7)), -3, Some(0), None), Ok(4));
+        assert!(matches!(
+            apply_add(Some(b""), 1, None, None),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            apply_add(Some(&[0; 9]), 1, None, None),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            apply_add(Some(&encode_number(2)), -3, Some(0), None),
+            Err(Error::OutOfRange { value: 2 })
+        );
+        assert_eq!(
+            apply_add(Some(&encode_number(i64::MAX)), 1, None, None),
+            Err(Error::OutOfRange { value: i64::MAX })
+        );
+        assert_eq!(
+            apply_add(None, 3, None, Some(2)),
+            Err(Error::OutOfRange { value: 0 })
+        );
+        assert!(check_add(Some(1), Some(0)).is_err());
+        assert!(check_add(Some(0), Some(0)).is_ok());
+    }
 }

@@ -33,8 +33,8 @@ use hdrhistogram::Histogram;
 use zeta_client::Client;
 use zeta_core::rng::SimRng;
 use zeta_core::{
-    Condition, CounterChange, IndexDef, IndexKey, ScanRequest, Txn, TxnOutcome, TxnPart, WriteOp,
-    tuple,
+    Condition, IndexDef, IndexKey, ScanRequest, Txn, TxnOutcome, TxnPart, WriteOp, decode_number,
+    encode_number, tuple,
 };
 
 const PER_TENANT: u64 = 100;
@@ -51,12 +51,11 @@ fn ks(tenant: u64) -> String {
         n => format!("{KS}{}", tenant % n),
     }
 }
-/// W7: account id → balance in counter `BALANCE` (R-API-7), with an empty
-/// value; transfer id → debit account, credit account and amount.
+/// W7: account id → balance, a number in the value (R-API-7); transfer id
+/// → debit account, credit account and amount.
 const ACCOUNTS: &str = "accounts";
 const TRANSFERS: &str = "transfers";
 const OPENING_BALANCE: u64 = 1_000_000;
-const BALANCE: u32 = 0;
 
 #[derive(Clone)]
 struct Opts {
@@ -184,17 +183,19 @@ async fn zeta_transfer(
     amount: u64,
 ) -> Result<(), String> {
     let amount = amount as i64;
-    let add = |pk: u64, change: CounterChange| WriteOp::Add {
+    let add = |pk: u64, delta: i64, min: Option<i64>| WriteOp::Add {
         keyspace: ACCOUNTS.into(),
         pk: tuple![pk],
-        changes: vec![change],
+        delta,
+        min,
+        max: None,
         cond: None,
     };
     let txn = Txn {
         conditions: vec![],
         ops: vec![
-            add(debit, CounterChange::new(BALANCE, -amount).min(0)),
-            add(credit, CounterChange::new(BALANCE, amount)),
+            add(debit, -amount, Some(0)),
+            add(credit, amount, None),
             WriteOp::Put {
                 keyspace: TRANSFERS.into(),
                 pk: tuple![id],
@@ -964,32 +965,19 @@ async fn load_accounts(o: &Opts) {
             let (c, next, records) = (c.clone(), next.clone(), o.records);
             tasks.push(tokio::spawn(async move {
                 loop {
-                    // One transaction per 125 accounts, two operations
-                    // each, under the limit of 256.
+                    // One transaction per 125 accounts, under the limit
+                    // of 256 parts.
                     let from = next.fetch_add(125, Ordering::Relaxed);
                     if from >= records {
                         break;
                     }
                     let ops = (from..(from + 125).min(records))
-                        .flat_map(|id| {
-                            [
-                                WriteOp::Put {
-                                    keyspace: ACCOUNTS.into(),
-                                    pk: tuple![id],
-                                    value: Vec::new(),
-                                    keys: None,
-                                    cond: Some(Condition::NotExists),
-                                },
-                                WriteOp::Add {
-                                    keyspace: ACCOUNTS.into(),
-                                    pk: tuple![id],
-                                    changes: vec![CounterChange::new(
-                                        BALANCE,
-                                        OPENING_BALANCE as i64,
-                                    )],
-                                    cond: None,
-                                },
-                            ]
+                        .map(|id| WriteOp::Put {
+                            keyspace: ACCOUNTS.into(),
+                            pk: tuple![id],
+                            value: encode_number(OPENING_BALANCE as i64).to_vec(),
+                            keys: None,
+                            cond: Some(Condition::NotExists),
                         })
                         .collect();
                     let txn = Txn {
@@ -1048,8 +1036,8 @@ async fn check_ledger(o: &Opts) {
         loop {
             let page = c.scan(&req).await.expect("scan accounts");
             for item in &page.items {
-                total += u128::try_from(item.record.counters[BALANCE as usize])
-                    .expect("a balance never goes below zero");
+                let balance = decode_number(&item.record.value).expect("a balance is a number");
+                total += u128::try_from(balance).expect("a balance never goes below zero");
                 accounts += 1;
             }
             match page.cursor {

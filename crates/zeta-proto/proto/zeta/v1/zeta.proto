@@ -88,21 +88,18 @@ message PutRequest {
   Condition cond = 6;
 }
 
-// Add to an existing record's counters, within bounds (SPEC R-API-7).
+// Add `delta` to a record whose value is a 64-bit integer, eight bytes
+// little-endian; a missing record counts as zero. The sum must lie in
+// [min, max], a missing bound being the end of the 64-bit range
+// (SPEC R-API-7).
 message AddRequest {
+  reserved 3;
   string keyspace = 1;
   Tuple pk = 2;
-  repeated CounterChange changes = 3;
   Condition cond = 4;
-}
-
-// `delta` added to counter `counter` (0 to 7); the result must lie in
-// [min, max], a missing bound being the end of the 64-bit range.
-message CounterChange {
-  uint32 counter = 1;
-  sint64 delta = 2;
-  optional sint64 min = 3;
-  optional sint64 max = 4;
+  sint64 delta = 5;
+  optional sint64 min = 6;
+  optional sint64 max = 7;
 }
 
 message AddKeysRequest {
@@ -376,8 +373,7 @@ message Record {
   bytes value = 2;
   uint64 version = 3;
   repeated IndexKey keys = 4;
-  // The eight counters, or none when all are zero.
-  repeated sint64 counters = 5;
+  reserved 5;
 }
 
 message WriteResult {
@@ -385,7 +381,8 @@ message WriteResult {
   bool deleted = 2;    // true for deletes
   bool existed = 3;    // deletes only: whether a record existed
   bool added = 4;      // true for adds
-  repeated sint64 counters = 5; // adds only: all eight counters after it
+  reserved 5;
+  sint64 value = 6;    // adds only: the value after it
 }
 
 // Which part of a transaction failed: a condition or an operation, by its
@@ -463,10 +460,9 @@ message Error {
   string message = 2;
   // CONDITION_FAILED only.
   optional uint64 current_version = 3;
-  // OUT_OF_RANGE only: the first change out of its bounds, and the
-  // counter's value before it.
-  optional uint32 change = 4;
-  optional sint64 counter_value = 5;
+  reserved 4;
+  // OUT_OF_RANGE only: the value before the add.
+  optional sint64 value = 5;
   // OVERLOADED only: about how long to wait before retrying, when the
   // server can tell (R-LAT-2).
   optional uint32 retry_after_ms = 6;

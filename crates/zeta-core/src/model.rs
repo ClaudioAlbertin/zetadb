@@ -41,46 +41,40 @@ struct Rec {
     value: Vec<u8>,
     version: u64,
     keys: BTreeSet<IndexKey>,
-    counters: Counters,
 }
 
-/// R-API-7, written out independently of the engine's version: 128-bit
-/// arithmetic, then a range check.
-fn model_check_changes(changes: &[CounterChange]) -> Result<()> {
-    if changes.is_empty() {
-        return Err(Error::InvalidArgument("no changes".into()));
+/// R-API-7, written out independently of the engine's version: the value
+/// read by hand, 128-bit arithmetic, then a range check.
+fn model_add(value: Option<&[u8]>, delta: i64, min: Option<i64>, max: Option<i64>) -> Result<i64> {
+    if let (Some(lo), Some(hi)) = (min, max)
+        && lo > hi
+    {
+        return Err(Error::InvalidArgument(
+            "an add's minimum exceeds its maximum".into(),
+        ));
     }
-    if changes.len() > 8 {
-        return Err(Error::LimitExceeded("changes per add"));
-    }
-    for c in changes {
-        if c.counter > 7 {
-            return Err(Error::InvalidArgument("no such counter".into()));
+    let before = match value {
+        None => 0,
+        Some(v) if v.len() == 8 => {
+            let mut n: u64 = 0;
+            for (i, b) in v.iter().enumerate() {
+                n |= (*b as u64) << (8 * i);
+            }
+            n as i64
         }
-        if let (Some(lo), Some(hi)) = (c.min, c.max)
-            && lo > hi
-        {
-            return Err(Error::InvalidArgument("min above max".into()));
+        Some(_) => {
+            return Err(Error::InvalidArgument(
+                "the record's value is not a 64-bit integer (eight bytes)".into(),
+            ));
         }
+    };
+    let after = before as i128 + delta as i128;
+    let lo = min.map_or(i64::MIN as i128, |m| m as i128);
+    let hi = max.map_or(i64::MAX as i128, |m| m as i128);
+    if after < lo || after > hi {
+        return Err(Error::OutOfRange { value: before });
     }
-    Ok(())
-}
-
-fn model_add(mut counters: Counters, changes: &[CounterChange]) -> Result<Counters> {
-    for (i, c) in changes.iter().enumerate() {
-        let before = counters[c.counter as usize];
-        let after = before as i128 + c.delta as i128;
-        let lo = c.min.map_or(i64::MIN as i128, |m| m as i128);
-        let hi = c.max.map_or(i64::MAX as i128, |m| m as i128);
-        if after < lo || after > hi {
-            return Err(Error::OutOfRange {
-                change: i as u32,
-                value: before,
-            });
-        }
-        counters[c.counter as usize] = after as i64;
-    }
-    Ok(counters)
+    Ok(after as i64)
 }
 
 /// A transaction's shape: within the size limit, and with at least one
@@ -142,7 +136,6 @@ impl Keyspace {
             value: r.value.clone(),
             version: r.version,
             keys: r.keys.iter().cloned().collect(),
-            counters: r.counters,
         }
     }
 }
@@ -340,8 +333,12 @@ impl Model {
             WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => {
                 Some(ks.check_keys(keys)?)
             }
-            WriteOp::Add { changes, .. } => {
-                model_check_changes(changes)?;
+            WriteOp::Add { min, max, .. } => {
+                if min.unwrap_or(i64::MIN) > max.unwrap_or(i64::MAX) {
+                    return Err(Error::InvalidArgument(
+                        "an add's minimum exceeds its maximum".into(),
+                    ));
+                }
                 None
             }
             WriteOp::Delete { .. } => None,
@@ -354,23 +351,26 @@ impl Model {
             return Err(Error::ConditionFailed { current_version });
         }
         let old_keys = current.map(|r| r.keys.clone()).unwrap_or_default();
-        let counters = current.map(|r| r.counters).unwrap_or_default();
         let (new_keys, value) = match op {
-            WriteOp::Add { changes, .. } => {
-                let cur = current.ok_or(Error::NotFound)?.clone();
-                let counters = model_add(cur.counters, changes)?;
+            WriteOp::Add {
+                delta, min, max, ..
+            } => {
+                let sum = model_add(current.map(|r| &r.value[..]), *delta, *min, *max)?;
                 self.version += 1;
                 let version = self.version;
                 let ks = self.keyspaces.get_mut(op.keyspace()).unwrap();
                 ks.records.insert(
                     pk.clone(),
                     Rec {
+                        value: sum.to_le_bytes().to_vec(),
                         version,
-                        counters,
-                        ..cur
+                        keys: old_keys,
                     },
                 );
-                return Ok(WriteOutcome::Added { version, counters });
+                return Ok(WriteOutcome::Added {
+                    version,
+                    value: sum,
+                });
             }
             WriteOp::Put { value, .. } => {
                 (req_keys.unwrap_or_else(|| old_keys.clone()), value.clone())
@@ -425,7 +425,6 @@ impl Model {
                 value,
                 version,
                 keys: new_keys,
-                counters,
             },
         );
         Ok(WriteOutcome::Written { version })

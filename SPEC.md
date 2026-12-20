@@ -80,7 +80,8 @@ and gives the application explicit control over how each value can be found.
 
 - SQL, a query language, a query planner or optimizer, ad-hoc queries.
 - Looking inside values. Values are opaque bytes; the database never parses them.
-  Counters (R-DATA-2) sit beside the value, not in it.
+  The one exception is `add` (R-API-7), which reads a value as a 64-bit
+  integer for that operation alone; no schema says which values are numbers.
 - Server-side scripting or stored procedures.
 - Interactive transactions that hold locks across client round trips (§3.3).
 - Multi-tenancy and per-tenant quotas. The design MUST NOT rule them out,
@@ -138,15 +139,12 @@ conflict, the goal order in §1.2 settles it.
 - **R-DATA-2** A **record** has:
   - exactly one **primary key**, unique within the keyspace and never changed;
   - a **value**: an opaque byte blob;
-  - eight **counters**: signed 64-bit integers, numbered 0 to 7, zero until
-    changed. Unlike the value, the server computes on them, with bounds
-    (R-API-7), so a balance can change without a read-modify-write;
   - a **key set**: zero or more secondary keys, each belonging to one of the
     keyspace's indexes. A record MAY have several keys in the same index
     (e.g. one per tag);
   - a **version**: a 64-bit number assigned by the server, which increases
-    strictly with every change to the record, whether to its value, its keys or
-    its counters.
+    strictly with every change to the record, whether to its value or its
+    keys.
 - **R-DATA-3** Values are opaque, so the **client supplies the secondary keys**.
   The server stores each record's key set next to the record. Deleting a record
   therefore removes all of its index entries without the client listing them.
@@ -224,7 +222,6 @@ possible (§4.3).
 | Max keys per record (all indexes together) | 64 *(tbd)* |
 | Max conditions plus operations per transaction | 256 *(tbd)* |
 | Max scan page size | 1000 records or 4 MiB, whichever comes first *(tbd)* |
-| Max changes per `add` (R-API-7) | 8 *(tbd)* |
 | Max client sessions (R-API-6), per range | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
 
@@ -247,8 +244,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 | `add_keys(ks, pk, keys, cond?)` | Add secondary keys to an existing record. |
 | `remove_keys(ks, pk, keys, cond?)` | Remove secondary keys from a record. |
 | `delete(ks, pk, cond?)` | Removes the record and all its index entries. |
-| `add(ks, pk, changes[], cond?)` | Add signed amounts to an existing record's counters, each within bounds (R-API-7). |
-| `get(ks, pk)` | Returns `{value, version, keys, counters}` or not-found. |
+| `add(ks, pk, delta, min?, max?, cond?)` | Add a signed amount to a record whose value is a 64-bit integer, within bounds (R-API-7). |
+| `get(ks, pk)` | Returns `{value, version, keys}` or not-found. |
 | `get_by(ks, index, key)` | Exact lookup on a unique index. |
 | `scan(ks, index_or_primary, range, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
 | `txn(conds[], ops[])` | Atomic multi-record transaction (§3.3). |
@@ -260,9 +257,10 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     failure is returned:
     1. keyspace, keys and limits;
     2. the condition;
-    3. whether the record exists, for `add_keys`, `remove_keys` and `add`,
-       which fail with `NotFound` if it does not;
-    4. the key-count limit after merging, or for `add` the counters' bounds;
+    3. whether the record exists, for `add_keys` and `remove_keys`, which
+       fail with `NotFound` if it does not;
+    4. the key-count limit after merging, or for `add` that the value is a
+       number and the result within its bounds;
     5. unique constraints.
 
     A failed operation changes nothing.
@@ -325,26 +323,28 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     unknown (R-API-5). If its deadline passes after any attempt may have
     run, a write's outcome is reported unknown, never `DEADLINE_EXCEEDED`.
 
-- **R-API-7** [PROPOSED] **Checked arithmetic** (P7, E-0076).
-  - **Changes.** `add` applies its changes in order. Each names a counter,
-    a signed `delta`, and optional bounds `min` and `max`. The counter's new
-    value must lie in `[min, max]`, inclusive; a missing bound is the end of
-    the 64-bit range, so arithmetic never wraps. A change must name a counter
-    from 0 to 7, `min` must not exceed `max`, and an `add` has between one
-    and eight changes (§2.3); otherwise it is refused as an invalid argument
-    or over a limit.
-  - **Out of range.** If any change's result would fall outside its bounds,
-    the operation fails with `OUT_OF_RANGE`, naming the first such change
-    and the counter's value before it, and changes nothing.
-  - **Outcome.** On success the record gets a new version, and the outcome
-    carries the new values of all eight counters.
-  - **Other operations.** `put`, `add_keys` and `remove_keys` leave the
-    counters as they are; a new record's are zero. `delete` discards them.
-    Reads return them.
+- **R-API-7** [PROPOSED] **Atomic add** (P7, E-0076, E-0147).
+  - **The operation.** `add` reads the record's value as a signed 64-bit
+    integer, eight bytes little-endian, adds a signed `delta` and writes the
+    sum back as the value. The sum must lie in `[min, max]`, inclusive; a
+    missing bound is the end of the 64-bit range, so arithmetic never wraps.
+    If `min` exceeds `max` the request is refused as an invalid argument.
+  - **A missing record** counts as zero: `add` creates it, with no secondary
+    keys. A condition (R-API-1) can require the record to exist.
+  - **Not a number.** If the record's value is not exactly eight bytes, the
+    operation fails as an invalid argument and changes nothing.
+  - **Out of range.** If the sum would fall outside the bounds, the
+    operation fails with `OUT_OF_RANGE`, carrying the value before it, and
+    changes nothing.
+  - **Outcome.** On success the record gets a new version, keeps its keys,
+    and the outcome carries the new value as a number.
+  - **Otherwise a value like any other.** `put` sets a number by writing its
+    eight bytes, reads return the bytes, and nothing else treats the value
+    as a number.
   - **Transfers.** In a transaction a failed `add` aborts it (R-TXN-8). A
-    transfer is a transaction of two adds, with `min: 0` on the debit: it
-    needs no read and no version condition, so concurrent transfers on a
-    hot account never conflict with each other.
+    transfer is a transaction of two adds on two records, with `min: 0` on
+    the debit: it needs no read and no version condition, so concurrent
+    transfers on a hot account never conflict with each other.
 
 ### 3.2 Consistency [PROPOSED]
 
@@ -517,7 +517,7 @@ version.
   state changed since, at its latest state; a record changed several times
   between two watermarks may be delivered once.
 - **R-CDC-2** Each event carries: keyspace, primary key, kind (`put` or
-  `delete`), and for a `put` the record's value, key set, counters and
+  `delete`), and for a `put` the record's value, key set and
   version; and the commit timestamp of that state. Events carry no
   transaction id and no previous value.
 - **R-CDC-3** **Ordering and watermarks.** Events for one record arrive in

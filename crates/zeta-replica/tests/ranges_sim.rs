@@ -1069,7 +1069,7 @@ impl Sim {
             .filter(|(f, _)| f.keyspace != KS)
             .flat_map(|(_, s)| s.iter())
             .filter(|(pk, _)| **pk < tuple![LOG_PK])
-            .map(|(_, r)| r.counters[0])
+            .map(|(_, r)| decode_number(&r.value).expect("an account holds a number"))
             .collect();
         if accounts.len() == RANGES.len() * ACCOUNTS as usize {
             let total: i64 = accounts.iter().sum();
@@ -1174,7 +1174,9 @@ impl Sim {
         let add = |(r, a, d): (u32, u64, i64)| WriteOp::Add {
             keyspace: acct_ks(r),
             pk: tuple![a],
-            changes: vec![CounterChange::new(0, d).min(0)],
+            delta: d,
+            min: Some(0),
+            max: None,
             cond: None,
         };
         let txn = Txn {
@@ -1369,7 +1371,7 @@ impl Sim {
                             .get(&ks, &tuple![a])
                             .ok()
                             .flatten()
-                            .is_some_and(|rec| rec.counters[0] == FUNDS)
+                            .is_some_and(|rec| decode_number(&rec.value) == Some(FUNDS))
                     });
                     let cat = x.db().catalog();
                     if cat.by_name.contains_key(KS) && funded {
@@ -1397,21 +1399,13 @@ impl Sim {
                             // its condition.
                             let ops = (0..ACCOUNTS)
                                 .flat_map(|a| {
-                                    [
-                                        WriteOp::Put {
-                                            keyspace: ks.clone(),
-                                            pk: tuple![a],
-                                            value: Vec::new(),
-                                            keys: None,
-                                            cond: None,
-                                        },
-                                        WriteOp::Add {
-                                            keyspace: ks.clone(),
-                                            pk: tuple![a],
-                                            changes: vec![CounterChange::new(0, FUNDS)],
-                                            cond: None,
-                                        },
-                                    ]
+                                    [WriteOp::Put {
+                                        keyspace: ks.clone(),
+                                        pk: tuple![a],
+                                        value: encode_number(FUNDS).to_vec(),
+                                        keys: None,
+                                        cond: None,
+                                    }]
                                 })
                                 .collect();
                             let txn = Txn {
@@ -1670,7 +1664,7 @@ fn check_transfers(sim: &mut Sim, ctx: &str) {
             );
             for a in 0..ACCOUNTS {
                 let got = x.db().get(&acct_ks(r), &tuple![a]).unwrap().unwrap();
-                let bal = got.counters[0];
+                let bal = decode_number(&got.value).expect("an account holds a number");
                 assert!(
                     bal >= 0,
                     "{ctx}: node {id} account {r}/{a} overdrawn: {bal}"

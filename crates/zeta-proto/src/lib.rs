@@ -7,9 +7,8 @@ use std::ops::Bound;
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
 use zeta_core::{
-    BatchOp, Component, Condition, CounterChange, Counters, CrossOp, CrossOutcome, Error, IndexDef,
-    IndexKey, Origin, Record, ScanItem, Target, Tuple, Txn, TxnCondition, TxnOutcome, TxnPart,
-    WriteOp, WriteOutcome,
+    BatchOp, Component, Condition, CrossOp, CrossOutcome, Error, IndexDef, IndexKey, Origin,
+    Record, ScanItem, Target, Tuple, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
 };
 
 mod generated {
@@ -322,25 +321,7 @@ pub fn record_to_pb(r: Record) -> pb::Record {
         value: Bytes::from(r.value),
         version: r.version,
         keys: keys_to_pb(&r.keys),
-        counters: counters_to_pb(&r.counters),
     }
-}
-
-/// Counters travel as all eight, or none when all are zero.
-fn counters_to_pb(c: &Counters) -> Vec<i64> {
-    if c.iter().all(|&v| v == 0) {
-        Vec::new()
-    } else {
-        c.to_vec()
-    }
-}
-
-fn counters_from_pb(c: &[i64]) -> Result<Counters, Error> {
-    if c.is_empty() {
-        return Ok(Counters::default());
-    }
-    c.try_into()
-        .map_err(|_| bad("counters must be eight or none"))
 }
 
 pub fn record_from_pb(r: pb::Record) -> Result<Record, Error> {
@@ -349,7 +330,6 @@ pub fn record_from_pb(r: pb::Record) -> Result<Record, Error> {
         value: r.value.to_vec(),
         version: r.version,
         keys: keys_from_pb(r.keys)?,
-        counters: counters_from_pb(&r.counters)?,
     })
 }
 
@@ -407,20 +387,16 @@ pub fn write_op_to_pb(op: &WriteOp) -> pb::request::Op {
         WriteOp::Add {
             keyspace,
             pk,
-            changes,
+            delta,
+            min,
+            max,
             cond,
         } => Op::Add(pb::AddRequest {
             keyspace: keyspace.clone(),
             pk: Some(tuple_to_pb(pk)),
-            changes: changes
-                .iter()
-                .map(|c| pb::CounterChange {
-                    counter: c.counter,
-                    delta: c.delta,
-                    min: c.min,
-                    max: c.max,
-                })
-                .collect(),
+            delta: *delta,
+            min: *min,
+            max: *max,
             cond: cond_to_pb(cond),
         }),
     }
@@ -461,16 +437,9 @@ pub fn write_op_from_pb(op: pb::request::Op) -> Result<WriteOp, Error> {
         Op::Add(a) => WriteOp::Add {
             keyspace: a.keyspace,
             pk: tuple_from_pb(a.pk)?,
-            changes: a
-                .changes
-                .into_iter()
-                .map(|c| CounterChange {
-                    counter: c.counter,
-                    delta: c.delta,
-                    min: c.min,
-                    max: c.max,
-                })
-                .collect(),
+            delta: a.delta,
+            min: a.min,
+            max: a.max,
             cond: cond_from_pb(a.cond)?,
         },
         _ => return Err(bad("not a write operation")),
@@ -936,10 +905,10 @@ pub fn write_outcome_to_pb(o: WriteOutcome) -> pb::WriteResult {
             existed,
             ..Default::default()
         },
-        WriteOutcome::Added { version, counters } => pb::WriteResult {
+        WriteOutcome::Added { version, value } => pb::WriteResult {
             version,
             added: true,
-            counters: counters.to_vec(),
+            value,
             ..Default::default()
         },
     }
@@ -954,11 +923,7 @@ pub fn write_outcome_from_pb(w: pb::WriteResult) -> Result<WriteOutcome, Error> 
     } else if w.added {
         WriteOutcome::Added {
             version: w.version,
-            counters: w
-                .counters
-                .as_slice()
-                .try_into()
-                .map_err(|_| bad("an add's result carries eight counters"))?,
+            value: w.value,
         }
     } else {
         WriteOutcome::Written { version: w.version }
@@ -1004,9 +969,9 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::NotResolved { resolved } => resolved.to_string(),
         _ => String::new(),
     };
-    let (change, counter_value) = match e {
-        Error::OutOfRange { change, value } => (Some(*change), Some(*value)),
-        _ => (None, None),
+    let value = match e {
+        Error::OutOfRange { value } => Some(*value),
+        _ => None,
     };
     let retry_after_ms = match e {
         Error::Overloaded { retry_after_ms } => *retry_after_ms,
@@ -1016,8 +981,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         code: code as i32,
         message,
         current_version,
-        change,
-        counter_value,
+        value,
         retry_after_ms,
     }
 }
@@ -1053,9 +1017,9 @@ pub fn error_from_pb(e: pb::Error) -> Error {
             leader: if m.is_empty() { None } else { Some(m) },
         },
         C::SessionExpired => Error::SessionExpired,
-        C::OutOfRange => match (e.change, e.counter_value) {
-            (Some(change), Some(value)) => Error::OutOfRange { change, value },
-            _ => Error::Unavailable("malformed OUT_OF_RANGE error".into()),
+        C::OutOfRange => match e.value {
+            Some(value) => Error::OutOfRange { value },
+            None => Error::Unavailable("malformed OUT_OF_RANGE error".into()),
         },
         C::Conflict => Error::Conflict,
         C::Locked => {
@@ -1143,12 +1107,18 @@ mod tests {
                 WriteOp::Add {
                     keyspace: "a".into(),
                     pk: tuple![1u64],
-                    changes: vec![
-                        CounterChange::new(0, -7).min(0),
-                        CounterChange::new(7, i64::MAX).max(i64::MAX),
-                        CounterChange::new(2, 1).min(-3).max(3),
-                    ],
+                    delta: -7,
+                    min: Some(0),
+                    max: None,
                     cond: Some(Condition::Exists),
+                },
+                WriteOp::Add {
+                    keyspace: "a".into(),
+                    pk: tuple![2u64],
+                    delta: i64::MIN,
+                    min: None,
+                    max: Some(i64::MAX),
+                    cond: None,
                 },
                 WriteOp::RemoveKeys {
                     keyspace: "a".into(),
@@ -1170,16 +1140,10 @@ mod tests {
                 WriteOutcome::Deleted { existed: false },
                 WriteOutcome::Added {
                     version: 9,
-                    counters: [0, -1, i64::MIN, i64::MAX, 0, 0, 0, 5],
+                    value: i64::MIN,
                 },
             ]),
-            TxnOutcome::Aborted(vec![(
-                TxnPart::Op(1),
-                Error::OutOfRange {
-                    change: 0,
-                    value: 2,
-                },
-            )]),
+            TxnOutcome::Aborted(vec![(TxnPart::Op(1), Error::OutOfRange { value: 2 })]),
             TxnOutcome::Aborted(vec![
                 (
                     TxnPart::Condition(0),
@@ -1226,10 +1190,7 @@ mod tests {
             },
             Error::NotLeader { leader: None },
             Error::SessionExpired,
-            Error::OutOfRange {
-                change: 3,
-                value: -5,
-            },
+            Error::OutOfRange { value: -5 },
             Error::NotLeader {
                 leader: Some("10.0.0.1:7400".into()),
             },
