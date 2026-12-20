@@ -1,0 +1,15 @@
+[package]
+name = "zeta-cli"
+description = "The zeta command: operate a Zeta cluster."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zeta"
+path = "src/main.rs"
+
+[dependencies]
+zeta-client.workspace = true
+tokio.workspace = true

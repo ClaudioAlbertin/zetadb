@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/zeta-core", "crates/zeta-proto", "crates/zeta-server", "crates/zeta-client",
-    "crates/zeta-replica", "crates/zeta-bench"]
+    "crates/zeta-replica", "crates/zeta-bench", "crates/zeta-cli"]
 
 [workspace.package]
 version = "0.1.0"

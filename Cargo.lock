@@ -3096,6 +3096,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeta-cli"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "zeta-client",
+]
+
+[[package]]
 name = "zeta-client"
 version = "0.1.0"
 dependencies = [

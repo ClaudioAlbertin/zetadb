@@ -1,0 +1,159 @@
+//! The `zeta` command: operate a Zeta cluster through any of its nodes
+//! (R-REPL-4b, R-HA-5).
+
+use std::process::ExitCode;
+use zeta_client::{Client, Node};
+
+const USAGE: &str = "\
+usage: zeta [--server ADDR]... COMMAND
+
+Commands:
+  nodes                         list the cluster's nodes
+  nodes remove SLOT...          remove nodes from the cluster for good
+  nodes admit SLOT...           let removed nodes back in, with empty data
+  zone evacuate ZONE --surviving
+  zone evacuate ZONE --to NEW-ZONE
+                                remove every node of a lost zone; the
+                                surviving nodes, or new nodes started in
+                                NEW-ZONE, hold its replicas
+
+Options:
+  --server ADDR   a node's client address (host:port); repeat for several.
+                  Default: $ZETA_SERVER, else 127.0.0.1:7400.";
+
+enum Command {
+    List,
+    Remove(Vec<u64>),
+    Admit(Vec<u64>),
+    Evacuate(String),
+}
+
+fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
+    let mut servers = Vec::new();
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--server" => servers.push(it.next().ok_or("--server needs an address")?.clone()),
+            "-h" | "--help" => return Err(String::new()),
+            _ => rest.push(a.as_str()),
+        }
+    }
+    if servers.is_empty() {
+        servers.push(std::env::var("ZETA_SERVER").unwrap_or_else(|_| "127.0.0.1:7400".into()));
+    }
+    let slots = |s: &[&str]| -> Result<Vec<u64>, String> {
+        if s.is_empty() {
+            return Err("name at least one node by its slot".into());
+        }
+        s.iter()
+            .map(|x| x.parse().map_err(|_| format!("not a slot: {x}")))
+            .collect()
+    };
+    let cmd = match rest.as_slice() {
+        ["nodes"] | ["nodes", "list"] => Command::List,
+        ["nodes", "remove", s @ ..] => Command::Remove(slots(s)?),
+        ["nodes", "admit", s @ ..] => Command::Admit(slots(s)?),
+        ["zone", "evacuate", zone, "--surviving"] | ["zone", "evacuate", zone, "--to", _] => {
+            Command::Evacuate((*zone).into())
+        }
+        ["zone", "evacuate", ..] => {
+            return Err("zone evacuate needs --surviving or --to NEW-ZONE".into());
+        }
+        _ => return Err(String::new()),
+    };
+    Ok((servers, cmd))
+}
+
+fn print(nodes: &[Node]) {
+    println!("{:>4}  {:<28}  {:<16}  STATE", "SLOT", "ADDRESS", "ZONE");
+    for n in nodes {
+        let state = match (n.removed, n.member, n.live) {
+            (true, true, _) => "removed, leaving",
+            (true, false, _) => "removed",
+            (false, true, true) => "member",
+            (false, true, false) => "member, down",
+            (false, false, _) => "joining",
+        };
+        let or = |s: &str| {
+            if s.is_empty() {
+                "-".to_string()
+            } else {
+                s.to_string()
+            }
+        };
+        println!(
+            "{:>4}  {:<28}  {:<16}  {state}",
+            n.slot,
+            or(&n.addr),
+            or(&n.zone)
+        );
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (servers, cmd) = match parse(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            if !e.is_empty() {
+                eprintln!("zeta: {e}\n");
+            }
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let c = match Client::connect_cluster(&servers).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "zeta: cannot reach the cluster at {}: {e}",
+                servers.join(", ")
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let r = match cmd {
+        Command::List => c.nodes().await,
+        Command::Remove(s) => c.remove_nodes(&s).await,
+        Command::Admit(s) => c.admit_nodes(&s).await,
+        Command::Evacuate(z) => c.evacuate_zone(&z).await,
+    };
+    match r {
+        Ok(nodes) => {
+            print(&nodes);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("zeta: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn parses_the_commands() {
+        let (servers, cmd) = parse(&args("--server a:1 --server b:2 nodes remove 4 5")).unwrap();
+        assert_eq!(servers, ["a:1", "b:2"]);
+        assert!(matches!(cmd, Command::Remove(s) if s == [4, 5]));
+        assert!(matches!(parse(&args("nodes")).unwrap().1, Command::List));
+        assert!(matches!(parse(&args("nodes admit 3")).unwrap().1, Command::Admit(s) if s == [3]));
+        assert!(matches!(
+            parse(&args("zone evacuate b --to d")).unwrap().1,
+            Command::Evacuate(z) if z == "b"
+        ));
+        assert!(parse(&args("zone evacuate b")).is_err());
+        assert!(parse(&args("nodes remove")).is_err());
+        assert!(parse(&args("nodes remove x")).is_err());
+        assert!(parse(&args("frobnicate")).is_err());
+    }
+}

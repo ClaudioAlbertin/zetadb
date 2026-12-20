@@ -195,7 +195,36 @@ so they can reach it. The new node joins every range, copies its data
 from the others, and becomes a voter once caught up. For now every node
 holds a replica of every range, so growing adds copies rather than
 spreading data. Grow by one node per zone at a time, so that no zone
-ever holds half the nodes. A cluster cannot shrink.
+ever holds half the nodes.
+
+**Removing nodes.** A node that is down is still a member: the cluster
+waits for it. To take nodes out for good, name them by slot:
+
+```bash
+zeta --server zeta-0.zeta-peers:7400 nodes remove 5 4
+```
+
+Every range takes their replicas out, one at a time. Zeta refuses a
+removal that would leave the remaining nodes without a live majority.
+`zeta nodes` lists the nodes with their zones and states. A removed
+node stays out: it reports not ready, and refuses to start on its old
+data. To bring one back, run `zeta nodes admit SLOT`, then start it with
+an empty data directory; it joins as a new replica. On Kubernetes, the
+chart still refuses to lower `replicas`, so pods of removed nodes keep
+running, unready, until that is solved (T-068). `zeta` is in the image:
+`kubectl exec zeta-0 -- zeta nodes`.
+
+**A lost zone.** The cluster keeps running on the other zones while
+they hold a majority, and the zone's nodes catch up when it returns. If
+it will not return, remove its nodes:
+
+```bash
+zeta zone evacuate eu-west-1b --surviving
+```
+
+The surviving nodes already hold every range. To restore the replica
+count, add nodes in another zone (`--to` says which; they join as any
+new node does).
 
 **A lost disk.** A node whose data is gone (a failed disk, a deleted
 volume) is restarted with the same id and an empty data directory. It
@@ -218,6 +247,7 @@ compaction. Change feeds keep each deletion for a day.
 - Ranges that split and move by themselves; until then the range count
   is fixed when the cluster is created, and every node holds every
   range.
-- Removing nodes (shrinking).
+- Shrinking a Kubernetes cluster through the chart (T-068).
+- The gRPC gateway (R-WIRE-5).
 - Authentication and TLS: run Zeta on a private network only.
 - Clients outside the cluster's Kubernetes namespace (T-067).
