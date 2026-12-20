@@ -23,6 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use crate::Ctx;
+use zeta_core::layout;
 
 /// Connections served at once; more are closed at once.
 const MAX_CONNS: usize = 64;
@@ -135,6 +136,13 @@ async fn respond(stream: &mut TcpStream, code: u16, kind: &str, body: &str) -> s
 /// then that dead replica still counts towards each quorum, and a rolling
 /// restart that moved on would stop the cluster.
 fn readiness(ctx: &Ctx) -> Result<(), String> {
+    if ctx.dbs[layout::META_RANGE as usize]
+        .nodes()
+        .get(&ctx.cfg.id)
+        .is_some_and(|n| n.removed)
+    {
+        return Err("this node was removed from the cluster".into());
+    }
     for (r, l) in ctx.leaders.iter().enumerate() {
         if l.load(Ordering::Acquire) == 0 {
             return Err(format!("range {r} has no leader that this node knows of"));

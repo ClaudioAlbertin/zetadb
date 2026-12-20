@@ -257,12 +257,14 @@ Still to do:
   (R-K8S-6), probes on the admin endpoint, a PodDisruptionBudget and
   zone spreading. Membership changes (E-0113, E-0114): a pod that lost
   its volume rejoins as a new replica, and the cluster grows when the
-  size is raised. Next: zone detection and a run on a real multi-zone
-  cluster (T-050).
+  size is raised. Zone detection (E-0149) and removing nodes for good
+  (E-0150). Next: a run on a real multi-zone cluster (T-050).
 - **Operations.**
   - Rebalancing, and leader balancing by zone and load (leaders already
     spread over nodes by a fixed preference, E-0089).
-  - `zeta zone evacuate` (R-HA-5).
+  - `zeta zone evacuate` (R-HA-5): done while every node holds every
+    range (E-0150); with placed replicas (T-056) it must also rebuild
+    the zone's replicas elsewhere.
   - Graceful drains.
 - **Interfaces.** Metrics, the status endpoint and the gRPC gateway (R-OBS-*,
   R-WIRE-3, R-WIRE-5). Begun (E-0108): the admin endpoint serves

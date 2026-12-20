@@ -25,8 +25,11 @@ use crate::types::*;
 use crate::vfs::Vfs;
 
 mod meta;
+mod nodes;
 pub use meta::{CatalogInstall, Directory};
 use meta::{load_catalog_version, load_directory};
+pub use nodes::{MAX_NODE_CHANGE, MAX_ZONE_BYTES, NodeChange, NodeInfo};
+use nodes::{Nodes, load_nodes};
 
 pub type DbOptions = LsmOptions;
 
@@ -47,6 +50,8 @@ pub struct Db {
     catalog: RwLock<Arc<Catalog>>,
     /// The meta range's directory: empty in every other range.
     directory: RwLock<Arc<Directory>>,
+    /// The meta range's table of nodes: empty in every other range.
+    nodes: RwLock<Arc<Nodes>>,
     /// The directory version this range's catalog matches (R-PART-6).
     catalog_version: std::sync::atomic::AtomicU64,
     /// How many installs this range's catalog has applied.
@@ -111,6 +116,7 @@ impl Db {
         let sys = layout::system_ks(0);
         let (catalog, state) = load_state(sys, &store)?;
         let directory = load_directory(sys, &store)?;
+        let nodes = load_nodes(sys, &store)?;
         let (catalog_version, catalog_installs) = load_catalog_version(sys, &store)?;
         // Each flushed memtable ends with the write that recorded its tag.
         let t = store.durable_tag();
@@ -128,6 +134,7 @@ impl Db {
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             catalog: RwLock::new(Arc::new(catalog)),
             directory: RwLock::new(Arc::new(directory)),
+            nodes: RwLock::new(Arc::new(nodes)),
             catalog_version: std::sync::atomic::AtomicU64::new(catalog_version),
             catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),
             locks: std::sync::atomic::AtomicU64::new(state.locks),
@@ -148,6 +155,7 @@ impl Db {
         let sys = layout::system_ks(range);
         let (catalog, state) = load_state(sys, &store)?;
         let directory = load_directory(sys, &store)?;
+        let nodes = load_nodes(sys, &store)?;
         let (catalog_version, catalog_installs) = load_catalog_version(sys, &store)?;
         Ok(Db {
             store,
@@ -157,6 +165,7 @@ impl Db {
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             catalog: RwLock::new(Arc::new(catalog)),
             directory: RwLock::new(Arc::new(directory)),
+            nodes: RwLock::new(Arc::new(nodes)),
             catalog_version: std::sync::atomic::AtomicU64::new(catalog_version),
             catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),
             locks: std::sync::atomic::AtomicU64::new(state.locks),
@@ -509,6 +518,8 @@ impl Db {
         *self.catalog.write().expect("catalog lock poisoned") = Arc::new(catalog);
         *self.directory.write().expect("directory lock poisoned") =
             Arc::new(load_directory(self.sys, &self.store)?);
+        *self.nodes.write().expect("nodes lock poisoned") =
+            Arc::new(load_nodes(self.sys, &self.store)?);
         let (version, installs) = load_catalog_version(self.sys, &self.store)?;
         self.catalog_version
             .store(version, std::sync::atomic::Ordering::Release);

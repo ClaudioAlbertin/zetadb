@@ -35,7 +35,7 @@ mod metrics;
 pub mod vfs;
 pub mod zone;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,8 +53,8 @@ use zeta_core::hlc::Hlc;
 use zeta_core::lsm::Lsm;
 use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{
-    BatchOp, CrossOp, CrossOutcome, Db, DbOptions, Error, IndexDef, ScanRequest, TxnOutcome, coord,
-    layout,
+    BatchOp, CrossOp, CrossOutcome, Db, DbOptions, Error, IndexDef, NodeChange, ScanRequest,
+    TxnOutcome, coord, layout,
 };
 use zeta_proto::{
     self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_HELLO, MSG_PEER,
@@ -282,6 +282,8 @@ enum Input {
     CreateIndex(u32, String, IndexDef, oneshot::Sender<Result<Reply, Error>>),
     /// Register a client session (R-API-6).
     RegisterSession(u32, u128, oneshot::Sender<Result<Reply, Error>>),
+    /// Change the meta range's table of nodes (R-REPL-4b).
+    Nodes(u32, pb::NodesRequest, oneshot::Sender<Result<Reply, Error>>),
     Read(u32, oneshot::Sender<Result<(), Error>>),
     /// Hand off leadership (R-HA-4), then stop; acknowledged when done.
     Shutdown(smpsc::Sender<()>),
@@ -343,6 +345,7 @@ impl Input {
             Input::CreateKeyspace(r, ..)
             | Input::CreateIndex(r, ..)
             | Input::RegisterSession(r, ..)
+            | Input::Nodes(r, ..)
             | Input::Read(r, _) => Some(*r),
             Input::Shutdown(_) | Input::Kill | Input::Persisted => None,
         }
@@ -355,6 +358,7 @@ impl Input {
             Input::CreateKeyspace(..)
             | Input::CreateIndex(..)
             | Input::RegisterSession(..)
+            | Input::Nodes(..)
             | Input::Read(..) => Some(SMALL_REQUEST),
             Input::Raft(..)
             | Input::Peer(..)
@@ -478,6 +482,7 @@ pub struct Server {
     leaders: Arc<Vec<AtomicU64>>,
     id: u64,
     announce: Option<tokio::task::JoinHandle<()>>,
+    zone_report: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Ctx {
@@ -612,6 +617,9 @@ impl Server {
         }
         check_log_dir(&cfg)?;
         pair_log_dir(&cfg)?;
+        if cfg.data.join(REMOVED_FILE).exists() {
+            return Err(removed_error(cfg.id));
+        }
         check_ranges(&cfg)?;
         let vfs: Arc<dyn zeta_core::vfs::Vfs> =
             Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
@@ -742,6 +750,11 @@ impl Server {
             .unzip();
         let dbs: Vec<Arc<Db>> = dbs;
         let meta = dbs[layout::META_RANGE as usize].clone();
+        // A node removed from the cluster stays out (R-REPL-4b): it comes
+        // back only with empty data, as a new replica, once admitted.
+        if meta.nodes().get(&cfg.id).is_some_and(|n| n.removed) {
+            return Err(removed_error(cfg.id));
+        }
         // The clock of read gates and the pacer.
         let epoch = Instant::now();
         let members: Members = Arc::default();
@@ -788,6 +801,8 @@ impl Server {
                 book: book.clone(),
                 book_seen: 0,
                 next_reconcile: Instant::now(),
+                heard: HashMap::new(),
+                marked_removed: false,
                 meta: meta.clone(),
                 installs: HashMap::new(),
                 single,
@@ -852,6 +867,11 @@ impl Server {
         // A joining node keeps telling its peers it is there until it is a
         // voter in every range (E-0114).
         let announce = (id != slot_of(id)).then(|| tokio::spawn(announce(ctx.clone())));
+        let zone_report = ctx
+            .cfg
+            .zone
+            .clone()
+            .map(|z| tokio::spawn(report_zone(ctx.clone(), z)));
         // The admin endpoint is not on the data path: a node that cannot
         // open it still serves, and says so (its readiness probe fails).
         let admin = match ctx.cfg.admin {
@@ -900,6 +920,7 @@ impl Server {
             _wake: wake_tx,
             id,
             announce,
+            zone_report,
         })
     }
 
@@ -946,6 +967,9 @@ impl Server {
         if let Some(a) = &self.announce {
             a.abort();
         }
+        if let Some(a) = &self.zone_report {
+            a.abort();
+        }
     }
 
     /// Stop abruptly, as in a crash: no hand-off.
@@ -955,6 +979,9 @@ impl Server {
             a.abort();
         }
         if let Some(a) = &self.announce {
+            a.abort();
+        }
+        if let Some(a) = &self.zone_report {
             a.abort();
         }
         let _ = self.input.send(Input::Kill);
@@ -988,6 +1015,12 @@ struct Driver {
     book: Arc<PeerBook>,
     book_seen: u64,
     next_reconcile: Instant,
+    /// When this node, leading a range, last heard from each member
+    /// (R-REPL-4b). Raft's own flag of it is cleared every election
+    /// timeout, so on its own it flickers.
+    heard: HashMap<u64, Instant>,
+    /// Whether this thread marked the data directory as removed.
+    marked_removed: bool,
     /// This node's replica of the meta range, whose directory the ranges
     /// this thread leads install from (R-PART-6).
     meta: Arc<Db>,
@@ -1165,6 +1198,25 @@ impl Driver {
             .map(|(slot, (id, _))| (*slot, *id))
             .collect();
         let me = self.id;
+        let removed = self.meta.removed_nodes();
+        if !self.marked_removed && removed.contains(&self.cfg.id) {
+            match write_file(&self.cfg.data, REMOVED_FILE, "removed from the cluster\n") {
+                Ok(()) => {
+                    self.marked_removed = true;
+                    tracing::warn!("this node was removed from the cluster");
+                }
+                Err(e) => {
+                    static MARK_FAILED: AtomicU64 = AtomicU64::new(0);
+                    if once_per_second(&MARK_FAILED) {
+                        tracing::error!(error = %e, "cannot mark the data as removed");
+                    }
+                }
+            }
+        }
+        let window = self.live_window();
+        // Older entries count for nothing: dropping them keeps the map to
+        // the members heard from lately.
+        self.heard.retain(|_, t| now.duration_since(*t) < window);
         for (range, mut x) in self.store.replicas_mut() {
             let (voters, learners) = x.conf();
             let settled = voters.contains(&me)
@@ -1182,6 +1234,59 @@ impl Driver {
             }
             s.member.store(u64::from(settled), Ordering::Relaxed);
             if !x.is_leader() || self.single {
+                // Only a leader knows whom it hears from.
+                // Invariant: no code panics while holding this lock.
+                let mut live = s.live.lock().expect("live lock poisoned");
+                if !live.is_empty() {
+                    live.clear();
+                }
+                continue;
+            }
+            {
+                for &v in voters.iter().chain(&learners) {
+                    if v == me || x.matched(v).is_some() {
+                        self.heard.insert(v, now);
+                    }
+                }
+                let heard = &self.heard;
+                let live: Vec<u64> = voters
+                    .iter()
+                    .chain(&learners)
+                    .copied()
+                    .filter(|v| {
+                        heard
+                            .get(v)
+                            .is_some_and(|t| now.duration_since(*t) < window)
+                    })
+                    .collect();
+                // Invariant: no code panics while holding this lock.
+                *s.live.lock().expect("live lock poisoned") = live;
+            }
+            // How much of the log a member holds, if it is live: heard from
+            // within the window, not only since raft-rs last cleared its
+            // flag (R-REPL-4b).
+            let heard = &self.heard;
+            let matched = |id: u64| {
+                heard
+                    .get(&id)
+                    .filter(|t| now.duration_since(**t) < window)
+                    .and_then(|_| x.progress(id))
+            };
+            // A leader on a removed node hands its leadership on first: it
+            // never removes itself.
+            if must_hand_off(me, &removed) {
+                if !x.transferring()
+                    && let Some(to) = voters
+                        .iter()
+                        .copied()
+                        .filter(|&v| {
+                            v != me && !removed.contains(&slot_of(v)) && matched(v).is_some()
+                        })
+                        .max_by_key(|&v| matched(v))
+                {
+                    x.transfer_leader(to);
+                    tracing::info!(range, to, "handing leadership away from a removed node");
+                }
                 continue;
             }
             let last = x.last_index();
@@ -1190,8 +1295,10 @@ impl Driver {
                 &voters,
                 &learners,
                 &announced,
+                &removed,
+                me,
                 |slot| addrs.contains_key(&slot),
-                |id| x.matched(id),
+                matched,
                 last,
             ) && x.propose_conf_change(c)
             {
@@ -1312,6 +1419,15 @@ impl Driver {
                 let t = self.token(Waiter::Write(reply));
                 self.propose(range, Proposal::RegisterSession(t, id));
             }
+            Input::Nodes(range, req, reply) => match self.node_change(range, req) {
+                Ok(c) => {
+                    let t = self.token(Waiter::Write(reply));
+                    self.propose(range, Proposal::Nodes(t, c));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
             Input::Read(range, reply) => {
                 // Draining a long queue takes time: the lease check must see
                 // the current time.
@@ -1346,6 +1462,109 @@ impl Driver {
                 x.transfer_leader(to);
             }
         }
+    }
+
+    /// The change a node request asks of the table of nodes, checked
+    /// against it and, for a removal, against the meta range's voters as
+    /// this leader sees them (R-REPL-4b): the nodes left must hold a live
+    /// majority. A follower checks nothing: its proposal fails anyway.
+    fn node_change(&mut self, range: u32, req: pb::NodesRequest) -> Result<NodeChange, Error> {
+        use pb::nodes_request::Action;
+        if req.slots.len() > zeta_core::db::MAX_NODE_CHANGE {
+            return Err(Error::LimitExceeded("nodes in a request"));
+        }
+        let me = self.id;
+        let table = self.meta.nodes();
+        let now = Instant::now();
+        let window = self.live_window();
+        let heard = self.heard.clone();
+        let x = self.replica(range);
+        let action = req.action();
+        let remove = match action {
+            Action::List => {
+                return Err(Error::InvalidArgument("listing changes nothing".into()));
+            }
+            Action::Zone => {
+                return match req.slots.as_slice() {
+                    [slot] if !req.zone.is_empty() => Ok(NodeChange::Zone(*slot, req.zone)),
+                    _ => Err(Error::InvalidArgument(
+                        "a zone report names one node and its zone".into(),
+                    )),
+                };
+            }
+            Action::Admit => {
+                if req.slots.is_empty() {
+                    return Err(Error::InvalidArgument("name the nodes to admit".into()));
+                }
+                if let Some(s) = req
+                    .slots
+                    .iter()
+                    .find(|s| !table.get(s).is_some_and(|n| n.removed))
+                {
+                    return Err(Error::InvalidArgument(format!("node {s} is not removed")));
+                }
+                return Ok(NodeChange::Admit(req.slots));
+            }
+            Action::Remove => req.slots,
+            Action::Evacuate => {
+                let slots: Vec<u64> = table
+                    .iter()
+                    .filter(|(_, n)| n.zone == req.zone && !n.removed)
+                    .map(|(&s, _)| s)
+                    .collect();
+                if req.zone.is_empty() || slots.is_empty() {
+                    return Err(Error::InvalidArgument(format!(
+                        "no node that is not removed reported zone {:?}",
+                        req.zone
+                    )));
+                }
+                slots
+            }
+        };
+        if remove.is_empty() {
+            return Err(Error::InvalidArgument("name the nodes to remove".into()));
+        }
+        if !x.is_leader() {
+            return Ok(NodeChange::Remove(remove));
+        }
+        let (voters, learners) = x.conf();
+        if let Some(s) = remove.iter().find(|&&s| {
+            !voters.iter().chain(&learners).any(|&v| slot_of(v) == s) && !table.contains_key(&s)
+        }) {
+            return Err(Error::InvalidArgument(format!("there is no node {s}")));
+        }
+        let gone = |v: u64| {
+            let s = slot_of(v);
+            remove.contains(&s) || table.get(&s).is_some_and(|n| n.removed)
+        };
+        let left = voters.iter().filter(|&&v| !gone(v)).count();
+        let live = voters
+            .iter()
+            .filter(|&&v| {
+                !gone(v)
+                    && (v == me
+                        || heard
+                            .get(&v)
+                            .is_some_and(|t| now.duration_since(*t) < window))
+            })
+            .count();
+        if left == 0 {
+            return Err(Error::InvalidArgument(
+                "that would remove every node of the cluster".into(),
+            ));
+        }
+        if live * 2 <= left {
+            return Err(Error::InvalidArgument(format!(
+                "that would leave {live} live of {left} nodes, not a majority"
+            )));
+        }
+        Ok(NodeChange::Remove(remove))
+    }
+
+    /// How recently a member must have been heard from to count as live:
+    /// two election timeouts.
+    fn live_window(&self) -> Duration {
+        self.cfg.tick * 2 * self.cfg.tuning.election_ticks as u32
     }
 
     fn token(&mut self, w: Waiter) -> Token {
@@ -1656,8 +1875,8 @@ fn check_ranges(cfg: &Config) -> Result<(), Error> {
     }
 }
 
-use zeta_replica::membership::plan_member_change;
 pub use zeta_replica::membership::{SLOT_BITS, slot_of};
+use zeta_replica::membership::{must_hand_off, plan_member_change};
 
 /// How long an announcement counts: a joining node repeats it every
 /// second until it is settled.
@@ -1772,6 +1991,19 @@ fn has_data(cfg: &Config) -> bool {
             })
         })
     })
+}
+
+/// In a node's data directory once the node learns it was removed from
+/// the cluster (R-REPL-4b): it then refuses to start with that data. The
+/// removal may not be durable in its state yet, and nothing reaches a
+/// removed node to tell it again.
+const REMOVED_FILE: &str = "REMOVED";
+
+fn removed_error(slot: u64) -> Error {
+    Error::InvalidArgument(format!(
+        "node {slot} was removed from the cluster; to bring it back, admit it \
+         and start it with empty data"
+    ))
 }
 
 /// Write `name` in `dir` durably, replacing it at once.
@@ -2742,6 +2974,8 @@ async fn run(
     let range = wire::request_range(&op, ctx.cfg.ranges, |k| ctx.locate(k))?;
     // A schema change's keyspace: the reply waits until its range has
     // installed the change (R-PART-6).
+    // A change to the table of nodes answers with the table.
+    let lists = matches!(&op, Op::Nodes(_));
     let installs = match &op {
         Op::CreateKeyspace(c) => Some(c.name.clone()),
         Op::CreateIndex(c) => Some(c.keyspace.clone()),
@@ -2911,6 +3145,15 @@ async fn run(
             ctx,
             Input::RegisterSession(range, wire::session_from_pb(&r.session)?, tx),
         )?,
+        Op::Nodes(n) => {
+            if n.action() == pb::nodes_request::Action::List {
+                return Ok(pb::Response {
+                    ts: 0,
+                    result: Some(R::Nodes(node_list(ctx))),
+                });
+            }
+            submit(ctx, Input::Nodes(range, n, tx))?;
+        }
         Op::Txn(t) => {
             let bytes = t.encoded_len() + 64;
             let txn = wire::txn_from_pb(t)?;
@@ -2992,6 +3235,12 @@ async fn run(
     if let Some(name) = installs {
         wait_installed(ctx, &name, deadline).await?;
     }
+    if lists {
+        return Ok(pb::Response {
+            ts: 0,
+            result: Some(R::Nodes(node_list(ctx))),
+        });
+    }
     // The write's commit timestamp, or a later one: enough for a session
     // to read its writes (R-CONS-6).
     // The write is in: a failure to read the timestamp only leaves the
@@ -3006,6 +3255,72 @@ async fn run(
             Reply::Cross(o) => R::Cross(wire::cross_outcome_to_pb(o)),
         }),
     })
+}
+
+/// The cluster's nodes as this node knows them (R-REPL-4b): those of the
+/// table of nodes, its peers, and the meta range's members, with what
+/// this node's replica of the meta range says of each.
+fn node_list(ctx: &Ctx) -> pb::NodesResponse {
+    let meta = layout::META_RANGE as usize;
+    let table = ctx.dbs[meta].nodes();
+    let s = &ctx.status[meta];
+    // Invariant: no code panics while holding these locks.
+    let voters = s.members.lock().expect("members lock poisoned").0.clone();
+    let live = s.live.lock().expect("live lock poisoned").clone();
+    let mut slots: BTreeSet<u64> = table.keys().copied().collect();
+    slots.extend(ctx.cfg.peers.keys());
+    slots.extend(ctx.book.snapshot().into_keys());
+    slots.extend(voters.iter().map(|&v| slot_of(v)));
+    slots.insert(ctx.cfg.id);
+    let nodes = slots
+        .into_iter()
+        .map(|slot| {
+            let info = table.get(&slot);
+            pb::Node {
+                slot,
+                addr: ctx.peer_addr(slot).unwrap_or_default(),
+                zone: info.map(|n| n.zone.clone()).unwrap_or_default(),
+                removed: info.is_some_and(|n| n.removed),
+                member: voters.iter().any(|&v| slot_of(v) == slot),
+                live: live.iter().any(|&v| slot_of(v) == slot),
+            }
+        })
+        .collect();
+    pb::NodesResponse { nodes }
+}
+
+/// How often a node checks that the table of nodes has its zone.
+const ZONE_REPORT_EVERY: Duration = Duration::from_secs(10);
+
+/// Report this node's zone to the table of nodes (R-K8S-3, R-HA-5)
+/// whenever the table does not have it, so that a zone's nodes are known
+/// even once they are down.
+async fn report_zone(ctx: Arc<Ctx>, zone: String) {
+    let mut pause = Duration::from_secs(1);
+    loop {
+        let held = ctx.dbs[layout::META_RANGE as usize]
+            .nodes()
+            .get(&ctx.cfg.id)
+            .map(|n| n.zone.clone());
+        if held.as_deref() == Some(zone.as_str()) {
+            pause = ZONE_REPORT_EVERY;
+        } else {
+            let req = pb::Request {
+                op: Some(pb::request::Op::Nodes(pb::NodesRequest {
+                    action: pb::nodes_request::Action::Zone as i32,
+                    slots: vec![ctx.cfg.id],
+                    zone: zone.clone(),
+                })),
+                ..Default::default()
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // Until the cluster has formed, this fails: try again soon.
+            if run(&ctx, req, 0, deadline).await.is_ok() {
+                pause = ZONE_REPORT_EVERY;
+            }
+        }
+        tokio::time::sleep(pause).await;
+    }
 }
 
 /// A fresh id for one attempt at a cross-range transaction: this node's

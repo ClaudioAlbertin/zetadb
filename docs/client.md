@@ -311,6 +311,14 @@ loop {
   pages from any replica and polls, waiting up to 200 ms between polls
   while nothing changes, so a change arrives within about that time.
 
+## Managing nodes
+
+`nodes()` lists the cluster's nodes, `remove_nodes(&[slot])` takes nodes
+out for good, `admit_nodes(&[slot])` lets removed ones back in (with
+empty data), and `evacuate_zone(zone)` removes every node of a zone.
+Each returns the nodes after the change. The `zeta` command does the
+same from a shell; see [operations](operations.md).
+
 ## Errors
 
 | Error | Meaning | What to do |

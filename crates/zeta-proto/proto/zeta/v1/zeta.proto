@@ -250,6 +250,7 @@ message Request {
     AddRequest add = 21;
     TopologyRequest topology = 22;
     ChangesRequest changes = 24;
+    NodesRequest nodes = 25;
     // Between nodes only.
     CrossRequest cross = 23;
   }
@@ -352,6 +353,48 @@ message Placement {
   string keyspace = 1;
   // Unset: the node knows no such keyspace (yet).
   optional uint32 range = 2;
+}
+
+// The cluster's nodes (R-REPL-4b), answered with `nodes`: list them,
+// remove nodes from the cluster for good, admit removed ones again, or
+// remove every node of a zone (R-HA-5). Goes to the meta range's leader.
+message NodesRequest {
+  enum Action {
+    // List the nodes; changes nothing.
+    LIST = 0;
+    // Remove the nodes `slots` names: every range takes their replicas
+    // out and never adds them back. Refused if the nodes left would not
+    // hold a live majority.
+    REMOVE = 1;
+    // Admit the removed nodes `slots` names again.
+    ADMIT = 2;
+    // Remove every node of zone `zone`, as REMOVE does.
+    EVACUATE = 3;
+    // Between nodes only: node `slots[0]` runs in zone `zone`.
+    ZONE = 4;
+  }
+  Action action = 1;
+  repeated uint64 slots = 2;
+  string zone = 3;
+}
+
+message NodesResponse {
+  // Every node the meta range's leader knows, by slot.
+  repeated Node nodes = 1;
+}
+
+message Node {
+  uint64 slot = 1;
+  // Where peers reach it; empty if unknown.
+  string addr = 2;
+  // The zone it reported; empty if none.
+  string zone = 3;
+  // Removed from the cluster.
+  bool removed = 4;
+  // A voter of the meta range.
+  bool member = 5;
+  // The meta range's leader heard from it recently.
+  bool live = 6;
 }
 
 // A request's place in its client session (R-API-6).
@@ -482,5 +525,6 @@ message Response {
     TopologyResponse topology = 7;
     CrossResponse cross = 8;
     ChangesResponse changes = 10;
+    NodesResponse nodes = 11;
   }
 }

@@ -694,6 +694,7 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
         Op::CreateKeyspace(_)
         | Op::CreateIndex(_)
         | Op::Topology(_)
+        | Op::Nodes(_)
         | Op::Cross(_)
         | Op::RegisterSession(_) => return None,
     })
@@ -722,7 +723,7 @@ pub fn request_range(
     match op {
         Op::Cross(c) => return named(c.range),
         Op::RegisterSession(r) => return named(r.range),
-        Op::CreateKeyspace(_) | Op::CreateIndex(_) => return Ok(META_RANGE),
+        Op::CreateKeyspace(_) | Op::CreateIndex(_) | Op::Nodes(_) => return Ok(META_RANGE),
         Op::Topology(_) => return Ok(0),
         _ => {}
     }
@@ -733,6 +734,43 @@ pub fn request_range(
 }
 
 pub use zeta_core::layout::META_RANGE;
+
+/// A change to the meta range's table of nodes, as its log entry holds it.
+pub fn node_change_to_pb(c: &zeta_core::NodeChange) -> ipb::NodeChange {
+    use ipb::node_change::Kind;
+    use zeta_core::NodeChange as C;
+    match c {
+        C::Remove(s) => ipb::NodeChange {
+            kind: Kind::Remove as i32,
+            slots: s.clone(),
+            zone: String::new(),
+        },
+        C::Admit(s) => ipb::NodeChange {
+            kind: Kind::Admit as i32,
+            slots: s.clone(),
+            zone: String::new(),
+        },
+        C::Zone(slot, zone) => ipb::NodeChange {
+            kind: Kind::Zone as i32,
+            slots: vec![*slot],
+            zone: zone.clone(),
+        },
+    }
+}
+
+pub fn node_change_from_pb(c: ipb::NodeChange) -> Result<zeta_core::NodeChange, Error> {
+    use ipb::node_change::Kind;
+    use zeta_core::NodeChange as C;
+    Ok(match Kind::try_from(c.kind) {
+        Ok(Kind::Remove) => C::Remove(c.slots),
+        Ok(Kind::Admit) => C::Admit(c.slots),
+        Ok(Kind::Zone) => match c.slots.as_slice() {
+            [slot] => C::Zone(*slot, c.zone),
+            _ => return Err(bad("a zone change names one node")),
+        },
+        _ => return Err(bad("unknown node change")),
+    })
+}
 
 pub fn session_to_pb(id: u128) -> bytes::Bytes {
     bytes::Bytes::copy_from_slice(&id.to_be_bytes())

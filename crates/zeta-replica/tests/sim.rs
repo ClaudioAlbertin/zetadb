@@ -27,7 +27,7 @@
 //!   clients never learned are first settled from the agreed log, as an
 //!   idempotent retry would settle them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::discriminant;
 use std::sync::Arc;
 
@@ -43,6 +43,8 @@ use zeta_replica::raft::prelude::Message;
 use zeta_replica::*;
 
 const NODES: u64 = 3;
+/// The slot some membership seeds remove from the group for good.
+const REMOVED: u64 = 3;
 const TICK_MS: u64 = 10;
 const CLIENTS: usize = 4;
 const KS: &str = "k";
@@ -107,7 +109,7 @@ impl NetMsg {
 // A node's Raft id: its slot (1..=NODES), plus how many times its disks
 // were wiped as its incarnation ([`slot_of`]). A wiped node comes back as
 // a new replica that joins the group (E-0113), as the server's nodes do.
-use zeta_replica::membership::{SLOT_BITS, plan_member_change, slot_of};
+use zeta_replica::membership::{SLOT_BITS, must_hand_off, plan_member_change, slot_of};
 
 fn config(id: u64, seed: u64) -> ReplicaConfig {
     ReplicaConfig {
@@ -499,6 +501,14 @@ struct Sim {
     /// they reach each node late and at different times, so leaders plan
     /// from different, stale views (E-0114).
     views: Vec<BTreeMap<u64, u64>>,
+    /// Slots removed from the cluster (R-REPL-4b), as each node knows
+    /// them: the removal reaches each node late, as the meta range's
+    /// table does. Some membership seeds remove slot [`REMOVED`] once.
+    removed: Vec<BTreeSet<u64>>,
+    /// Whether this seed removes a slot, and whether its replicas have
+    /// left the group: after that no replica of it may ever return.
+    removes: bool,
+    removed_out: bool,
     /// Whether clients start new requests.
     clients_on: bool,
     stats: Stats,
@@ -510,6 +520,9 @@ struct Stats {
     /// Disks lost, and member changes the leader proposed.
     wipes: u64,
     conf_changes: u64,
+    /// Slots removed from the group for good (R-REPL-4b).
+    removals: u64,
+    removals_done: u64,
     partitions: u64,
     writes_acked: u64,
     reads_ok: u64,
@@ -608,6 +621,9 @@ impl Sim {
             faults: true,
             membership: false,
             views: vec![BTreeMap::new(); NODES as usize],
+            removed: vec![BTreeSet::new(); NODES as usize],
+            removes: false,
+            removed_out: false,
             clients_on: true,
             stats: Stats::default(),
         }
@@ -702,6 +718,7 @@ impl Sim {
         }
         if self.membership && self.now.is_multiple_of(TICK_MS) {
             self.reconcile();
+            self.check_removed();
         }
         self.finish_gate_reads();
         self.drive_clients();
@@ -850,8 +867,31 @@ impl Sim {
             && self.nodes.iter().all(|n| n.replica.is_some())
             && self.members_settled()
         {
-            let id = self.rng.range(1, NODES + 1);
+            // Once a slot is removed, the two left cannot lose a disk
+            // without losing data; the removed one still may, and its new
+            // replica must stay out.
+            let id = if self.removed_any() {
+                REMOVED
+            } else {
+                self.rng.range(1, NODES + 1)
+            };
             self.wipe(id);
+        }
+        // Remove a slot for good, once the group is whole.
+        if self.removes
+            && !self.removed_any()
+            && self.rng.chance(1, 6000)
+            && self.nodes.iter().all(|n| n.replica.is_some())
+            && self.members_settled()
+        {
+            self.stats.removals += 1;
+        }
+        if self.stats.removals > 0 {
+            for i in 0..NODES as usize {
+                if !self.removed[i].contains(&REMOVED) && self.rng.chance(1, 16) {
+                    self.removed[i].insert(REMOVED);
+                }
+            }
         }
         let down = self.nodes.iter().filter(|n| n.replica.is_none()).count();
         if down == 0 && self.rng.chance(1, 1500) {
@@ -873,7 +913,13 @@ impl Sim {
     /// Whether the leader's configuration is exactly the nodes' replicas
     /// now, all voters.
     fn members_settled(&self) -> bool {
-        let mut ids: Vec<u64> = self.nodes.iter().map(|n| n.id).collect();
+        let gone = self.removed_any();
+        let mut ids: Vec<u64> = self
+            .nodes
+            .iter()
+            .map(|n| n.id)
+            .filter(|&id| !(gone && slot_of(id) == REMOVED))
+            .collect();
         ids.sort_unstable();
         self.nodes.iter().any(|n| {
             n.replica
@@ -895,7 +941,41 @@ impl Sim {
             n.vfs.clone()
         };
         n.id = slot | (((n.id >> SLOT_BITS) + 1) << SLOT_BITS);
-        self.stats.wipes += 1;
+        if !self.removed_any() {
+            self.stats.wipes += 1;
+        }
+    }
+
+    /// Whether this seed has removed slot [`REMOVED`].
+    fn removed_any(&self) -> bool {
+        self.stats.removals > 0
+    }
+
+    /// No leader holds a replica of a removed slot once its replicas left
+    /// the group (R-REPL-4b).
+    fn check_removed(&mut self) {
+        if !self.removed_any() {
+            return;
+        }
+        for n in &self.nodes {
+            let Some(r) = n.replica.as_ref().filter(|r| r.is_leader()) else {
+                continue;
+            };
+            let (voters, learners) = r.conf();
+            let has = voters
+                .iter()
+                .chain(&learners)
+                .any(|&id| slot_of(id) == REMOVED);
+            if self.removed_out {
+                assert!(
+                    !has,
+                    "a removed node's replica came back: {voters:?} {learners:?}"
+                );
+            } else if !has {
+                self.removed_out = true;
+                self.stats.removals_done += 1;
+            }
+        }
     }
 
     /// As the server's driver does (R-REPL-4): the leader moves the group
@@ -928,10 +1008,31 @@ impl Sim {
             .replica
             .as_mut()
             .expect("found above");
+        let removed = &self.removed[(slot - 1) as usize];
         let (voters, learners) = r.conf();
         let last = r.last_entry().0;
-        let change =
-            plan_member_change(&voters, &learners, view, |_| true, |id| r.matched(id), last);
+        let me = r.id();
+        if must_hand_off(me, removed) {
+            if !r.transferring()
+                && let Some(&to) = voters
+                    .iter()
+                    .find(|&&v| v != me && !removed.contains(&slot_of(v)) && r.matched(v).is_some())
+            {
+                r.transfer_leader(to);
+                self.ready(slot);
+            }
+            return;
+        }
+        let change = plan_member_change(
+            &voters,
+            &learners,
+            view,
+            removed,
+            me,
+            |_| true,
+            |id| r.matched(id),
+            last,
+        );
         if let Some(c) = change
             && r.propose_conf_change(c)
         {
@@ -1709,7 +1810,7 @@ fn replay(
                 }
             }
             // Moves only the commit timestamp, which the model has none of.
-            ipb::command::Cmd::Advance(_) => {}
+            ipb::command::Cmd::Advance(_) | ipb::command::Cmd::Nodes(_) => {}
             ipb::command::Cmd::RegisterSession(r) => {
                 model.register_session(wire::session_from_pb(&r.session).unwrap());
             }
@@ -1786,6 +1887,7 @@ fn same(a: &Result<Reply, Error>, b: &Result<WriteOutcome, Error>) -> bool {
 fn run(seed: u64, ms: u64) -> Stats {
     let mut sim = Sim::new(seed);
     sim.membership = seed % 2 == 1;
+    sim.removes = seed % 6 == 1;
     sim.create_schema();
     let end = sim.now + ms;
     while sim.now < end {
@@ -1900,9 +2002,19 @@ fn run(seed: u64, ms: u64) -> Stats {
         .count() as u64;
     // Convergence: every replica holds the model's state, and every node's
     // replica now, and only those, are the group's voters.
-    let mut ids: Vec<u64> = sim.nodes.iter().map(|n| n.id).collect();
+    // A removed node is in neither, and holds whatever it last had.
+    let gone = |id: u64| sim.removed_any() && slot_of(id) == REMOVED;
+    let mut ids: Vec<u64> = sim
+        .nodes
+        .iter()
+        .map(|n| n.id)
+        .filter(|&id| !gone(id))
+        .collect();
     ids.sort_unstable();
     for (i, n) in sim.nodes.iter().enumerate() {
+        if gone(n.id) {
+            continue;
+        }
         let r = n.replica.as_ref().unwrap();
         assert_eq!(
             r.conf(),
@@ -1939,6 +2051,8 @@ fn replicated_group_is_consistent_under_faults() {
         total.crashes += s.crashes;
         total.wipes += s.wipes;
         total.conf_changes += s.conf_changes;
+        total.removals += s.removals;
+        total.removals_done += s.removals_done;
         total.partitions += s.partitions;
         total.writes_acked += s.writes_acked;
         total.reads_ok += s.reads_ok;
@@ -1985,6 +2099,11 @@ fn replicated_group_is_consistent_under_faults() {
         "no entry was applied ahead of its own fsync"
     );
     if std::env::var("ZETA_SEED").is_err() {
+        assert!(
+            total.removals_done > 0,
+            "no removed node left the group: {} removals",
+            total.removals
+        );
         assert!(
             total.wipes > 0 && total.conf_changes >= 3 * total.wipes,
             "wiped nodes should have rejoined: {} wipes, {} member changes",

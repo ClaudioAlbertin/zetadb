@@ -322,12 +322,26 @@ How to use it:
   move them when nodes join; joint consensus helps there, since a move
   keeps the old replica alive. Needs a spec decision.
 - T-051 · 2026-12-18 · Membership changes. Done: one change at a time
-  (E-0113), a node that lost its data rejoining as a new replica, and
-  growing a cluster (E-0114). Left: shrinking a cluster (removing a slot
-  for good, which needs an explicit command: a missing node looks the
-  same as a removed one); evacuating a zone (R-HA-5), which moves
-  replicas between live nodes and may want joint consensus; an
-  identity marker in the log directory too: done (E-0148).
+  (E-0113), a node that lost its data rejoining as a new replica,
+  growing a cluster (E-0114), an identity marker in the log directory
+  (E-0148), and removing nodes and evacuating a zone (E-0150). Left:
+  evacuation that rebuilds a zone's replicas on other nodes once
+  replicas are placed (T-056).
+- T-068 · 2026-12-20 · The chart refuses to lower `replicas`, so the
+  pods of removed nodes keep running, unready. It cannot tell whether
+  the slots it would drop were removed. Options: a chart value that
+  allows a shrink, a pre-upgrade hook that asks the cluster with
+  `zeta nodes`, or nodes that publish their removal where the chart can
+  read it.
+- T-070 · 2026-12-20 · A node down when it was removed (R-REPL-4b)
+  may never apply its removal: nothing replicates to it afterwards. It
+  starts on its old data, is never added back, and stays unready, but
+  does not say it was removed or refuse to start. Peers could tell it
+  in a probe reply.
+- T-069 · 2026-12-20 · The gRPC gateway (R-WIRE-5) does not exist yet;
+  the owner wants the whole API reachable through gRPC or HTTP, and the
+  `zeta` command to grow beyond node management (reads, writes, scans,
+  schema) once it does.
 
 - T-003 · 2026-12-17 · Scans at 5 M keys: 2.3-3.9 k ops/s against
   RocksDB's 5.2 k, point reads close. Profile; likely the block cache

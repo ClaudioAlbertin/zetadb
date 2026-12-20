@@ -9,7 +9,7 @@
 //! replicas announce themselves; announcements may be stale, and leaders
 //! may hear different ones, so removing a member never depends on them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::MemberChange;
 
@@ -35,24 +35,48 @@ pub const CATCH_UP_ENTRIES: u64 = 64;
 ///   not: the one that replaced it votes already, so the number of live
 ///   voters never drops, and a stale announcement cannot remove a live one;
 /// - a learner the leader does not hear from, and that is not its slot's
-///   announced replica, is removed.
+///   announced replica, is removed;
+/// - a node removed from the cluster (R-REPL-4b) is never added or
+///   promoted; its learners are removed, then its voters one at a time,
+///   but only while the voters left would still hold a live majority
+///   and never the leader itself, which hands its leadership on first
+///   ([`must_hand_off`]).
 ///
 /// `announced` holds each slot's newest replica among recent
-/// announcements; `matched(id)` is how much of the log a member holds, if
-/// the leader heard from it recently.
+/// announcements; `removed` the slots removed from the cluster; `leader`
+/// the planning leader's id; `matched(id)` is how much of the log a
+/// member holds, if the leader heard from it recently.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_member_change(
     voters: &[u64],
     learners: &[u64],
     announced: &BTreeMap<u64, u64>,
+    removed: &BTreeSet<u64>,
+    leader: u64,
     reachable: impl Fn(u64) -> bool,
     matched: impl Fn(u64) -> Option<u64>,
     last: u64,
 ) -> Option<MemberChange> {
     let member = |id: &u64| voters.contains(id) || learners.contains(id);
-    if let Some((_, &id)) = announced
-        .iter()
-        .find(|&(&slot, id)| slot_of(*id) == slot && *id != slot && reachable(slot) && !member(id))
-    {
+    let gone = |id: u64| removed.contains(&slot_of(id));
+    if let Some(&id) = learners.iter().find(|&&l| gone(l)) {
+        return Some(MemberChange::Remove(id));
+    }
+    let live = |id: u64| id == leader || matched(id).is_some();
+    if let Some(&id) = voters.iter().find(|&&v| {
+        let left = voters.len() - 1;
+        let live_left = voters.iter().filter(|&&w| w != v && live(w)).count();
+        gone(v) && v != leader && left > 0 && live_left * 2 > left
+    }) {
+        return Some(MemberChange::Remove(id));
+    }
+    if let Some((_, &id)) = announced.iter().find(|&(&slot, id)| {
+        slot_of(*id) == slot
+            && *id != slot
+            && !removed.contains(&slot)
+            && reachable(slot)
+            && !member(id)
+    }) {
         return Some(MemberChange::AddLearner(id));
     }
     if let Some(&id) = learners.iter().find(|&&l| {
@@ -78,6 +102,12 @@ pub fn plan_member_change(
     None
 }
 
+/// Whether a leader must hand its leadership to another voter before its
+/// range can finish removing the nodes in `removed`: its own node is one.
+pub fn must_hand_off(leader: u64, removed: &BTreeSet<u64>) -> bool {
+    removed.contains(&slot_of(leader))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,7 +126,7 @@ mod tests {
         let behind = |id: u64| (id != 3).then_some(10);
         let plan =
             |v: &[u64], l: &[u64], a: &BTreeMap<u64, u64>, m: &dyn Fn(u64) -> Option<u64>| {
-                plan_member_change(v, l, a, reach, m, 100)
+                plan_member_change(v, l, a, &BTreeSet::new(), 1, reach, m, 100)
             };
         let none = BTreeMap::new();
         assert_eq!(plan(&[1, 2, 3], &[], &none, &alive), None);
@@ -143,5 +173,43 @@ mod tests {
         assert_eq!(plan(&[1, 2, 3], &[], &four, &alive), None);
         let zero: BTreeMap<u64, u64> = [(3, 3)].into();
         assert_eq!(plan(&[1, 2, new3], &[], &zero, &alive), None);
+    }
+
+    /// A removed node's replicas leave one at a time, learners first, while
+    /// a live majority of the voters stays; it is never added back, and the
+    /// leader never removes itself.
+    // spec: R-REPL-4b
+    #[test]
+    fn removed_nodes_leave_and_stay_out() {
+        let all = |_: u64| Some(100);
+        let plan = |v: &[u64], l: &[u64], gone: &[u64], leader, m: &dyn Fn(u64) -> Option<u64>| {
+            let a: BTreeMap<u64, u64> = [(5, 5 | 9 << SLOT_BITS)].into();
+            let removed: BTreeSet<u64> = gone.iter().copied().collect();
+            plan_member_change(v, l, &a, &removed, leader, |_| true, m, 100)
+        };
+        let new5 = 5 | 9 << SLOT_BITS;
+        // Not removed: slot 5's announced replica would be added.
+        assert_eq!(plan(&[1, 2, 3], &[], &[], 1, &all), Some(AddLearner(new5)));
+        // Removed: never added, and its learner goes first.
+        assert_eq!(plan(&[1, 2, 3], &[], &[5], 1, &all), None);
+        assert_eq!(
+            plan(&[1, 2, 3, 4], &[new5], &[4, 5], 1, &all),
+            Some(Remove(new5))
+        );
+        assert_eq!(plan(&[1, 2, 3, 4], &[], &[4, 5], 1, &all), Some(Remove(4)));
+        // Down too: removing it leaves 1, 2, 3 all live.
+        let no4 = |id: u64| (id != 4).then_some(100);
+        assert_eq!(plan(&[1, 2, 3, 4], &[], &[4, 5], 1, &no4), Some(Remove(4)));
+        // Removing 3 would leave 1 and 2 with only 1 live: it waits.
+        let only1 = |id: u64| (id == 1).then_some(100);
+        assert_eq!(plan(&[1, 2, 3], &[], &[3, 5], 1, &only1), None);
+        // The leader never removes itself, nor the last voter goes.
+        assert_eq!(plan(&[1, 2, 3], &[], &[1, 5], 1, &all), None);
+        assert!(must_hand_off(1, &[1].into()));
+        assert!(!must_hand_off(2, &[1].into()));
+        assert_eq!(plan(&[1, 2, 3], &[], &[1], 2, &all), Some(Remove(1)));
+        assert_eq!(plan(&[2], &[], &[2, 5], 1, &all), None);
+        // Down to one node.
+        assert_eq!(plan(&[1, 2], &[], &[2], 1, &all), Some(Remove(2)));
     }
 }

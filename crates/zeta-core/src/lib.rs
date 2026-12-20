@@ -25,7 +25,7 @@ pub mod tuple;
 pub mod types;
 pub mod vfs;
 
-pub use db::{At, CatalogInstall, Db, DbOptions, Directory};
+pub use db::{At, CatalogInstall, Db, DbOptions, Directory, NodeChange, NodeInfo};
 pub use error::{Error, Result};
 pub use tuple::{Component, Tuple};
 pub use types::*;

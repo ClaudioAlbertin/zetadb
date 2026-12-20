@@ -146,6 +146,9 @@ pub enum Proposal {
     CreateIndex(Token, String, IndexDef),
     /// Register a client session (R-API-6); answered with `Reply::Ok`.
     RegisterSession(Token, u128),
+    /// In the meta range: change the table of nodes (R-REPL-4b); answered
+    /// with `Reply::Ok`.
+    Nodes(Token, zeta_core::NodeChange),
 }
 
 /// A write or a transaction made ready for a log entry, with its place in
@@ -1211,6 +1214,12 @@ impl Replica {
             .map(|pr| pr.matched)
     }
 
+    /// As leader: the last index replica `id` is known to hold, if it is
+    /// in the group, however long ago it answered.
+    pub fn progress(&self, id: u64) -> Option<u64> {
+        self.node.raft.prs().get(id).map(|pr| pr.matched)
+    }
+
     /// Configuration changes this replica has applied since it opened.
     pub fn conf_changes(&self) -> u64 {
         self.conf_changes
@@ -1306,6 +1315,11 @@ impl Replica {
                     range: 0,
                     session: wire::session_to_pb(id),
                 }),
+                Waiting::Admin(t),
+                0,
+            ),
+            Proposal::Nodes(t, c) => (
+                ipb::command::Cmd::Nodes(wire::node_change_to_pb(&c)),
                 Waiting::Admin(t),
                 0,
             ),
@@ -1865,6 +1879,17 @@ impl Replica {
                         .map(drop),
                     None => Err(Error::InvalidArgument("missing index".into())),
                 };
+                if let Err(e) = &r
+                    && fatal(e)
+                {
+                    return Err(io_err(e));
+                }
+                Applied::Admin(r)
+            }
+            Some(ipb::command::Cmd::Nodes(c)) => {
+                let change = wire::node_change_from_pb(c)
+                    .map_err(|e| bad(format!("bad node change at {index}: {e}")))?;
+                let r = self.db.change_nodes_at(&change, at);
                 if let Err(e) = &r
                     && fatal(e)
                 {

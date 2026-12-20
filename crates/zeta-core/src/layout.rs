@@ -85,6 +85,9 @@ pub const PURGED_INDEX: u16 = 10;
 /// system keyspace, each keyspace's name → its definition, whose id names
 /// the range it lives in.
 pub const DIRECTORY_INDEX: u16 = 11;
+/// The cluster's nodes (R-REPL-4b): in range [`META_RANGE`]'s system
+/// keyspace, each node's slot → whether it was removed, and its zone.
+pub const NODES_INDEX: u16 = 12;
 /// The range that holds the directory and the catalog of every keyspace
 /// (R-PART-6). It holds data too.
 pub const META_RANGE: u32 = 0;
@@ -152,6 +155,13 @@ pub fn change_prefix(ks: u32) -> Vec<u8> {
 pub fn directory_key(name: &str) -> Vec<u8> {
     let mut k = prefix(system_ks(META_RANGE), DIRECTORY_INDEX);
     k.extend_from_slice(name.as_bytes());
+    k
+}
+
+/// Node `slot`'s entry in the meta range's table of nodes.
+pub fn node_key(slot: u64) -> Vec<u8> {
+    let mut k = prefix(system_ks(META_RANGE), NODES_INDEX);
+    k.extend_from_slice(&slot.to_be_bytes());
     k
 }
 

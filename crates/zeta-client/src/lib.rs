@@ -44,6 +44,24 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
 
+/// One node of the cluster, as the meta range's leader knows it
+/// (R-REPL-4b).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    /// Its place among its peers.
+    pub slot: u64,
+    /// Where peers reach it; empty if unknown.
+    pub addr: String,
+    /// The zone it reported; empty if none.
+    pub zone: String,
+    /// Removed from the cluster.
+    pub removed: bool,
+    /// A voter of the meta range.
+    pub member: bool,
+    /// The meta range's leader heard from it recently.
+    pub live: bool,
+}
+
 /// A handle to a Zeta cluster. Cheap to clone; any number of tasks can issue
 /// requests concurrently over one multiplexed connection per node.
 ///
@@ -913,6 +931,65 @@ impl Client {
         }))
         .await
         .map(|_| ())
+    }
+
+    /// The cluster's nodes, as the meta range's leader knows them
+    /// (R-REPL-4b).
+    pub async fn nodes(&self) -> Result<Vec<Node>, Error> {
+        self.nodes_call(pb::nodes_request::Action::List, vec![], "")
+            .await
+    }
+
+    /// Remove nodes from the cluster for good: every range takes their
+    /// replicas out and never adds them back, until they are admitted
+    /// again (R-REPL-4b). Refused if the nodes left would not hold a live
+    /// majority. Returns the nodes after the change; their replicas leave
+    /// soon after, one change at a time.
+    pub async fn remove_nodes(&self, slots: &[u64]) -> Result<Vec<Node>, Error> {
+        self.nodes_call(pb::nodes_request::Action::Remove, slots.to_vec(), "")
+            .await
+    }
+
+    /// Admit removed nodes again. A node comes back with empty data, as a
+    /// new replica (R-REPL-4b).
+    pub async fn admit_nodes(&self, slots: &[u64]) -> Result<Vec<Node>, Error> {
+        self.nodes_call(pb::nodes_request::Action::Admit, slots.to_vec(), "")
+            .await
+    }
+
+    /// Remove every node that reported zone `zone` (R-HA-5), as
+    /// [`Client::remove_nodes`] does.
+    pub async fn evacuate_zone(&self, zone: &str) -> Result<Vec<Node>, Error> {
+        self.nodes_call(pb::nodes_request::Action::Evacuate, vec![], zone)
+            .await
+    }
+
+    async fn nodes_call(
+        &self,
+        action: pb::nodes_request::Action,
+        slots: Vec<u64>,
+        zone: &str,
+    ) -> Result<Vec<Node>, Error> {
+        let op = pb::request::Op::Nodes(pb::NodesRequest {
+            action: action as i32,
+            slots,
+            zone: zone.into(),
+        });
+        match self.call(op).await? {
+            pb::response::Result::Nodes(n) => Ok(n
+                .nodes
+                .into_iter()
+                .map(|n| Node {
+                    slot: n.slot,
+                    addr: n.addr,
+                    zone: n.zone,
+                    removed: n.removed,
+                    member: n.member,
+                    live: n.live,
+                })
+                .collect()),
+            _ => Err(unavailable("unexpected response type")),
+        }
     }
 
     /// Any single write operation.

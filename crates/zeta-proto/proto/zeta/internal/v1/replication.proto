@@ -26,6 +26,8 @@ message Command {
     // Keyspace definitions from the meta range's directory, for this
     // range's catalog (R-PART-6).
     InstallCatalog install_catalog = 7;
+    // A change to the meta range's table of nodes (R-REPL-4b).
+    NodeChange nodes = 8;
   }
   // The transaction's place in its client session, if sent in one.
   zeta.v1.Origin origin = 10;
@@ -45,6 +47,21 @@ message InstallCatalog {
   // Each an encoded zeta_core::catalog::KeyspaceDef.
   repeated bytes defs = 2;
   uint64 after = 3;
+}
+
+// Remove nodes from the cluster, admit removed ones again, or record a
+// node's zone (Db::change_nodes_at).
+message NodeChange {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    REMOVE = 1;
+    ADMIT = 2;
+    ZONE = 3;
+  }
+  Kind kind = 1;
+  repeated uint64 slots = 2;
+  // ZONE only, for its one slot.
+  string zone = 3;
 }
 
 // An entry that only moves the range's commit timestamp up to its stamp.

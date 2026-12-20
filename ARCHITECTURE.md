@@ -124,10 +124,11 @@ flowchart BT
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the metrics it renders (`metrics.rs`: per-thread shards of atomic request counters, plus node gauges for replica queues, storage background time and write pacing). Structured logs as JSON lines on stderr, through `tracing` and a lossy background writer (R-OBS-2). The node's zone (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or its Kubernetes node's zone label read from the API server at startup. The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator, tracing |
 | `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1). | zeta-core, zeta-proto, tokio |
+| `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone (R-REPL-4b, R-HA-5), through any node. In the server image. | zeta-client, tokio |
 | `zeta-bench` | Closed-loop load generator for W1–W7 (and W7z) against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
 
 Rule: the async runtime (tokio) and threads live only in shells
-(`zeta-server`, `zeta-client`, `zeta-bench`). Anything that must be
+(`zeta-server`, `zeta-client`, `zeta-cli`, `zeta-bench`). Anything that must be
 deterministic belongs in `zeta-core` or `zeta-replica` and takes its I/O,
 time and randomness as inputs.
 
@@ -927,6 +928,29 @@ commit timestamps.
   remove a voter the leader no longer hears from once another voter of
   its slot is active. The status page lists each range's
   voters and learners.
+- **Removed nodes (R-REPL-4b, E-0150).** The meta range's system keyspace
+  holds a table of nodes (`NODES_INDEX`, `zeta_core::db::nodes`): by
+  slot, whether the node was removed and its zone; each `Db` caches it.
+  It changes only through a `NodeChange` log command, proposed for a
+  client's `nodes` request (remove, admit, evacuate a zone) or a node's
+  zone report (`report_zone`, every 10 s until the table has it). A
+  member counts as live if its leader heard from it within two election
+  timeouts (`heard`, kept per replica thread because raft-rs clears its
+  own flag each election timeout); the planner, the hand-off and the
+  request check all use this. When the meta range's leader takes a
+  removal, it checks it against its voters: the nodes left must hold a
+  live majority. It checks against the committed table only, so two
+  removals at once can each pass; the planner's own check per voter then
+  keeps every range's quorum, and the second removal waits. The planner
+  never adds or promotes a removed slot's replica and removes its
+  replicas one at a time while a live majority stays; a leader on a
+  removed node transfers its leadership first. Only a leader knows which
+  members are live, so `nodes` listings, answered at the meta range's
+  leader, carry it and others leave it empty. A node that sees itself
+  removed writes `REMOVED` into its data directory, fails readiness, and
+  refuses to start while the file is there. A node down when it was
+  removed never learns it (T-070): it starts, nobody adds it back, and
+  it stays unready.
 - **Commit timestamps (R-TXN-10, E-0123, E-0130).** Each node has one
   HLC, from the wall clock in the server and from simulated time in the
   simulator. A leader stamps each entry it proposes (`Command.ts`); every

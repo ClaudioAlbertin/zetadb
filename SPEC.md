@@ -875,11 +875,27 @@ The system tolerates, with no data loss:
     voter is removed only while another voter of its slot is active and
     it is not, and a learner only while it is inactive and not its
     slot's announced replica. A node added to grow the cluster joins the
-    same way. No member is removed to shrink a cluster. Until replicas
-    are placed (ROADMAP stage 5), every node holds a replica of every
-    range, so growing raises the replication factor, and a cluster
+    same way. A member leaves for good only by an explicit removal
+    (R-REPL-4b): a missing node looks the same as a removed one. Until
+    replicas are placed (ROADMAP stage 5), every node holds a replica of
+    every range, so growing raises the replication factor, and a cluster
     survives losing a zone only while no zone holds half of its nodes:
     grow by one node per zone at a time.
+  - **R-REPL-4b** [PROPOSED] **Removing nodes** (E-0150). The meta range
+    keeps a table of nodes by slot: whether each was removed, and the
+    zone it reported (R-K8S-3). `zeta nodes remove SLOT...` marks nodes
+    removed; `zeta nodes admit SLOT...` lets them back in. Each range's
+    leader then never adds or promotes a replica of a removed node, and
+    takes its replicas out one change at a time, learners first, and a
+    voter only while the voters left would hold a live majority (heard
+    from within two election timeouts). A leader on a removed node hands
+    its leadership to another voter first; it never removes itself. A
+    removal is refused if the nodes left would not hold a live majority
+    or would be none; removing down to one node is allowed. A removed
+    node is never ready, and once it learns of its removal it marks its
+    data and refuses to start on it (a node down at the time may never
+    learn it; it then stays out, unready, T-070): it comes back only once admitted,
+    with empty data, as a new replica (R-REPL-4a).
 - **R-HA-2** **Leaseholder reads.** Each range has a leaseholder, normally the
   same node as the Raft leader. It serves `strong` reads (R-CONS-1)
   locally, without a consensus round. The lease relies on a bounded
@@ -1039,6 +1055,11 @@ The system tolerates, with no data loss:
     in a new zone, or in the surviving zones, which temporarily allows two
     replicas per zone. Nodes in a new zone become eligible as soon as they
     join through discovery.
+  - [PROPOSED] While every node holds every range (R-REPL-4a), an
+    evacuation removes every node that reported the zone (R-REPL-4b),
+    even nodes that are down, and both forms do the same: the surviving
+    nodes hold every range already, and nodes started in a new zone join
+    as any new node does.
   - Evacuation runs on a priority budget that is higher than normal
     rebalancing but still bounded by R-LAT-3.
   - [OPEN] Also offer RF=5 across 3 zones (2-2-1), which survives a zone loss
@@ -1069,6 +1090,11 @@ The system tolerates, with no data loss:
   `topology.kubernetes.io/zone` label of its Kubernetes node, which needs only
   minimal RBAC. An environment-variable override exists for other platforms. The
   chart uses `topologySpreadConstraints` to spread pods across zones.
+  - [PROPOSED] The node reads its Node object from the API server once at
+    startup (`get` on nodes is the chart's only RBAC grant); `ZETA_ZONE`
+    overrides it. A node without a zone runs without one. Each node
+    records its zone in the meta range's table of nodes (R-REPL-4b), so
+    that an evacuation finds a zone's nodes even while they are down.
 - **R-K8S-4** The only required setting is the storage class and size. Every
   other setting has a safe default. Each new configuration knob needs a
   justification in EVOLUTION.md.

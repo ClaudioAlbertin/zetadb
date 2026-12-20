@@ -2584,3 +2584,128 @@ async fn a_node_reports_its_zone() {
     let (_, m) = admin_get(admin, "/metrics").await;
     assert!(!m.contains("zeta_node_zone"), "{m}");
 }
+
+/// Nodes report their zones; removing nodes is refused when the nodes
+/// left would not hold a live majority; a zone is evacuated though its
+/// node is down; a removed node takes no part and refuses to start with
+/// its old data; once admitted it comes back with empty data as a new
+/// replica. No acknowledged write is lost.
+// spec: R-REPL-4b, R-HA-5, R-K8S-3
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_are_removed_evacuated_and_admitted() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=4)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let zone = |id: u64| ["a", "a", "b", "c"][id as usize - 1].to_string();
+    let cfg = |id| Config {
+        ranges: 2,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        zone: Some(zone(id)),
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=4).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 200).await;
+    let wait = |what: &'static str, f: fn(&[zeta_client::Node]) -> bool| {
+        let c = c.clone();
+        async move {
+            for _ in 0..3000 {
+                if let Ok(n) = c.nodes().await
+                    && f(&n)
+                {
+                    return n;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never: {what}: {:?}", c.nodes().await);
+        }
+    };
+    let n = wait("every node reported its zone", |n| {
+        n.len() == 4 && n.iter().all(|n| !n.zone.is_empty() && n.member)
+    })
+    .await;
+    assert_eq!(
+        n.iter().map(|n| n.zone.as_str()).collect::<Vec<_>>(),
+        ["a", "a", "b", "c"]
+    );
+
+    let refused = |r: Result<Vec<zeta_client::Node>, zeta_core::Error>, what: &str| {
+        let e = r.expect_err("refused");
+        assert!(e.to_string().contains(what), "{e}");
+    };
+    refused(c.remove_nodes(&[9]).await, "no node 9");
+    refused(c.admit_nodes(&[3]).await, "not removed");
+    refused(c.evacuate_zone("z").await, "zone");
+
+    // Node 4 down: removing 1 and 2 would leave only 3 live of 3 and 4.
+    nodes.remove(&4).unwrap().kill();
+    wait("node 4 is down", |n| {
+        n.iter().any(|n| n.slot == 4 && !n.live)
+    })
+    .await;
+    refused(c.remove_nodes(&[1, 2]).await, "not a majority");
+
+    // Its zone is evacuated though it is down.
+    let n = c.evacuate_zone("c").await.unwrap();
+    assert!(n.iter().any(|n| n.slot == 4 && n.removed), "{n:?}");
+    wait("node 4 left", |n| {
+        n.iter().any(|n| n.slot == 4 && !n.member)
+    })
+    .await;
+    write_range(&c, 200, 300).await;
+
+    // Node 3 removed while it runs: it learns so, and is not ready.
+    c.remove_nodes(&[3]).await.unwrap();
+    wait("node 3 left", |n| {
+        n.iter().any(|n| n.slot == 3 && n.removed && !n.member)
+    })
+    .await;
+    let admin = nodes[&3].admin_addr.unwrap();
+    let (code, body) = admin_get(admin, "/readyz").await;
+    assert_ne!(code, 200, "{body}");
+    assert!(body.contains("removed"), "{body}");
+    // Two voters left, both live.
+    write_range(&c, 300, 400).await;
+
+    // It refuses to start with the data it has, admitted or not.
+    nodes.remove(&3).unwrap().kill();
+    let refused_start = |r: Result<Server, zeta_core::Error>| match r {
+        Err(e) => assert!(e.to_string().contains("removed"), "{e}"),
+        Ok(_) => panic!("a removed node started"),
+    };
+    refused_start(start_again_result(|| cfg(3)).await);
+    c.admit_nodes(&[3]).await.unwrap();
+    refused_start(start_again_result(|| cfg(3)).await);
+
+    // With empty data it joins as a new replica.
+    std::fs::remove_dir_all(data.join("n3")).unwrap();
+    let back = Server::start(cfg(3)).await.unwrap();
+    assert_ne!(back.id(), 3);
+    wait_ready(&back, "the admitted node").await;
+    nodes.insert(3, back);
+    let n = c.nodes().await.unwrap();
+    assert!(
+        n.iter().any(|n| n.slot == 3 && n.member && !n.removed),
+        "{n:?}"
+    );
+    // Voters 1, 2 and 3's new replica: losing one leaves a quorum.
+    nodes.remove(&1).unwrap().kill();
+    write_range(&c, 400, 500).await;
+    check_values(&c, 500).await;
+}
+
+/// As [`start_again`], but the start's result as it is.
+async fn start_again_result(cfg: impl Fn() -> Config) -> Result<Server, zeta_core::Error> {
+    for _ in 0..100 {
+        match Server::start(cfg()).await {
+            Err(zeta_core::Error::Unavailable(e)) if e.contains("in use") => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            r => return r,
+        }
+    }
+    panic!("the killed node's port stayed in use");
+}

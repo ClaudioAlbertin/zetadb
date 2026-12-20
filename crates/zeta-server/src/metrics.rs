@@ -15,7 +15,7 @@ use zeta_proto::pb::request::Op;
 
 /// Operation names, the `op` label. The last is a request without a
 /// decodable operation.
-pub const OPS: [&str; 16] = [
+pub const OPS: [&str; 17] = [
     "create_keyspace",
     "create_index",
     "put",
@@ -31,6 +31,7 @@ pub const OPS: [&str; 16] = [
     "topology",
     "cross",
     "changes",
+    "nodes",
     "invalid",
 ];
 
@@ -52,6 +53,7 @@ pub fn op_index(op: Option<&Op>) -> usize {
         Some(Op::Topology(_)) => 12,
         Some(Op::Cross(_)) => 13,
         Some(Op::Changes(_)) => 14,
+        Some(Op::Nodes(_)) => 15,
         None => INVALID,
     }
 }
@@ -285,6 +287,9 @@ pub struct RangeStatus {
     /// The range's voters and learners as this node knows them, updated
     /// when they change.
     pub members: std::sync::Mutex<(Vec<u64>, Vec<u64>)>,
+    /// While this node leads the range: the members it heard from
+    /// recently, itself included. Updated once a tick.
+    pub live: std::sync::Mutex<Vec<u64>>,
 }
 
 #[cfg(test)]

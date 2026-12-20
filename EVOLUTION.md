@@ -4807,3 +4807,53 @@ init container with `curl` would have needed a second image and a
 shell script that parses JSON. A zone that cannot be found is logged
 and the node runs without one: no behaviour depends on it yet, and a
 missing permission should not stop a database from starting.
+
+## E-0150 · 2026-12-20 · Decision · Removing nodes, and evacuating a zone
+
+A node that is down looks the same to the cluster as one that is gone for
+good, so a cluster could grow but never shrink, and a lost zone's replicas
+stayed members forever (T-051, R-HA-5). Removal is now explicit, and the
+owner chose its rules:
+
+- **Recorded by slot in the meta range.** A table of nodes, keyed by slot,
+  holds whether each was removed and the zone it reported. One replicated
+  record that every node holds (every node holds every range), so each
+  range's leader reads it locally; zones are in it so that an evacuation
+  finds a zone's nodes while they are down.
+- **Removed stays out until admitted.** Leaders never add or promote a
+  replica of a removed slot, so neither a restarted pod nor a new replica
+  of the slot rejoins by itself. Admission lets the slot back in, but only
+  with empty data, as a new replica: a removed node marks its data as soon
+  as it learns of the removal and refuses to start on it. The mark is a
+  file beside the data, because the removal may not be durable in the
+  node's state yet and, once removed, nothing replicates to it again.
+  Re-adding the old replica with its old data would also have been
+  possible for some nodes (a joined replica keeps announcing) and not for
+  others (a founding replica never does); one rule for all is simpler.
+- **Refused only when it would cost the quorum.** The owner asked why not
+  allow any removal that keeps a live majority, rather than a floor of
+  three nodes: a removal is refused only if the nodes left would not hold
+  a live majority, or would be none, so a cluster can shrink to one node.
+  Leaders apply the same rule to each voter they take out, so a removal
+  accepted while all were up waits, rather than costs a range its quorum,
+  if nodes fail meanwhile. "Live" is heard from within two election
+  timeouts: raft-rs clears its own flag every election timeout, which
+  alone makes every follower look dead for a moment.
+- **The leader never removes itself.** A leader on a removed node hands
+  its leadership to a live voter that is not removed, then the new leader
+  removes it. Removing the leader's own replica in raft-rs works but
+  leaves the range without a leader until an election.
+- **Evacuating a zone is removing its nodes.** While every node holds
+  every range, `--surviving` and `--to` do the same: the survivors hold
+  every range already, and nodes started in a new zone join as any node
+  does. They differ once replicas are placed (T-056).
+- **Commands through the client protocol.** A `nodes` request lists,
+  removes, admits and evacuates, forwarded to the meta range's leader
+  like a schema change, so it works from any client and, once it exists,
+  over the gRPC gateway (R-WIRE-5). The owner wants the whole API reachable
+  through gRPC or HTTP, and a CLI on top: the admin endpoint stays
+  read-only, and the `zeta` command wraps the request.
+
+The simulator removes a slot in some membership seeds and checks that no
+replica of it ever returns, including the wiped node's new replica, which
+keeps announcing itself.
