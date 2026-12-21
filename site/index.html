@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>zetadb | Predictably fast. Hard to break.</title>
-<meta name="description" content="Zeta is a distributed key-value database with high throughput and low, steady latency. Writes are replicated synchronously across zones, and no stray query or slow client can drag everything else down.">
+<meta name="description" content="Zeta is a distributed key-value database with high throughput and low, steady latency. Every write is on disk in several data centers before it is confirmed, and every node adds capacity.">
 <meta name="theme-color" content="#0D0F14">
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjEyIDggNzYgMTMwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9InpldGFkYiI+CjxyZWN0IHg9IjE0IiB5PSIxMCIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iMTQiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9IjE4IiB3aWR0aD0iNzIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE0IiB5PSIyMiIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSI2Mi45MSIgeT0iMjYiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNTguNTciIHk9IjMwIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjU0LjIyIiB5PSIzNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSI0OS44NyIgeT0iMzgiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNDUuNTIiIHk9IjQyIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjQxLjE3IiB5PSI0NiIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIzNi44MyIgeT0iNTAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMzIuNDgiIHk9IjU0IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjI4LjEzIiB5PSI1OCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIyMy43OCIgeT0iNjIiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTkuNDMiIHk9IjY2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE1LjA5IiB5PSI3MCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iNzQiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9Ijc4IiB3aWR0aD0iNzIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE0IiB5PSI4MiIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iODYiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNjEuODMiIHk9IjkwIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjU3LjQ4IiB5PSI5NCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSI1My4xMyIgeT0iOTgiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iNDguNzgiIHk9IjEwMiIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSI0NC40MyIgeT0iMTA2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjQwLjA5IiB5PSIxMTAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMzUuNzQiIHk9IjExNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSIzMS4zOSIgeT0iMTE4IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjI3LjA0IiB5PSIxMjIiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMjIuNyIgeT0iMTI2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjE4LjM1IiB5PSIxMzAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9IjEzNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD4KPC9zdmc+">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -32,7 +32,7 @@ nav .links a{text-decoration:none}nav .links a:hover{color:var(--paper)}
 @media(max-width:480px){nav .pill{display:none}}
 
 .hero{position:relative;padding:76px 0 64px;overflow:hidden}
-.hero::before{content:"";position:absolute;inset:0;background:repeating-linear-gradient(to bottom,rgba(243,241,236,.07) 0 2px,transparent 2px 4px);-webkit-mask-image:radial-gradient(ellipse 75% 95% at 88% 0%,#000,transparent 72%);mask-image:radial-gradient(ellipse 75% 95% at 88% 0%,#000,transparent 72%)}
+.hero::before{content:"";position:absolute;inset:0;background:repeating-linear-gradient(to bottom,rgba(243,241,236,.1) 0 2px,transparent 2px 4px);-webkit-mask-image:radial-gradient(ellipse 80% 100% at 88% 0%,#000 10%,transparent 75%);mask-image:radial-gradient(ellipse 80% 100% at 88% 0%,#000 10%,transparent 75%)}
 .hero .wrap{position:relative}
 .hero .logo{width:min(280px,65%);margin:0 0 40px -4px}
 .hero .logo svg{width:100%;height:auto;display:block}
@@ -45,12 +45,9 @@ h1 em{font-style:normal;color:var(--acc)}
 .btn:hover{border-color:var(--paper)}
 .btn svg{width:17px;height:17px;fill:currentColor}
 
-section{position:relative;padding:84px 0;border-top:1px solid var(--line);overflow:hidden}
-section::before{content:"";position:absolute;top:0;right:0;width:48%;height:220px;background:var(--stripe);-webkit-mask-image:radial-gradient(ellipse 100% 100% at 100% 0%,#000,transparent 70%);mask-image:radial-gradient(ellipse 100% 100% at 100% 0%,#000,transparent 70%);pointer-events:none}
-section:nth-of-type(even)::before{right:auto;left:0;-webkit-mask-image:radial-gradient(ellipse 100% 100% at 0% 0%,#000,transparent 70%);mask-image:radial-gradient(ellipse 100% 100% at 0% 0%,#000,transparent 70%)}
+section{padding:84px 0;border-top:1px solid var(--line)}
 section .wrap{position:relative}
-.eyebrow{font:500 12px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--acc);margin-bottom:14px;display:flex;align-items:center;gap:12px}
-.eyebrow::before{content:"";width:30px;height:10px;background:repeating-linear-gradient(to bottom,var(--acc) 0 2px,transparent 2px 4px)}
+.eyebrow{font:500 12px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--acc);margin-bottom:14px}
 h2{font:600 clamp(26px,3.3vw,38px)/1.12 var(--sans);letter-spacing:-.03em;max-width:21em}
 .sub{color:var(--mute);max-width:38em;margin-top:14px;font-size:17px}
 h3{font:600 18px/1.3 var(--sans);letter-spacing:-.015em;margin-bottom:6px}
@@ -58,7 +55,6 @@ h3{font:600 18px/1.3 var(--sans);letter-spacing:-.015em;margin-bottom:6px}
 .g2{grid-template-columns:repeat(2,1fr)}
 @media(max-width:700px){.g2{grid-template-columns:1fr}}
 .card,.pf,.lab,.toy{position:relative;isolation:isolate}
-.card::before,.pf::before{content:"";position:absolute;top:0;right:0;width:55%;height:70%;z-index:-1;background:var(--stripe);-webkit-mask-image:radial-gradient(ellipse 100% 100% at 100% 0%,#000,transparent 70%);mask-image:radial-gradient(ellipse 100% 100% at 100% 0%,#000,transparent 70%);border-top-right-radius:12px;pointer-events:none}
 .card{background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:24px}
 .card p{color:var(--mute);font-size:15px}
 .k{font:500 11px var(--mono);color:var(--acc);letter-spacing:.08em;text-transform:uppercase;display:block;margin-bottom:12px}
@@ -69,9 +65,8 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 /* hero features */
 .mini{display:grid;grid-template-columns:repeat(4,1fr);margin-top:48px;border:1px solid var(--line);border-radius:12px;overflow:hidden}
 .mini div{position:relative;padding:22px 22px 20px;background:var(--bg2);border-left:1px solid var(--line)}
-.mini div::before{content:"";position:absolute;left:22px;top:0;width:36px;height:8px;background:repeating-linear-gradient(to bottom,var(--acc) 0 2px,transparent 2px 4px)}
 .mini div:first-child{border-left:0}
-.mini b{display:block;font:600 17px/1.25 var(--sans);letter-spacing:-.01em;color:var(--paper);margin-top:6px}
+.mini b{display:block;font:600 17px/1.25 var(--sans);letter-spacing:-.01em;color:var(--paper)}
 .mini span{font-size:14px;color:var(--mute);display:block;margin-top:6px;line-height:1.45}
 @media(max-width:860px){.mini{grid-template-columns:1fr 1fr}.mini div:nth-child(3){border-left:0}.mini div:nth-child(n+3){border-top:1px solid var(--line)}}
 @media(max-width:480px){.mini{grid-template-columns:1fr}.mini div{border-left:0}.mini div:nth-child(n+2){border-top:1px solid var(--line)}}
@@ -202,6 +197,7 @@ details .in{padding:0 22px 22px}
 .key{display:flex;gap:18px;flex-wrap:wrap;font:400 12px var(--mono);color:var(--dim);margin-top:14px}
 .key i{font-style:normal}
 
+.also.a4 div{font-size:14px}
 /* reliability */
 .toy{border:1px solid var(--line);border-radius:14px;background:var(--bg2);padding:24px}
 .toy svg{width:100%;height:auto;display:block;max-height:250px}
@@ -216,8 +212,7 @@ details .in{padding:0 22px 22px}
 .prin{display:grid;grid-template-columns:repeat(3,1fr);gap:22px 16px;margin-top:36px}
 @media(max-width:860px){.prin{grid-template-columns:1fr 1fr}}
 @media(max-width:560px){.prin{grid-template-columns:1fr}}
-.prin div{padding-top:16px;position:relative}
-.prin div::before{content:"";position:absolute;top:0;left:0;right:0;height:6px;background:repeating-linear-gradient(to bottom,var(--acc) 0 2px,transparent 2px 4px);-webkit-mask-image:linear-gradient(to right,#000,transparent);mask-image:linear-gradient(to right,#000,transparent)}
+.prin div{padding-top:16px;border-top:1px solid var(--line)}
 .prin b{display:block;font:600 16px var(--sans);margin-bottom:4px}
 .prin span{font-size:14.5px;color:var(--mute)}
 .stack{font:400 13px var(--mono);color:var(--dim);margin-top:56px}
@@ -239,7 +234,6 @@ details .in{padding:0 22px 22px}
 .chip.wip::before{background:var(--acc)}
 .legend{font:400 12px var(--mono);color:var(--dim);margin-top:14px}
 footer{position:relative;border-top:1px solid var(--line);padding:56px 0 64px;color:var(--dim);font-size:14px;overflow:hidden}
-footer::before{content:"";position:absolute;inset:0;background:var(--stripe);-webkit-mask-image:radial-gradient(ellipse 60% 120% at 100% 100%,#000,transparent 70%);mask-image:radial-gradient(ellipse 60% 120% at 100% 100%,#000,transparent 70%);pointer-events:none}
 footer .wrap{position:relative;display:flex;gap:24px;align-items:center;flex-wrap:wrap}
 footer .mark{height:32px}
 footer a{color:var(--mute)}
@@ -284,25 +278,25 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 <g transform="translate(-13.7 11.9) scale(0.98)"><rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c4" x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c5" x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c6" x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c7" x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c8" x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c9" x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c10" x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c11" x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c12" x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c13" x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c14" x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c15" x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c16" x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c17" x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c18" x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c19" x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect></g><text x="90.45" y="98" font-size="106" style="font-family: 'Space Grotesk', sans-serif; letter-spacing: -0.045em"><tspan font-weight="600" fill="#F3F1EC">zeta</tspan><tspan font-weight="600" fill="#9AA0AE">db</tspan></text>
 </svg></div>
   <h1>Predictably fast. <em>Hard to break.</em></h1>
-  <p class="lede">Zeta is a distributed key-value database built for high throughput and low, steady latency. Every write is safe in two zones before it's confirmed, and no stray query or slow client can drag the rest down.</p>
+  <p class="lede">Zeta is a distributed key-value database built for high throughput and low, steady latency. Every write is on disk in several data centers before it's confirmed, and nothing one client does can stall the rest.</p>
   <div class="cta"><a class="btn p" href="#model">See how it works</a><a class="btn" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>View on GitHub</a></div>
   <div class="mini">
-    <div><b>Fast, and stays fast</b><span>High throughput with a flat tail. No query planner, no stalls from housekeeping.</span></div>
-    <div><b>Hard to blow up</b><span>Every request uses an index and has a deadline. Overload is refused, not queued.</span></div>
-    <div><b>Safe across zones</b><span>Synchronous replication and automatic failover. Lose a zone, lose nothing.</span></div>
+    <div><b>Fast, and stays fast</b><span>High throughput, a flat tail. No query, client or maintenance job can drag the rest down.</span></div>
+    <div><b>Nothing lost</b><span>Synchronous replication across zones or regions, with automatic failover.</span></div>
     <div><b>Scales out</b><span>Every node you add brings more reads, writes and storage.</span></div>
+    <div><b>Easy to run</b><span>One binary, close to zero configuration, and a Helm chart for Kubernetes.</span></div>
   </div>
 </div></header>
 
 <section id="idea"><div class="wrap">
   <div class="eyebrow">The idea</div>
-  <h2>Your application already knows how it reads its data.</h2>
-  <p class="sub">By id, by email, by “this customer's orders, newest first”. Zeta is built around that: you declare the access paths, every request uses one, and its cost is never a surprise.</p>
+  <h2>Simpler by design. Faster and safer for it.</h2>
+  <p class="sub">Most applications store records, find them by key or index, and change a few together. Zeta does exactly that, across many machines, and leaves out what makes databases unpredictable: query planners, locks held by clients, work without limits.</p>
   <div class="grid g2">
     <div class="card"><span class="k">Coming from Postgres or MySQL</span><h3>Keep the guarantees, drop the guesswork</h3>
       <ul class="vs">
         <li class="y"><b>Kept:</b> transactions, unique constraints, secondary indexes, reads that are never stale.</li>
-        <li class="y"><b>Added:</b> scale-out across machines and zones, with automatic failover.</li>
+        <li class="y"><b>Added:</b> scale-out across machines and data centers, with automatic failover.</li>
         <li class="n"><b>Left out:</b> SQL and the query planner, and the query that was fast yesterday and slow today.</li>
       </ul></div>
     <div class="card"><span class="k">Coming from DynamoDB, Redis or Cassandra</span><h3>Keep the simplicity, gain correctness</h3>
@@ -317,7 +311,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 <section id="model"><div class="wrap">
   <div class="eyebrow">Data model</div>
   <h2>Records, keys and indexes. That's the whole model.</h2>
-  <p class="sub">A keyspace is a table without columns. Your code owns the schema.</p>
+  <p class="sub">A keyspace is a table without columns: your code decides what a record holds.</p>
   <div class="recwrap"><table class="rec">
     <caption>keyspace “orders”</caption>
     <thead><tr><th>primary key</th><th>value</th><th>version</th><th>index keys</th></tr></thead>
@@ -348,80 +342,40 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
       <div data-c="2" hidden><h3>Counters that don't fight</h3><p>Numbers change in place on the server, within bounds you set. No read first, so clients updating the same record never conflict.</p></div>
       <div data-c="3" hidden><h3>All or nothing, nothing locked</h3><p>Several writes across any keys, in one round trip. The bounds do the checking, so a best-seller never makes checkouts queue, and a resend can't apply it twice.</p></div>
     </div>
-<pre data-c="0"><code>db.create_keyspace("users", &amp;[IndexDef::new("by_email", true)]).await?;
+<pre data-c="0"><code>db.create_keyspace("users", indexes=[Index("by_email", unique=True)])
 
-db.write(&amp;WriteOp::Put {
-    keyspace: "users".into(),
-    pk: tuple![user_id],
-    value: br#"{"name":"Ada"}"#.to_vec(),
-    keys: Some(vec![IndexKey::new("by_email", tuple!["ada@example.com"])]),
-    cond: Some(Condition::NotExists),
-}).await?;
+db.put("users", user_id, {"name": "Ada"},
+       index={"by_email": "ada@example.com"},
+       only_if=NotExists())
 
-let ada  = db.get("users", &amp;tuple![user_id]).await?;
-let same = db.get_by("users", "by_email", &amp;tuple!["ada@example.com"]).await?;</code></pre>
-<pre data-c="1" hidden><code>let Some(user) = db.get("users", &amp;tuple![user_id]).await? else { return Ok(()) };
+ada  = db.get("users", user_id)
+same = db.get_by("users", "by_email", "ada@example.com")</code></pre>
+<pre data-c="1" hidden><code>user = db.get("users", user_id)
+user.value["name"] = "Ada Lovelace"
 
-let result = db.write(&amp;WriteOp::Put {
-    keyspace: "users".into(),
-    pk: tuple![user_id],
-    value: rename(&amp;user.value),
-    keys: None,                                     // keep the index keys
-    cond: Some(Condition::VersionIs(user.version)), // only if unchanged
-}).await;
+try:
+    db.put("users", user_id, user.value, only_if=VersionIs(user.version))
+except ConditionFailed:
+    ...  # someone wrote first: read again and retry</code></pre>
+<pre data-c="2" hidden><code>db.add("stock", item_id, 10)                # restock ten
+left = db.add("stock", item_id, -3, min=0)  # sell three, never below zero
 
-// Err(ConditionFailed) if someone wrote first: read again and retry.</code></pre>
-<pre data-c="2" hidden><code>// Restock ten.
-db.add("stock", tuple![item_id], 10, None, None).await?;
+# raises OutOfRange if there weren't three left</code></pre>
+<pre data-c="3" hidden><code>committed = db.txn([
+    Add("stock", item_id, -1, min=0),
+    Add("credit", user_id, -price, min=0),
+    Put("orders", (user_id, order_id), order, only_if=NotExists()),
+])
 
-// Sell three, never going below zero.
-let (_, left) = db.add("stock", tuple![item_id], -3, Some(0), None).await?;
-
-// Err(OutOfRange) if there weren't three left.</code></pre>
-<pre data-c="3" hidden><code>let checkout = Txn {
-    conditions: vec![],
-    ops: vec![
-        WriteOp::Add { keyspace: "stock".into(), pk: tuple![item_id],
-                       delta: -1, min: Some(0), max: None, cond: None },
-        WriteOp::Add { keyspace: "credit".into(), pk: tuple![user_id],
-                       delta: -price, min: Some(0), max: None, cond: None },
-        WriteOp::Put { keyspace: "orders".into(), pk: tuple![user_id, order_id],
-                       value: order, keys: None, cond: Some(Condition::NotExists) },
-    ],
-};
-
-match db.txn(&amp;checkout).await? {
-    TxnOutcome::Committed(_) =&gt; { /* all three applied */ }
-    TxnOutcome::Aborted(_)   =&gt; { /* out of stock or credit: nothing applied */ }
-}</code></pre>
+if not committed:
+    ...  # out of stock or credit: nothing was applied</code></pre>
   </div>
-  <p class="note">Examples use the Rust client; Go is next. The <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">client guide</a> covers the whole API.</p>
+  <p class="note">Sketched in Python for readability. Today's client is Rust, and Go comes next; the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">client guide</a> covers the real API.</p>
 
-  <div class="grid g2" style="margin-top:48px">
-    <div class="lab" id="rm">
-      <h3>Choose how fresh a read must be</h3>
-      <div class="cap">Strong reads go to the leader. Relaxed ones can use any copy that's fresh enough, often the nearest.</div>
-      <div class="tabs" role="group" aria-label="Read mode"><button type="button" data-m="strong" aria-pressed="true">strong</button><button type="button" data-m="session" aria-pressed="false">session</button><button type="button" data-m="bounded" aria-pressed="false">bounded(5 s)</button><button type="button" data-m="asof" aria-pressed="false">as_of(ts)</button></div>
-      <svg viewBox="0 0 400 130" aria-hidden="true" font-family="JetBrains Mono, monospace" font-size="12" text-anchor="middle">
-        <g class="rp" data-r="0"><rect x="10" y="40" width="112" height="70" rx="10" fill="#0D0F14" stroke="#3a4152" stroke-width="1.5"/><text x="66" y="68" fill="#F3F1EC">node 1</text><text x="66" y="86" fill="#6b7183" font-size="10.5">leader · current</text></g>
-        <g class="rp" data-r="1"><rect x="144" y="40" width="112" height="70" rx="10" fill="#0D0F14" stroke="#3a4152" stroke-width="1.5"/><text x="200" y="68" fill="#F3F1EC">node 2</text><text x="200" y="86" fill="#6b7183" font-size="10.5">0.1 s behind</text></g>
-        <g class="rp" data-r="2"><rect x="278" y="40" width="112" height="70" rx="10" fill="#0D0F14" stroke="#3a4152" stroke-width="1.5"/><text x="334" y="68" fill="#F3F1EC">node 3</text><text x="334" y="86" fill="#6b7183" font-size="10.5">3 s behind</text></g>
-        <text x="200" y="22" fill="#6b7183" font-size="10.5" letter-spacing="2">COPIES OF ONE RANGE</text>
-      </svg>
-      <div class="out" id="rmo" aria-live="polite"></div>
-    </div>
-    <div class="lab" id="cf">
-      <h3>Keep another system in step</h3>
-      <div class="cap">A change feed sends the current state, then every change. At each watermark your copy matches exactly.</div>
-      <div class="act"><button type="button" data-a="put">update a record</button><button type="button" data-a="ins">insert</button><button type="button" data-a="del">delete</button></div>
-      <div class="two"><div class="mt" id="cfdb"></div><div class="mt" id="cflog"></div></div>
-      <div class="out" id="cfo" aria-live="polite" style="min-height:48px"></div>
-    </div>
-  </div>
-
-  <div class="also">
-    <div><b>Scales out</b>Data is split into ranges, each with its own leader, spread over the nodes. Every node adds capacity.</div>
-    <div><b>Retries that can't double up</b>A resent write is recognised and applied once.</div>
+  <div class="also a4">
+    <div><b>Read modes</b>Strong by default. Relax a read to serve it from the nearest fresh-enough copy, or read as of a past moment.</div>
+    <div><b>Change feeds</b>Every change, in order, with watermarks at which your copy elsewhere matches exactly.</div>
+    <div><b>Safe retries</b>A resent write is recognised and applied once.</div>
     <div><b>Consistent scans</b>Every page of a long scan reads the same snapshot.</div>
   </div>
 </div></section>
@@ -438,9 +392,9 @@ match db.txn(&amp;checkout).await? {
   <p class="note">One node each, 64 clients, one run, December 2026. Transactions are written the way each database's applications usually write them. <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">Method and every result</a>.</p>
 
   <div class="row3" style="margin-top:28px">
-    <div class="pf"><div class="x">45×</div><h3>Shorter tail on busy records</h3><p>p99 of 8.5 ms against 388 ms, for transactions on records many clients want at once.</p></div>
+    <div class="pf"><div class="x">45×</div><h3>Steady under contention</h3><p>p99 of 8.5 ms against 388 ms, for transactions on records that many clients update at once.</p></div>
     <div class="pf"><div class="x">3.3×</div><h3>More in flight</h3><p>Inserts when each connection carries 16 requests at once, like a busy service's. From an earlier run, December 18.</p></div>
-    <div class="pf"><div class="x">16×</div><h3>Replicated</h3><p>Transactions on busy records, on three nodes that confirm each write on a majority.</p></div>
+    <div class="pf"><div class="x">16×</div><h3>With three copies</h3><p>The same transactions on three nodes, each write confirmed by a majority.</p></div>
   </div>
 
   <div class="also a4">
@@ -453,7 +407,7 @@ match db.txn(&amp;checkout).await? {
   <details><summary>Every database we compare against</summary><div class="in">
     <p class="note" style="margin-top:0">The run above. Operations per second, p99 latency below each. Every system confirms a write only once it's on disk.</p>
     <div class="scroll" style="margin-top:18px"><table class="tbl">
-      <thead><tr><th></th><th>Read</th><th>Insert</th><th>Update</th><th>Range scan</th><th>Mixed</th><th>Transaction</th><th>Busy txn</th></tr></thead>
+      <thead><tr><th></th><th>Read</th><th>Insert</th><th>Update</th><th>Range scan</th><th>Mixed</th><th>Small txn</th><th>Hot-record txn</th></tr></thead>
       <tbody><tr class="grp"><th scope="rowgroup" colspan="8">One node</th></tr><tr class="zr"><th scope="row">Zeta</th><td class="best">189.6 k<small>p99 1.0 ms</small></td><td class="best">33.6 k<small>p99 5.6 ms</small></td><td class="best">27.1 k<small>p99 12 ms</small></td><td>5.9 k<small>p99 22 ms</small></td><td class="best">46.8 k<small>p99 5.6 ms</small></td><td class="best">28.4 k<small>p99 5.2 ms</small></td><td class="best">18.3 k<small>p99 8.5 ms</small></td></tr><tr><th scope="row">Postgres 17</th><td>71.6 k<small>p99 1.8 ms</small></td><td>24.1 k<small>p99 23 ms</small></td><td>10.1 k<small>p99 39 ms</small></td><td class="best">7.9 k<small>p99 83 ms</small></td><td>34.7 k<small>p99 34 ms</small></td><td>15.2 k<small>p99 36 ms</small></td><td>2.0 k<small>p99 388 ms</small></td></tr><tr><th scope="row">MariaDB 11.8, InnoDB</th><td>73.9 k<small>p99 1.7 ms</small></td><td>21.1 k<small>p99 19 ms</small></td><td>13.8 k<small>p99 16 ms</small></td><td>6.7 k<small>p99 84 ms</small></td><td>35.3 k<small>p99 38 ms</small></td><td>18.2 k<small>p99 24 ms</small></td><td>5.2 k<small>p99 47 ms</small></td></tr><tr><th scope="row">MariaDB 11.8, MyRocks</th><td>58.1 k<small>p99 56 ms</small></td><td>11.5 k<small>p99 19 ms</small></td><td>12.8 k<small>p99 14 ms</small></td><td>2.1 k<small>p99 108 ms</small></td><td>23.9 k<small>p99 61 ms</small></td><td>14.7 k<small>p99 22 ms</small></td><td>1.9 k<small>p99 387 ms</small></td></tr><tr><th scope="row">Redis 7</th><td>185.9 k<small>p99 0.5 ms</small></td><td>8.2 k<small>p99 17 ms</small></td><td>10.2 k<small>p99 15 ms</small></td><td>2.2 k<small>p99 52 ms</small></td><td>6.5 k<small>p99 24 ms</small></td><td>–<small></small></td><td>5.9 k<small>p99 18 ms</small></td></tr><tr><th scope="row">SQLite</th><td>110.9 k<small>p99 4.1 ms</small></td><td>1.1 k<small>p99 1,664 ms</small></td><td>1.2 k<small>p99 1,737 ms</small></td><td>6.3 k<small>p99 123 ms</small></td><td>0.9 k<small>p99 30 ms</small></td><td>–<small></small></td><td>1.0 k<small>p99 1,660 ms</small></td></tr><tr><th scope="row">TiKV 8.5</th><td>42.8 k<small>p99 9.8 ms</small></td><td>3.8 k<small>p99 30 ms</small></td><td>4.3 k<small>p99 30 ms</small></td><td>2.5 k<small>p99 72 ms</small></td><td>11.1 k<small>p99 42 ms</small></td><td>–<small></small></td><td>0.3 k<small>p99 2,630 ms</small></td></tr><tr class="grp"><th scope="rowgroup" colspan="8">Three nodes, majority commit</th></tr><tr class="zr"><th scope="row">Zeta</th><td class="best3">189.7 k<small>p99 1.1 ms</small></td><td class="best3">19.0 k<small>p99 9.9 ms</small></td><td class="best3">13.0 k<small>p99 16 ms</small></td><td>6.1 k<small>p99 21 ms</small></td><td class="best3">36.8 k<small>p99 13 ms</small></td><td class="best3">17.3 k<small>p99 13 ms</small></td><td class="best3">11.4 k<small>p99 18 ms</small></td></tr><tr><th scope="row">Postgres 17, quorum</th><td>70.9 k<small>p99 1.9 ms</small></td><td>12.3 k<small>p99 20 ms</small></td><td>3.3 k<small>p99 101 ms</small></td><td class="best3">8.3 k<small>p99 82 ms</small></td><td>16.1 k<small>p99 47 ms</small></td><td>10.6 k<small>p99 22 ms</small></td><td>0.7 k<small>p99 1,196 ms</small></td></tr></tbody></table></div>
     <div class="key"><span><i style="color:var(--acc)">■</i> best on one node</span><span><i style="color:var(--acc2)">■</i> best on three nodes</span></div>
     <p class="note">Redis syncs its append-only file on every write and runs transactions as Lua scripts. FoundationDB's results are from an earlier run, in <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.</p>
@@ -462,8 +416,8 @@ match db.txn(&amp;checkout).await? {
 
 <section id="stability"><div class="wrap">
   <div class="eyebrow">Stability</div>
-  <h2>Hard to blow up.</h2>
-  <p class="sub">In most databases, one bad query or one slow client can stall everyone. Zeta is built so they can't.</p>
+  <h2>Steady under pressure.</h2>
+  <p class="sub">In many databases, one heavy query or one slow client can stall everyone. Zeta is built so they can't.</p>
   <div class="split">
     <div class="lab" id="tl">
       <h3>Latency over time</h3>
@@ -475,19 +429,19 @@ match db.txn(&amp;checkout).await? {
       <li><b>No accidental full scans.</b> Every request uses a key or an index.</li>
       <li><b>No locks held by clients.</b> A transaction arrives whole, so a slow client blocks no one.</li>
       <li><b>Everything bounded.</b> Queues have limits, requests have deadlines. Overload is refused at once.</li>
-      <li><b>Housekeeping on a budget.</b> Compaction gets a fixed share of time and never starves requests.</li>
+      <li><b>Maintenance on a budget.</b> Background work, like reorganising data on disk, gets a fixed share of time and never starves requests.</li>
     </ul>
   </div>
 </div></section>
 
 <section id="reliability"><div class="wrap">
   <div class="eyebrow">Reliability</div>
-  <h2>Lose a zone. Lose nothing.</h2>
-  <p class="sub">Replication is synchronous: a write is confirmed only once copies in two zones have it on disk. Systems that confirm first and copy later can lose the latest writes when they fail over. Zeta can't.</p>
+  <h2>Lose a data center. Lose nothing.</h2>
+  <p class="sub">Replication is synchronous: a write is confirmed only once a majority of copies, each in its own zone or region, have it on disk. Systems that confirm first and copy later can lose the latest writes when they fail over. Zeta can't.</p>
   <div class="split">
     <div class="toy">
-      <div class="hint">Send a write or a read. Click nodes to crash them, then try again.</div>
-      <svg viewBox="0 0 560 230" role="group" aria-label="Three nodes in three zones">
+      <div class="hint">Three nodes, each in its own zone or region. Send a write or a read, click nodes to crash them, then try again.</div>
+      <svg viewBox="0 0 560 230" role="group" aria-label="Three nodes in three sites">
         <g stroke="#3a4152" stroke-width="2" stroke-dasharray="2 4"><line x1="140" y1="95" x2="420" y2="95"/><line x1="140" y1="95" x2="280" y2="170"/><line x1="420" y1="95" x2="280" y2="170"/></g>
         <g id="nodes" font-family="JetBrains Mono, monospace" font-size="13" text-anchor="middle"></g>
       </svg>
@@ -554,7 +508,7 @@ match db.txn(&amp;checkout).await? {
   function press(btns,attr,v){btns.forEach(function(b){b.setAttribute('aria-pressed',b.dataset[attr]===v)})}
 
   /* syntax highlighting */
-  var TOK=/(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(br#"[\s\S]*?"#|"(?:[^"\\\n]|\\.)*")|\b(let|mut|match|for|in|if|else|return|await|true|false)\b|\b([a-z_]+!)|\b([A-Z][A-Za-z0-9]*)\b|(-?\b\d+(?:u64|i64)?\b)/g;
+  var TOK=/(#[^\n]*)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|\b(try|except|if|not|else|for|in|return|None|True|False)\b|(\b[a-z_]+=)|\b([A-Z][A-Za-z0-9]*)\b|(-?\b\d+\b)/g;
   function esc(t){return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
   function hl(src){var out='',last=0,m;TOK.lastIndex=0;
     while((m=TOK.exec(src))){out+=esc(src.slice(last,m.index));var c=m[1]?'c':m[2]?'s':m[3]?'y':m[4]?'m':m[5]?'t':'n';out+='<span class="'+c+'">'+esc(m[0])+'</span>';last=TOK.lastIndex}
@@ -565,10 +519,10 @@ match db.txn(&amp;checkout).await? {
   var P=[['(5b07…, 0193a2…)','open'],['(c41e…, 01939f…)','paid'],['(c41e…, 0193a7…)','open'],['(c41e…, 0193b1…)','paid'],['(c41e…, 0193c6…)','open'],['(e9a2…, 0193a9…)','paid'],['(e9a2…, 0193c0…)','open']];
   var I=[['("open")','→ (5b07…, 0193a2…)'],['("open")','→ (c41e…, 0193a7…)'],['("open")','→ (c41e…, 0193c6…)'],['("open")','→ (e9a2…, 0193c0…)'],['("paid")','→ (c41e…, 01939f…)'],['("paid")','→ (c41e…, 0193b1…)'],['("paid")','→ (e9a2…, 0193a9…)']];
   var Q={
-    get:{l:P,h:'orders · (customer, order)',hit:[3],c:'db.get("orders", &tuple![customer, order]).await?',t:'<b>One record</b>, by its primary key.'},
-    prefix:{l:P,h:'orders · (customer, order)',hit:[1,2,3,4],c:'db.scan(&ScanRequest::prefix(\n    "orders", None, tuple![customer], 100,\n)).await?',t:'<b>Everything that starts with this customer.</b> One contiguous read, oldest first.'},
-    range:{l:P,h:'orders · (customer, order)',hit:[4,3],c:'db.scan(&ScanRequest {\n    reverse: true,\n    ..ScanRequest::prefix(\n        "orders", None, tuple![customer], 2,\n    )\n}).await?',t:'<b>The same range, backwards</b>, stopping after two. Newest first costs nothing extra.'},
-    index:{l:I,h:'index by_status · (status) → order',hit:[0,1,2,3],c:'db.scan(&ScanRequest::prefix(\n    "orders", Some("by_status"), tuple!["open"], 100,\n)).await?',t:'<b>Through an index</b>, across all customers. It changes in the same step as each record, so it\'s never behind.'}};
+    get:{l:P,h:'orders · (customer, order)',hit:[3],c:'db.get("orders", (customer, order))',t:'<b>One record</b>, by its primary key.'},
+    prefix:{l:P,h:'orders · (customer, order)',hit:[1,2,3,4],c:'db.scan("orders", prefix=customer)',t:'<b>Everything that starts with this customer.</b> One contiguous read, oldest first.'},
+    range:{l:P,h:'orders · (customer, order)',hit:[4,3],c:'db.scan("orders", prefix=customer,\n        reverse=True, limit=2)',t:'<b>The same range, backwards</b>, stopping after two. Newest first costs nothing extra.'},
+    index:{l:I,h:'index by_status · (status) → order',hit:[0,1,2,3],c:'db.scan("orders", index="by_status",\n        prefix="open")',t:'<b>Through an index</b>, across all customers. It changes in the same step as each record, so it\'s never behind.'}};
   var kb=$$('#kd [data-q]');
   function kd(k){var q=Q[k],h='<h5>'+q.h+'</h5>';press(kb,'q',k);
     q.l.forEach(function(r,i){var n=q.hit.indexOf(i);h+='<div class="kr'+(n>=0?' hit':'')+'">'+(n>=0&&k==='range'?'<span class="o">'+(n+1)+'</span>':'')+'<span>'+r[0]+'</span><em>'+r[1]+'</em></div>'});
@@ -579,36 +533,8 @@ match db.txn(&amp;checkout).await? {
   var cb=$$('#cx .tabs button');
   cb.forEach(function(b){b.onclick=function(){press(cb,'c',b.dataset.c);$$('#cx [data-c]').forEach(function(e){if(e.tagName!=='BUTTON')e.hidden=e.dataset.c!==b.dataset.c})}});
 
-  /* read modes */
-  var rm=$('#rm'),reps=$$('.rp',rm),rb0=$$('.tabs button',rm);
-  var M={strong:{on:[0],t:'<b>Strong</b>, the default. The leader answers from its lease and sees every confirmed write.'},
-    session:{on:[0,1],t:'<b>Session.</b> Any copy that has your latest write. You always see your own changes.'},
-    bounded:{on:[0,1,2],t:'<b>Bounded.</b> Any copy within 5 seconds of current. If none were, the leader would answer.'},
-    asof:{on:[0,1],t:'<b>As of a moment.</b> A consistent snapshot at that exact time, from any copy that has reached it.'}};
-  function rmSet(k){press(rb0,'m',k);reps.forEach(function(g,i){var on=M[k].on.indexOf(i)>=0;g.classList.toggle('on',on);g.classList.toggle('off',!on)});$('#rmo').innerHTML=M[k].t}
-  rb0.forEach(function(b){b.onclick=function(){rmSet(b.dataset.m)}});rmSet('strong');
-
-  /* change feed */
-  var db={'user:1':'ada','user:2':'grace','user:3':'edsger'},copy=JSON.parse(JSON.stringify(db)),ts=100,wmts=100,nid=4,pend=[],log=[],names=['alan','barbara','linus','margaret','ken','dennis'],ni=0;
-  function row(k,v,c){return '<div'+(c?' class="'+c+'"':'')+'><span>'+k+'</span><span>'+v+'</span></div>'}
-  function cfDraw(){
-    var a='<h5>Database · live</h5>',b='<h5 style="margin-top:6px">Your copy · as of t='+wmts+'</h5>',l='<h5>Feed</h5>';
-    Object.keys(db).forEach(function(k){a+=row(k,db[k])});Object.keys(copy).forEach(function(k){b+=row(k,copy[k])});
-    $('#cfdb').innerHTML=a+'<div style="margin-top:10px;display:block">'+b+'</div>';
-    log.slice(-7).forEach(function(e){l+=e.wm?'<div class="wm">watermark t='+e.ts+'</div>':row('t='+e.ts+' '+e.kind,e.k,e.p?'pend':(e.n?'new':''))});
-    $('#cflog').innerHTML=l}
-  var tmr;function cfEvent(kind,k,v){ts++;var e={ts:ts,kind:kind,k:k,v:v,p:true,n:true};log.push(e);pend.push(e);cfDraw();
-    $('#cfo').innerHTML='Change at t='+ts+'. Waiting for the watermark.';
-    clearTimeout(tmr);tmr=setTimeout(function(){pend.forEach(function(x){x.p=false;if(x.kind==='delete')delete copy[x.k];else copy[x.k]=x.v});pend=[];wmts=ts;log.push({wm:1,ts:ts});cfDraw();
-      $('#cfo').innerHTML='<b style="color:var(--ok)">Watermark t='+ts+'.</b> Your copy matches the database at that instant.'},900)}
-  $('#cf .act').addEventListener('click',function(ev){var a=ev.target.dataset&&ev.target.dataset.a;if(!a)return;var ks=Object.keys(db);
-    if(a==='put'&&ks.length){var k=ks[Math.floor(Math.random()*ks.length)];db[k]=names[ni++%names.length];cfEvent('put',k,db[k])}
-    else if(a==='ins'&&ks.length<6){var k2='user:'+(nid++);db[k2]=names[ni++%names.length];cfEvent('put',k2,db[k2])}
-    else if(a==='del'&&ks.length>1){var k3=ks[ks.length-1];delete db[k3];cfEvent('delete',k3)}});
-  cfDraw();$('#cfo').textContent='Try an update.';
-
   /* performance chart */
-  var W=[['Busy transaction','several records, some in high demand',18.3,2.0,8.5,387.6],['Transaction','three records, all or nothing',28.4,15.2,5.2,36.3],['Read','one record by key',189.6,71.6,1.0,1.8],['Insert','with two indexes',33.6,24.1,5.6,23.5],['Update','one record',27.1,10.1,12.4,38.7],['Mixed','mostly reads',46.8,34.7,5.6,34.2],['Range scan','100 records by index',5.9,7.9,21.7,82.7]];
+  var W=[['Transactions on hot records','several records each, some updated by many clients at once',18.3,2.0,8.5,387.6],['Read','one record by key',189.6,71.6,1.0,1.8],['Insert','with two indexes',33.6,24.1,5.6,23.5],['Update','one record',27.1,10.1,12.4,38.7],['Mixed','mostly reads',46.8,34.7,5.6,34.2],['Range scan','100 records by index',5.9,7.9,21.7,82.7]];
   var pb=$$('#pc [data-p]');
   function fmt(v,lat){return lat?(v<10?v.toFixed(1):Math.round(v).toLocaleString('en'))+' ms':v.toFixed(1)+' k/s'}
   function pc(m){press(pb,'p',m);var lat=m==='p99',h='';
@@ -621,7 +547,7 @@ match db.txn(&amp;checkout).await? {
   pb.forEach(function(b){b.onclick=function(){pc(b.dataset.p)}});pc('ops');
 
   /* crash toy */
-  var zones=[{n:'zone a',x:140,y:95},{n:'zone b',x:420,y:95},{n:'zone c',x:280,y:170}],pos=[[140,95],[420,95],[280,170]];
+  var zones=[{n:'site A',x:140,y:95},{n:'site B',x:420,y:95},{n:'site C',x:280,y:170}],pos=[[140,95],[420,95],[280,170]];
   var dead=[false,false,false],g=$('#nodes'),st=$('#st'),els=[],NS='http://www.w3.org/2000/svg',svg=$('.toy svg'),busy=false,wb=$('#wr'),rb=$('#rd');
   zones.forEach(function(z,i){
     var e=document.createElementNS(NS,'g');e.setAttribute('class','nd');e.setAttribute('tabindex','0');e.setAttribute('role','button');
@@ -632,9 +558,9 @@ match db.txn(&amp;checkout).await? {
   function alive(){var a=[];dead.forEach(function(d,i){if(!d)a.push(i)});return a}
   function draw(){var up=alive().length,m;
     els.forEach(function(e,i){e.classList.toggle('dead',dead[i]);e.setAttribute('aria-label','node '+(i+1)+(dead[i]?', crashed':', running'))});
-    if(up===3)m='<b class="ok">All three running.</b> A write is confirmed once two zones have it on disk.';
-    else if(up===2)m='<b class="ok">One zone down.</b> Still a majority, so reads and writes carry on, and every confirmed write is still there.';
-    else if(up===1)m='<b class="ok">Two zones down.</b> Reads and writes pause until another returns. Nothing confirmed is lost, and no stale answer is given.';
+    if(up===3)m='<b class="ok">All three running.</b> A write is confirmed once two sites have it on disk.';
+    else if(up===2)m='<b class="ok">One site down.</b> Still a majority, so reads and writes carry on, and every confirmed write is still there.';
+    else if(up===1)m='<b class="ok">Two sites down.</b> Reads and writes pause until another returns. Nothing confirmed is lost, and no stale answer is given.';
     else m='<b class="no">All stopped.</b> On restart, every confirmed write is recovered.';
     st.innerHTML=m}
   function mk(c){var d=document.createElementNS(NS,'circle');d.setAttribute('r','6');d.setAttribute('fill',c);svg.appendChild(d);return d}
@@ -645,9 +571,9 @@ match db.txn(&amp;checkout).await? {
     if(!al.length){st.innerHTML='<b class="no">All stopped.</b> Nothing can take the write. Reset to try again.';return}
     lock(true);var ld=al[0],others=al.slice(1);st.innerHTML='Write sent to the leader, node '+(ld+1)+'…';
     tw(mk('#4C6FFF'),[280,10],pos[ld],function(){
-      if(al.length<2){st.innerHTML='<b class="no">Waiting.</b> Only one zone has the write, so it isn\'t confirmed yet.';fin();return}
+      if(al.length<2){st.innerHTML='<b class="no">Waiting.</b> Only one site has the write, so it isn\'t confirmed yet.';fin();return}
       var left=others.length;others.forEach(function(o){tw(mk('#9AA0AE'),pos[ld],pos[o],function(){if(--left===0){
-        st.innerHTML='<b class="ok">Confirmed.</b> '+(others.length+1)+' zones have it on disk. Losing any one of them now loses nothing.';
+        st.innerHTML='<b class="ok">Confirmed.</b> '+(others.length+1)+' sites have it on disk. Losing any one of them now loses nothing.';
         tw(mk('#6fd3a0'),pos[ld],[280,10],fin)}})})})};
   rb.onclick=function(){if(busy)return;var al=alive();
     if(!al.length){st.innerHTML='<b class="no">All stopped.</b> Nothing can answer. Reset to try again.';return}
@@ -660,13 +586,13 @@ match db.txn(&amp;checkout).await? {
   draw();
 
   /* latency trace */
-  var cv=$('#tlc'),cx=cv.getContext('2d'),run=false,t0=performance.now(),WIN=16,PER=5.5,lab=['unindexed query','stalled client','checkpoint'];
+  var cv=$('#tlc'),cx=cv.getContext('2d'),run=false,t0=performance.now(),WIN=16,PER=5.5,lab=['unindexed query','stalled client','maintenance'];
   function n1(t){return Math.sin(t*7.1)*.5+Math.sin(t*13.7+1)*.3+Math.sin(t*29.3+2)*.2}
   function sm(x){x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)}
   function typ(t){var p=((t%PER)+PER)%PER,k=((Math.floor(t/PER)%3)+3)%3,v=20+4*n1(t);
     if(k===0&&p<2.4)v+=36*sm(p/.3)*sm((2.4-p)/.3)+5*n1(t*1.7);         /* a scan hogs the machine for a while */
     else if(k===1&&p<2)v+=58*Math.pow(p/2,1.6)*sm((2-p)/.08);          /* requests pile up behind held locks */
-    else if(k===2&&p<.7){var s=Math.sin(Math.PI*p/.7);v+=50*s*s}      /* a burst of housekeeping */
+    else if(k===2&&p<.7){var s=Math.sin(Math.PI*p/.7);v+=50*s*s}      /* a burst of maintenance */
     return v}
   function zt(t){return 16+2.5*n1(t+9)}
   function tdraw(now){var dpr=devicePixelRatio||1,Wd=cv.clientWidth,H=cv.clientHeight;if(cv.width!==Wd*dpr){cv.width=Wd*dpr;cv.height=H*dpr}
