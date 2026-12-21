@@ -2780,3 +2780,54 @@ async fn a_paged_scan_holds_its_snapshot() {
     // One snapshot, renewed by every page.
     assert_eq!(held().await, 1);
 }
+
+/// An idle range is advanced about once a second, so a follower could
+/// not serve a `bounded` read of 50 ms. Once its leader serves such a
+/// read as a strong one, it advances the range every 200 ms instead
+/// (E-0154).
+// spec: R-CONS-3, R-CONS-5, R-TXN-10
+#[tokio::test(flavor = "multi_thread")]
+async fn bounded_reads_at_the_leader_keep_an_idle_range_fresher() {
+    let server = Server::start(Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 1).await;
+    let admin = server.admin_addr.unwrap();
+    // The most range 0's resolved timestamp trailed the clock, sampled
+    // every 50 ms for `ms`.
+    let max_lag = |ms: u64| async move {
+        let mut max = 0f64;
+        for _ in 0..ms / 50 {
+            let (_, m) = admin_get(admin, "/metrics").await;
+            let lag: f64 = m
+                .lines()
+                .find_map(|l| l.strip_prefix("zeta_range_resolved_lag_seconds{range=\"0\"} "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            max = max.max(lag);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        max
+    };
+    let idle = max_lag(2_500).await;
+    assert!(
+        idle > 0.7,
+        "idle, the range trails by up to a second: {idle}"
+    );
+    let bounded = c.with_read_mode(zeta_client::ReadMode::Bounded(Duration::from_millis(50)));
+    for _ in 0..5 {
+        bounded.get("k", &tuple![0u64]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let wanted = max_lag(2_500).await;
+    assert!(
+        wanted < 0.6,
+        "with bounded reads, it trails by less: {wanted}"
+    );
+}

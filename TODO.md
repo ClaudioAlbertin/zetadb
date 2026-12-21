@@ -73,9 +73,12 @@ How to use it:
     range simulator shows it: about half its follower reads go to the
     leader). A timestamp per range would fix the first, but then a
     session read of one range need not see a write the session made in
-    another, which R-CONS-4's snapshots "even across ranges" rule out:
-    a spec question for the owner, not a fix. Advancing idle ranges
-    more often would help both, at the cost of more log entries;
+    another, which R-CONS-4's snapshots "even across ranges" rule out;
+    the owner kept one timestamp (2026-12-21). Idle ranges that serve
+    such reads are now advanced every 200 ms (E-0154), which fixes
+    `bounded` reads; a `session` read of an idle range right after a
+    write elsewhere still goes to the leader, unless a follower waited
+    up to 200 ms for the next advance, which costs more than the hop;
   - a deposed leader that still thinks it leads makes an `as_of` read
     wait until it steps down, within an election timeout (`check_quorum`),
     and only then redirects it. Shorter only with a leadership check while

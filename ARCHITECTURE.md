@@ -972,7 +972,11 @@ commit timestamps.
   is more than a second behind its clock, with nothing in flight,
   proposes an `Advance` entry, which commits nothing but its timestamp,
   at most once a second: an idle range's resolved timestamp then trails
-  the clock by a second or so on every replica.
+  the clock by a second or so on every replica. For 10 s after the
+  leader's server last served a `session` or `bounded` read as a strong
+  one for lack of freshness (`RangeStatus::stale_reads_at`), the driver
+  sets `Replica::want_fresh`, and the leader does this every 200 ms
+  instead (E-0154).
 - Graceful stop transfers leadership to another voter first (R-HA-4); a
   stopped node closes incoming peer connections, so peers reconnect to
   whatever replaces it.

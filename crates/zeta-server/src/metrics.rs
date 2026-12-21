@@ -271,6 +271,10 @@ impl Gauges {
 /// for the admin endpoint.
 #[derive(Default)]
 pub struct RangeStatus {
+    /// When this node, as leader, last served a `session` or `bounded`
+    /// read as a strong one because the range was not resolved far
+    /// enough, in milliseconds of wall time; 0 if never (E-0154).
+    pub stale_reads_at: AtomicU64,
     pub term: AtomicU64,
     pub commit: AtomicU64,
     pub applied: AtomicU64,

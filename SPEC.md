@@ -1047,7 +1047,11 @@ The system tolerates, with no data loss:
     proposes an empty entry once the range's last commit timestamp lags
     its clock by more than a second, with nothing else in flight; an
     unresolved part, which such an entry cannot move past, does not
-    trigger one.
+    trigger one. [PROPOSED] (E-0154) For 10 s after the leader serves a
+    `session` or `bounded` read as a strong one because the range was
+    not resolved far enough, it does so once the lag passes 200 ms, so
+    followers can serve such reads; ranges nobody reads that way stay at
+    a second.
 - **R-REPL-1** The transaction layer and the replication layer are separated
   by a narrow interface. Leaderless consensus (Accord/EPaxos) was rejected for
   now (E-0017) but can be revisited behind that interface.

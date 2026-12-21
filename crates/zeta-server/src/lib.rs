@@ -1726,6 +1726,8 @@ impl Driver {
             s.last_index.store(x.last_index(), Ordering::Relaxed);
             s.lease.store(x.lease_ticks_left(), Ordering::Relaxed);
             leaders[range as usize].store(x.leader_id(), Ordering::Release);
+            let stale = s.stale_reads_at.load(Ordering::Relaxed);
+            x.want_fresh(stale != 0 && now_ms().saturating_sub(stale) < FRESH_WANTED_FOR_MS);
             x.publish_read_gate(zeta_replica::lease_until(
                 x.lease_ticks_left(),
                 next_tick.saturating_duration_since(*epoch).as_nanos() as u64,
@@ -2305,6 +2307,10 @@ async fn cdc_disk_budget(ctx: Arc<Ctx>) {
     }
 }
 
+/// How long a range is advanced more often after its leader last served a
+/// `session` or `bounded` read as a strong one (E-0154).
+const FRESH_WANTED_FOR_MS: u64 = 10_000;
+
 /// How often a node asks its peers whether it was removed.
 const REMOVAL_CHECK_EVERY: Duration = Duration::from_secs(10);
 
@@ -2825,7 +2831,14 @@ fn fresh<'a>(
     }
     let stale = |exact: bool, e: Error| match (leader, exact) {
         (false, _) => Ok(Fresh::Elsewhere),
-        (true, false) => Ok(Fresh::Strong),
+        (true, false) => {
+            // Followers would have served it, were the range resolved
+            // closer to the clock: have it advanced more often (E-0154).
+            ctx.status[range as usize]
+                .stale_reads_at
+                .store(now_ms(), Ordering::Relaxed);
+            Ok(Fresh::Strong)
+        }
         (true, true) => Err(e),
     };
     let ts = match exact {

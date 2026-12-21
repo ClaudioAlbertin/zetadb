@@ -4921,3 +4921,31 @@ replica of the ranges it leads purges sooner. A full disk on a follower
 alone does not shorten anything; leadership spreads across nodes, so in
 practice every node's ranges are affected. Ten percent and an hour are
 constants, not settings, until something shows they are wrong.
+
+## E-0154 · 2026-12-21 · Decision · Ranges read at followers are advanced every 200 ms
+
+An idle range's leader moved its commit timestamp with an `Advance`
+entry about once a second (E-0130), so its resolved timestamp trailed
+the clock by up to a second and a little. A follower could then serve
+no `bounded` read under about a second, and no `session` read of it
+after a write elsewhere (T-066). The owner chose to keep one session
+timestamp across ranges and to advance idle ranges more often instead.
+
+Advancing every range every 200 ms would cost five log entries a second
+per idle range, on every replica, whether anyone reads it or not, and
+nothing has measured that cost yet. So the faster pace follows demand:
+when a leader serves a `session` or `bounded` read as a strong one
+because the range is not resolved far enough, the read is one a
+follower would have served, and for the next 10 s the leader advances
+the range once its lag passes 200 ms. Reads that followers already
+forward to the leader trigger it, as do reads sent to the leader
+directly. The signal is local to the leader, so no message or log
+change carries it.
+
+In the range simulator, followers of an idle range then serve 96% of
+`bounded` reads of 500 ms, against 44% before. `session` reads made
+just after a write to another range barely gain (3% to 7%): the
+follower learns of the next advance up to 200 ms later, and waiting
+that long would cost more than the hop to the leader. Only a timestamp
+per range, which the owner ruled out, or a leader that advances on each
+such read would fix them.

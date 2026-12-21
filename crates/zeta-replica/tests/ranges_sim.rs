@@ -385,6 +385,9 @@ struct Sim {
     net: Vec<(u64, u64, u32, NetMsg)>,
     seq: u64,
     isolated: Option<(u64, u64)>,
+    /// Every replica is told that followers want fresh reads (E-0154):
+    /// odd seeds.
+    fresh: bool,
     clients: Vec<Client>,
     next_token: Token,
     next_value: u64,
@@ -465,6 +468,7 @@ impl Sim {
             net: Vec::new(),
             seq: 0,
             isolated: None,
+            fresh: seed % 2 == 1,
             clients,
             next_token: 1,
             next_value: 1,
@@ -783,8 +787,10 @@ impl Sim {
         self.faults_step();
         if self.now.is_multiple_of(TICK_MS) {
             for id in 1..=NODES {
+                let fresh = self.fresh;
                 if let Some(s) = self.store(id) {
                     for (_, mut x) in s.replicas_mut() {
+                        x.want_fresh(fresh);
                         x.tick();
                     }
                 }
@@ -896,6 +902,28 @@ impl Sim {
                 _ => None,
             }
         };
+        // The same client's session, and a 500 ms bound, against the
+        // range nobody writes to: whether a follower there could serve
+        // them, or only its leader (E-0154).
+        if let Some(q) = self.nodes[(id - 1) as usize]
+            .store
+            .as_ref()
+            .and_then(|s| s.replica(QUIET))
+            .filter(|q| !q.is_leader())
+            .and_then(|q| q.db().resolved_ts().ok())
+        {
+            let bound = zeta_core::hlc::from_millis(wall.saturating_sub(500));
+            self.stat(if q >= session {
+                "quiet_session_served"
+            } else {
+                "quiet_session_to_leader"
+            });
+            self.stat(if q >= bound {
+                "quiet_bounded_served"
+            } else {
+                "quiet_bounded_to_leader"
+            });
+        }
         let Some((resolved, v)) = served else {
             self.stat("follower_reads_to_leader");
             return;
@@ -1504,7 +1532,9 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     // with the clock on every replica: its leader proposes entries that
     // only move it (R-TXN-10).
     let wall = WALL_START_MS + sim.now;
-    let recent = zeta_core::hlc::from_millis(wall - 2_000);
+    // Within 2 s; within half a second while followers want fresh reads
+    // (E-0154).
+    let recent = zeta_core::hlc::from_millis(wall - if sim.fresh { 500 } else { 2_000 });
     // Replicas at the same index hold the same delete markers, whatever
     // retention their own leaders proposed with (R-CDC-5).
     for r in RANGES {

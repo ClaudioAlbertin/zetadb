@@ -252,6 +252,9 @@ const PIN_IDLE_TICKS: u64 = 100;
 /// before the leader proposes an `Advance` entry, and how often it does
 /// at most (R-TXN-10).
 const ADVANCE_AFTER_MS: u64 = 1_000;
+/// The same while followers want reads fresher than that
+/// ([`Replica::want_fresh`], E-0154).
+const ADVANCE_WANTED_MS: u64 = 200;
 /// Snapshot chunks this replica serves per tick, at most (R-LAT-3): about
 /// 8 MiB, 80 MB/s at the server's 100 ms tick. Requests beyond it wait for
 /// the next tick, the latest one per peer.
@@ -341,6 +344,9 @@ pub struct Replica {
     /// The change feed retention this replica writes into the entries it
     /// proposes as leader; 0 for the default (R-CDC-5).
     cdc_retention_ms: u64,
+    /// Whether reads at followers want this range resolved close to the
+    /// clock ([`Replica::want_fresh`]).
+    fresh_wanted: bool,
     /// As leader: each follower's last reported storage debt, and when it
     /// arrived.
     follower_debts: BTreeMap<u64, (u64, Debt)>,
@@ -569,6 +575,7 @@ impl Replica {
             pin_used: 0,
             advanced_at: 0,
             cdc_retention_ms: 0,
+            fresh_wanted: false,
             follower_debts: BTreeMap::new(),
             chunk_budget: CHUNKS_PER_TICK,
             deferred_fetches: BTreeMap::new(),
@@ -1120,12 +1127,17 @@ impl Replica {
     /// would commit anyway, propose an entry that only moves the commit
     /// timestamp up to the clock: the range's resolved timestamp then keeps
     /// up with time, for reads at a timestamp and for CDC (R-TXN-10). At
-    /// most one a second, and none while the range is busy.
+    /// most one a second, or every [`ADVANCE_WANTED_MS`] while followers
+    /// want fresher reads, and none while the range is busy.
     fn advance_if_idle(&mut self) {
         if !self.is_leader() || self.paused() {
             return;
         }
-        let after = zeta_core::hlc::from_millis(ADVANCE_AFTER_MS);
+        let after = zeta_core::hlc::from_millis(if self.fresh_wanted {
+            ADVANCE_WANTED_MS
+        } else {
+            ADVANCE_AFTER_MS
+        });
         // Read without advancing the clock: most ticks propose nothing.
         let now = self.hlc.peek().max(self.hlc.wall());
         if now.saturating_sub(self.db.commit_ts()) <= after
@@ -1231,6 +1243,13 @@ impl Replica {
     /// the entries it proposes (R-CDC-5); 0 for the default day.
     pub fn set_cdc_retention(&mut self, ms: u64) {
         self.cdc_retention_ms = ms;
+    }
+
+    /// Say whether reads at followers want this range resolved close to
+    /// the clock. While they do, an idle range's leader proposes an
+    /// `Advance` every 200 ms instead of every second (E-0154).
+    pub fn want_fresh(&mut self, on: bool) {
+        self.fresh_wanted = on;
     }
 
     /// Configuration changes this replica has applied since it opened.
