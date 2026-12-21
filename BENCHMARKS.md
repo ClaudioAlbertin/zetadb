@@ -51,11 +51,59 @@ Workloads:
 | W4 | scan of 100 records via the secondary index |
 | W5 | mix: 70% W1, 20% W3, 5% W2, 5% W4 |
 | W7 | ledger transfer: move 1–100 between two random accounts of 200,000 and record the transfer, all or nothing, never overdrawing (Zeta, Postgres and MariaDB only) |
-| W8 | place an order of 1–5 of 10,000 items (Zipf, so a few are hot) for one of 10,000 customers: check stock and credit, take the stock, charge the customer, record the order and its lines, all or nothing; each system the way its applications do it, Postgres and MariaDB also in their other ways (no results yet) |
+| W8 | place an order of 1–5 of 10,000 items (Zipf, so a few are hot) for one of 10,000 customers: check stock and credit, take the stock, charge the customer, record the order and its lines, all or nothing; each system the way its applications do it, Postgres also in its other ways |
 
-## Current headline (2026-12-18)
+## Current headline (2026-12-21)
 
-The newest run of every system on W1 to W5 and W7: the full tier's
+Every system on W1 to W8, on main at 22e148a: Postgres's W7 transfer
+runs as an interactive transaction (E-0181), and no SQL target uses a
+stored procedure (E-0180). `bench-results/20261221-183716.jsonl`, one
+run, 64 clients with one request in flight each, closed loop.
+Throughput in operations per second, p99 latency in ms in brackets.
+FoundationDB has no rows in this run. Redis on three nodes ran but is
+left out, as it never offered Zeta's guarantee (E-0182). TiKV reported
+10 errors in W3 and 4 in W5, and MyRocks 6 in W8; the other cells had
+none.
+
+| | W1 | W2 | W3 | W4 | W5 | W7 | W8 |
+|---|---|---|---|---|---|---|---|
+| **Zeta, 1 node** | 189.6 k (1.0) | 33.6 k (5.6) | 27.1 k (12) | 5.9 k (22) | 46.8 k (5.6) | 28.4 k (5.2) | 18.3 k (8.5) |
+| **Zeta, 3 nodes** | 189.7 k (1.1) | 19.0 k (9.9) | 13.0 k (16) | 6.1 k (21) | 36.8 k (13) | 17.3 k (13) | 11.4 k (18) |
+| Postgres 17, 1 node | 71.6 k (1.8) | 24.1 k (23) | 10.1 k (39) | 7.9 k (83) | 34.7 k (34) | 15.2 k (36) | 2.0 k (388) |
+| Postgres 17, quorum of 3 | 70.9 k (1.9) | 12.3 k (20) | 3.3 k (101) | 8.3 k (82) | 16.1 k (47) | 10.6 k (22) | 0.7 k (1,196) |
+| MariaDB 11.8 InnoDB, 1 node | 73.9 k (1.7) | 21.1 k (19) | 13.8 k (16) | 6.7 k (84) | 35.3 k (38) | 18.2 k (24) | 5.2 k (47) |
+| MariaDB 11.8 MyRocks, 1 node | 58.1 k (56) | 11.5 k (19) | 12.8 k (14) | 2.1 k (108) | 23.9 k (61) | 14.7 k (22) | 1.9 k (387) |
+| Redis 7, 1 node | 185.9 k (0.5) | 8.2 k (17) | 10.2 k (15) | 2.2 k (52) | 6.5 k (24) | | 5.9 k (18) |
+| SQLite (in process) | 110.9 k (4.1) | 1.1 k (1,664) | 1.2 k (1,737) | 6.3 k (123) | 0.9 k (30) | | 1.0 k (1,660) |
+| TiKV 8.5, 1 store | 42.8 k (9.8) | 3.8 k (30) | 4.3 k (30) | 2.5 k (72) | 11.1 k (42) | | 0.3 k (2,630) |
+
+Postgres's other ways of placing a W8 order did no better: SERIALIZABLE
+without locks, retried, placed 0.6 k a second on one node (p99 759 ms,
+552 orders failing after their retries) and 0.6 k on three (664); advisory
+locks in place of row locks placed 1.9 k (p99 136 ms) and 0.9 k
+(287 ms).
+
+W8 is where the gap is widest. Zeta places 9.2 times Postgres's orders
+on one node, with a p99 of 8.5 ms against 388 ms, and 16 times on three
+nodes; it places 3.1 times what Redis's Lua script does and 3.5 times
+MariaDB's InnoDB. A Postgres order holds row locks on the customer and
+each item's stock across its round trips, so the orders for a hot item
+run one at a time; Zeta's order reads the prices, then sends one
+transaction whose bounded adds on stock and credit never wait for each
+other (E-0161). As an interactive transaction, Postgres's W7 falls from
+21.0 k to 15.2 k, and Zeta leads it 1.9 times on one node and 1.6 times
+on three.
+
+W4, the index scan, is Zeta's one loss here: 5.9 k against Postgres's
+7.9 k, with a quarter of its p99. That morning's three rounds had Zeta
+at 8.6 k against 8.1 k ("Against Postgres after the engine work"
+below); whether the build or the host moved it is not known (T-078).
+This is one run, and write cells on this host move by up to 40%
+between runs.
+
+## Full comparison (2026-12-18)
+
+Every system on W1 to W5 and W7: the full tier's
 comparison on the build after blob files, replica threads and read gates
 (`bench-results/stage2-20261218-085947.jsonl`, one run, 64 clients, one
 request in flight each). Throughput in operations per second, p99 latency
@@ -427,9 +475,9 @@ latencies may include other work on the host). The proposal is in
 ## Zeta with the change feed index (2026-12-19)
 
 The one run the owner approved after the change feed index (E-0133),
-Zeta only, same setup as the headline (`bench-results/stage2-20261219-011957.jsonl`,
+Zeta only, same setup as the 2026-12-18 full comparison (`bench-results/stage2-20261219-011957.jsonl`,
 64 clients, one request in flight, every keyspace keeping a feed).
-Throughput, p99 in ms in brackets, against Zeta's cells of the headline:
+Throughput, p99 in ms in brackets, against Zeta's cells of that comparison:
 
 | | W1 | W2 | W3 | W4 | W5 | W7 |
 |---|---|---|---|---|---|---|
@@ -449,13 +497,13 @@ The clean measurement is the same build with `--changes on` against
 `--changes off`, runs interleaved, which the cluster setting of E-0132
 now allows.
 
-## Results (2026-12-17, stage 2), superseded by the headline above
+## Results (2026-12-17, stage 2), superseded by the full comparison above
 
 Throughput in operations per second, with p99.9 latency in ms in brackets.
 Zeta runs on its own LSM engine (E-0046) with the asynchronous log
 (E-0048); two rounds, ranges where they differ. The other systems are
 from the full tier's run the same day. Superseded: every system was rerun
-on 2026-12-18 (headline above), and Postgres's W3 and the 3-node W7 and
+on 2026-12-18 (full comparison above), and Postgres's W3 and the 3-node W7 and
 W2 cells moved a lot.
 
 | | W1 | W2 | W3 | W4 | W5 |
@@ -496,7 +544,7 @@ write it (E-0181), so these Postgres numbers flatter it.
 | Postgres 17, quorum of 3 | 12.3 k | 4.3 ms | 22 ms | 137 ms | 538 ms |
 
 On 2026-12-17 Zeta led on throughput and on the tail up to p99.9 in both
-setups (the 2026-12-18 headline run has Postgres's quorum of 3 level with
+setups (the 2026-12-18 full comparison has Postgres's quorum of 3 level with
 Zeta's three nodes at one request in flight: 12.6 k against 11.0 k);
 Postgres kept a slightly better one-node median and worst case. Accounts
 are drawn uniformly, so conflicts were rare even before; the gain is the

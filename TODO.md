@@ -43,9 +43,10 @@ How to use it:
   marks unverified; settle the p99 target per operation (10 ms is only
   the default) and whether arrivals should be Poisson; then measure every
   target's rated capacity and rewrite BENCHMARKS.md's headline around it.
-  W8 (E-0161) has no results yet: run it on every target, then write the
-  proposal on logic Zeta's transactions cannot express (server-side
-  scripts against richer operations or R-TXN-5), citing them. Its
+  W8 (E-0161) has its first closed-loop run (BENCHMARKS.md, 2026-12-21,
+  every target but FoundationDB): write the proposal on logic Zeta's
+  transactions cannot express (server-side scripts against richer
+  operations or R-TXN-5), citing it, and run FoundationDB's W8. Its
   MyRocks behaviour is unverified.
   The TiKV target drops an optimistic transaction that failed part way
   without rolling it back, which the client library turns into a panic;

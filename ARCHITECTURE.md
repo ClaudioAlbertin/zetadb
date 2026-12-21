@@ -27,9 +27,10 @@
   places a new keyspace in the range with the fewest.
 - The `zeta` command removes nodes for good, admits them again and
   evacuates a zone (R-REPL-4b, R-HA-5). Nodes learn their own zone.
-- On one node in containers of 2 CPUs, Zeta outruns Postgres on all six
-  benchmark workloads, from 1.07× on the index scan to 2.7× on point
-  reads (BENCHMARKS.md).
+- On one node in containers of 2 CPUs, the newest full comparison has
+  Zeta ahead of Postgres on six of seven workloads, from 1.35× on the mix
+  to 9.2× on placing orders (W8); the index scan trails at 0.75×
+  (BENCHMARKS.md).
 
 ## Reading guide
 
