@@ -5012,3 +5012,30 @@ over three runs, and in most runs to 0.1-2 ms. One spike of about 4 ms
 per run remains with 1 KiB values, inside the buffering of a batch's
 inserts (copying into a fresh 1 MiB chunk); it was not traced further.
 
+## E-0156 · 2026-12-21 · Discovery · Value-only point reads slowed a server whose data fits in its cache
+
+**Context.** The full-system benchmark (W1-W5, W7 against Postgres, 3
+interleaved rounds; BENCHMARKS.md, "Against Postgres after the engine
+work") showed this session's build 4-11% slower than the build it
+started from on W2-W7, though the engine had gained in process. W4
+fell from 8.3 k to 7.4 k requests per second, behind Postgres's 8.0 k.
+
+**Cause.** E-0153 made a point read of a blob value read the value
+alone. In process, with 1 GiB of values and a 256 MiB cache, that
+avoided reading 32 times the bytes. In the server benchmark all 200 MB
+of values fit in the 1 GiB cache: reading whole regions had cached
+everything after one read per 32 values, while reading values alone
+needed one read per value, so the cache stayed cold for longer.
+
+**Change.** A point read reads whole regions until the cache first has
+to evict, and values alone after that. Measured over 3 interleaved
+rounds of W2-W5 (single node): the starting build, this change, and
+this change without the bottom-level rewrite of E-0154 are within noise
+of each other (W2 34.5 k / 34.7 k / 33.5 k, W4 8.2 k / 8.1 k / 8.2 k).
+So the rewrite costs the server nothing visible, and the in-process gain
+of E-0153 stays (point reads of 1 KiB values 319 k/s on one thread).
+
+**Lesson.** An engine change has to be measured in the server as well:
+the in-process harness keeps far more data than cache, the server
+benchmark far less.
+

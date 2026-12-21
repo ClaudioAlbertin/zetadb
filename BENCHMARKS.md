@@ -143,6 +143,40 @@ change. Small values take the same path as before.
 runs: the worst write with 128 B values fell from 15.4 ms to 5.5 ms, and
 other cells did not move beyond run-to-run noise (1 KiB scans 14 k).
 
+## Against Postgres after the engine work (2026-12-21)
+
+The Stage 2 setup above (Docker, 2 CPUs and 2 GiB per node, 200 k records
+of 1 KiB, 64 clients, 20 s per workload), one Zeta node against one
+Postgres, 3 interleaved rounds, medians; ops/s with p99 in brackets.
+"Start" is the build this session began from (45d3731), "E-0155" the
+build after E-0153-E-0155. Raw rows: `bench-results/stage2-20261221-*`.
+
+| | Zeta, E-0155 | Zeta, start | Postgres |
+|---|---|---|---|
+| W1 read | **194.9 k** (1.0 ms) | 195.6 k (1.0 ms) | 73.5 k (1.9 ms) |
+| W2 insert | 32.7 k (6.7 ms) | **34.4 k** (5.8 ms) | 26.3 k (26.7 ms) |
+| W3 update | 27.8 k (7.5 ms) | **29.2 k** (7.2 ms) | 12.3 k (34.8 ms) |
+| W4 index scan | 7.4 k (17.1 ms) | **8.3 k** (15.8 ms) | 8.0 k (82.0 ms) |
+| W5 mixed | 48.8 k (5.1 ms) | **52.8 k** (4.7 ms) | 32.7 k (36.9 ms) |
+| W7 transfer | 25.1 k (8.8 ms) | **27.3 k** (7.3 ms) | 20.4 k (40.4 ms) |
+
+The engine changes cost the server 4-11%: value-only point reads kept
+its cache cold longer, as all its data fits in the cache (E-0156).
+With point reads using whole regions until the cache first evicts, the
+start build and the fixed one, with and without the bottom-level rewrite,
+are within noise (W2-W5, 3 rounds each):
+
+| | start | fixed | fixed, no rewrite |
+|---|---|---|---|
+| W2 | 34.5 k (6.0 ms) | 34.7 k (5.7 ms) | 33.5 k (5.8 ms) |
+| W3 | 31.8 k (5.7 ms) | 30.9 k (5.4 ms) | 32.3 k (5.3 ms) |
+| W4 | 8.2 k (15.8 ms) | 8.1 k (16.0 ms) | 8.2 k (15.8 ms) |
+| W5 | 52.8 k (4.9 ms) | 51.0 k (4.8 ms) | 51.1 k (5.5 ms) |
+
+Zeta leads Postgres by 1.3-2.7× in throughput on every workload but W4,
+where the two are level (8.1-8.3 k against 8.0 k), with a p99 a fifth of
+Postgres's.
+
 ## Raft log write path (2026-12-21)
 
 A prototype of the log's write path (`bench/logwrite`, run by

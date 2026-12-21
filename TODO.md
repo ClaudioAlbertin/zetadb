@@ -266,10 +266,23 @@ How to use it:
 ## Next
 
 - T-071 · 2026-12-21 · Storage prototypes (E-0152): the owner picks from
-  `proposals/ssd-storage-directions.md` §4. The engine harness
-  (`bench/engines`) has RocksDB tiered and Bf-Tree added but not yet
-  built. Run the regime matrix of §3 on a RAM file system, on a quiet
-  host, before any structural prototype.
+  `proposals/ssd-storage-directions.md` §4. A3 (point reads of blobs)
+  and a form of A1 (compaction parts, for value rewrites only) are done
+  (E-0153, E-0154); `scripts/bench-engines.sh` runs the in-process
+  comparison with RocksDB's three shapes and Bf-Tree on a RAM disk.
+- T-074 · 2026-12-21 · Engine gaps to RocksDB left after E-0153-E-0155,
+  in process: write amplification with 128 B values (4.4x against 3.1x;
+  level 0 into level 1 rewrites all of level 1 each time), one ~4 ms
+  write per run with 1 KiB values (inside a batch's buffering, not
+  traced further), and 4-thread point reads of 1 KiB values about 5%
+  behind RocksDB with blob files. The benchmark's reads also vary with
+  how many level-0 runs remain after settling; give it a canonical
+  settled shape so comparisons are steadier.
+- T-075 · 2026-12-21 · Tests the review of E-0154 found missing: a
+  compaction part failing with an injected I/O error (its outputs and
+  every other part's removed, the queue empty), a key with many versions
+  spanning a part boundary, and blob garbage accounting with values
+  rewritten at the bottom.
 - T-072 · 2026-12-21 · Measure the log write path (B1-B3 in that
   proposal) on an NVMe drive with power-loss protection. This host's VM
   flushes in about 1 ms whatever the method, so it can compare only the

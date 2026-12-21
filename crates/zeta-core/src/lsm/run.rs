@@ -297,10 +297,12 @@ impl Run {
     /// checked against its pointer's checksum as it is served, as a region
     /// has none of its own.
     ///
-    /// A point read (`scan` false) uses a region only if one is cached;
-    /// otherwise it reads and caches the value alone. Reading the whole
-    /// region would cost a point read of a 1 KiB value 32 times the bytes,
-    /// and fill the cache with neighbours nobody asked for: point reads of
+    /// A point read (`scan` false) reads a whole region only while the
+    /// cache has never had to evict, so data that fits in it is cached in
+    /// 32 times fewer reads. Once the cache is full it uses a region only
+    /// if one is cached, and otherwise reads and caches the value alone:
+    /// reading the whole region would cost a point read of a 1 KiB value
+    /// 32 times the bytes and evict what readers use, and point reads of
     /// such values ran at less than half of RocksDB's (E-0153).
     pub fn blob_value(
         &self,
@@ -321,7 +323,7 @@ impl Run {
             _ if off + len > start + BLOB_REGION => None,
             _ => match self.cache.get(num, REGION_KEY | start) {
                 Some(r) => Some(r),
-                None if !scan => None,
+                None if !scan && self.cache.is_full() => None,
                 None => {
                     let size = file.len().map_err(se)?;
                     let mut r = vec![0u8; size.saturating_sub(start).min(BLOB_REGION) as usize];
@@ -721,6 +723,9 @@ const CACHE_SHARDS: usize = 16;
 pub struct BlockCache {
     shards: Vec<Mutex<CacheShard>>,
     shard_bytes: usize,
+    /// Set once any shard has evicted: from then on the cache cannot hold
+    /// everything read, and stays full.
+    full: std::sync::atomic::AtomicBool,
 }
 
 /// Hashes the cache's keys, two integers, with a multiply and a rotate:
@@ -760,7 +765,13 @@ impl BlockCache {
         Arc::new(BlockCache {
             shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
             shard_bytes: bytes / CACHE_SHARDS,
+            full: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Whether the cache has had to evict.
+    fn is_full(&self) -> bool {
+        self.full.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn shard(&self, run: u64, off: u64) -> std::sync::MutexGuard<'_, CacheShard> {
@@ -785,6 +796,7 @@ impl BlockCache {
         s.order.push_back((run, off));
         s.bytes += size;
         while s.bytes > self.shard_bytes {
+            self.full.store(true, std::sync::atomic::Ordering::Relaxed);
             let old = s.order.pop_front().expect("bytes > 0 means entries");
             let b = s.map.remove(&old).expect("order and map agree");
             s.bytes -= b.bytes();

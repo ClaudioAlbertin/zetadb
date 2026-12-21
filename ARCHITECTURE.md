@@ -834,8 +834,9 @@ fsynced before it is installed.
   blob files in 32 KiB regions beside blocks, so a scan brings in
   neighbouring values with one read; a scanning cursor keeps its last
   region and serves the next value from it without a lookup. A point read
-  uses a region only if it is cached, and otherwise reads and caches the
-  value alone (E-0153). Each value is checked against
+  reads whole regions too until the cache first has to evict; from then
+  on it uses a region only if it is cached, and otherwise reads and
+  caches the value alone (E-0153). Each value is checked against
   its pointer's checksum as it is served. A scan reads a value only for
   the entry the merge returns, never for shadowed versions.
 - Each run records the blob files it points into and how many bytes of

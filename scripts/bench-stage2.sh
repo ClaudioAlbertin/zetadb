@@ -56,6 +56,9 @@
 # and Postgres and are left out for the rest.
 # INFLIGHT (default 1) is how many requests each client keeps outstanding
 # on its connection; above 1, the clients pipeline.
+# ZETA_BIN, a directory holding zeta-server, zeta-bench and libfdb_c.so,
+# runs those binaries instead of building this checkout (to compare
+# builds).
 # FDB_VERSION (default 7.4.11) picks the FoundationDB server image, and the
 # client library taken from it (scripts/build-linux.sh).
 set -euo pipefail
@@ -70,7 +73,7 @@ CPUS=2
 MEM=2g
 NET=zeta-bench
 OUT="bench-results/stage2-$(date +%Y%m%d-%H%M%S).jsonl"
-BIN="$PWD/target/linux/release"
+BIN=${ZETA_BIN:-$PWD/target/linux/release}
 IMG=debian:bookworm-slim
 # Postgres's checkpoints, matched to Zeta's (see the header).
 if [ -n "${PG_DEFAULTS:-}" ]; then
@@ -82,7 +85,7 @@ export FDB_VERSION=${FDB_VERSION:-7.4.11}
 TB_IMG=ghcr.io/tigerbeetle/tigerbeetle:${TB_VERSION:-0.18.1}
 TB_TRANSFERS=${TB_TRANSFERS:-2000000}
 
-scripts/build-linux.sh
+[ -n "${ZETA_BIN:-}" ] || scripts/build-linux.sh
 
 NODES="zeta-client zeta-n1 zeta-n2 zeta-n3 zeta-pg zeta-pg2 zeta-pg3 zeta-redis zeta-redis2 zeta-redis3 zeta-sqlite zeta-pd zeta-tikv zeta-fdb zeta-tb1 zeta-tb2 zeta-tb3"
 cleanup() {

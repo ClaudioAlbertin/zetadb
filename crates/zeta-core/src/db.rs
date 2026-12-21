@@ -1971,13 +1971,13 @@ pub(crate) fn read_record(
     ks: &KeyspaceDef,
     pk_enc: &[u8],
 ) -> Result<Option<Record>> {
-    match view.get(&layout::record_key(ks.id, pk_enc))? {
+    // Decoded in place, so the stored bytes are copied once, not twice.
+    let stored = view.get_with(&layout::record_key(ks.id, pk_enc), |b| {
+        b.map(StoredRecord::decode).transpose()
+    })??;
+    match stored {
         None => Ok(None),
-        Some(b) => Ok(Some(to_record(
-            ks,
-            Tuple::decode(pk_enc)?,
-            StoredRecord::decode(&b)?,
-        )?)),
+        Some(s) => Ok(Some(to_record(ks, Tuple::decode(pk_enc)?, s)?)),
     }
 }
 
