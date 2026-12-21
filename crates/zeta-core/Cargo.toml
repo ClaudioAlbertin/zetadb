@@ -9,3 +9,4 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 crc32c.workspace = true
+uuid.workspace = true
