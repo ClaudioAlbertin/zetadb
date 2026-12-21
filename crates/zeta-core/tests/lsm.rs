@@ -57,8 +57,8 @@ fn key(rng: &mut SimRng) -> Vec<u8> {
 }
 
 /// Mostly small values; a quarter just past the blob threshold, so that
-/// neighbours share a cached region of their blob file; a few larger than
-/// a region.
+/// neighbours share a scan's span of their blob file; a few larger than
+/// a span.
 fn value(rng: &mut SimRng) -> Vec<u8> {
     let len = if rng.chance(1, 50) {
         rng.range(4096, 40_000)
@@ -1410,15 +1410,14 @@ fn blob_garbage_is_collected() {
     }
 }
 
-/// Blob values are cached in regions of their file. A flush cuts its run
-/// before it finishes the blob file the run points into, and a compaction
-/// later writes runs pointing into the same file: every read sees whole
-/// values through whichever run it goes, from the same cache. (A region
-/// cached while its file was still being written was once short, and a
-/// later reader sliced past its end.)
+/// A flush cuts its run before it finishes the blob file the run points
+/// into, and a compaction later writes runs pointing into the same file:
+/// every read sees whole values through whichever run it goes, from the
+/// same cache. (A region of a blob file, cached while the file was still
+/// being written, was once short, and a later reader sliced past its end.)
 // spec: R-DATA-5, R-STOR-3
 #[test]
-fn blob_regions_serve_whole_values_through_every_run() {
+fn blob_values_are_whole_through_every_run() {
     for seed in seeds(4) {
         let mut rng = SimRng::new(seed);
         let vfs = SimVfs::new();

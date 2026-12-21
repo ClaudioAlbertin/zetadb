@@ -5337,3 +5337,29 @@ small, while reads pay. Keys with long shared prefixes (secondary
 indexes, keys within a table) would gain more; RocksDB also keeps
 blocks compressed in its cache, which holds more data per byte but
 decodes on every read. Revisit when such keys are measured (T-080).
+
+## E-0164 · 2026-12-21 · Decision · One read path for large values
+
+**Context.** Since E-0153 a large value could be read three ways: from
+an 8 KiB region of its blob file held in the block cache, a mode that
+lasted only until the cache first had to evict; from an uncached span
+(scans); or alone (point reads), cached on its second miss. The region
+mode served short benchmarks well, as their data fitted in the cache
+until it filled, and then switched off for good, so a long-running node
+never used it. It cost a flag on the cache, a region key space and a
+second code path to test.
+
+**Decision.** Regions are gone. A value the cache holds is served from
+it; otherwise a point read reads the value alone and caches it on its
+second miss, and a scan reads a span of 8 KiB from the value on, in its
+direction, uncached. A block too large for its cache shard is not
+cached, where before it marked the whole cache full.
+
+**Measured** on Linux (a container with 1 GiB of memory, so data beyond
+the caches costs device reads; 3 rounds, medians), 1 M keys of 1 KiB:
+load 794 → 838 k/s, overwrite 713 → 749 k/s, point reads 178 → 185 k/s
+on one thread and 626 → 604 k/s on four, skewed reads on four threads
+882 → 855 k/s, scans 5.4 k/s both, the same device bytes per read. Every
+difference is within the runs' spread; with 4 M keys of 128 B, which
+have no blob values, results were the same.
+

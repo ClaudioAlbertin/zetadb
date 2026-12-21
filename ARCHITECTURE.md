@@ -830,18 +830,17 @@ fsynced before it is installed.
   file number, offset, length, CRC32C of the value. Compaction copies
   pointers only, so after random writes neighbouring keys' values lie in
   about one file per flush; each file holds its values in key order.
-  Readers resolve pointers through the block cache, which holds blob
-  files in 8 KiB regions beside blocks, but only until the cache first
-  has to evict. From then on a read uses a region only if one is cached;
-  otherwise a scan reads an 8 KiB span from the value on, in its
-  direction, uncached, and a point read reads the value alone. Such a
-  value is cached only on its second miss (a doorkeeper of recent misses,
-  as in TinyLFU), and values may take at most an eighth of each cache
-  shard, so values read once never evict the run blocks every read needs
-  (E-0153, E-0161). A scanning cursor keeps the last region or span it
-  read from each of up to 32 files and serves the next values from them
-  without a lookup, so a short scan reads each file about once. Each
-  value is checked against
+  Readers resolve pointers in one way, whatever the cache holds
+  (E-0164): a value the block cache holds, keyed by its blob file and
+  offset, is served from it; otherwise a
+  point read reads the value alone, and a scan reads an 8 KiB span from
+  the value on, in its direction, uncached. A value is cached only on
+  its second miss (a doorkeeper of recent misses, as in TinyLFU), and
+  values may take at most an eighth of each cache shard, so values read
+  once never evict the run blocks every read needs (E-0153, E-0161). A
+  scanning cursor keeps the last span it read from each of up to 32
+  files and serves the next values from them without a lookup, so a
+  short scan reads each file about once. Each value is checked against
   its pointer's checksum as it is served. A scan reads a value only for
   the entry the merge returns, never for shadowed versions.
 - Each run records the blob files it points into and how many bytes of
@@ -869,7 +868,7 @@ fsynced before it is installed.
   flushes itself only when none is (E-0058).
 - The block cache is first in, first out, split by hash into up to 128
   shards of at least 4 MiB, each behind its own mutex (E-0157): 64 for
-  the default 256 MiB. A cache too small for a block counts as full.
+  the default 256 MiB. A block larger than a shard is not cached.
 - A run's block index is searched by 16-byte heads of the blocks' first
   keys after the prefix they all share, kept side by side in memory;
   whole keys are compared only when heads are equal (E-0160). A block,
