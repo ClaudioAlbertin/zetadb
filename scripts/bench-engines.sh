@@ -41,7 +41,7 @@ for line in sys.stdin:
     if len(f) < 3:
         continue
     engine, op = f[0], f[1]
-    if op in ("get", "miss", "hot"):
+    if op in ("get", "miss", "hot", "rw-get"):
         op = op + " " + f[2]
     if op == "in":
         op = "all"
@@ -49,6 +49,7 @@ for line in sys.stdin:
     w = re.search(r"wrote (\d+) MiB \(([\d.]+)x\)", line)
     s = re.search(r"settle\s+([\d.]+) s\s+on disk (\d+) MiB", line)
     rd = re.search(r"read ([\d.]+) KiB an op from the device", line)
+    mem = re.search(r"memory\s+peak (\d+) MiB", line)
     row = {"label": label, "round": rnd, "engine": engine, "keys": keys, "value": value, "op": op}
     if m:
         row.update(ops=float(m[1]), p50_us=float(m[2]), p99_us=float(m[3]), p999_us=float(m[4]), max_ms=float(m[5]))
@@ -58,6 +59,8 @@ for line in sys.stdin:
         row.update(op=op + "_read", kib_per_op=float(rd[1]))
     elif s:
         row.update(op="settle", secs=float(s[1]), disk_mib=int(s[2]))
+    elif mem:
+        row.update(op="memory", peak_mib=int(mem[1]))
     else:
         continue
     print(json.dumps(row))

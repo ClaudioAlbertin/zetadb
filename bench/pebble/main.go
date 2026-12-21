@@ -145,9 +145,11 @@ func dirBytes(dir string) int64 {
 	return n
 }
 
-func writes(db *pebble.DB, name, label string, order []uint64, r *rng) {
+func writes(db *pebble.DB, name, label string, order []uint64, r *rng, p *probe) {
 	w0, ok := ioField("write_bytes")
 	var lat []time.Duration
+	var paused time.Duration
+	tenth := max((len(order)+9)/10, 1)
 	t := time.Now()
 	keys := make([][]byte, batch)
 	vals := make([][]byte, batch)
@@ -168,10 +170,102 @@ func writes(db *pebble.DB, name, label string, order []uint64, r *rng) {
 		}
 		lat = append(lat, time.Since(s))
 		b.Close()
+		if p != nil && (i+len(chunk))/tenth != i/tenth {
+			s := time.Now()
+			p.sample(db)
+			paused += time.Since(s)
+		}
 	}
-	report(name, label, len(order), time.Since(t), lat)
+	report(name, label, len(order), time.Since(t)-paused, lat)
 	user := uint64(len(order)) * uint64(24+valueLen())
 	fmt.Printf("%-8s %-12s %s\n", name, label, wrote(w0, ok, user))
+}
+
+// probe samples reads while the writes go on, as engine-compare's Probe:
+// at each tenth of the overwrite, 4 goroutines read 5,000 keys each and
+// one scans 500 times.
+type probe struct {
+	keys              uint64
+	r                 *rng
+	gets, scans       []time.Duration
+	getT, scanT       time.Duration
+	getRead, scanRead uint64
+}
+
+func (p *probe) sample(db *pebble.DB) {
+	seed := p.r.next()
+	r0, ok0 := ioField("read_bytes")
+	lats := make([][]time.Duration, 4)
+	var wg sync.WaitGroup
+	t := time.Now()
+	for th := 0; th < 4; th++ {
+		wg.Add(1)
+		go func(th int) {
+			defer wg.Done()
+			r := newRng(seed ^ uint64(th))
+			for n := 0; n < 5000; n++ {
+				s := time.Now()
+				v, closer, err := db.Get(key(r.rangeU(0, p.keys)))
+				if err != nil {
+					panic(err)
+				}
+				_ = v
+				closer.Close()
+				lats[th] = append(lats[th], time.Since(s))
+			}
+		}(th)
+	}
+	wg.Wait()
+	p.getT += time.Since(t)
+	for _, l := range lats {
+		p.gets = append(p.gets, l...)
+	}
+	r1, ok1 := ioField("read_bytes")
+	t = time.Now()
+	for n := 0; n < 500; n++ {
+		s := time.Now()
+		scanOne(db, key(p.r.rangeU(0, p.keys)))
+		p.scans = append(p.scans, time.Since(s))
+	}
+	p.scanT += time.Since(t)
+	if r2, ok2 := ioField("read_bytes"); ok0 && ok1 && ok2 {
+		p.getRead += r1 - r0
+		p.scanRead += r2 - r1
+	}
+}
+
+func (p *probe) report(name string) {
+	_, ok := ioField("read_bytes")
+	for _, x := range []struct {
+		label string
+		lat   []time.Duration
+		t     time.Duration
+		rd    uint64
+	}{{"rw-get x4", p.gets, p.getT, p.getRead}, {"rw-scan100", p.scans, p.scanT, p.scanRead}} {
+		n := len(x.lat)
+		report(name, x.label, n, x.t, x.lat)
+		if ok {
+			fmt.Printf("%-8s %-12s    read %.1f KiB an op from the device\n",
+				name, x.label, float64(x.rd)/1024/float64(n))
+		}
+	}
+}
+
+func scanOne(db *pebble.DB, lo []byte) {
+	it, err := db.NewIter(nil)
+	if err != nil {
+		panic(err)
+	}
+	seen := 0
+	for ok := it.SeekGE(lo); ok && seen < 100; ok = it.Next() {
+		_ = bytes.Compare(it.Key(), lo)
+		_ = it.Value()
+		seen++
+	}
+	it.Close()
+	if seen == 0 {
+		panic("empty scan")
+	}
 }
 
 type mode int
@@ -239,21 +333,7 @@ func scans(db *pebble.DB, name string, keys uint64) {
 	t := time.Now()
 	for i := 0; i < n; i++ {
 		s := time.Now()
-		lo := key(r.rangeU(0, keys))
-		it, err := db.NewIter(nil)
-		if err != nil {
-			panic(err)
-		}
-		seen := 0
-		for ok := it.SeekGE(lo); ok && seen < 100; ok = it.Next() {
-			_ = bytes.Compare(it.Key(), lo)
-			_ = it.Value()
-			seen++
-		}
-		it.Close()
-		if seen == 0 {
-			panic("empty scan")
-		}
+		scanOne(db, key(r.rangeU(0, keys)))
 		lat = append(lat, time.Since(s))
 	}
 	report(name, "scan100", n, time.Since(t), lat)
@@ -313,9 +393,11 @@ func main() {
 	}
 	w0, ok := ioField("write_bytes")
 	shuffle()
-	writes(db, name, "load", order, r)
+	writes(db, name, "load", order, r, nil)
 	shuffle()
-	writes(db, name, "overwrite", order, r)
+	p := &probe{keys: keys, r: newRng(11)}
+	writes(db, name, "overwrite", order, r, p)
+	p.report(name)
 
 	t := time.Now()
 	if err := db.Flush(); err != nil {
@@ -349,6 +431,14 @@ func main() {
 		reads(db, name, 4, keys, hot)
 	}
 	scans(db, name, keys)
+	if st, err := os.ReadFile("/proc/self/status"); err == nil {
+		for _, l := range strings.Split(string(st), "\n") {
+			if v, ok := strings.CutPrefix(l, "VmHWM:"); ok {
+				kb, _ := strconv.ParseUint(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v), "kB")), 10, 64)
+				fmt.Printf("%-8s memory       peak %d MiB\n", name, kb>>10)
+			}
+		}
+	}
 	db.Close()
 	os.RemoveAll(dir)
 }

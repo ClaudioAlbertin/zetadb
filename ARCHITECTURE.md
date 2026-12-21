@@ -1123,8 +1123,12 @@ How to build Zeta and start a node, a cluster or a Kubernetes deployment.
   `scripts/engines-table.py` makes the medians table. The harness counts
   the bytes the process wrote and read from the device (macOS's
   resource counters, Linux's `/proc/self/io`) and reports device bytes
-  per read and per scan. It allocates with jemalloc, as the server does
-  (E-0106, E-0165).
+  per read and per scan, and the process's peak memory. It allocates
+  with jemalloc, as the server does (E-0106, E-0165). At each tenth of
+  the overwrite it also samples reads while the writes go on
+  (`rw-get x4`, `rw-scan100`): reads after the writes see level 0 at one
+  point of its cycle of flushes and merges, which differs between
+  engines and builds by chance, and the samples cover the cycle (T-083).
   `ENGINE_VALUE`, `ENGINE_MEMTABLE` and `ENGINE_SCANS` set the value
   size, memtable size and scan count; `ENGINE_TRACE` reports slow writes
   (and RocksDB's compaction statistics); `ENGINE_WARM` adds a second pass

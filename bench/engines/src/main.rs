@@ -565,20 +565,150 @@ fn hist() -> Histogram<u64> {
 }
 
 /// Writes every key in `order` once, in batches; latency is per batch.
-fn writes(e: &dyn Engine, name: &str, label: &str, order: &[u64], rng: &mut SimRng) {
+/// Writes `order` in batches. With `probe`, reads are sampled at each
+/// tenth of the writes ([`Probe`]); the time they take is left out of the
+/// writes' throughput, their device reads out of the written bytes' count
+/// (which counts writes only).
+fn writes(
+    e: &Arc<dyn Engine>,
+    name: &str,
+    label: &str,
+    order: &[u64],
+    rng: &mut SimRng,
+    mut probe: Option<&mut Probe>,
+) {
     let mut h = hist();
     let t = Instant::now();
+    let mut paused = Duration::ZERO;
     let w0 = disk_written();
-    for chunk in order.chunks(BATCH as usize) {
+    let tenth = order.len().div_ceil(10).max(1);
+    for (n, chunk) in order.chunks(BATCH as usize).enumerate() {
         let kvs: Vec<_> = chunk.iter().map(|&i| (key(i), value(rng))).collect();
         let s = Instant::now();
         e.write_batch(&kvs);
         h.record(s.elapsed().as_nanos() as u64).unwrap();
+        let done = (n + 1) * BATCH as usize;
+        if let Some(p) = probe.as_deref_mut() {
+            if done / tenth != (done - chunk.len()) / tenth {
+                let s = Instant::now();
+                p.sample(e);
+                paused += s.elapsed();
+            }
+        }
     }
-    let el = t.elapsed();
+    let el = t.elapsed() - paused;
     report(name, label, order.len() as u64, el, &h);
     let user = order.len() as u64 * (key(0).len() + value_len()) as u64;
     println!("{name:8} {label:12} {}", wrote(w0, user));
+}
+
+/// Reads sampled while the writes go on (`rw-get x4`, `rw-scan100`): at
+/// each tenth of the overwrite, 4 threads read 5,000 keys each and one
+/// thread scans 500 times. Reads right after the writes see level 0 at
+/// one point of its cycle of flushes and merges, which differs between
+/// engines and builds by chance (T-083); the samples cover the cycle, with
+/// compaction running.
+struct Probe {
+    keys: u64,
+    rng: SimRng,
+    gets: Histogram<u64>,
+    get_time: Duration,
+    get_read: u64,
+    scans: Histogram<u64>,
+    scan_time: Duration,
+    scan_read: u64,
+}
+
+impl Probe {
+    const GETS: u64 = 5_000;
+    const SCANS: u64 = 500;
+
+    fn new(keys: u64) -> Probe {
+        Probe {
+            keys,
+            rng: SimRng::new(11),
+            gets: hist(),
+            get_time: Duration::ZERO,
+            get_read: 0,
+            scans: hist(),
+            scan_time: Duration::ZERO,
+            scan_read: 0,
+        }
+    }
+
+    fn sample(&mut self, e: &Arc<dyn Engine>) {
+        let keys = self.keys;
+        let seed = self.rng.next_u64();
+        let r0 = disk_read();
+        let t = Instant::now();
+        let hs: Vec<Histogram<u64>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..4)
+                .map(|th| {
+                    let e = e.clone();
+                    s.spawn(move || {
+                        let mut rng = SimRng::new(seed ^ th);
+                        let mut h = hist();
+                        for _ in 0..Self::GETS {
+                            let s = Instant::now();
+                            assert!(e.get(&key(rng.range(0, keys))));
+                            h.record(s.elapsed().as_nanos() as u64).unwrap();
+                        }
+                        h
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        self.get_time += t.elapsed();
+        for h in &hs {
+            self.gets.add(h).unwrap();
+        }
+        let r1 = disk_read();
+        let t = Instant::now();
+        for _ in 0..Self::SCANS {
+            let s = Instant::now();
+            let lo = key(self.rng.range(0, keys));
+            assert!(e.scan(&lo, 100) > 0);
+            self.scans.record(s.elapsed().as_nanos() as u64).unwrap();
+        }
+        self.scan_time += t.elapsed();
+        if let (Some(a), Some(b), Some(c)) = (r0, r1, disk_read()) {
+            self.get_read += b - a;
+            self.scan_read += c - b;
+        }
+    }
+
+    fn report(&self, name: &str) {
+        for (label, h, t, rd) in [
+            ("rw-get x4", &self.gets, self.get_time, self.get_read),
+            ("rw-scan100", &self.scans, self.scan_time, self.scan_read),
+        ] {
+            report(name, label, h.len(), t, h);
+            if disk_read().is_some() {
+                println!(
+                    "{name:8} {label:12}    read {:.1} KiB an op from the device",
+                    rd as f64 / 1024.0 / h.len() as f64
+                );
+            }
+        }
+    }
+}
+
+/// The process's peak resident memory, in MiB.
+fn peak_rss_mib() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        use libproc::pid_rusage::{pidrusage, RUsageInfoV4};
+        return pidrusage::<RUsageInfoV4>(std::process::id() as i32)
+            .ok()
+            .map(|r| r.ri_lifetime_max_phys_footprint >> 20);
+    }
+    #[allow(unreachable_code)]
+    let st = std::fs::read_to_string("/proc/self/status").ok()?;
+    st.lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|v| v.trim().trim_end_matches(" kB").trim().parse::<u64>().ok())
+        .map(|kb| kb >> 10)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -704,11 +834,13 @@ fn main() {
         order.swap(i, rng.range(0, i as u64 + 1) as usize);
     }
     let w0 = disk_written();
-    writes(&*e, &name, "load", &order, &mut rng);
+    writes(&e, &name, "load", &order, &mut rng, None);
     for i in (1..order.len()).rev() {
         order.swap(i, rng.range(0, i as u64 + 1) as usize);
     }
-    writes(&*e, &name, "overwrite", &order, &mut rng);
+    let mut probe = Probe::new(keys);
+    writes(&e, &name, "overwrite", &order, &mut rng, Some(&mut probe));
+    probe.report(&name);
     let t = Instant::now();
     e.settle();
     println!(
@@ -735,6 +867,9 @@ fn main() {
         reads(&e, &name, 4, keys, Reads::Hot);
     }
     scans(&*e, &name, keys);
+    if let Some(m) = peak_rss_mib() {
+        println!("{name:8} memory       peak {m} MiB");
+    }
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -304,7 +304,9 @@ How to use it:
   8 or 18 k/s depending on whether level 0 held runs (E-0165). Make the
   comparison independent of it, for example by reading both after a
   settle that leaves level 0 empty and with level 0 half full, for every
-  engine alike.
+  engine alike. Done in part: the harnesses sample reads at each tenth
+  of the overwrite (`rw-get x4`, `rw-scan100`), which covers the cycle;
+  the reads after settling still depend on it.
 - T-080 · 2026-12-21 · Prefix-compressed run blocks (E-0163, branch
   `trial/prefix-blocks`) saved 6-9% of disk with hashed keys and cost 7%
   of in-cache point reads. Measure them with keys that share long
