@@ -99,35 +99,41 @@ Details are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 One Zeta node against one Postgres 17, each in a container with 2 CPUs
 and 2 GiB, every write durable before it is acknowledged. 200 k records
-of 1 KiB, 64 clients with one request outstanding each; medians of three
-interleaved rounds, 2026-12-21. Operations per second, p99 latency in
-brackets.
+of 1 KiB, 64 clients with one request outstanding each; one run,
+2026-12-21. Operations per second, p99 latency in brackets. Each system
+places an order or moves money the way its applications usually do: on
+Postgres, an interactive transaction that locks the rows it changes.
 
 | | Zeta | Postgres 17 | Zeta ÷ Postgres |
 |---|---|---|---|
-| Point read | 196.1 k (1.0 ms) | 73.5 k (1.9 ms) | 2.7× |
-| Insert with 2 indexes | 33.3 k (6.5 ms) | 26.0 k (27.7 ms) | 1.3× |
-| Update | 29.8 k (6.5 ms) | 11.7 k (38.2 ms) | 2.5× |
-| Scan of 100 via an index | 8.6 k (15.3 ms) | 8.1 k (81.7 ms) | 1.07× |
-| Mixed, 70% reads | 52.3 k (5.4 ms) | 33.2 k (35.4 ms) | 1.6× |
-| Ledger transfer | 23.7 k (11.3 ms) | 21.0 k (31.9 ms) | 1.13× |
+| Place an order (W8: stock, credit, order and lines; a few hot items) | 18.3 k (8.5 ms) | 2.0 k (388 ms) | 9.2× |
+| Ledger transfer | 28.4 k (5.2 ms) | 15.2 k (36 ms) | 1.9× |
+| Point read | 189.6 k (1.0 ms) | 71.6 k (1.8 ms) | 2.6× |
+| Insert with 2 indexes | 33.6 k (5.6 ms) | 24.1 k (23 ms) | 1.4× |
+| Update | 27.1 k (12 ms) | 10.1 k (39 ms) | 2.7× |
+| Mixed, 70% reads | 46.8 k (5.6 ms) | 34.7 k (34 ms) | 1.35× |
+| Scan of 100 via an index | 5.9 k (22 ms) | 7.9 k (83 ms) | 0.75× |
 
-Postgres ran the transfer as one SQL statement, which favours it; it now
-runs as an interactive transaction, as applications write it, and has
-yet to be measured that way. The gap widens under pressure (one run
-each, earlier builds):
+A Postgres order holds row locks on the customer and on each item's
+stock across its round trips, so the orders for a best-seller run one
+at a time. Zeta's order is a read of the prices, then one transaction of
+bounded adds and puts that lock nothing. On three nodes the gap widens
+to 16× (11.4 k orders a second against Postgres with two synchronous
+standbys, 0.7 k), and Zeta also places 3.1× what Redis does with a Lua
+script and 3.5× what MariaDB's InnoDB does. The index scan is the one
+loss in this run; that morning's three rounds had the two level.
+
+Other results, from earlier runs and builds:
 - **Hot accounts:** with transfers concentrated on a few accounts, Zeta
   did 26.5 k a second against Postgres's 4.4 k (p99 7.7 ms against
   291 ms), because its atomic adds do not wait on row locks.
 - **Requests in flight:** with 16 outstanding per client, Zeta inserted
   78.6 k records a second against 24.0 k.
-- **Three nodes:** with a majority commit on both sides (Postgres with
-  two synchronous standbys), 45.1 k inserts a second against 12.8 k.
 
 Write numbers on this host vary by up to about 40% between runs, because
-they follow the disk's fsync latency. The comparison with Redis, TiKV,
-FoundationDB and SQLite, the storage engine against RocksDB, and
-the history are in [BENCHMARKS.md](BENCHMARKS.md) and
+they follow the disk's fsync latency. The comparison with MariaDB,
+Redis, SQLite, TiKV and FoundationDB, the storage engine against
+RocksDB, and the history are in [BENCHMARKS.md](BENCHMARKS.md) and
 [EVOLUTION.md](EVOLUTION.md).
 
 ## How the project works
