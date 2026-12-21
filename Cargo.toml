@@ -23,6 +23,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync"
 socket2 = { version = "0.6", features = ["all"] }
 hdrhistogram = "7"
 tokio-postgres = "0.7"
+# MariaDB benchmark target. Pure-Rust compression, no TLS: the load
+# generator talks to a container on the same network.
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
 # CRC-32C with the CPU's CRC instructions where present (E-0055).
 crc32c = "0.6"
 # The server binary's allocator: glibc's arenas serialize frees across
@@ -33,7 +36,7 @@ redis = { version = "1.8", default-features = false, features = ["tokio-comp", "
 rusqlite = { version = "0.44", features = ["bundled"] }
 tikv-client = { version = "0.4", default-features = false }
 # Needs libfdb_c at link time, so zeta-bench makes it optional (feature "fdb").
-# The API version must match the server image used by scripts/bench-stage2.sh.
+# The API version must match the server image used by scripts/bench/targets/fdb.sh.
 foundationdb = { version = "0.12", default-features = false, features = ["embedded-fdb-include", "fdb-7_4"] }
 # Raft (R-IMPL-5). Default features pull in a global logger; we pass our own.
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }

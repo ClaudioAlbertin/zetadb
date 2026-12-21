@@ -17,6 +17,35 @@ How to use it:
 
 ## Now
 
+- T-072 · 2026-12-21 · Benchmarks at a rate (R-PERF-5, E-0159, E-0160),
+  written while builds were paused and not yet run in Docker: run the
+  new scripts once per target (the MyRocks image build, the Galera
+  cluster's state transfer and MariaDB's sequence engine are untested);
+  check that the closed loop reproduces the last headline numbers before
+  trusting the refactor; check the durability defaults research/mariadb.md
+  marks unverified; settle the p99 target per operation (10 ms is only
+  the default) and whether arrivals should be Poisson; then measure every
+  target's rated capacity and rewrite BENCHMARKS.md's headline around it.
+  W8 (E-0161) has no results yet: run it on every target, then write the
+  proposal on logic Zeta's transactions cannot express (server-side
+  scripts against richer operations or R-TXN-5), citing them. Its
+  MariaDB procedure and MyRocks behaviour are unverified.
+  The TiKV target drops an optimistic transaction that failed part way
+  without rolling it back, which the client library turns into a panic;
+  W8 rolls back, W2 and W3 do not yet.
+  W8's declines never happen at the opening stock and credit, so no run
+  exercises the path where an order is refused and must change nothing;
+  a run with little stock and credit would.
+  The rated row reports latency at 80% of the rate without checking it
+  against the target, and does not flag a rate capped by the client's
+  slots (CONCURRENCY × INFLIGHT) rather than by the target.
+  Requests still out after the grace period include warmup ones and are
+  counted as failures; one that finishes between the drain and the
+  tally can be counted twice. Both matter only for short runs.
+  Smaller gaps: one p99 per window cannot show R-LAT-1's "at all times"
+  (per-second percentiles would); MariaDB opens W7's accounts in one
+  transaction, which MyRocks's row-lock limit may refuse past about a
+  million records [unverified].
 - T-071 · 2026-12-21 · Bulk operations (R-API-8, E-0157), left out of
   the first cut: no test resends a batch after an unknown outcome to
   show each write applies once; no simulator runs batches or range

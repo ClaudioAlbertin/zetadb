@@ -104,7 +104,8 @@ Done:
   ticks).
 - The deterministic simulator covers crashes, partitions, loss and
   duplication.
-- Benchmarks against Postgres, Redis, SQLite and TiKV (E-0038).
+- Benchmarks against Postgres, MariaDB, Redis, SQLite, TiKV and
+  FoundationDB (E-0038, E-0159).
 
 Results: point reads beat Postgres 2.4× and match Redis. Writes run at about
 half of Postgres, with a 10× worse tail.
@@ -217,6 +218,11 @@ Still to do:
   batch sizes reported. W7 runs it with uniform accounts and W7z with
   Zipf skew (E-0076, BENCHMARKS.md); client-side batches exist now
   (`write_many`, E-0157) and are still to be benchmarked.
+  The benchmark can now also load a target at a fixed rate and search
+  for its rated capacity, the most throughput within a p99 target
+  (R-PERF-5, E-0160), and W8 places orders across stock and customers
+  the way each system's applications would (E-0161). Neither has
+  results yet (T-072).
 
 ## Stage 4 — Read modes and CDC
 
@@ -361,7 +367,7 @@ Still to do:
   without a WAL sync, so the comparison stays fair.
 
 - **TigerBeetle comparison**, deferred to the far future by the owner.
-  `bench-stage2.sh ... tigerbeetle` still runs TigerBeetle's own benchmark
+  `scripts/bench/run.sh tigerbeetle` still runs TigerBeetle's own benchmark
   on request, but not by default. Comparing like for like would need the
   ledger workload above and a TigerBeetle client crate (a new dependency,
   human-gated). What we learned from TigerBeetle stays in

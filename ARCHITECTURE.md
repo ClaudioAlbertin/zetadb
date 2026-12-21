@@ -207,7 +207,7 @@ Arrows point from a crate to what it depends on.
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix |
 | `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads from the client's zone (`prefer_zone`, E-0155); bulk `get_many`, `write_many`, `load`, `delete_range` (R-API-8). | zeta-core, zeta-proto, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone (R-REPL-4b, R-HA-5), through any node. Shipped in the server image. | zeta-client, tokio |
-| `zeta-bench` | Closed-loop load generator for W1–W7 (and W7z) against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
+| `zeta-bench` | Load generator for W1–W8 (and W7z) against Zeta, Postgres, MariaDB (InnoDB or MyRocks), Redis, SQLite, TiKV and FoundationDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, at a fixed rate, or as a search for rated capacity within a p99 target (R-PERF-5, E-0160); `zeta-bench report` turns results into tables. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram, serde_json |
 
 The rest of `zeta-server`:
 
@@ -1468,7 +1468,7 @@ flowchart LR
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes |
-| Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W7 vs Postgres, Redis, SQLite, TiKV and FoundationDB in identical containers |
+| Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB, MyRocks, Galera), Redis, SQLite, TiKV and FoundationDB in identical containers |
 
 **Replication simulation** (`sim.rs`). Three replicas of one range.
 
@@ -1522,7 +1522,7 @@ seed: `ZETA_SEED=n` reproduces a failure, and `ZETA_TEST_SCALE=k`
 multiplies the seed count (the full tier uses 20).
 
 **Tiers** (SPEC §10.1): `scripts/test-quick.sh` (about 30 s today) and
-`scripts/test-full.sh` (scaled tests plus the Postgres benchmark).
+`scripts/test-full.sh` (the quick tier plus the scaled tests).
 
 ## 7. Build and run
 
@@ -1541,8 +1541,10 @@ multiplies the seed count (the full tier uses 20).
   R-K8S-6, E-0108). Probes use the admin endpoint on port 8400.
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in
   Docker).
-- Benchmarks: `scripts/bench-stage2.sh [duration] [records] [concurrency] [targets]`.
-  `scripts/bench-stage1.sh` is the single-node stage 1 baseline.
+- Benchmarks: `scripts/bench/run.sh [targets...]`, with `MODE`
+  (`closed`, `rate:N` or `slo:MS`), `DURATION`, `RECORDS`, `CONCURRENCY`
+  and `WORKLOADS` in the environment; each database's setup is a file in
+  `scripts/bench/targets/`.
 - Storage engine against fjall and RocksDB, in process: `bench/engines`
   (its own crate, outside the workspace;
   `cargo run --release -- <zeta|fjall|rocksdb> [keys]`). Results are

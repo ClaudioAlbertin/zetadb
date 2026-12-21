@@ -5,8 +5,10 @@ full comparison, and the dated sections after it are the history, newest
 first where the date allows, each with its own setup. Analysis lives in
 [EVOLUTION.md](EVOLUTION.md) (E-0029, E-0037, E-0038, E-0044, E-0048, E-0049,
 E-0091, E-0095, E-0106). Raw results are in
-`bench-results/*.jsonl`. To reproduce, run `scripts/bench-stage2.sh` (it
-needs Docker).
+`bench-results/*.jsonl`. To reproduce, run `scripts/bench/run.sh` (it
+needs Docker). The commands quoted in older sections use the script it
+replaced: `scripts/bench-stage2.sh D R C T1,T2` is now
+`DURATION=D RECORDS=R CONCURRENCY=C scripts/bench/run.sh T1 T2`.
 
 ## Setup
 
@@ -25,6 +27,19 @@ needs Docker).
     fsynced. This is the only mode it has; there is no setting to weaken it.
     One `fdbserver` process, `single` redundancy (one process holds no
     replica), `ssd` storage engine, 1 GiB of page cache.
+  - MariaDB (from 2026-12-21): InnoDB's redo log or MyRocks's write-ahead
+    log flushed on every commit. Galera (on request) acknowledges once
+    every node has a commit but only one has it on disk, a weaker promise
+    ([research/mariadb.md](research/mariadb.md)).
+- **How load is offered.** Sections before 2026-12-21 use a closed loop:
+  each client sends its next request once its last is answered. That
+  measures peak throughput, but its latencies leave out the requests a
+  stalled server kept the clients from sending (coordinated omission).
+  Since then the load generator also offers load on a schedule
+  (`MODE=rate:N`), measuring each request from when it fell due, and
+  finds the **rated capacity** (`MODE=slo:MS`): the highest rate whose p99
+  is within MS ms, and the latency at 80% of it (R-PERF-5, R-LAT-1).
+  A section says which it used.
 
 Workloads:
 
@@ -35,7 +50,8 @@ Workloads:
 | W3 | update a value |
 | W4 | scan of 100 records via the secondary index |
 | W5 | mix: 70% W1, 20% W3, 5% W2, 5% W4 |
-| W7 | ledger transfer: move 1–100 between two random accounts of 200,000 and record the transfer, all or nothing, never overdrawing (Zeta and Postgres only) |
+| W7 | ledger transfer: move 1–100 between two random accounts of 200,000 and record the transfer, all or nothing, never overdrawing (Zeta, Postgres and MariaDB only) |
+| W8 | place an order of 1–5 of 10,000 items (Zipf, so a few are hot) for one of 10,000 customers: check stock and credit, take the stock, charge the customer, record the order and its lines, all or nothing; each system the way its applications do it, Postgres and MariaDB also in their other ways (no results yet) |
 
 ## Current headline (2026-12-18)
 

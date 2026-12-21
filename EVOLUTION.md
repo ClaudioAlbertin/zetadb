@@ -5057,3 +5057,135 @@ found, and what changed:
   they are not: R-API-8 now says neither a step nor the whole is atomic.
 - The one-minute minimum on the change feed retention is now checked
   when a server starts, not only when the flag is parsed.
+
+## E-0159 · 2026-12-21 · Decision · MariaDB joins the benchmark comparison, with two engines
+
+MariaDB is compared with InnoDB, its default B-tree engine, and with
+MyRocks, RocksDB under the same SQL server. The pair separates the cost
+of the storage engine from the cost of the server around it, and MyRocks
+is an LSM tree like Zeta's, so where it gains on writes and loses on
+reads against InnoDB is a calibration point for Zeta's own engine.
+Aria and ColumnStore are left out: neither is a transactional OLTP
+engine. Both single-node setups flush their log on every commit; a W7
+transfer is one stored-procedure call, one round trip as Postgres's
+single statement is.
+
+A three-node Galera cluster runs on request. It is the usual way to run
+MariaDB with copies, but its acknowledgement promises less than Zeta's or
+Postgres's quorum commit: every node has the commit when the client hears
+back, but only the node that took it has it on disk. Its numbers are
+reported with that caveat (research/mariadb.md).
+
+The official MariaDB image does not include MyRocks; the benchmark
+installs MariaDB's own plugin package on top of it.
+
+## E-0160 · 2026-12-21 · Decision · Benchmarks measure latency at a rate, and find rated capacity
+
+Every benchmark so far used a closed loop: each client sends its next
+request once its last is answered. Its throughput is the peak at that
+concurrency, but its latencies are not the latencies an application
+would see. When the server stalls, the clients stop sending, so the
+requests that would have queued behind the stall are never sent and
+never measured (coordinated omission, which the load generator's header
+already admitted). R-LAT-1 also asks for latency at 80% of "rated
+capacity", which nothing defined or measured.
+
+The load generator now offers load two more ways. `--rate N` sends N
+requests per second on schedule, whatever the answers, and measures each
+from when it fell due; at most `concurrency × inflight` are out at once,
+and a request waiting for a free slot counts that wait. A thread of its
+own paces the requests, sleeping and then spinning the last 100 µs:
+tokio's timer wakes about a millisecond late, which would have been
+charged to the target and alone exceeds the 0.5 ms read target. A run
+ends at most a quarter of its duration after its window and waits as
+long again for answers; requests a target fell too far behind to send or
+answer by then count as failures (`unsent`), so an overloaded step fails
+on time instead of stretching. Throughput is what the target served over
+the time the measured requests took, not the rate offered. Failures keep
+their latency, so a fast refusal (R-LAT-2) shows. `--slo-p99 MS`
+finds the rated capacity: starting from the closed loop's peak, it
+doubles a passing rate until one fails, then halves the gap until the
+highest pass is within 10% of the lowest failure (at most 10 steps), and
+finally measures the latency at 80% of it. A rate passes when its p99 is
+within MS ms and at most 0.1% of its requests fail. R-PERF-5 [PROPOSED]
+defines rated capacity this way. The closed loop stays, so new numbers
+can be compared with old ones.
+
+At the same time the load generator was split up: it had grown to one
+file of about 1,400 lines in which every database was a branch of five
+`if` chains. Each database is now a module behind one trait, which also
+says whether it can run W7, and the workloads, the two loops, the search
+and the reports are modules of their own. The benchmark scripts became
+`scripts/bench/run.sh` with one file per database under
+`scripts/bench/targets/`; everything they create carries a Docker label,
+so cleanup removes exactly that. Each database's connection string is now
+`--url`, in place of a flag per database. `zeta-bench report FILE` turns
+results files into tables, and run.sh prints one at the end.
+
+A review before the first run caught that MariaDB's connection pool
+resets each connection it is handed back by default, which clears its
+prepared statements: every request would have prepared its statement
+again, about three round trips where Postgres takes one. The pool now
+keeps its connections as they are, all opened before the run.
+
+R-PERF-5 does not say how R-PERF-1, which is decided, should use rated
+capacity: whether "beat Postgres on throughput and p99" means comparing
+rated capacities and the latencies at one common rate. That is the
+owner's call. Latency is measured at the client, so it includes the
+network hop R-LAT-1's targets exclude.
+
+Open questions: the p99 targets per operation (R-PERF-5 says tbd; 10 ms
+is a default loose enough for writes that fsync to a shared container
+disk), and whether arrivals should be Poisson rather than evenly spaced.
+Even spacing is simpler and is what wrk2 does; Poisson bursts would load
+queues harder.
+
+## E-0161 · 2026-12-21 · Decision · W8, placing an order, the way each system's applications do it
+
+W7 flatters Postgres. Its transfer is one statement that locks two rows
+for microseconds, which is rarely how an application can write its
+logic. An application usually begins a transaction, reads, decides in its
+own code and writes, holding its row locks across several round trips,
+or runs at SERIALIZABLE and retries what Postgres refuses to serialize.
+That is where interactive databases lose their tail latency (R-TXN-2's
+reason), and no workload measured it.
+
+W8 places an order, a simplified TPC-C New-Order: read the prices of 1–5
+items, check their stock and the customer's credit, take the stock,
+charge the customer and write the order and its lines, all or nothing.
+Items are drawn from a Zipf distribution (θ 0.99 over 10,000), so a few
+sell much more, as in a sale. Afterwards the benchmark checks that the
+stock taken equals the quantities on the order lines, the credit spent
+the order totals, and each total what its lines cost.
+
+Each system places the order the way an application on it is normally
+written, which is the point of the workload:
+
+- Postgres: an interactive transaction at READ COMMITTED that locks the
+  customer and the items' stock (`SELECT ... FOR UPDATE`, in item order),
+  checks in the application and writes: 7 round trips plus one per line.
+  Also measured: SERIALIZABLE without locks, retried; advisory locks in
+  place of row locks; and a PL/pgSQL function, one round trip, as the
+  best case, which few applications use.
+- MariaDB: the same interactive transaction, and a stored procedure.
+  MariaDB has no `FOR UPDATE OF`, so it reads the prices in a statement
+  of their own, one more round trip; locked with the stock, the price
+  rows of hot items would serialise every order for them.
+- Redis: a Lua script, its own way to run logic atomically.
+- SQLite: a transaction begun IMMEDIATE, in process.
+- TiKV: a pessimistic transaction with locking reads, TiDB's default.
+- FoundationDB: an optimistic transaction in its retry loop.
+- Zeta: read the prices with `get_many`, then one transaction of checked
+  adds (`add(-qty, min 0)` per line's stock, `add(-total, min 0)` on the
+  credit) and the order's puts: two round trips, nothing locked or
+  retried. Stock and price are separate records in every system, so
+  taking stock never conflicts with reading a price.
+
+W8 is the workload that should show whether Zeta's transactions, which
+cannot read and decide in between (R-TXN-1), are enough, or whether
+logic they cannot express needs something more: server-side scripts,
+which §1.3 rules out, or R-TXN-5's optimistic interactive transactions.
+That question waits for W8's numbers. W7 stays, so results remain
+comparable with earlier ones. Whether W8 counts for R-PERF-1 is the
+owner's call; it is [PROPOSED] until then.
+

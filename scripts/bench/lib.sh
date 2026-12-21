@@ -1,0 +1,139 @@
+# Shared by scripts/bench/run.sh and the files in targets/: the settings,
+# the containers and the load generator. Each target file defines
+# run_<target> functions built from these.
+
+MODE=${MODE:-closed}
+WORKLOADS=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w8}
+DURATION=${DURATION:-20}
+WARMUP=${WARMUP:-5}
+RECORDS=${RECORDS:-200000}
+CONCURRENCY=${CONCURRENCY:-64}
+INFLIGHT=${INFLIGHT:-1}
+# Every database node gets the same limits; the load generator gets 4 CPUs.
+CPUS=2
+MEM=2g
+NET=zeta-bench
+IMG=debian:bookworm-slim
+BIN="$PWD/target/linux/release"
+OUT="bench-results/$(date +%Y%m%d-%H%M%S).jsonl"
+# Everything the benchmark creates carries this Docker label, so cleanup
+# finds all of it, including what an interrupted run left behind, and
+# nothing else.
+TAG=zeta-bench
+# The targets whose transfers are all or nothing, which run W7 and W7z.
+LEDGER_TARGETS="zeta postgres mariadb"
+# W8's other ways of placing an order, each run again after the default.
+order_styles() {
+  case $1 in
+    postgres) echo serializable advisory procedure ;;
+    mariadb) echo procedure ;;
+  esac
+}
+
+check_mode() {
+  case $MODE in
+    closed | rate:* | slo:*) ;;
+    *) echo "MODE is closed, rate:N or slo:MS, not $MODE" >&2; exit 2 ;;
+  esac
+}
+
+cleanup() {
+  local c v
+  c=$(docker ps -aq --filter "label=$TAG")
+  [ -z "$c" ] || docker rm -f $c >/dev/null
+  v=$(docker volume ls -q --filter "label=$TAG")
+  [ -z "$v" ] || docker volume rm -f $v >/dev/null
+  [ -z "${FDB_DIR:-}" ] || rm -rf "$FDB_DIR"
+}
+
+start() {
+  mkdir -p bench-results
+  trap cleanup EXIT
+  cleanup
+  docker network create $NET >/dev/null 2>&1 || true
+}
+
+# A labelled volume for a node's data; prints its name.
+vol() {
+  docker volume create --label "$TAG" "$1" >/dev/null
+  echo "$1"
+}
+
+# Start a database node on the benchmark network with the per-node limits:
+# node NAME [docker run options...] IMAGE [args...]
+node() {
+  local name=$1
+  shift
+  docker run -d --name "$name" --label "$TAG" --network $NET --cpus $CPUS --memory $MEM "$@" >/dev/null
+}
+
+# Remove nodes and their data volumes (NAME-data).
+stop() {
+  for n in "$@"; do
+    docker rm -f "$n" >/dev/null 2>&1 || true
+    docker volume rm -f "$n-data" >/dev/null 2>&1 || true
+  done
+}
+
+# Retry a command once a second until it succeeds:
+# wait_for SECONDS WHAT COMMAND...
+wait_for() {
+  local secs=$1 what=$2
+  shift 2
+  for _ in $(seq 1 "$secs"); do
+    "$@" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  echo "timed out waiting for $what" >&2
+  exit 1
+}
+
+# An address on the benchmark network.
+ip_of() {
+  docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"
+}
+
+# Run the load generator: run_bench TARGET LABEL [zeta-bench options...]
+run_bench() {
+  local target=$1 label=$2 w=$WORKLOADS
+  shift 2
+  if [[ " $LEDGER_TARGETS " != *" $target "* ]]; then
+    w=$(echo "$w" | tr ',' '\n' | grep -v '^w7z*$' | paste -sd, - || true)
+  fi
+  [ -n "$w" ] || return 0
+  client "$target" "$label" "$w" "$@"
+  # W8 again, on the shop the first run left, in each other style.
+  if [[ ",$w," == *,w8,* ]]; then
+    local style
+    for style in $(order_styles "$target"); do
+      client "$target" "$label-$style" w8 --no-load --order-style "$style" "$@"
+    done
+  fi
+}
+
+# The load generator: TARGET LABEL WORKLOADS, then zeta-bench flags.
+client() {
+  local target=$1 label=$2 w=$3
+  local mode=()
+  shift 3
+  case $MODE in
+    rate:*) mode=(--rate "${MODE#rate:}") ;;
+    slo:*) mode=(--slo-p99 "${MODE#slo:}") ;;
+  esac
+  # Named, so that cleanup also stops a load generator an interrupted run
+  # left behind, which would otherwise write into the next run's servers.
+  docker run --rm --name zeta-client --label "$TAG" --network $NET --cpus 4 \
+    -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out -v "$(vol zeta-sqlite-data)":/sqlite \
+    -v "${FDB_DIR:-$PWD/bench-results}":/fdb -e LD_LIBRARY_PATH=/bin/zeta $IMG \
+    /bin/zeta/zeta-bench --target "$target" --label "$label" --records "$RECORDS" \
+    --duration "$DURATION" --warmup "$WARMUP" --concurrency "$CONCURRENCY" --inflight "$INFLIGHT" \
+    --workload "$w" ${mode[@]+"${mode[@]}"} --out "/out/$(basename "$OUT")" "$@"
+}
+
+# The results of this run as tables.
+summary() {
+  [ -s "$OUT" ] || return 0
+  docker run --rm -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out $IMG \
+    /bin/zeta/zeta-bench report "/out/$(basename "$OUT")"
+  echo "results: $OUT"
+}

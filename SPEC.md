@@ -644,6 +644,20 @@ version.
   pipeline split across threads, or parallel execution within a range
   (E-0098, T-040). Today a node runs replica threads per group of ranges
   (E-0103); the others stay open.
+- **R-PERF-5** [PROPOSED] **Measure at a rate, not as fast as possible.**
+  Latency is measured under an open-loop load: requests fall due at a
+  fixed rate whatever happened to earlier ones, and each request's
+  latency counts from when it fell due, so time spent waiting behind a
+  stalled server counts. A system's **rated capacity** for a workload is
+  the highest such rate at which its p99 stays within a stated target
+  *(tbd: per operation, from the latency targets below; the benchmark's
+  default is 10 ms)* and at most 0.1% of requests fail. R-LAT-1's 80% is
+  80% of that rate. Latency is measured at the client, so it includes the
+  network hop that R-LAT-1's targets exclude. A closed loop, where each
+  client waits for its answer before sending the next request, measures
+  only peak throughput: under overload it leaves out the requests the
+  clients were kept from sending, so its latencies understate the tail
+  (E-0160).
 
 Standard workloads (1 KiB values unless stated otherwise):
 
@@ -656,6 +670,7 @@ Standard workloads (1 KiB values unless stated otherwise):
 | W5 | Mixed: 70% W1, 20% W3, 5% W2, 5% W4 |
 | W6 | Cross-partition transaction touching 4 records |
 | W7 | Ledger transfer: move an amount between two accounts and record the transfer, all or nothing, never overdrawing; afterwards the balances must sum to what they started at |
+| W8 [PROPOSED] | Place an order: read the prices of 1–5 items, check their stock and the customer's credit, take the stock, charge the customer and record the order and its lines, all or nothing. Items are drawn from a Zipf distribution, so a few are hot. Each system places it the way an application on it is normally written; for Postgres and MariaDB that is an interactive transaction that locks the rows it changes. Afterwards the stock taken and the credit spent must match the orders (E-0161) |
 
 Latency targets, measured at the server and excluding the client's network hop:
 
@@ -1259,7 +1274,7 @@ tier.
 |---|---|---|---|
 | **quick** | ≤ 5 min *(tbd)* | After every significant change | Functional: unit tests; model-based tests at reduced iteration counts; DST on a small fixed seed set; end-to-end tests. |
 | **full** | ≤ 60 min *(tbd)* | At the end of a development session, and before merging a session's work | Functional: everything in quick, plus DST on the large fixed seed set; consistency checking (R-VER-3); crash-consistency runs; CDC conformance. |
-| **perf** | Per benchmark | Only for a change that may affect performance, running the benchmarks it may affect; before merging such a change | Non-functional: the W1–W7 benchmarks on a real multi-node cluster, including failover injection; the Postgres comparison (R-PERF-1); storage engine comparisons; failover under load on Kubernetes. |
+| **perf** | Per benchmark | Only for a change that may affect performance, running the benchmarks it may affect; before merging such a change | Non-functional: the W1–W8 benchmarks on a real multi-node cluster, including failover injection; the Postgres comparison (R-PERF-1); storage engine comparisons; failover under load on Kubernetes. |
 | **extended** | Hours | **Only on explicit request** | The accelerated soak (R-PERF-3); DST fuzzing with fresh seeds; the 24 h soak, eventually. |
 
 ### 10.2 Requirements

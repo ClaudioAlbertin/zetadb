@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Benchmark Zeta against other databases (SPEC §4.1, R-PERF-1). Every
+# database node runs in a Linux container with the same CPU and memory
+# limits, and one load generator (zeta-bench) drives them all with the
+# same data and workloads. Every system acknowledges a write only once it
+# is durable; each file in targets/ says how that one is set up and what
+# its acknowledgement promises.
+#
+# Usage: scripts/bench/run.sh [TARGET...]
+#   With no targets, the default set:
+#     zeta1 zeta3 postgres pgsync mariadb myrocks redis redis3 sqlite tikv fdb
+#   On request only: zeta3r galera3 tigerbeetle. `all` runs every target.
+#
+# Settings, as environment variables:
+#   MODE         closed (default): peak throughput, clients waiting for
+#                  their answers;
+#                rate:N: N requests per second on schedule, latency from
+#                  when each was due;
+#                slo:MS: rated capacity, the highest rate whose p99 is
+#                  within MS ms, and the latency at 80% of it (R-LAT-1).
+#                  A search takes up to 12 runs per workload, so pick a
+#                  few targets and workloads, and a short DURATION.
+#                In the rate modes CONCURRENCY caps the requests out at
+#                once; raise it to push a target past its capacity and
+#                see whether it refuses quickly (R-LAT-2).
+#   WORKLOADS    default w1,w2,w3,w4,w5,w7,w8; W7 and W7z run only on the
+#                targets that can apply a transfer all or nothing. W8
+#                runs on Postgres and MariaDB once per way of placing an
+#                order (zeta-bench --help, --order-style).
+#   DURATION     measured seconds per run or search step (default 20)
+#   WARMUP       unmeasured seconds before each (default 5)
+#   RECORDS      default 200000
+#   CONCURRENCY  clients, or the most requests out at once in the rate
+#                modes (default 64)
+#   INFLIGHT     requests each client keeps out (default 1)
+#   BUILD=0      skip building, use target/linux/release as it is
+#   ZETA_ARGS    extra zeta-server flags, for experiments
+#   PG_DEFAULTS=1, RANGES, MARIA_VERSION, FDB_VERSION, TB_VERSION,
+#   TB_TRANSFERS: see the target files.
+#
+# Results go to bench-results/<time>.jsonl, and a table of them is
+# printed at the end (zeta-bench report FILE does the same for any file).
+#
+# Caveat: all containers share one host disk and the host's CPUs, so the
+# replicas' fsyncs contend with each other in a way they would not on
+# separate machines, and the network between them has almost no latency.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+cd "$HERE/../.."
+# shellcheck source=lib.sh
+source "$HERE/lib.sh"
+for f in "$HERE"/targets/*.sh; do
+  # shellcheck disable=SC1090
+  source "$f"
+done
+
+DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb myrocks redis redis3 sqlite tikv fdb"
+ALL_TARGETS="$DEFAULT_TARGETS zeta3r galera3 tigerbeetle"
+if [ $# -eq 0 ]; then
+  read -ra targets <<< "$DEFAULT_TARGETS"
+elif [ "$*" = all ]; then
+  read -ra targets <<< "$ALL_TARGETS"
+else
+  targets=("$@")
+fi
+for t in "${targets[@]}"; do
+  declare -F "run_$t" >/dev/null || { echo "unknown target $t; the targets are: $ALL_TARGETS" >&2; exit 2; }
+done
+check_mode
+
+[ "${BUILD:-1}" = 0 ] || scripts/build-linux.sh
+start
+for t in "${targets[@]}"; do
+  "run_$t"
+done
+summary

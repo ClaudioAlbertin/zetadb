@@ -85,7 +85,7 @@ h install zeta deploy/helm/zeta --create-namespace \
 say "three nodes ready"
 
 k run zeta-bench --image=zeta-bench:smoke --image-pull-policy=Never --restart=Never -- \
-  --target zeta --addr "zeta.$NS.svc:7400" --records 10000 --duration "$DURATION" \
+  --target zeta --url "zeta.$NS.svc:7400" --records 10000 --duration "$DURATION" \
   --warmup 2 --concurrency 16 --workload w7 --label smoke >/dev/null
 for _ in $(seq 1 60); do
   [[ "$(k get pod zeta-bench -o jsonpath='{.status.phase}' 2>/dev/null)" == Running ]] && break

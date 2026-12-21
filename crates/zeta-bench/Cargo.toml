@@ -1,6 +1,6 @@
 [package]
 name = "zeta-bench"
-description = "Load generator for Zeta and the Postgres baseline (SPEC §4.1 workloads W1–W5)."
+description = "Load generator for Zeta and the databases it is compared with (SPEC §4.1 workloads W1–W8)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,9 @@ zeta-core.workspace = true
 zeta-client.workspace = true
 tokio.workspace = true
 hdrhistogram.workspace = true
+serde_json.workspace = true
 tokio-postgres.workspace = true
+mysql_async.workspace = true
 redis.workspace = true
 rusqlite.workspace = true
 tikv-client.workspace = true

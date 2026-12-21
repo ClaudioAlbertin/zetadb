@@ -82,6 +82,7 @@ Design proposals built on these notes live in
 |---|---|---|
 | [tikv.md](tikv.md) | TiKV: Raftstore, Raft Engine, multi-Raft, PD, reads, flow control | 2026-12-16 |
 | [foundationdb.md](foundationdb.md) | FoundationDB: unbundled transactions, simulation testing, Ratekeeper | 2026-12-17 |
+| [mariadb.md](mariadb.md) | MariaDB as a benchmark baseline: its storage engines (InnoDB, MyRocks) and what a Galera commit promises | 2026-12-21 |
 | [cockroachdb.md](cockroachdb.md) | CockroachDB's KV layer: leases, parallel commits, admission control | 2026-12-17 |
 | [yugabytedb.md](yugabytedb.md) | YugabyteDB: DocDB, Raft per tablet, hybrid time | 2026-12-17 |
 | [scylladb.md](scylladb.md) | ScyllaDB above storage: shard per core, tablets, shard-aware drivers | 2026-12-17 |

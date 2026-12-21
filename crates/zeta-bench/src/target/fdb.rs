@@ -1,0 +1,254 @@
+//! FoundationDB, through its client library (built only with
+//! `--features fdb`, since it links `libfdb_c`): `--url` is a cluster file.
+//!
+//! Keys as in [`super::kv`]. Every operation is one transaction retried by
+//! the client library's own retry loop, as FoundationDB applications are
+//! meant to be written: a record and both its index entries are written in
+//! one transaction, so a commit is serializable and, once acknowledged,
+//! fsynced by the transaction log. A read is a snapshot read in a fresh
+//! transaction (one read-version round trip); W4 reads the index range,
+//! then issues all point reads at once. No W7.
+//!
+//! W8 is one optimistic transaction in the same retry loop: read the
+//! customer's credit and every item's stock and price at once, check,
+//! write. FoundationDB takes no locks; a concurrent order that changed a
+//! stock it read makes the commit fail, and the loop runs it again. Two
+//! round trips plus the commit. The shop's keys are in [`super::kv`].
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use foundationdb::options::{DatabaseOption, StreamingMode};
+use foundationdb::{Database, FdbBindingError, KeySelector, RangeOption};
+
+use super::{Shop, Target, kv};
+use crate::cli::Config;
+use crate::workload::{CUSTOMERS, ITEMS, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price};
+
+pub struct Fdb {
+    dbs: Vec<Database>,
+    retries: AtomicU64,
+}
+
+fn open_db(cfg: &Config) -> Database {
+    let db = Database::from_path(&cfg.url).expect("open foundationdb");
+    // Without a timeout the client retries an unreachable cluster forever;
+    // a transaction also cannot run past 5 s server-side.
+    db.set_option(DatabaseOption::TransactionTimeout(10_000))
+        .expect("transaction timeout");
+    db
+}
+
+impl Target for Fdb {
+    /// Start from an empty database.
+    async fn setup(cfg: &Config) {
+        open_db(cfg)
+            .run(|trx, _| async move {
+                trx.clear_range(b"", b"\xff");
+                Ok::<_, FdbBindingError>(())
+            })
+            .await
+            .expect("clear foundationdb");
+    }
+
+    async fn open(cfg: &Config) -> Self {
+        // The client library has one network thread and multiplexes every
+        // transaction over it; each handle opens its own cluster connection.
+        Fdb {
+            dbs: (0..cfg.connections).map(|_| open_db(cfg)).collect(),
+            retries: AtomicU64::new(0),
+        }
+    }
+
+    async fn run(&self, client: usize, op: &Op, value: Vec<u8>) -> Result<(), String> {
+        let db = &self.dbs[client % self.dbs.len()];
+        let r: Result<(), FdbBindingError> = match *op {
+            Op::Read(id) => {
+                async {
+                    let trx = db.create_trx()?;
+                    let v = trx.get(&kv::rec(id), true).await?;
+                    assert!(v.is_some(), "missing {id}");
+                    Ok(())
+                }
+                .await
+            }
+            Op::Insert(id) => {
+                db.run(|trx, _| {
+                    let value = &value;
+                    async move {
+                        let (rec, ext) = (kv::rec(id), kv::ext(id));
+                        // Unique keys: read them (adding read conflict
+                        // ranges) before writing, like an INSERT does.
+                        let (a, b) = (trx.get(&rec, false), trx.get(&ext, false));
+                        let (a, b) = (a.await?, b.await?);
+                        assert!(a.is_none() && b.is_none(), "duplicate {id}");
+                        trx.set(&rec, &kv::versioned(1, value));
+                        trx.set(&ext, &id.to_be_bytes());
+                        trx.set(&kv::tenant(id / PER_TENANT, id), b"");
+                        Ok::<_, FdbBindingError>(())
+                    }
+                })
+                .await
+            }
+            Op::Update(id) => {
+                db.run(|trx, _| {
+                    let value = &value;
+                    async move {
+                        let rec = kv::rec(id);
+                        let old = trx.get(&rec, false).await?.expect("record exists");
+                        trx.set(&rec, &kv::versioned(kv::version(&old) + 1, value));
+                        Ok::<_, FdbBindingError>(())
+                    }
+                })
+                .await
+            }
+            Op::Scan(tenant) => {
+                async {
+                    let trx = db.create_trx()?;
+                    let (begin, end) = (kv::tenant(tenant, 0), kv::tenant(tenant + 1, 0));
+                    let mut opt = RangeOption::from((
+                        KeySelector::first_greater_or_equal(&begin[..]),
+                        KeySelector::first_greater_or_equal(&end[..]),
+                    ));
+                    opt.limit = Some(PER_TENANT as usize);
+                    opt.mode = StreamingMode::Exact;
+                    let kvs = trx.get_range(&opt, 1, true).await?;
+                    // Start every point read before waiting for any.
+                    let reads: Vec<_> = kvs
+                        .iter()
+                        .map(|e| trx.get(&kv::rec(kv::tenant_id(e.key())), true))
+                        .collect();
+                    for r in reads {
+                        assert!(r.await?.is_some(), "dangling index entry");
+                    }
+                    Ok(())
+                }
+                .await
+            }
+            Op::Transfer { .. } => unreachable!("fdb does not run W7"),
+            Op::Order {
+                id,
+                customer,
+                ref lines,
+            } => {
+                let tries = AtomicU64::new(0);
+                let r = db
+                    .run(|trx, _| {
+                        tries.fetch_add(1, Ordering::Relaxed);
+                        async move {
+                            let credit = trx.get(&kv::customer(customer), false);
+                            let stock: Vec<_> = lines
+                                .iter()
+                                .map(|&(i, _)| trx.get(&kv::stock(i), false))
+                                .collect();
+                            let prices: Vec<_> = lines
+                                .iter()
+                                .map(|&(i, _)| trx.get(&kv::price(i), false))
+                                .collect();
+                            // Invariant: open_shop wrote every customer and item.
+                            let credit = kv::num(&credit.await?.expect("every customer exists"), 0);
+                            let mut total = 0;
+                            let mut rows = Vec::with_capacity(lines.len());
+                            for ((&(item, qty), s), p) in lines.iter().zip(stock).zip(prices) {
+                                let left = kv::num(&s.await?.expect("every item is stocked"), 0);
+                                let unit = kv::num(&p.await?.expect("every item has a price"), 0);
+                                if left < qty {
+                                    // Out of stock: a valid outcome that
+                                    // changes nothing.
+                                    return Ok(());
+                                }
+                                total += unit * qty;
+                                rows.push((item, qty, unit, left));
+                            }
+                            if total > credit {
+                                // Not enough credit, likewise.
+                                return Ok(());
+                            }
+                            for (item, qty, unit, left) in rows {
+                                trx.set(&kv::stock(item), &kv::nums(&[left - qty]));
+                                trx.set(&kv::line(id, item), &kv::nums(&[qty, unit]));
+                            }
+                            trx.set(&kv::customer(customer), &kv::nums(&[credit - total]));
+                            trx.set(&kv::order(id), &kv::nums(&[customer, total]));
+                            Ok::<_, FdbBindingError>(())
+                        }
+                    })
+                    .await;
+                self.retries.fetch_add(
+                    tries.load(Ordering::Relaxed).saturating_sub(1),
+                    Ordering::Relaxed,
+                );
+                r
+            }
+        };
+        r.map_err(|e| e.to_string())
+    }
+
+    async fn open_shop(&self) {
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for i in 0..ITEMS {
+            pairs.push((kv::price(i), kv::nums(&[price(i)])));
+            pairs.push((kv::stock(i), kv::nums(&[OPENING_STOCK])));
+        }
+        for i in 0..CUSTOMERS {
+            pairs.push((kv::customer(i), kv::nums(&[OPENING_CREDIT])));
+        }
+        for chunk in pairs.chunks(1000) {
+            self.dbs[0]
+                .run(|trx, _| async move {
+                    for (k, v) in chunk {
+                        trx.set(k, v);
+                    }
+                    Ok::<_, FdbBindingError>(())
+                })
+                .await
+                .expect("open the shop");
+        }
+    }
+
+    async fn shop(&self) -> Shop {
+        let mut shop = Shop::default();
+        for prefix in [b's', b'c', b'o', b'l'] {
+            // One transaction per page: a transaction lives at most 5 s.
+            let (mut from, end) = (vec![prefix], [prefix + 1]);
+            loop {
+                let page = {
+                    let trx = self.dbs[0].create_trx().expect("a transaction");
+                    let mut opt = RangeOption::from((
+                        KeySelector::first_greater_or_equal(&from[..]),
+                        KeySelector::first_greater_or_equal(&end[..]),
+                    ));
+                    opt.limit = Some(10_000);
+                    opt.mode = StreamingMode::WantAll;
+                    trx.get_range(&opt, 1, true).await.expect("read the shop")
+                };
+                for e in page.iter() {
+                    let v = e.value();
+                    match prefix {
+                        b's' => shop.stock += kv::num(v, 0) as u128,
+                        b'c' => shop.credit += kv::num(v, 0) as u128,
+                        b'o' => {
+                            shop.orders += 1;
+                            shop.billed += kv::num(v, 1) as u128;
+                        }
+                        _ => {
+                            shop.ordered += kv::num(v, 0) as u128;
+                            shop.lines_value += (kv::num(v, 0) * kv::num(v, 1)) as u128;
+                        }
+                    }
+                }
+                match page.iter().last() {
+                    Some(e) if page.len() == 10_000 => {
+                        from = e.key().to_vec();
+                        from.push(0);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        shop
+    }
+
+    fn retries(&self) -> u64 {
+        self.retries.load(Ordering::Relaxed)
+    }
+}
