@@ -2339,11 +2339,14 @@ async fn check_removed(ctx: Arc<Ctx>) {
             .into_iter()
             .flatten()
             .any(|r| r.removed);
-        if told && !ctx.removed.swap(true, Ordering::AcqRel) {
+        if told && !ctx.removed.load(Ordering::Acquire) {
             tracing::warn!("the meta range's leader says this node was removed from the cluster");
+            // The data first: once readiness says so, the node may be
+            // stopped, and it must not start on this data again.
             if let Err(e) = write_file(&ctx.cfg.data, REMOVED_FILE, "removed from the cluster\n") {
                 tracing::error!(error = %e, "cannot mark the data as removed");
             }
+            ctx.removed.store(true, Ordering::Release);
             return;
         }
         tokio::time::sleep(REMOVAL_CHECK_EVERY).await;
