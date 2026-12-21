@@ -281,6 +281,16 @@ How to use it:
   behind RocksDB with blob files. The benchmark's reads also vary with
   how many level-0 runs remain after settling; give it a canonical
   settled shape so comparisons are steadier.
+  [analysis] The write amplification gap is likely level sizing, not
+  input picking (both engines take all of level 0 with what it overlaps,
+  and one run at a time below). Zeta's targets are fixed from the top
+  (level 1 = 4 memtables, then ×10), so 600 MB of data has a full level
+  1 between level 0 and the last level; RocksDB sizes levels from the
+  last one down (`level_compaction_dynamic_level_bytes`), so the same
+  data has level 0 compact straight into the last level and skips a
+  rewrite. Trying it means letting level 0 compact into a lower base
+  level while the levels above it stay empty, which touches the
+  planner's claims, the tombstone rule and compaction parts.
 - T-075 · 2026-12-21 · Tests the review of E-0154 found missing: a
   compaction part failing with an injected I/O error (its outputs and
   every other part's removed, the queue empty), a key with many versions
