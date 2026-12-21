@@ -1656,8 +1656,9 @@ multiplies the seed count (the full tier uses 20).
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in
   Docker).
 - Benchmarks: `scripts/bench/run.sh [targets...]`, with `MODE`
-  (`closed`, `rate:N` or `slo:MS`), `DURATION`, `RECORDS`, `CONCURRENCY`
-  and `WORKLOADS` in the environment; each database's setup is a file in
+  (`closed`, `rate:N` or `slo:MS`), `DURATION`, `RECORDS`, `CONNECTIONS`
+  (each with one request out at a time) and `WORKLOADS` in the
+  environment; each database's setup is a file in
   `scripts/bench/targets/`.
 - Storage engine against other engines, in process: `bench/engines`
   (its own crate, outside the workspace; engines `zeta`, `fjall`,

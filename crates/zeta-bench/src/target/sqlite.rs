@@ -52,7 +52,7 @@ impl Target for Sqlite {
 
     async fn open(cfg: &Config) -> Self {
         Sqlite {
-            conns: (0..cfg.concurrency)
+            conns: (0..cfg.connections)
                 .map(|_| Arc::new(Mutex::new(connect(cfg))))
                 .collect(),
         }

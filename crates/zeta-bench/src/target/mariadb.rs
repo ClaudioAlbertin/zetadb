@@ -124,7 +124,7 @@ impl Target for MariaDb {
     }
 
     async fn open(cfg: &Config) -> Self {
-        let conns = cfg.concurrency * cfg.inflight;
+        let conns = cfg.connections;
         let pool = pool(cfg, conns);
         // Open every connection now, so the measured runs never wait for
         // one; they go back to the pool when dropped.

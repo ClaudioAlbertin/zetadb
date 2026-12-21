@@ -20,7 +20,7 @@
 #                  within MS ms, and the latency at 80% of it (R-LAT-1).
 #                  A search takes up to 12 runs per workload, so pick a
 #                  few targets and workloads, and a short DURATION.
-#                In the rate modes CONCURRENCY caps the requests out at
+#                In the rate modes CONNECTIONS caps the requests out at
 #                once; raise it to push a target past its capacity and
 #                see whether it refuses quickly (R-LAT-2).
 #   WORKLOADS    default w1,w2,w3,w4,w5,w7,w8; W7 and W7z run only on the
@@ -30,9 +30,8 @@
 #   DURATION     measured seconds per run or search step (default 20)
 #   WARMUP       unmeasured seconds before each (default 5)
 #   RECORDS      default 200000
-#   CONCURRENCY  clients, or the most requests out at once in the rate
-#                modes (default 64)
-#   INFLIGHT     requests each client keeps out (default 1)
+#   CONNECTIONS  connections to the target, each with one request out at
+#                a time, as from an application's pool (default 64)
 #   BUILD=0      skip building, use target/linux/release as it is
 #   ZETA_ARGS    extra zeta-server flags, for experiments
 #   PG_DEFAULTS=1, RANGES, MARIA_VERSION, FDB_VERSION, TB_VERSION,

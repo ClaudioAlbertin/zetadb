@@ -25,12 +25,12 @@ const SPIN: Duration = Duration::from_micros(100);
 /// Requests the pacer may hand out before the dispatcher takes them.
 const PACER_QUEUE: usize = 1024;
 
-/// Insert the `records` records, `concurrency` at a time.
+/// Insert the `records` records, one per connection at a time.
 pub async fn fill<T: Target>(t: &Arc<T>, cfg: &Config) {
     let t0 = Instant::now();
     let next = Arc::new(AtomicU64::new(0));
     let mut tasks = Vec::new();
-    for client in 0..cfg.concurrency {
+    for client in 0..cfg.connections {
         let (t, next, cfg) = (t.clone(), next.clone(), cfg.clone());
         tasks.push(tokio::spawn(async move {
             let mut rng = SimRng::new(client as u64 + 1000);
@@ -100,9 +100,9 @@ impl Tally {
     }
 }
 
-/// The closed loop: `concurrency` clients, each keeping `inflight`
-/// requests out and sending the next as soon as one is answered. Its
-/// throughput is the most the target serves at that concurrency; its
+/// The closed loop: each connection sends its next request as soon as its
+/// last is answered. Its throughput is the most the target serves over
+/// that many connections; its
 /// latencies leave out the requests a stalled target kept the clients
 /// from sending (coordinated omission).
 pub async fn closed<T: Target>(
@@ -115,10 +115,8 @@ pub async fn closed<T: Target>(
     let end = measure_from + cfg.duration;
     let shown = Arc::new(AtomicU64::new(0));
     let mut tasks = Vec::new();
-    // Each of a client's outstanding requests is a loop of its own on the
-    // client's connection, which pipelines them where the target can.
-    for i in 0..cfg.concurrency * cfg.inflight {
-        let client = i / cfg.inflight;
+    for i in 0..cfg.connections {
+        let client = i;
         let (t, next_id, cfg, shown) = (t.clone(), next_id.clone(), cfg.clone(), shown.clone());
         tasks.push(tokio::spawn(async move {
             let mut rng = SimRng::new(i as u64 * 7919 + w.name().len() as u64);
@@ -186,8 +184,8 @@ const SETTLE: Duration = Duration::from_secs(60);
 /// The open loop: requests fall due at `rate` per second, evenly spaced,
 /// and are sent when due whatever happened to earlier ones. A request's
 /// latency counts from when it fell due, so time spent waiting behind a
-/// stalled target counts too. At most `concurrency × inflight` requests
-/// are out at once; when all are, the next waits, and its wait counts.
+/// stalled target counts too. At most one request per connection is out
+/// at once; when all are, the next waits, and its wait counts.
 ///
 /// The run ends at most [`grace`] after its measured window, and waits as
 /// long again for the requests still out. Measured requests not sent by
@@ -200,7 +198,7 @@ pub async fn open<T: Target>(
     rate: f64,
 ) -> Sample {
     assert!(rate > 0.0 && rate.is_finite(), "a rate is positive");
-    let slots = cfg.concurrency * cfg.inflight;
+    let slots = cfg.connections;
     // A moment for the pacer thread to start before the first request.
     let start = Instant::now() + Duration::from_millis(10);
     let measure_from = start + cfg.warmup;
@@ -234,7 +232,7 @@ pub async fn open<T: Target>(
     });
 
     let permits = Arc::new(Semaphore::new(slots));
-    // The slots not in use: a request runs on client `slot / inflight`.
+    // The connections not in use.
     let free = Arc::new(Mutex::new((0..slots).rev().collect::<Vec<_>>()));
     // One tally per slot: a slot runs one request at a time, so they never
     // contend.
@@ -281,7 +279,7 @@ pub async fn open<T: Target>(
         let op = pick(w, &mut rng, cfg.records, next_id);
         let value = value_for(&op, &mut rng, cfg.value_size);
         let (t, tallies, shown) = (t.clone(), tallies.clone(), shown.clone());
-        let client = slot / cfg.inflight;
+        let client = slot;
         tokio::spawn(async move {
             let r = t.run(client, &op, value).await;
             if measured {
@@ -454,7 +452,7 @@ mod tests {
             delay: Duration::from_millis(50),
             stalled_until: None,
         };
-        let (s, took) = at_rate(fake, "--duration 1 --concurrency 4", 1_000.0).await;
+        let (s, took) = at_rate(fake, "--duration 1 --connections 4", 1_000.0).await;
         assert!(took < Duration::from_secs(4), "took {took:?}");
         assert!(s.unsent > 500, "{} unsent", s.unsent);
         assert!(s.error_rate() > 0.5, "error rate {}", s.error_rate());

@@ -52,7 +52,8 @@ impl Target for Fdb {
 
     async fn open(cfg: &Config) -> Self {
         // The client library has one network thread and multiplexes every
-        // transaction over it; each handle opens its own cluster connection.
+        // transaction over it; each handle opens its own cluster connection,
+        // one per connection as for the other targets.
         Fdb {
             dbs: (0..cfg.connections).map(|_| open_db(cfg)).collect(),
             retries: AtomicU64::new(0),

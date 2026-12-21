@@ -72,7 +72,7 @@ How to use it:
   a run with little stock and credit would.
   The rated row reports latency at 80% of the rate without checking it
   against the target, and does not flag a rate capped by the client's
-  slots (CONCURRENCY × INFLIGHT) rather than by the target.
+  connections (CONNECTIONS) rather than by the target.
   Requests still out after the grace period include warmup ones and are
   counted as failures; one that finishes between the drain and the
   tally can be counted twice. Both matter only for short runs.

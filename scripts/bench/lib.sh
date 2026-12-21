@@ -7,8 +7,7 @@ WORKLOADS=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w8}
 DURATION=${DURATION:-20}
 WARMUP=${WARMUP:-5}
 RECORDS=${RECORDS:-200000}
-CONCURRENCY=${CONCURRENCY:-64}
-INFLIGHT=${INFLIGHT:-1}
+CONNECTIONS=${CONNECTIONS:-64}
 # Every database node gets the same limits; the load generator gets 4 CPUs.
 CPUS=2
 MEM=2g
@@ -125,7 +124,7 @@ client() {
     -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out -v "$(vol zeta-sqlite-data)":/sqlite \
     -v "${FDB_DIR:-$PWD/bench-results}":/fdb -e LD_LIBRARY_PATH=/bin/zeta $IMG \
     /bin/zeta/zeta-bench --target "$target" --label "$label" --records "$RECORDS" \
-    --duration "$DURATION" --warmup "$WARMUP" --concurrency "$CONCURRENCY" --inflight "$INFLIGHT" \
+    --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" \
     --workload "$w" ${mode[@]+"${mode[@]}"} --out "/out/$(basename "$OUT")" "$@"
 }
 

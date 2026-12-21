@@ -21,8 +21,8 @@ TARGETS (and what --url is for each, with its default):
     fdb        a cluster file (needs --features fdb)   /etc/foundationdb/fdb.cluster
 
 MODES (how load is offered; the default is a closed loop):
-    (none)            --concurrency clients each send a request once their last
-                      one is answered. Measures peak throughput; understates
+    (none)            each of --connections sends a request once its last one
+                      is answered. Measures peak throughput; understates
                       tail latency under overload (coordinated omission).
     --rate N          N requests per second, sent on schedule whatever the
                       answers; latency counts from when each was due.
@@ -34,10 +34,9 @@ OPTIONS:
     --workload LIST     w1,w2,w3,w4,w5,w7,w7z,w8 (default w1,w2,w3,w4,w5)
     --duration S        measured seconds per run or search step (default 30)
     --warmup S          unmeasured seconds before each (default 5)
-    --concurrency N     clients; in the rate modes, the most requests out at
-                        once (default 64)
-    --inflight K        requests each client keeps out (default 1)
-    --connections N     connections for targets that multiplex (default 8)
+    --connections N     connections to the target, each with at most one
+                        request out at a time, as from a pool of N; so also
+                        the most requests out at once (default 64)
     --records N         records, and W7 accounts (default 100000)
     --value-size B      value bytes (default 1024)
     --no-load           use the data already there
@@ -66,8 +65,8 @@ const MAX_RATE: f64 = 10_000_000.0;
 /// How load is offered.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
-    /// `concurrency` clients, each sending its next request once the last
-    /// is answered.
+    /// `connections` connections, each sending its next request once the
+    /// last is answered.
     Closed,
     /// Requests sent at this many per second, on schedule (open loop).
     Rate(f64),
@@ -83,8 +82,7 @@ pub struct Config {
     pub mode: Mode,
     pub duration: Duration,
     pub warmup: Duration,
-    pub concurrency: usize,
-    pub inflight: usize,
+    /// Connections to the target, each with at most one request out.
     pub connections: usize,
     pub records: u64,
     pub value_size: usize,
@@ -126,9 +124,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         mode: Mode::Closed,
         duration: Duration::from_secs(30),
         warmup: Duration::from_secs(5),
-        concurrency: 64,
-        inflight: 1,
-        connections: 8,
+        connections: 64,
         records: 100_000,
         value_size: 1024,
         load: true,
@@ -166,8 +162,6 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
             "--slo-p99" => slo = Some(positive(a, v()?)?),
             "--duration" => c.duration = Duration::from_secs(number(a, v()?)?),
             "--warmup" => c.warmup = Duration::from_secs(number(a, v()?)?),
-            "--concurrency" => c.concurrency = number(a, v()?)?,
-            "--inflight" => c.inflight = number(a, v()?)?,
             "--connections" => c.connections = number(a, v()?)?,
             "--records" => c.records = number(a, v()?)?,
             "--value-size" => c.value_size = number(a, v()?)?,
@@ -193,8 +187,6 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         (Some(_), Some(_)) => return Err("--rate and --slo-p99 are two different modes".into()),
     };
     for (name, n) in [
-        ("--concurrency", c.concurrency as u64),
-        ("--inflight", c.inflight as u64),
         ("--connections", c.connections as u64),
         ("--records", c.records),
         ("--keyspaces", c.keyspaces),
@@ -276,7 +268,7 @@ mod tests {
         assert!(parse(&args("--target mariadb --order-style serializable")).is_err());
         assert!(parse(&args("--target zeta --order-style lock")).is_err());
         assert!(parse(&args("--target postgres --order-style advisory")).is_ok());
-        assert!(parse(&args("--target zeta --concurrency 0")).is_err());
+        assert!(parse(&args("--target zeta --connections 0")).is_err());
         assert!(parse(&args("--target zeta --workload w6")).is_err());
     }
 }

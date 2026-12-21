@@ -28,8 +28,8 @@ pub trait Target: Send + Sync + Sized + 'static {
     /// Start from an empty database holding the benchmark's schema.
     fn setup(cfg: &Config) -> impl Future<Output = ()> + Send;
 
-    /// Connect. Clients `0..cfg.concurrency` each use one of the
-    /// connections.
+    /// Open `cfg.connections` connections. A request for client `i` goes
+    /// on connection `i`, which has at most one request out at a time.
     fn open(cfg: &Config) -> impl Future<Output = Self> + Send;
 
     /// Run `op` for client `client`. `value` is the value an insert or

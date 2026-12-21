@@ -32,9 +32,9 @@ pub struct Sample {
     /// request, in ms. More than a fraction of a millisecond means the
     /// load generator, not the target, limited the run.
     pub late_ms: f64,
-    /// Open loop: the longest a request waited for one of the
-    /// `concurrency × inflight` slots, in ms: the target was slower than
-    /// the rate, or the slots too few for it.
+    /// Open loop: the longest a request waited for a free connection, in
+    /// ms: the target was slower than the rate, or the connections too few
+    /// for it.
     pub wait_ms: f64,
 }
 
@@ -93,8 +93,7 @@ pub fn record(cfg: &Config, w: Workload, mode: &str, s: &Sample, extra: Value) {
         "target": cfg.target,
         "workload": w.name(),
         "mode": mode,
-        "concurrency": cfg.concurrency,
-        "inflight": cfg.inflight,
+        "connections": cfg.connections,
         "records": cfg.records,
         "duration_s": s.secs,
         "ops_per_s": round(s.ops_per_s(), 0),

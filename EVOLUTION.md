@@ -6105,3 +6105,29 @@ now reports not ready, so a rolling restart does not stop a second node
 and cause the very majority failure the promise excludes. A node that
 stalls also counts as down for the promise: the simulator no longer
 stalls one while another recovers.
+
+## E-0190 · 2026-12-21 · Decision · The benchmark varies only the number of connections
+
+Affects: E-0160, R-PERF-5.
+
+The load generator had three settings for concurrency: clients
+(`--concurrency`), requests each client kept out (`--inflight`), and, for
+targets whose client library multiplexes, the connections the clients
+shared (`--connections`, default 8). They meant different things per
+target. Postgres opened a connection per client and pipelined a client's
+requests on it. MariaDB opened clients × in-flight connections. Zeta,
+Redis, TiKV and FoundationDB spread every client over the same 8
+connections, so 64 × 1 and 8 × 8 looked alike on the wire. A comparison
+across targets therefore compared different loads, and a large cap for
+the rate modes would have opened that many Postgres backends.
+
+The owner decided that the difference between runs is only the number
+of connections. `--connections N` (`CONNECTIONS` in the scripts, default
+64) opens N connections to any target, each with at most one request out
+at a time, as an application's pool does. In the rate modes it is also
+the most requests out at once. Pipelining is no longer measured. Results
+record `connections` instead of `concurrency` and `inflight`.
+
+The default changes what Zeta, Redis, TiKV and FoundationDB were measured
+with (64 connections rather than 8 shared), so their closed-loop numbers
+need a rerun before they are compared with older ones.

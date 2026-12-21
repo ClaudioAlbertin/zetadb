@@ -8,7 +8,11 @@ E-0091, E-0095, E-0106). Raw results are in
 `bench-results/*.jsonl`. To reproduce, run `scripts/bench/run.sh` (it
 needs Docker). The commands quoted in older sections use the script it
 replaced: `scripts/bench-stage2.sh D R C T1,T2` is now
-`DURATION=D RECORDS=R CONCURRENCY=C scripts/bench/run.sh T1 T2`.
+`DURATION=D RECORDS=R CONNECTIONS=C scripts/bench/run.sh T1 T2`. Runs before
+E-0190 had clients and requests in flight per client (`CONCURRENCY`,
+`INFLIGHT`); with one in flight, which nearly all used, clients equal
+connections, except that Zeta, Redis, TiKV and FoundationDB shared 8
+connections among the clients.
 
 ## Setup
 

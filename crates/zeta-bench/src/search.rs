@@ -3,7 +3,7 @@
 //! load at which SPEC R-LAT-1 requires the latency targets to hold.
 //!
 //! The search starts from the closed loop's throughput, the most the
-//! target serves at `--concurrency`. A rate that passes is doubled until
+//! target serves over `--connections`. A rate that passes is doubled until
 //! one fails; then the gap between the highest pass and the lowest
 //! failure is halved until it is within 10% of the failure.
 
