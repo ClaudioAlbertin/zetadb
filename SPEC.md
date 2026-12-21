@@ -376,6 +376,13 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   cursor carries the snapshot timestamp, and a snapshot stays readable for at
   least `snapshot_retention` (default 30 s *(tbd)*). A cursor older than that
   fails with `SnapshotExpired`. It never returns a mix of states.
+  - [PROPOSED] **Held snapshots** (E-0152). Each page holds the scan's
+    snapshot on the node that serves it for 60 s more, so a scan runs as
+    long as its pages come less than a minute apart, up to an hour in all.
+    The client sends every page after the first to one node, picked from
+    the snapshot's timestamp. A node holds at most 4096 snapshots; a scan
+    it cannot hold, or whose node is lost, has only the 30 s window. A
+    snapshot nobody holds costs no history beyond the window.
 - **R-CONS-3** **Read modes.** Every read (`get`, `get_by`, `scan`) takes a
   read mode. Consistent reads are the default. The other modes trade freshness
   for latency and spread the read load over every replica.

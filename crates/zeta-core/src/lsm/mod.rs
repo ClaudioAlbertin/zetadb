@@ -209,7 +209,19 @@ pub struct Lsm {
     /// it, so reads are exact at any timestamp from it on. It only grows,
     /// and the manifest records it with the runs it shaped.
     horizon: AtomicU64,
+    /// Snapshots that running scans hold (R-CONS-2, E-0152): each
+    /// snapshot timestamp, and until when (a timestamp) it is held. The
+    /// horizon never passes one that is held.
+    pins: Mutex<BTreeMap<u64, u64>>,
+    /// The oldest pinned snapshot, and the earliest end of a pin;
+    /// `u64::MAX` if none. Read without the lock on every write.
+    pin_floor: AtomicU64,
+    pin_expiry: AtomicU64,
 }
+
+/// Snapshots held at once at most: a pin beyond it is refused, and that
+/// scan keeps only the plain history window.
+pub const MAX_PINS: usize = 4096;
 
 struct BlobFile {
     file: crate::vfs::VfsFile,
@@ -392,6 +404,9 @@ impl Lsm {
             cache,
             blob_files: Mutex::new(blob_files),
             horizon: AtomicU64::new(m.horizon),
+            pins: Mutex::new(BTreeMap::new()),
+            pin_floor: AtomicU64::new(u64::MAX),
+            pin_expiry: AtomicU64::new(u64::MAX),
         };
         if live == 0 {
             // A new engine writes its (empty) manifest at once, so its
@@ -450,6 +465,50 @@ impl Lsm {
     /// at `h` or later does not need. It never moves back.
     pub fn set_horizon(&self, h: u64) {
         self.horizon.fetch_max(h, Ordering::AcqRel);
+    }
+
+    /// [`Lsm::set_horizon`], but never past a snapshot pinned beyond
+    /// `now`; pins that ended by `now` are dropped first.
+    pub fn advance_horizon(&self, h: u64, now: u64) {
+        if now >= self.pin_expiry.load(Ordering::Acquire) {
+            // Invariant: no code panics while holding this lock.
+            let mut pins = self.pins.lock().expect("pins lock poisoned");
+            pins.retain(|_, until| *until > now);
+            self.refresh_pins(&pins);
+        }
+        self.set_horizon(h.min(self.pin_floor.load(Ordering::Acquire)));
+    }
+
+    /// Hold the history of snapshot `ts` until `until`, or longer if it
+    /// is held already. False if it cannot be: too close to the horizon
+    /// already, or too many pins. The margin keeps a pin taken while the
+    /// horizon moves from being passed before it counts: the horizon moves
+    /// with commit timestamps, far less than `margin` in that time.
+    pub fn pin(&self, ts: u64, until: u64, margin: u64) -> bool {
+        // Invariant: no code panics while holding this lock.
+        let mut pins = self.pins.lock().expect("pins lock poisoned");
+        // A held snapshot renews: the horizon has stayed at or below it.
+        if !pins.contains_key(&ts)
+            && (ts < self.horizon().saturating_add(margin) || pins.len() >= MAX_PINS)
+        {
+            return false;
+        }
+        let held = pins.entry(ts).or_insert(0);
+        *held = (*held).max(until);
+        self.refresh_pins(&pins);
+        true
+    }
+
+    /// How many snapshots are pinned.
+    pub fn pins(&self) -> usize {
+        self.pins.lock().expect("pins lock poisoned").len()
+    }
+
+    fn refresh_pins(&self, pins: &BTreeMap<u64, u64>) {
+        let floor = pins.keys().next().copied().unwrap_or(u64::MAX);
+        let expiry = pins.values().min().copied().unwrap_or(u64::MAX);
+        self.pin_floor.store(floor, Ordering::Release);
+        self.pin_expiry.store(expiry, Ordering::Release);
     }
 
     /// [`Lsm::write_at`] at timestamp 0, for callers that keep no history

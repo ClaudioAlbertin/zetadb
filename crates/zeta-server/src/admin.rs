@@ -339,6 +339,13 @@ fn metrics(ctx: &Ctx) -> String {
         let debt = engine.debt();
         let _ = writeln!(
             out,
+            "# HELP zeta_storage_held_snapshots Snapshots running scans hold, whose \
+             history the engine keeps (E-0152).\n\
+             # TYPE zeta_storage_held_snapshots gauge\nzeta_storage_held_snapshots {}",
+            engine.pins()
+        );
+        let _ = writeln!(
+            out,
             "# HELP zeta_storage_memtable_bytes Bytes in the active memtable.\n\
              # TYPE zeta_storage_memtable_bytes gauge\nzeta_storage_memtable_bytes {}\n\
              # HELP zeta_storage_frozen_memtables Frozen memtables waiting for a flush.\n\

@@ -783,8 +783,20 @@ impl Client {
         spread: bool,
         deadline: Instant,
     ) -> Result<(pb::response::Result, u64), Error> {
+        // A scan's pages after the first all go to one node, picked by
+        // their snapshot's timestamp: that node holds the snapshot's
+        // history while the scan runs (E-0152).
+        let at = match &op {
+            pb::request::Op::Scan(s) if !s.cursor.is_empty() => {
+                zeta_core::Db::scan_cursor_ts(&s.cursor).ok()
+            }
+            _ => None,
+        };
         let to = spread.then(|| {
-            let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
+            let i = match at {
+                Some(ts) => (ts.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize,
+                None => self.shared.next_seed.fetch_add(1, Ordering::Relaxed),
+            };
             self.shared.seeds[i % self.shared.seeds.len()].clone()
         });
         self.send_to(op, range, None, read, to, deadline, &mut false)

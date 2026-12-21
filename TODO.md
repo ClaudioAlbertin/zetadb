@@ -367,36 +367,10 @@ How to use it:
 
 ## Later
 
-- T-062 · 2026-12-18 · Review how long history is kept. The horizon is
-  30 s behind each commit (E-0124), a stand-in for what actually needs
-  history: scan cursors (R-CONS-2), and bounded-staleness and
-  cross-range reads at the resolved timestamp (a change feed round that
-  outlives it carries on, E-0138). Thirty seconds is
-  too short for a scan's total time: a large export or a slow consumer
-  fails with `SnapshotExpired` partway through. The window is fixed only
-  because cursors hold no server state. The owner agrees this needs
-  fixing and has put it off for later review. The proposal so far
-  [analysis]:
-  - the first page of a scan leases its snapshot at the range leader, and
-    each page renews the lease. History is dropped only below the oldest
-    live lease, plus a small window for one-off reads at a timestamp, so
-    a scan expires only after sitting idle between pages for longer than
-    the lease timeout, and unused history costs nothing;
-  - the range's horizon travels in the log, so every replica drops the
-    same history. Leases are memory-only on the leader; a new leader
-    waits one lease timeout before moving the horizon on, so running
-    scans re-register with it on their next page;
-  - a hard cap on lease age (about an hour) bounds the history one stuck
-    client can pin, with no new setting;
-  - the cost is history proportional to the write rate times the longest
-    running scan. The replicated horizon is replication logic, so it
-    needs the owner's approval.
-  Other systems for comparison [unverified]: FoundationDB limits a
-  transaction to 5 s; TiKV keeps 10 minutes and lets active
-  transactions hold its GC safe point; CockroachDB keeps hours and lets
-  long jobs protect a timestamp. The engine stays neutral: only
-  `Db::written` sets the horizon.
-
+- T-062 · 2026-12-18 · Review how long history is kept: done (E-0152),
+  scans hold their snapshots on the node serving their pages. Left: a
+  scan whose node is lost partway gets only the 30 s window elsewhere;
+  `AsOf` reads and change feed rounds still have only the window.
 - T-009 · 2026-12-17 · Relaxed durability (R-STOR-3, Q-26, E-0070): a
   majority in memory or the leader alone, the bound on disk lag, how it is
   chosen. Benchmark it like for like against the others' relaxed modes:

@@ -98,9 +98,16 @@ const COMMIT_TS: &str = "commit_ts";
 /// history below it (R-STOR-4). Sorts after `COMMIT_TS`, so an install
 /// meets the snapshot's commit timestamp before it writes this.
 const HISTORY_FLOOR: &str = "history_floor";
-/// How long versions are kept for reads at a timestamp: the snapshot
-/// retention of R-CONS-2 and R-STOR-4.
+/// How long versions are kept for reads at a timestamp that nothing pins
+/// (R-STOR-4): one-off reads at a timestamp, and the first pages of scans.
 const HISTORY_MS: u64 = 30_000;
+/// How long a scan's snapshot stays pinned after its last page, and at
+/// most in all (R-CONS-2, E-0152).
+pub const PIN_IDLE_MS: u64 = 60_000;
+pub const PIN_MAX_MS: u64 = 3_600_000;
+/// A snapshot is pinned only while it is at least this far above the
+/// horizon (see [`crate::lsm::Lsm::pin`]).
+const PIN_MARGIN_MS: u64 = 5_000;
 
 impl Db {
     /// How far behind the storage engine is, for write pacing (R-LAT-4).
@@ -799,7 +806,7 @@ impl Db {
     fn written(&self, i: u64, ts: u64) {
         // Keep the history reads at a timestamp need (R-STOR-4).
         self.store
-            .set_horizon(ts.saturating_sub(crate::hlc::from_millis(HISTORY_MS)));
+            .advance_horizon(ts.saturating_sub(crate::hlc::from_millis(HISTORY_MS)), ts);
         if !self.shared
             && self.store.active_bytes() >= self.store.memtable_bytes()
             && i <= self.freeze_limit()
@@ -1438,6 +1445,22 @@ impl Db {
     }
 
     /// The snapshot timestamp a scan cursor reads at (R-CONS-2).
+    /// Keep the history of snapshot `ts` for a scan that reads at it, for
+    /// [`PIN_IDLE_MS`] from `now` (a timestamp), and never more than
+    /// [`PIN_MAX_MS`] past `ts` (R-CONS-2, E-0152). Every range sharing
+    /// this engine keeps it. False if it cannot: the snapshot is too old
+    /// already, or too many are pinned; the scan then has only the plain
+    /// history window.
+    pub fn hold_snapshot(&self, ts: u64, now: u64) -> bool {
+        let until = now
+            .saturating_add(crate::hlc::from_millis(PIN_IDLE_MS))
+            .min(ts.saturating_add(crate::hlc::from_millis(PIN_MAX_MS)));
+        until > now
+            && self
+                .store
+                .pin(ts, until, crate::hlc::from_millis(PIN_MARGIN_MS))
+    }
+
     pub fn scan_cursor_ts(cursor: &[u8]) -> Result<u64> {
         Ok(split_cursor(cursor)?.0)
     }

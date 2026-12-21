@@ -195,8 +195,10 @@ loop {
 ```
 
 All pages of one scan read the same snapshot, so a scan is consistent
-even across pages, as long as it goes on within about 30 seconds: older
-history is not kept, and a later page fails with `SnapshotExpired`.
+even across pages. The node serving the pages keeps the snapshot while
+they come less than a minute apart, for up to an hour; a scan left idle
+longer, or one whose node is lost partway, fails with `SnapshotExpired`
+and starts again.
 `reverse: true` scans backwards.
 
 ## Transactions
@@ -328,7 +330,7 @@ same from a shell; see [operations](operations.md).
 | `AlreadyExists` | A keyspace or index of that name exists with another definition. | Fix the schema. |
 | `Overloaded` | The node is shedding load; the request did not run. | Back off and retry. |
 | `DeadlineExceeded`, `Unavailable` | No answer in time. For a write, it may or may not have been applied. | Read to find out, or retry with a condition that makes the retry safe. |
-| `SnapshotExpired` | A scan continued, or an `AsOf` read, older than the history kept (about 30 s). | Start the scan again. |
+| `SnapshotExpired` | A scan continued after sitting idle over a minute (or after an hour, or on another node), or an `AsOf` read older than about 30 s. | Start the scan again. |
 | `CursorExpired` | A change feed cursor older than the deletions kept. | Subscribe again from the beginning. |
 | `Storage`, `Corruption` | A server-side fault. | Report it; the cluster should fail over. |
 

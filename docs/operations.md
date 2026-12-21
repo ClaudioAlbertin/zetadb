@@ -156,6 +156,9 @@ Main metrics:
   `zeta_storage_debt_pressure` rises, writes are being slowed so that
   compaction keeps up. A high value under steady load means the disk is
   too slow for the write rate.
+- `zeta_storage_held_snapshots`: snapshots that running scans hold,
+  whose history the node keeps until each scan finishes or goes idle
+  for a minute.
 - `zeta_paced_writes_total` and `zeta_paced_seconds_total`: writes
   delayed by that slowing, and for how long.
 - `zeta_storage_background_seconds_total` against

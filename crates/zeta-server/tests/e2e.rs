@@ -2734,3 +2734,49 @@ async fn start_again_result(cfg: impl Fn() -> Config) -> Result<Server, zeta_cor
     }
     panic!("the killed node's port stayed in use");
 }
+
+/// A scan's snapshot is held on the node serving its pages, so its history
+/// outlives the plain window while pages keep coming (E-0152).
+// spec: R-CONS-2
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paged_scan_holds_its_snapshot() {
+    let server = Server::start(Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 10).await;
+    let admin = server.admin_addr.unwrap();
+    let held = || async {
+        let (_, m) = admin_get(admin, "/metrics").await;
+        m.lines()
+            .find_map(|l| l.strip_prefix("zeta_storage_held_snapshots "))
+            .map(|v| v.parse::<u64>().unwrap())
+            .unwrap()
+    };
+    assert_eq!(held().await, 0);
+    let mut req = zeta_core::ScanRequest {
+        keyspace: "k".into(),
+        index: None,
+        start: std::ops::Bound::Unbounded,
+        end: std::ops::Bound::Unbounded,
+        reverse: false,
+        limit: 3,
+        cursor: None,
+    };
+    let page = c.scan(&req).await.unwrap();
+    assert_eq!(held().await, 1);
+    req.cursor = page.cursor;
+    let mut n = page.items.len();
+    while req.cursor.is_some() {
+        let p = c.scan(&req).await.unwrap();
+        n += p.items.len();
+        req.cursor = p.cursor;
+    }
+    assert_eq!(n, 10);
+    // One snapshot, renewed by every page.
+    assert_eq!(held().await, 1);
+}

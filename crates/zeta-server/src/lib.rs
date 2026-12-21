@@ -3130,11 +3130,20 @@ async fn run(
                 },
             };
             let at_cursor = req.cursor.as_deref().map(Db::scan_cursor_ts).transpose()?;
+            // Each page holds the scan's snapshot on this node for a while
+            // longer (E-0152); the client sends the pages after the first
+            // to one node.
+            if let Some(ts) = at_cursor {
+                db.hold_snapshot(ts, ctx.hlc.now());
+            }
             let page = match fresh(ctx, db, range, mode, at_cursor)? {
                 Fresh::At(at) => at.scan(&req)?,
                 Fresh::Strong => strong_read(ctx, range, deadline, || db.scan(&req)).await?,
                 Fresh::Elsewhere => return redirect(ctx, range, original, flags, deadline).await,
             };
+            if page.cursor.is_some() && at_cursor.is_none() {
+                db.hold_snapshot(page.ts, ctx.hlc.now());
+            }
             let items = page
                 .items
                 .into_iter()

@@ -778,7 +778,9 @@ fsynced before it is installed.
   newest at or below it (a tombstone there goes at the bottom level);
   flushes do the same, so reads are exact at any timestamp from the
   horizon on and `read_at` refuses older ones. `Db` raises the horizon to
-  30 s behind each commit it applies; it only grows, and the manifest
+  30 s behind each commit it applies, but never past a snapshot a scan
+  holds (`Lsm::pin`, E-0152: each page holds its snapshot for 60 s more,
+  an hour at most, at most 4096 at once); it only grows, and the manifest
   (format 4) records it. Range snapshots (format 2) carry each key's
   commit timestamp, and an install writes keys at them; a key it deletes
   takes the timestamp of the version it hides (E-0125). A batch with no

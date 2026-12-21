@@ -224,3 +224,82 @@ fn a_paged_scan_reads_one_snapshot() {
         );
     }
 }
+
+/// A scan's snapshot held by its pages keeps its history past the plain
+/// window, for as long as pages keep coming; it lapses once the scan
+/// sits idle too long, and after an hour in any case. A snapshot nobody
+/// holds expires as before.
+// spec: R-CONS-2, R-STOR-4 (E-0152)
+#[test]
+fn a_held_snapshot_outlives_the_history_window() {
+    let mut rng = SimRng::new(7);
+    let db = open(&SimVfs::new());
+    let mut model = Model::new();
+    setup(&db, &mut model);
+    let mut ms = 1_000_000u64;
+    let mut at = db.applied_index();
+    let mut write = |db: &Db, model: &mut Model, rng: &mut SimRng, ms: u64| {
+        at += 1;
+        db.stamp_next(hlc::from_millis(ms));
+        let ops: Vec<WriteOp> = (0..rng.range(1, 4)).map(|_| write_op(rng)).collect();
+        for (g, op) in db.write_batch_at(&ops, Some(at)).unwrap().iter().zip(&ops) {
+            assert!(same(g, &model.apply(op)));
+        }
+        db.checkpoint().unwrap();
+        while db.background_work().unwrap() {}
+    };
+    for _ in 0..20 {
+        ms += 10;
+        write(&db, &mut model, &mut rng, ms);
+    }
+    let held = db.commit_ts();
+    let unheld = held - 1;
+    let state = model.clone();
+    let now = |ms: u64| hlc::from_millis(ms);
+    assert!(db.hold_snapshot(held, now(ms)));
+    // Pages every 20 s for ten minutes keep it.
+    for _ in 0..30 {
+        for _ in 0..20 {
+            ms += 1_000;
+            write(&db, &mut model, &mut rng, ms);
+        }
+        assert!(db.hold_snapshot(held, now(ms)), "renewed");
+        let view = db.at(held).expect("held snapshot readable");
+        for ks in state.keyspace_names() {
+            let req = ScanRequest {
+                keyspace: ks.clone(),
+                index: None,
+                start: std::ops::Bound::Unbounded,
+                end: std::ops::Bound::Unbounded,
+                reverse: false,
+                limit: 1_000,
+                cursor: None,
+            };
+            let got = view.scan(&req).unwrap();
+            let want = state.scan_all(&req).unwrap();
+            assert!(got.cursor.is_none(), "{ks}: one page");
+            assert_eq!(got.items, want, "{ks}");
+        }
+    }
+    assert!(
+        matches!(db.at(unheld), Err(Error::SnapshotExpired)),
+        "a snapshot nobody holds expires"
+    );
+    // Idle for longer than a hold lasts: it lapses.
+    for _ in 0..100 {
+        ms += 1_000;
+        write(&db, &mut model, &mut rng, ms);
+    }
+    assert!(matches!(db.at(held), Err(Error::SnapshotExpired)));
+    assert!(!db.hold_snapshot(held, now(ms)), "too old to hold again");
+
+    // Held at most an hour, however often renewed.
+    let held = db.commit_ts();
+    assert!(db.hold_snapshot(held, now(ms)));
+    for _ in 0..(3_600 / 30 + 5) {
+        ms += 30_000;
+        write(&db, &mut model, &mut rng, ms);
+        db.hold_snapshot(held, now(ms));
+    }
+    assert!(matches!(db.at(held), Err(Error::SnapshotExpired)));
+}

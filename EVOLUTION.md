@@ -4871,3 +4871,28 @@ admitted and restarted with empty data that it is removed, and its
 fresh data would be marked and refused. The leader's table shows an
 admission once the request has returned, since the reply waits for the
 leader to apply it.
+
+## E-0152 · 2026-12-21 · Decision · Scans hold their snapshots on the node serving them
+
+History was kept for a fixed 30 s, so a scan that ran longer, such as a
+large export or a slow consumer, failed with `SnapshotExpired` partway
+(T-062). The owner chose holds over a longer fixed window: history then
+costs only what running scans need. Each page of a scan holds its
+snapshot in the serving node's storage engine for 60 s more, and at most
+an hour after the snapshot's timestamp; the horizon never passes a held
+snapshot. The client sends every page after the first to one node,
+picked by a hash of the snapshot's timestamp, so one node's holds cover
+the whole scan.
+
+The earlier proposal leased snapshots at the range's leader and carried
+the horizon in the Raft log, so every replica kept the same history.
+Holding on the serving node needs neither: history only decides which
+old versions a node's compactions drop, which already differs between
+replicas, and the cost is that a scan whose node is lost partway falls
+back to the 30 s window. No log change, so no replication logic.
+
+A hold is refused within 5 s of the horizon: the horizon moves while a
+hold is taken, by far less than that, so a hold that is granted is never
+already passed. Holds live in memory, bounded at 4096 per node; a
+restart drops them. Expiry is checked lazily, by commit timestamp, on
+the write path only when the earliest hold has ended.
