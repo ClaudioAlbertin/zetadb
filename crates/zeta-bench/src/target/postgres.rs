@@ -238,7 +238,7 @@ impl Target for Postgres {
                         // Insufficient funds: a valid outcome that changes nothing.
                         Ok(())
                     } else {
-                        Err(format!("transfer {id}: {e}"))
+                        Err(format!("transfer {id}: {}", explain(&e)))
                     }
                 }
             };
@@ -264,7 +264,7 @@ impl Target for Postgres {
             Op::Scan(t) => c.query(&s.scan, &[&(t as i64)]).await.map(|_| ()),
             Op::Transfer { .. } | Op::Order { .. } => unreachable!("handled above"),
         }
-        .map_err(|e| e.to_string())
+        .map_err(|e| explain(&e))
     }
 
     async fn open_accounts(&self, records: u64) {
@@ -351,6 +351,15 @@ impl Target for Postgres {
     }
 }
 
+/// An error with the server's code and message: tokio-postgres's own
+/// text for a server error is only "db error".
+fn explain(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(d) => format!("{} {}", d.code().code(), d.message()),
+        None => e.to_string(),
+    }
+}
+
 /// A W7 transfer, as an interactive transaction: 4 round trips.
 async fn transfer(
     conn: &Conn,
@@ -399,7 +408,7 @@ impl Postgres {
                             | Some(&SqlState::T_R_DEADLOCK_DETECTED)
                     );
                     if !again || attempt == MAX_ATTEMPTS {
-                        return Err(format!("order {id}: {e}"));
+                        return Err(format!("order {id}: {}", explain(&e)));
                     }
                     self.retries.fetch_add(1, Ordering::Relaxed);
                 }
