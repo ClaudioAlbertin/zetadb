@@ -1,0 +1,18 @@
+[package]
+name = "logwrite"
+description = "Benchmark-only prototypes of the Raft log's durable write path."
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Kept out of the main workspace: an experiment, not part of Zeta.
+[workspace]
+
+[dependencies]
+crc32c = "0.6"
+hdrhistogram = "7"
+libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
+
+[profile.release]
+debug = 1

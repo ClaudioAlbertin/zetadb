@@ -1,5 +1,6 @@
 /target
 /bench/engines/target
+/bench/logwrite/target
 *.redb
 /bench-results/tmp
 .DS_Store

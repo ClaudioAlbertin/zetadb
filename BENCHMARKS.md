@@ -78,6 +78,52 @@ newest W3, W4 and W5 cells are in the table above. The Zeta-only run
 after the change feed index is in "Zeta with the change feed index"
 below.
 
+## Raft log write path (2026-12-21)
+
+A prototype of the log's write path (`bench/logwrite`, run by
+`scripts/bench-logwrite.sh`) on this host's Linux VM, outside Zeta:
+1.2 KB records arriving at random (Poisson) at a set rate, each acknowledged
+once durable, written:
+- buffered and then `fdatasync`ed, as today;
+- or with `O_DIRECT` and `RWF_DSYNC` into a pre-zeroed ring, each batch
+  starting on a fresh page.
+
+The file systems were btrfs (the VM's own disk), ext4 on a loop device, and
+a raw loop device with no file system. Bytes written were counted on the
+device under the file system. A run counted only if the host and the VM
+were quiet before and after it.
+
+Bytes written to the device per record, no background writes, median of
+2-3 runs:
+
+| Setup | 2 k records/s | 10 k records/s |
+|---|---|---|
+| buffered, btrfs | 27.7 KB | 12.3 KB |
+| buffered, ext4 | 6.8 KB | 5.3 KB |
+| direct, ext4 | 2.8 KB | 1.9 KB |
+| direct, raw device | 2.8 KB | 1.9 KB |
+
+The btrfs figures include its metadata, which the VM's disk counters cannot
+separate. The median was about 1 ms in every setup: that is the cost of one
+flush to the VM's virtual disk.
+
+p99.9 latency at 10 k records/s with 40 MB/s of other writes on the same
+disk was:
+- 6.8-7.8 ms for the raw device;
+- 14-17 ms for direct writes on ext4;
+- 26-135 ms for buffered writes on ext4;
+- 8-121 ms for buffered writes on btrfs.
+
+Too few quiet runs survived to rank these. Of the 45 runs in the rerun, 18
+overlapped other work and were discarded.
+
+Keeping four direct writes in flight made latency worse here (p50 2.7 ms),
+since the virtual disk runs one flush at a time. Raw results:
+`bench-results/logwrite-*.jsonl` ("vmquiet" checked only the VM; its
+latencies may include other work on the host). The proposal is in
+[proposals/ssd-storage-directions.md](proposals/ssd-storage-directions.md)
+(B1-B3).
+
 ## Zeta with the change feed index (2026-12-19)
 
 The one run the owner approved after the change feed index (E-0133),
