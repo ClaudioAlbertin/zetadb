@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as MapEntry;
 use std::ops::Bound;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::{Bytes, BytesMut};
 
@@ -213,15 +213,39 @@ struct Inner {
     map: BTreeMap<Key, Versions>,
 }
 
-#[derive(Default)]
 pub struct Memtable {
     inner: RwLock<Inner>,
     bytes: AtomicUsize,
+    /// A filter over the hashes ([`super::run::hash`]) of the keys
+    /// written: two bits in one word per key. Most lookups are of keys a
+    /// memtable does not hold, and the filter answers them without the lock
+    /// or the tree (E-0158).
+    filter: Box<[AtomicU64]>,
 }
 
 impl Memtable {
+    #[cfg(test)]
     pub fn new() -> Memtable {
-        Memtable::default()
+        Memtable::sized(1 << 20)
+    }
+
+    /// A memtable that will hold about `bytes`: its filter gets a bit per
+    /// 16 bytes, and an entry counts at least [`OVERHEAD`] bytes, so 9 or
+    /// more bits per key (about 4% false positives).
+    pub fn sized(bytes: usize) -> Memtable {
+        Memtable {
+            inner: RwLock::default(),
+            bytes: AtomicUsize::new(0),
+            filter: (0..(bytes / 16 / 64).max(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        }
+    }
+
+    /// The filter word and bits for a key's hash.
+    fn filter_bits(&self, h: u64) -> (usize, u64) {
+        let w = (h % self.filter.len() as u64) as usize;
+        (w, (1u64 << (h >> 58)) | (1u64 << ((h >> 52) & 63)))
     }
 
     /// Estimated memory in use.
@@ -261,6 +285,11 @@ impl Memtable {
                 }
                 None => ts,
             };
+            let (w, bits) = self.filter_bits(super::run::hash(&k));
+            // Before the commit's sequence number is published (with
+            // release ordering), so a reader that sees the commit sees
+            // the bits.
+            self.filter[w].fetch_or(bits, Ordering::Relaxed);
             match inner.map.entry(Key::new(k)) {
                 MapEntry::Occupied(e) => e.into_mut().push((seq, t, v)),
                 MapEntry::Vacant(e) => {
@@ -278,10 +307,15 @@ impl Memtable {
     pub fn get_with<R>(
         &self,
         key: &[u8],
+        h: u64,
         seq: u64,
         ts: u64,
         f: &mut impl FnMut(u64, Option<&[u8]>) -> R,
     ) -> Option<R> {
+        let (w, bits) = self.filter_bits(h);
+        if self.filter[w].load(Ordering::Relaxed) & bits != bits {
+            return None;
+        }
         let inner = self.read();
         let probe = Probe::new(key);
         let (_, t, v) = inner
@@ -429,7 +463,8 @@ mod tests {
             assert_eq!(got, want, "seed {seed}: iteration order");
             for k in keys(seed + 1000, 300).iter().chain(&ks) {
                 let present = want.binary_search(k).is_ok();
-                let found = m.get_with(k, 1, u64::MAX, &mut |_, v| v.map(<[u8]>::to_vec));
+                let h = super::super::run::hash(k);
+                let found = m.get_with(k, h, 1, u64::MAX, &mut |_, v| v.map(<[u8]>::to_vec));
                 assert_eq!(found, present.then(|| Some(k.clone())), "seed {seed}: get");
             }
             // Ranges between pairs of keys, both ways.

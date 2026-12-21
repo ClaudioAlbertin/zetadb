@@ -5060,3 +5060,24 @@ per second (+9%), p50 2.4 → 2.1 ms, but p99 5.3 → 7.0-7.5 ms: with the
 locks gone, requests queue elsewhere. Not yet measured in the 2-CPU
 containers of the comparison with Postgres.
 
+## E-0158 · 2026-12-21 · Decision · Memtables filter point reads by key hash
+
+**Context.** A point read looks in the active memtable and each frozen
+one before the runs, taking each one's read lock and searching its
+tree. In a workload that reads settled data, nearly all such probes
+miss. The index scan of W4 makes about 100 point reads per request, so
+up to five memtable probes each.
+
+**Change.** Each memtable has a filter over the hashes of the keys
+written to it: one 64-bit word per key chosen by the hash, two bits set
+in that word, a bit per 16 bytes of the memtable's budget (4 Mi bits,
+512 KiB, for 64 MiB). Writers set bits before the commit's sequence
+number is published with release ordering, so a reader that sees a
+commit sees its bits. The key's hash is the one the runs' filters use,
+computed once per lookup.
+
+**Result.** Native single node, 3 interleaved runs of 10 s: W4 28.4-29.0
+k → 30.3-31.3 k requests per second (+7%); W1 (point reads by primary
+key) unchanged at 222-225 k, as the load generator on the same machine
+limits it.
+

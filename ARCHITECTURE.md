@@ -730,7 +730,10 @@ stage 1–2 engine, was removed: it could not become durable without
 blocking apply (E-0037).
 
 The write side: a write enters the active memtable. When a memtable is
-frozen, it waits to be flushed.
+frozen, it waits to be flushed. Each memtable keeps a small filter of
+its keys' hashes (two bits in one word per key, a bit per 16 bytes of
+memtable), so a point read of a key it lacks skips its lock and tree
+(E-0158).
 
 ```mermaid
 flowchart LR

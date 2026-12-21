@@ -384,12 +384,13 @@ impl Lsm {
             }
         }
         vfs.sync_dir().map_err(se)?;
+        let mem = Arc::new(Memtable::sized(opts.memtable_bytes));
         let lsm = Lsm {
             vfs,
             prefix: prefix.to_string(),
             opts,
             current: RwLock::new(Arc::new(Version {
-                mem: Arc::new(Memtable::new()),
+                mem,
                 frozen: Vec::new(),
                 l0,
                 levels,
@@ -593,7 +594,7 @@ impl Lsm {
             let mut frozen = vec![(v.mem.clone(), tag)];
             frozen.extend(v.frozen.iter().cloned());
             Version {
-                mem: Arc::new(Memtable::new()),
+                mem: Arc::new(Memtable::sized(self.opts.memtable_bytes)),
                 frozen,
                 l0: v.l0.clone(),
                 levels: v.levels.clone(),
@@ -1203,7 +1204,7 @@ impl Lsm {
         let mut view = WriteView {
             base: ReadView {
                 version: Arc::new(Version {
-                    mem: Arc::new(Memtable::new()),
+                    mem: Arc::new(Memtable::sized(self.opts.memtable_bytes)),
                     frozen: Vec::new(),
                     l0: Vec::new(),
                     levels: Vec::new(),
@@ -1319,7 +1320,7 @@ impl Lsm {
         let old: Vec<Arc<Run>> = self.version().runs().cloned().collect();
         // On failure, the sink's drop removes the new runs.
         self.commit(|_| Version {
-            mem: Arc::new(Memtable::new()),
+            mem: Arc::new(Memtable::sized(self.opts.memtable_bytes)),
             frozen: Vec::new(),
             l0: Vec::new(),
             levels: if new.is_empty() {
@@ -2046,15 +2047,15 @@ impl ReadView {
         let v = &self.version;
         // A key's versions are newer in each source than in the next, so
         // the first source with one at or below `ts` has the newest.
-        if let Some(r) = v.mem.get_with(key, self.seq, self.ts, &mut f) {
+        let h = run::hash(key);
+        if let Some(r) = v.mem.get_with(key, h, self.seq, self.ts, &mut f) {
             return Ok(r);
         }
         for (m, _) in &v.frozen {
-            if let Some(r) = m.get_with(key, self.seq, self.ts, &mut f) {
+            if let Some(r) = m.get_with(key, h, self.seq, self.ts, &mut f) {
                 return Ok(r);
             }
         }
-        let h = run::hash(key);
         for r in &v.l0 {
             if let Some(r) = r.get_with(key, h, self.ts, &mut f)? {
                 return Ok(r);
