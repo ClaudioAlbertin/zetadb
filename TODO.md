@@ -283,6 +283,23 @@ How to use it:
   every other part's removed, the queue empty), a key with many versions
   spanning a part boundary, and blob garbage accounting with values
   rewritten at the bottom.
+- T-076 · 2026-12-21 · Index scan (W4) CPU left after E-0157 and E-0158,
+  from a native profile: about 57% in the storage lookups (in a run's
+  lookup, the binary search of the block index, whose first keys are
+  separate allocations, and the in-block search), 20% in encoding the
+  response (prost recomputes nested `encoded_len`), 10% in socket writes,
+  and the allocator throughout (about 23%, much of it frees on another
+  thread). Candidates: batched primary-key fetches sorted by key (A10 in
+  the proposal), a flat block index, and encoding records straight from
+  their stored bytes.
+- T-077 · 2026-12-21 · Race, seen once in the quick tier under load:
+  `nodes_are_removed_evacuated_and_admitted` failed with "node 4 started
+  on data marked removed". The removal probe (`zeta-server` lib.rs,
+  the loop that asks peers whether this node was removed) sets
+  `ctx.removed`, which `/readyz` reports, before it writes the `REMOVED`
+  file, so the test can kill the node between the two. Writing the file
+  first, as the other path does, would close it. Membership code, so
+  left for the owner.
 - T-072 · 2026-12-21 · Measure the log write path (B1-B3 in that
   proposal) on an NVMe drive with power-loss protection. This host's VM
   flushes in about 1 ms whatever the method, so it can compare only the

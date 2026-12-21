@@ -106,7 +106,7 @@ struct Key {
     bytes: Bytes,
 }
 
-fn head(b: &[u8]) -> u128 {
+pub(super) fn head(b: &[u8]) -> u128 {
     let mut a = [0u8; 16];
     let n = b.len().min(16);
     a[..n].copy_from_slice(&b[..n]);

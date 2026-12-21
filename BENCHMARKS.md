@@ -177,6 +177,27 @@ Zeta leads Postgres by 1.3-2.7× in throughput on every workload but W4,
 where the two are level (8.1-8.3 k against 8.0 k), with a p99 a fifth of
 Postgres's.
 
+With E-0156-E-0158 (cache shards and memtable filters, commit 512ebd8),
+3 more rounds, Zeta against Postgres (raw rows:
+`bench-results/stage2-20261221-0849*`, `-0855*`, `-0900*`):
+
+| | Zeta | Postgres | Zeta ÷ Postgres |
+|---|---|---|---|
+| W1 read | **196.1 k** (1.0 ms) | 73.5 k (1.9 ms) | 2.7× |
+| W2 insert | **33.3 k** (6.5 ms) | 26.0 k (27.7 ms) | 1.3× |
+| W3 update | **29.8 k** (6.5 ms) | 11.7 k (38.2 ms) | 2.5× |
+| W4 index scan | **8.6 k** (15.3 ms) | 8.1 k (81.7 ms) | 1.07× |
+| W5 mixed | **52.3 k** (5.4 ms) | 33.2 k (35.4 ms) | 1.6× |
+| W7 transfer | **23.7 k** (11.3 ms) | 21.0 k (31.9 ms) | 1.13× |
+
+Zeta's W4 and W7 fell round by round (W4 9.2 k, 8.6 k, 7.7 k; W7 26.4 k,
+23.7 k, 22.0 k) while Postgres's held, so the host drifted during the
+runs; the start build's W7 was 27.3 k earlier the same morning. On a
+native server (10 cores, RAM disk) the same changes took W4 from 26.3 k
+to 31 k requests per second. W4 remains the narrowest lead: its CPU goes
+to about 100 primary-key lookups per request, response encoding and the
+allocator (TODO T-076).
+
 ## Raft log write path (2026-12-21)
 
 A prototype of the log's write path (`bench/logwrite`, run by

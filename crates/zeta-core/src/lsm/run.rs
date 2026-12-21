@@ -25,10 +25,13 @@
 //! bloom filter, is checksummed: corruption is detected, never returned
 //! (SPEC R-STOR-1). The index and the bloom filter stay in memory.
 
+use std::cmp::Ordering as Order;
 use std::collections::BTreeMap;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
+
+use super::memtable::head;
 
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
@@ -247,6 +250,8 @@ impl RunWriter {
                 .first()
                 .map(|(k, _, _)| k.clone())
                 .unwrap_or_default(),
+            skip: index_skip(&self.index),
+            heads: index_heads(&self.index),
             index: self.index,
             bloom,
             cache,
@@ -272,6 +277,11 @@ pub struct Run {
     file: VfsFile,
     /// (first key, offset, length) of each block.
     index: Vec<(Vec<u8>, u64, u32)>,
+    /// The index's search keys, side by side: the length of the prefix
+    /// all first keys share, and 16 bytes of each first key after it
+    /// (E-0160).
+    skip: usize,
+    heads: Vec<u128>,
     bloom: Bloom,
     cache: Arc<BlockCache>,
     /// File size in bytes.
@@ -456,6 +466,8 @@ impl Run {
             num,
             file,
             first: index.first().map(|(k, _, _)| k.clone()).unwrap_or_default(),
+            skip: index_skip(&index),
+            heads: index_heads(&index),
             index,
             bloom,
             cache,
@@ -540,17 +552,21 @@ impl Run {
     }
 
     fn block_for(&self, key: &[u8]) -> Option<usize> {
-        self.index
-            .partition_point(|(first, _, _)| first.as_slice() <= key)
-            .checked_sub(1)
+        self.index_partition(key, true).checked_sub(1)
+    }
+
+    /// The number of blocks whose first key is below `key` (or at or
+    /// below it, with `or_equal`). Compares 16-byte heads after the
+    /// shared prefix, which sit side by side in memory, and whole keys
+    /// only when heads are equal.
+    fn index_partition(&self, key: &[u8], or_equal: bool) -> usize {
+        index_partition(&self.index, self.skip, &self.heads, key, or_equal)
     }
 
     /// The first block that may hold a version of `key`: a key's versions
     /// may start in the block before the first one that starts with it.
     fn first_block_for(&self, key: &[u8]) -> usize {
-        self.index
-            .partition_point(|(first, _, _)| first.as_slice() < key)
-            .saturating_sub(1)
+        self.index_partition(key, false).saturating_sub(1)
     }
 
     /// `f` of the run's newest version of `key` at or below `ts`, and of
@@ -795,6 +811,9 @@ impl BlockCache {
     fn insert(&self, run: u64, off: u64, block: Arc<Block>) {
         let size = block.bytes();
         if size > self.shard_bytes {
+            // Too small to hold it: as good as full, so point reads stop
+            // reading whole regions they cannot keep.
+            self.full.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         let mut s = self.shard(run, off);
@@ -1232,6 +1251,56 @@ impl BlobWriter {
     }
 }
 
+fn index_partition(
+    index: &[(Vec<u8>, u64, u32)],
+    skip: usize,
+    heads: &[u128],
+    key: &[u8],
+    or_equal: bool,
+) -> usize {
+    let below = |o: Order| o == Order::Less || (or_equal && o == Order::Equal);
+    let Some((first, _, _)) = index.first() else {
+        return 0;
+    };
+    if key.get(..skip) != Some(&first[..skip]) {
+        return index.partition_point(|(f, _, _)| below(f.as_slice().cmp(key)));
+    }
+    let rest = &key[skip..];
+    let h = head(rest);
+    let (mut lo, mut hi) = (0, index.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let o = heads[mid]
+            .cmp(&h)
+            .then_with(|| index[mid].0[skip..].cmp(rest));
+        if below(o) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// The length of the prefix every first key in the index shares.
+fn index_skip(index: &[(Vec<u8>, u64, u32)]) -> usize {
+    let (Some((a, _, _)), Some((b, _, _))) = (index.first(), index.last()) else {
+        return 0;
+    };
+    // The keys are sorted, so the first and last share the least.
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// The 16 bytes after the shared prefix of each first key, big-endian
+/// and padded with zeros. Heads that differ order their keys as the
+/// bytes do: they differ at a byte both keys have, or where one key has
+/// ended (a padding zero) and the other has a non-zero byte after an
+/// equal prefix. Equal heads leave it to the whole keys.
+fn index_heads(index: &[(Vec<u8>, u64, u32)]) -> Vec<u128> {
+    let skip = index_skip(index);
+    index.iter().map(|(k, _, _)| head(&k[skip..])).collect()
+}
+
 /// A bloom filter over key hashes.
 struct Bloom {
     k: u8,
@@ -1281,6 +1350,79 @@ pub fn hash(key: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cached(n: usize) -> Arc<Block> {
+        Arc::new(Block::parse(block(&[(PUT, &[0; 8], &vec![0; n])]), 0).unwrap())
+    }
+
+    // E-0160: the head search finds what a search of whole keys finds.
+    #[test]
+    fn index_heads_search_as_whole_keys() {
+        let mut rng = 7u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for case in 0..200 {
+            let prefix: Vec<u8> = (0..case % 5).map(|_| next() as u8 % 3).collect();
+            let key = |next: &mut dyn FnMut() -> u64| {
+                let mut k = prefix.clone();
+                k.extend((0..next() % 24).map(|_| next() as u8 % 4));
+                k
+            };
+            let mut firsts: Vec<Vec<u8>> = (0..1 + next() % 40).map(|_| key(&mut next)).collect();
+            firsts.sort();
+            firsts.dedup();
+            let index: Vec<_> = firsts.into_iter().map(|k| (k, 0u64, 0u32)).collect();
+            let (skip, heads) = (index_skip(&index), index_heads(&index));
+            for _ in 0..50 {
+                let mut probe = key(&mut next);
+                if next() % 4 == 0 {
+                    probe = (0..next() % 6).map(|_| next() as u8 % 3).collect();
+                }
+                for or_equal in [false, true] {
+                    let want = index.partition_point(|(f, _, _)| {
+                        f.as_slice() < probe.as_slice() || (or_equal && f == &probe)
+                    });
+                    let got = index_partition(&index, skip, &heads, &probe, or_equal);
+                    assert_eq!(got, want, "case {case}: {probe:?} or_equal {or_equal}");
+                }
+            }
+        }
+    }
+
+    // E-0156, E-0157
+    #[test]
+    fn block_cache_shards_and_fullness() {
+        for (bytes, shards) in [
+            (0, 1),
+            (1 << 20, 1),
+            (4 << 20, 1),
+            (64 << 20, 16),
+            (1 << 30, 128),
+        ] {
+            let c = BlockCache::new(bytes);
+            assert_eq!(c.shards.len(), shards, "{bytes} bytes");
+            assert!(c.shard_bytes * c.shards.len() <= bytes);
+            assert!(!c.is_full());
+        }
+        // A cache too small for a block counts as full at once.
+        let c = BlockCache::new(1024);
+        c.insert(1, 0, cached(4000));
+        assert!(c.is_full() && c.get(1, 0).is_none());
+        // Otherwise only once it evicts.
+        let c = BlockCache::new(64 << 10);
+        for off in 0..15 {
+            c.insert(1, off << 12, cached(4000));
+        }
+        assert!(!c.is_full());
+        for off in 15..40 {
+            c.insert(1, off << 12, cached(4000));
+        }
+        assert!(c.is_full() && c.get(1, 39 << 12).is_some());
+    }
 
     fn block(entries: &[(u8, &[u8], &[u8])]) -> Vec<u8> {
         let mut b = Vec::new();

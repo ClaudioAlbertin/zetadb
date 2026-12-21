@@ -5100,3 +5100,30 @@ attributed to the lookup is the block search's key comparisons and the
 binary search of the block index, whose first keys are separate heap
 allocations.
 
+## E-0160 · 2026-12-21 · Decision · Search a run's block index by key heads
+
+**Context.** After E-0159 showed that the bloom filter's probes were not
+the cost of a run lookup, the binary search of the block index stood
+out: each step compared against a block's first key, a heap allocation
+of its own, so a lookup in a run of thousands of blocks took a dozen
+cache misses before it read a block.
+
+**Change.** When a run is opened or written, the engine computes the
+prefix all its blocks' first keys share and, for each block, the 16
+bytes after it as a big-endian number padded with zeros, in one array.
+A search compares those numbers and falls back to whole keys only when
+two are equal; a key outside the shared prefix is searched as before.
+Heads that differ order the keys as their bytes do, as in the memtable
+(E-0100's inline key heads). Nothing on disk changes. A randomized test checks
+the search against a search of whole keys.
+
+**Result.** In process, 4 M keys of 128 bytes, 3 interleaved runs each:
+point reads 302-311 k → 359-366 k a second on one thread (+18%) and
+881-897 k → 1,003-1,019 k on four (+14%, against RocksDB's 848 k on this
+data); scans of 100 keys 39-43 k → 44.5-45.5 k.
+
+The same change follows the review of E-0156-E-0158: a cache too small
+to hold a block now counts as full, so point reads stop reading regions
+they cannot keep, and the write view of `replace_all` makes its
+memtable with the smallest filter.
+

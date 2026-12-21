@@ -872,7 +872,11 @@ fsynced before it is installed.
   frozen-memtable limit waits for the oldest flush in progress, and
   flushes itself only when none is (E-0058).
 - The block cache is first in, first out, split by hash into up to 128
-  shards of at least 4 MiB, each behind its own mutex (E-0157).
+  shards of at least 4 MiB, each behind its own mutex (E-0157): 64 for
+  the default 256 MiB. A cache too small for a block counts as full.
+- A run's block index is searched by 16-byte heads of the blocks' first
+  keys after the prefix they all share, kept side by side in memory;
+  whole keys are compared only when heads are equal (E-0160).
 - Cursors read ahead on a cache miss: one block, then twice as many at
   each further miss, up to 64 blocks (256 KiB) in one read. Merges read
   the same way but leave the block cache alone.

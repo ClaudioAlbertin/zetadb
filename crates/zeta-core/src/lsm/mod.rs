@@ -1204,7 +1204,8 @@ impl Lsm {
         let mut view = WriteView {
             base: ReadView {
                 version: Arc::new(Version {
-                    mem: Arc::new(Memtable::sized(self.opts.memtable_bytes)),
+                    // Never written: the smallest filter.
+                    mem: Arc::new(Memtable::sized(0)),
                     frozen: Vec::new(),
                     l0: Vec::new(),
                     levels: Vec::new(),
