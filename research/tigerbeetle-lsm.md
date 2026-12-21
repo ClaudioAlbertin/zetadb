@@ -1,6 +1,6 @@
 # TigerBeetle's LSM forest: what Zeta can learn from it
 
-Research note for Zeta, a distributed key-value database in Rust (Multi-Raft, the fsynced Raft log as the only WAL, its own LSM engine, everything under a deterministic simulator). Date: 2026-12-17.
+Research note for Zeta, a distributed key-value database in Rust (Multi-Raft, the fsynced Raft log as the only WAL, its own LSM engine, everything under a deterministic simulator). Date: 2026-12-17, extended 2026-12-21.
 
 ## Method and confidence
 
@@ -199,3 +199,42 @@ Not possible and not desirable: there is no embeddable LSM crate (it is Zig insi
 - https://scattered-thoughts.net/log/0034 (Jamie Brandon on TigerBeetle's LSM)
 - https://docs.tigerbeetle.com/concepts/performance/ (few numbers)
 - Zeta: SPEC §5, ARCHITECTURE §3.5, EVOLUTION E-0046, E-0048, E-0052, E-0054, E-0055, BENCHMARKS.md
+
+## Source reading (2026-12-21)
+
+Added 2026-12-21 from a reading of the source code and design documents through the web (nothing cloned or built). The reading was done by a small model and checked only in part: constants and figures should be re-checked against the source before they enter the spec.
+
+### TigerBeetle (src/vsr/grid.zig, src/vsr/free_set.zig)
+
+#### 1.1 Checksum held by the parent reference, not the block alone
+- **What.** A block is read by `(address, expected_checksum)`. The expected checksum comes from the parent's reference, so a misdirected or stale block fails even when its own header checksum is valid. Results are typed (`invalid_checksum`, `invalid_checksum_body`, `unexpected_checksum`), and bad sector padding is repaired rather than failed.
+- **Where.** https://github.com/tigerbeetle/tigerbeetle/blob/main/src/vsr/grid.zig (`read_block_validate`, `ReadBlockResult`).
+- **Why.** Silent wrong-block reads are caught at the point of use, not later.
+- **Measured.** None in the source.
+- **[analysis] for Zeta.** Store the blob checksum in the index entry that points to a blob (value >= 512 B), and the block checksum in the table's index block. A wrong offset then fails loudly instead of returning another key's value. Cost is one hash per read, which is small against an NVMe read.
+
+#### 1.2 Free set reservations, and frees that only take effect after the checkpoint is durable
+- **What.** Each job calls `reserve(n)` in deterministic order, then `acquire(reservation)` concurrently, then `forfeit`. `release(address)` never makes a block reusable at once: it goes to `blocks_released` or, if the checkpoint is not yet durable, to a prior-durability map. `mark_checkpoint_durable()` frees them. A shard index (one bit per 4096 blocks) lets `acquire` skip full shards. Encoding is EWAH with trailing zeros dropped, so the encoding does not depend on capacity.
+- **Where.** https://github.com/tigerbeetle/tigerbeetle/blob/main/src/vsr/free_set.zig (`FreeSet`, `reserve`, `acquire`, `forfeit`, `release`, `mark_checkpoint_durable`, `encode_chunks`).
+- **Why.** The previous checkpoint stays readable after a crash, so recovery can fall back to it. No separate garbage-collection state is needed for that.
+- **Measured.** None in the source.
+- **[analysis] for Zeta.** This is the cleanest crash-safe rule I have seen for reclaiming SST and blob files: a file replaced by compaction or GC is unlinked only after the manifest that drops it is durable. Zeta's manifest would hold the free set, and reuse would wait for the durable manifest, so a crash cannot leave a live reference to a reused file. The shard index is cheap to add for the blob-file allocator.
+
+#### 1.3 Coalesced reads and bounded I/O queues
+- **What.** Reads with the same address and checksum are merged into one in-flight `Read` (`resolves` queue), and the merged read takes the strongest cache policy. Concurrency is capped by `read_iops_max` and `write_iops_max`; excess work waits in `read_pending_queue` and `write_queue`.
+- **Where.** grid.zig (`read_block_tick_callback`, `read_block_resolve`, `read_pending_queue`, `write_queue`).
+- **Why.** Bounded in-flight I/O keeps tail latency predictable; coalescing removes duplicate reads.
+- **Measured.** None in the source.
+- **[analysis] for Zeta.** A 100-record scan often lands on the same few blocks, so coalescing those reads helps. A fixed I/O-depth cap per device is also a direct way to hold p99.9 without a fair-share scheduler.
+
+#### 1.4 Scan-resistant block cache with a bypass policy
+- **What.** A 16-way set-associative cache keyed by address. Blocks referenced by an ongoing scan are not evicted (`blocks_references`). Each read carries a `CachePolicy`: `cache_bypass`, `cache_lookup_no_admit`, or `cache_lookup_and_admit`.
+- **Where.** grid.zig (`SetAssociativeCacheType`, `CachePolicy`, `block_ref`, `block_unref`).
+- **Why.** Compaction and scan reads do not push the point-read hot set out of memory.
+- **Measured.** None in the source.
+- **[analysis] for Zeta.** Compaction and background reads should use `cache_bypass`, and only point reads and short scans should admit. This addresses the p99.9 risk directly, at near-zero cost.
+
+#### 1.5 What is already covered
+Static allocation, beats and quotas, the manifest log, and the basic free-set idea are in tigerbeetle-lsm.md. This section adds the reservation protocol, the durability gate, the shard index, and the cache policy.
+
+---

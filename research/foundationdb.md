@@ -1,6 +1,6 @@
 # FoundationDB: what Zeta can learn from it
 
-Zeta is a distributed key-value database in Rust (multi-Raft, fsynced Raft log as the only WAL, own LSM engine, deterministic simulation, targeting ledgers and payments with RPO 0). Date: 2026-12-17.
+Zeta is a distributed key-value database in Rust (multi-Raft, fsynced Raft log as the only WAL, own LSM engine, deterministic simulation, targeting ledgers and payments with RPO 0). Date: 2026-12-17, extended 2026-12-21.
 
 ## Method and confidence
 
@@ -140,3 +140,39 @@ Ranked.
 - Optimistic conflict detection with a 5 s hard limit as the only model: right for FDB's use, but a payments ledger with hot accounts will see high abort rates under contention **[analysis]**; pessimistic intents (CockroachDB) behave better under contention.
 - Whole-subsystem recovery as the failover mechanism: it stops all writes cluster-wide for each failure; Raft per range limits the blast radius.
 - Adopting the FDB storage engines. They are tied to FDB's storage-server model, and they are C++ without a Rust API (Flow actors compiled by a custom compiler). Verdict on **adopting an engine outright**: no. The `ssd` engine is a B-tree with many small writes and poor measured update tail in our test (W3 p99.9 216 ms); Redwood and the RocksDB engine cannot be used standalone and none can run under Zeta's simulator, which is not the same simulator as Flow's. Apache-2.0 licence is fine, but there is no value in it.
+
+## Source reading (2026-12-21)
+
+Added 2026-12-21 from a reading of the source code and design documents through the web (nothing cloned or built). The reading was done by a small model and checked only in part: constants and figures should be re-checked against the source before they enter the spec.
+
+### FoundationDB Redwood (fdbserver/VersionedBTree.actor.cpp; DeltaTree.h not retrieved)
+
+Source read: release-7.3 `fdbserver/VersionedBTree.actor.cpp`, first 100,000 of 441,383 characters. The `main` branch URL returned 404.
+
+#### 2.1 Remap-on-write pager with deferred physical overwrite
+- **What.** `DWALPager::atomicUpdate()` keeps the logical page ID. The new contents go to an alternate physical page, and the mapping (original ID, write version → alternate ID) is logged to a remap queue. Once old enough, the alternate's data is copied back over the original page and the remap is removed. A `RemappedPage` type is FREE, DETACH or REMAP.
+- **Where.** https://github.com/apple/foundationdb/blob/release-7.3/fdbserver/VersionedBTree.actor.cpp (`DWALPager`, `atomicUpdate`, `remapQueue`, `RemappedPage`, `recover()`).
+- **Why.** The page ID stays stable for the tree, and the expensive in-place copy is moved off the commit path into a delayed step.
+- **Measured.** None in the fetched text. The existing foundationdb.md notes the Redwood vs SQLite comparison.
+- **[analysis] for Zeta.** Zeta's blob and SST files could use a small logical-ID-to-extent table with the same delayed remap queue, so a rewrite (for example GC relocating a blob value) changes one table entry and the old extent is recycled later. This is the same principle as the 2026 LeanStore out-of-place mapping (section 3).
+
+#### 2.2 Free-page reuse gated by the MVCC horizon
+- **What.** A freed page goes on a delayed free list tagged with a version. `newPageID_impl()` reuses it only when its version is below `effectiveOldestVersion()`, which is the minimum of the user's oldest-version setting and the oldest live snapshot (`addSnapshot`).
+- **Where.** VersionedBTree.actor.cpp (`newPageID_impl`, `delayedFreeList`, `effectiveOldestVersion`, `addSnapshot`).
+- **Why.** Space that an open snapshot can still read is never reused.
+- **Measured.** None in the fetched text. The `forgetVersion` and `keepVersion` logic lies beyond the first 100,000 characters and was not read.
+- **[analysis] for Zeta.** With a 30 s MVCC history, tie the reuse of freed blob extents and old SST blocks to the same horizon. Zeta's version of this rule must also respect any open scan's read version.
+
+#### 2.3 Two header pages with fallback
+- **What.** Page 0 holds the primary header and page 1 the backup. `recover()` falls back to the backup only on version, encoding, decode or checksum errors. The header is padded with `0xff`. After a fallback, the backup is written back to page 0 and synced.
+- **Where.** VersionedBTree.actor.cpp (`primaryHeaderPageID`, `backupHeaderPageID`, `updateHeaderPage`, `recover`).
+- **Why.** A torn header write cannot lose the whole file.
+- **Measured.** None.
+- **[analysis] for Zeta.** Zeta's manifest can use the same two-slot scheme if it is not already a log. Cheap, and it fits the simulator because the slot writes go through the injected I/O.
+
+#### 2.4 DeltaTree node format (not verified)
+- **What.** [unverified, from memory] Redwood pages store keys in a binary tree of deltas against a base key, so prefix compression and in-page search are one structure.
+- **Where.** `fdbserver/DeltaTree.h`. Not retrieved: the release-7.3 URL returned 404, and the web search returned only the unrelated LLVM DeltaTree.
+- **[analysis] for Zeta.** The well-understood alternative is a restart-point prefix-compressed block (LevelDB and RocksDB style), which needs no new structure and is what Zeta's existing blocks likely use. Check that choice first. Only if restart points cost too much on 100-record scans is DeltaTree worth reading in full.
+
+---
