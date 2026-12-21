@@ -135,16 +135,17 @@ pub enum Ack {
     /// write on stable storage (R-HA-1).
     #[default]
     Disk,
-    /// Once its log entry is written to the file, in the page cache, and
-    /// fsynced in the background. A process crash loses nothing; a majority
-    /// of machines losing power within one fsync loses the writes of that
-    /// fsync. Raft's term and vote are still fsynced before they count.
+    /// Once its log entry is in this process's memory, handed to the log
+    /// writer, which writes and fsyncs it as soon as it can (E-0189). A
+    /// majority of processes stopping uncleanly before their writer catches
+    /// up loses those writes. Raft's term and vote are still fsynced
+    /// before they count.
     Memory {
-        /// The machine restarted since the log was last open: the log may
+        /// The log was not closed cleanly when it was last open: it may
         /// lack entries this replica acknowledged. Until it holds them
         /// again it neither votes nor campaigns, or it could help elect a
         /// leader without them.
-        rebooted: bool,
+        forgetful: bool,
     },
 }
 
@@ -267,7 +268,7 @@ fn snapshot_conf_index(data: &[u8]) -> Option<u64> {
 /// leader sends the snapshot message again).
 const FETCH_RETRY_TICKS: u64 = 5;
 const FETCH_MAX_RETRIES: u32 = 10;
-/// A rebooted replica with [`Ack::Memory`] votes again after
+/// A forgetful replica with [`Ack::Memory`] votes again after
 /// this many election timeouts with no leader.
 const RECOVERY_TICKS: u64 = 10;
 
@@ -319,27 +320,29 @@ pub struct Replica {
     /// our own count: see [`Replica::persisted`].
     written: u64,
     /// With [`Ack::Memory`], readies Raft has been told are
-    /// persisted (their entries in the page cache) whose writes are not
+    /// persisted (their entries handed to the log writer) whose writes are not
     /// yet durable: the job and the log's last index once it is.
     unsynced: VecDeque<(u64, u64)>,
     ack: Ack,
-    /// Rebooted and not yet holding every entry the leader has committed
-    /// (see [`Ack::Memory`]); ends early after
-    /// `RECOVERY_TICKS` without a leader, so that a cluster whose
-    /// machines all restarted can elect one.
+    /// Forgetful and not yet holding every entry the leader has committed
+    /// (see [`Ack::Memory`]): it neither votes nor campaigns. Ends early
+    /// after `RECOVERY_TICKS` without a leader, so that a group most of
+    /// whose nodes stopped uncleanly can elect one. That may lose writes
+    /// another node holds, if it is down meanwhile: then a majority has
+    /// failed at once (R-STOR-3, E-0189).
     recovering: bool,
     /// The highest commit index a leader of the current term has sent.
     leader_commit: u64,
     /// [`Ack::Memory`]: the last index up to which an append
     /// from the current term's leader made this log match the leader's.
-    /// Past it, a log that lost power may hold another term's entries.
+    /// Past it, a log that forgot entries may hold another term's.
     confirmed: u64,
     /// Ticks since this replica last knew a leader.
     leaderless_ticks: u64,
     /// Recovery ended and [`Replica::take_recovered`] has not said so yet.
     just_recovered: bool,
     /// How often, as leader, it found a follower lacking entries the
-    /// follower had acknowledged (its machine lost power).
+    /// follower had acknowledged (it stopped uncleanly).
     forgotten: u64,
     db: Arc<Db>,
     rng: SimRng,
@@ -601,7 +604,7 @@ impl Replica {
             written,
             unsynced: VecDeque::new(),
             ack: cfg.ack,
-            recovering: matches!(cfg.ack, Ack::Memory { rebooted: true }),
+            recovering: matches!(cfg.ack, Ack::Memory { forgetful: true }),
             leader_commit: 0,
             confirmed: 0,
             leaderless_ticks: 0,
@@ -654,7 +657,7 @@ impl Replica {
         self.node.raft.id
     }
 
-    /// Rebooted with [`Ack::Memory`] and not yet holding every
+    /// Forgetful with [`Ack::Memory`] and not yet holding every
     /// entry a leader has committed: it neither votes nor campaigns.
     pub fn recovering(&self) -> bool {
         self.recovering
@@ -980,7 +983,7 @@ impl Replica {
         self.fix_election_timeout();
     }
 
-    /// [`Ack::Memory`]: a replica whose machine restarted may
+    /// [`Ack::Memory`]: a replica that stopped uncleanly may
     /// have lost entries it acknowledged, which Raft assumes never happens.
     /// Returns false to drop `msg`.
     /// - A leader that learns a follower lacks entries it acknowledged
@@ -990,10 +993,10 @@ impl Replica {
     /// - A follower takes a heartbeat's commit index only as far as an
     ///   append of this term has made its log match the leader's. Past
     ///   that, its log may end early, which raft-rs would take for a
-    ///   corrupt log, or hold another term's entries that power loss
+    ///   corrupt log, or hold another term's entries that forgetting
     ///   uncovered, which raft-rs would commit. It tells the leader where
     ///   its log is known to match instead.
-    /// - A rebooted replica neither votes nor campaigns until it holds
+    /// - A forgetful replica neither votes nor campaigns until it holds
     ///   everything a leader of its term has committed: with its vote, a
     ///   majority without those entries could elect a leader.
     fn screen_forgetful(&mut self, msg: &mut Message) -> bool {
@@ -1058,11 +1061,12 @@ impl Replica {
         !(self.recovering && refuses)
     }
 
-    /// Whether a rebooted replica has recovered: its leader's appends
+    /// Whether a forgetful replica has recovered: its leader's appends
     /// made its log match the leader's through everything that leader has
     /// committed, or no leader came for [`RECOVERY_TICKS`] election
-    /// timeouts (all of the cluster's machines may have restarted; what
-    /// they all lost is lost).
+    /// timeouts (most of the group's nodes may have stopped uncleanly; what
+    /// they all lost is lost, and so is what a node that is down holds
+    /// alone, E-0189), or it was elected while alone in its group.
     fn check_recovered(&mut self, periods: u64) {
         if !self.recovering {
             return;
@@ -1073,7 +1077,11 @@ impl Replica {
         } else {
             0
         };
-        if (following && self.confirmed >= self.leader_commit)
+        // A leader holds what its group committed: here only a node alone
+        // in its group, which campaigns at once, becomes one while
+        // recovering.
+        if self.is_leader()
+            || (following && self.confirmed >= self.leader_commit)
             || self.leaderless_ticks >= RECOVERY_TICKS * self.tuning.election_ticks as u64
         {
             self.recovering = false;
@@ -1081,7 +1089,7 @@ impl Replica {
         }
     }
 
-    /// True once, after a rebooted replica recovered.
+    /// True once, after a forgetful replica recovered.
     pub fn take_recovered(&mut self) -> bool {
         std::mem::take(&mut self.just_recovered)
     }
@@ -1994,7 +2002,7 @@ impl Replica {
     /// the messages that waited for them.
     ///
     /// With [`Ack::Memory`], a ready counts as persisted once
-    /// its writes are in the page cache, unless it changed the term or vote
+    /// its writes are handed to the log writer, unless it changed the term or vote
     /// or installed a snapshot; [`Replica::persisted`], which bounds what
     /// the state machine may make durable, still waits for the fsync.
     fn poll_persisted(&mut self) -> io::Result<()> {

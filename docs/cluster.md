@@ -74,7 +74,7 @@ Other flags:
 | `--log-dir DIR` | Keep the replication log on a separate volume, so the storage engine's background writes do not slow the log's fsyncs. The log directory and the data directory belong together; move or delete them together. Both carry the same random store id, and a node refuses a pair that does not match. |
 | `--admin ADDR` or `--admin off` | Where the admin endpoint listens, instead of the client port plus 1000. The chart's probes need it, so keep it on under Kubernetes. |
 | `--cache-mb N` | Block cache size. |
-| `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in memory, and each node fsyncs in the background, at most 1024 log writes behind (`zeta_log_unsynced_jobs`). Writes are much faster, and nothing is lost when processes crash or restart, even all at once. Acknowledged writes are lost only if a majority of machines lose power or their kernel within that window: a process crash is not enough. After its machine restarts, a node takes no part in elections until it has caught up from the leader. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
+| `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in process memory, and each node writes and fsyncs it as soon as it can, at most about 1024 log batches behind (`zeta_log_unsynced_jobs`). Writes are much faster. A graceful stop (SIGTERM, as in a rolling restart) writes everything first and loses nothing. Acknowledged writes can be lost when a majority fails at once and at least one of those nodes stops uncleanly (a crash, an OOM kill, `kill -9`, a power loss): with three nodes, one node crashing while another is down or cut off. After an unclean stop, a node takes no part in elections until it has caught up from the leader. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
 
 A node learns its zone from the environment variable `ZETA_ZONE`, or
 under Kubernetes from its node's `topology.kubernetes.io/zone` label. It
@@ -139,7 +139,7 @@ The admin endpoint (port 8400) answers plain HTTP:
 | Path | Answers |
 |---|---|
 | `/healthz` | 200 while the process runs. It never checks replication, so a slow or cut-off node is not restarted for it. Use it for liveness. |
-| `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and is the only voter of its slot in every range (a node that replaced a lost disk is not ready until its old self is removed); 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
+| `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and is the only voter of its slot in every range (a node that replaced a lost disk is not ready until its old self is removed), and with `--ack memory` has recovered from an unclean stop; 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
 | `/metrics` | Prometheus metrics. |
 | `/status` (or `/`) | A readable summary: the node, its ranges, their leaders and progress, and its storage. |
 
@@ -179,7 +179,7 @@ Main metrics:
   a follower read of it can be. Normally about a second; growing values
   mean the range cannot advance, for example because it has no leader.
 - `zeta_log_unsynced_jobs`: with `--ack memory`, log writes this node
-  has acknowledged but not yet fsynced, which a power loss could take
+  has acknowledged but not yet fsynced, which an unclean stop could take
   from it. Always 0 with `--ack disk`.
 
 ### Logs
@@ -199,6 +199,9 @@ queueing it without bound. A rising rate of that error in
 **Restarting or upgrading.** Restart one node at a time, and wait until
 its `/readyz` returns 200 before the next. On Kubernetes a rolling update
 does this by itself. Each node hands off its leaderships before it stops.
+With `--ack memory` this matters more: a node that crashed may lack
+writes it acknowledged until it catches up, and stopping another node
+before then can lose them.
 
 **Growing the cluster.** On Kubernetes, raise `replicas`. Outside it,
 start the new node with the next id and the full peer list including

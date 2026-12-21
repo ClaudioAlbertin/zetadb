@@ -2,7 +2,10 @@
 
 Date: 2026-12-21. The modes are the values of one setting, `ack` (what a
 write waits for): `disk`, `memory` and `leader` (E-0187; first drafted
-as `durable`, `replicated` and `async`). Answers Q-26 (relaxed durability, R-STOR-3) and part
+as `durable`, `replicated` and `async`). Later the same day, `memory`
+moved from the page cache to process memory after benchmarks, and its
+recovery fallback was kept with a weaker promise (E-0189); the page
+cache reasoning below is the original case. Answers Q-26 (relaxed durability, R-STOR-3) and part
 of Q-24 (replicas in other regions). Research:
 [durability-modes.md](../research/durability-modes.md).
 
@@ -76,7 +79,9 @@ has written the entry to the file (the page cache), before the fsync. A
 second thread fsyncs the log continuously, so the disk lags by about one
 fsync. The leader counts its own copy the same way.
 
-**Why the page cache and not the process.** The difference in latency is
+**Why the page cache and not the process.** (Superseded by E-0189: at
+256 clients, acknowledging from process memory was up to 1.5-2× faster
+on write-heavy workloads, and the owner chose it.) The difference in latency is
 one copy into the kernel, microseconds. The difference in what survives
 is large: a process that crashes, is OOM-killed or restarted by a
 deploy loses nothing the kernel holds. Those are the failures that hit

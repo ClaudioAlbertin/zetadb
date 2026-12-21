@@ -201,9 +201,9 @@ pub struct Config {
     /// the default day. Each log entry carries its leader's value, so
     /// nodes may differ while it is being changed.
     pub cdc_retention: Option<Duration>,
-    /// When a write counts as held by a replica (E-0185): durable on
-    /// disk (the default), or in the page cache with
-    /// `Ack::Memory`, for the whole node. Provisional: the
+    /// When a write counts as held by a replica (E-0185, E-0189): durable
+    /// on disk (the default), or in process memory with `Ack::Memory`,
+    /// for the whole node. Provisional: the
     /// proposal makes it a keyspace's choice.
     pub ack: Ack,
 }
@@ -430,6 +430,9 @@ struct Ctx {
     formed: AtomicBool,
     /// The log writer, for how far the disk lags (R-STOR-3).
     log: Arc<logwriter::ThreadWriter>,
+    /// `Ack::Memory`: how many ranges are still recovering from an
+    /// unclean stop; such a node is not ready (E-0189).
+    recovery: Option<Arc<Recovery>>,
     /// Range 0's voters when the node started: the slots it founded the
     /// cluster with, if it did.
     founders: Vec<u64>,
@@ -505,9 +508,27 @@ pub struct Server {
     zone_report: Option<tokio::task::JoinHandle<()>>,
     removal_check: Option<tokio::task::JoinHandle<()>>,
     disk_budget: tokio::task::JoinHandle<()>,
+    /// `Ack::Memory`: what a graceful stop needs to leave the log durable
+    /// and say so.
+    clean_stop: Option<CleanStop>,
+}
+
+/// `Ack::Memory` (E-0189): a graceful stop waits for the log to be
+/// durable, then leaves a `CLEAN` file, so that the next start need not
+/// treat the log as possibly missing what it acknowledged.
+struct CleanStop {
+    recovery: Arc<Recovery>,
+    log: Arc<logwriter::ThreadWriter>,
+    dir: PathBuf,
 }
 
 impl Ctx {
+    /// `Ack::Memory`: whether a range is still recovering from an unclean
+    /// stop.
+    fn recovering(&self) -> bool {
+        self.recovery.as_ref().is_some_and(|r| r.any())
+    }
+
     /// The range holding keyspace `name`, as this node's replica of the
     /// meta range's directory says (R-PART-6).
     fn locate(&self, name: &str) -> Option<u32> {
@@ -715,15 +736,16 @@ impl Server {
             .map(|_| Arc::new(AtomicBool::new(false)))
             .collect();
         let queued = wake_queued.clone();
-        let (ack, boot) = match cfg.ack {
+        let (ack, recovery) = match cfg.ack {
             Ack::Disk => (Ack::Disk, None),
             Ack::Memory { .. } => {
-                let (rebooted, boot) = rebooted(&cfg)?;
-                (Ack::Memory { rebooted }, boot)
+                let (forgetful, recovery) = forgetful(&cfg)?;
+                (Ack::Memory { forgetful }, Some(recovery))
             }
         };
-        let sync_apart = ack != Ack::Disk;
-        let writer = logwriter::ThreadWriter::spawn(sync_apart, move || {
+        let in_memory = ack != Ack::Disk;
+        let data_dir = cfg.data.clone();
+        let writer = logwriter::ThreadWriter::spawn(in_memory, move || {
             let Some(txs) = wake.upgrade() else {
                 return;
             };
@@ -833,7 +855,7 @@ impl Server {
             .enumerate()
         {
             let driver = Driver {
-                boot: boot.clone(),
+                recovery: recovery.clone(),
                 leaders: leaders.clone(),
                 status: status.clone(),
                 gauges: gauges.clone(),
@@ -908,6 +930,7 @@ impl Server {
             members,
             formed: AtomicBool::new(formed),
             log: writer.clone(),
+            recovery: recovery.clone(),
             founders: {
                 let mut f = stored.clone();
                 f.sort_unstable();
@@ -967,7 +990,13 @@ impl Server {
             }
         });
         let (admin, admin_addr) = admin.unzip();
+        let clean_stop = recovery.map(|recovery| CleanStop {
+            recovery,
+            log: writer.clone(),
+            dir: data_dir,
+        });
         Ok(Server {
+            clean_stop,
             addr,
             admin_addr,
             admin,
@@ -1005,19 +1034,24 @@ impl Server {
     pub async fn stop(self) {
         let (tx, rx) = smpsc::channel();
         // Every replica thread acknowledges once it has handed off its own
-        // ranges: wait for all of them, within one deadline.
+        // ranges, and then stops: wait for all of them, within one deadline.
         let threads = self.input.0.len();
+        let mut stopped = false;
         if self.input.send(Input::Shutdown(tx)).is_ok() {
-            let _ = tokio::task::spawn_blocking(move || {
+            stopped = tokio::task::spawn_blocking(move || {
                 let deadline = Instant::now() + Duration::from_secs(5);
-                for _ in 0..threads {
+                (0..threads).all(|_| {
                     let left = deadline.saturating_duration_since(Instant::now());
-                    if rx.recv_timeout(left).is_err() {
-                        break;
-                    }
-                }
+                    rx.recv_timeout(left).is_ok()
+                })
             })
-            .await;
+            .await
+            .unwrap_or(false);
+        }
+        if let Some(c) = &self.clean_stop
+            && stopped
+        {
+            c.finish().await;
         }
         self.accept.abort();
         if let Some(a) = &self.admin {
@@ -1057,9 +1091,9 @@ impl Server {
 
 /// Owns the node's ranges; runs on its own thread.
 struct Driver {
-    /// After a restart of the machine, with `Ack::Memory`: told
-    /// as each replica recovers.
-    boot: Option<Arc<BootMark>>,
+    /// With `Ack::Memory`: told as each replica recovers from a start that
+    /// did not follow a clean stop.
+    recovery: Option<Arc<Recovery>>,
     leaders: Arc<Vec<AtomicU64>>,
     /// Each range's replication state, published for the admin endpoint.
     status: Arc<Vec<metrics::RangeStatus>>,
@@ -1424,7 +1458,7 @@ impl Driver {
         for (_, mut x) in self.store.replicas_mut() {
             x.tick_elapsed(periods);
             if x.take_recovered()
-                && let Some(b) = &self.boot
+                && let Some(b) = &self.recovery
             {
                 b.recovered();
             }
@@ -2088,57 +2122,80 @@ fn removed_error(slot: u64) -> Error {
     ))
 }
 
-/// Whether the machine restarted since this node's replicas last all held
-/// what their leaders had committed (`Ack::Memory`, E-0185):
-/// the log may lack writes that were only in the page cache. The data
-/// directory's `BOOT` file keeps Linux's boot id from then. A node on new
-/// data has nothing to forget; without a boot id to compare, any start
-/// counts as a restart.
+/// Whether this node may have lost log entries it acknowledged
+/// (`Ack::Memory`, E-0189): those may have been only in the process's
+/// memory, so any start that does not follow a clean stop may have lost
+/// some. A clean stop leaves a `CLEAN` file in the data directory, which
+/// is removed, durably, before anything else is acknowledged. A node on
+/// new data has nothing to forget.
 ///
-/// After a restart, `BOOT` is rewritten only once every replica has
-/// recovered ([`BootMark`]), so a process that stops before then still
-/// starts as rebooted.
-fn rebooted(cfg: &Config) -> Result<(bool, Option<Arc<BootMark>>), Error> {
-    let now = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .ok()
-        .map(|s| s.trim().to_string());
-    let before = match std::fs::read_to_string(cfg.data.join("BOOT")) {
-        Ok(s) => Some(s.trim().to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+/// The returned [`Recovery`] counts the replicas still recovering; a
+/// clean stop before they all have leaves no `CLEAN` file, so the next
+/// start is still treated as forgetful.
+fn forgetful(cfg: &Config) -> Result<(bool, Arc<Recovery>), Error> {
+    let clean = cfg.data.join("CLEAN");
+    let was_clean = match std::fs::remove_file(&clean) {
+        Ok(()) => {
+            std::fs::File::open(&cfg.data)
+                .and_then(|d| d.sync_all())
+                .map_err(unavailable)?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(unavailable(e)),
     };
-    let rebooted = has_data(cfg) && (now.is_none() || before != now);
-    let Some(now) = now.filter(|now| before.as_ref() != Some(now)) else {
-        return Ok((rebooted, None));
-    };
-    if !rebooted {
-        write_file(&cfg.data, "BOOT", &format!("{now}\n"))?;
-        return Ok((false, None));
-    }
-    let mark = BootMark {
-        recovering: AtomicU64::new(u64::from(cfg.ranges)),
-        dir: cfg.data.clone(),
-        id: now,
-    };
-    Ok((true, Some(Arc::new(mark))))
+    let forgetful = has_data(cfg) && !was_clean;
+    let recovering = if forgetful { u64::from(cfg.ranges) } else { 0 };
+    Ok((
+        forgetful,
+        Arc::new(Recovery {
+            recovering: AtomicU64::new(recovering),
+        }),
+    ))
 }
 
-/// The boot id to record once each of the node's replicas has recovered
-/// from a restart of its machine.
-struct BootMark {
+/// How many of the node's replicas are still recovering from a start
+/// that did not follow a clean stop.
+struct Recovery {
     recovering: AtomicU64,
-    dir: PathBuf,
-    id: String,
 }
 
-impl BootMark {
-    /// A replica recovered: the last one records the boot id.
+impl Recovery {
+    /// Whether a range is still recovering.
+    fn any(&self) -> bool {
+        self.recovering.load(Ordering::Acquire) > 0
+    }
+}
+
+impl Recovery {
     fn recovered(&self) {
-        if self.recovering.fetch_sub(1, Ordering::AcqRel) == 1
-            && let Err(e) = write_file(&self.dir, "BOOT", &format!("{}\n", self.id))
-        {
-            // The next start counts as a restart again: safe, only slower.
-            tracing::warn!(error = %e, "cannot record the boot id");
+        let _ = self
+            .recovering
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+}
+
+impl CleanStop {
+    /// After the replica threads have stopped: wait for the log to be
+    /// durable, then record the clean stop, unless a replica was still
+    /// recovering. Bounded: a disk that does not answer leaves no record,
+    /// and the next start is treated as forgetful, which is safe.
+    async fn finish(&self) {
+        if self.recovery.any() {
+            return;
+        }
+        let log = self.log.clone();
+        let synced = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || zeta_replica::log::LogWriter::wait_all(&*log)),
+        )
+        .await;
+        if !matches!(synced, Ok(Ok(Ok(())))) {
+            tracing::warn!("the log did not become durable in time; the next start will recover");
+            return;
+        }
+        if let Err(e) = write_file(&self.dir, "CLEAN", "") {
+            tracing::warn!(error = %e, "cannot record the clean stop");
         }
     }
 }

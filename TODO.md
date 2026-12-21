@@ -17,13 +17,26 @@ How to use it:
 
 ## Now
 
-- T-088 · 2026-12-21 · `--ack memory` (E-0185, E-0187), still to do:
-  - Test the case where power loss uncovers another term's entries under
+- T-088 · 2026-12-21 · `--ack memory` (E-0185, E-0187, E-0189), still to do:
+  - A forgetful node's fallback can lose writes when the node holding
+    them is merely down (E-0189). A safe wait needs the newest members
+    from peers, and an escape when that node never returns (a lost
+    disk). Revisit if the mode's promise needs to cover two failures.
+  - Measure process-memory acks against `--ack disk` with fsyncs batched,
+    pacing metrics recorded, and enough passes to see past the noise
+    that hid the earlier comparison.
+  - Test the case where forgetting uncovers another term's entries under
     a follower's last index. The heartbeat rule stops it from committing
     them, but no test builds it: it needs a follower that fsynced old
     uncommitted entries, then held their replacements only in memory.
-  - Test the writer's bound blocking, an fsync failure on the sync
-    thread, and dropping the writer while it waits on the bound.
+  - Test the writer's full queue blocking the replica thread, an fsync
+    failure while jobs count as written, a graceful stop whose log
+    does not become durable in time or whose ranges are still
+    recovering, a stop timeout, and forgetful recovery across several
+    nodes end to end.
+  - A node switched from `--ack memory` to `--ack disk` after an unclean
+    stop skips recovery: `disk` never looks for `CLEAN`.
+  - No metric shows that a node is recovering; only `/readyz` says so.
   - Let a keyspace choose its mode instead of the node-wide
     `--ack` setting (Q-26).
   - Measure it on the SSD against `--ack disk`, with network delay between

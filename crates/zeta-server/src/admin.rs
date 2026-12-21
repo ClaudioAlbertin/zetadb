@@ -135,6 +135,10 @@ async fn respond(stream: &mut TcpStream, code: u16, kind: &str, body: &str) -> s
 /// every range and has replaced the replica it succeeds (E-0114): until
 /// then that dead replica still counts towards each quorum, and a rolling
 /// restart that moved on would stop the cluster.
+///
+/// With `--ack memory`, a node recovering from an unclean stop is not
+/// ready: stopping another node then is the majority failure that can
+/// lose writes (E-0189).
 fn readiness(ctx: &Ctx) -> Result<(), String> {
     if ctx.removed.load(Ordering::Relaxed)
         || ctx.dbs[layout::META_RANGE as usize]
@@ -143,6 +147,11 @@ fn readiness(ctx: &Ctx) -> Result<(), String> {
             .is_some_and(|n| n.removed)
     {
         return Err("this node was removed from the cluster".into());
+    }
+    if ctx.recovering() {
+        return Err(
+            "recovering from an unclean stop: it may lack writes it acknowledged (E-0189)".into(),
+        );
     }
     for (r, l) in ctx.leaders.iter().enumerate() {
         if l.load(Ordering::Acquire) == 0 {
@@ -265,7 +274,7 @@ fn metrics(ctx: &Ctx) -> String {
          # TYPE zeta_paced_writes_total counter\nzeta_paced_writes_total {}\n\
          # HELP zeta_paced_seconds_total Time writes spent delayed by write pacing.\n\
          # TYPE zeta_paced_seconds_total counter\nzeta_paced_seconds_total {}\n\
-         # HELP zeta_log_unsynced_jobs Log writes acknowledged but not yet fsynced: what a power loss can take from this node (R-STOR-3; 0 unless --ack memory).\n\
+         # HELP zeta_log_unsynced_jobs Log writes acknowledged but not yet fsynced: what an unclean stop can take from this node (R-STOR-3; 0 unless --ack memory).\n\
          # TYPE zeta_log_unsynced_jobs gauge\nzeta_log_unsynced_jobs {}",
         crate::metrics::format_seconds(g.storage_busy_ns.load(Ordering::Relaxed) / 1000),
         g.paced.load(Ordering::Relaxed),

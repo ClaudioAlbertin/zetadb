@@ -12,8 +12,8 @@ fails. From the
 application's side, it behaves like one database that never loses an
 acknowledged write and, by default, never returns stale data. (A cluster
 can be run to acknowledge writes from memory instead, for speed; then a
-majority of its machines losing power, or their operating system
-crashing, at once can lose the last writes. See `--ack` in [running a Zeta cluster](cluster.md).)
+majority of its nodes failing at once, at least one of them by crashing
+rather than stopping cleanly, can lose the last writes. See `--ack` in [running a Zeta cluster](cluster.md).)
 
 ## Contents
 

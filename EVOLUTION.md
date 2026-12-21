@@ -6045,3 +6045,63 @@ drops at each one, so pressure could cross 1.0 on every fsync, and each
 dip reset the pacer to 80% of the arriving rate. The writer therefore
 reports the highest lag of the last 100-200 ms, about the pacer's
 adjustment period.
+
+## E-0189 · 2026-12-21 · Reversal · `--ack memory` acknowledges from process memory; the recovery fallback stays, with a weaker promise
+
+Affects: E-0185, E-0188, R-STOR-3, R-HA-1, Q-26. Human-approved.
+
+**Process memory instead of the page cache.** E-0185 acknowledged a log
+write once it was in the page cache, so a crash of every process at once
+lost nothing. The owner asked how far `memory` could be pushed. With 64
+clients (latency-bound), acknowledging from process memory, as soon as
+the job is queued for the log writer, made no clear difference. With 256
+clients and fsyncs at most 5 ms apart, over three interleaved passes, its
+medians were higher on every write workload: W7 42.2k vs 21.8k ops/s,
+W5 47.8k vs 30.9k, W8 20.6k vs 13.4k. Two of the three page-cache runs
+collapsed, one of them on the read-only W1 too, so part of the gap may be
+noise; no process-memory run collapsed. The owner chose process memory,
+keeping the page cache as something to add later. The log writer is one
+thread again, as with `--ack disk`: a job counts as written when it is
+queued, and the thread writes and fsyncs batches as fast as it can. The
+queue's 1024 jobs bound how far the disk lags, and pacing starts at half
+(E-0188).
+
+**Graceful stops lose nothing.** SIGTERM now waits for the log to be
+durable, within five seconds, and leaves a `CLEAN` file in the data
+directory. A start removes the file, durably, before acknowledging
+anything; a start without one is forgetful. This replaces E-0185's
+comparison of Linux's boot id: a process crash now forgets as well. A
+node alone in its group, which elects itself at once, ends recovery when
+it becomes leader, so its next graceful stop records itself again.
+
+**The recovery fallback is unsafe, and stays.** With every crash now
+forgetful, the simulator found (seed 13 at first, kept as seed 157) that
+E-0185's fallback loses committed writes. A forgetful node gives up
+recovering after ten election timeouts without a leader. When the node
+that held its forgotten entries was merely down (stopped cleanly), the
+forgetful node was elected with the vote of the third node, which never
+had them, and overwrote a committed entry. The same hole existed with the
+page cache, only reached less often. A safe rule was tried: give up only
+when so many voters say they are forgetful that the rest could never
+elect a leader alone. It stalled ranges for good in the simulator: when a
+node lost its disk while another recovered (seed 53), and when the
+forgotten entries included a member change, so the forgetful node counted
+the wrong voters (seed 121). Fixing those needs learning the members
+from peers and an escape for a node that never returns. The owner chose
+the fallback, with the promise stated honestly: `--ack memory` can lose
+acknowledged writes when a majority fails at once, at least one node
+stopping uncleanly, counting a node that is down or cut off while
+another recovers. With three nodes, that is one crash while another node
+is down.
+
+The simulator now injects only failures within that promise: in
+`Ack::Memory` seeds no node crashes, is cut off or loses its disk while
+another recovers, and a node forgets on a crash only while every other
+voter is up, recovered and reachable. Disabling that gate loses a
+committed entry within 32× the seeds (seed 157).
+
+A fresh review added two points. A node recovering from an unclean stop
+now reports not ready, so a rolling restart does not stop a second node
+and cause the very majority failure the promise excludes. A node that
+stalls also counts as down for the promise: the simulator no longer
+stalls one while another recovers.

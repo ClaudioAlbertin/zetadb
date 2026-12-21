@@ -162,10 +162,10 @@ pub trait LogWriter: Send + Sync {
     /// The number of the last durable job (all before it are durable too).
     /// An error means a job failed: the log is unusable.
     fn completed(&self) -> io::Result<u64>;
-    /// The number of the last job written to its file, durable or not: in
-    /// the operating system's page cache, it survives the process but not
-    /// the machine. At least [`LogWriter::completed`]. Writers that make
-    /// each job durable as they write it report the same number.
+    /// The number of the last job that counts as held for acknowledgements:
+    /// with `Ack::Memory` (E-0189), the last submitted, still only in this
+    /// process's memory. At least [`LogWriter::completed`]. Writers that
+    /// count only durable jobs report the same number.
     fn written(&self) -> io::Result<u64> {
         self.completed()
     }

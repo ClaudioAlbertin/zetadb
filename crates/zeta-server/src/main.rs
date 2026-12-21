@@ -81,7 +81,7 @@ fn main() {
             "--ack" => {
                 cfg.ack = match val().as_str() {
                     "disk" => zeta_server::Ack::Disk,
-                    "memory" => zeta_server::Ack::Memory { rebooted: false },
+                    "memory" => zeta_server::Ack::Memory { forgetful: false },
                     _ => usage("--ack is disk or memory"),
                 }
             }

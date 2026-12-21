@@ -3136,3 +3136,52 @@ async fn a_range_delete_step_ending_on_a_prefix_misses_nothing() {
         .unwrap();
     assert!(page.items.is_empty(), "{:?}", page.items);
 }
+
+/// With `--ack memory`, a graceful stop makes the log durable and says so
+/// in a `CLEAN` file, which the next start removes before acknowledging
+/// anything. A node that stops otherwise leaves none, and starts
+/// forgetful: it recovers first, then serves again (E-0189).
+// spec: R-STOR-3, R-HA-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_stop_with_ack_memory_is_recorded_once() {
+    let cfg = Config {
+        ack: zeta_server::Ack::Memory { forgetful: false },
+        ..single_node_config()
+    };
+    let clean = cfg.data.join("CLEAN");
+    let server = Server::start(cfg.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    c.put("k", tuple![1u64], vec![1]).await.unwrap();
+    server.stop().await;
+    assert!(clean.exists(), "a graceful stop records itself");
+    let server = Server::start(cfg.clone()).await.unwrap();
+    assert!(!clean.exists(), "a start removes the record");
+    let c = Client::connect(server.addr).await.unwrap();
+    c.put("k", tuple![2u64], vec![2]).await.unwrap();
+    server.kill();
+    assert!(!clean.exists(), "a crash leaves no record");
+    let server = Server::start(cfg).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match c.get("k", &tuple![1u64]).await {
+            Ok(r) => {
+                assert_eq!(r.map(|r| r.value), Some(vec![1]));
+                break;
+            }
+            Err(e) if std::time::Instant::now() < deadline => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("the forgetful node never served again: {e}"),
+        }
+    }
+    // Recovery ends on a tick (10 ms here) once each range has a leader.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.stop().await;
+    assert!(
+        clean.exists(),
+        "once recovered, a graceful stop records itself"
+    );
+}

@@ -12,11 +12,12 @@
 //!   exactly the result every client was told (R-VER-1).
 //! - **Durability (RPO 0).** Every acknowledged write is in the final log of
 //!   every replica, despite crashes (R-HA-1, R-STOR-3). One seed in four
-//!   runs with `Ack::Memory` (E-0185): replicas acknowledge
-//!   writes still in the page cache, and a machine that loses power
-//!   forgets them. Its promise is kept as long as no other machine loses
-//!   power while one is down or recovering, so those seeds keep to that,
-//!   and must still lose nothing.
+//!   runs with `Ack::Memory` (E-0185, E-0189): replicas acknowledge
+//!   writes still only in the process's memory, and a node that stops
+//!   uncleanly forgets them. Its promise is kept as long as no other node
+//!   stops uncleanly while one is down or recovering, so those seeds keep
+//!   to that (such a node stops cleanly instead), and must still lose
+//!   nothing.
 //! - **No stale reads.** A strong read returns the record as of some log
 //!   index that includes every write acknowledged before the read began and
 //!   was already applied somewhere when the read returned (R-CONS-1).
@@ -79,7 +80,11 @@ fn seeds(n: u64) -> Vec<u64> {
 /// Seeds that once found a bug, run at every scale (R-VER-6). 61: a
 /// follower whose removal was in its log, not yet applied, was elected,
 /// then applied its own removal as leader, which raft-rs does not survive.
-const REGRESSIONS: &[u64] = &[61];
+/// 157: with `Ack::Memory`, a forgetful node gave up recovering while the
+/// one node that still held its committed entries was down, and was
+/// elected without them: a majority failure the simulation must not
+/// inject (E-0189).
+const REGRESSIONS: &[u64] = &[61, 157];
 
 fn tuning() -> Tuning {
     Tuning {
@@ -155,64 +160,41 @@ fn config(id: u64, seed: u64, ack: zeta_replica::Ack) -> ReplicaConfig {
 
 /// Log writes completed at moments the simulation picks, like the server's
 /// log-writer thread (E-0048); lost if the node crashes first. With
-/// `apart`, as with `Ack::Memory`, a job is first written (to
-/// the page cache) and later synced, each a step of its own.
+/// `in_memory`, as with `Ack::Memory`, a job counts as written once it is
+/// queued (E-0189).
 #[derive(Default)]
 struct QueueWriter {
-    apart: bool,
+    /// `Ack::Memory`: a job counts as written once submitted.
+    in_memory: bool,
     jobs: std::sync::Mutex<std::collections::VecDeque<zeta_replica::log::LogJob>>,
-    /// Written, not yet synced: each job's number and file.
-    unsynced: std::sync::Mutex<std::collections::VecDeque<(u64, zeta_core::vfs::VfsFile)>>,
-    written: std::sync::atomic::AtomicU64,
+    submitted: std::sync::atomic::AtomicU64,
     done: std::sync::atomic::AtomicU64,
-    /// Scenario tests: written jobs stay unsynced.
-    hold_syncs: std::sync::atomic::AtomicBool,
+    /// Scenario tests: submitted jobs stay queued.
+    hold_writes: std::sync::atomic::AtomicBool,
 }
 
 impl QueueWriter {
-    fn apart() -> QueueWriter {
+    fn in_memory() -> QueueWriter {
         QueueWriter {
-            apart: true,
+            in_memory: true,
             ..QueueWriter::default()
         }
     }
 
-    /// Take one step: sync the oldest written job if `sync` (and there is
-    /// one), else write the oldest queued one. Returns false if there was
+    /// Write and sync the oldest queued job. Returns false if there was
     /// nothing to do.
-    fn run_one(&self, sync: bool) -> bool {
-        use std::sync::atomic::Ordering::Release;
-        let hold = self.hold_syncs.load(std::sync::atomic::Ordering::Acquire);
-        let next = (self.apart && !hold && (sync || self.jobs.lock().unwrap().is_empty()))
-            .then(|| self.unsynced.lock().unwrap().pop_front())
-            .flatten();
-        if let Some((n, f)) = next {
-            f.sync_data().unwrap();
-            self.done.store(n, Release);
-            return true;
+    fn run_one(&self) -> bool {
+        if self.hold_writes.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
         }
         let Some(job) = self.jobs.lock().unwrap().pop_front() else {
             return false;
         };
         job.write().unwrap();
-        self.written.store(job.number, Release);
-        if self.apart {
-            self.unsynced
-                .lock()
-                .unwrap()
-                .push_back((job.number, job.file.clone()));
-        } else {
-            job.file.sync_data().unwrap();
-            self.done.store(job.number, Release);
-        }
+        job.file.sync_data().unwrap();
+        self.done
+            .store(job.number, std::sync::atomic::Ordering::Release);
         true
-    }
-
-    /// Sync everything written so far.
-    fn sync_written(&self) {
-        while !self.unsynced.lock().unwrap().is_empty() {
-            self.run_one(true);
-        }
     }
 
     /// A crash: some queued writes reached the file (in order), unsynced.
@@ -228,12 +210,14 @@ impl QueueWriter {
 
 impl zeta_replica::log::LogWriter for QueueWriter {
     fn submit(&self, job: zeta_replica::log::LogJob) -> std::io::Result<()> {
+        self.submitted
+            .store(job.number, std::sync::atomic::Ordering::Release);
         self.jobs.lock().unwrap().push_back(job);
         Ok(())
     }
 
     fn wait_all(&self) -> std::io::Result<()> {
-        while self.run_one(false) {}
+        while self.run_one() {}
         Ok(())
     }
 
@@ -242,7 +226,12 @@ impl zeta_replica::log::LogWriter for QueueWriter {
     }
 
     fn written(&self) -> std::io::Result<u64> {
-        Ok(self.written.load(std::sync::atomic::Ordering::Acquire))
+        let n = if self.in_memory {
+            &self.submitted
+        } else {
+            &self.done
+        };
+        Ok(n.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 
@@ -262,17 +251,17 @@ fn apart(seed: u64, vfs: &SimVfs, log_vfs: &SimVfs) {
 }
 
 /// complete log writes in the background.
-/// `rebooted`: its machine lost power since it last ran.
+/// `forgetful`: it stopped uncleanly since it last ran.
 fn open_replica(
     id: u64,
     seed: u64,
     cfg_seed: u64,
     vfs: &SimVfs,
     log_vfs: &SimVfs,
-    rebooted: bool,
+    forgetful: bool,
 ) -> (Replica, Option<Arc<QueueWriter>>) {
     let ack = if acks_memory(seed) {
-        zeta_replica::Ack::Memory { rebooted }
+        zeta_replica::Ack::Memory { forgetful }
     } else {
         zeta_replica::Ack::Disk
     };
@@ -293,7 +282,7 @@ fn open_replica(
         )
     } else {
         let w = Arc::new(if acks_memory(seed) {
-            QueueWriter::apart()
+            QueueWriter::in_memory()
         } else {
             QueueWriter::default()
         });
@@ -324,8 +313,9 @@ struct Node {
     forgotten_seen: u64,
     /// A slow disk: until then, no log write completes.
     disk_slow_until: u64,
-    /// Its machine lost power since the replica last opened.
-    power_lost: bool,
+    /// `Ack::Memory`: it stopped uncleanly since the replica last opened,
+    /// and may have forgotten what it acknowledged.
+    forgetful: bool,
     replica: Option<Replica>,
     /// While down: when it comes back.
     restart_at: u64,
@@ -639,9 +629,9 @@ struct Stats {
     applied_ahead: u64,
     slow_disks: u64,
     process_crashes: u64,
-    /// `Ack::Memory`: power losses, and followers found lacking
+    /// `Ack::Memory`: unclean stops, and followers found lacking
     /// entries they had acknowledged.
-    power_losses: u64,
+    forgetful_crashes: u64,
     forgotten: u64,
     /// Runs the linearizability checker passed, or could not decide
     /// within its budget.
@@ -678,7 +668,7 @@ impl Sim {
                     installs_seen: 0,
                     forgotten_seen: 0,
                     disk_slow_until: 0,
-                    power_lost: false,
+                    forgetful: false,
                     replica: Some(replica),
                     restart_at: 0,
                     batch: Vec::new(),
@@ -882,32 +872,44 @@ impl Sim {
     }
 
     fn crash(&mut self, id: u64) {
-        // With `Ack::Memory`, a power loss is safe only while
-        // every other machine holds what it acknowledged: none is down or
-        // recovering, and their writes reach the disk first.
-        let mut power_may_fail = true;
-        if acks_memory(self.seed) {
-            for o in self.nodes.iter().filter(|o| o.id != id) {
-                match &o.replica {
-                    Some(r) if !r.recovering() => {}
-                    _ => power_may_fail = false,
-                }
-            }
-            if power_may_fail {
-                for o in self.nodes.iter().filter(|o| o.id != id) {
-                    if let Some(w) = &o.writer {
-                        w.sync_written();
-                    }
-                }
-            }
-        }
+        // With `Ack::Memory`, a node may stop uncleanly, forgetting what
+        // it acknowledged but had not written, only while every other node
+        // and voter holds what it acknowledged: none is down, recovering,
+        // or wiped.
+        // Otherwise it stops cleanly, its log made durable first, as the
+        // server does on SIGTERM (E-0189).
+        let memory = acks_memory(self.seed);
+        let n = &self.nodes[(id - 1) as usize];
+        let voters = n.replica.as_ref().map(|r| r.voters()).unwrap_or_default();
+        let me = n.id;
+        // Every other voter, as this node knows them: a wiped node back
+        // as a new member holds nothing its old self acknowledged.
+        let may_forget = !memory
+            || voters.iter().filter(|&&v| v != me).all(|&v| {
+                self.nodes
+                    .iter()
+                    .any(|o| o.id == v && o.replica.as_ref().is_some_and(|r| !r.recovering()))
+            }) && self
+                .nodes
+                .iter()
+                .filter(|o| o.id != me)
+                .all(|o| o.replica.as_ref().is_some_and(|r| !r.recovering()))
+                && self.isolated.is_none_or(|(slot, _)| slot == id);
         let n = &mut self.nodes[(id - 1) as usize];
-        // Still recovering from an earlier power loss: like the server's
-        // `BOOT` file, the next start counts as a reboot too.
-        n.power_lost = n.replica.as_ref().is_some_and(|r| r.recovering());
+        // Still recovering: like the server, which records a clean stop
+        // only once its replicas have recovered, it starts forgetful again.
+        let recovering = n.replica.as_ref().is_some_and(|r| r.recovering());
+        n.forgetful = recovering || (memory && may_forget);
         n.replica = None;
         if let Some(w) = n.writer.take() {
-            w.crash(&mut self.rng);
+            if may_forget {
+                w.crash(&mut self.rng);
+            } else {
+                zeta_replica::log::LogWriter::wait_all(&*w).unwrap();
+            }
+        }
+        if memory && may_forget {
+            self.stats.forgetful_crashes += 1;
         }
         n.batch.clear();
         n.stalled_until = 0;
@@ -916,11 +918,7 @@ impl Sim {
         n.disk_slow_until = 0;
         // Half the crashes are the process's alone: the operating system
         // keeps what was written but not synced, until a later power loss.
-        if self.rng.chance(1, 2) && power_may_fail {
-            n.power_lost = true;
-            if acks_memory(self.seed) {
-                self.stats.power_losses += 1;
-            }
+        if self.rng.chance(1, 2) && may_forget {
             if n.log_vfs.same(&n.vfs) {
                 n.vfs = n.vfs.crash(&mut self.rng);
                 n.log_vfs = n.vfs.clone();
@@ -968,14 +966,17 @@ impl Sim {
                 let n = &self.nodes[(*id - 1) as usize];
                 n.replica.is_some() && self.now < n.disk_slow_until
             })
+            && !self.recovering_besides(id)
         {
             self.crash(id);
         }
         if self.nodes.iter().all(|n| !n.stalled(self.now)) && self.rng.chance(1, 1000) {
             let id = self.rng.range(1, NODES + 1);
             let until = self.now + self.rng.range(10, 400);
-            self.nodes[(id - 1) as usize].stalled_until = until;
-            self.stats.stalls += 1;
+            if !self.recovering_besides(id) {
+                self.nodes[(id - 1) as usize].stalled_until = until;
+                self.stats.stalls += 1;
+            }
         }
         if self.rng.chance(1, 3000)
             && let Some(id) = (1..=NODES).find(|id| {
@@ -997,10 +998,15 @@ impl Sim {
             }
         }
         // A lost disk: the node comes back empty, as a new replica, once
-        // the group is whole again (two lost disks of three lose data).
+        // the group is whole again (two lost disks of three lose data). It
+        // forgets more than an unclean stop, so with `Ack::Memory` it waits
+        // for any forgetful node to recover, as unclean stops do (E-0189).
         if self.membership
             && self.rng.chance(1, 4000)
-            && self.nodes.iter().all(|n| n.replica.is_some())
+            && self
+                .nodes
+                .iter()
+                .all(|n| n.replica.as_ref().is_some_and(|r| !r.recovering()))
             && self.members_settled()
         {
             // Once a slot is removed, the two left cannot lose a disk
@@ -1032,15 +1038,19 @@ impl Sim {
         let down = self.nodes.iter().filter(|n| n.replica.is_none()).count();
         if down == 0 && self.rng.chance(1, 1500) {
             let id = self.rng.range(1, NODES + 1);
-            self.crash(id);
+            if !self.recovering_besides(id) {
+                self.crash(id);
+            }
         }
         match self.isolated {
             Some((_, until)) if self.now >= until => self.isolated = None,
             None if self.rng.chance(1, 2000) => {
                 let id = self.rng.range(1, NODES + 1);
                 let until = self.now + self.rng.range(50, 2000);
-                self.isolated = Some((id, until));
-                self.stats.partitions += 1;
+                if !self.recovering_besides(id) {
+                    self.isolated = Some((id, until));
+                    self.stats.partitions += 1;
+                }
             }
             _ => {}
         }
@@ -1064,6 +1074,19 @@ impl Sim {
         })
     }
 
+    /// With `Ack::Memory`: whether a node other than `slot` is recovering
+    /// from an unclean stop, or down after one. Then `slot` must not fail,
+    /// stall or be cut off: a recovering node
+    /// gives up waiting after a while, and if the node that held what it
+    /// forgot is down then, a majority has failed and writes may be lost
+    /// (E-0189). Unclean stops are permitted only within that promise.
+    fn recovering_besides(&self, slot: u64) -> bool {
+        acks_memory(self.seed)
+            && self.nodes.iter().enumerate().any(|(i, n)| {
+                i as u64 + 1 != slot && n.replica.as_ref().map_or(n.forgetful, |r| r.recovering())
+            })
+    }
+
     /// Lose every disk of node `slot`: it comes back with an empty state
     /// and log under a new id, and joins the group.
     fn wipe(&mut self, slot: u64) {
@@ -1077,7 +1100,7 @@ impl Sim {
             n.vfs.clone()
         };
         // New data has nothing to forget.
-        n.power_lost = false;
+        n.forgetful = false;
         n.id = slot | (((n.id >> SLOT_BITS) + 1) << SLOT_BITS);
         if !self.removed_any() {
             self.stats.wipes += 1;
@@ -1202,7 +1225,7 @@ impl Sim {
                     self.seed + self.now,
                     &n.vfs,
                     &n.log_vfs,
-                    n.power_lost,
+                    n.forgetful,
                 );
                 n.replica = Some(r);
                 n.writer = w;
@@ -1225,9 +1248,7 @@ impl Sim {
             let Some(w) = n.writer.clone() else { continue };
             let mut ran = false;
             for _ in 0..self.rng.below(3) {
-                // Only split writers draw, so other seeds replay as before.
-                let sync = w.apart && self.rng.chance(1, 2);
-                ran |= w.run_one(sync);
+                ran |= w.run_one();
             }
             if ran && n.replica.is_some() && !n.stalled(self.now) {
                 self.ready(id);
@@ -2233,7 +2254,7 @@ fn replicated_group_is_consistent_under_faults() {
         total.applied_ahead += s.applied_ahead;
         total.slow_disks += s.slow_disks;
         total.process_crashes += s.process_crashes;
-        total.power_losses += s.power_losses;
+        total.forgetful_crashes += s.forgetful_crashes;
         total.forgotten += s.forgotten;
         total.linearized += s.linearized;
         total.undecided += s.undecided;
@@ -2281,11 +2302,11 @@ fn replicated_group_is_consistent_under_faults() {
             total.snapshot_installs > 0 && total.snapshot_chunks > 2 * total.snapshot_installs,
             "followers should catch up from snapshots fetched in several chunks"
         );
-        // spec: R-STOR-3 (E-0185)
+        // spec: R-STOR-3 (E-0185, E-0189)
         assert!(
             total.forgotten > 0,
-            "no follower forgot entries it acknowledged: {} power losses with Ack::Memory",
-            total.power_losses
+            "no follower forgot entries it acknowledged: {} unclean stops with Ack::Memory",
+            total.forgetful_crashes
         );
     }
 }
@@ -2410,11 +2431,11 @@ fn isolated_leader_never_serves_stale_reads() {
     eprintln!("reads served by the isolated leader: {served}, through its gate: {gate_served}");
 }
 
-/// `Ack::Memory` (E-0185): a write is committed by the leader
-/// and one follower, and that follower's machine loses power and forgets
-/// it.
+/// `Ack::Memory` (E-0185, E-0189): a write is committed by the leader
+/// and one follower, whose process stops before its log writer has
+/// written it, and so forgets it.
 /// - With the leader then cut off before the follower catches up, the
-///   rebooted follower must not help the third replica, which never had
+///   forgetful follower must not help the third replica, which never had
 ///   the write, elect a leader without it; once the old leader is back,
 ///   the write must survive. Without the recovery rule, it is lost.
 /// - With the leader staying, the follower must catch up from it. Without
@@ -2422,13 +2443,13 @@ fn isolated_leader_never_serves_stale_reads() {
 ///   takes the leader's commit index for a corrupt log.
 // spec: R-STOR-3, R-HA-1, R-VER-6
 #[test]
-fn a_rebooted_follower_neither_loses_a_write_nor_stalls() {
+fn a_forgetful_follower_neither_loses_a_write_nor_stalls() {
     for cut_leader in [true, false] {
-        power_loss_after_a_write(cut_leader);
+        crash_after_a_write(cut_leader);
     }
 }
 
-fn power_loss_after_a_write(cut_leader: bool) {
+fn crash_after_a_write(cut_leader: bool) {
     use zeta_replica::log::LogWriter as _;
     let (mut lost, mut ran) = (0, 0);
     let seeds = match std::env::var("ZETA_SEED") {
@@ -2463,11 +2484,11 @@ fn power_loss_after_a_write(cut_leader: bool) {
             2 => (3, 1),
             _ => (1, 2),
         };
-        // Only the leader and `a` take the write, which `a` writes but
-        // does not sync.
+        // Only the leader and `a` take the write, which `a` acknowledges
+        // but does not write.
         sim.isolated = Some((b, u64::MAX));
         if let Some(w) = &sim.nodes[(a - 1) as usize].writer {
-            w.hold_syncs
+            w.hold_writes
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         let pk = Tuple(vec![Component::U64(7)]);
@@ -2503,29 +2524,20 @@ fn power_loss_after_a_write(cut_leader: bool) {
         }
         let Some(index) = index else { continue };
         ran += 1;
-        // The leader's own copy is on disk; `a`'s is only in its page
-        // cache when its machine loses power.
+        // The leader's own copy is on disk; `a`'s is only in its process's
+        // memory when the process dies.
         if let Some(w) = &sim.nodes[(l - 1) as usize].writer {
             w.wait_all().unwrap();
         }
         {
             let n = &mut sim.nodes[(a - 1) as usize];
             n.replica = None;
-            if let Some(w) = n.writer.take() {
-                w.crash(&mut sim.rng);
-            }
+            n.writer = None;
             n.batch.clear();
             n.deferred_reads.clear();
             n.stalled_until = 0;
             n.missed_ticks = 0;
-            let same = n.log_vfs.same(&n.vfs);
-            n.vfs = n.vfs.crash(&mut sim.rng);
-            n.log_vfs = if same {
-                n.vfs.clone()
-            } else {
-                n.log_vfs.crash(&mut sim.rng)
-            };
-            n.power_lost = true;
+            n.forgetful = true;
             n.restart_at = sim.now + 20;
         }
         // Now `b` is back and, if `cut_leader`, the leader is cut off for
@@ -2562,7 +2574,7 @@ fn power_loss_after_a_write(cut_leader: bool) {
             let r = sim.nodes[(a - 1) as usize].replica.as_ref().unwrap();
             assert!(
                 r.applied() >= index && !r.recovering(),
-                "seed {seed}: the rebooted follower never caught up (applied {}, index {index})",
+                "seed {seed}: the forgetful follower never caught up (applied {}, index {index})",
                 r.applied()
             );
         }
@@ -2574,7 +2586,7 @@ fn power_loss_after_a_write(cut_leader: bool) {
     }
     eprintln!("leader cut off: {cut_leader}; ran {ran}, the follower forgot the write in {lost}");
     if std::env::var("ZETA_SEED").is_err() {
-        assert!(lost > 0, "no rebooted follower forgot the write");
+        assert!(lost > 0, "no forgetful follower forgot the write");
     }
 }
 
