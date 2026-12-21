@@ -5081,3 +5081,22 @@ k → 30.3-31.3 k requests per second (+7%); W1 (point reads by primary
 key) unchanged at 222-225 k, as the load generator on the same machine
 limits it.
 
+## E-0159 · 2026-12-21 · Dead end · A cache-line-blocked bloom filter gained nothing measurable
+
+**Context.** In a profile of the index scan (W4), the run point lookup
+was the largest CPU cost, and its bloom filter probes 7 bits spread over
+the whole filter, each a possible cache miss and a division.
+
+**Trial.** A filter of 512-bit lines, aligned to cache lines, where the
+hash picks a line by multiplication and all 7 bits fall in that line
+(the run format would have gone to 3). False positives at 10 bits a key
+stay under 2%.
+
+**Result.** Native W4, 3 interleaved runs: 30.8-31.1 k against 31.0-31.2
+k requests per second; in process, 4 M keys of 128 bytes, point reads
+from 4 threads 790-875 k against 846-869 k. Within noise, so the format
+was left as it is. The probes were not the cost: most of the time
+attributed to the lookup is the block search's key comparisons and the
+binary search of the block index, whose first keys are separate heap
+allocations.
+
