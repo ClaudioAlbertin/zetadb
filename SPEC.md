@@ -369,10 +369,11 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   - **Range delete.** `delete_range(ks, start, end)` deletes the records
     whose primary keys fall within the bounds, with the prefix semantics
     of `scan` (R-DATA-6), so a prefix deletes every key that starts with
-    it. It runs in steps: each step deletes at most 1000 records, as one
-    log entry, atomically, with their index entries and change feed
-    entries, and reports how many it deleted and whether more remain. The
-    whole is not atomic: a record written into the bounds behind the
+    it. It runs in steps: each step, on the range's leader, picks at most
+    1000 records as a strong read would see them, deletes each like a
+    `delete`, with its index entries and change feed entries, and reports
+    how many it deleted and where the next step starts. Neither a step
+    nor the whole is atomic: a record written into the bounds behind the
     steps survives, and a reader may see part of the deletion. The client
     runs the steps one after another until none remain.
 
@@ -409,8 +410,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   - [PROPOSED] **Held snapshots** (E-0152). Each page holds the scan's
     snapshot on the node that serves it for 60 s more, so a scan runs as
     long as its pages come less than a minute apart, up to an hour in all.
-    The client sends every page after the first to one node, picked from
-    the snapshot's timestamp. A node holds at most 4096 snapshots; a scan
+    The client sends every page of a scan, the first included, to one
+    node, picked from what the scan asks for. A node holds at most 4096 snapshots; a scan
     it cannot hold, or whose node is lost, has only the 30 s window. A
     snapshot nobody holds costs no history beyond the window.
 - **R-CONS-3** **Read modes.** Every read (`get`, `get_by`, `scan`) takes a

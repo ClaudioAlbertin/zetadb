@@ -719,7 +719,7 @@ impl Client {
                 })
                 .collect();
             let (now, later) = rest.split_at(held.len());
-            let items = now
+            let items: Vec<pb::Request> = now
                 .iter()
                 .zip(&held)
                 .map(|((_, op), &(session, seq))| pb::Request {
@@ -728,26 +728,47 @@ impl Client {
                     ..Default::default()
                 })
                 .collect();
-            let op = pb::request::Op::WriteMany(pb::WriteManyRequest { ops: items });
-            let (r, _) = self.send(op, range, None, deadline, &mut false).await?;
-            let pb::response::Result::WriteMany(w) = r else {
-                return Err(unavailable("unexpected response type"));
-            };
-            if w.results.len() != now.len() {
-                return Err(unavailable("a batch answered with the wrong count"));
-            }
-            for (&(i, _), r) in now.iter().zip(w.results) {
-                out[i] = Some(match r.result {
-                    Some(pb::response::Result::Write(w)) => wire::write_outcome_from_pb(w),
-                    Some(pb::response::Result::Error(e)) => {
-                        let e = wire::error_from_pb(e);
-                        if matches!(e, Error::SessionExpired) {
-                            self.expire(range, first.0);
-                        }
-                        Err(e)
-                    }
-                    _ => Err(unavailable("unexpected response type")),
+            // Items the server was too busy for go again, with the same
+            // origins, after a growing pause (R-LAT-4).
+            let mut todo: Vec<usize> = (0..now.len()).collect();
+            let mut pause = Duration::from_millis(5);
+            while !todo.is_empty() {
+                let op = pb::request::Op::WriteMany(pb::WriteManyRequest {
+                    ops: todo.iter().map(|&j| items[j].clone()).collect(),
                 });
+                let (r, _) = self.send(op, range, None, deadline, &mut false).await?;
+                let pb::response::Result::WriteMany(w) = r else {
+                    return Err(unavailable("unexpected response type"));
+                };
+                if w.results.len() != todo.len() {
+                    return Err(unavailable("a batch answered with the wrong count"));
+                }
+                let late = Instant::now() + pause >= deadline;
+                let mut busy = Vec::new();
+                for (&j, r) in todo.iter().zip(w.results) {
+                    let i = now[j].0;
+                    out[i] = Some(match r.result {
+                        Some(pb::response::Result::Write(w)) => wire::write_outcome_from_pb(w),
+                        Some(pb::response::Result::Error(e)) => {
+                            let e = wire::error_from_pb(e);
+                            match e {
+                                Error::Overloaded { .. } if !late => {
+                                    busy.push(j);
+                                    continue;
+                                }
+                                Error::SessionExpired => self.expire(range, first.0),
+                                _ => {}
+                            }
+                            Err(e)
+                        }
+                        _ => Err(unavailable("unexpected response type")),
+                    });
+                }
+                todo = busy;
+                if !todo.is_empty() {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(Duration::from_millis(200));
+                }
             }
             rest = later;
         }
@@ -863,18 +884,30 @@ impl Client {
         spread: bool,
         deadline: Instant,
     ) -> Result<(pb::response::Result, u64), Error> {
-        // A scan's pages after the first all go to one node, picked by
-        // their snapshot's timestamp: that node holds the snapshot's
-        // history while the scan runs (E-0152).
+        // All pages of one scan go to one node, picked from what the scan
+        // asks for, its first page included: the node that served the
+        // first page holds the snapshot's history while the scan runs
+        // (E-0152).
         let at = match &op {
-            pb::request::Op::Scan(s) if !s.cursor.is_empty() => {
-                zeta_core::Db::scan_cursor_ts(&s.cursor).ok()
+            pb::request::Op::Scan(s) => {
+                let mut fields = s.clone();
+                fields.cursor = Default::default();
+                fields.limit = 0;
+                // FNV-1a: the same scan picks the same node.
+                Some(
+                    fields
+                        .encode_to_vec()
+                        .iter()
+                        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                            (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+                        }),
+                )
             }
             _ => None,
         };
         let to = spread.then(|| {
             let i = match at {
-                Some(ts) => (ts.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize,
+                Some(h) => (h >> 32) as usize,
                 None => self.shared.next_seed.fetch_add(1, Ordering::Relaxed),
             };
             // The nearest nodes, if known (R-CONS-3); else any seed.

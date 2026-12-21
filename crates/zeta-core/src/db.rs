@@ -1462,7 +1462,6 @@ impl Db {
         meta_u64_in(&self.store.read(), self.sys, COMMIT_TS)
     }
 
-    /// The snapshot timestamp a scan cursor reads at (R-CONS-2).
     /// Keep the history of snapshot `ts` for a scan that reads at it, for
     /// [`PIN_IDLE_MS`] from `now` (a timestamp), and never more than
     /// [`PIN_MAX_MS`] past `ts` (R-CONS-2, E-0152). Every range sharing
@@ -1479,6 +1478,7 @@ impl Db {
                 .pin(ts, until, crate::hlc::from_millis(PIN_MARGIN_MS))
     }
 
+    /// The snapshot timestamp a scan cursor reads at (R-CONS-2).
     pub fn scan_cursor_ts(cursor: &[u8]) -> Result<u64> {
         Ok(split_cursor(cursor)?.0)
     }
@@ -1830,7 +1830,6 @@ impl Db {
     }
 }
 
-/// The range's state at one commit timestamp ([`Db::at`]).
 /// Read `pks` in order with `get` until the values read reach
 /// `max_bytes` (R-API-8).
 fn get_many_in(
@@ -1854,6 +1853,7 @@ fn get_many_in(
     Ok(out)
 }
 
+/// The range's state at one commit timestamp ([`Db::at`]).
 pub struct At<'a> {
     db: &'a Db,
     pub(crate) view: crate::lsm::ReadView,

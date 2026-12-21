@@ -5026,3 +5026,34 @@ timestamp, so a large batch is still one snapshot.
 Bulk load does not bypass the log, as TiKV's SST ingestion does: that
 would need its own path for replicas, indexes and change feeds, and
 nothing has measured the log as the bottleneck.
+
+## E-0158 · 2026-12-21 · Discovery · Fixes from the review of stage 4 and bulk operations
+
+A fresh agent reviewed this session's code against the spec. What it
+found, and what changed:
+
+- **Scan pages went to two nodes.** E-0152 sent a scan's later pages to
+  a node picked from the snapshot's timestamp, but the first page to any
+  node, so the node holding the snapshot was usually not the one asked
+  next. Every page now goes to one node picked from the scan's own
+  fields (keyspace, index, bounds, direction), the first included. A
+  three-node test sees one held snapshot in the cluster after a paged
+  scan; routing the first page apart gives two or three.
+- **A range delete skipped keys.** A step resumed after its last key,
+  and under a scan's prefix bounds "after (1)" also skips (1, x). It
+  now resumes at the last key, which it has deleted. A test whose first
+  step ends exactly on such a key deleted 1001 of 1006 records before.
+- **A range delete on a lagging leader.** A new leader that had not
+  applied every acknowledged write could miss records; the step now
+  picks its keys as a strong read does.
+- **Batched writes did not wait.** Each item went straight to the
+  request handler, so an item that met a cross-range transaction's lock,
+  or a keyspace not yet installed, returned that error where a single
+  write waits. Items now run through the same waiting loop. Items the
+  server is too busy for come back `Overloaded`; the client sends those
+  again with the same origins, after a growing pause, so a bulk load
+  slows down under backpressure instead of stopping.
+- **The spec promised atomic delete steps,** which E-0157 already said
+  they are not: R-API-8 now says neither a step nor the whole is atomic.
+- The one-minute minimum on the change feed retention is now checked
+  when a server starts, not only when the flag is parsed.

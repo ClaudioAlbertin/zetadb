@@ -617,6 +617,14 @@ impl Server {
     /// Open the node's data, start the replica thread and accept
     /// connections.
     pub async fn start(cfg: Config) -> Result<Server, Error> {
+        if cfg
+            .cdc_retention
+            .is_some_and(|r| r < Duration::from_secs(60))
+        {
+            return Err(Error::InvalidArgument(
+                "the change feed retention must be at least a minute".into(),
+            ));
+        }
         // The largest frame this node sends must fit what its peers accept:
         // an append of up to `max_msg_bytes` of entries plus one more entry
         // (a batch, plus the request that overflowed it), or a snapshot
@@ -2927,15 +2935,26 @@ async fn execute(
         Duration::from_millis(req.timeout_ms as u64)
     };
     let deadline = Instant::now() + timeout;
+    run_waiting(ctx, req, flags, deadline, || decode(body.clone())).await
+}
+
+/// Run a request; one that meets a cross-range transaction's lock did
+/// nothing: wait for the lock and run it again, from `again` (R-TXN-6).
+/// A read at a timestamp this replica has not resolved yet waits for it
+/// the same way (R-CONS-5), and so does a request for a keyspace its
+/// range has not installed yet (R-PART-6).
+async fn run_waiting(
+    ctx: &Arc<Ctx>,
+    req: pb::Request,
+    flags: u16,
+    deadline: Instant,
+    again: impl Fn() -> Result<pb::Request, Error>,
+) -> Result<pb::Response, Error> {
     let range = req
         .op
         .as_ref()
         .and_then(|op| wire::request_range(op, ctx.cfg.ranges, |k| ctx.locate(k)).ok())
         .unwrap_or(0);
-    // A request that meets a cross-range transaction's lock did nothing:
-    // wait for the lock and run it again, decoded afresh (R-TXN-6).
-    // A read at a timestamp this replica has not resolved yet waits for
-    // it the same way (R-CONS-5).
     let mut req = Some(req);
     let mut waiting = None;
     let mut unresolved = Duration::from_millis(1);
@@ -2943,7 +2962,7 @@ async fn execute(
     loop {
         let req = match req.take() {
             Some(r) => r,
-            None => decode(body.clone())?,
+            None => again()?,
         };
         match run(ctx, req, flags, deadline).await {
             Err(Error::Locked { anchor, id, .. }) => {
@@ -3246,19 +3265,25 @@ async fn run(
             }
             let start = wire::bound_from_pb(d.start)?;
             let end = wire::bound_from_pb(d.end)?;
-            let page = db.scan(&zeta_core::ScanRequest {
+            let req = zeta_core::ScanRequest {
                 keyspace: d.keyspace.clone(),
                 index: None,
                 start,
-                end: end.clone(),
+                end,
                 reverse: false,
                 limit: zeta_core::limits::MAX_BATCH_OPS as u32,
                 cursor: None,
-            })?;
+            };
+            // As a strong read: a new leader that has not yet applied
+            // every acknowledged write must not miss its records.
+            let page = strong_read(ctx, range, deadline, || db.scan(&req)).await?;
+            // The next step starts at the last key, not after it: under a
+            // scan's prefix bounds, "after (1)" would skip (1, x) too. The
+            // key itself is deleted by then.
             let next = page
                 .cursor
                 .and(page.items.last())
-                .map(|i| std::ops::Bound::Excluded(i.record.pk.clone()));
+                .map(|i| std::ops::Bound::Included(i.record.pk.clone()));
             let ops = page
                 .items
                 .iter()
@@ -3566,7 +3591,15 @@ async fn write_many_inner(
     let n = ops.len();
     for (i, op) in ops.into_iter().enumerate() {
         let ctx = ctx.clone();
-        set.spawn(async move { (i, Box::pin(run(&ctx, op, flags, deadline)).await) });
+        // As a request of its own: it waits for locks and installs too.
+        set.spawn(async move {
+            let again = op.clone();
+            let r = Box::pin(run_waiting(&ctx, op, flags, deadline, move || {
+                Ok(again.clone())
+            }))
+            .await;
+            (i, r)
+        });
     }
     let mut out: Vec<Option<pb::Response>> = vec![None; n];
     while let Some(r) = set.join_next().await {

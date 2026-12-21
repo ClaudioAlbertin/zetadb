@@ -2890,6 +2890,35 @@ async fn follower_reads_go_to_the_clients_zone() {
     }
     let last = [gets(1).await, gets(2).await, gets(3).await];
     assert!(last[0] > after[0] && last[2] > after[2], "{last:?}");
+    // Every page of a scan goes to one node, which holds its snapshot
+    // (E-0152): one held snapshot in the cluster, not one per page.
+    let held = |id: u64| {
+        let admin = nodes[&id].admin_addr.unwrap();
+        async move {
+            let (_, m) = admin_get(admin, "/metrics").await;
+            m.lines()
+                .find_map(|l| l.strip_prefix("zeta_storage_held_snapshots "))
+                .map_or(0, |v| v.parse::<u64>().unwrap())
+        }
+    };
+    let mut req = ScanRequest {
+        keyspace: "k".into(),
+        index: None,
+        start: std::ops::Bound::Unbounded,
+        end: std::ops::Bound::Unbounded,
+        reverse: false,
+        limit: 2,
+        cursor: None,
+    };
+    loop {
+        let p = bounded.scan(&req).await.unwrap();
+        match p.cursor {
+            Some(cur) => req.cursor = Some(cur),
+            None => break,
+        }
+    }
+    let total = held(1).await + held(2).await + held(3).await;
+    assert_eq!(total, 1, "the scan's pages went to one node");
 }
 
 /// Many records at one snapshot in one request, continued at the same
@@ -3062,4 +3091,48 @@ async fn batched_writes_load_and_range_deletes() {
         0
     );
     assert_eq!(count(Unbounded, Unbounded).await, 2000);
+}
+
+/// A range delete whose step ends on a key that longer keys extend still
+/// deletes those: the next step starts at the key, not after its prefix
+/// (R-API-8, R-DATA-4).
+// spec: R-API-8, R-DATA-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_delete_step_ending_on_a_prefix_misses_nothing() {
+    let server = Server::start(single_node_config()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("v", &[]).await.unwrap();
+    let put = |pk: Tuple| WriteOp::Put {
+        keyspace: "v".into(),
+        pk,
+        value: vec![1],
+        keys: None,
+        cond: None,
+    };
+    // 999 keys, then (1): the first step ends exactly there; then (1, j)
+    // and (2) after it.
+    let ops = (0..999u64)
+        .map(|i| put(tuple![0u64, i]))
+        .chain([put(tuple![1u64])])
+        .chain((0..5u64).map(|j| put(tuple![1u64, j])))
+        .chain([put(tuple![2u64])]);
+    assert_eq!(c.load(ops).await.unwrap(), 1006);
+    use std::ops::Bound::Unbounded;
+    assert_eq!(
+        c.delete_range("v", Unbounded, Unbounded).await.unwrap(),
+        1006
+    );
+    let page = c
+        .scan(&ScanRequest {
+            keyspace: "v".into(),
+            index: None,
+            start: Unbounded,
+            end: Unbounded,
+            reverse: false,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    assert!(page.items.is_empty(), "{:?}", page.items);
 }

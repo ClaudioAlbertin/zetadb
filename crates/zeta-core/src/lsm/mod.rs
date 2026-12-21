@@ -501,6 +501,7 @@ impl Lsm {
 
     /// How many snapshots are pinned.
     pub fn pins(&self) -> usize {
+        // Invariant: no code panics while holding this lock.
         self.pins.lock().expect("pins lock poisoned").len()
     }
 
