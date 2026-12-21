@@ -1355,7 +1355,8 @@ mod tests {
         Arc::new(Block::parse(block(&[(PUT, &[0; 8], &vec![0; n])]), 0).unwrap())
     }
 
-    // E-0160: the head search finds what a search of whole keys finds.
+    // spec: R-DATA-5, R-DATA-6 (keys order as their bytes); E-0160: the
+    // head search finds what a search of whole keys finds.
     #[test]
     fn index_heads_search_as_whole_keys() {
         let mut rng = 7u64;
@@ -1393,7 +1394,7 @@ mod tests {
         }
     }
 
-    // E-0156, E-0157
+    // spec: R-STOR-1 (only verified blocks are cached); E-0156, E-0157
     #[test]
     fn block_cache_shards_and_fullness() {
         for (bytes, shards) in [
@@ -1408,10 +1409,16 @@ mod tests {
             assert!(c.shard_bytes * c.shards.len() <= bytes);
             assert!(!c.is_full());
         }
-        // A cache too small for a block counts as full at once.
+        // A cache too small for a block counts as full at once, and keeps
+        // what it holds.
         let c = BlockCache::new(1024);
         c.insert(1, 0, cached(4000));
         assert!(c.is_full() && c.get(1, 0).is_none());
+        let c = BlockCache::new(8 << 10);
+        c.insert(1, 0, cached(100));
+        assert!(!c.is_full());
+        c.insert(1, 4096, cached(9000));
+        assert!(c.is_full() && c.get(1, 0).is_some() && c.get(1, 4096).is_none());
         // Otherwise only once it evicts.
         let c = BlockCache::new(64 << 10);
         for off in 0..15 {
