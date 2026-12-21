@@ -637,6 +637,15 @@ How to use it:
 
 ## Issues
 
+- T-089 · 2026-12-21 · The replication simulation fails at
+  `ZETA_SEED=305`: `replicated_group_is_consistent_under_faults` finds
+  node 1 at 23 160 ms seeing members `[1, 2, 3]` where the others see
+  `[1, 2, 65539]`, so a membership change has not reached it. It fails
+  the same way at 7665540, before the site and docs work, and the
+  nearest membership change is 064eb9c (a leader that applies its own
+  removal steps down). Caught by the full tier; not yet investigated.
+  Consensus logic, so a fix needs the owner's approval.
+
 - T-063 · 2026-12-18 · Open points from the review of commit timestamps
   and versions (E-0123, E-0124):
   - a history floor at a snapshot install, so reads below it are refused
