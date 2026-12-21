@@ -132,9 +132,18 @@ impl Target for Fdb {
             } => {
                 let tries = AtomicU64::new(0);
                 let r = db
-                    .run(|trx, _| {
+                    .run(|trx, maybe_committed| {
                         tries.fetch_add(1, Ordering::Relaxed);
                         async move {
+                            // After an unknown commit outcome `run` tries
+                            // again; the order is then placed only if the
+                            // earlier attempt did not commit it, or stock
+                            // and credit would be taken twice.
+                            if maybe_committed.into()
+                                && trx.get(&kv::order(id), false).await?.is_some()
+                            {
+                                return Ok(());
+                            }
                             let credit = trx.get(&kv::customer(customer), false);
                             let stock: Vec<_> = lines
                                 .iter()

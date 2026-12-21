@@ -78,6 +78,13 @@ fn main() {
                 )
             }
             "--pod-name" => pod_name = Some(val()),
+            "--ack" => {
+                cfg.ack = match val().as_str() {
+                    "disk" => zeta_server::Ack::Disk,
+                    "memory" => zeta_server::Ack::Memory { rebooted: false },
+                    _ => usage("--ack is disk or memory"),
+                }
+            }
             _ => usage(&format!("unknown argument {a}")),
         }
     }
@@ -171,7 +178,7 @@ fn init_logs() -> tracing_appender::non_blocking::WorkerGuard {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
     );
     std::process::exit(2)
 }

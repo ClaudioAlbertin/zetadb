@@ -8,6 +8,10 @@
 #          leaders spread over the nodes (R-PART-5). Only the range count
 #          differs. No W7: its keyspaces may lie in different ranges.
 #
+# zeta3mem (on request) three nodes with `--ack memory` (E-0185,
+#          E-0187): a write is acknowledged once two of the three have it
+#          in their page cache, and fsynced in the background.
+#
 # Every node gets a 1 GiB block cache. ZETA_ARGS adds server flags, for
 # experiments with one configuration.
 
@@ -37,6 +41,13 @@ run_zeta3() {
   echo "== Zeta, 3 nodes"
   start_zeta 3
   run_bench zeta zeta-3node --url "$ZETA3"
+  stop zeta-n1 zeta-n2 zeta-n3
+}
+
+run_zeta3mem() {
+  echo "== Zeta, 3 nodes, --ack memory"
+  start_zeta 3 --ack memory
+  run_bench zeta zeta-3node-ack-memory --url "$ZETA3"
   stop zeta-n1 zeta-n2 zeta-n3
 }
 

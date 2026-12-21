@@ -44,25 +44,20 @@ OPTIONS:
     --out FILE          append one JSON object per result to FILE
     --label TEXT        a name for this setup in the results
     --keyspaces N       zeta: spread the records over N keyspaces (default 1)
-    --redis-waitaof L,R redis: after each write, wait until it is in the
-                        append-only file on L local and R replica nodes
     --maria-engine E    mariadb: InnoDB (default) or RocksDB (MyRocks)
     --order-style S     postgres, mariadb: how W8 places an order.
                         lock (default): an interactive transaction that
                         locks the rows it changes (SELECT ... FOR UPDATE);
                         serializable (postgres): no locks, SERIALIZABLE,
                         retried when it fails; advisory (postgres): an
-                        advisory lock per customer and item instead;
-                        procedure: one call to a stored procedure, the
-                        best case, which few applications use
+                        advisory lock per customer and item instead
 ";
 
 /// W8's ways of placing an order, and the targets that have each.
-const ORDER_STYLES: [(&str, &[&str]); 4] = [
+const ORDER_STYLES: [(&str, &[&str]); 3] = [
     ("lock", &["postgres", "mariadb"]),
     ("serializable", &["postgres"]),
     ("advisory", &["postgres"]),
-    ("procedure", &["postgres", "mariadb"]),
 ];
 
 /// The highest `--rate`: far above what one load generator can send.
@@ -97,7 +92,6 @@ pub struct Config {
     pub out: Option<String>,
     pub label: String,
     pub keyspaces: u64,
-    pub redis_waitaof: Option<(u32, u32)>,
     pub maria_engine: String,
     /// `--order-style`, if given.
     pub order_style: Option<String>,
@@ -141,7 +135,6 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         out: None,
         label: String::new(),
         keyspaces: 1,
-        redis_waitaof: None,
         maria_engine: "InnoDB".into(),
         order_style: None,
     };
@@ -182,13 +175,6 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
             "--out" => c.out = Some(v()?.to_string()),
             "--label" => c.label = v()?.to_string(),
             "--keyspaces" => c.keyspaces = number(a, v()?)?,
-            "--redis-waitaof" => {
-                let v = v()?;
-                let (l, r) = v
-                    .split_once(',')
-                    .ok_or("--redis-waitaof takes LOCAL,REPLICAS")?;
-                c.redis_waitaof = Some((number(a, l)?, number(a, r)?));
-            }
             "--maria-engine" => c.maria_engine = v()?.to_string(),
             "--order-style" => c.order_style = Some(v()?.to_string()),
             _ => return Err(format!("unknown argument {a}")),

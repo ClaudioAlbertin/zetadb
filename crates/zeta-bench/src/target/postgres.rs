@@ -2,7 +2,10 @@
 //!
 //! Table `bench (id, tenant, ext UNIQUE, version, value)` with an index
 //! on `(tenant, id)`; W7 adds `accounts` (with `CHECK (balance >= 0)`) and
-//! `transfers`. A write is acknowledged once committed, durable on the
+//! `transfers`, and a transfer is an interactive transaction: one UPDATE
+//! moves the amount between both accounts, the CHECK refuses an
+//! overdraft, then the transfer is recorded and committed, 4 round trips.
+//! A write is acknowledged once committed, durable on the
 //! nodes `synchronous_commit` and the standbys' settings require (the
 //! benchmark scripts set those up). Postgres needs a connection per
 //! concurrent request; a client's `--inflight` requests pipeline on it.
@@ -20,12 +23,13 @@
 //!   SERIALIZABLE, tried again when Postgres refuses to serialize them.
 //! - `advisory`: an advisory lock per customer and item, taken in one
 //!   statement in a fixed order, in place of the row locks.
-//! - `procedure`: one call to a PL/pgSQL function doing the same work in
-//!   the server: one round trip, the best Postgres can do, though few
-//!   applications keep their logic there.
+//!
+//! No style uses a stored procedure: applications keep this logic in
+//! their own code.
 //!
 //! An interactive transaction needs its connection to itself, so a
-//! client's `--inflight` orders take turns on it, as on a pool.
+//! client's `--inflight` transfers and orders take turns on it, as on a
+//! pool.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -57,7 +61,6 @@ enum Style {
     Lock,
     Serializable,
     Advisory,
-    Procedure,
 }
 
 struct Statements {
@@ -66,6 +69,7 @@ struct Statements {
     update: Statement,
     scan: Statement,
     transfer: Statement,
+    record: Statement,
     customer: Statement,
     customer_lock: Statement,
     stock: Statement,
@@ -75,7 +79,6 @@ struct Statements {
     charge: Statement,
     order: Statement,
     lines: Statement,
-    place: Statement,
 }
 
 async fn connect(cfg: &Config) -> Client {
@@ -116,27 +119,7 @@ impl Target for Postgres {
                  CREATE TABLE customer (id bigint PRIMARY KEY, credit bigint NOT NULL CHECK (credit >= 0));
                  CREATE TABLE orders (id bigint PRIMARY KEY, customer bigint NOT NULL, total bigint NOT NULL);
                  CREATE TABLE order_line (order_id bigint NOT NULL, item bigint NOT NULL, qty bigint NOT NULL,
-                                          price bigint NOT NULL, PRIMARY KEY (order_id, item));
-                 CREATE OR REPLACE FUNCTION place_order(o bigint, cust bigint, items bigint[], qtys bigint[])
-                 RETURNS boolean LANGUAGE plpgsql AS $$
-                 DECLARE
-                   credit_left bigint;
-                   short bigint;
-                   amount bigint;
-                 BEGIN
-                   SELECT credit INTO credit_left FROM customer WHERE id = cust FOR UPDATE;
-                   PERFORM 1 FROM stock WHERE item = ANY(items) ORDER BY item FOR UPDATE;
-                   SELECT count(*) FILTER (WHERE s.qty < t.q), coalesce(sum(t.q * i.price), 0)::bigint
-                     INTO short, amount
-                     FROM unnest(items, qtys) AS t(it, q) JOIN stock s ON s.item = t.it JOIN item i ON i.id = t.it;
-                   IF short > 0 OR amount > credit_left THEN RETURN false; END IF;
-                   UPDATE stock s SET qty = s.qty - t.q FROM unnest(items, qtys) AS t(it, q) WHERE s.item = t.it;
-                   UPDATE customer SET credit = credit - amount WHERE id = cust;
-                   INSERT INTO orders VALUES (o, cust, amount);
-                   INSERT INTO order_line
-                     SELECT o, t.it, t.q, i.price FROM unnest(items, qtys) AS t(it, q) JOIN item i ON i.id = t.it;
-                   RETURN true;
-                 END $$;",
+                                          price bigint NOT NULL, PRIMARY KEY (order_id, item));",
             )
             .await
             .expect("create tables");
@@ -159,15 +142,18 @@ impl Target for Postgres {
                     "SELECT id, tenant, ext, version, value FROM bench WHERE tenant = $1 ORDER BY id LIMIT 100",
                 )
                 .await,
-                // One round trip. Both rows are locked in index order, so
-                // opposite transfers cannot deadlock; the CHECK constraint
-                // refuses an overdraft, which aborts the whole statement.
+                // Both rows change in one statement, locked in index order,
+                // so opposite transfers cannot deadlock; the CHECK
+                // constraint refuses an overdraft.
                 transfer: prepare(
                     &c,
-                    "WITH u AS (UPDATE accounts SET balance = balance + CASE WHEN id = $1 THEN -$3::bigint ELSE $3::bigint END
-                                WHERE id IN ($1, $2) RETURNING id)
-                     INSERT INTO transfers (id, debit, credit, amount)
-                     SELECT $4, $1, $2, $3 WHERE (SELECT count(*) FROM u) = 2",
+                    "UPDATE accounts SET balance = balance + CASE WHEN id = $1 THEN -$3::bigint ELSE $3::bigint END
+                     WHERE id IN ($1, $2)",
+                )
+                .await,
+                record: prepare(
+                    &c,
+                    "INSERT INTO transfers (id, debit, credit, amount) VALUES ($1, $2, $3, $4)",
                 )
                 .await,
                 customer: prepare(&c, "SELECT credit FROM customer WHERE id = $1").await,
@@ -200,7 +186,6 @@ impl Target for Postgres {
                      SELECT $1, i, q, p FROM unnest($2::bigint[], $3::bigint[], $4::bigint[]) AS t(i, q, p)",
                 )
                 .await,
-                place: prepare(&c, "SELECT place_order($1, $2, $3, $4)").await,
             };
             conns.push(Conn {
                 c,
@@ -213,7 +198,6 @@ impl Target for Postgres {
             Some("serializable") => Style::Serializable,
             Some("advisory") => Style::Advisory,
             // Invariant: cli accepts only the styles postgres has.
-            Some("procedure") => Style::Procedure,
             Some(s) => unreachable!("--order-style {s}"),
         };
         Postgres {
@@ -235,6 +219,30 @@ impl Target for Postgres {
             let _turn = conn.txn.lock().await;
             return self.order(conn, id, customer, lines).await;
         }
+        if let Op::Transfer {
+            id,
+            debit,
+            credit,
+            amount,
+        } = *op
+        {
+            let _turn = conn.txn.lock().await;
+            return match transfer(conn, id, debit, credit, amount).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    // The transaction is aborted; end it before the next.
+                    c.batch_execute("ROLLBACK")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if e.code() == Some(&SqlState::CHECK_VIOLATION) {
+                        // Insufficient funds: a valid outcome that changes nothing.
+                        Ok(())
+                    } else {
+                        Err(format!("transfer {id}: {}", explain(&e)))
+                    }
+                }
+            };
+        }
         match *op {
             Op::Read(id) => c.query_one(&s.read, &[&(id as i64)]).await.map(|_| ()),
             Op::Insert(id) => c
@@ -254,30 +262,9 @@ impl Target for Postgres {
                 .await
                 .map(|_| ()),
             Op::Scan(t) => c.query(&s.scan, &[&(t as i64)]).await.map(|_| ()),
-            Op::Transfer {
-                id,
-                debit,
-                credit,
-                amount,
-            } => match c
-                .execute(
-                    &s.transfer,
-                    &[
-                        &(debit as i64),
-                        &(credit as i64),
-                        &(amount as i64),
-                        &(id as i64),
-                    ],
-                )
-                .await
-            {
-                // Insufficient funds: a valid outcome that changes nothing.
-                Err(e) if e.code() == Some(&SqlState::CHECK_VIOLATION) => Ok(()),
-                r => r.map(|_| ()),
-            },
-            Op::Order { .. } => unreachable!("orders are placed above"),
+            Op::Transfer { .. } | Op::Order { .. } => unreachable!("handled above"),
         }
-        .map_err(|e| e.to_string())
+        .map_err(|e| explain(&e))
     }
 
     async fn open_accounts(&self, records: u64) {
@@ -364,6 +351,32 @@ impl Target for Postgres {
     }
 }
 
+/// An error with the server's code and message: tokio-postgres's own
+/// text for a server error is only "db error".
+fn explain(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(d) => format!("{} {}", d.code().code(), d.message()),
+        None => e.to_string(),
+    }
+}
+
+/// A W7 transfer, as an interactive transaction: 4 round trips.
+async fn transfer(
+    conn: &Conn,
+    id: u64,
+    debit: u64,
+    credit: u64,
+    amount: u64,
+) -> Result<(), tokio_postgres::Error> {
+    let (c, s) = (&conn.c, &conn.s);
+    let (id, d, cr, a) = (id as i64, debit as i64, credit as i64, amount as i64);
+    c.batch_execute("BEGIN").await?;
+    let moved = c.execute(&s.transfer, &[&d, &cr, &a]).await?;
+    assert_eq!(moved, 2, "both accounts exist");
+    c.execute(&s.record, &[&id, &d, &cr, &a]).await?;
+    c.batch_execute("COMMIT").await
+}
+
 impl Postgres {
     /// W8, tried again after a serialization failure or a deadlock, up to
     /// [`MAX_ATTEMPTS`] times. Locks are always taken in one order, so a
@@ -377,18 +390,6 @@ impl Postgres {
     ) -> Result<(), String> {
         let items: Vec<i64> = lines.iter().map(|&(i, _)| i as i64).collect();
         let qtys: Vec<i64> = lines.iter().map(|&(_, q)| q as i64).collect();
-        if self.style == Style::Procedure {
-            // Placed or declined (false), both valid outcomes.
-            return conn
-                .c
-                .query_one(
-                    &conn.s.place,
-                    &[&(id as i64), &(customer as i64), &items, &qtys],
-                )
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-        }
         for attempt in 1..=MAX_ATTEMPTS {
             match self
                 .try_order(conn, id, customer, lines, &items, &qtys)
@@ -407,7 +408,7 @@ impl Postgres {
                             | Some(&SqlState::T_R_DEADLOCK_DETECTED)
                     );
                     if !again || attempt == MAX_ATTEMPTS {
-                        return Err(format!("order {id}: {e}"));
+                        return Err(format!("order {id}: {}", explain(&e)));
                     }
                     self.retries.fetch_add(1, Ordering::Relaxed);
                 }
@@ -447,7 +448,6 @@ impl Postgres {
                 c.execute(&s.advisory, &[&keys]).await?;
                 (&s.customer, &s.stock)
             }
-            Style::Procedure => unreachable!("placed in one call"),
         };
         let credit: i64 = c.query_one(credit_stmt, &[&cust]).await?.get(0);
         let stock = c.query(stock_stmt, &[&items]).await?;

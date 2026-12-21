@@ -328,9 +328,10 @@ async fn order(c: &Client, id: u64, customer: u64, lines: &[(u64, u64)]) -> Resu
         conditions: vec![],
         ops,
     };
+    // A resend after an unknown outcome cannot apply the order twice: the
+    // order's put requires it not to exist, so a second application aborts.
     match c.txn(&txn).await.map_err(|e| e.to_string())? {
         TxnOutcome::Committed(_) => Ok(()),
-        // Out of stock or not enough credit: a declined order.
         // Declined, for want of stock or credit or both: every failed part
         // is a checked add that would have gone below zero.
         TxnOutcome::Aborted(failed)

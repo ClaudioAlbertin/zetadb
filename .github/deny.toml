@@ -40,9 +40,12 @@ allow = [
     "0BSD",
     "Unlicense",
     "MPL-2.0",
+    # webpki-roots (through ureq) ships Mozilla's root certificates
+    # under this permissive data licence.
+    "CDLA-Permissive-2.0",
 ]
 
-# Workspace crates are `publish = false` and carry no license field.
+# Workspace crates are `publish = false`, so their own (MIT) licence is not checked.
 [licenses.private]
 ignore = true
 

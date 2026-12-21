@@ -60,6 +60,7 @@ use zeta_proto::{
     self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_HELLO, MSG_PEER,
     MSG_PROBE, MSG_PROBE_REPLY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, ipb, pb,
 };
+pub use zeta_replica::Ack;
 pub use zeta_replica::Tuning;
 use zeta_replica::raft::prelude::Message as RaftMessage;
 use zeta_replica::store::Store;
@@ -200,6 +201,11 @@ pub struct Config {
     /// the default day. Each log entry carries its leader's value, so
     /// nodes may differ while it is being changed.
     pub cdc_retention: Option<Duration>,
+    /// When a write counts as held by a replica (E-0185): durable on
+    /// disk (the default), or in the page cache with
+    /// `Ack::Memory`, for the whole node. Provisional: the
+    /// proposal makes it a keyspace's choice.
+    pub ack: Ack,
 }
 
 impl Default for Config {
@@ -224,6 +230,7 @@ impl Default for Config {
             changes: true,
             zone: None,
             cdc_retention: None,
+            ack: Ack::Disk,
         }
     }
 }
@@ -421,6 +428,8 @@ struct Ctx {
     members: Members,
     /// Latched once the cluster has formed ([`Ctx::formed`]).
     formed: AtomicBool,
+    /// The log writer, for how far the disk lags (R-STOR-3).
+    log: Arc<logwriter::ThreadWriter>,
     /// Range 0's voters when the node started: the slots it founded the
     /// cluster with, if it did.
     founders: Vec<u64>,
@@ -706,7 +715,15 @@ impl Server {
             .map(|_| Arc::new(AtomicBool::new(false)))
             .collect();
         let queued = wake_queued.clone();
-        let writer = logwriter::ThreadWriter::spawn(move || {
+        let (ack, boot) = match cfg.ack {
+            Ack::Disk => (Ack::Disk, None),
+            Ack::Memory { .. } => {
+                let (rebooted, boot) = rebooted(&cfg)?;
+                (Ack::Memory { rebooted }, boot)
+            }
+        };
+        let sync_apart = ack != Ack::Disk;
+        let writer = logwriter::ThreadWriter::spawn(sync_apart, move || {
             let Some(txs) = wake.upgrade() else {
                 return;
             };
@@ -735,11 +752,12 @@ impl Server {
                 seed,
                 record_applied: false,
                 hlc: hlc.clone(),
+                ack,
             },
             &ranges,
             vfs,
             log_vfs,
-            writer,
+            writer.clone(),
         )
         .map_err(|e| Error::Storage(e.to_string()))?;
         // Each range's voters come from its log once it exists (E-0110):
@@ -815,6 +833,7 @@ impl Server {
             .enumerate()
         {
             let driver = Driver {
+                boot: boot.clone(),
                 leaders: leaders.clone(),
                 status: status.clone(),
                 gauges: gauges.clone(),
@@ -888,6 +907,7 @@ impl Server {
             id,
             members,
             formed: AtomicBool::new(formed),
+            log: writer.clone(),
             founders: {
                 let mut f = stored.clone();
                 f.sort_unstable();
@@ -1037,6 +1057,9 @@ impl Server {
 
 /// Owns the node's ranges; runs on its own thread.
 struct Driver {
+    /// After a restart of the machine, with `Ack::Memory`: told
+    /// as each replica recovers.
+    boot: Option<Arc<BootMark>>,
     leaders: Arc<Vec<AtomicU64>>,
     /// Each range's replication state, published for the admin endpoint.
     status: Arc<Vec<metrics::RangeStatus>>,
@@ -1400,6 +1423,11 @@ impl Driver {
         let periods = 1 + ((now - self.next_tick).as_nanos() / tick.as_nanos()) as u64;
         for (_, mut x) in self.store.replicas_mut() {
             x.tick_elapsed(periods);
+            if x.take_recovered()
+                && let Some(b) = &self.boot
+            {
+                b.recovered();
+            }
         }
         self.next_tick += tick * periods as u32;
     }
@@ -2058,6 +2086,61 @@ fn removed_error(slot: u64) -> Error {
         "node {slot} was removed from the cluster; to bring it back, admit it \
          and start it with empty data"
     ))
+}
+
+/// Whether the machine restarted since this node's replicas last all held
+/// what their leaders had committed (`Ack::Memory`, E-0185):
+/// the log may lack writes that were only in the page cache. The data
+/// directory's `BOOT` file keeps Linux's boot id from then. A node on new
+/// data has nothing to forget; without a boot id to compare, any start
+/// counts as a restart.
+///
+/// After a restart, `BOOT` is rewritten only once every replica has
+/// recovered ([`BootMark`]), so a process that stops before then still
+/// starts as rebooted.
+fn rebooted(cfg: &Config) -> Result<(bool, Option<Arc<BootMark>>), Error> {
+    let now = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_string());
+    let before = match std::fs::read_to_string(cfg.data.join("BOOT")) {
+        Ok(s) => Some(s.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(unavailable(e)),
+    };
+    let rebooted = has_data(cfg) && (now.is_none() || before != now);
+    let Some(now) = now.filter(|now| before.as_ref() != Some(now)) else {
+        return Ok((rebooted, None));
+    };
+    if !rebooted {
+        write_file(&cfg.data, "BOOT", &format!("{now}\n"))?;
+        return Ok((false, None));
+    }
+    let mark = BootMark {
+        recovering: AtomicU64::new(u64::from(cfg.ranges)),
+        dir: cfg.data.clone(),
+        id: now,
+    };
+    Ok((true, Some(Arc::new(mark))))
+}
+
+/// The boot id to record once each of the node's replicas has recovered
+/// from a restart of its machine.
+struct BootMark {
+    recovering: AtomicU64,
+    dir: PathBuf,
+    id: String,
+}
+
+impl BootMark {
+    /// A replica recovered: the last one records the boot id.
+    fn recovered(&self) {
+        if self.recovering.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Err(e) = write_file(&self.dir, "BOOT", &format!("{}\n", self.id))
+        {
+            // The next start counts as a restart again: safe, only slower.
+            tracing::warn!(error = %e, "cannot record the boot id");
+        }
+    }
 }
 
 /// Write `name` in `dir` durably, replacing it at once.

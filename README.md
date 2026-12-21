@@ -6,17 +6,19 @@ horizontally, survives the loss of a whole availability zone without losing
 a committed write, and is designed for low, predictable latency.
 
 Zeta targets the workloads that today default to Postgres or DynamoDB,
-including those with the strictest correctness requirements. It is meant to be equally practical to self-host on
-Kubernetes and to offer as a managed cloud service.
+including those with the strictest correctness requirements. It is meant
+to be equally practical to self-host on Kubernetes and to offer as a
+managed cloud service.
 
-**Status: early development, not ready for use.** Zeta runs a fixed set
-of replicated ranges on one node or more, with transactions across them,
-read modes served by any replica, and change feeds. Ranges do not yet
-split or move by themselves, and there are no backups. See
-[ROADMAP.md](ROADMAP.md).
+**Status: early development, not ready for use.** A cluster runs on one
+node or three, with a fixed set of replicated ranges (every node holds a
+copy of each), transactions across them, four read modes served by any
+fresh-enough replica, change feeds, a Helm chart, and commands to remove
+nodes and evacuate a zone. Ranges do not yet split or move by
+themselves, and there are no backups. See [ROADMAP.md](ROADMAP.md).
 
-To use it: [the client guide](docs/client.md) and [deploying and
-operating Zeta](docs/operations.md).
+To use it: [the client guide](docs/client.md) and [running a Zeta
+cluster](docs/cluster.md). The website's source is in [site/](site/).
 
 ## The idea
 
@@ -33,10 +35,29 @@ Zeta keeps the first and drops the second:
 - **Strong consistency by default.** Reads are serializable and never stale,
   and need no special clocks.
 - **Atomic single operations**, including all of their index updates.
-  Conditional writes give compare-and-set, and transactions span any
+  Conditional writes give compare-and-set, bounded atomic add changes
+  counters and balances with no read first, and transactions span any
   keys, across ranges.
 - **Change feeds** stream every change, with watermarks at which a
   consumer holds a consistent copy.
+
+In Rust, a record with a unique email index, written once and found two
+ways:
+
+```rust
+db.create_keyspace("users", &[IndexDef::new("by_email", true)]).await?;
+
+db.write(&WriteOp::Put {
+    keyspace: "users".into(),
+    pk: tuple![1u64],
+    value: br#"{"name":"Ada"}"#.to_vec(),
+    keys: Some(vec![IndexKey::new("by_email", tuple!["ada@example.com"])]),
+    cond: Some(Condition::NotExists),
+}).await?;
+
+let ada = db.get("users", &tuple![1u64]).await?;
+let same = db.get_by("users", "by_email", &tuple!["ada@example.com"]).await?;
+```
 
 ## Goals, in priority order
 
@@ -58,9 +79,17 @@ The full list, with non-goals and principles, is in [SPEC.md §1](SPEC.md).
 
 - Each range of keys is a **Raft group** (raft-rs), with three replicas in
   different zones. The Raft log is each node's only write-ahead log; many
-  writes share one fsync.
+  writes share one fsync. A write is acknowledged once a majority has it
+  on disk; a provisional `--ack memory` setting acknowledges once it is in
+  a majority's page cache instead.
 - The leader serves strong reads from a **lease**, without a network round
-  trip.
+  trip. Commit timestamps come from hybrid logical clocks, so
+  cross-range transactions need no timestamp service, and any replica
+  that is fresh enough serves the relaxed read modes.
+- Storage is Zeta's own **LSM engine**, with MVCC and values of 512 bytes
+  or more in separate blob files. In our tests it writes about twice as
+  fast as RocksDB, with under half its write amplification for 1 KiB
+  values.
 - Clients speak a framed **protobuf** protocol over TCP, find the leader by
   themselves, and retry only what is safe to retry.
 
@@ -68,35 +97,44 @@ Details are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Early numbers
 
-Here is how one replicated range on one node (2 CPUs, 2 GiB, all writes
-durable) compares with the same container setup for other databases. 64
-clients with one request outstanding each, 200 k records of 1 KiB, 20 s
-per workload; operations per second, one run, 2026-12-18 (full results in
-[BENCHMARKS.md](BENCHMARKS.md)).
+One Zeta node against one Postgres 17, each in a container with 2 CPUs
+and 2 GiB, every write durable before it is acknowledged. 200 k records
+of 1 KiB, 64 clients with one request outstanding each; one run,
+2026-12-21. Operations per second, p99 latency in brackets. Each system
+places an order or moves money the way its applications usually do: on
+Postgres, an interactive transaction that locks the rows it changes.
 
-| | Point read | Insert with 2 indexes | Update |
+| | Zeta | Postgres 17 | Zeta ÷ Postgres |
 |---|---|---|---|
-| Zeta | 177 k | 20.4 k | 15.0 k |
-| Postgres 17 | 66 k | 23.5 k | 11.9 k |
-| Redis 7 (AOF, fsync always) | 192 k | 14.2 k | 12.7 k |
-| TiKV 8.5 (transactional API) | 37 k | 3.8 k | 4.1 k |
+| Place an order (W8: stock, credit, order and lines; a few hot items) | 18.3 k (8.5 ms) | 2.0 k (388 ms) | 9.2× |
+| Ledger transfer | 28.4 k (5.2 ms) | 15.2 k (36 ms) | 1.9× |
+| Point read | 189.6 k (1.0 ms) | 71.6 k (1.8 ms) | 2.6× |
+| Insert with 2 indexes | 33.6 k (5.6 ms) | 24.1 k (23 ms) | 1.4× |
+| Update | 27.1 k (12 ms) | 10.1 k (39 ms) | 2.7× |
+| Mixed, 70% reads | 46.8 k (5.6 ms) | 34.7 k (34 ms) | 1.35× |
+| Scan of 100 via an index | 5.9 k (22 ms) | 7.9 k (83 ms) | 0.75× |
 
-With 16 requests outstanding per client, as an application with a
-connection pool and many concurrent requests would have (one node, same
-setup, one run each, 2026-12-18; Zeta from its rerun with jemalloc,
-Postgres from the run that moved its large values to blob files):
+A Postgres order holds row locks on the customer and on each item's
+stock across its round trips, so the orders for a best-seller run one
+at a time. Zeta's order is a read of the prices, then one transaction of
+bounded adds and puts that lock nothing. On three nodes the gap widens
+to 16× (11.4 k orders a second against Postgres with two synchronous
+standbys, 0.7 k), and Zeta also places 3.1× what Redis does with a Lua
+script and 3.5× what MariaDB's InnoDB does. The index scan is the one
+loss in this run; that morning's three rounds had the two level.
 
-| | Point read | Insert with 2 indexes |
-|---|---|---|
-| Zeta | 274 k | 78.6 k |
-| Postgres 17 | 130 k | 24.0 k |
+Other results, from earlier runs and builds:
+- **Hot accounts:** with transfers concentrated on a few accounts, Zeta
+  did 26.5 k a second against Postgres's 4.4 k (p99 7.7 ms against
+  291 ms), because its atomic adds do not wait on row locks.
+- **Requests in flight:** with 16 outstanding per client, Zeta inserted
+  78.6 k records a second against 24.0 k.
 
 Write numbers on this host vary by up to about 40% between runs, because
-they follow the disk's fsync latency. With one request in flight per
-client, Postgres still leads on inserts; with more in flight Zeta pulls
-well ahead. The full comparison, including three-node clusters, SQLite,
-FoundationDB and the earlier history, is in [BENCHMARKS.md](BENCHMARKS.md)
-and [EVOLUTION.md](EVOLUTION.md).
+they follow the disk's fsync latency. The comparison with MariaDB,
+Redis, SQLite, TiKV and FoundationDB, the storage engine against
+RocksDB, and the history are in [BENCHMARKS.md](BENCHMARKS.md) and
+[EVOLUTION.md](EVOLUTION.md).
 
 ## How the project works
 
@@ -153,4 +191,4 @@ starting with Go, are planned.
 
 ## License
 
-Not decided yet (SPEC Q-22).
+[MIT](LICENSE).

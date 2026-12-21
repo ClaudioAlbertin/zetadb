@@ -109,3 +109,4 @@ Design proposals built on these notes live in
 | [duckdb.md](duckdb.md) | DuckDB: columnar storage and vectorised execution | 2026-12-17 |
 | [sqlite.md](sqlite.md) | SQLite, its testing, and its replicated variants | 2026-12-17 |
 | [redis-family.md](redis-family.md) | Redis, Valkey, Dragonfly and KeyDB | 2026-12-17 |
+| [durability-modes.md](durability-modes.md) | Trading durability for latency through replication: Postgres, MongoDB, Kafka, Redpanda, etcd, TiKV, CockroachDB, Cassandra | 2026-12-21 |

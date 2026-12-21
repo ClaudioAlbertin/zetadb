@@ -10,7 +10,10 @@ and Zeta spreads them over a cluster of nodes, keeps copies of each
 record on several of them (three by default) and carries on when a node
 fails. From the
 application's side, it behaves like one database that never loses an
-acknowledged write and, by default, never returns stale data.
+acknowledged write and, by default, never returns stale data. (A cluster
+can be run to acknowledge writes from memory instead, for speed; then a
+majority of its machines losing power, or their operating system
+crashing, at once can lose the last writes. See `--ack` in [running a Zeta cluster](cluster.md).)
 
 ## Contents
 
@@ -154,13 +157,17 @@ let mixed = tuple!["eu-west", -5i64, true, 2.5f64, b"raw".as_slice()];
 
 The component types are `u64`, `i64`, `f64`, `bool`, strings, bytes,
 UUIDs, timestamps and null. The macro converts `u64`, `u32`, `i64`,
-`i32`, `f64`, `bool`, `&str`, `String`, `Vec<u8>` and `&[u8]`. For the
-other three, write the `Component` yourself:
+`i32`, `f64`, `bool`, `&str`, `String`, `Vec<u8>`, `&[u8]` and
+`uuid::Uuid`. For the other two, write the `Component` yourself:
 
 ```rust
-let k = tuple![Component::Uuid(*id.as_bytes()), Component::Timestamp(micros_since_epoch)];
+let k = tuple![customer_id, Component::Timestamp(micros_since_epoch)]; // customer_id: Uuid
 let n = tuple![Component::Null];
 ```
+
+UUIDs sort by their bytes. A version 7 UUID starts with its creation
+time, so keys made of them sort oldest first, which makes "newest first"
+a reverse scan.
 
 Types are part of the key. `tuple![1u64]` and `tuple![1i64]` are two
 different keys, and a plain `1` is an `i32`, which becomes an `i64`.
@@ -898,7 +905,7 @@ let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
 | `db.evacuate_zone(zone)` | Removes every node of a zone. |
 
 Each returns the list of nodes after the change. The `zeta` command
-does the same from a shell; see [operations](operations.md).
+does the same from a shell; see [running a Zeta cluster](cluster.md).
 
 ## Errors
 

@@ -5846,3 +5846,186 @@ scans during writes. If reads should trigger work again, the designs
 to try are a merge that is abandoned as soon as write debt appears, or
 one that merges level-0 runs only with each other, leaving level 1 to
 write-paced compaction. Block heads, the first half of E-0173, stay.
+
+## E-0180 · 2026-12-21 · Reversal · No stored procedures in the SQL targets
+
+E-0161 measured W8 on Postgres and MariaDB a second way, as one call to
+a stored procedure, and E-0159 ran MariaDB's W7 transfer as one. The
+owner ruled both out: applications keep this logic in their own code,
+not in the database, so a procedure measures a case almost nobody runs
+and flatters the SQL systems by saving the round trips their users
+actually pay. Both now use interactive transactions only: MariaDB's
+transfer takes four round trips (begin, one UPDATE that moves the amount
+between both accounts in key order, the INSERT, commit), and W8 keeps
+Postgres's lock, serializable and advisory styles and MariaDB's lock
+style. Postgres's W7 transfer is still a single statement, not a
+procedure; whether it should become an interactive transaction too is
+open (T-072).
+
+## E-0181 · 2026-12-21 · Reversal · Postgres's W7 transfer is an interactive transaction
+
+E-0076 ran a Postgres transfer as one statement, a CTE that updates
+both balances and inserts the transfer row: one round trip. It is the
+fastest form Postgres has, but few applications could write it, so it
+flattered Postgres just as the stored procedures of E-0180 did. At the
+owner's request the transfer is now what MariaDB's is: begin, one UPDATE
+that moves the amount between both accounts (locked in index order, so
+opposite transfers cannot deadlock, and refused by the CHECK on an
+overdraft), the INSERT of the transfer, commit; four round trips, with
+the connection held for the whole transaction. The W7 numbers in
+BENCHMARKS.md predate this and are to be measured again.
+
+## E-0182 · 2026-12-21 · Reversal · Redis is measured on one node only
+
+The benchmark ran Redis a second way, a primary and two replicas with
+every write followed by `WAITAOF 1 1`, so that an acknowledged write was
+fsynced on two of three nodes like Raft's majority. The owner dropped
+it. Redis's replication is asynchronous and its failover is not
+consensus: a promoted replica can lose writes `WAITAOF` acknowledged, so
+the setup never matched Zeta's guarantee, and it measured mostly the
+extra round trip. It also ran with 64 connections against the single
+node's 8, which made the two disagree on write throughput for reasons
+unrelated to replication. Redis stays in the comparison as one node with
+`appendfsync always`; the `--redis-waitaof` option is gone with it.
+
+## E-0183 · 2026-12-21 · Decision · Three opt-in durability modes, to be measured first
+
+Affects: R-STOR-3, R-HA-1, Q-26, Q-24.
+
+The owner wants Zeta to offer the trade other systems offer: Postgres
+run with asynchronous standbys, quorum systems that count a write as
+durable once it is replicated in memory. The proposal
+(proposals/durability-modes.md) describes three modes beside the
+default: `replicated` (a majority holds the write in its page cache,
+fsynced within a bound), `async` (the leader acknowledges under its
+lease and replicates behind) and `memory` (never fsynced, a replicated
+cache), all opt-in per keyspace, with Raft's term and vote fsynced in
+every mode because forgetting a vote can elect two leaders.
+
+Two findings shaped it. Acknowledging from the page cache rather than
+process memory costs microseconds and survives the failure most likely
+to hit every replica at once, a crash on the same log entry, since
+replicas apply deterministically with assertions on. And `async` keeps
+the cluster correct only if reads see committed state alone, versions
+are never reused after a lost write, cross-range transactions still wait
+for a majority, and the leader acknowledges only under its lease; a
+leader without a lease would take writes beside its successor during a
+partition.
+
+The plan is to measure before building: tmpfs directories stand in for
+`replicated` and `memory`, one voter with two learners for `async`. The
+design questions stay open until the owner answers them.
+
+## E-0184 · 2026-12-21 · Decision · The memory-only mode is deferred
+
+Affects: E-0183, Q-26.
+
+The owner set the memory-only mode of E-0183 aside: it may come later,
+and then as an entirely ephemeral cluster that writes nothing to disk,
+not even the Raft log, rather than a keyspace mode that writes and never
+fsyncs. Its restarted nodes would rejoin as new members, since they
+cannot remember their votes. Work goes to `replicated`
+and `async`.
+
+## E-0185 · 2026-12-21 · Decision · `replicated` durability, node-wide for now
+
+Affects: E-0183, R-STOR-3, Q-26.
+
+The `replicated` mode of E-0183 now exists, behind a provisional
+node-wide setting (`--durability replicated`), so it can be measured
+before the owner decides how a keyspace chooses it. Durable stays the
+default, and the item stays [PROPOSED].
+
+**What it does.** A second log thread does the fsyncs. The writer
+reports each batch once it is in the page cache, and the replica counts
+an entry as held from then on, so followers acknowledge and the leader
+commits without waiting for a disk. The writer stays at most 1024 jobs
+ahead of the fsyncs, and `zeta_log_unsynced_jobs` reports how far.
+Three things still wait for the fsync: a ready that changes the term
+or vote, a snapshot install, and the engine's freezes, which the
+freeze rule keeps behind the synced log. A machine that restarts finds
+out from Linux's boot id. The data directory's `BOOT` file keeps the
+id, and it is rewritten only once every range has recovered, so a
+process that stops during recovery starts as rebooted again.
+
+**Raft assumes a node never forgets what it acknowledged.** A machine
+that loses power does, and three changes cover it:
+- The leader resends. raft-rs takes a rejection below what it believes a
+  follower holds for a stale message and drops it, so the leader would
+  never resend the lost entries. It now resets that follower's progress
+  and probes from where the follower's log ends.
+- The follower speaks up. A heartbeat's commit index comes with no
+  entries to check against. After a power loss, the follower's log may
+  end before it, which raft-rs treats as fatal. Or the lost writes may
+  uncover another term's entries at those indexes, which the follower
+  would then commit. So a follower takes a heartbeat's commit index
+  only as far as an append of this term confirmed its log. Beyond that,
+  it answers with a rejection naming that index, which starts the
+  resend even when the leader has nothing new to send.
+- A rebooted node waits before it votes. Until its leader's appends
+  have confirmed its log through that leader's commit index, it neither
+  votes nor campaigns. With its vote, the third node, which may never
+  have had a committed entry, could be elected and overwrite it. The
+  simulator found this: a write committed by the leader and one
+  follower, and the leader cut off after that follower rebooted.
+
+The fresh-agent review found the uncovered entries, and that recovery
+first ended once the log was merely long enough, which those entries
+also satisfy.
+
+**The limit.** A rebooted node that has had no leader for ten election
+timeouts votes again, since every machine may have restarted and the
+cluster must come back. So a power loss together with the leader cut off
+for that long can lose the writes the rebooted node forgot. That is two
+failures at once, which `replicated` does not promise to survive.
+
+**How it is checked.** One simulation seed in four runs `replicated`.
+There, a machine loses power only while every other node is up and has
+synced, which is the single failure the mode promises to survive, and
+every acknowledged write must still survive. A scenario test commits a
+write on the leader and one follower, cuts that follower's power, and
+either keeps the leader or cuts it off. Removing the resend, the
+heartbeat rule or the recovery rule makes that test fail. No test yet
+builds the uncovered-entries case itself (TODO T-088).
+
+## E-0186 · 2026-12-21 · Discovery · A leader can apply its own removal
+
+Affects: R-REPL-4, E-0185.
+
+A voter can be elected with its own removal already in its log but not
+yet applied. That happens when the leader that proposed the removal is
+lost right after committing it, before the removed voter learns the
+commit index. Once the new leader applies the change, raft-rs 0.7 keeps
+it as leader, and its own code marks that branch as untested. The next
+commit then panics, because the leader is missing from its own progress
+table. `must_hand_off` only stops a leader from proposing its own
+removal; it does nothing about this case. A leader that applies its own
+removal now steps down, and the remaining voters elect a leader among
+themselves.
+
+A `replicated` simulation seed found it (61, now a regression seed). The
+same sequence can happen in a durable cluster when the leader crashes;
+the `replicated` seeds just reached it first.
+
+## E-0187 · 2026-12-21 · Decision · The durability setting is `ack`: `disk`, `memory`, `leader`
+
+Affects: E-0183, E-0185, R-STOR-3, Q-26.
+
+The owner pointed out that `replicated` is a poor name, since every
+mode replicates. The modes differ in what a write waits for before it
+is acknowledged, so the setting is now `ack`, and its values name that
+wait. `disk` (was `durable`) waits until a majority has fsynced the
+write. `memory` (was `replicated`) waits until it is in a majority's
+memory. `leader` (was `async`, not built) waits for the leader alone.
+The flag is `--ack disk|memory`, and the code's enum is `Ack`. The
+deferred cluster that never writes to disk is called `ephemeral`, which
+keeps `memory` free. Earlier entries keep the old names.
+
+## E-0188 · 2026-12-21 · Decision · Zeta is MIT licensed
+
+Affects: Q-22.
+
+The owner chose the MIT licence, which answers Q-22 on the permissive
+side: anyone may use, change and offer Zeta, cloud providers included,
+as long as the copyright notice travels with it. The text is in
+`LICENSE`, and every crate declares it through the workspace.

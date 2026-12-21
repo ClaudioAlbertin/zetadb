@@ -17,6 +17,18 @@ How to use it:
 
 ## Now
 
+- T-088 · 2026-12-21 · `--ack memory` (E-0185, E-0187), still to do:
+  - Test the case where power loss uncovers another term's entries under
+    a follower's last index. The heartbeat rule stops it from committing
+    them, but no test builds it: it needs a follower that fsynced old
+    uncommitted entries, then held their replacements only in memory.
+  - Test the writer's bound blocking, an fsync failure on the sync
+    thread, and dropping the writer while it waits on the bound.
+  - Let a keyspace choose its mode instead of the node-wide
+    `--ack` setting (Q-26).
+  - Measure it on the SSD against `--ack disk`, with network delay between
+    the nodes.
+
 - T-087 · 2026-12-21 · `scripts/bench/run.sh` cannot run prebuilt
   binaries. The script it replaced took `ZETA_BIN`, a directory of
   `zeta-server`, `zeta-bench` and `libfdb_c.so`, to compare server
@@ -31,10 +43,11 @@ How to use it:
   marks unverified; settle the p99 target per operation (10 ms is only
   the default) and whether arrivals should be Poisson; then measure every
   target's rated capacity and rewrite BENCHMARKS.md's headline around it.
-  W8 (E-0161) has no results yet: run it on every target, then write the
-  proposal on logic Zeta's transactions cannot express (server-side
-  scripts against richer operations or R-TXN-5), citing them. Its
-  MariaDB procedure and MyRocks behaviour are unverified.
+  W8 (E-0161) has its first closed-loop run (BENCHMARKS.md, 2026-12-21,
+  every target but FoundationDB): write the proposal on logic Zeta's
+  transactions cannot express (server-side scripts against richer
+  operations or R-TXN-5), citing it, and run FoundationDB's W8. Its
+  MyRocks behaviour is unverified.
   The TiKV target drops an optimistic transaction that failed part way
   without rolling it back, which the client library turns into a panic;
   W8 rolls back, W2 and W3 do not yet.
@@ -149,7 +162,7 @@ How to use it:
   namespace cannot follow leaders: nodes report leaders by their peer
   addresses, which the chart makes short pod names
   (`zeta-0.zeta-peers:7400`) that resolve only in the namespace. Found
-  while writing docs/operations.md. Options: give peers fully qualified
+  while writing docs/cluster.md. Options: give peers fully qualified
   names, or let a node advertise a client address of its own, separate
   from its peer address (needed anyway for clients outside Kubernetes,
   behind NAT or a load balancer).
@@ -524,7 +537,7 @@ How to use it:
   ([raft-rs.md](research/raft-rs.md)).
 - T-008 · 2026-12-17 · BENCHMARKS.md still shows results from before
   leveled compaction. Refresh it from a full stage-2 run, including the
-  3-node Postgres quorum (`pgsync`) and the 3-node Redis shard (`redis3`).
+  3-node Postgres quorum (`pgsync`).
 
 ## Later
 
@@ -535,9 +548,8 @@ How to use it:
 - T-009 · 2026-12-17 · Relaxed durability (R-STOR-3, Q-26, E-0070): a
   majority in memory or the leader alone, the bound on disk lag, how it is
   chosen. Benchmark it like for like against the others' relaxed modes:
-  Postgres with `synchronous_commit = off` (3 nodes too), Redis's 3-node
-  shard with `WAIT 1` and `appendfsync everysec` (`redis3` today waits
-  for fsyncs with `WAITAOF`), RocksDB without a log sync.
+  Postgres with `synchronous_commit = off` (3 nodes too), Redis with
+  `appendfsync everysec`, RocksDB without a log sync.
 - T-024 · 2026-12-17 · Real-cluster histories are now checked by an
   end-to-end test (E-0080), but it is weak: seeded bugs that the
   simulator catches pass it. Record histories in the benchmark driver

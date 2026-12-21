@@ -198,6 +198,7 @@ component_from!(&str, v => Component::String(v.to_string()));
 component_from!(String, v => Component::String(v));
 component_from!(Vec<u8>, v => Component::Bytes(v));
 component_from!(&[u8], v => Component::Bytes(v.to_vec()));
+component_from!(uuid::Uuid, v => Component::Uuid(*v.as_bytes()));
 
 /// A key: an ordered list of components.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -430,5 +431,20 @@ mod tests {
         assert!(Tuple::decode(&[TAG_U64, 1, 2]).is_err());
         assert!(Tuple::decode(&[TAG_STRING, b'a']).is_err());
         assert!(Tuple::decode(&[0xEE]).is_err());
+    }
+
+    // spec: R-DATA-4
+    #[test]
+    fn uuids_convert_and_sort_by_their_bytes() {
+        let early = uuid::Uuid::from_bytes([
+            0x01, 0x93, 0xa1, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 9,
+        ]);
+        let late = uuid::Uuid::from_bytes([
+            0x01, 0x93, 0xc6, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let t = tuple![early];
+        assert_eq!(t.0, vec![Component::Uuid(*early.as_bytes())]);
+        // A UUIDv7 starts with its timestamp, so later ones sort after.
+        assert!(tuple![early].encode() < tuple![late].encode());
     }
 }

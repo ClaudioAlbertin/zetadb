@@ -8,8 +8,8 @@
 #
 # Usage: scripts/bench/run.sh [TARGET...]
 #   With no targets, the default set:
-#     zeta1 zeta3 postgres pgsync mariadb myrocks redis redis3 sqlite tikv fdb
-#   On request only: zeta3r galera3 tigerbeetle. `all` runs every target.
+#     zeta1 zeta3 postgres pgsync mariadb myrocks redis sqlite tikv fdb
+#   On request only: zeta3r zeta3mem galera3 tigerbeetle. `all` runs every target.
 #
 # Settings, as environment variables:
 #   MODE         closed (default): peak throughput, clients waiting for
@@ -54,8 +54,8 @@ for f in "$HERE"/targets/*.sh; do
   source "$f"
 done
 
-DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb myrocks redis redis3 sqlite tikv fdb"
-ALL_TARGETS="$DEFAULT_TARGETS zeta3r galera3 tigerbeetle"
+DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb myrocks redis sqlite tikv fdb"
+ALL_TARGETS="$DEFAULT_TARGETS zeta3r zeta3mem galera3 tigerbeetle"
 if [ $# -eq 0 ]; then
   read -ra targets <<< "$DEFAULT_TARGETS"
 elif [ "$*" = all ]; then

@@ -1,4 +1,4 @@
-# Deploying and operating Zeta
+# Running a Zeta cluster
 
 This guide covers running Zeta as a single node, as a cluster of
 machines you manage yourself, and on Kubernetes with the Helm chart. It
@@ -20,9 +20,10 @@ yet keep data in it that exists nowhere else.
   docker build -f deploy/Dockerfile -t zeta:dev .
   ```
 
-- **One data directory** on a durable disk. Every write is fsynced
-  before it is acknowledged, so the disk's sync latency is the floor of
-  write latency: local NVMe is best, network block storage works.
+- **One data directory** on a durable disk. By default every write is
+  fsynced before it is acknowledged, so the disk's sync latency is the
+  floor of write latency: local NVMe is best, network block storage
+  works. `--ack memory` trades that guarantee for speed (below).
 - **Two ports**: 7400 for clients and peers (one framed protocol for
   both), and the admin endpoint on the client port plus 1000 (8400),
   for health checks, metrics and a status page.
@@ -73,6 +74,7 @@ Other flags:
 | `--log-dir DIR` | Keep the replication log on a separate volume, so the storage engine's background writes do not slow the log's fsyncs. The log directory and the data directory belong together; move or delete them together. Both carry the same random store id, and a node refuses a pair that does not match. |
 | `--admin ADDR` or `--admin off` | Where the admin endpoint listens, instead of the client port plus 1000. The chart's probes need it, so keep it on under Kubernetes. |
 | `--cache-mb N` | Block cache size. |
+| `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in memory, and each node fsyncs in the background, at most 1024 log writes behind (`zeta_log_unsynced_jobs`). Writes are much faster, and nothing is lost when processes crash or restart, even all at once. Acknowledged writes are lost only if a majority of machines lose power or their kernel within that window: a process crash is not enough. After its machine restarts, a node takes no part in elections until it has caught up from the leader. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
 
 A node learns its zone from the environment variable `ZETA_ZONE`, or
 under Kubernetes from its node's `topology.kubernetes.io/zone` label. It
@@ -174,6 +176,9 @@ Main metrics:
   resolved timestamp trails the clock, and so how stale a change feed or
   a follower read of it can be. Normally about a second; growing values
   mean the range cannot advance, for example because it has no leader.
+- `zeta_log_unsynced_jobs`: with `--ack memory`, log writes this node
+  has acknowledged but not yet fsynced, which a power loss could take
+  from it. Always 0 with `--ack disk`.
 
 ### Logs
 

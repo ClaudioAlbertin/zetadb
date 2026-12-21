@@ -25,8 +25,7 @@ LEDGER_TARGETS="zeta postgres mariadb"
 # W8's other ways of placing an order, each run again after the default.
 order_styles() {
   case $1 in
-    postgres) echo serializable advisory procedure ;;
-    mariadb) echo procedure ;;
+    postgres) echo serializable advisory ;;
   esac
 }
 
@@ -133,7 +132,7 @@ client() {
 # The results of this run as tables.
 summary() {
   [ -s "$OUT" ] || return 0
-  docker run --rm -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out $IMG \
-    /bin/zeta/zeta-bench report "/out/$(basename "$OUT")"
+  docker run --rm -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \
+    -e LD_LIBRARY_PATH=/bin/zeta $IMG /bin/zeta/zeta-bench report "/out/$(basename "$OUT")"
   echo "results: $OUT"
 }
