@@ -267,6 +267,7 @@ impl RunWriter {
                     file: None,
                 })
                 .collect(),
+            scans: Default::default(),
         })
     }
 }
@@ -293,6 +294,9 @@ pub struct Run {
     /// The blob files the run points into. The engine attaches their
     /// files before it installs or opens the run.
     pub blobs: Vec<BlobRef>,
+    /// Scans that have opened a cursor on the run while it was in level
+    /// 0: what level 0's runs cost readers (E-0162).
+    pub scans: std::sync::atomic::AtomicU64,
 }
 
 impl Run {
@@ -358,6 +362,8 @@ impl Run {
             let r = Arc::new(Block {
                 data: r,
                 offsets: Vec::new(),
+                skip: 0,
+                heads: Vec::new(),
             });
             self.cache.insert(num, REGION_KEY | start, r.clone());
             if (off - start + len) as usize <= r.data.len() {
@@ -388,6 +394,8 @@ impl Run {
             let block = Arc::new(Block {
                 data: r,
                 offsets: Vec::new(),
+                skip: 0,
+                heads: Vec::new(),
             });
             return checked(at(block, from));
         }
@@ -402,6 +410,8 @@ impl Run {
         let block = Arc::new(Block {
             data: v,
             offsets: Vec::new(),
+            skip: 0,
+            heads: Vec::new(),
         });
         if !self.cache.is_full() {
             self.cache.insert(num, off, block.clone());
@@ -500,6 +510,7 @@ impl Run {
             entries,
             last: Vec::new(),
             blobs: Vec::new(),
+            scans: Default::default(),
         };
         // The largest key is the last entry of the last block.
         if let Some(i) = run.index.len().checked_sub(1) {
@@ -608,7 +619,7 @@ impl Run {
         }
         let mut b = self.first_block_for(key);
         let block = self.block(b)?;
-        let mut i = block.partition_point(|k| k < key);
+        let mut i = block.seek(key, false);
         let mut block = block;
         // The key's versions, newest first, across blocks if need be.
         loop {
@@ -644,6 +655,22 @@ pub struct Block {
     data: Vec<u8>,
     /// Offset of each entry in `data`.
     offsets: Vec<u32>,
+    /// The length of the prefix every key in the block shares, and the
+    /// 4 bytes after it of each key, big-endian and zero-padded: a search
+    /// compares these integers and reads the keys' bytes only on a tie,
+    /// as the index does (E-0160). Empty for blob regions.
+    skip: usize,
+    heads: Vec<u32>,
+}
+
+/// The 4 bytes of `b` from `skip` on, big-endian, zero-padded: ordered as
+/// the keys are where they differ (see [`index_heads`]).
+fn block_head(b: &[u8], skip: usize) -> u32 {
+    let b = b.get(skip..).unwrap_or(&[]);
+    let mut a = [0u8; 4];
+    let n = b.len().min(4);
+    a[..n].copy_from_slice(&b[..n]);
+    u32::from_be_bytes(a)
 }
 
 impl Block {
@@ -681,7 +708,45 @@ impl Block {
             offsets.push(pos as u32);
             pos = end;
         }
-        Ok(Block { data: buf, offsets })
+        let mut block = Block {
+            data: buf,
+            offsets,
+            skip: 0,
+            heads: Vec::new(),
+        };
+        if block.len() > 1 {
+            // Sorted, so the first and last keys share the least.
+            let (a, b) = (block.key(0), block.key(block.len() - 1));
+            block.skip = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+            block.heads = (0..block.len())
+                .map(|i| block_head(block.key(i), block.skip))
+                .collect();
+        }
+        Ok(block)
+    }
+
+    /// The first entry whose key is not below `key` (or, with `or_equal`,
+    /// above it), by heads where `key` shares the block's prefix.
+    fn seek(&self, key: &[u8], or_equal: bool) -> usize {
+        let below = |o: Order| o == Order::Less || (or_equal && o == Order::Equal);
+        if self.heads.is_empty() || self.key(0).get(..self.skip) != key.get(..self.skip) {
+            return self.partition_point(|k| below(k.cmp(key)));
+        }
+        let h = block_head(key, self.skip);
+        let rest = &key[self.skip..];
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let o = self.heads[mid]
+                .cmp(&h)
+                .then_with(|| self.key(mid)[self.skip..].cmp(rest));
+            if below(o) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     pub fn len(&self) -> usize {
@@ -737,20 +802,21 @@ impl Block {
     /// The entries within the bounds, as a range of entry numbers.
     fn range(&self, lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> std::ops::Range<usize> {
         let start = match lo {
-            Bound::Included(l) => self.partition_point(|k| k < l.as_slice()),
-            Bound::Excluded(l) => self.partition_point(|k| k <= l.as_slice()),
+            Bound::Included(l) => self.seek(l, false),
+            Bound::Excluded(l) => self.seek(l, true),
             Bound::Unbounded => 0,
         };
         let end = match hi {
-            Bound::Included(h) => self.partition_point(|k| k <= h.as_slice()),
-            Bound::Excluded(h) => self.partition_point(|k| k < h.as_slice()),
+            Bound::Included(h) => self.seek(h, true),
+            Bound::Excluded(h) => self.seek(h, false),
             Bound::Unbounded => self.len(),
         };
         start..end.max(start)
     }
 
     fn bytes(&self) -> usize {
-        self.data.len() + 4 * self.offsets.len() + 64
+        // The struct and its Arc's counts.
+        self.data.len() + 4 * self.offsets.capacity() + 4 * self.heads.capacity() + 96
     }
 }
 
@@ -1524,6 +1590,51 @@ mod tests {
                     });
                     let got = index_partition(&index, skip, &heads, &probe, or_equal);
                     assert_eq!(got, want, "case {case}: {probe:?} or_equal {or_equal}");
+                }
+            }
+        }
+    }
+
+    // spec: R-DATA-5, R-DATA-6 (keys order as their bytes); E-0162: a
+    // block's head search finds what a search of whole keys finds, with
+    // duplicate keys (a key's versions) and keys outside the prefix.
+    #[test]
+    fn block_heads_search_as_whole_keys() {
+        let mut rng = 11u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for case in 0..300 {
+            let prefix: Vec<u8> = (0..case % 6).map(|_| next() as u8 % 3).collect();
+            let key = |next: &mut dyn FnMut() -> u64| {
+                let mut k = prefix.clone();
+                k.extend((0..next() % 14).map(|_| next() as u8 % 4));
+                k
+            };
+            let mut keys: Vec<Vec<u8>> = (0..1 + next() % 40).map(|_| key(&mut next)).collect();
+            keys.sort();
+            let entries: Vec<(u8, &[u8], &[u8])> = keys
+                .iter()
+                .map(|k| (PUT, k.as_slice(), &[1u8][..]))
+                .collect();
+            let b = Block::parse(block(&entries), 0).unwrap();
+            for _ in 0..50 {
+                let mut probe = key(&mut next);
+                if next() % 4 == 0 {
+                    probe = (0..next() % 7).map(|_| next() as u8 % 3).collect();
+                }
+                for or_equal in [false, true] {
+                    let want = keys.partition_point(|k| {
+                        k.as_slice() < probe.as_slice() || (or_equal && k == &probe)
+                    });
+                    assert_eq!(
+                        b.seek(&probe, or_equal),
+                        want,
+                        "case {case}: {probe:?} or_equal {or_equal}"
+                    );
                 }
             }
         }

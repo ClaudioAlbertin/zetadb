@@ -143,6 +143,26 @@ change. Small values take the same path as before.
 runs: the worst write with 128 B values fell from 15.4 ms to 5.5 ms, and
 other cells did not move beyond run-to-run noise (1 KiB scans 14 k).
 
+## Data that fits in the cache, after block heads (2026-12-21, E-0162)
+
+In process on the RAM disk, 1 M keys of 128 bytes (the cache holds
+nearly all of it), raw rows in `bench-results/engines-20261221c.jsonl`.
+Other load on the machine halved some runs; the ranges are of the runs
+it did not touch.
+
+| | Zeta E-0161 | Zeta E-0162 | RocksDB | RocksDB blob | Bf-Tree |
+|---|---|---|---|---|---|
+| load | 1,678-1,701 k | 1,646-1,708 k | 922-1,029 k | 962-1,029 k | 541-548 k |
+| overwrite | 1,628-1,648 k | 1,605-1,638 k | 893-925 k | 890-927 k | 647-672 k |
+| get, 1 thread | 759-771 k | 873-904 k | 473-479 k | 462-476 k | **944-1,006 k** |
+| get, 4 threads | 2.46-2.57 M | **3.02-3.66 M** | 1.42-1.65 M | 1.61-1.66 M | 2.95 M |
+| absent-key reads | 2.44-2.51 M | **2.46-2.52 M** | 1.62 M | 1.65-1.67 M | 0.90 M |
+| scan of 100 | 28-29 k | 41-42 k | 37-38 k | 37-38 k | **60 k** |
+| write amplification | 1.6x | 1.6x | 1.6x | 1.6x | 6.4x |
+
+Zeta's scans include a merge of level 0 that the scans themselves set
+off (E-0162), whose writes the figure above leaves out.
+
 ## Engine after level-0 batching and scan spans (2026-12-21, E-0161)
 
 The setup above, 3 interleaved rounds, medians: the build before (E-0160)

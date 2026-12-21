@@ -283,6 +283,13 @@ How to use it:
   batch more with fewer runs. The benchmark's reads still vary with how
   many level-0 runs remain after settling; give it a canonical settled
   shape so comparisons are steadier.
+- T-079 · 2026-12-21 · Owner decision: E-0162 lets scans trigger a
+  level-0 merge once they have paid its cost. SPEC §5 option (a)
+  (E-0046) would pace compaction per batch of writes only, and R-LAT-3
+  asks for an explicit budget. Either accept reads as a second source of
+  compaction debt, paced the same way, and say so in the spec, or drop
+  the trigger and accept slower scans over level 0 at rest (29 k against
+  42 k a second with 1 M keys of 128 bytes in the cache).
 - T-078 · 2026-12-21 · Since E-0161 nothing rewrites blob values for
   order, so a key range's values lie in about one file per flush until
   garbage collection relocates them. Past 32 files under one scan, a
@@ -304,7 +311,7 @@ How to use it:
   thread). Candidates: batched primary-key fetches sorted by key (A10 in
   the proposal), a flat block index, and encoding records straight from
   their stored bytes.
-- T-077 · 2026-12-21 · Race, seen once in the quick tier under load:
+- T-077 · 2026-12-21 · Race, seen twice in the quick tier under load:
   `nodes_are_removed_evacuated_and_admitted` failed with "node 4 started
   on data marked removed". The removal probe (`zeta-server` lib.rs,
   the loop that asks peers whether this node was removed) sets

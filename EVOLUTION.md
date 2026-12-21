@@ -5244,3 +5244,68 @@ spreads its deletes over 12 memtables, since runs of tombstones are
 small beside the data and wait for the cap. The crash test's bound on
 level 0 follows the new stall limit. The pacer's tests keep the same
 pressures, scaled to the new threshold.
+
+## E-0162 · 2026-12-21 · Decision · Search blocks by key heads; let scans trigger level-0 compaction
+
+**Context.** With data that fits in the block cache (1 M keys of
+128 bytes), Bf-Tree, a B-tree, served point reads faster than Zeta
+(944 k against 763 k a second on one thread) and RocksDB served scans of
+100 keys faster (37 k against 29 k). A profile of Zeta's point reads
+showed `memcmp` in each block's binary search as the largest cost. Its
+scans merged the 5 small level-0 runs that E-0161's larger batches
+leave waiting at rest, over data the overwrites had doubled.
+
+**Change.** A block, when parsed, keeps the length of the prefix its
+keys share and, for each key, the 4 bytes after it as a big-endian
+number padded with zeros; a search compares those and reads whole keys
+only on a tie, as the block index has since E-0160. Nothing on disk
+changes. Eight-byte heads were faster with the data in the cache but
+cost 2-4% past it, since cached blocks hold 5% fewer entries; four
+bytes kept most of the gain and lost little of that.
+
+Each run counts the scans that opened a cursor on it while level 0 held
+two runs or more (one run costs a scan nothing a merge would save).
+Once those counts, at 4 KiB each (about the block a scan reads to
+seek), reach the bytes of level 0 and level 1, level 0 is merged, as
+LevelDB compacts a file after a budget of seeks. Each merge is paid for
+by scans before it runs, so the work is bounded by the reads. With few
+scans the usual triggers act first; with many, level 0 can merge at 2
+runs, which is the trade intended: scans that keep paying for small
+runs are worth one rewrite of the level 1 they overlap.
+
+This makes compaction depend on reads as well as writes, which SPEC §5
+option (a), decided in E-0046, does not foresee: it would pace
+compaction per batch of writes (still to do). A fresh review raised it.
+It needs the owner's decision (TODO T-079); it stays on this branch
+as a trial.
+
+**Result.** In process on a RAM disk, runs not disturbed by other load
+on the machine (3 of 5 rounds were):
+
+| | E-0161 | E-0162 | RocksDB | Bf-Tree |
+|---|---|---|---|---|
+| 1 M × 128 B get, 1 thread | 743-771 k | 883-918 k | 473-479 k | 944-1,006 k |
+| 1 M × 128 B get, 4 threads | 2.43-2.60 M | 3.05-3.07 M | 1.42-1.65 M | 2.95 M |
+| 1 M × 128 B scan of 100 | 28-29 k | 41-42 k | 37-38 k | 60 k |
+| 1 M × 1 KiB get, 1 thread | 417-428 k | 453-476 k | | |
+| 4 M × 128 B get, 1 thread | 336-356 k | 345-348 k | | |
+| 4 M × 128 B get, 4 threads | 969-1,002 k | 968-989 k | | |
+
+Bf-Tree still leads on one thread's point reads and on scans with the
+data in memory, and writes 6.4 times its data to Zeta's 1.6.
+
+New tests: a randomized check that a block's head search finds what a
+search of whole keys finds; and that scans compact level 0 after more
+than one scan, that without scans it stays, and that scans over a single
+run bank nothing for later (the test fails if they do). The review also
+found the cache under-counting a parsed block's struct and its spare
+capacity; it now counts both, instead of copying the offsets to trim
+them.
+
+The same work measured a hash-log store (`hashlog` in the engine
+benchmark: every key in memory, values in an append-only log). Its
+point reads beat Zeta's when the data exceeds the cache (557 k against
+354 k a second, 4 M × 128 B), since it reads only the value, but it
+writes slower (overwrites 318-514 k, with pauses up to 347 ms from its
+collector), scans slower (13-18 k), and must hold every key in memory,
+so it is a reference point, not a direction.

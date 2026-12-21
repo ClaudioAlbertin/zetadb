@@ -872,7 +872,9 @@ fsynced before it is installed.
   the default 256 MiB. A cache too small for a block counts as full.
 - A run's block index is searched by 16-byte heads of the blocks' first
   keys after the prefix they all share, kept side by side in memory;
-  whole keys are compared only when heads are equal (E-0160).
+  whole keys are compared only when heads are equal (E-0160). A block,
+  once read, is searched the same way, by 4-byte heads of its keys after
+  the prefix they share, built when the block is parsed (E-0162).
 - Cursors read ahead on a cache miss: one block, then twice as many at
   each further miss, up to 64 blocks (256 KiB) in one read. Merges read
   the same way but leave the block cache alone.
@@ -884,7 +886,10 @@ fsynced before it is installed.
   to, twice what level 1 holds, or once there are 12 (E-0161). Merging
   level 0 rewrites all of level 1 it overlaps, so small values wait for a
   larger batch, while runs of pointers to large values, small beside
-  their data, go at 4. Below, each level's runs have disjoint key ranges; level 1
+  their data, go at 4. Level 0 is also merged, with 2 runs or more, once
+  the scans that opened its runs have paid what the merge costs, at
+  4 KiB a run a scan (as LevelDB compacts files that seeks keep reading),
+  so small runs left at rest do not slow scans for good (E-0162). Below, each level's runs have disjoint key ranges; level 1
   holds 4 memtables and each further level `size_ratio` times more. A level
   over its target pushes one run, taken in key order round-robin, into the
   runs it overlaps in the next level; a run that overlaps nothing moves
