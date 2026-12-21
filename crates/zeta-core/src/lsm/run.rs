@@ -527,6 +527,16 @@ impl Run {
     }
 
     /// The block that would hold `key`, if any.
+    /// How many blocks the run has.
+    pub fn blocks(&self) -> usize {
+        self.index.len()
+    }
+
+    /// The first key of each block, in order.
+    pub fn block_keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.index.iter().map(|(k, _, _)| k.as_slice())
+    }
+
     fn block_for(&self, key: &[u8]) -> Option<usize> {
         self.index
             .partition_point(|(first, _, _)| first.as_slice() <= key)

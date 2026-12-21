@@ -4943,3 +4943,42 @@ one thread and from 386 k to 857 k/s on four, with p99.9 falling from
 value lies in the same one made no measurable difference on the RAM
 disk.
 
+## E-0154 · 2026-12-21 · Decision · Values reaching the bottom are rewritten in key order
+
+**Context.** With values in blob files (E-0102), a scan of 1 KiB values
+ran at 9 k scans of 100 per second against 13 k for RocksDB, which keeps
+them inline. A profile put 86% of a scan in fetching values. Each flush
+writes its memtable's values to a file of its own, and compaction only
+copies pointers, so after random writes neighbouring keys' values lie
+in as many files as there were flushes: about 16 for 1 GiB of data, and
+one read for each. Keeping 1 KiB values inline (an experiment, threshold
+raised) gave 16 k scans, but overwrites fell from 1.0 M/s to 460 k/s and
+write amplification rose from 1.3× to 3.5×.
+
+**Decision.** A compaction into the bottom of its key range rewrites,
+in key order and into its own blob file, the values that come from the
+level above (those in files no input from the output level points into).
+Values already at the bottom stay where they are, so each value is
+rewritten once: at most one extra write per value, where inline values
+are rewritten at every level. The rewrite reads each source file in
+256 KiB chunks. Such a compaction is split into key-range parts, one
+per 64 MiB of values up to 4, which idle background workers take from a
+queue; the compacting worker runs any part nobody took, so it never waits
+for a part that no one runs (the simulator has no other worker).
+
+**Result.** 1 M keys of 1 KiB, in process on a RAM disk, medians of 3
+runs, against the build before: scans 9 k → 12 k/s (RocksDB 13 k; single
+runs reached 16-20 k, depending on how much was left in level 0), write
+amplification 1.3× → 2.3× (RocksDB 3.7×), load and overwrite about 2-3%
+slower and still a third faster than RocksDB, point reads unchanged.
+Without parts, the extra rewriting slowed overwrites to 619 k/s, as the
+single compaction fell behind and pacing held writers back.
+
+**Tried and dropped.** Splitting every compaction into parts: with
+128 B values it made overwrites 6% faster but cut smaller runs, and
+reads were slower. Parts apply only to compactions that rewrite values.
+
+**Still open.** The numbers vary run to run with how many level-0 runs
+remain when the benchmark settles; a canonical settled shape would make
+the comparison steadier.
+

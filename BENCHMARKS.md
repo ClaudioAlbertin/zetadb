@@ -131,6 +131,14 @@ cached, which nearly tripled point reads of 1 KiB values (E-0153). The
 B-tree is far behind on writes: Bf-Tree writes 12-15 times the data it is
 given, as every dirty 4 KiB leaf is written back whole.
 
+**Values rewritten in key order at the bottom** (E-0154), 1 M keys of
+1 KiB, medians of 3 runs against the build before (`head`): scans 9 k →
+12 k (RocksDB 13 k), write amplification 1.3× → 2.3× (RocksDB 3.7×),
+load 1,054 k → 1,012 k, overwrite 1,024 k → 992 k, point reads unchanged.
+Absent-key reads fell from 4.9 M to 3.2 M, but they track how many
+level-0 runs happen to remain after settling (3 against 2 here), not the
+change. Small values take the same path as before.
+
 ## Raft log write path (2026-12-21)
 
 A prototype of the log's write path (`bench/logwrite`, run by

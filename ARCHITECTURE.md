@@ -823,7 +823,11 @@ fsynced before it is installed.
   written in key order and synced like runs, before the runs that point
   to them (E-0102). A run entry of kind 3 holds a 24-byte pointer: blob
   file number, offset, length, CRC32C of the value. Compaction copies
-  pointers; readers resolve them through the block cache, which holds
+  pointers, except into the bottom of a key range: there the values that
+  come from the level above are rewritten, in key order, into the
+  compaction's own blob file, read from their files in 256 KiB chunks
+  (E-0154). Each value is so rewritten once, and neighbouring keys' values
+  end up in a few files instead of one per flush. Readers resolve pointers through the block cache, which holds
   blob files in 32 KiB regions beside blocks, so a scan brings in
   neighbouring values with one read; a scanning cursor keeps its last
   region and serves the next value from it without a lookup. A point read
@@ -847,7 +851,11 @@ fsynced before it is installed.
   flushes first; background work runs one compaction at a time, so a
   worker is always free to flush (E-0057). Two flushes may run at once,
   since half of a flush is waiting for the disk; they install in the
-  order their memtables were frozen (E-0059). A writer over the
+  order their memtables were frozen (E-0059). A compaction that rewrites
+  values into key order is split into key-range parts, one per 64 MiB of
+  values up to 4, which idle workers take from a queue (`Lsm::parts`);
+  the compacting worker runs any part nobody has taken and waits only for
+  parts in progress, then installs them all at once. A writer over the
   frozen-memtable limit waits for the oldest flush in progress, and
   flushes itself only when none is (E-0058).
 - Cursors read ahead on a cache miss: one block, then twice as many at

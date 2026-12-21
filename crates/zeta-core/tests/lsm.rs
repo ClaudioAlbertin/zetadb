@@ -1465,3 +1465,137 @@ fn blob_regions_serve_whole_values_through_every_run() {
         }
     }
 }
+
+/// Counts the reads of blob files through a wrapped directory.
+struct CountingVfs {
+    inner: SimVfs,
+    blob_reads: Arc<std::sync::atomic::AtomicU64>,
+}
+
+struct CountingFile {
+    inner: zeta_core::vfs::VfsFile,
+    reads: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl zeta_core::vfs::File for CountingFile {
+    fn len(&self) -> std::io::Result<u64> {
+        self.inner.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        if let Some(r) = &self.reads {
+            r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inner.read(offset, out)
+    }
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn sync_data(&self) -> std::io::Result<()> {
+        self.inner.sync_data()
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.inner.write(offset, data)
+    }
+}
+
+impl zeta_core::vfs::Vfs for CountingVfs {
+    fn open(&self, name: &str) -> std::io::Result<zeta_core::vfs::VfsFile> {
+        let inner = self.inner.open(name)?;
+        let reads = name.ends_with(".blob").then(|| self.blob_reads.clone());
+        Ok(zeta_core::vfs::VfsFile(Arc::new(CountingFile {
+            inner,
+            reads,
+        })))
+    }
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn sync_dir(&self) -> std::io::Result<()> {
+        self.inner.sync_dir()
+    }
+}
+
+/// Values that reach the bottom level from above are rewritten there in
+/// key order (E-0154). Keys written in random order over many flushes
+/// leave neighbouring keys' values in as many blob files, one per flush;
+/// once compacted to the bottom, a short scan reads a few regions, not
+/// one per flush file. Everything reads back right, also after a reopen.
+// spec: R-STOR-3
+#[test]
+fn values_reach_the_bottom_in_key_order() {
+    use std::sync::atomic::Ordering;
+    for seed in seeds(2) {
+        let mut rng = SimRng::new(seed);
+        let sim = SimVfs::new();
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let vfs = Arc::new(CountingVfs {
+            inner: sim.clone(),
+            blob_reads: reads.clone(),
+        });
+        let opts = LsmOptions {
+            memtable_bytes: 256 << 10,
+            max_frozen: 2,
+            size_ratio: 10,
+            cache_bytes: 1 << 20,
+        };
+        let lsm = Lsm::open(vfs.clone(), "state", opts.clone()).unwrap();
+        let mut model = Model::new();
+        let mut order: Vec<u32> = (0..4000).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.range(0, i as u64 + 1) as usize);
+        }
+        // 20 flushes of 200 keys each, every key's value in the flush
+        // file of its memtable.
+        for (tag, chunk) in order.chunks(200).enumerate() {
+            lsm.write(|w| {
+                for i in chunk {
+                    let k = format!("k{i:05}").into_bytes();
+                    let n = rng.range(700, 1300) as usize;
+                    let v = rng.bytes(n);
+                    w.insert(&k, &v)?;
+                    model.insert(k, v);
+                }
+                Ok(())
+            })
+            .unwrap();
+            lsm.freeze(tag as u64 + 1);
+            lsm.make_room().unwrap();
+            while lsm.background_work().unwrap() {}
+        }
+        let levels = lsm.levels();
+        assert_eq!(levels[0].0, 0, "seed {seed}: level 0 compacted, {levels:?}");
+        let short_scans = |lsm: &Lsm, rng: &mut SimRng| {
+            reads.store(0, Ordering::Relaxed);
+            let scans = 50u64;
+            for _ in 0..scans {
+                let lo = format!("k{:05}", rng.range(0, 3980)).into_bytes();
+                let mut n = 0;
+                lsm.read()
+                    .scan(Bound::Included(&lo[..]), Bound::Unbounded, false, |k, v| {
+                        assert_eq!(model.get(k).map(|x| x.as_slice()), Some(v));
+                        n += 1;
+                        Ok(n < 20)
+                    })
+                    .unwrap();
+            }
+            reads.load(Ordering::Relaxed) as f64 / scans as f64
+        };
+        // From 20 flush files, a scan of 20 keys would read about 18
+        // regions; in key order, a few per compaction that wrote them.
+        let per_scan = short_scans(&lsm, &mut rng);
+        assert!(
+            per_scan <= 10.0,
+            "seed {seed}: {per_scan} blob reads per scan"
+        );
+        assert_eq!(full(&lsm.read()), model, "seed {seed}");
+        drop(lsm);
+        let lsm = Lsm::open(vfs.clone(), "state", opts).unwrap();
+        assert_eq!(full(&lsm.read()), model, "seed {seed}: after reopen");
+        for (k, v) in &model {
+            assert_eq!(lsm.read().get(k).unwrap().as_ref(), Some(v), "seed {seed}");
+        }
+    }
+}
