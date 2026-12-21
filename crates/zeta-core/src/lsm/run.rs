@@ -121,6 +121,8 @@ pub struct RunWriter {
 
 impl RunWriter {
     pub fn new(file: VfsFile, num: u64) -> Result<RunWriter> {
+        // The run is read through this handle once finished.
+        file.advise_random().map_err(se)?;
         file.set_len(0).map_err(se)?;
         Ok(RunWriter {
             file,
@@ -424,6 +426,7 @@ impl Run {
     }
 
     pub fn open(file: VfsFile, num: u64, cache: Arc<BlockCache>) -> Result<Run> {
+        file.advise_random().map_err(se)?;
         let size = file.len().map_err(se)?;
         if size < FOOTER as u64 {
             return Err(corrupt("too short", num));
@@ -1367,6 +1370,7 @@ pub struct BlobWriter {
 
 impl BlobWriter {
     pub fn new(file: VfsFile, num: u64) -> Result<BlobWriter> {
+        file.advise_random().map_err(se)?;
         file.set_len(0).map_err(se)?;
         let mut buf = Vec::with_capacity(WRITE_CHUNK + BLOCK);
         buf.extend_from_slice(&BLOB_MAGIC.to_le_bytes());

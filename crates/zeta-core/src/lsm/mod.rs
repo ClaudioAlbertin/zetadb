@@ -322,6 +322,7 @@ impl Lsm {
                 return Err(Error::Corruption(format!("{name} is missing")));
             }
             let file = vfs.open(&name).map_err(se)?;
+            file.advise_random().map_err(se)?;
             blob_files.insert(
                 *num,
                 BlobFile {
