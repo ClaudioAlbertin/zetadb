@@ -339,7 +339,12 @@ fn metrics(ctx: &Ctx) -> String {
     }
     if let Some(db) = ctx.dbs.first() {
         let engine = db.engine();
-        let debt = engine.debt();
+        let (lag, max) = zeta_replica::log::LogWriter::lag(&*ctx.log);
+        let debt = zeta_core::lsm::pace::Debt {
+            log_unsynced: lag as usize,
+            max_log_unsynced: max as usize,
+            ..engine.debt()
+        };
         let _ = writeln!(
             out,
             "# HELP zeta_storage_held_snapshots Snapshots running scans hold, whose \
@@ -456,7 +461,12 @@ fn status(ctx: &Ctx) -> String {
     }
     if let Some(db) = ctx.dbs.first() {
         let engine = db.engine();
-        let debt = engine.debt();
+        let (lag, max) = zeta_replica::log::LogWriter::lag(&*ctx.log);
+        let debt = zeta_core::lsm::pace::Debt {
+            log_unsynced: lag as usize,
+            max_log_unsynced: max as usize,
+            ..engine.debt()
+        };
         let _ = writeln!(
             out,
             "\nstorage: memtable {:.1} MiB, {} of {} frozen memtables, debt pressure {:.2}",

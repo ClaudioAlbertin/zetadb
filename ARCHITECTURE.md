@@ -947,15 +947,20 @@ Compaction is leveled, as in RocksDB.
 
 #### Write pacing and backpressure (R-LAT-4, `lsm/pace.rs`)
 
-Writes are slowed before they are queued, so the engine's backlog cannot
-grow without limit.
+Writes are slowed before they are queued, so storage's backlog (the
+engine's, and with `--ack memory` the log's fsyncs) cannot grow without
+limit.
 
-- The leader asks a `Pacer` how long a write must wait, given the engine's
-  debt (frozen memtables, level-0 runs), and the write waits on its own
+- The leader asks a `Pacer` how long a write must wait, given the node's
+  storage debt (frozen memtables, level-0 runs and, with `--ack memory`,
+  the log's lag behind its fsyncs), and the write waits on its own
   request task. It may wait at most half the time left before its
   deadline; otherwise it is answered `Overloaded` at once and reserves
   nothing.
-- Past the soft limit (24 level-0 runs, or the frozen-memtable limit) the
+- Past the soft limit (24 level-0 runs, the frozen-memtable limit, or a
+  log 512 batches ahead of its fsyncs, half the bound where the log
+  writer stops, E-0188; the highest lag over the last 100-200 ms, so
+  that each fsync's sawtooth does not stop and restart pacing) the
   admitted rate starts at 80% of the arriving rate. Every 100 ms it then
   falls by 20% while debt grows and rises by 25% while it shrinks, never
   below 1 MiB/s.
@@ -969,7 +974,9 @@ grow without limit.
   quorum, so the leader paces by the worst debt among the healthiest
   followers that make one with it, when that presses harder than its own.
   Reports older than an election timeout are ignored, and a leader that
-  steps down forgets them (E-0079).
+  steps down forgets them (E-0079). With `--ack memory` a commit does
+  not wait for a follower's fsync, but a follower's log lag still counts:
+  a log writer at its bound blocks that follower's replica thread.
 - Backpressure runs before a commit (`make_room`), never after, so a write
   that returns an error was not applied.
 
@@ -1507,7 +1514,7 @@ refuses or delays work instead of running out of memory.
 | Replica input queue | 16384 | `Overloaded`, immediately; Raft messages are dropped |
 | Writes per proposal | 1024 ops or 4 MiB | the rest go in the next proposal |
 | Log-writer queue | 1024 jobs, at most 256 per fsync | the replica thread blocks |
-| Log written but not fsynced (`--ack memory` only) | 1024 jobs | the writer waits for the fsync, then the replica thread blocks |
+| Log written but not fsynced (`--ack memory` only) | 1024 jobs; pacing starts at 512 | the writer waits for the fsync, then the replica thread blocks |
 | Queued client request bytes | 256 MiB per node, in the input queue or waiting in the pacer | `Overloaded` |
 | Peer send queue | 4096 messages | dropped; Raft retransmits |
 | Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |

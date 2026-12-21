@@ -14,8 +14,8 @@
 //! little below the rate writes were arriving at; then every adjustment
 //! period the rate falls while the debt grows and rises while it shrinks.
 
-/// How far behind the storage engine is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How far behind storage is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Debt {
     /// Frozen memtables waiting for a flush, and the most allowed before a
     /// writer flushes one itself.
@@ -23,6 +23,11 @@ pub struct Debt {
     pub max_frozen: usize,
     /// Runs in level 0.
     pub l0_runs: usize,
+    /// Log writes acknowledged but not yet fsynced, and the most allowed
+    /// before the log writer stops (`--ack memory`, E-0188; both 0 when
+    /// every acknowledged write is fsynced first).
+    pub log_unsynced: usize,
+    pub max_log_unsynced: usize,
 }
 
 /// Level-0 runs at which pacing starts: twice the most that level 0
@@ -46,7 +51,13 @@ impl Debt {
     pub fn pressure(&self) -> f64 {
         let l0 = self.l0_runs as f64 / L0_SLOW as f64;
         let frozen = self.frozen as f64 / self.max_frozen.max(1) as f64;
-        l0.max(frozen)
+        // Pacing starts with the log half its bound behind the disk.
+        let log = if self.max_log_unsynced == 0 {
+            0.0
+        } else {
+            2.0 * self.log_unsynced as f64 / self.max_log_unsynced as f64
+        };
+        l0.max(frozen).max(log)
     }
 }
 
@@ -169,6 +180,7 @@ mod tests {
             frozen: 0,
             max_frozen: 4,
             l0_runs: eighths * L0_SLOW / 8,
+            ..Debt::default()
         }
     }
 
@@ -276,6 +288,37 @@ mod tests {
         assert_eq!(p.rate(), Some(MIN_RATE));
     }
 
+    /// With `--ack memory`, a log whose fsyncs fall behind is debt: pacing
+    /// starts with it half its bound behind, well before the log writer
+    /// stops at the bound (E-0188).
+    // spec: R-LAT-4
+    #[test]
+    fn a_log_behind_its_fsyncs_is_debt() {
+        let lag = |n| Debt {
+            max_frozen: 4,
+            log_unsynced: n,
+            max_log_unsynced: 1024,
+            ..Debt::default()
+        };
+        assert_eq!(lag(0).pressure(), 0.0);
+        assert_eq!(lag(512).pressure(), 1.0);
+        assert_eq!(lag(1024).pressure(), 2.0);
+        let mut p = Pacer::new();
+        for i in 0..200 {
+            p.admit(i * MS, 1000, lag(800), u64::MAX);
+        }
+        assert!(p.rate().is_some(), "a log behind its fsyncs paces writes");
+        // Without the separate fsyncs there is no such debt.
+        assert_eq!(
+            Debt {
+                max_frozen: 4,
+                ..Debt::default()
+            }
+            .pressure(),
+            0.0
+        );
+    }
+
     /// Frozen memtables at their limit count as debt too.
     // spec: R-LAT-4
     #[test]
@@ -284,6 +327,7 @@ mod tests {
             frozen: 4,
             max_frozen: 4,
             l0_runs: 0,
+            ..Debt::default()
         };
         assert_eq!(d.pressure(), 1.0);
         let mut p = Pacer::new();

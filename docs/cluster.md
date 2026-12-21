@@ -156,7 +156,9 @@ Main metrics:
 - `zeta_ready`: the same as `/readyz`.
 - `zeta_admitted_requests` and `zeta_admitted_bytes`: work admitted and
   in progress.
-- `zeta_storage_*`: memtable, level sizes and compaction debt. When
+- `zeta_storage_*`: memtable, level sizes and compaction debt (with
+  `--ack memory`, also how far the log is ahead of its fsyncs, which
+  `zeta_log_unsynced_jobs` shows on its own). When
   `zeta_storage_debt_pressure` rises, writes are being slowed so that
   compaction keeps up. A high value under steady load means the disk is
   too slow for the write rate.

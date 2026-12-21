@@ -6020,3 +6020,28 @@ memory. `leader` (was `async`, not built) waits for the leader alone.
 The flag is `--ack disk|memory`, and the code's enum is `Ack`. The
 deferred cluster that never writes to disk is called `ephemeral`, which
 keeps `memory` free. Earlier entries keep the old names.
+
+## E-0188 · 2026-12-21 · Decision · With `--ack memory`, a log behind its fsyncs paces writes
+
+Affects: E-0185, R-LAT-4, R-STOR-3.
+
+With `--ack disk`, a write waits for its fsync, so a disk that falls
+behind slows writes by itself. With `--ack memory`, nothing slowed them
+until the log was 1024 writes ahead of its fsyncs. At that point the log
+writer stopped, its queue filled, and the replica thread blocked. That
+stops reads, heartbeats and every other range on the thread, and it
+could cost an election. The owner asked whether log fsyncs should pace
+admissions in this mode too.
+
+They now do, through the pacer that already exists. The log's lag is one
+more part of a node's storage debt, next to frozen memtables and
+level-0 runs. Pressure reaches 1.0 at half the bound, so pacing starts
+well before the writer would stop. Followers report their lag with the
+rest of their debt (a new `PeerStatus` field), and the leader paces by
+its quorum's worst debt as before. With `--ack disk` the lag is always
+zero, so nothing changes there.
+The fresh review caught a sawtooth. The lag rises between fsyncs and
+drops at each one, so pressure could cross 1.0 on every fsync, and each
+dip reset the pacer to 80% of the arriving rate. The writer therefore
+reports the highest lag of the last 100-200 ms, about the pacer's
+adjustment period.

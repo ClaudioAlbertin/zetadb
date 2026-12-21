@@ -719,6 +719,7 @@ impl Lsm {
             frozen: v.frozen.len(),
             max_frozen: self.opts.max_frozen,
             l0_runs: v.l0.len(),
+            ..pace::Debt::default()
         }
     }
 

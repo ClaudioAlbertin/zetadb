@@ -711,8 +711,9 @@ Latency targets, measured at the server and excluding the client's network hop:
   and MUST be scheduled on the same deterministic scheduler as foreground work.
   "Run when idle, catch up when behind" is forbidden.
 - **R-LAT-4** [PROPOSED] Writes are not admitted faster than storage
-  absorbs them for long. When the storage engine falls behind (frozen
-  memtables or level-0 runs past a soft limit), on the leader or on
+  absorbs them for long. When storage falls behind (frozen memtables or
+  level-0 runs past a soft limit, or, with `--ack memory`, a log at
+  least half its bound of batches ahead of its fsyncs, E-0188), on the leader or on
   enough followers that no quorum keeps up, the leader slows the
   writes it admits smoothly: the admitted rate starts below the rate
   writes were arriving at, falls while the debt grows and rises while it

@@ -815,6 +815,18 @@ impl Replica {
         self.report_debt();
     }
 
+    /// This node's storage debt: its engine's, and its log's lag behind
+    /// the disk (R-LAT-4).
+    pub fn storage_debt(&self) -> Debt {
+        let (lag, max) = self.node.store().writer().lag();
+        let n = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+        Debt {
+            log_unsynced: n(lag),
+            max_log_unsynced: n(max),
+            ..self.db.storage_debt()
+        }
+    }
+
     /// As a follower, tell the leader how far behind this node's storage
     /// is, once per heartbeat interval.
     fn report_debt(&mut self) {
@@ -827,7 +839,7 @@ impl Replica {
         {
             return;
         }
-        let d = self.db.storage_debt();
+        let d = self.storage_debt();
         let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
         self.out.peer_messages.push(ipb::PeerMessage {
             from: self.id(),
@@ -837,6 +849,8 @@ impl Replica {
                 frozen: n(d.frozen),
                 max_frozen: n(d.max_frozen),
                 l0_runs: n(d.l0_runs),
+                log_unsynced: n(d.log_unsynced),
+                max_log_unsynced: n(d.max_log_unsynced),
             })),
         });
     }
@@ -1148,6 +1162,8 @@ impl Replica {
                         frozen: st.frozen as usize,
                         max_frozen: st.max_frozen as usize,
                         l0_runs: st.l0_runs as usize,
+                        log_unsynced: st.log_unsynced as usize,
+                        max_log_unsynced: st.max_log_unsynced as usize,
                     };
                     self.follower_debts.insert(m.from, (self.ticks, d));
                 }

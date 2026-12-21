@@ -28,6 +28,10 @@ How to use it:
     `--ack` setting (Q-26).
   - Measure it on the SSD against `--ack disk`, with network delay between
     the nodes.
+  - Log-lag pacing (E-0188) counts log batches while the pacer meters
+    bytes, and no test covers a follower reporting a lag or a leader
+    pacing by it (the simulator's writers have none). A bound in bytes
+    or milliseconds would fit both the pacer and R-STOR-3's loss window.
 
 - T-087 · 2026-12-21 · `scripts/bench/run.sh` cannot run prebuilt
   binaries. The script it replaced took `ZETA_BIN`, a directory of

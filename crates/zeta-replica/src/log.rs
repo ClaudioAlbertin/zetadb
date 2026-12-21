@@ -169,6 +169,14 @@ pub trait LogWriter: Send + Sync {
     fn written(&self) -> io::Result<u64> {
         self.completed()
     }
+
+    /// Jobs written but not yet durable, and the most the writer lets
+    /// that reach before it waits for the disk: debt for write pacing
+    /// (R-LAT-4, E-0188). Writers that make each job durable as they
+    /// write it have none.
+    fn lag(&self) -> (u64, u64) {
+        (0, 0)
+    }
 }
 
 /// Runs each job at once, on the caller's thread: the log is durable when

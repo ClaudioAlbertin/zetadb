@@ -165,6 +165,10 @@ message PeerStatus {
   uint32 frozen = 1;
   uint32 max_frozen = 2;
   uint32 l0_runs = 3;
+  // Log writes acknowledged but not yet fsynced, and the most allowed
+  // (--ack memory; both 0 otherwise).
+  uint32 log_unsynced = 4;
+  uint32 max_log_unsynced = 5;
 }
 
 // Ask for the entries after key `after` (from the start if unset).

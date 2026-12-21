@@ -21,6 +21,9 @@ use zeta_replica::log::{LogJob, LogWriter};
 const QUEUE: usize = 1024;
 /// At most this many jobs share one fsync.
 const MAX_BATCH: usize = 256;
+/// How long a peak of the log's lag counts for write pacing: the pacer's
+/// adjustment period.
+const PEAK_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
 /// With a separate syncer, the most jobs written but not yet durable: the
 /// bound on what a machine's power loss can take from this node's log.
 const MAX_UNSYNCED: u64 = 1024;
@@ -50,6 +53,31 @@ struct State {
     /// With a syncer: the files written since its last fsync, each with
     /// the last job written to it, in order. At most one per segment.
     to_sync: Vec<(u64, VfsFile)>,
+    /// With a syncer: the highest lag seen in the current and the last
+    /// [`PEAK_WINDOW`], so that pacing sees a steady figure rather than
+    /// the sawtooth each fsync makes.
+    peak: [u64; 2],
+    peak_since: Option<std::time::Instant>,
+}
+
+impl State {
+    /// Fold `lag` into the windowed peak, moving to a new window once the
+    /// current one has lasted [`PEAK_WINDOW`].
+    fn note_peak(&mut self, lag: u64) {
+        let now = std::time::Instant::now();
+        match self.peak_since {
+            Some(t) if now.duration_since(t) < PEAK_WINDOW => {}
+            Some(t) if now.duration_since(t) < 2 * PEAK_WINDOW => {
+                self.peak = [self.peak[1], 0];
+                self.peak_since = Some(now);
+            }
+            _ => {
+                self.peak = [0, 0];
+                self.peak_since = Some(now);
+            }
+        }
+        self.peak[1] = self.peak[1].max(lag);
+    }
 }
 
 impl ThreadWriter {
@@ -180,6 +208,8 @@ fn write_only(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: &dyn Fn()) {
                         }
                     }
                     st.written = batch.last().map_or(st.written, |j| j.number);
+                    let lag = st.written.saturating_sub(st.done);
+                    st.note_peak(lag);
                 }
                 Err(e) => st.failed = Some(e.to_string()),
             }
@@ -281,6 +311,17 @@ impl LogWriter for ThreadWriter {
         }
     }
 
+    fn lag(&self) -> (u64, u64) {
+        if self.threads.len() > 1 {
+            let mut st = self.lock();
+            let now = st.written.saturating_sub(st.done);
+            st.note_peak(now);
+            (st.peak[0].max(st.peak[1]), MAX_UNSYNCED)
+        } else {
+            (0, 0)
+        }
+    }
+
     fn written(&self) -> io::Result<u64> {
         let st = self.lock();
         match &st.failed {
@@ -363,6 +404,12 @@ mod tests {
         w.wait_all().unwrap();
         assert_eq!(w.completed().unwrap(), 100);
         assert_eq!(w.written().unwrap(), 100);
+        // Its lag, debt for write pacing (R-LAT-4), is held at its recent
+        // peak, and gone once synced for two windows.
+        assert!(w.lag().0 <= MAX_UNSYNCED);
+        std::thread::sleep(2 * PEAK_WINDOW);
+        assert_eq!(w.lag(), (0, MAX_UNSYNCED));
+        assert_eq!(ThreadWriter::spawn(false, || {}).unwrap().lag(), (0, 0));
         let file = vfs
             .crash(&mut zeta_core::rng::SimRng::new(1))
             .open("log")
