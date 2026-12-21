@@ -1,12 +1,19 @@
-//! Zeta's storage engine against fjall and RocksDB, in process, on one
-//! directory, with the same keys, values, memory budget and threads.
+//! Zeta's storage engine against fjall, RocksDB and Bf-Tree, in process,
+//! on one directory, with the same keys, values, memory budget and threads.
 //!
 //! Zeta's Raft log is its write-ahead log, so every engine is measured as a
 //! state store: no fsynced WAL (RocksDB's is off, fjall's journal is
 //! written but not synced), no compression, a 64 MiB memtable and a
-//! 256 MiB block cache.
+//! 256 MiB block cache. Writes go in batches of 100 keys, latency per
+//! batch; loads write keys in random order.
 //!
-//! cargo run --release -- <zeta|fjall|rocksdb> [keys] [dir]
+//! cargo run --release -- <engine> [keys] [dir]
+//!
+//! Engines: zeta, fjall, rocksdb (leveled), rocksdb-blob (leveled, values
+//! of 512 B and more in blob files, as Zeta keeps them), rocksdb-universal
+//! (tiered), bftree (Bf-Tree, a B-tree with mini-pages). ENGINE_VALUE sets
+//! the value size (default 1024), ENGINE_MEMTABLE the memtable bytes.
+//! `scripts/bench-engines.sh` runs the comparison.
 
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -20,9 +27,21 @@ use zeta_core::lsm::{Lsm, LsmOptions};
 use zeta_core::rng::SimRng;
 use zeta_server::vfs::DirVfs;
 
-const MEMTABLE: usize = 64 << 20;
 const CACHE: usize = 256 << 20;
-const VALUE: usize = 1024;
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Memtable bytes (ENGINE_MEMTABLE, default 64 MiB).
+fn memtable() -> usize {
+    env_usize("ENGINE_MEMTABLE", 64 << 20)
+}
+
+/// Value bytes (ENGINE_VALUE, default 1 KiB).
+fn value_len() -> usize {
+    env_usize("ENGINE_VALUE", 1024)
+}
 const BATCH: u64 = 100;
 
 trait Engine: Send + Sync {
@@ -49,7 +68,7 @@ fn key(i: u64) -> Vec<u8> {
 }
 
 fn value(rng: &mut SimRng) -> Vec<u8> {
-    let mut v = vec![0u8; VALUE];
+    let mut v = vec![0u8; value_len()];
     for c in v.chunks_mut(8) {
         let r = rng.range(0, u64::MAX).to_le_bytes();
         c.copy_from_slice(&r[..c.len()]);
@@ -74,7 +93,7 @@ impl Zeta {
     fn open(dir: &Path) -> Zeta {
         let vfs = Arc::new(DirVfs::open(dir).unwrap());
         let opts = LsmOptions {
-            memtable_bytes: MEMTABLE,
+            memtable_bytes: memtable(),
             cache_bytes: CACHE,
             ..LsmOptions::default()
         };
@@ -208,7 +227,7 @@ impl Fjall {
         let ks = db
             .keyspace("state", || {
                 fjall::KeyspaceCreateOptions::default()
-                    .max_memtable_size(MEMTABLE as u64)
+                    .max_memtable_size(memtable() as u64)
                     .manual_journal_persist(true)
                     .data_block_compression_policy(CompressionPolicy::disabled())
                     .index_block_compression_policy(CompressionPolicy::disabled())
@@ -252,7 +271,7 @@ struct Rocks {
 }
 
 impl Rocks {
-    fn open(dir: &Path) -> Rocks {
+    fn open(dir: &Path, universal: bool, blobs: bool) -> Rocks {
         let mut bo = rocksdb::BlockBasedOptions::default();
         bo.set_block_cache(&rocksdb::Cache::new_lru_cache(CACHE));
         bo.set_bloom_filter(10.0, false);
@@ -260,7 +279,19 @@ impl Rocks {
         let mut o = rocksdb::Options::default();
         o.create_if_missing(true);
         o.set_block_based_table_factory(&bo);
-        o.set_write_buffer_size(MEMTABLE);
+        o.set_write_buffer_size(memtable());
+        if universal {
+            // Tiered: sorted runs are merged by size, never level by level.
+            o.set_compaction_style(rocksdb::DBCompactionStyle::Universal);
+        }
+        if blobs {
+            // Values of 512 B and more in blob files, as Zeta does.
+            o.set_enable_blob_files(true);
+            o.set_min_blob_size(512);
+            o.set_enable_blob_gc(true);
+        }
+        // Three background threads, as Zeta's harness runs.
+        o.set_max_background_jobs(3);
         o.set_max_write_buffer_number(4);
         o.set_compression_type(rocksdb::DBCompressionType::None);
         let db = rocksdb::DB::open(&o, dir).unwrap();
@@ -296,10 +327,76 @@ impl Engine for Rocks {
         self.db.flush().unwrap();
         let busy = |p| self.db.property_int_value(p).unwrap().unwrap_or(0) > 0;
         use rocksdb::properties::{COMPACTION_PENDING, NUM_RUNNING_COMPACTIONS};
-        while busy(COMPACTION_PENDING) || busy(NUM_RUNNING_COMPACTIONS) {
+        // Universal compaction can leave a compaction "pending" that it
+        // never starts; stop waiting after 20 s.
+        let t = Instant::now();
+        while (busy(COMPACTION_PENDING) || busy(NUM_RUNNING_COMPACTIONS))
+            && t.elapsed() < Duration::from_secs(20)
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    fn shape(&self) -> String {
+        let files: Vec<String> = (0..7)
+            .map(|l| {
+                self.db
+                    .property_value(format!("rocksdb.num-files-at-level{l}").as_str())
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            })
+            .collect();
+        format!("   files by level {}", files.join("/"))
+    }
+}
+
+// ---- Bf-Tree ----
+
+/// Bf-Tree (VLDB 2024): a B-tree whose memory holds variable-size
+/// "mini-pages" (buffered writes and hot records) in a circular buffer;
+/// a dirty mini-page is merged into its 4 KiB leaf page in place when
+/// evicted. No checkpoint here: as for the others, the Raft log would be
+/// the WAL, but Bf-Tree has no way to make its state durable up to a point
+/// short of a full snapshot, so this measures steady-state writes only.
+struct Bf {
+    t: bf_tree::BfTree,
+}
+
+impl Bf {
+    fn open(dir: &Path) -> Bf {
+        let mut c = bf_tree::Config::new(dir.join("bf.idx"), CACHE);
+        c.storage_backend(bf_tree::StorageBackend::Std)
+            .cb_max_key_len(32)
+            .leaf_page_size(env_usize("ENGINE_BF_LEAF", 4096));
+        Bf {
+            t: bf_tree::BfTree::with_config(c, None).unwrap(),
+        }
+    }
+}
+
+impl Engine for Bf {
+    fn write_batch(&self, kvs: &[(Vec<u8>, Vec<u8>)]) {
+        for (k, v) in kvs {
+            assert!(matches!(self.t.insert(k, v), bf_tree::LeafInsertResult::Success));
+        }
+    }
+    fn get(&self, key: &[u8]) -> bool {
+        let mut buf = [0u8; 4096];
+        matches!(self.t.read(key, &mut buf), bf_tree::LeafReadResult::Found(_))
+    }
+    fn scan(&self, lo: &[u8], n: usize) -> usize {
+        let mut buf = [0u8; 4096];
+        let mut it = self
+            .t
+            .scan_with_count(lo, n, bf_tree::ScanReturnField::KeyAndValue)
+            .unwrap();
+        let mut seen = 0;
+        while it.next(&mut buf).is_some() {
+            seen += 1;
+        }
+        seen
+    }
+    fn settle(&self) {}
 }
 
 // ---- workloads ----
@@ -318,10 +415,21 @@ fn report(name: &str, label: &str, ops: u64, el: Duration, h: &Histogram<u64>) {
 /// Bytes this process has caused to be written to storage so far, where
 /// the OS reports it (Linux): flushes and compactions included, so the
 /// difference over a phase shows the engine's write amplification.
+/// ENGINE_IO_FIELD=wchar counts bytes handed to write calls instead, for
+/// runs on a RAM file system, where nothing reaches a block device.
 fn disk_written() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        use libproc::pid_rusage::{pidrusage, RUsageInfoV2};
+        return pidrusage::<RUsageInfoV2>(std::process::id() as i32)
+            .ok()
+            .map(|r| r.ri_diskio_byteswritten);
+    }
+    #[allow(unreachable_code)]
     let io = std::fs::read_to_string("/proc/self/io").ok()?;
+    let field = format!("{}:", std::env::var("ENGINE_IO_FIELD").unwrap_or("write_bytes".into()));
     io.lines()
-        .find_map(|l| l.strip_prefix("write_bytes:"))
+        .find_map(|l| l.strip_prefix(field.as_str()))
         .and_then(|v| v.trim().parse().ok())
 }
 
@@ -354,11 +462,11 @@ fn writes(e: &dyn Engine, name: &str, label: &str, order: &[u64], rng: &mut SimR
     }
     let el = t.elapsed();
     report(name, label, order.len() as u64, el, &h);
-    let user = order.len() as u64 * (key(0).len() + VALUE) as u64;
+    let user = order.len() as u64 * (key(0).len() + value_len()) as u64;
     println!("{name:8} {label:12} {}", wrote(w0, user));
 }
 
-fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64) {
+fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64, absent: bool) {
     let per = 400_000;
     let t = Instant::now();
     let hs: Vec<Histogram<u64>> = std::thread::scope(|s| {
@@ -370,7 +478,10 @@ fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64) {
                     let mut h = hist();
                     for _ in 0..per {
                         let s = Instant::now();
-                        assert!(e.get(&key(rng.range(0, keys))));
+                        let i = rng.range(0, keys);
+                        // Absent keys: the same shape, past the loaded range.
+                        let found = e.get(&key(if absent { keys + i } else { i }));
+                        assert_eq!(found, !absent);
                         h.record(s.elapsed().as_nanos() as u64).unwrap();
                     }
                     h
@@ -384,11 +495,13 @@ fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64) {
     for x in &hs {
         h.add(x).unwrap();
     }
-    report(name, &format!("get x{threads}"), per * threads, el, &h);
+    let label = if absent { format!("miss x{threads}") } else { format!("get x{threads}") };
+    report(name, &label, per * threads, el, &h);
 }
 
 fn scans(e: &dyn Engine, name: &str, keys: u64) {
-    let n = 50_000;
+    // ENGINE_SCANS: how many (default 50,000; more to profile them).
+    let n = env_usize("ENGINE_SCANS", 50_000) as u64;
     let mut rng = SimRng::new(7);
     let mut h = hist();
     let t = Instant::now();
@@ -436,7 +549,10 @@ fn main() {
     let e: Arc<dyn Engine> = match name.as_str() {
         "zeta" => Arc::new(Zeta::open(&dir)),
         "fjall" => Arc::new(Fjall::open(&dir)),
-        "rocksdb" => Arc::new(Rocks::open(&dir)),
+        "rocksdb" => Arc::new(Rocks::open(&dir, false, false)),
+        "rocksdb-blob" => Arc::new(Rocks::open(&dir, false, true)),
+        "rocksdb-universal" => Arc::new(Rocks::open(&dir, true, false)),
+        "bftree" => Arc::new(Bf::open(&dir)),
         other => panic!("unknown engine {other}"),
     };
     let mut rng = SimRng::new(1);
@@ -462,11 +578,12 @@ fn main() {
         e.shape()
     );
     // Everything written for the load and the overwrite, once settled.
-    let user = 2 * keys * (key(0).len() + VALUE) as u64;
+    let user = 2 * keys * (key(0).len() + value_len()) as u64;
     println!("{name:8} in all       {}", wrote(w0, user));
 
-    reads(&e, &name, 1, keys);
-    reads(&e, &name, 4, keys);
+    reads(&e, &name, 1, keys, false);
+    reads(&e, &name, 4, keys, false);
+    reads(&e, &name, 1, keys, true);
     scans(&*e, &name, keys);
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
