@@ -239,7 +239,10 @@ How to use it:
   operators; confirm that this is acceptable under R-K8S-4.
 - T-043 · 2026-12-18 · Blob files (E-0102), what is left. Reads cost
   2-10% more (W1, W4, W5): a second lookup and a second memory location
-  per value, and its checksum on every read. Ideas: remember which
+  per value, and its checksum on every read. (Point reads no longer read
+  a whole region once the cache is full, E-0153 and E-0156, and values
+  reaching the bottom are rewritten in key order for scans, E-0154.)
+  Ideas: remember which
   values of a cached region were verified (values are at least 512 B, so
   64 bits per 32 KiB region suffice); keep small values of hot keys
   inline; give blob regions a lower cache priority than blocks, as

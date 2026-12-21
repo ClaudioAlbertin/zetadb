@@ -7,7 +7,7 @@
 > already constrains today's code. Update it in the same change as the code it
 > describes.
 
-**Current state (2026-12-20): stages 3, 4 and 5 in progress.** A cluster of 1
+**Current state (2026-12-21): stages 3, 4 and 5 in progress.** A cluster of 1
 or 3 nodes runs a fixed set of ranges, each its own Raft group over a
 shared log and engine, with transactions within and across ranges, HLC
 commit timestamps, MVCC reads as of a timestamp, read modes served by
@@ -17,7 +17,9 @@ deletions are kept for a day. Range 0 is the meta range: it holds every
 keyspace's definition and places new keyspaces in the range with the
 fewest. Nodes learn their zone, and can be removed for good, admitted
 again, or removed by zone, with the `zeta` command (R-REPL-4b, R-HA-5).
-Range splits do not exist yet (see ROADMAP).
+Range splits do not exist yet (see ROADMAP). On one node in containers
+of 2 CPUs, Zeta outruns Postgres on all six benchmark workloads, from
+1.07× on the index scan to 2.7× on point reads (BENCHMARKS.md).
 
 ## 1. Overview
 
@@ -860,8 +862,8 @@ fsynced before it is installed.
   worker is always free to flush (E-0057). Two flushes may run at once,
   since half of a flush is waiting for the disk; they install in the
   order their memtables were frozen (E-0059). A compaction that rewrites
-  values into key order is split into key-range parts, one per 64 MiB of
-  values up to 4, which idle workers take from a queue (`Lsm::parts`);
+  values into key order is split into key-range parts, one per
+  memtable's worth of values (64 MiB by default) up to 4, which idle workers take from a queue (`Lsm::parts`);
   the compacting worker runs any part nobody has taken and waits only for
   parts in progress, then installs them all at once. A part that fails or
   panics records an error, and the compaction then removes every part's
@@ -1102,7 +1104,17 @@ How to build Zeta and start a node, a cluster or a Kubernetes deployment.
   E-0035).
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in Docker).
 - Benchmarks: `scripts/bench-stage2.sh [duration] [records] [concurrency] [targets]`
-- Storage engine against fjall and RocksDB, in process: `bench/engines`
-  (its own crate, outside the workspace; `cargo run --release -- <zeta|fjall|rocksdb> [keys]`)
+- Storage engine against other engines, in process: `bench/engines`
+  (its own crate, outside the workspace; engines `zeta`, `fjall`,
+  `rocksdb`, `rocksdb-blob`, `rocksdb-universal` and `bftree`).
+  `scripts/bench-engines.sh` runs rounds of them, interleaved, and
+  `scripts/engines-table.py` makes the medians table; on macOS the
+  harness counts the bytes written from the process's own I/O counters.
+  `ENGINE_VALUE`, `ENGINE_MEMTABLE` and `ENGINE_SCANS` set the value
+  size, memtable size and scan count; `ENGINE_TRACE` reports slow writes.
+- The Raft log's write path, on its own: `bench/logwrite` (outside the
+  workspace), run by `scripts/bench-logwrite.sh`.
+- `scripts/bench-stage2.sh` runs prebuilt Linux binaries when
+  `ZETA_BIN` names their directory, to compare builds.
   (`scripts/bench-stage1.sh` is the single-node stage 1 baseline);
   results are appended to `bench-results/*.jsonl`.

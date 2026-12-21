@@ -113,11 +113,11 @@ Not done, carried forward:
 - **The state machine's storage blocks apply** during checkpoints (~190 ms
   stalls; E-0037). This is the top performance item; see "Storage decision"
   below.
-- **Close the storage engine's gap to RocksDB** (E-0052): writes stall up
-  to 3.4 s while a merge holds up flushes, and scans run 3.5× slower
-  through too many runs. Flush independently of merges, merge in bounded
-  paced steps, keep fewer runs on the read path, then profile scans.
-  The server's write maxima and W4 depend on it.
+- **Close the storage engine's gap to RocksDB** (E-0052): mostly done.
+  In process on a RAM disk, Zeta now loads, overwrites and scans faster
+  than RocksDB and reads points as fast or faster (E-0153-E-0160,
+  BENCHMARKS.md). Left: its worst single write (5-6 ms against 0.3 ms)
+  and write amplification with small values (4.4× against 3.1×; T-074).
 - ~~**Snapshots** are one message, ≤ 256 MiB~~: fetched in chunks of about
   1 MiB with one in flight, from a pinned read view, written into runs
   as they arrive and installed in one commit (E-0077).
@@ -278,8 +278,9 @@ Still to do:
 ## Stage 6 — Performance and hardening
 
 - **Storage.** Decide the storage engine (Q-5) from what earlier stages
-  measured. Large values already go to blob files (E-0102); their read
-  cost is T-043.
+  measured. Large values already go to blob files (E-0102); point reads
+  of them read the value alone once the cache is full (E-0153, E-0156),
+  and the rest of their read cost is T-043.
 - **Execution model.** Thread-per-core execution and io_uring, and a
   zero-allocation hot path (R-EXEC-*). A node scales with its cores, from
   2 to 64 (R-PERF-4): benchmark at several core counts, and remove the
