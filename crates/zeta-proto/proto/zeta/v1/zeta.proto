@@ -159,6 +159,27 @@ message GetRequest {
   Tuple pk = 2;
 }
 
+// Many records of one keyspace at one snapshot (R-API-8), at most 1000.
+message GetManyRequest {
+  string keyspace = 1;
+  repeated Tuple pks = 2;
+}
+
+// Many single writes of one range, each with its own result (R-API-8):
+// each item is a request of its own, with its own origin, holding a put,
+// add_keys, remove_keys, delete or add. At most 1000.
+message WriteManyRequest {
+  repeated Request ops = 1;
+}
+
+// One step of deleting the records in a primary-key range (R-API-8),
+// with the prefix semantics of a scan: at most 1000 records.
+message DeleteRangeRequest {
+  string keyspace = 1;
+  Bound start = 2;
+  Bound end = 3;
+}
+
 message GetByRequest {
   string keyspace = 1;
   string index = 2;
@@ -251,6 +272,9 @@ message Request {
     TopologyRequest topology = 22;
     ChangesRequest changes = 24;
     NodesRequest nodes = 25;
+    GetManyRequest get_many = 26;
+    WriteManyRequest write_many = 27;
+    DeleteRangeRequest delete_range = 28;
     // Between nodes only.
     CrossRequest cross = 23;
   }
@@ -449,6 +473,25 @@ message GetResponse {
   Record record = 1; // absent: not found
 }
 
+// The records asked for, in order. Fewer than asked once the values
+// reach the frame budget: the client asks for the rest at this
+// response's timestamp.
+message GetManyResponse {
+  repeated GetResponse records = 1;
+}
+
+// Each operation's response, in order: a write result or an error.
+message WriteManyResponse {
+  repeated Response results = 1;
+}
+
+message DeleteRangeResponse {
+  // Records this step deleted.
+  uint32 deleted = 1;
+  // Where the next step starts; absent once none remain.
+  Bound next = 2;
+}
+
 message ScanItem {
   Tuple key = 1;
   Record record = 2;
@@ -526,5 +569,8 @@ message Response {
     CrossResponse cross = 8;
     ChangesResponse changes = 10;
     NodesResponse nodes = 11;
+    GetManyResponse get_many = 12;
+    WriteManyResponse write_many = 13;
+    DeleteRangeResponse delete_range = 14;
   }
 }
