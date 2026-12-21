@@ -5483,3 +5483,32 @@ change. Its harness and build script are removed; its recorded results
 and the research note stay. What Zeta takes from Pebble's design
 (research/pebble.md, section 10) is unaffected: those ideas never
 depended on its measured speed.
+
+## E-0168 · 2026-12-21 · Reversal · Reads no longer trigger compaction
+
+Reverses the second half of E-0162, which let scans set off a level-0
+merge once they had paid its cost, as LevelDB does for seeks. Measured
+on Linux past the page cache (2 rounds, with 4 M keys of 128 B), the
+trigger made scans after the writes 22% faster (12.2 k against 9.9 k a
+second) but rewrote 0.7x the data while only reads ran, taking write
+amplification from 2.3x to 3.0x, above RocksDB's 2.9x. Scans during
+writes, point reads and writes gained nothing. With 1 KiB values it
+bought 6% for 0.1x. The benchmark had not counted those writes, so the
+gain looked free.
+
+It also made reads a second source of compaction debt, which SPEC §5
+(option (a), E-0046) does not provide for, and a merge started on an
+idle engine can still be running when writes resume, so no guard at
+its start bounds what it costs writers. RocksDB removed LevelDB's seek
+compaction in 2014 for similar reasons: it suited spinning disks,
+complicated hot code paths and no one used it
+(https://github.com/facebook/rocksdb/blob/v9.0.1/HISTORY.md, "We
+removed seek compaction as a concept from RocksDB"). Pebble keeps a
+sampled read trigger (research/pebble.md).
+
+Only writes trigger compaction again. The scan gap to RocksDB with
+small values is level 0's run count, which this did not change for
+scans during writes. If reads should trigger work again, the designs
+to try are a merge that is abandoned as soon as write debt appears, or
+one that merges level-0 runs only with each other, leaving level 1 to
+write-paced compaction. Block heads, the first half of E-0162, stay.

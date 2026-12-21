@@ -90,9 +90,6 @@ const L0_MIN: usize = 4;
 /// Most runs level 0 gathers before it is compacted. Reads check every
 /// level-0 run, up to [`L0_STALL`] while compactions fall behind.
 pub(crate) const L0_RUNS: usize = 12;
-/// What a scan's merging one level-0 run costs, in bytes compacted: about
-/// the block it reads to seek (E-0162).
-const SCAN_COST: u64 = 4 << 10;
 /// At this many runs in level 0, writers stall until a compaction is done.
 const L0_STALL: usize = 36;
 /// Compactions background work runs at once. With more workers than this,
@@ -1025,19 +1022,6 @@ impl Lsm {
             let below = level_bytes(v.level(1)).max(1) as f64;
             l0score = l0score.max((data as f64 / (L0_BATCH * below)).min(1.0));
         }
-        if v.l0.len() >= 2 {
-            // Scans pay for each level-0 run they merge: once they have
-            // paid what merging level 0 into level 1 would cost, merge it,
-            // as LevelDB does for seeks (E-0162).
-            let scans: u64 =
-                v.l0.iter()
-                    .map(|r| r.scans.load(std::sync::atomic::Ordering::Relaxed))
-                    .sum();
-            let cost = v.l0.iter().map(|r| r.size).sum::<u64>() + level_bytes(v.level(1));
-            if scans.saturating_mul(SCAN_COST) >= cost {
-                l0score = l0score.max(1.0);
-            }
-        }
         let mut due: Vec<(f64, usize)> = vec![(l0score, 0)];
         for (i, l) in v.levels.iter().enumerate() {
             due.push((level_bytes(l) as f64 / self.target(i + 1) as f64, i + 1));
@@ -1831,12 +1815,6 @@ impl ReadView {
             )));
         }
         for r in &v.l0 {
-            // Only merging two or more runs costs a scan anything that
-            // compacting them saves (as LevelDB charges only seeks that
-            // read more than one file).
-            if v.l0.len() >= 2 {
-                r.scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
             sources.push(Source::Run(RunCursor::new(
                 r,
                 lo.clone(),

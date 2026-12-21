@@ -298,7 +298,6 @@ impl RunWriter {
                     file: None,
                 })
                 .collect(),
-            scans: Default::default(),
         })
     }
 }
@@ -325,9 +324,6 @@ pub struct Run {
     /// The blob files the run points into. The engine attaches their
     /// files before it installs or opens the run.
     pub blobs: Vec<BlobRef>,
-    /// Scans that have opened a cursor on the run while it was in level
-    /// 0: what level 0's runs cost readers (E-0162).
-    pub scans: std::sync::atomic::AtomicU64,
 }
 
 impl Run {
@@ -494,7 +490,6 @@ impl Run {
             entries,
             last: Vec::new(),
             blobs: Vec::new(),
-            scans: Default::default(),
         };
         // The largest key is the last entry of the last block.
         if let Some(i) = run.index.len().checked_sub(1) {

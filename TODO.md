@@ -335,20 +335,9 @@ How to use it:
   of in-cache point reads. Measure them with keys that share long
   prefixes (secondary indexes, keys within a table), and with blocks
   kept compressed in the cache, before deciding.
-- T-079 · 2026-12-21 · Owner decision: E-0162 lets scans trigger a
-  level-0 merge once they have paid its cost. SPEC §5 option (a)
-  (E-0046) would pace compaction per batch of writes only, and R-LAT-3
-  asks for an explicit budget. Either accept reads as a second source of
-  compaction debt, paced the same way, and say so in the spec, or drop
-  the trigger and accept slower scans over level 0 at rest (29 k against
-  42 k a second with 1 M keys of 128 bytes in the cache). Measured on
-  Linux (2 rounds, `engines-20261221-linux-trigger.jsonl`): with 4 M
-  keys of 128 B, the trigger makes scans after the writes 22% faster
-  (12.2 k against 9.9 k a second) at the cost of a merge that writes
-  0.7x the data during the reads, taking write amplification from 2.3x
-  to 3.0x, above RocksDB's 2.9x. With 1 KiB values, 6% faster scans for
-  0.1x. Scans during writes gain nothing (6.0 k against 6.3 k a
-  second), nor do point reads or writes.
+- ~~T-079 · 2026-12-21 · Owner decision: scans triggering level-0
+  merges (E-0162) against SPEC §5's write-paced compaction.~~ Dropped
+  (E-0168).
 - T-078 · 2026-12-21 · Since E-0161 nothing rewrites blob values for
   order, so a key range's values lie in about one file per flush until
   garbage collection relocates them. Past 32 files under one scan, a
