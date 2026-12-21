@@ -3,11 +3,18 @@
 # run_<target> functions built from these.
 
 MODE=${MODE:-closed}
+# What the caller set, before the defaults: use_value_size derives the
+# rest per value size.
+WORKLOADS_GIVEN=${WORKLOADS-}
+RECORDS_GIVEN=${RECORDS-}
 WORKLOADS=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w8}
 DURATION=${DURATION:-20}
 WARMUP=${WARMUP:-5}
 RECORDS=${RECORDS:-200000}
 CONNECTIONS=${CONNECTIONS:-64}
+# The standard value sizes are 128, 1024 and 16384 bytes (SPEC §4.1).
+VALUE_SIZES=${VALUE_SIZES:-${VALUE_SIZE:-1024}}
+VALUE_SIZE=1024
 # Every database node gets the same limits; the load generator gets 4 CPUs.
 CPUS=2
 MEM=2g
@@ -33,6 +40,26 @@ check_mode() {
     closed | rate:* | slo:*) ;;
     *) echo "MODE is closed, rate:N or slo:MS, not $MODE" >&2; exit 2 ;;
   esac
+  local s
+  for s in ${VALUE_SIZES//,/ }; do
+    [[ $s =~ ^[1-9][0-9]*$ ]] || { echo "VALUE_SIZES holds byte counts, not $s" >&2; exit 2; }
+  done
+}
+
+# Run at value size $1 (bytes): unless set, RECORDS keeps the data near
+# 200 MiB, as 200,000 records of 1 KiB, so it stays within the cache at
+# every size; and away from 1 KiB only W1-W5 run, the workloads whose
+# values have that size (W7 and W8 rows have their own shape).
+use_value_size() {
+  VALUE_SIZE=$1
+  RECORDS=${RECORDS_GIVEN:-$(( 200000 * 1024 / VALUE_SIZE ))}
+  if [ -z "$WORKLOADS_GIVEN" ]; then
+    if [ "$VALUE_SIZE" = 1024 ]; then
+      WORKLOADS=w1,w2,w3,w4,w5,w7,w8
+    else
+      WORKLOADS=w1,w2,w3,w4,w5
+    fi
+  fi
 }
 
 cleanup() {
@@ -123,7 +150,7 @@ client() {
   docker run --rm --name zeta-client --label "$TAG" --network $NET --cpus 4 \
     -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out -v "$(vol zeta-sqlite-data)":/sqlite \
     -v "${FDB_DIR:-$PWD/bench-results}":/fdb -e LD_LIBRARY_PATH=/bin/zeta $IMG \
-    /bin/zeta/zeta-bench --target "$target" --label "$label" --records "$RECORDS" \
+    /bin/zeta/zeta-bench --target "$target" --label "$label" --records "$RECORDS" --value-size "$VALUE_SIZE" \
     --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" \
     --workload "$w" ${mode[@]+"${mode[@]}"} --out "/out/$(basename "$OUT")" "$@"
 }

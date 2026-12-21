@@ -6131,3 +6131,29 @@ record `connections` instead of `concurrency` and `inflight`.
 The default changes what Zeta, Redis, TiKV and FoundationDB were measured
 with (64 connections rather than 8 shared), so their closed-loop numbers
 need a rerun before they are compared with older ones.
+
+## E-0191 · 2026-12-21 · Decision · Three standard value sizes: 128 B, 1 KiB and 16 KiB
+
+Affects: SPEC §4.1, E-0190.
+
+The benchmarks had used 1 KiB values only. The owner chose powers of two,
+128 B, 1 KiB and 16 KiB, over a decade series (100 B, 1 KB, 100 KB). The
+exact small size matters little, since keys, versions and framing add
+tens of bytes to every request; 128 B fits the series and 1 KiB stays the
+standard point. 100 KB was left for a separate large-value run: it is at
+FoundationDB's value limit [unverified], and at a fixed dataset of 200 MiB
+it would leave about 2,000 records, so a 100-record scan would move about
+10 MB and measure bandwidth rather than the workload.
+
+The dataset, not the record count, is held constant: `RECORDS` defaults
+to as many records as make about 200 MiB (1,600,000 at 128 B, 200,000 at
+1 KiB, 12,500 at 16 KiB). 200,000 records of 16 KiB would be 3.2 GB,
+larger than a node's 2 GiB container and its cache, and reads would turn
+into disk reads, a different regime from the one the other sizes
+measure. A dataset that outgrows the cache is a worthwhile run of its
+own.
+
+Only W1-W5 vary the value size. The load generator sizes the values of
+inserts and updates; W7 and W8 rows have their own shape, so at sizes
+other than 1 KiB the scripts run W1-W5 unless `WORKLOADS` names others.
+Results record `value_size`, and the report shows it per row.

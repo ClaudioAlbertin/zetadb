@@ -673,6 +673,13 @@ Standard workloads (1 KiB values unless stated otherwise):
 | W7 | Ledger transfer: move an amount between two accounts and record the transfer, all or nothing, never overdrawing; afterwards the balances must sum to what they started at |
 | W8 [PROPOSED] | Place an order: read the prices of 1–5 items, check their stock and the customer's credit, take the stock, charge the customer and record the order and its lines, all or nothing. Items are drawn from a Zipf distribution, so a few are hot. Each system places it the way an application on it is normally written; for Postgres and MariaDB that is an interactive transaction that locks the rows it changes. Afterwards the stock taken and the credit spent must match the orders (E-0161) |
 
+Value sizes [PROPOSED]: W1–W5 are also measured with 128 B and 16 KiB
+values, to show the per-request overhead that dominates small values and
+the bandwidth and compaction cost of large ones. The data is held near
+the same size at every value size (200 MiB, as 200,000 records of 1 KiB),
+so that a run measures the value size and not a dataset that outgrows the
+cache. W7 and W8 keep their own row shapes (E-0191).
+
 Latency targets, measured at the server and excluding the client's network hop:
 
 | Metric | Target |

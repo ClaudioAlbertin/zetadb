@@ -29,7 +29,11 @@
 #                order (zeta-bench --help, --order-style).
 #   DURATION     measured seconds per run or search step (default 20)
 #   WARMUP       unmeasured seconds before each (default 5)
-#   RECORDS      default 200000
+#   VALUE_SIZES  value sizes in bytes, run one after another (default 1024;
+#                the standard sizes: VALUE_SIZES=128,1024,16384). Away
+#                from 1024 only W1-W5 run, unless WORKLOADS says otherwise.
+#   RECORDS      default 200000 at 1 KiB, and as many as keep the data
+#                near 200 MiB at other sizes
 #   CONNECTIONS  connections to the target, each with one request out at
 #                a time, as from an application's pool (default 64)
 #   BUILD=0      skip building, use target/linux/release as it is
@@ -69,7 +73,10 @@ check_mode
 
 [ "${BUILD:-1}" = 0 ] || scripts/build-linux.sh
 start
-for t in "${targets[@]}"; do
-  "run_$t"
+for size in ${VALUE_SIZES//,/ }; do
+  use_value_size "$size"
+  for t in "${targets[@]}"; do
+    "run_$t"
+  done
 done
 summary

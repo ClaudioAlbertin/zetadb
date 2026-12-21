@@ -94,6 +94,7 @@ pub fn record(cfg: &Config, w: Workload, mode: &str, s: &Sample, extra: Value) {
         "workload": w.name(),
         "mode": mode,
         "connections": cfg.connections,
+        "value_size": cfg.value_size,
         "records": cfg.records,
         "duration_s": s.secs,
         "ops_per_s": round(s.ops_per_s(), 0),
@@ -133,6 +134,14 @@ fn round(x: f64, digits: i32) -> f64 {
     (x * m).round() / m
 }
 
+/// A byte count as the value-size column shows it: 128B, 1KiB, 16KiB.
+fn bytes(n: u64) -> String {
+    match n {
+        n if n >= 1024 && n.is_multiple_of(1024) => format!("{}KiB", n / 1024),
+        n => format!("{n}B"),
+    }
+}
+
 /// `zeta-bench report FILE...`: one table per workload, one row per setup
 /// and mode. Search steps are left out; a `rated` row shows the rated
 /// capacity and the latency at 80% of it.
@@ -160,8 +169,8 @@ pub fn summarize(files: &[String]) -> Result<(), String> {
     for (w, rows) in by_workload {
         println!("\n{w}");
         println!(
-            "  {:<28} {:<7} {:>10} {:>9} {:>9} {:>9} {:>7}",
-            "setup", "mode", "ops/s", "p50 ms", "p99 ms", "p99.9 ms", "errors"
+            "  {:<28} {:>6} {:<7} {:>10} {:>9} {:>9} {:>9} {:>7}",
+            "setup", "value", "mode", "ops/s", "p50 ms", "p99 ms", "p99.9 ms", "errors"
         );
         for v in rows {
             let setup = match v["label"].as_str() {
@@ -174,9 +183,12 @@ pub fn summarize(files: &[String]) -> Result<(), String> {
             } else {
                 num(&v, "ops_per_s")
             };
+            // Results from before value sizes were recorded used 1 KiB.
+            let value = bytes(v["value_size"].as_u64().unwrap_or(1024));
             println!(
-                "  {:<28} {:<7} {:>10} {:>9} {:>9} {:>9} {:>7}",
+                "  {:<28} {:>6} {:<7} {:>10} {:>9} {:>9} {:>9} {:>7}",
                 setup,
+                value,
                 mode,
                 ops,
                 num(&v, "p50_ms"),

@@ -1657,8 +1657,9 @@ multiplies the seed count (the full tier uses 20).
   Docker).
 - Benchmarks: `scripts/bench/run.sh [targets...]`, with `MODE`
   (`closed`, `rate:N` or `slo:MS`), `DURATION`, `RECORDS`, `CONNECTIONS`
-  (each with one request out at a time) and `WORKLOADS` in the
-  environment; each database's setup is a file in
+  (each with one request out at a time), `VALUE_SIZES` (run one after
+  another; `RECORDS` follows to keep the data near 200 MiB) and
+  `WORKLOADS` in the environment; each database's setup is a file in
   `scripts/bench/targets/`.
 - Storage engine against other engines, in process: `bench/engines`
   (its own crate, outside the workspace; engines `zeta`, `fjall`,
