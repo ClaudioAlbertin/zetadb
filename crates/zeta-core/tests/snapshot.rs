@@ -1,4 +1,4 @@
-//! Snapshots sent in chunks (ARCHITECTURE §3.3 item 7, E-0077): the state a
+//! Snapshots sent in chunks (ARCHITECTURE §3.3, E-0077): the state a
 //! sender pins is what the receiver installs, however it is cut up and
 //! whatever the sender writes meanwhile; malformed or reordered chunks are
 //! refused without harm; and a snapshot abandoned or cut short by a crash
