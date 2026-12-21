@@ -27,8 +27,13 @@ and a load generator) so that nothing is paid between runs.
   2.1–2.7×, for example CCX13 from €15.99 to €42.99 a month
   ([Northflank](https://northflank.com/blog/hetzner-cloud-server-price-increases);
   secondary source, check the console).
-- Dedicated vCPUs in the CCX line; root disks are local NVMe
-  **[unverified]**.
+- Dedicated vCPUs in the CCX line. Local storage is NVMe
+  ([technical FAQ](https://docs.hetzner.com/cloud/technical-details/faq)),
+  reportedly in a RAID10 on the host shared by its VMs
+  ([Better Stack review](https://betterstack.com/community/guides/web-servers/hetzner-cloud-review/));
+  nothing says a VM's disk share is isolated from its neighbours'.
+- A spread placement group puts up to 10 servers on different physical
+  hosts, free ([placement groups](https://docs.hetzner.com/cloud/placement-groups/overview/)).
 
 **Better Stack Cloud.** Launched on 1 December 2026
 ([announcement](https://betterstack.com/blog/betterstack-launches-cloud/)).
@@ -52,6 +57,10 @@ and a load generator) so that nothing is paid between runs.
 - Local NVMe on the storage-optimised families: i4i (Intel, Nitro SSD),
   i8g (Graviton4) ([i4i](https://aws.amazon.com/ec2/instance-types/i4i),
   [i8g](https://aws.amazon.com/ec2/instance-types/i8g)).
+- i4i.large: 2 vCPU, 16 GiB, one 468 GB Nitro SSD, $0.172/h on demand in
+  us-east-1 ([DoiT](https://www.doit.com/compute/spot/us-east-1/i4i.large));
+  i4i.xlarge doubles both. The instance store is the instance's own, with
+  its IOPS stated per size **[unverified]**.
 - i8g.4xlarge $1.373/h on demand, $0.563 spot
   ([Vantage](https://instances.vantage.sh/aws/ec2/i8g.4xlarge));
   i4i.2xlarge around $0.69/h on demand in us-east-1 **[unverified]**.
@@ -70,6 +79,17 @@ For four 8-vCPU servers and a four-hour session:
 The rounding costs less than the price gap whenever sessions run longer
 than a few minutes. What costs real money is a cluster left running:
 teardown belongs in the script, on exit and on interrupt.
+
+## Small nodes [analysis]
+
+Two to four vCPUs per database node are enough; what must not be shared
+is the SSD, since every `--ack disk` write waits on it. A small VM on a
+shared host usually gets a slice of a drive its neighbours also use, so
+its fsync latency moves with their load. AWS i4i.large gives each
+instance its own Nitro SSD for $0.172/h: three nodes and a larger load
+generator for four hours cost about $3–4. Hetzner and Better Stack are
+cheaper but give no such guarantee; check with fsync measurements spread
+over a run.
 
 ## What Zeta should take
 
