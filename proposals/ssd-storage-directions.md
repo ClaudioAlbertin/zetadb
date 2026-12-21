@@ -617,21 +617,21 @@ EVOLUTION.md.
 
 | Item | Outcome | Entry |
 |---|---|---|
-| A3, point reads of blobs read the value alone | Kept, but whole regions until the cache first evicts: 1 KiB point reads 131 k → 319 k/s in process; no loss in a server whose data fits its cache | E-0153, E-0156 |
-| A1, in a narrow form: compaction parts shared by workers | Built for the value rewrite below, removed with it | E-0154, E-0161 |
-| Values rewritten in key order at the bottom | Kept, then reversed: write amplification at 1 KiB rose from 1.3× to 2.2×; scans reading 8 KiB spans per file did better without it (21 k against 12 k) | E-0154, E-0161 |
-| Keeping 1 KiB values inline (threshold raised) | Dropped: scans gained, overwrites halved and write amplification rose to 3.5× | E-0154 |
-| Freeing replaced versions in the background | Kept: worst write at 128 B 15.4 → 5.5 ms | E-0155 |
-| More block cache shards (not on the list; found by profiling W4) | Kept: native W4 +9% | E-0157 |
-| A filter in each memtable (a form of A6) | Kept: native W4 +7% | E-0158 |
-| A6, a cache-line-blocked bloom filter | Dropped: within noise | E-0159 |
-| Run index searched by key heads (part of A14) | Kept: point reads +14-18% in process | E-0160 |
-| Blocks searched by 4-byte key heads (part of A14) | Kept: in-cache point reads +20%; none past the cache | E-0162 |
-| Scans trigger level-0 compaction (LevelDB's seek compaction) | Kept: in-cache scans 29 k → 42 k (RocksDB 37 k) | E-0162 |
-| Hash log (Bitcask), keys in memory | Reference only: fastest point reads past the cache, slow writes and scans, all keys in memory | E-0162 |
-| Prefix-compressed run blocks (rest of A14) | Not kept: disk −6-9% with hashed keys, in-cache point reads −7% | E-0163 |
-| Level 0 compacted by cost: at least twice level 1, or 12 runs (not on the list; found from RocksDB's compaction statistics) | Kept: write amplification at 128 B 4.4× → 3.0× (RocksDB 3.1×) | E-0161 |
-| Values cached past a full cache only on a second miss, in an eighth of the cache | Kept: 1 KiB point reads from 4 threads 950 k → 1,229 k | E-0161 |
+| A3, point reads of blobs read the value alone | Kept, but whole regions until the cache first evicts: 1 KiB point reads 131 k → 319 k/s in process; no loss in a server whose data fits its cache | E-0163, E-0166 |
+| A1, in a narrow form: compaction parts shared by workers | Built for the value rewrite below, removed with it | E-0164, E-0171 |
+| Values rewritten in key order at the bottom | Kept, then reversed: write amplification at 1 KiB rose from 1.3× to 2.2×; scans reading 8 KiB spans per file did better without it (21 k against 12 k) | E-0164, E-0171 |
+| Keeping 1 KiB values inline (threshold raised) | Dropped: scans gained, overwrites halved and write amplification rose to 3.5× | E-0164 |
+| Freeing replaced versions in the background | Kept: worst write at 128 B 15.4 → 5.5 ms | E-0165 |
+| More block cache shards (not on the list; found by profiling W4) | Kept: native W4 +9% | E-0167 |
+| A filter in each memtable (a form of A6) | Kept: native W4 +7% | E-0168 |
+| A6, a cache-line-blocked bloom filter | Dropped: within noise | E-0169 |
+| Run index searched by key heads (part of A14) | Kept: point reads +14-18% in process | E-0170 |
+| Blocks searched by 4-byte key heads (part of A14) | Kept: in-cache point reads +20%; none past the cache | E-0172 |
+| Scans trigger level-0 compaction (LevelDB's seek compaction) | Kept: in-cache scans 29 k → 42 k (RocksDB 37 k) | E-0172 |
+| Hash log (Bitcask), keys in memory | Reference only: fastest point reads past the cache, slow writes and scans, all keys in memory | E-0172 |
+| Prefix-compressed run blocks (rest of A14) | Not kept: disk −6-9% with hashed keys, in-cache point reads −7% | E-0173 |
+| Level 0 compacted by cost: at least twice level 1, or 12 runs (not on the list; found from RocksDB's compaction statistics) | Kept: write amplification at 128 B 4.4× → 3.0× (RocksDB 3.1×) | E-0171 |
+| Values cached past a full cache only on a second miss, in an eighth of the cache | Kept: 1 KiB point reads from 4 threads 950 k → 1,229 k | E-0171 |
 
 Against the stated bar, after these changes, in process (RAM disk):
 Zeta leads RocksDB in all three of its shapes on every throughput
@@ -640,9 +640,9 @@ figure at both value sizes: loads and overwrites 1.4-1.8×, point reads
 1 KiB (1.3× against 1.5×) and level at 128 B (3.0× against 3.0-3.1×).
 It still trails on tails: the p99 of a first pass of one thread's point
 reads of 1 KiB values (9.1 µs against 5.0) and the worst write with
-128 B values (0.5-1.3 ms against 0.3) (E-0161, TODO T-074). In the containerised server, Zeta leads Postgres on all six
+128 B values (0.5-1.3 ms against 0.3) (E-0171, TODO T-076). In the containerised server, Zeta leads Postgres on all six
 workloads, by 1.07× on the index scan (W4) to 2.7× on point reads; W4's
-remaining costs are listed in T-076.
+remaining costs are listed in T-078.
 
 ## 5. Not worth trying, and why
 

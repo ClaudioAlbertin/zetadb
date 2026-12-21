@@ -117,18 +117,18 @@ Not done, carried forward:
   write amplification done. In process on a RAM disk, Zeta now leads
   RocksDB's three shapes on every throughput figure at 128 B and 1 KiB,
   with the lowest write amplification at 1 KiB and level at 128 B
-  (E-0153-E-0161, BENCHMARKS.md). Those figures answered CPU questions
+  (E-0163-E-0171, BENCHMARKS.md). Those figures answered CPU questions
   only; past the page cache, on Linux with 1 GiB of memory, Zeta was
   then reading several times RocksDB's device bytes. Blocks aligned to
-  pages (E-0165) and run and blob files read without the kernel's
-  readahead (E-0166) closed most of it: Zeta now leads RocksDB and
+  pages (E-0175) and run and blob files read without the kernel's
+  readahead (E-0176) closed most of it: Zeta now leads RocksDB and
   Pebble on writes, point reads, skewed reads and write amplification at
   both value sizes, and ties RocksDB on scans of 1 KiB values. The
-  device re-checks of earlier decisions are done (T-081). Left: scans of
+  device re-checks of earlier decisions are done (T-083). Left: scans of
   small values (12 k against 20 k a second, one block per level-0 run;
-  T-082), 1 KiB loads that stall writes for 2-4 s in some rounds
-  (T-084), the p99 of 4-thread point reads (27 µs against 17), and the
-  worst write with 128 B values (T-074).
+  T-084), 1 KiB loads that stall writes for 2-4 s in some rounds
+  (T-086), the p99 of 4-thread point reads (27 µs against 17), and the
+  worst write with 128 B values (T-076).
 - ~~**Snapshots** are one message, ≤ 256 MiB~~: fetched in chunks of about
   1 MiB with one in flight, from a pinned read view, written into runs
   as they arrive and installed in one commit (E-0077).
@@ -291,10 +291,10 @@ Still to do:
 - **Storage.** Decide the storage engine (Q-5) from what earlier stages
   measured. Large values already go to blob files (E-0102); point reads
   of them read the value alone and cache it on its second miss, and
-  scans read a span per file (E-0153, E-0156, E-0161, E-0164); the rest
-  of their read cost is T-043. Run blocks start on 4 KiB pages (E-0165),
+  scans read a span per file (E-0163, E-0166, E-0171, E-0174); the rest
+  of their read cost is T-043. Run blocks start on 4 KiB pages (E-0175),
   and run and blob files are read without the kernel's readahead
-  (E-0166).
+  (E-0176).
 - **Execution model.** Thread-per-core execution and io_uring, and a
   zero-allocation hot path (R-EXEC-*). A node scales with its cores, from
   2 to 64 (R-PERF-4): benchmark at several core counts, and remove the

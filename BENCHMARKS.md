@@ -78,13 +78,13 @@ newest W3, W4 and W5 cells are in the table above. The Zeta-only run
 after the change feed index is in "Zeta with the change feed index"
 below.
 
-## Storage engines on Linux, without the kernel's readahead (2026-12-21, E-0166)
+## Storage engines on Linux, without the kernel's readahead (2026-12-21, E-0176)
 
 As the section below (a Linux container with 1 GiB and 4 CPUs, jemalloc,
 3 interleaved rounds, medians, device bytes per operation in brackets),
 with Zeta's run and blob files read without the kernel's readahead
-(E-0166) and reads sampled at each tenth of the overwrite ("during
-writes"), which cover the level-0 cycle (T-083). Raw rows:
+(E-0176) and reads sampled at each tenth of the overwrite ("during
+writes"), which cover the level-0 cycle (T-085). Raw rows:
 `bench-results/engines-20261221-linux-fadv.jsonl`.
 
 4 M keys, 128 B values:
@@ -118,20 +118,20 @@ writes"), which cover the level-0 cycle (T-083). Raw rows:
 | write amplification | **1.5×** | 3.5× | 4.1× |
 
 Loads of 1 KiB values are left out: in about a third of rounds a Zeta
-load stalls writes for 2-4 s (T-084), which sets its median; the other
+load stalls writes for 2-4 s (T-086), which sets its median; the other
 rounds load at 0.8-0.97 M a second.
 
-## Storage engines on Linux, past the page cache, with Pebble (2026-12-21, E-0165)
+## Storage engines on Linux, past the page cache, with Pebble (2026-12-21, E-0175)
 
 The tables below this one ran on a RAM disk, where the page cache holds
-every byte: they answer CPU questions only (T-081). These ran in a Linux
+every byte: they answer CPU questions only (T-083). These ran in a Linux
 container (OrbStack on an M1 Pro) limited to 4 CPUs and 1 GiB of memory,
 which caps the page cache too, so data beyond each engine's own cache
 costs device reads: `scripts/bench-engines-linux.sh`. The volume is a
 file on the Mac's SSD, so compare engines, not hosts. Every engine
 allocates with jemalloc. Pebble is v2.1.7, run by a Go harness with
-the same workload and settings, since removed (E-0167). Zeta is the build of E-0162; its
-aligned column adds E-0164 and blocks aligned to pages (E-0165). Medians of 3 interleaved rounds; device bytes read per
+the same workload and settings, since removed (E-0177). Zeta is the build of E-0172; its
+aligned column adds E-0174 and blocks aligned to pages (E-0175). Medians of 3 interleaved rounds; device bytes read per
 operation in brackets. Raw rows: `bench-results/engines-20261221-linux-je.jsonl`.
 
 1 M keys, 1 KiB values:
@@ -160,11 +160,11 @@ operation in brackets. Raw rows: `bench-results/engines-20261221-linux-je.jsonl`
 | scan of 100 | 18 k (81 KiB) | 9 k* (152) | **20 k** (12) | **20 k** (28) |
 | write amplification | 3.1× | 2.3×* | 2.9× | 3.9× |
 
-The aligned column (E-0165) is from a later run of 3 rounds,
+The aligned column (E-0175) is from a later run of 3 rounds,
 `engines-20261221-linux-je3.jsonl`. \* Its rounds ended with level 0
 holding runs, and the build before's with level 0 empty, which shifts
 absent-key reads, scans and write amplification more than alignment
-does (T-083): against a round of the build before that ended with level
+does (T-085): against a round of the build before that ended with level
 0 holding runs, the aligned build was faster on every read.
 
 Pebble's 4-thread reads barely beat its 1-thread reads once they reach
@@ -222,11 +222,11 @@ still loses: the worst write (a stall of milliseconds against RocksDB's
 fraction of one), write amplification with small values, and scans of
 large values. **Fixed here:** a point read of a blob value read the value's
 whole 32 KiB region; it now reads only the value unless the region is
-cached, which nearly tripled point reads of 1 KiB values (E-0153). The
+cached, which nearly tripled point reads of 1 KiB values (E-0163). The
 B-tree is far behind on writes: Bf-Tree writes 12-15 times the data it is
 given, as every dirty 4 KiB leaf is written back whole.
 
-**Values rewritten in key order at the bottom** (E-0154), 1 M keys of
+**Values rewritten in key order at the bottom** (E-0164), 1 M keys of
 1 KiB, medians of 3 runs against the build before (`head`): scans 9 k →
 12 k (RocksDB 13 k), write amplification 1.3× → 2.3× (RocksDB 3.7×),
 load 1,054 k → 1,012 k, overwrite 1,024 k → 992 k, point reads unchanged.
@@ -234,18 +234,18 @@ Absent-key reads fell from 4.9 M to 3.2 M, but they track how many
 level-0 runs happen to remain after settling (3 against 2 here), not the
 change. Small values take the same path as before.
 
-**Replaced versions freed in the background** (E-0155), medians of 3
+**Replaced versions freed in the background** (E-0165), medians of 3
 runs: the worst write with 128 B values fell from 15.4 ms to 5.5 ms, and
 other cells did not move beyond run-to-run noise (1 KiB scans 14 k).
 
-## Data that fits in the cache, after block heads (2026-12-21, E-0162)
+## Data that fits in the cache, after block heads (2026-12-21, E-0172)
 
 In process on the RAM disk, 1 M keys of 128 bytes (the cache holds
 nearly all of it), raw rows in `bench-results/engines-20261221c.jsonl`.
 Other load on the machine halved some runs; the ranges are of the runs
 it did not touch.
 
-| | Zeta E-0161 | Zeta E-0162 | RocksDB | RocksDB blob | Bf-Tree |
+| | Zeta E-0171 | Zeta E-0172 | RocksDB | RocksDB blob | Bf-Tree |
 |---|---|---|---|---|---|
 | load | 1,678-1,701 k | 1,646-1,708 k | 922-1,029 k | 962-1,029 k | 541-548 k |
 | overwrite | 1,628-1,648 k | 1,605-1,638 k | 893-925 k | 890-927 k | 647-672 k |
@@ -256,16 +256,16 @@ it did not touch.
 | write amplification | 1.6x | 1.6x | 1.6x | 1.6x | 6.4x |
 
 Zeta's scans include a merge of level 0 that the scans themselves set
-off (E-0162), whose writes the figure above leaves out.
+off (E-0172), whose writes the figure above leaves out.
 
-## Engine after level-0 batching and scan spans (2026-12-21, E-0161)
+## Engine after level-0 batching and scan spans (2026-12-21, E-0171)
 
-The setup above, 3 interleaved rounds, medians: the build before (E-0160)
-against E-0161 and RocksDB's three shapes (raw rows:
+The setup above, 3 interleaved rounds, medians: the build before (E-0170)
+against E-0171 and RocksDB's three shapes (raw rows:
 `bench-results/engines-20261221b.jsonl`). Throughput per second, p99 in
-brackets. The full table, with the worst writes, is in E-0161.
+brackets. The full table, with the worst writes, is in E-0171.
 
-| | E-0160 | E-0161 | RocksDB | RocksDB blob files | RocksDB universal |
+| | E-0170 | E-0171 | RocksDB | RocksDB blob files | RocksDB universal |
 |---|---|---|---|---|---|
 | 1 KiB load | 962 k | **1,020 k** | 722 k | 747 k | 720 k |
 | 1 KiB overwrite | 927 k | **994 k** | 667 k | 713 k | 661 k |
@@ -281,7 +281,7 @@ brackets. The full table, with the worst writes, is in E-0161.
 | 128 B write amplification | 4.4× | **3.0×** | 3.1× | 3.1× | **3.0×** |
 | 128 B worst write | 1.1 ms | 0.8 ms | **0.3 ms** | **0.3 ms** | **0.3 ms** |
 
-The E-0161 column is the reviewed build (`e161r` in the raw rows). Zeta
+The E-0171 column is the reviewed build (`e161r` in the raw rows). Zeta
 leads every throughput figure; it trails on the p99 of a first pass of
 single-thread point reads of 1 KiB values (on a second pass it leads,
 4.7 µs against 5.6) and on the worst write with 128 B values.
@@ -291,10 +291,10 @@ single-thread point reads of 1 KiB values (on a second pass it leads,
 The Stage 2 setup above (Docker, 2 CPUs and 2 GiB per node, 200 k records
 of 1 KiB, 64 clients, 20 s per workload), one Zeta node against one
 Postgres, 3 interleaved rounds, medians; ops/s with p99 in brackets.
-"Start" is the build this session began from (45d3731), "E-0155" the
-build after E-0153-E-0155. Raw rows: `bench-results/stage2-20261221-*`.
+"Start" is the build this session began from (45d3731), "E-0165" the
+build after E-0163-E-0165. Raw rows: `bench-results/stage2-20261221-*`.
 
-| | Zeta, E-0155 | Zeta, start | Postgres |
+| | Zeta, E-0165 | Zeta, start | Postgres |
 |---|---|---|---|
 | W1 read | **194.9 k** (1.0 ms) | 195.6 k (1.0 ms) | 73.5 k (1.9 ms) |
 | W2 insert | 32.7 k (6.7 ms) | **34.4 k** (5.8 ms) | 26.3 k (26.7 ms) |
@@ -304,7 +304,7 @@ build after E-0153-E-0155. Raw rows: `bench-results/stage2-20261221-*`.
 | W7 transfer | 25.1 k (8.8 ms) | **27.3 k** (7.3 ms) | 20.4 k (40.4 ms) |
 
 The engine changes cost the server 4-11%: value-only point reads kept
-its cache cold longer, as all its data fits in the cache (E-0156).
+its cache cold longer, as all its data fits in the cache (E-0166).
 With point reads using whole regions until the cache first evicts, the
 start build and the fixed one, with and without the bottom-level rewrite,
 are within noise (W2-W5, 3 rounds each):
@@ -320,7 +320,7 @@ Zeta leads Postgres by 1.3-2.7× in throughput on every workload but W4,
 where the two are level (8.1-8.3 k against 8.0 k), with a p99 a fifth of
 Postgres's.
 
-With E-0156-E-0158 (cache shards and memtable filters, commit 512ebd8),
+With E-0166-E-0168 (cache shards and memtable filters, commit 512ebd8),
 3 more rounds, Zeta against Postgres (raw rows:
 `bench-results/stage2-20261221-0849*`, `-0855*`, `-0900*`):
 
@@ -339,19 +339,19 @@ runs; the start build's W7 was 27.3 k earlier the same morning. On a
 native server (10 cores, RAM disk) the same changes took W4 from 26.3 k
 to 31 k requests per second. W4 remains the narrowest lead: its CPU goes
 to about 100 primary-key lookups per request, response encoding and the
-allocator (TODO T-076).
+allocator (TODO T-078).
 
-W4 and W7 alone, the start build against E-0160 (commit e919f3a), 3
+W4 and W7 alone, the start build against E-0170 (commit e919f3a), 3
 interleaved rounds (raw rows: `bench-results/stage2-20261221-0922*` to
 `-0927*`, start build first in each pair). Run without the workloads
 before them, both score higher than in the full sequence:
 
-| | start | E-0160 |
+| | start | E-0170 |
 |---|---|---|
 | W4 index scan | 11.6-11.9 k (11.9 ms) | **13.1-13.4 k** (10.7 ms) |
 | W7 transfer | 30.8-31.9 k (5.6 ms) | 30.6-31.2 k (5.2 ms) |
 
-In process after E-0160 (RAM disk, 3 interleaved runs, ops/s):
+In process after E-0170 (RAM disk, 3 interleaved runs, ops/s):
 
 | 1 M × 1 KiB | Zeta | RocksDB, blob files |
 |---|---|---|

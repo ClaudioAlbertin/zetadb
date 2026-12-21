@@ -26,7 +26,7 @@ mod hashlog;
 
 // The server's allocator (E-0106), so Zeta and the other Rust engines run
 // as they would in production; glibc's per-thread arenas held 400 MiB of
-// freed cache blocks in a 4-thread read pass (E-0165). RocksDB's own C++
+// freed cache blocks in a 4-thread read pass (E-0175). RocksDB's own C++
 // allocations use the C library's malloc: scripts/bench-engines-linux.sh
 // preloads jemalloc for them, as RocksDB is commonly deployed.
 #[global_allocator]
@@ -606,7 +606,7 @@ fn writes(
 /// each tenth of the overwrite, 4 threads read 5,000 keys each and one
 /// thread scans 500 times. Reads right after the writes see level 0 at
 /// one point of its cycle of flushes and merges, which differs between
-/// engines and builds by chance (T-083); the samples cover the cycle, with
+/// engines and builds by chance (T-085); the samples cover the cycle, with
 /// compaction running.
 struct Probe {
     keys: u64,
@@ -854,7 +854,7 @@ fn main() {
     println!("{name:8} in all       {}", wrote(w0, user));
 
     // What the engine writes while only reads run: compaction left over,
-    // and any that reads set off (Zeta's scans, E-0162).
+    // and any that reads set off (Zeta's scans, E-0172).
     let r0 = disk_written();
     reads(&e, &name, 1, keys, Reads::Uniform);
     reads(&e, &name, 4, keys, Reads::Uniform);

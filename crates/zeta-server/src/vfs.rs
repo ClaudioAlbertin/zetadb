@@ -44,7 +44,7 @@ impl File for DiskFile {
 
     /// Linux reads ahead of reads it takes for sequential, which a
     /// cursor's reads of neighbouring blocks look like: it read two to
-    /// four times the bytes asked for (E-0166). macOS's readahead is
+    /// four times the bytes asked for (E-0176). macOS's readahead is
     /// turned off per file with F_RDAHEAD. Elsewhere, nothing.
     fn advise_random(&self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
@@ -109,7 +109,7 @@ impl Vfs for DirVfs {
 mod tests {
     use super::*;
 
-    // E-0166: the random-access hint is accepted by the platform for a
+    // E-0176: the random-access hint is accepted by the platform for a
     // real file, which stays readable and writable after it.
     #[test]
     fn random_access_hint_is_accepted() {

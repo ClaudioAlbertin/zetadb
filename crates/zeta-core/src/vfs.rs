@@ -28,7 +28,7 @@ pub trait File: Send + Sync + 'static {
     fn sync_data(&self) -> io::Result<()>;
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()>;
     /// A hint that this file is read at random places, so the operating
-    /// system should not read ahead of each read (E-0166). Run and blob
+    /// system should not read ahead of each read (E-0176). Run and blob
     /// files take it: their readers read ahead themselves, by as much as
     /// they need. A hint only: by default, and in the simulator, nothing.
     fn advise_random(&self) -> io::Result<()> {

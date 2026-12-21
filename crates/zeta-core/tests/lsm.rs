@@ -667,7 +667,7 @@ fn concurrent_readers_see_whole_commits() {
         }
         stop.store(true, Ordering::Relaxed);
     });
-    // Writers stall at 36 runs (L0_STALL, E-0161); the worker may still
+    // Writers stall at 36 runs (L0_STALL, E-0171); the worker may still
     // flush the memtables already frozen (at most `max_frozen`) after the
     // last writer passed.
     let l0 = lsm.levels()[0].0;
@@ -1081,7 +1081,7 @@ fn deletions_reaching_the_bottom_are_dropped() {
     assert_eq!(lsm.levels().len(), 2, "{:?}", lsm.levels());
     // Delete it all over enough memtables to compact level 0: runs of
     // tombstones are small beside what they delete, so level 0 waits for
-    // its most runs, 12 (E-0161).
+    // its most runs, 12 (E-0171).
     for (tag, keys) in (0..200u64).collect::<Vec<_>>().chunks(17).enumerate() {
         lsm.write(|w| {
             for i in keys {
@@ -1535,7 +1535,7 @@ impl zeta_core::vfs::Vfs for CountingVfs {
 /// keys' values in as many blob files, one per flush, and compaction moves
 /// only their pointers. A scan still reads each file about once, not once
 /// per value: the values a file holds for a key range lie next to each
-/// other, and a scan keeps what it read last from each file (E-0161).
+/// other, and a scan keeps what it read last from each file (E-0171).
 /// Everything reads back right, also after a reopen.
 // spec: R-STOR-3
 #[test]
@@ -1683,7 +1683,7 @@ fn background_workers_compact_blob_values() {
 /// A replaced version, and the flushed memtable or removed runs only it
 /// holds, is freed by background work, not by whichever reader drops the
 /// last view of it: freeing a memtable of small values once took a writer
-/// 6 ms (E-0155).
+/// 6 ms (E-0165).
 // spec: R-LAT-1
 #[test]
 fn flushed_memtables_are_freed_in_the_background() {
@@ -1705,7 +1705,7 @@ fn flushed_memtables_are_freed_in_the_background() {
 }
 
 /// Level 0 is compacted at 4 runs once they hold twice what level 1
-/// holds, and otherwise waits for 12 runs (E-0161): small runs over a
+/// holds, and otherwise waits for 12 runs (E-0171): small runs over a
 /// large level 1 wait, large ones over a small level 1 do not.
 // spec: R-STOR-3
 #[test]

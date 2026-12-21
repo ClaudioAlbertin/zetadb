@@ -724,7 +724,7 @@ writes, as in (a), is still to do (ROADMAP).
 of 512 bytes or more are written once to a blob file when their memtable
 is flushed, and the tree holds a checksummed pointer, so compaction moves
 keys and pointers rather than values. Values are never rewritten for
-order (E-0161, reversing E-0154): each file holds its values in key
+order (E-0171, reversing E-0164): each file holds its values in key
 order, so a scan reads the values a file holds for its next keys
 together, in a few kilobytes at a time, rather than one read per value.
 Garbage in blob files is collected
