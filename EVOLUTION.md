@@ -5887,3 +5887,31 @@ extra round trip. It also ran with 64 connections against the single
 node's 8, which made the two disagree on write throughput for reasons
 unrelated to replication. Redis stays in the comparison as one node with
 `appendfsync always`; the `--redis-waitaof` option is gone with it.
+
+## E-0183 · 2026-12-21 · Decision · Three opt-in durability modes, to be measured first
+
+Affects: R-STOR-3, R-HA-1, Q-26, Q-24.
+
+The owner wants Zeta to offer the trade other systems offer: Postgres
+run with asynchronous standbys, quorum systems that count a write as
+durable once it is replicated in memory. The proposal
+(proposals/durability-modes.md) describes three modes beside the
+default: `replicated` (a majority holds the write in its page cache,
+fsynced within a bound), `async` (the leader acknowledges under its
+lease and replicates behind) and `memory` (never fsynced, a replicated
+cache), all opt-in per keyspace, with Raft's term and vote fsynced in
+every mode because forgetting a vote can elect two leaders.
+
+Two findings shaped it. Acknowledging from the page cache rather than
+process memory costs microseconds and survives the failure most likely
+to hit every replica at once, a crash on the same log entry, since
+replicas apply deterministically with assertions on. And `async` keeps
+the cluster correct only if reads see committed state alone, versions
+are never reused after a lost write, cross-range transactions still wait
+for a majority, and the leader acknowledges only under its lease; a
+leader without a lease would take writes beside its successor during a
+partition.
+
+The plan is to measure before building: tmpfs directories stand in for
+`replicated` and `memory`, one voter with two learners for `async`. The
+design questions stay open until the owner answers them.

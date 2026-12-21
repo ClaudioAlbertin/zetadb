@@ -756,6 +756,14 @@ Requirements, whatever the design:
     report how far the disk lags, and never be the default. Open: a
     majority in memory or the leader alone, the bound on the lag, and how
     the mode is chosen without adding configuration (R-K8S-4) (E-0070).
+    Proposed (E-0183, proposals/durability-modes.md), each opt-in:
+    `replicated`, acknowledged once in the page cache of a majority and
+    fsynced within a bound, losing writes only if a majority of machines
+    fail within it; `async`, acknowledged by the leader under its lease,
+    losing the writes no follower had if the leader fails, with reads
+    still seeing only majority-committed state; and `memory`, never
+    fsynced and emptied when a majority restarts, for caches. Raft's
+    term and vote are fsynced in every mode.
 - **R-STOR-4** It supports snapshot reads at a timestamp (MVCC), as R-CONS-2,
   R-CONS-3 and R-CDC-3 require.
   - [PROPOSED] Every version carries its commit timestamp (R-TXN-10). Storage
@@ -1347,4 +1355,4 @@ tier.
 | Q-23 | Online upgrades and compatibility of the on-disk and wire formats across versions | §5, §3.4 | Open |
 | Q-24 | Across regions: how standby regions replicate (per range or per node, log shipping or learners), how failover is decided, and when it ships | §6.4 | Open: R-HA-6 sets the targets |
 | Q-25 | Deferred indexes, filled in after the write is acknowledged | §2.1 | Open (idea) |
-| Q-26 | Relaxed durability (R-STOR-3): a majority in memory or the leader alone, the bound on how far the disk lags, and how the mode is chosen | §5 | Open; the mode itself is allowed (E-0070) |
+| Q-26 | Relaxed durability (R-STOR-3): a majority in memory or the leader alone, the bound on how far the disk lags, and how the mode is chosen | §5 | Proposed: three opt-in modes, `replicated`, `async` and `memory`, chosen per keyspace (proposals/durability-modes.md, E-0183); details open |
