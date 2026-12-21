@@ -667,10 +667,11 @@ fn concurrent_readers_see_whole_commits() {
         }
         stop.store(true, Ordering::Relaxed);
     });
-    // Writers stall at 20 runs; the worker may still flush the memtables
-    // already frozen (at most `max_frozen`) after the last writer passed.
+    // Writers stall at 36 runs (L0_STALL, E-0161); the worker may still
+    // flush the memtables already frozen (at most `max_frozen`) after the
+    // last writer passed.
     let l0 = lsm.levels()[0].0;
-    assert!(l0 <= 20 + 2, "{l0} runs in level 0");
+    assert!(l0 <= 36 + 2, "{l0} runs in level 0");
 }
 
 /// Compactions in progress interleaved with commits, flushes and other
