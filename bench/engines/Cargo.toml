@@ -15,6 +15,14 @@ zeta-server = { path = "../../crates/zeta-server" }
 fjall = "3"
 rocksdb = { version = "0.25", default-features = false, features = ["lz4"] }
 hdrhistogram = "7"
+bf-tree = "0.5"
+# The server's allocator (E-0106); already in the tree through zeta-server.
+tikv-jemallocator = "0.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.14"
+# F_NOCACHE, for ENGINE_DIRECT; already in the tree (through tempfile).
+rustix = { version = "1", features = ["fs"] }
 
 [profile.release]
 debug = 1

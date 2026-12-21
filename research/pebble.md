@@ -1,6 +1,6 @@
 # Pebble: what Zeta can learn from it
 
-Research note for Zeta, a distributed key-value database in Rust whose Raft log is the only WAL and whose state machine is its own LSM. Date: 2026-12-17.
+Research note for Zeta, a distributed key-value database in Rust whose Raft log is the only WAL and whose state machine is its own LSM. Date: 2026-12-17, extended 2026-12-21 (measured on Linux the same day, section 9).
 
 This note builds on `research/rocksdb.md` (read it first; it already covers RocksDB's write stalls, leveled compaction and SST format, and mentions Pebble in 1.2, 1.3, 2.2 and 4.6). It does not repeat that material.
 
@@ -144,6 +144,8 @@ Published, all vendor-run and mostly charts:
 
 No independent comparison against RocksDB that I could find. The Meta/Callaghan RocksDB benchmark scripts (see speedb.md) are the most credible neutral method.
 
+**Measured by Zeta (2026-12-21).** Pebble v2.1.7 through a small Go harness running Zeta's engine benchmark (same keys, seeds, cache size, compression off, no WAL), in a Linux container with 4 CPUs and 1 GiB, 3 rounds; BENCHMARKS.md has the tables and E-0176/E-0177 the context. Pebble was slowest of the three engines almost everywhere: point reads with 4 threads 140 k/s against RocksDB's 656 k and Zeta's 718 k (128 B values), overwrites 650 k against 699 k and 1,464 k, write amplification 4.1× against 2.9× and 2.3×. Its point reads did not scale with threads (122 k on one, 140 k on four); we did not find out why, so this may be a property of the harness or of Pebble's settings rather than of its design **[analysis]**. It was competitive only on scans of 128 B values (17 k against RocksDB's 20 k and Zeta's 12 k). The harness was removed afterwards (E-0178): nothing in it beat RocksDB as a reference point.
+
 **How Zeta could benchmark it.** There is no maintained Rust binding for Pebble and it is Go; do not try cgo or FFI. Build the `pebble` CLI (`go install github.com/cockroachdb/pebble/cmd/pebble@latest`, Go toolchain only, no exotic dependencies **[unverified: current build instructions]**) in a Linux container and use `pebble bench ycsb` and `pebble bench write` on a data directory, or write a small Go program with `pebble.Open`, sync writes, 1 KiB values. For a fair comparison with Zeta: WAL sync off in Pebble (`DisableWAL` true, since Zeta's Raft log carries durability) or compare the apply path only; compression off (`NoCompression`), the block cache set to match Zeta's, one compaction slot, and match the 2 CPU / 2 GiB limit (`GOMAXPROCS=2`, `GOMEMLIMIT`). Note that Pebble's off-heap cache must be counted in the memory limit. Go GC adds tail latency that the engine itself does not have; report the engine-only comparison separately from process-level latency.
 
 ## 10. What Zeta should take (ranked)
@@ -175,3 +177,109 @@ No. It is Go, so it cannot be linked into a Rust workspace without cgo-style FFI
 1. Read the actual picker (`compaction_picker.go`), the pacer, and the admission-control package to replace the **[unverified]** items in section 4.
 2. Obtain numbers from the nightly benchmark charts (the data behind the page) for Pebble vs a RocksDB baseline.
 3. Check whether the columnar block format has a published read and size benefit before copying anything from it.
+
+## Source reading (2026-12-21)
+
+Added 2026-12-21 from a reading of the source code and design documents through the web (nothing cloned or built). The reading was done by a small model and checked only in part: constants and figures should be re-checked against the source before they enter the spec.
+
+Date: 2026-12-21. Companion to `pebble.md` (not repeated here: L0 sublevels, flush splitting, pacing, flushable batches, progressive bloom, WAL failover basics).
+
+Method: web fetches of `raw.githubusercontent.com/cockroachdb/pebble/master/...`, the Cockroach blogs and docs, and the virtual-sstable RFC (pebble v1.1.5 mirror). No repo cloned, nothing built. Several raw Pebble paths returned 404 or were truncated (`sstable/colblk/doc.go`, `block_property.go`), so some items are from file names or summaries and are marked **[unverified]**. Model summaries of fetched pages were used, so re-check numbers against originals before they enter the spec.
+
+Overview of what matters for Zeta, ranked at the end.
+
+---
+
+### 1. Columnar block format (`sstable/colblk`)
+
+**What.** From format v2 (default in recent Pebble), data blocks store one column at a time, not row by row. The default schema has a prefix column (`DataTypePrefixBytes`, key prefix, bundled and sorted) and a suffix column (`DataTypeBytes`), plus format columns: trailers (uint64 internal-key suffix), prefix-changed bitmap, values, is-value-external bitmap, is-obsolete bitmap (V1); V2 adds tiering and secondary blob-handle columns. Index and value blocks use the same format. Columns are addressed by row index, offsets are chained in the header, and a 4-byte max-key-length lets iterators size buffers up front. Seek: split the key with the comparer's `Split`, binary-search the prefix column, then binary-search the suffixes between the matching prefix row and the next prefix change (found via bitmap). `NextPrefix` skips by scanning bitmap words.
+- Source: https://github.com/cockroachdb/pebble/tree/master/sstable/colblk (file list: `data_block.go`, `index_block.go`, `key_value_block.go`, `prefix_bytes.go`, `uints*.go`, `bitmap.go`, `value_liveness_block.go`). `data_block.go` read via raw URL.
+- Why: MVCC keys share a long prefix (the user key) and differ in a short suffix (the timestamp). Storing prefixes once per run and suffixes separately makes seeks a binary search over small columns and makes the prefix column compress well, without per-row restart arrays.
+- Measured: none found in the sources. Bitmap cost is 1 bit per row; comment estimates a 32 KiB block with ~1300 rows scans its 21 words in ~20 ns. Pebble's blog/bench charts show a "columnar blocks enabled" variant in nightly runs, numbers not readable **[unverified: gains]**.
+- **[analysis] for Zeta.** Zeta's MVCC key is `user_key || ts`, so the prefix column is nearly free for multi-version runs. Columnar layout is a *format* change (human-gated; allowed pre-release). Its real win is CPU per point read at 4 KiB blocks: binary search over prefixes then suffixes instead of decoding restart points. Expected: small CPU win on point reads and scans, mostly from fewer comparisons and no per-key allocation. Not worth doing before a benchmark shows block decode in the profile. Keep the idea: "prefix column + bitmap of prefix changes" is a simple structure Zeta can build in Rust with no crate.
+
+### 2. Value separation (blob files), 2025
+
+**What.** Values at or above 256 B (default from CockroachDB 25.4; 25.3 was a preview) are written to blob files. Blob file = value blocks (raw bytes, columnar-ish), index block (block id and value id to offset), footer (CRC, offsets, magic). The sstable stores a value handle: `BlobFileID`, `ValueLen`, `BlockID`, `ValueID`. Each sstable records a **blob reference liveness index**: per referenced blob file, an RLE bitmap of which values this sstable still references. Compaction copies handles unchanged. **Blob-file rewrite compaction** unions the bitmaps for a blob file, copies only live values into new blob files, and leaves referencing sstables untouched; a `BlobFileID` mapping and a block remap column keep old handles valid; removed values become ~2-byte placeholders. **Reference depth**: each sstable records the max number of blob files a scan over it needs; if an output would exceed a high depth, Pebble writes fresh blob files (depth resets to 1). Cold/latency-tolerant regions such as the Raft log are separated even under 256 B. MVCC garbage is separated eagerly.
+- Source: https://www.cockroachlabs.com/blog/value-separation-pebble-optimization (read via fetch summary), colblk `data_block.go` (external-value prefix byte, `is-value-external` bitmap).
+- Measured (Cockroach, vendor): `kv0`, 4 KiB values, nightly build, about **+47% throughput**, "up to ~50%". 25.3 post: **50-60% throughput for wide rows**, mostly write-heavy. Docs: about **-50% write amplification at about +20% space amplification**. Hardware not given. Historical AS OF scans can dominate read bandwidth and erase the gain.
+- **[analysis] for Zeta.** Three parts transfer cleanly and are self-contained: (a) the liveness bitmap per sstable and the "copy only live values, leave handles alone" rewrite; (b) reference depth as the knob that bounds scan fan-out; (c) the eager separation of MVCC garbage (old versions that are about to be GC'd). Zeta's values are 1 KiB in the benchmark; 1 KiB values at ~10-20x leveled write amplification (my estimate **[analysis]**) are the target. For tens-of-bytes ledger values it does not pay. Cost: a second garbage collector with its own budget (R-LAT-3), a format change (human gate), and extra random reads per separated value on the p99.9 path. Recommendation: do not implement now; park it with the 512 B threshold and an explicit benchmark gate (values >= 512 B, compaction bytes dominating the profile).
+
+### 3. Virtual sstables, excise, shared/external sstables
+
+**Virtual sstables.** A virtual sstable has no data of its own: it is a (bounds, backing physical file) pair. Reads are routed to the backing file through the table cache; iterators take lower and upper bounds. `FileMetadata.refs` becomes a pointer shared by physical and virtual tables; the physical file is deleted only when its last virtual sibling is gone. Sizes are estimated by linear interpolation over block counts. Motivation (RFC, 2022): an ingested file that overlaps the *boundaries* of files in L6 but not their data cannot go low in the LSM; the existing file is split into virtual tables around it, and the ingested file lands in L6 (not L0). Limits in the RFC: no splitting in L0, at most two splits per case, only for large files. Source: https://go-mod-viewer.appspot.com/github.com/cockroachdb/pebble@v1.1.5/docs/RFCS/20221122_virtual_sstable.md (status "in progress" in the RFC).
+- Known cost: space amplification until the physical file's virtual siblings are compacted; the RFC asks for prioritised compaction of remaining virtual sstables.
+- Pebble also has delete-only compactions that drop fully covered files, and `EnableDeleteOnlyCompactionExcises` (experimental) that uses an excise to hint partially overlapping files (options.go).
+
+**Excise and external ingestion.** `IngestAndExcise` (ingest shared sstable metadata plus an excise span) and `IngestExternalFiles` exist in the Go API (pkg.go.dev signatures only). Design doc not read **[unverified: semantics]**.
+
+**Shared storage.** objstorage has a `PreferSharedStorage` option and tracks shared objects by creator ID **[unverified: details]**.
+
+- **[analysis] for Zeta.** Zeta's ranges share one engine and move between nodes via Raft snapshots. Virtual tables give "split a file at a range boundary without rewriting data" (O(1) splits, no copy at a range split), and a snapshot can be ingested as a sorted run that lands deep in the LSM. Expected effect: snapshot ingest and range splits cost metadata only, and the snapshot file avoids L0. Costs: refcounted physical files, a 2-level file lookup on reads, and space amplification until compaction. This is a meaningful win for Zeta's thousands-of-ranges model, but it is a manifest and format change (human gate) and needs the simulator to model file lifetime. Candidate for a proposal in `proposals/`, not for code yet.
+
+### 4. Iterator machinery
+
+- **TrySeekUsingNext** (`iterator.go`): not a function but a flag set by callers via `flags.EnableTrySeekUsingNext()`. It is set only when the previous op was also a SeekGE/SeekPrefixGE and the new key is larger. The internal iterators then step forward with Next instead of re-seeking through the LSM levels; otherwise it falls back to a full seek. Also: `SeekGEWithLimit` is a no-op when the iterator is already at or past the key. [unverified for exact line numbers]. Effect: sequential seeks in a scan avoid one binary search per level (per sstable). **[analysis]** Zeta's 100-record scans are exactly this pattern. Zeta can do the same in its merge iterator: if the next seek key is beyond the current position and within the same block, step instead of seek. Low effort, no format change.
+- **Lazy values** (`base.LazyValue`): iterators carry a handle and fetch the value only on `ValueAndErr()`; `findNextEntry` does not fetch; merges and `findPrevEntry` resolve eagerly. **[analysis]** For Zeta, the lazy value is the natural partner of value separation: a scan over keys (and a `get` that only needs existence or version) never touches blob files. Even without separation, returning a handle to the block bytes avoids a copy on the scan path. Effort low; keep the value borrowed for the scope of one callback.
+- **Block property filters** (`block_property.go`; fetch of this file failed **[unverified: file details]**): `BlockPropertyCollector` computes per-block properties (for example min and max of a value at block granularity); `IterOptions.PointKeyFilters` and `RangeKeyFilters` are intersected, so every filter must accept a block for it to be read (options.go). `IterOptions.MaximumSuffixProperty` is set for the MVCC case. **[analysis]** This is the best MVCC feature in the set: a collector stores the max or min MVCC timestamp per block (or per table in the index), and a point read `as of T` or a history-bounded scan skips blocks with no versions in range without reading them. For Zeta's ~30 s history window, versions older than the window can be dropped by GC, so the win is in scans that ask for recent versions. Cheap to implement in the index entry (store one `u64` per block). Format change for the index entry only.
+- **Readahead**: absent. Read sampling (`maybeSampleRead`) only feeds read-triggered compactions.
+- **Bounds**: `*WithLimit` methods are best-effort pauses (`IterAtLimit`), separate from hard bounds; bounds are copied into a buffer. `NextPrefix` is refused on an MVCC upper bound. **[analysis]** Zeta's point and scan APIs already want this shape: keep the limit as a pause, not a bound, so a 100-record scan can resume.
+
+### 5. Cache
+
+- **Block cache**: CLOCK-Pro, 4 x NumCPUs shards, each shard runs CLOCK-Pro independently (package doc of a Pebble cache fork, not upstream; **[unverified: upstream]**). Keys are (id, fileNum, offset): the id namespaces file numbers across Pebble instances, and file numbers are never reused, so evicting a deleted file's blocks is a scan on fileNum. CLOCK-Pro is the patent-free replacement for ARC (package doc of CLOCK-Pro).
+- **Manual memory**: the block cache and memtables live off the Go heap (C allocator in the current build; mmap allocator possible). Values are reference counted; the caller must insert or free every allocated value (`Cache.Set` or `Cache.Free`) or it leaks. Motivation: Go's GC made resident memory roughly 2x RocksDB's. Source: https://go-mod-viewer.appspot.com/github.com/cockroachdb/pebble@v1.1.2/docs/memory.md (fetched through search summary).
+- **File / table cache**: not found in sources **[unverified]**.
+- **[analysis] for Zeta.** Zeta's cache is in Rust, so the Go-heap issue does not apply, but the *sharding* does: a single cache lock on the point-read path is a p99.9 risk with several threads. Use sharded CLOCK (or SIEVE/CLOCK-Pro via a crate) keyed by (file id, block offset). Keying by a never-reused file id gives O(file) eviction with no reverse map. Effort low. Also the refcount-on-value rule maps to Rust `Arc<Block>`: no change to the design, just a note.
+
+### 6. Key encoding
+
+- **MVCC suffix via `Split`**: the comparer defines `Split(key) -> prefix length`, so the suffix (timestamp) is compared separately and the prefix forms its own column (section 1). Filters (bloom) can be built on the prefix only, so a point read "latest version of K" probes one filter key regardless of how many versions exist (rocksdb-era MVCC filters, pebble.md section 6).
+- **Abbreviated keys** (`AbbreviatedKey` on the comparer, base package): a fixed-width prefix of the key stored or compared inline to avoid touching the full key in binary search. Source: `comparer.go` re-exports `base.Comparer` but the definitions were not visible in the fetch **[unverified: semantics]**.
+- **Prefix compression**: Pebble stores the prefix once per run in the prefix column, and CockroachDB's storage docs say Pebble compresses keys through prefix compression (https://docs.cockroachlabs.com/docs/stable/architecture/storage-layer.md).
+- **[analysis] for Zeta.** Zeta needs `Split` for its MVCC key (user key vs 12-byte timestamp suffix), and the bloom filter must hash the prefix. Abbreviated keys matter for 1 M keys: a fixed 8-byte abbreviation of the user key speeds the binary search over index and block keys. Expected: small CPU win on point reads. Low effort; no format change if abbreviations are only in-memory.
+
+### 7. Compaction
+
+From `options.go` (defaults, fetch of the first 100 KB of 121 KB; line numbers not visible):
+- **Elision-only**: rewrite an sstable in place to drop obsolete keys (not user-configurable; `private.disableElisionOnlyCompactions`).
+- **Delete-only**: drop sstables fully covered by range (and range-key) tombstones, no data copy. Optional excise for partial overlaps (`EnableDeleteOnlyCompactionExcises`, experimental, off).
+- **Read-triggered**: `ReadCompactionRate` 16000, `AllowedSeeks = FileSize / ReadCompactionRate`; `ReadSamplingMultiplier` 16 (-1 disables). Files that many reads pass through are compacted.
+- **Tombstone density**: `NumDeletionsThreshold` 100 tombstones per block, `DeletionSizeRatioThreshold` 0.5, `TombstoneDenseCompactionThreshold` 0.10 (fraction of dense blocks needed).
+- **Scoring**: `UseDeprecatedCompensatedScore` false by default, so the new score is in use; L0 thresholds 4 sublevels / 500 files / stop at 12; `LBaseMaxBytes` 64 MB; `LevelMultiplier` 10; target file size 2 MB doubling per level.
+- **Multilevel**: `MultiLevelCompactionHeuristic` (experimental, default `OptionWriteAmpHeuristic`) decides whether a two-level compaction adds a third level to cut write amp; `none` disables it.
+- **Concurrency** (from pebble.md section 4): scales with L0 depth, debt and garbage fraction.
+- **[analysis] for Zeta.** The triggers that fit a single-threaded background engine are: (a) delete-only drop of whole files at range removal, (b) read-triggered compaction (cheap: a counter per file, sampled), (c) tombstone-density (needs per-block counters; MVCC GC generates many tombstones, so this is directly relevant). Pick two: read-triggered and tombstone-density, both as extra inputs to the existing one-compaction-at-a-time scheduler. Effort low-medium. Multilevel is a write-amp optimisation Zeta does not need yet [unverified: Zeta measurements].
+
+### 8. Disk health and Raft log integration
+
+- **Each Cockroach store runs two Pebble instances** (one for temp distributed-SQL data, one for everything else), sharing a block cache (storage-layer docs). The Raft log is not separated into its own engine in the docs I read. Raft log writes are described as an example workload that benefits from value separation; separated Raft log (a dedicated log engine) was not found **[unverified: whether a separate Raft log store exists in current releases]**.
+- **WAL per memtable**: a WAL is paired with each memtable, written at the same time as the memtable insert. Docs say WAL writes are a small share of write bandwidth.
+- **WAL failover**: a second disk takes WAL writes when a sync is slow. Default stall threshold 100 ms. Max sync duration default 20 s (40 s recommended with failover). Failover does not block writes to ranges on the stalled disk, but reads that miss the cache still stall (https://www.cockroachlabs.com/blog/write-ahead-log-failover/ summary; https://www.cockroachlabs.com/docs/dev/wal-failover). Vendor-reported numbers: stalls of seconds reduced to a steady ~200 ms (from pebble.md section 5).
+- **[analysis] for Zeta.** Zeta has one Raft log which is the only WAL. The engine has no WAL, so failover means "fsync the Raft log on a second device" which is a Raft-layer decision (human gate). The transferable parts are: (a) probe fsync latency and treat a slow fsync as a stall signal (stall threshold 100 ms, kill at 20 s is too late for p99.9); (b) Raft leader steps down or stops leases when its log fsync exceeds the bound. Both belong in R-LAT tests in the simulator.
+
+---
+
+### Ranked for Zeta
+
+1. **Block property / MVCC time filter in the index** (section 4): one `u64` per block, skips history blocks on scans and as-of reads, no crate, format change only in the index entry. Effort low.
+2. **TrySeekUsingNext-style stepping in the merge iterator** for sequential scans (section 4): no format change, direct fit for 100-record scans. Effort low.
+3. **Virtual tables for splits and snapshot ingest** (section 3): O(1) range splits and snapshot ingest without L0. Biggest structural win for thousands of ranges; manifest change, human gate; write a proposal.
+4. **Read-triggered and tombstone-density compaction triggers** (section 7) feeding the single compaction scheduler. Effort low-medium.
+5. **Sharded cache keyed by (file id, offset), with a never-reused file id** (section 5). Effort low.
+6. **Value separation with liveness bitmaps and reference depth** (section 2): proven gains (+47% at 4 KiB) but park until a benchmark shows compaction bytes dominating at >= 512 B values.
+7. **Columnar blocks with a prefix column and bitmap** (section 1): format change, CPU win, benchmark first.
+8. **Abbreviated keys and `Split`-based prefix filters** (section 6): in-memory first.
+9. **Leader step-down on slow Raft-log fsync** (section 8): simulator invariant; Raft change, human gate.
+
+### Not for Zeta
+
+- Off-heap memory management and the refcount-on-value rule for the cache (Go-specific; Rust gets it from ownership).
+- Delete-only excise until virtual tables exist.
+- Multilevel compaction heuristic (write-amp tuning that needs measurements Zeta does not have).
+
+### Open items
+
+- Pebble `sstable/colblk/doc.go` and `block_property.go` did not fetch (404 / not read). Re-fetch from the GitHub tree UI to replace the **[unverified]** block-property and format-version details.
+- Pebble `compaction_picker.go`, `iterator.go` line numbers, and the virtual-table code (`sstable/virtual.go`?) were not read.
+- No measured numbers for columnar blocks, virtual tables or excise were found in any source.

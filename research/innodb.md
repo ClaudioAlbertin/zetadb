@@ -1,6 +1,6 @@
 # InnoDB: what Zeta can learn from it
 
-Research note for Zeta (Raft-replicated nodes whose state machine is Zeta's own LSM, with the fsynced Raft log as the only WAL). Date: 2026-12-17.
+Research note for Zeta (Raft-replicated nodes whose state machine is Zeta's own LSM, with the fsynced Raft log as the only WAL). Date: 2026-12-17, extended 2026-12-21.
 
 Method and confidence: I read these MySQL 8.4 reference pages (summarised by a small model on fetch, so exact defaults should be re-checked before they enter the spec):
 
@@ -108,3 +108,29 @@ Verdict: no evidence here that an InnoDB-style engine would beat Zeta's LSM on i
 ## 10. Verdict on adopting InnoDB outright
 
 No. It cannot be used without MySQL (C++, GPLv2, no library form, no Rust binding), has its own redo log and doublewrite (everything Zeta wants to avoid), has no simulation hooks (threads, clocks, file I/O through the OS), and is in-place with torn-page machinery. Value is as a reference for what mature disk-based OLTP does.
+
+## Source reading (2026-12-21)
+
+Added 2026-12-21 from a reading of the source code and design documents through the web (nothing cloned or built). The reading was done by a small model and checked only in part: constants and figures should be re-checked against the source before they enter the spec.
+
+### InnoDB (page compression, compressed-page modification log)
+
+Sources: https://dev.mysql.com/doc/refman/8.0/en/innodb-page-compression.html and https://dev.mysql.com/doc/refman/8.0/en/innodb-compression-internals.html (both read). The redo log, doublewrite, change buffer, adaptive hash index and flushing are already in innodb.md, so they are not repeated here.
+
+#### 5.1 Transparent page compression with hole punching
+- **What.** A page is compressed on write. If the result fits within the page size minus one filesystem block, it is written and the freed tail is punched out of the sparse file. Otherwise the page is written uncompressed. The size is tracked as `FS_BLOCK_SIZE`, `FILE_SIZE` and `ALLOCATED_SIZE`. Requires block size × 2 ≤ page size.
+- **Measured.** No ratio given in the doc. Compression works only where the filesystem supports hole punching.
+- **[analysis] for Zeta.** Zeta's LSM blocks could be compressed and punched into the file on Linux, for space savings with no change to the logical format. The stated limit (the compressed block must be smaller than page minus one filesystem block) fits Zeta's 4 KiB-aligned blocks poorly, so this is an option only for larger blocks. Measure the CPU cost on the read path first; it is not free at p99.9.
+
+#### 5.2 Modification log instead of recompressing on each change
+- **What.** Each compressed B-tree page keeps an uncompressed log of recent changes. Small inserts and updates append to the log. When the log is full, the page is uncompressed, the changes applied, and the page recompressed. If the result does not fit, the node splits and the operation is retried. Padding adapts to the observed split rate. Before a recompressed page is written, a copy is put in the redo log.
+- **[analysis] for Zeta.** Zeta's blocks are immutable, so this exact pattern does not apply to the LSM. It would apply to any in-place index structure Zeta adds for secondary indexes: write an append log into a block and rewrite the block only when full, rather than recompressing per update.
+
+#### 5.3 Adaptive LRU for compressed and uncompressed copies
+- **What.** The buffer pool may hold a compressed copy, an uncompressed copy, both, or neither. Under I/O-bound load it evicts the uncompressed copy and keeps the compressed one. Under CPU-bound load it evicts both, giving memory to hot pages.
+- **[analysis] for Zeta.** A two-tier block cache (compressed and decompressed) with a switch driven by measured CPU and I/O wait. The default should be uncompressed, since decompression on a hit costs p99.9 latency.
+
+#### 5.4 Not measured
+The InnoDB pages give no throughput or ratio numbers, so nothing in this section has a measured effect [unverified].
+
+---

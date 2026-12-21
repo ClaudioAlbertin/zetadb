@@ -76,11 +76,22 @@ impl Default for LsmOptions {
     }
 }
 
-/// Level 0 is compacted into level 1 once it holds this many runs. Level 1
-/// holds as much as this many memtables.
-const L0_TRIGGER: usize = 4;
+/// Level 1 holds as much as this many memtables.
+const L1_MEMTABLES: usize = 4;
+/// Level 0 is compacted into level 1 once it has [`L0_MIN`] runs holding,
+/// with the values they point to, this many times what level 1's runs
+/// hold; or once it has [`L0_RUNS`] runs. Compacting level 0 rewrites all
+/// of level 1 it overlaps, so a larger batch spreads that over more new
+/// data. Runs of pointers to large values are small beside the data they
+/// stand for, and still go at `L0_MIN` (E-0172).
+const L0_BATCH: f64 = 2.0;
+/// Fewest runs level 0 is compacted at.
+const L0_MIN: usize = 4;
+/// Most runs level 0 gathers before it is compacted. Reads check every
+/// level-0 run, up to [`L0_STALL`] while compactions fall behind.
+pub(crate) const L0_RUNS: usize = 12;
 /// At this many runs in level 0, writers stall until a compaction is done.
-const L0_STALL: usize = 20;
+const L0_STALL: usize = 36;
 /// Compactions background work runs at once. With more workers than this,
 /// one is always free to flush, so writers rarely wait for memory, as with
 /// RocksDB's flush slot. A stalled writer may still start one more.
@@ -88,6 +99,8 @@ const BACKGROUND_COMPACTIONS: usize = 1;
 /// Flushes that run at once. A flush spends about half its time waiting for
 /// its data to reach the disk; a second one writes meanwhile (E-0059).
 const MAX_FLUSHES: usize = 2;
+/// Most replaced versions kept for background work to free.
+const MAX_RETIRED: usize = 64;
 
 fn se(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
@@ -189,6 +202,14 @@ pub struct Lsm {
     flushing: Mutex<Vec<Arc<Memtable>>>,
     /// Signalled whenever a flush ends, whether it installed or not.
     flushed: Condvar,
+    /// Replaced versions, kept until no reader holds them, then freed by
+    /// background work: otherwise whichever reader or writer dropped the
+    /// last reference paid for freeing what only that version held, a
+    /// flushed memtable (6 ms in a write, for small values) or removed
+    /// runs and blob files, whose last close frees their data (4 ms)
+    /// (E-0166). At most [`MAX_RETIRED`]; past that the replacing thread
+    /// frees what it can.
+    retired: Mutex<Vec<Arc<Version>>>,
     /// Held shared by each compaction and exclusively by `replace_all`,
     /// which must not run alongside any.
     merge: RwLock<()>,
@@ -310,6 +331,7 @@ impl Lsm {
                 return Err(Error::Corruption(format!("{name} is missing")));
             }
             let file = vfs.open(&name).map_err(se)?;
+            file.advise_random().map_err(se)?;
             blob_files.insert(
                 *num,
                 BlobFile {
@@ -378,12 +400,13 @@ impl Lsm {
             }
         }
         vfs.sync_dir().map_err(se)?;
+        let mem = Arc::new(Memtable::sized(opts.memtable_bytes));
         let lsm = Lsm {
             vfs,
             prefix: prefix.to_string(),
             opts,
             current: RwLock::new(Arc::new(Version {
-                mem: Arc::new(Memtable::new()),
+                mem,
                 frozen: Vec::new(),
                 l0,
                 levels,
@@ -394,6 +417,7 @@ impl Lsm {
             chunks: Mutex::new(Vec::new()),
             flushing: Mutex::new(Vec::new()),
             flushed: Condvar::new(),
+            retired: Mutex::new(Vec::new()),
             merge: RwLock::new(()),
             claimed: Mutex::new(Claims::default()),
             manifest: Mutex::new(ManifestState {
@@ -425,8 +449,19 @@ impl Lsm {
     }
 
     fn update(&self, f: impl FnOnce(&Version) -> Version) {
-        let mut cur = self.current.write().expect("version lock poisoned");
-        *cur = Arc::new(f(&cur));
+        let old = {
+            let mut cur = self.current.write().expect("version lock poisoned");
+            let new = Arc::new(f(&cur));
+            std::mem::replace(&mut *cur, new)
+        };
+        let full = {
+            let mut r = self.retired.lock().expect("retired lock poisoned");
+            r.push(old);
+            r.len() > MAX_RETIRED
+        };
+        if full {
+            self.free_retired();
+        }
     }
 
     /// A consistent snapshot of the latest committed state.
@@ -621,7 +656,7 @@ impl Lsm {
             let mut frozen = vec![(v.mem.clone(), tag)];
             frozen.extend(v.frozen.iter().cloned());
             Version {
-                mem: Arc::new(Memtable::new()),
+                mem: Arc::new(Memtable::sized(self.opts.memtable_bytes)),
                 frozen,
                 l0: v.l0.clone(),
                 levels: v.levels.clone(),
@@ -633,6 +668,12 @@ impl Lsm {
     /// Runs that merges in progress are rewriting.
     pub fn merging(&self) -> usize {
         self.claimed.lock().expect("claim lock poisoned").runs.len()
+    }
+
+    /// Replaced versions not yet freed: a reader still holds them, or
+    /// background work has not run since none does.
+    pub fn retired(&self) -> usize {
+        self.retired.lock().expect("retired lock poisoned").len()
     }
 
     /// Frozen memtables waiting for a flush.
@@ -694,6 +735,7 @@ impl Lsm {
     /// disjoint runs and key ranges. Returns whether there was anything to
     /// do.
     pub fn background_work(&self) -> Result<bool> {
+        self.free_retired();
         if self.flush_one()? {
             return Ok(true);
         }
@@ -702,6 +744,23 @@ impl Lsm {
             return Ok(false);
         }
         self.compact_one()
+    }
+
+    /// Free the replaced versions nothing but `retired` holds, outside its
+    /// lock.
+    fn free_retired(&self) {
+        let free: Vec<Arc<Version>> = {
+            let mut r = self.retired.lock().expect("retired lock poisoned");
+            if r.iter().all(|m| Arc::strong_count(m) > 1) {
+                return;
+            }
+            let (free, keep) = std::mem::take(&mut *r)
+                .into_iter()
+                .partition(|m| Arc::strong_count(m) == 1);
+            *r = keep;
+            free
+        };
+        drop(free);
     }
 
     fn new_file(&self) -> u64 {
@@ -906,7 +965,7 @@ impl Lsm {
     /// How much level `level` (1 and below) holds before it is compacted
     /// into the next.
     fn target(&self, level: usize) -> u64 {
-        let mut t = (L0_TRIGGER * self.opts.memtable_bytes) as u64;
+        let mut t = (L1_MEMTABLES * self.opts.memtable_bytes) as u64;
         for _ in 1..level {
             t = t.saturating_mul(self.opts.size_ratio);
         }
@@ -1006,15 +1065,24 @@ impl Lsm {
     }
 
     /// Choose a compaction and claim what it needs, without doing it yet.
-    /// Levels are tried by how far they are over their size (level 0 by its
-    /// run count), most urgent first. Public so that tests can interleave a
+    /// Levels are tried by how far they are over their size (level 0 as
+    /// [`L0_BATCH`] says), most urgent first. Public so that tests can interleave a
     /// compaction with other work.
     pub fn start_compaction(&self) -> Result<Option<Compaction<'_>>> {
         let shared = self.merge.read().expect("merge lock poisoned");
         self.check_failed()?;
         let mut claims = self.claimed.lock().expect("claim lock poisoned");
         let v = self.version();
-        let mut due: Vec<(f64, usize)> = vec![(v.l0.len() as f64 / L0_TRIGGER as f64, 0)];
+        let mut l0score = v.l0.len() as f64 / L0_RUNS as f64;
+        if v.l0.len() >= L0_MIN {
+            let data: u64 =
+                v.l0.iter()
+                    .map(|r| r.size + r.blobs.iter().map(|b| b.bytes).sum::<u64>())
+                    .sum();
+            let below = level_bytes(v.level(1)).max(1) as f64;
+            l0score = l0score.max((data as f64 / (L0_BATCH * below)).min(1.0));
+        }
+        let mut due: Vec<(f64, usize)> = vec![(l0score, 0)];
         for (i, l) in v.levels.iter().enumerate() {
             due.push((level_bytes(l) as f64 / self.target(i + 1) as f64, i + 1));
         }
@@ -1174,7 +1242,8 @@ impl Lsm {
         let mut view = WriteView {
             base: ReadView {
                 version: Arc::new(Version {
-                    mem: Arc::new(Memtable::new()),
+                    // Never written: the smallest filter.
+                    mem: Arc::new(Memtable::sized(0)),
                     frozen: Vec::new(),
                     l0: Vec::new(),
                     levels: Vec::new(),
@@ -1290,7 +1359,7 @@ impl Lsm {
         let old: Vec<Arc<Run>> = self.version().runs().cloned().collect();
         // On failure, the sink's drop removes the new runs.
         self.commit(|_| Version {
-            mem: Arc::new(Memtable::new()),
+            mem: Arc::new(Memtable::sized(self.opts.memtable_bytes)),
             frozen: Vec::new(),
             l0: Vec::new(),
             levels: if new.is_empty() {
@@ -1603,13 +1672,6 @@ impl Compaction<'_> {
         let new = if self.trivial {
             self.inputs.clone()
         } else {
-            let cursors: Vec<RunCursor> = self
-                .inputs
-                .iter()
-                .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false, None))
-                .collect();
-            let mut merge = Merge::new(cursors, false, true)?;
-            let mut keep = Retain::new(lsm.horizon(), bottom);
             // Collect blob files at least half garbage: copy the values the
             // inputs still point to into this output's own blob file.
             let relocate: HashSet<u64> = {
@@ -1625,6 +1687,13 @@ impl Compaction<'_> {
                     })
                     .collect()
             };
+            let cursors: Vec<RunCursor> = self
+                .inputs
+                .iter()
+                .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false, None))
+                .collect();
+            let mut merge = Merge::new(cursors, false, true)?;
+            let mut keep = Retain::new(lsm.horizon(), bottom);
             lsm.write_runs(lsm.file_bytes(), false, relocate, |s| {
                 while let Some(r) = merge.next_raw(|k, ts, v| {
                     if keep.keep(k, ts, v == Raw::Delete) {
@@ -1739,15 +1808,15 @@ impl ReadView {
         let v = &self.version;
         // A key's versions are newer in each source than in the next, so
         // the first source with one at or below `ts` has the newest.
-        if let Some(r) = v.mem.get_with(key, self.seq, self.ts, &mut f) {
+        let h = run::hash(key);
+        if let Some(r) = v.mem.get_with(key, h, self.seq, self.ts, &mut f) {
             return Ok(r);
         }
         for (m, _) in &v.frozen {
-            if let Some(r) = m.get_with(key, self.seq, self.ts, &mut f) {
+            if let Some(r) = m.get_with(key, h, self.seq, self.ts, &mut f) {
                 return Ok(r);
             }
         }
-        let h = run::hash(key);
         for r in &v.l0 {
             if let Some(r) = r.get_with(key, h, self.ts, &mut f)? {
                 return Ok(r);

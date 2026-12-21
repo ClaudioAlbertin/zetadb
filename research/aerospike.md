@@ -1,6 +1,6 @@
 # Aerospike: what Zeta can learn from it
 
-Research note for Zeta, a Raft-replicated distributed key-value database in Rust whose state machine is its own LSM, with the Raft log as the only WAL. Date: 2026-12-17.
+Research note for Zeta, a Raft-replicated distributed key-value database in Rust whose state machine is its own LSM, with the Raft log as the only WAL. Date: 2026-12-17, extended 2026-12-21.
 
 ## Method and confidence
 
@@ -88,3 +88,31 @@ Aerospike has no ordered primary index: records are located by a hash of the key
 ## 5. Verdict on adopting it outright
 
 Not applicable as an embedded engine: Aerospike is a clustered server (C, AGPL Community Edition, the consistency mode that matches Zeta's goals is proprietary Enterprise), not a library, with its own replication and no pluggable I/O. As a **competitor to benchmark**, it is relevant for the point-read path (a 64-byte RAM index gives one device read per get), with the caveats that SC mode needs a license and that vendor tail-latency numbers are not published as percentiles in the pages I read. As a design reference, take the defragmentation accounting and the operating-envelope honesty; leave the architecture.
+
+## Source reading (2026-12-21)
+
+Added 2026-12-21 from a reading of the source code and design documents through the web (nothing cloned or built). The reading was done by a small model and checked only in part: constants and figures should be re-checked against the source before they enter the spec.
+
+### Aerospike (write-block log, defragmentation)
+
+Sources: https://aerospike.com/docs/database/manage/namespace/storage/defrag/ (read) and https://support.aerospike.com/hc/en-us/articles/49939312712731-How-does-Defragmentation-work-in-Aerospike (search snippet). The storage-architecture page returned 404 and 403.
+
+#### 4.1 Fixed write blocks with a post-write cache excluded from defrag
+- **What.** Device namespaces are written in fixed-size write blocks (wblocks) of `write-block-size`. Recently written wblocks sit in `post-write-cache`, and defragmentation skips them even when their live fraction is low. The docs say that space in the cache is never reclaimed, so the cache must stay small relative to the device.
+- **Where.** defrag page, "Wblock Selection".
+- **Measured.** None on the page.
+- **[analysis] for Zeta.** This is the rule that matters most for a 30 s MVCC history: the newest blob files are still full of live versions, so defragmenting them is wasted write. Skip the newest N segments, or the segments younger than the MVCC horizon, when picking GC victims.
+
+#### 4.2 Defragmentation by per-block live fraction, with records moved to a fresh block
+- **What.** A wblock at or below `defrag-lwm-pct` (default 50%) is queued. Its live records are copied to a new destination block, and the source is freed when drained. The defrag writer uses its own block and bypasses the post-write cache.
+- **Measured.** Aerospike's own KB gives conflicting numbers: 2× write amplification at 50% and 4× at 75% in one article, and 10× at 75% in the FAQ. The docs' own log example shows defrag writes at 10.2/s against 43.3/s application writes. The arithmetic for greedy GC (WAF = 1/(1 − u)) gives 2× at u = 0.5, which matches the first figure. The conflicting figures are [unverified].
+- **[analysis] for Zeta.** Keep a live-byte count per blob file and pick GC victims by live fraction, the same as Aerospike. The threshold is the knob that trades space for write amplification. Zeta should choose the threshold from a measured WAF curve, not a fixed value.
+
+#### 4.3 Pacing by queue backlog, not by a fixed rate
+- **What.** `defrag-sleep` (default 1000 µs) throttles defrag I/O per flush-size read. `defrag-queue-min` delays processing until enough wblocks are queued, and `defrag-startup-minimum` blocks startup if free space is too low. The docs say a growing `defrag-q` means the node is falling behind; then lower the sleep or raise the threshold.
+- **[analysis] for Zeta.** Pace background GC against the backlog, with a hard I/O budget, so it runs as paced background work (R-LAT-3) and does not block foreground reads. Zeta already paces compaction; this adds the backlog signal as the input to the pace.
+
+#### 4.4 What is already covered
+In-memory index referencing the device (sprig, digest) and the general write-block design are in aerospike.md.
+
+---

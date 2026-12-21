@@ -1,0 +1,252 @@
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 796062.0, "p50_us": 44.8, "p99_us": 119.4, "p999_us": 967.2, "max_ms": 4.2}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 991, "amp": 1.0}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 741503.0, "p50_us": 42.5, "p99_us": 139.0, "p999_us": 3964.9, "max_ms": 4.3}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1271, "amp": 1.3}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.19, "disk_mib": 1129}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2664, "amp": 1.3}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 190416.0, "p50_us": 4.3, "p99_us": 29.6, "p999_us": 75.5, "max_ms": 0.6}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 4.9}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 613612.0, "p50_us": 5.3, "p99_us": 45.1, "p999_us": 111.0, "max_ms": 5.1}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 4.4}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 3803051.0, "p50_us": 0.2, "p99_us": 1.5, "p999_us": 3.0, "max_ms": 0.2}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 232926.0, "p50_us": 3.1, "p99_us": 30.2, "p999_us": 83.3, "max_ms": 2.8}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 2.6}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 791161.0, "p50_us": 3.4, "p99_us": 30.0, "p999_us": 88.6, "max_ms": 1.5}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.4}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5516.0, "p50_us": 163.7, "p99_us": 511.5, "p999_us": 869.4, "max_ms": 28.2}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 297.0}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1284663.0, "p50_us": 43.4, "p99_us": 120.4, "p999_us": 194.7, "max_ms": 3.3}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1083, "amp": 1.9}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1257152.0, "p50_us": 44.8, "p99_us": 119.8, "p999_us": 193.5, "max_ms": 3.7}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1287, "amp": 2.2}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 4.02, "disk_mib": 858}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3541, "amp": 3.1}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 137710.0, "p50_us": 4.3, "p99_us": 40.2, "p999_us": 241.8, "max_ms": 38.0}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 6.0}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 359515.0, "p50_us": 8.6, "p99_us": 80.6, "p999_us": 277.2, "max_ms": 3.4}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 7.6}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 2637206.0, "p50_us": 0.2, "p99_us": 2.1, "p999_us": 13.6, "max_ms": 0.7}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.1}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 147026.0, "p50_us": 6.2, "p99_us": 45.6, "p999_us": 148.1, "max_ms": 1.0}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 7.4}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 360920.0, "p50_us": 8.5, "p99_us": 81.0, "p999_us": 264.7, "max_ms": 3.0}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 7.3}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 12205.0, "p50_us": 72.5, "p99_us": 228.9, "p999_us": 379.6, "max_ms": 32.2}
+{"label": "linux-head", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 137.3}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 828340.0, "p50_us": 41.2, "p99_us": 115.2, "p999_us": 2779.1, "max_ms": 4.2}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 994, "amp": 1.0}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 730225.0, "p50_us": 39.2, "p99_us": 139.0, "p999_us": 3563.5, "max_ms": 4.4}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1302, "amp": 1.3}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.01, "disk_mib": 1041}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2653, "amp": 1.3}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 197757.0, "p50_us": 4.1, "p99_us": 26.4, "p999_us": 114.2, "max_ms": 1.0}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.0}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 554556.0, "p50_us": 4.3, "p99_us": 48.2, "p999_us": 177.8, "max_ms": 2.3}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.2}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 5688768.0, "p50_us": 0.1, "p99_us": 0.2, "p999_us": 3.9, "max_ms": 0.0}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 249434.0, "p50_us": 2.7, "p99_us": 23.0, "p999_us": 102.2, "max_ms": 0.7}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 3.0}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 765079.0, "p50_us": 3.4, "p99_us": 35.8, "p999_us": 124.9, "max_ms": 6.5}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.7}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5516.0, "p50_us": 154.4, "p99_us": 579.1, "p999_us": 1017.9, "max_ms": 37.8}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 279.6}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1282215.0, "p50_us": 44.1, "p99_us": 123.7, "p999_us": 215.6, "max_ms": 4.4}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 992, "amp": 1.7}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1075866.0, "p50_us": 54.1, "p99_us": 164.9, "p999_us": 767.5, "max_ms": 5.6}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1393, "amp": 2.4}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 0.84, "disk_mib": 1121}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 2656, "amp": 2.3}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 146121.0, "p50_us": 5.4, "p99_us": 40.3, "p999_us": 162.2, "max_ms": 41.7}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 4.1}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 388409.0, "p50_us": 8.3, "p99_us": 62.0, "p999_us": 209.7, "max_ms": 3.0}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 4.1}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 805308.0, "p50_us": 0.6, "p99_us": 10.4, "p999_us": 38.7, "max_ms": 0.7}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.4}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 157978.0, "p50_us": 6.1, "p99_us": 33.5, "p999_us": 73.5, "max_ms": 12.9}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 3.8}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 411285.0, "p50_us": 8.0, "p99_us": 59.5, "p999_us": 192.3, "max_ms": 3.6}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 3.8}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 7228.0, "p50_us": 128.9, "p99_us": 328.7, "p999_us": 439.3, "max_ms": 30.3}
+{"label": "linux-align12", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 212.2}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 813251.0, "p50_us": 42.7, "p99_us": 109.9, "p999_us": 2926.6, "max_ms": 4.2}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 993, "amp": 1.0}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 727037.0, "p50_us": 40.3, "p99_us": 137.9, "p999_us": 3868.7, "max_ms": 4.3}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1311, "amp": 1.3}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.07, "disk_mib": 1041}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2653, "amp": 1.3}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 189319.0, "p50_us": 4.3, "p99_us": 27.3, "p999_us": 124.6, "max_ms": 1.0}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.1}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 536878.0, "p50_us": 5.8, "p99_us": 47.6, "p999_us": 174.8, "max_ms": 2.5}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.2}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 5804525.0, "p50_us": 0.1, "p99_us": 0.2, "p999_us": 1.5, "max_ms": 0.0}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 252363.0, "p50_us": 2.7, "p99_us": 22.2, "p999_us": 104.8, "max_ms": 1.2}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 3.1}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 736126.0, "p50_us": 3.5, "p99_us": 35.7, "p999_us": 128.6, "max_ms": 4.6}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.7}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5466.0, "p50_us": 155.9, "p99_us": 584.2, "p999_us": 1016.3, "max_ms": 41.4}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 283.0}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1347253.0, "p50_us": 40.8, "p99_us": 111.6, "p999_us": 188.4, "max_ms": 3.1}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1052, "amp": 1.8}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1083958.0, "p50_us": 46.0, "p99_us": 129.7, "p999_us": 3246.1, "max_ms": 6.5}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1643, "amp": 2.8}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 1.87, "disk_mib": 1043}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3272, "amp": 2.8}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 165428.0, "p50_us": 4.9, "p99_us": 35.3, "p999_us": 119.6, "max_ms": 1.0}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 3.9}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 397424.0, "p50_us": 7.5, "p99_us": 56.4, "p999_us": 360.2, "max_ms": 3.2}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 4.0}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 1151322.0, "p50_us": 0.5, "p99_us": 8.0, "p999_us": 30.8, "max_ms": 0.7}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.2}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 170004.0, "p50_us": 6.0, "p99_us": 30.6, "p999_us": 63.6, "max_ms": 0.8}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 3.7}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 447443.0, "p50_us": 7.1, "p99_us": 47.4, "p999_us": 294.7, "max_ms": 2.2}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 3.7}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 8675.0, "p50_us": 110.6, "p99_us": 264.2, "p999_us": 381.7, "max_ms": 31.0}
+{"label": "linux-align8", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 180.9}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 811770.0, "p50_us": 45.4, "p99_us": 108.0, "p999_us": 2420.7, "max_ms": 4.5}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 995, "amp": 1.0}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 675180.0, "p50_us": 43.2, "p99_us": 2101.2, "p999_us": 4026.4, "max_ms": 4.3}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1393, "amp": 1.4}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.53, "disk_mib": 1189}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2793, "amp": 1.4}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 186342.0, "p50_us": 4.4, "p99_us": 28.5, "p999_us": 119.0, "max_ms": 0.9}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.1}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 653505.0, "p50_us": 4.6, "p99_us": 38.0, "p999_us": 138.2, "max_ms": 3.4}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.0}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 3995202.0, "p50_us": 0.2, "p99_us": 1.1, "p999_us": 2.0, "max_ms": 0.0}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 243870.0, "p50_us": 2.8, "p99_us": 22.2, "p999_us": 97.1, "max_ms": 0.8}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 3.0}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 852510.0, "p50_us": 3.1, "p99_us": 30.0, "p999_us": 106.8, "max_ms": 2.2}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.8}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5334.0, "p50_us": 163.8, "p99_us": 548.4, "p999_us": 977.4, "max_ms": 38.5}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 282.0}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1084716.0, "p50_us": 47.3, "p99_us": 117.6, "p999_us": 3004.4, "max_ms": 8.1}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1528, "amp": 2.6}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 681768.0, "p50_us": 52.1, "p99_us": 2879.5, "p999_us": 3928.1, "max_ms": 4.4}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 2651, "amp": 4.6}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 2.32, "disk_mib": 876}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 5051, "amp": 4.4}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 191682.0, "p50_us": 3.9, "p99_us": 28.8, "p999_us": 114.2, "max_ms": 1.4}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 3.4}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 452008.0, "p50_us": 6.9, "p99_us": 50.8, "p999_us": 363.0, "max_ms": 2.4}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 4.0}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 2715118.0, "p50_us": 0.2, "p99_us": 4.5, "p999_us": 11.8, "max_ms": 0.2}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.1}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 181144.0, "p50_us": 5.8, "p99_us": 31.9, "p999_us": 75.1, "max_ms": 0.5}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 3.8}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 470422.0, "p50_us": 6.8, "p99_us": 49.0, "p999_us": 276.5, "max_ms": 31.5}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 3.8}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 13011.0, "p50_us": 79.4, "p99_us": 187.1, "p999_us": 332.0, "max_ms": 0.7}
+{"label": "linux-align4", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 121.7}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 805231.0, "p50_us": 45.5, "p99_us": 111.7, "p999_us": 2965.5, "max_ms": 6.0}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1005, "amp": 1.0}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 729889.0, "p50_us": 43.8, "p99_us": 113.0, "p999_us": 3733.5, "max_ms": 5.5}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1282, "amp": 1.3}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.56, "disk_mib": 1188}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2783, "amp": 1.4}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 185824.0, "p50_us": 4.4, "p99_us": 32.5, "p999_us": 84.2, "max_ms": 0.7}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.0}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 719433.0, "p50_us": 4.8, "p99_us": 40.6, "p999_us": 99.5, "max_ms": 5.4}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 4.4}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 3993818.0, "p50_us": 0.2, "p99_us": 1.1, "p999_us": 1.9, "max_ms": 0.0}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 256580.0, "p50_us": 2.8, "p99_us": 28.0, "p999_us": 73.8, "max_ms": 0.9}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 2.7}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 910449.0, "p50_us": 3.1, "p99_us": 25.5, "p999_us": 83.5, "max_ms": 9.1}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.4}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5662.0, "p50_us": 158.1, "p99_us": 513.0, "p999_us": 946.7, "max_ms": 37.2}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 295.3}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1320500.0, "p50_us": 45.4, "p99_us": 91.5, "p999_us": 144.3, "max_ms": 4.9}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1065, "amp": 1.8}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1239743.0, "p50_us": 49.5, "p99_us": 110.0, "p999_us": 182.3, "max_ms": 3.7}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1243, "amp": 2.1}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 3.97, "disk_mib": 858}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3537, "amp": 3.1}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 161632.0, "p50_us": 4.3, "p99_us": 42.1, "p999_us": 164.9, "max_ms": 0.9}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 6.5}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 417280.0, "p50_us": 7.9, "p99_us": 57.7, "p999_us": 199.3, "max_ms": 37.0}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 7.6}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 2817526.0, "p50_us": 0.2, "p99_us": 1.9, "p999_us": 11.8, "max_ms": 0.2}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.1}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 145843.0, "p50_us": 6.7, "p99_us": 41.6, "p999_us": 127.9, "max_ms": 0.8}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 7.3}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 416280.0, "p50_us": 7.9, "p99_us": 58.1, "p999_us": 247.6, "max_ms": 3.1}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 7.2}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 13004.0, "p50_us": 70.4, "p99_us": 201.6, "p999_us": 321.8, "max_ms": 0.8}
+{"label": "linux-head", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 139.1}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 850042.0, "p50_us": 44.5, "p99_us": 107.3, "p999_us": 257.5, "max_ms": 3.1}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1006, "amp": 1.0}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 744406.0, "p50_us": 44.6, "p99_us": 121.4, "p999_us": 3575.8, "max_ms": 4.2}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1287, "amp": 1.3}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.54, "disk_mib": 1189}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2794, "amp": 1.4}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 185468.0, "p50_us": 4.4, "p99_us": 27.5, "p999_us": 113.9, "max_ms": 0.9}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.2}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 616884.0, "p50_us": 4.8, "p99_us": 53.7, "p999_us": 154.2, "max_ms": 40.0}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.2}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 3988798.0, "p50_us": 0.2, "p99_us": 1.1, "p999_us": 2.4, "max_ms": 0.0}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 242793.0, "p50_us": 2.9, "p99_us": 31.5, "p999_us": 102.4, "max_ms": 0.8}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 3.2}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 851644.0, "p50_us": 3.2, "p99_us": 31.3, "p999_us": 118.1, "max_ms": 1.4}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.9}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5564.0, "p50_us": 158.6, "p99_us": 527.9, "p999_us": 922.6, "max_ms": 1.4}
+{"label": "linux-align12", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 296.8}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 781343.0, "p50_us": 46.2, "p99_us": 122.2, "p999_us": 2803.7, "max_ms": 4.2}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 988, "amp": 1.0}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 676693.0, "p50_us": 44.6, "p99_us": 1571.8, "p999_us": 3672.1, "max_ms": 4.6}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1327, "amp": 1.3}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.08, "disk_mib": 1041}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2653, "amp": 1.3}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 193010.0, "p50_us": 4.2, "p99_us": 26.7, "p999_us": 121.2, "max_ms": 0.9}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.1}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 668901.0, "p50_us": 4.4, "p99_us": 39.1, "p999_us": 146.0, "max_ms": 1.7}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.2}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 5743638.0, "p50_us": 0.1, "p99_us": 0.2, "p999_us": 2.0, "max_ms": 0.0}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 249484.0, "p50_us": 2.7, "p99_us": 22.5, "p999_us": 101.9, "max_ms": 0.7}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 3.1}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 887225.0, "p50_us": 3.0, "p99_us": 29.2, "p999_us": 111.2, "max_ms": 1.5}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.8}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5525.0, "p50_us": 155.1, "p99_us": 568.3, "p999_us": 934.4, "max_ms": 31.5}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 282.3}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1309150.0, "p50_us": 45.4, "p99_us": 95.3, "p999_us": 159.6, "max_ms": 3.8}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1010, "amp": 1.7}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1073030.0, "p50_us": 51.8, "p99_us": 121.3, "p999_us": 3084.3, "max_ms": 4.3}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1711, "amp": 3.0}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 3.85, "disk_mib": 844}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 4055, "amp": 3.5}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 188596.0, "p50_us": 4.1, "p99_us": 33.4, "p999_us": 109.5, "max_ms": 1.0}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 3.7}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 478174.0, "p50_us": 7.0, "p99_us": 42.5, "p999_us": 236.5, "max_ms": 36.6}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 3.7}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 2828801.0, "p50_us": 0.2, "p99_us": 2.0, "p999_us": 10.8, "max_ms": 0.2}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 180568.0, "p50_us": 5.8, "p99_us": 28.2, "p999_us": 58.5, "max_ms": 0.6}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 3.5}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 476813.0, "p50_us": 6.9, "p99_us": 42.3, "p999_us": 285.7, "max_ms": 5.6}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 3.5}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 13883.0, "p50_us": 68.4, "p99_us": 186.6, "p999_us": 304.6, "max_ms": 0.9}
+{"label": "linux-align8", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 112.4}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 842388.0, "p50_us": 45.7, "p99_us": 101.2, "p999_us": 257.2, "max_ms": 3.7}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1005, "amp": 1.0}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 708154.0, "p50_us": 42.8, "p99_us": 233.7, "p999_us": 3586.0, "max_ms": 4.2}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1370, "amp": 1.4}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.59, "disk_mib": 1189}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2794, "amp": 1.4}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 184963.0, "p50_us": 4.3, "p99_us": 28.9, "p999_us": 121.0, "max_ms": 0.9}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.1}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 557560.0, "p50_us": 4.4, "p99_us": 47.1, "p999_us": 172.0, "max_ms": 2.1}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.2}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 3969842.0, "p50_us": 0.2, "p99_us": 1.0, "p999_us": 4.0, "max_ms": 0.0}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 234346.0, "p50_us": 3.0, "p99_us": 23.7, "p999_us": 104.4, "max_ms": 0.9}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 3.0}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 743123.0, "p50_us": 3.5, "p99_us": 35.1, "p999_us": 124.3, "max_ms": 9.8}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.7}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5414.0, "p50_us": 158.5, "p99_us": 590.3, "p999_us": 1003.0, "max_ms": 40.2}
+{"label": "linux-align4", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 278.3}

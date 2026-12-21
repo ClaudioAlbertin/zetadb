@@ -24,6 +24,9 @@
   places a new keyspace in the range with the fewest.
 - The `zeta` command removes nodes for good, admits them again and
   evacuates a zone (R-REPL-4b, R-HA-5). Nodes learn their own zone.
+- On one node in containers of 2 CPUs, Zeta outruns Postgres on all six
+  benchmark workloads, from 1.07× on the index scan to 2.7× on point
+  reads (BENCHMARKS.md).
 
 ## Reading guide
 
@@ -204,7 +207,7 @@ Arrows point from a crate to what it depends on.
 | `zeta-core` | Tuple encoding, data model, engine (`Db`), the log-structured storage engine (`lsm/`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
-| `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix |
+| `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix (`statvfs`; Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads from the client's zone (`prefer_zone`, E-0155); bulk `get_many`, `write_many`, `load`, `delete_range` (R-API-8). | zeta-core, zeta-proto, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone (R-REPL-4b, R-HA-5), through any node. Shipped in the server image. | zeta-client, tokio |
 | `zeta-bench` | Load generator for W1–W8 (and W7z) against Zeta, Postgres, MariaDB (InnoDB or MyRocks), Redis, SQLite, TiKV and FoundationDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, at a fixed rate, or as a search for rated capacity within a p99 target (R-PERF-5, E-0160); `zeta-bench report` turns results into tables. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram, serde_json |
@@ -760,7 +763,7 @@ flowchart TD
   AM -->|"freeze: memtable full or checkpoint"| FM["frozen memtables<br/>at most max_frozen"]
   FM -->|"flush: keys, small values,<br/>pointers to big values"| L0["level 0<br/>runs overlap, newest first"]
   FM -->|"flush: values of 512 B or more"| BLOB[("blob file<br/>one per flush")]
-  L0 -->|"at 4 runs: merge all of them<br/>with the level-1 runs they overlap"| L1["level 1<br/>disjoint runs, 4 memtables in size"]
+  L0 -->|"at 4-12 runs: merge all of them<br/>with the level-1 runs they overlap"| L1["level 1<br/>disjoint runs, 4 memtables in size"]
   L1 -->|"over target: push one run down"| L2["level 2<br/>size_ratio times larger"]
   L2 --> LN["... level n"]
   MAN["MANIFEST-n<br/>live runs and levels, blob files,<br/>durable tag, history horizon"]
@@ -782,11 +785,14 @@ flowchart TD
   lock, and the memtable keeps them as slices of those chunks (`Bytes`),
   with one version inline per key; a value of 128 KiB or more gets its
   own allocation. A write allocates nothing per key or value, and freeing
-  a flushed memtable (done by whichever thread drops the last reference)
-  frees a few chunks (E-0065).
+  a flushed memtable (done by background work, below) frees a few chunks
+  (E-0065).
 - The memtable's size counts everything copied, including copies a
   commit replaced or an aborted commit left, since a live slice keeps its
   whole chunk (E-0066).
+- Each memtable keeps a small filter of its keys' hashes (two bits in one
+  word per key, a bit per 16 bytes of memtable), so a point read of a key
+  it lacks skips its lock and tree (E-0169).
 - Beyond `max_frozen` frozen memtables, the writer flushes before its
   next commit (see background work below).
 
@@ -818,8 +824,31 @@ flowchart TD
 
 #### Runs and blob files
 
-- A run is blocks of 4 KiB with a CRC each, then a block index and a bloom
-  filter (10 bits per key), which stay in memory, then a footer.
+- A run is blocks with a CRC each, then a block index and a bloom filter
+  (10 bits per key), which stay in memory, then a footer. A block holds
+  at most 4 KiB, unless one entry is larger: an entry that would overflow
+  a block starts the next, and one larger than 4 KiB has a block of its
+  own. Each block starts on a 4 KiB boundary of its file, zeros filling
+  the gap, so reading a block of 4 KiB or less reads one page, not two
+  (E-0176). No CRC covers the padding, and no read parses it; it counts
+  in a run's size, where output runs are cut. Opening a run accepts gaps
+  of 0-4095 bytes, so runs written before E-0176, end to end, stay
+  readable.
+- Run and blob files are opened with a hint that they are read at random
+  (`File::advise_random`, E-0177): on Linux the server's `Vfs` passes
+  `POSIX_FADV_RANDOM`, and on macOS turns readahead off with
+  `F_RDAHEAD`, so the kernel does not read ahead of a cursor's reads of
+  neighbouring blocks, which it takes for sequential. Readers read ahead
+  themselves, as far as they need. The Raft log keeps the kernel's
+  readahead; the simulator ignores the hint.
+- A run's block index is searched by 16-byte heads of the blocks' first
+  keys after the prefix they all share, kept side by side in memory;
+  whole keys are compared only when heads are equal (E-0171). A block,
+  once read, is searched the same way, by 4-byte heads of its keys after
+  the prefix they share, built when the block is parsed (E-0173).
+- The block cache is first in, first out, split by hash into up to 128
+  shards of at least 4 MiB, each behind its own mutex (E-0168): 64 for
+  the default 256 MiB. A block larger than a shard is not cached.
 - Runs are written in 1 MiB chunks and synced every 8 MiB, so a flush or
   merge never leaves a burst of dirty pages for the Raft log's fsyncs to
   wait behind (E-0049).
@@ -827,11 +856,19 @@ flowchart TD
   written in key order and synced like runs, before the runs that point to
   them (E-0102). A run entry of kind 3 holds a 24-byte pointer: blob file
   number, offset, length, CRC32C of the value.
-- Compaction copies pointers. Readers resolve them through the block
-  cache, which holds blob files in 32 KiB regions beside blocks, so
-  neighbouring values come in with one read. A scanning cursor keeps its
-  last region and serves the next value from it without a lookup. Each
-  value is checked against its pointer's checksum as it is served. A scan
+- Compaction copies pointers only, so after random writes neighbouring
+  keys' values lie in about one file per flush.
+- Readers resolve pointers in one way, whatever the cache holds (E-0175).
+  A value the block cache holds, keyed by its blob file and offset, is
+  served from it. Otherwise a point read reads the value alone, and a
+  scan reads an 8 KiB span from the value on, in its direction, uncached.
+- A value is cached only on its second miss (a doorkeeper of recent
+  misses, as in TinyLFU), and values may take at most an eighth of each
+  cache shard, so values read once never evict the run blocks every read
+  needs (E-0164, E-0172).
+- A scanning cursor keeps the last span it read from each of up to 32
+  files and serves the next values from them without a lookup, so a
+  short scan reads each file about once. Each value is checked against its pointer's checksum as it is served. A scan
   reads a value only for the entry the merge returns, never for shadowed
   versions.
 - Each run records the blob files it points into and how many bytes of
@@ -852,8 +889,13 @@ flowchart TD
 
 Compaction is leveled, as in RocksDB.
 
-- Level 0 holds flushed runs, which overlap. At 4 of them, all are merged
-  with the level-1 runs they overlap.
+- Level 0 holds flushed runs, which overlap. All of them are merged with
+  the level-1 runs they overlap once there are at least 4 holding, with
+  the values they point to, twice what level 1 holds, or once there are
+  12 (E-0172). Merging level 0 rewrites all of level 1 it overlaps, so
+  small values wait for a larger batch, while runs of pointers to large
+  values, small beside their data, go at 4.
+- Only writes trigger compaction: reads never do (E-0179).
 - Below level 0, each level's runs have disjoint key ranges. Level 1 holds
   4 memtables' worth and each further level `size_ratio` times more.
 - A level over its target pushes one run, taken in key order round-robin,
@@ -866,7 +908,8 @@ Compaction is leveled, as in RocksDB.
 - Compactions claim their input runs and reserve the key range they write
   in their output level, so several can run at once without sharing a run
   or writing overlapping runs into one level.
-- At 20 runs in level 0, writers stall and compact.
+- Write pacing starts at 24 runs in level 0; at 36, writers stall and
+  compact.
 
 #### Background work
 
@@ -877,6 +920,10 @@ Compaction is leveled, as in RocksDB.
   time, so a worker is always free to flush (E-0057).
 - Two flushes may run at once, since half of a flush is waiting for the
   disk; they install in the order their memtables were frozen (E-0059).
+- A replaced version is freed by background work once no reader holds it
+  (at most 64 wait), never by the reader or writer that drops the last
+  reference, so none of them pays for freeing a flushed memtable or
+  closing removed files (E-0166).
 - A writer over the frozen-memtable limit waits for the oldest flush in
   progress, and flushes itself only when none is (E-0058).
 - A checkpoint does not freeze again while an earlier frozen memtable
@@ -892,7 +939,7 @@ grow without limit.
   request task. It may wait at most half the time left before its
   deadline; otherwise it is answered `Overloaded` at once and reserves
   nothing.
-- Past the soft limit (8 level-0 runs, or the frozen-memtable limit) the
+- Past the soft limit (24 level-0 runs, or the frozen-memtable limit) the
   admitted rate starts at 80% of the arriving rate. Every 100 ms it then
   falls by 20% while debt grows and rises by 25% while it shrinks, never
   below 1 MiB/s.
@@ -1545,7 +1592,33 @@ multiplies the seed count (the full tier uses 20).
   (`closed`, `rate:N` or `slo:MS`), `DURATION`, `RECORDS`, `CONCURRENCY`
   and `WORKLOADS` in the environment; each database's setup is a file in
   `scripts/bench/targets/`.
-- Storage engine against fjall and RocksDB, in process: `bench/engines`
-  (its own crate, outside the workspace;
-  `cargo run --release -- <zeta|fjall|rocksdb> [keys]`). Results are
-  appended to `bench-results/*.jsonl`.
+- Storage engine against other engines, in process: `bench/engines`
+  (its own crate, outside the workspace; engines `zeta`, `fjall`,
+  `rocksdb`, `rocksdb-blob`, `rocksdb-universal`, `bftree`, and
+  `hashlog`, a store with every key in memory and values in an
+  append-only log, for comparison only). Results are appended to
+  `bench-results/*.jsonl`.
+  - `scripts/bench-engines.sh` runs rounds of them, interleaved, and
+    `scripts/engines-table.py` makes the medians table.
+  - The harness counts the bytes the process wrote and read from the
+    device (macOS's resource counters, Linux's `/proc/self/io`), and
+    reports device bytes per read and per scan, what the engine wrote
+    while only reads ran, and the process's peak memory. It allocates
+    with jemalloc, as the server does (E-0106, E-0176).
+  - At each tenth of the overwrite it also samples reads while the
+    writes go on (`rw-get x4`, `rw-scan100`): reads after the writes see
+    level 0 at one point of its cycle of flushes and merges, which
+    differs between engines and builds by chance (T-085).
+  - `ENGINE_VALUE`, `ENGINE_MEMTABLE` and `ENGINE_SCANS` set the value
+    size, memtable size and scan count; `ENGINE_TRACE` reports slow
+    writes (and RocksDB's compaction statistics); `ENGINE_WARM` adds a
+    second pass of point reads; `ENGINE_HOT` adds passes that send 90%
+    of reads to 10% of the keys; `ENGINE_DIRECT` bypasses the page cache
+    (F_NOCACHE for Zeta on macOS, direct I/O for RocksDB).
+  - A RAM disk answers only CPU questions: decisions about I/O are
+    measured on a device. `scripts/bench-engines-linux.sh` builds and
+    runs the comparison in a Linux container whose memory limit (1 GiB)
+    also caps the page cache, with RocksDB's C++ allocations on jemalloc
+    too.
+- The Raft log's write path, on its own: `bench/logwrite` (outside the
+  workspace), run by `scripts/bench-logwrite.sh`.

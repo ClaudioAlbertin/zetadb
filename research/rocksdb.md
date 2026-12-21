@@ -1,6 +1,6 @@
 # RocksDB: what Zeta can learn from it
 
-Research note for Zeta (stage 2: Raft-replicated nodes whose state machine is Zeta's own LSM, with the Raft log as the only WAL). Date: 2026-12-17.
+Research note for Zeta (stage 2: Raft-replicated nodes whose state machine is Zeta's own LSM, with the Raft log as the only WAL). Date: 2026-12-17, extended 2026-12-21.
 
 Method and confidence: facts come from the RocksDB wiki, the headers on the `main` branch (`include/rocksdb/options.h`, `table.h`), the RocksDB blog, and two papers whose full text I read: Dong et al., "Optimizing Space Amplification in RocksDB" (CIDR 2017, cited as CIDR17) and Dong, Kryczka, Jin, Stumm, "Evolution of Development Priorities in Key-value Stores Serving Large-scale Applications: The RocksDB Experience" (FAST 2021, cited as FAST21). The write-stall, flush and compaction-picking material in section 5 and parts of section 4 folds in an earlier note of mine, which read `column_family.cc`, `write_controller.cc`, `compaction_picker_level.cc`, `db_impl_compaction_flush.cc`, `flush_job.cc` and `writable_file_writer.cc`. I did not re-read those source files in this pass; the earlier tags carry over, and anything it had marked from memory is **[unverified]** here too. Items marked **[unverified]** come from memory or secondary summaries (wiki pages were summarised by a small model, so exact numbers on them should be re-checked before they go in the spec). Items marked **[analysis]** are my own reasoning. `main` is ahead of released versions (the header lists `format_version` 8 as latest), so defaults quoted from it may differ in a release Zeta would compare against. Nothing here was measured by me.
 
@@ -362,3 +362,130 @@ Ranking is by expected effect on Zeta's stated top goal, predictable tail latenc
 - Kafka Streams memory: https://docs.confluent.io/platform/current/streams/developer-guide/memory-mgmt.html
 - TiKV config: https://docs.pingcap.com/tidb/stable/tikv-configuration-file ; research/tikv.md in this repository
 - TigerBeetle LSM: https://docs.tigerbeetle.com/about/internals/lsm (404 at the time; seen only via a search summary)
+
+## Source reading (2026-12-21)
+
+Added 2026-12-21 from a reading of the source code and design documents through the web (nothing cloned or built). The reading was done by a small model and checked only in part: constants and figures should be re-checked against the source before they enter the spec.
+
+Date: 2026-12-21. Companion to rocksdb.md (2026-12-17), which covers the architecture, options, WAL, MANIFEST, leveled picking, write-stall ladder, UDT and the FAST21/CIDR17 numbers. This note only adds source-level detail not already there.
+
+Method: raw files fetched from https://raw.githubusercontent.com/facebook/rocksdb/main/<path> through a summarising fetch tool. Summaries are from a small model and truncated at about 100 KB per file, so line-level claims should be re-checked against source before they enter the spec. Nothing was cloned or built. Marks: **[unverified]** = not seen in a fetched page; **[analysis]** = my reasoning.
+
+Fetch failures: `file/prefetch_buffer.cc` is now `file/file_prefetch_buffer.cc` (fetched); `rocksdb.org/blog/archive.html` returned 404, so the HyperClockCache blog post is still not retrieved. The `WriteController` and picker code were not re-read here.
+
+---
+
+### 1. Memtable and write path
+
+**1.1 Inline skiplist with concurrent insert.** `memtable/inlineskiplist.h`. The key bytes live inside the node allocation (`Node::Key()` returns `&next_[1]`), so there is no key pointer per node. Higher-level next pointers sit at negative offsets before the struct. Height is drawn by `RandomHeight()`: each extra level with probability 1/branching (constructor defaults: max height 12, branching 4, hard cap 32). `InsertConcurrently()` links each level with a CAS on `prev->CASNext`, and on failure re-finds the splice for that level. A `Splice` caches per-level predecessor and successor, and `InsertWithHint()` reuses it. With `allow_partial_splice_fix`, the header states amortised O(log D) for D = distance from the hint, versus O(log N) without.
+- Memory ordering: `Next()` is acquire, `SetNext()` is release, `NoBarrier_SetNext()` before publication. `max_height_` is a relaxed atomic because a stale height only costs efficiency.
+- Measured effect: none in the fetched sources. **[unverified]** cycles per insert is not given anywhere I read.
+- **[analysis] for Zeta**: the important point is not concurrency (apply is single-threaded) but allocation. Zeta's BTreeMap allocates per entry, which breaks R-EXEC-2 (no allocation on the hot path). A bump arena per memtable, freed in one step at flush, gives the same property. A single-writer skiplist from the arena is deterministic if the height RNG is injected. Expected effect: fewer allocator calls per put and no per-node frees at flush; a modest throughput gain and no tail effect unless allocation is on the stall path. Format: none (in-memory only). Effort: low-medium.
+
+**1.2 Write thread (group commit).** `db/write_thread.cc`. `LinkOne()` pushes a writer onto a lock-free CAS list; the first writer on an empty list becomes leader (`JoinBatchGroup`). Waiters escalate through `AwaitState()`: up to 200 pause-instructions of busy spin, then adaptive `std::this_thread::yield()` bounded by `max_yield_usec`, where a yield counts as slow past `slow_yield_usec`; after `kMaxSlowYieldsWhileSpinning = 3` slow yields it stops spinning. The spin decision uses a per-context yield credit with decay 1/1024 (fixed-point, +/-2^17 steps). The group size cap is `max_write_batch_group_size_bytes`, but a small leader gets only `leader_size + cap/8`, so a 1 KB write is not slowed by a 1 MB group. Pipelined memtable insert uses `LaunchParallelMemTableWriters` with `MinParallelSize = 20` and a `sqrt(group)` stride for state changes.
+- Measured effect: none in source. **[unverified]** the adaptive-yield gains are reported only in internal benchmarks.
+- **[analysis]** Zeta's Raft apply already batches entries, so no thread-level group commit is needed. The size-fairness rule (a small batch must not be held behind a huge one, cap is leader + cap/8) is worth copying when Zeta forms apply batches from the Raft log. Expected effect: latency fairness among small writes during bursts; no change in throughput.
+
+**1.3 Write stall vs. no_slowdown.** From `WriteThread::LinkOne` and the wiki page: stalled writers wait on a condition variable, and `no_slowdown` writers return `Status::Incomplete` immediately; the wiki says a slowdown sleeps about 1 ms per write. Covered in the earlier note's section 5.
+- **[analysis]** A 1 ms sleep granularity is the reason RocksDB's delay mechanism is cheap to reason about. Zeta should have the same bounded "credit needed" return rather than a longer sleep.
+
+---
+
+### 2. Block format and index
+
+**2.1 Data block hash index.** `table/block_based/data_block_hash_index.h`. Layout: `[restart intervals] [restart index] [HASH_IDX] [footer]`. `HASH_IDX` is an array of `uint8` buckets holding restart indexes, with `kNoEntry = 255` (empty) and `kCollision = 254`. Max 253 restarts indexed, so blocks with more than 253 restart intervals get no index; blocks must be under 64 KiB because bucket offsets are `uint16`. The footer's most significant bit flags whether the index is present, which keeps old blocks readable. Bucket count is odd, derived from `util_ratio` (default 0.75 = 1.33 buckets/key). On collision the bucket becomes `kCollision` and the lookup falls back to restart-interval binary search.
+- Measured effect: none in source. The earlier note marked the overhead figure [unverified].
+- **[analysis]** Point lookups in Zeta's 4 KiB blocks search at most a few dozen keys. The gain is CPU in the read path, and only once profiles show block search dominates. It costs a format change [FORMAT]. Defer, as the earlier note said.
+
+**2.2 Index separator shortening.** `table/block_based/index_builder.cc`, `ShortenedIndexBuilder::FindShortestInternalKeySeparator()` and `FindShortInternalKeySuccessor()`. They strip the internal sequence/type suffix, apply the comparator's `FindShortestSeparator` / `FindShortSuccessor` on user keys, and if the shortened user key is logically larger, append `PackSequenceAndType(kMaxSequenceNumber, kValueTypeForSeek)` so ordering among internal keys still holds. `kBinarySearchWithFirstKey` is built with `include_first_key = true`. The default of `index_shortening` was not in the fetched excerpt.
+- Measured effect: none in source. **[unverified]** magnitude.
+- **[analysis]** Zeta's in-memory block index is per run, so shorter separators cut memory per run directly, which matters for R-STOR-5 (thousands of partitions per node). Expected effect: smaller index, same lookups. Format: index key bytes change [FORMAT]. Effort: low. Note the MVCC trap: separators must still compare correctly with the version suffix (the `kMaxSequenceNumber` append above is the fix).
+
+**2.3 Block checksum and per-file context.** `table/format.cc`, `ComputeBuiltinChecksum()` and `ComputeBuiltinChecksumWithLastByte()`. For XXH3 the checksum hashes every byte except the last (the compression type), and the last byte is folded in by `ModifyChecksumForLastByte`: `checksum ^ (byte * 0x6b9083d9)`. The footer for format_version >= 6 adds `ChecksumModifierForContext(base_context_checksum, footer_offset)` (addition, not XOR), and `Footer::DecodeFrom` rejects a zero modifier. `table/block_based/block_based_table_builder.cc` sets `base_context_checksum` in the `Rep` constructor to a random non-zero value per file (from a thread-local RNG; a TODO says it should differ for related files, suggesting file number and session id).
+- So the footer is mixed with the offset and a per-file random value, which is what makes a valid footer from another file or another position fail. I did not see the per-block modifier applied, so the block-level mechanism stays **[unverified]**; the earlier note's claim that "the block checksum is mixed with the block's offset" is therefore only partly confirmed (footer: confirmed; blocks: not seen).
+- Measured effect: none in source; FAST21 corruption rates in the earlier note.
+- **[analysis]** Adopt a per-file random context in the footer and manifest entry, and check the offset of every block read. It costs one extra constant per block and no CPU to speak of. [FORMAT]. This is the cheapest correctness gain on this list.
+
+**2.4 Partitioned index and filters.** `block_based_table_builder.cc`, `CreateFilterBlockBuilder()` returns `PartitionedFilterBlockBuilder` when `partition_filters` is set, with partition size `metadata_block_size` minus `block_size_deviation`. Index types are built in `NewBuiltinIndexFactoryBuilder`. `kTwoLevelIndexSearch` is rejected together with custom index modes.
+- Measured effect: already in the earlier note (wiki: 30k vs 23k tps at a 2 GB cache).
+
+---
+
+### 3. Filters
+
+**3.1 FastLocalBloom (cache-line blocked Bloom).** `util/bloom_impl.h`. Each key picks one 512-bit (64-byte) block with `FastRange32(h1, len_bytes >> 6) << 6` and sets all of its probes inside that block, so a query touches one cache line (`PrepareHash` prefetches it). Probes come from repeated multiplication by the golden ratio `0x9e3779b9`, each taking the top 9 bits as a bit address. AVX2 checks up to 8 probes at once; `0xab25f4c1` is the golden ratio to the 8th power for more. `ChooseNumProbes` picks probes from bits/key thresholds (1 probe up to 2080 millibits, 6 at 10070, 12 at 25501, 24 above 50000).
+- Measured effect (source comments): at 10 bits/key with 6 probes, FP about 0.957%, against 0.9535% theoretical for a cache-local filter and 1.138% for the legacy implementation. Limits named in the source: 32-bit hashes start to dominate near 40 M keys at 10 bits/key; 32-bit fastrange breaks near 256 GB per filter.
+- **[analysis]** Zeta's filter is a classic bloom at 10 bits/key. A cache-line-blocked bloom gives the same false-positive rate with one cache line per lookup instead of up to 6, and its SIMD check needs no extra storage. Expected effect: lower CPU on the negative-lookup path (the W2 unique-probe pattern in the earlier note); no change in FP. Format: filter block [FORMAT]. Caveat: the 32-bit hash limit matters if a single run ever holds tens of millions of keys; use 64-bit hashes if runs get that big.
+
+**3.2 Ribbon.** Numbers and break-even are in the earlier note (blog 2021-12-29); not re-fetched. **[analysis]** Ribbon trades construction CPU for about 30% less filter memory, which only pays off for long-lived bottom-level runs.
+
+**3.3 Whole-key vs prefix filters.** Not re-read in this pass; the earlier note covers `prefix_extractor` and `whole_key_filtering`. **[unverified]** the exact probe logic in `full_filter_block.cc` (not fetched).
+
+---
+
+### 4. Block cache
+
+**4.1 HyperClockCache.** `cache/clock_cache.cc`. Each slot (`HandleImpl`) is one 64-byte cache line (enforced by `static_assert`) with an atomic `SlotMeta` word holding an acquire counter and a release counter; the refcount is their difference, and the clock countdown lives in the same word. `Lookup` optimistically increments the acquire counter, checks visibility and the hashed key, and undoes the increment on a miss. `Release` bumps the release counter, and when the last reference to an invisible entry goes, a CAS takes ownership and frees it. `Evict` advances a shared clock pointer in steps of 4 so concurrent evictors take disjoint ranges; `ClockUpdate` decrements countdowns, skips pinned slots, and removes an entry with a CAS. Effort is bounded by a pass limit and by `IsEvictionEffortExceeded` (stop when pinned entries seen greatly outnumber entries freed). Probing is double hashing with an odd increment, so every slot is visited, and `displacements` lets a lookup stop early. `AutoHyperClockTable` grows by linear hashing. Measured effect: not in the fetched excerpt; the blog post returned 404 (**[unverified]** the earlier note's recollection of better scaling under many readers).
+- **[analysis]** Zeta has few concurrent cache readers per shard (one apply thread plus scans), so the lock-free machinery buys little. The part worth copying is the 64-byte slot with a single atomic word and the bounded clock sweep with an effort cap, which is deterministic if the sweep position is state, not time. Start with a sharded clock under a mutex; only consider the atomic-meta design if a profile shows the lock. Effort: high for HyperClock; medium for a clock (second-chance) policy.
+
+**4.2 Priority and pinning.** The `high_pri_pool_ratio` and `cache_index_and_filter_blocks` behaviour is in the earlier note. **[analysis]** Zeta should not cache the index and filter of a run in the block cache at all if the run count stays small: keeping them pinned per open run, and charging their bytes against the same budget (WriteBufferManager idea), is simpler and avoids the cache-thrash case the earlier note describes.
+
+---
+
+### 5. Iterator and scan path
+
+**5.1 Merging iterator.** `table/merging_iterator.cc`. A min heap (`minHeap_`) for forward and a lazily built max heap (`maxHeap_`) for reverse, to save memory. `NewMergingIterator` returns the child directly when there is one child. Range tombstones go into the same heap as point keys (`InsertRangeTombstoneToMinHeap`); `active_` tracks levels with an open tombstone; `FindNextVisibleKey` / `SkipNextDeleted` skip covered keys, and a covered key can trigger a cascading seek to the tombstone's end key for deeper levels ("adapted from Pebble"). `SwitchToBackward` / `SwitchToForward` are the expensive paths: they clear and rebuild heaps and reseek every non-current child. A `prefix_seek_mode_` flag changes the direction-switch logic. The source has a comment that a sequence of keys from one child is cheap (`replace_top`).
+- Measured effect: none in source.
+- **[analysis]** For Zeta's 100-record scans over a few runs, a heap of 2-5 children is small, so the heap cost is in the noise next to block reads; the direction switch is the trap if Zeta offers reverse scans. The reusable idea is the cascading seek on a covered key, which avoids stepping through a whole deleted span one key at a time. Expected effect: scans over deleted ranges. Effort: low-medium.
+
+**5.2 Readahead and async prefetch.** `file/file_prefetch_buffer.cc` (the old name `file/prefetch_buffer.cc` is gone). Readahead size starts small and doubles in `TryReadFromCacheUntracked` and `PrefetchAsync` up to `max_readahead_size_`. With `num_buffers_ > 1` the synchronous part uses half the readahead and the rest is prefetched asynchronously. Two buffers (`bufs_[0]`, `bufs_[1]`) let the reader consume one while the next is in flight: `HandleOverlappingAsyncData` copies the spanning part, frees the front buffer and immediately starts a new read. `PollIfNeeded` waits on the file system's `Poll`. If `ReadAsync` returns `NotSupported`, the code falls back to a synchronous read into the same buffer.
+- Measured effect (blog, 2022-10-07, from the earlier note): scans of 65,536 nexts 848,858 us to 414,442 us; MultiGet latency down 40-61%; CPU up 6-15%.
+- Observation (**[unverified]**, read from the summary): in `PrefetchAsync` the counter `num_file_reads_` is reset to 0 and then compared with `num_file_reads_for_auto_readahead_`; read literally, that comparison can only pass if the threshold is 0 or less. Probably a summary artifact; check the source before relying on it.
+- **[analysis]** Zeta's ramp (one block, doubling to 64 blocks) is the synchronous half of this. The async half is the win: while the apply or scan loop consumes block N, read block N+1 through the injected I/O interface, bounded to two buffers per iterator (R-LAT-3). The simulator must model completion order for this to stay deterministic. Expected effect: scan latency for the 100-record case, roughly one saved NVMe round trip per block boundary. Effort: medium-high. Defer until the scan benchmark shows it.
+
+---
+
+### 6. Compaction internals
+
+**6.1 Output cutting by grandparent overlap.** `db/compaction/compaction_outputs.cc`, `CompactionOutputs::ShouldStopBefore()`. A new output file is cut when the bytes of grandparent-level files it would overlap (`grandparent_overlapped_bytes_` + current size) would exceed `max_compaction_bytes`. So the cut is driven by what the next compaction of this output would have to read, not only by file size. Once the iterator is in a gap between grandparent files, the cut also fires after 2-3 boundary crossings when the new overlap exceeds `target_output_file_size / 8` ("skippable" cut); a pre-cut threshold starts at 50% of target size and rises by 5% per boundary crossed, capped at 90%. Cuts never split one user key (`LargestUserKeyEquals`). Subcompaction boundaries are passed in and range tombstones are split across them (`AddRangeDels`).
+- Measured effect: not in the fetched source. The picker-side effect (`kMinOverlappingRatio`) is in the earlier note.
+- **[analysis]** Zeta cuts output runs at a memtable-sized threshold (the earlier note, section 0). Cutting by next-level overlap bounds the size of any later L_n to L_n+1 job, which is the tail-latency lever the earlier note's item 2 wants (bounded job size). Expected effect: smaller and more uniform merge jobs, fewer 1-3 s stalls behind a single large merge; slightly more files. Format: none (file boundaries live in the manifest already). Determinism: unaffected (pure function of the key stream and the next level). Effort: low. Best combined with the L0-job byte budget from the earlier note.
+
+**6.2 Subcompaction boundaries.** As above; the key trick is that range tombstones at a boundary use a `(user key, kMaxSequenceNumber, kTypeRangeDeletion)` sentinel so the boundary user key can sit in the earlier file. **[analysis]** Irrelevant on 2 CPUs, as the earlier note concluded; keep the sentinel idea for any future split of one compaction across the pool.
+
+**6.3 Trivial moves, intra-L0, kMinOverlappingRatio, periodic compaction.** Covered in the earlier note (section 4.1, 4.4); not re-read here.
+
+---
+
+### 7. Write stalls and flow control (new details only)
+
+- Wiki `Write-Stalls`: a stall condition is per column family but blocks writes to the whole DB. Slowdown means about a 1 ms sleep per write; a full stop blocks the calling thread, unless `no_slowdown`, which returns `Status::Incomplete` at once. `WriteBufferManager` with `allow_stall` stalls all writers when memory is above the soft `buffer_size` until a flush frees memory. Thresholds are the ones in the earlier note (memtables, L0, pending bytes); the wiki log examples use 500 MB soft and 1 GB hard for pending bytes.
+- **Why 0.2 ms worst stall is plausible [analysis]**: the stall ladder only sleeps in 1 ms units when a threshold is crossed, and the ladder is tuned so that L0 never reaches the stop trigger in steady state (speedup before delay, earlier note 4.1). A worst case of 0.2 ms means RocksDB almost never sleeps at all in the user's benchmark. The source does not show this; it needs the `rocksdb.num-files-at-level0` and stall statistics, which the earlier note lists as open question 1.
+- Zeta's 0.8-3.4 s stall is an admission-control failure (no pressure signal before the hard stop). The fix is item 1 of the earlier note plus item 6.1 here (smaller merge jobs).
+
+---
+
+### 8. User-defined timestamps and MVCC GC
+
+No new source read beyond the earlier note (section 7.3, `full_history_ts_low`, `IncreaseFullHistoryTsLow`, timestamp in the internal key). **[analysis]** The three lessons in the earlier note stand. One addition from section 6.1: the per-output-file cut by grandparent overlap is the same kind of bound that GC needs (old versions drop out during merges that are already bounded), so the two designs compose.
+
+---
+
+### What Zeta should take (new in this pass, ranked)
+
+1. **Cut merge outputs by next-level overlap, not only size** (6.1). Low effort, no format change, bounds job size for tail latency. Expected: smaller, uniform merge jobs; the 1-3 s stall tail should shrink.
+2. **Arena-allocate memtable entries** (1.1). Low-medium effort, in-memory only; fixes an R-EXEC-2 violation in the BTreeMap path. Expected: fewer allocator calls per put, no per-node frees at flush.
+3. **Per-file random context in footer and manifest, offset check on every block** (2.3). Low effort, [FORMAT], strongest correctness-per-effort item here.
+4. **Cache-line blocked Bloom** (3.1). Low-medium effort, [FORMAT] for the filter block; same FP, one cache line per lookup.
+5. **Shortened separators with the `kMaxSequenceNumber` fix** (2.2). Low effort, [FORMAT]; smaller in-memory index per run.
+6. **Cascading seek over deleted spans in the merge iterator** (5.1). Low-medium effort, no format change.
+7. **Async next-block prefetch behind the injected I/O** (5.2). Medium-high, defer until the scan benchmark justifies it.
+8. **Pin per-run index and filter against the one memory budget** instead of caching them (4.2). Medium, no format change.
+9. Keep out for now: data-block hash index (2.1), HyperClockCache as written (4.1, use a sharded clock first), write groups (1.2, Raft batching covers it).
+
+### Open items
+
+- Re-read `table/block_based/block_based_table_reader.cc` and the block trailer writer for the per-block context checksum (2.3); fetch `full_filter_block.cc` for whole-key and prefix filters (3.3).
+- Retrieve the HyperClockCache blog post by searching rocksdb.org (the archive page 404'd).
+- Check the `num_file_reads_` observation in `file/file_prefetch_buffer.cc` (5.2) against the source file directly.
+- Measure `rocksdb.num-files-at-level0` and stall statistics on the same benchmark (earlier note open question 1), which would confirm or refute the 0.2 ms explanation (7).

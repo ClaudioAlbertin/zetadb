@@ -1,0 +1,2 @@
+{"label":"zeta-1node","target":"zeta","workload":"w4","concurrency":64,"inflight":1,"records":200000,"duration_s":20,"ops_per_s":11944,"p50_ms":5.291,"p95_ms":9.727,"p99_ms":11.759,"p999_ms":14.415,"max_ms":18.447,"errors":0}
+{"label":"zeta-1node","target":"zeta","workload":"w7","concurrency":64,"inflight":1,"records":200000,"duration_s":20,"ops_per_s":31100,"p50_ms":1.901,"p95_ms":3.059,"p99_ms":6.403,"p999_ms":12.031,"max_ms":43.583,"errors":0}

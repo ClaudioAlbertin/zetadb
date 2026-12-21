@@ -788,7 +788,11 @@ writes, as in (a), is still to do (ROADMAP).
 [PROPOSED] **Large values are kept apart from the tree** (E-0102): values
 of 512 bytes or more are written once to a blob file when their memtable
 is flushed, and the tree holds a checksummed pointer, so compaction moves
-keys and pointers rather than values. Garbage in blob files is collected
+keys and pointers rather than values. Values are never rewritten for
+order (E-0172, reversing E-0165): each file holds its values in key
+order, so a scan reads the values a file holds for its next keys
+together, in a few kilobytes at a time, rather than one read per value.
+Garbage in blob files is collected
 by compaction: a compaction copies the live values out of files at least
 half garbage, within a bounded budget, and a file nothing points to is
 removed once a durable manifest no longer names it. The threshold is a

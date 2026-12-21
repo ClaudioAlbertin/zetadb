@@ -23,5 +23,14 @@ ureq.workspace = true
 serde_json.workspace = true
 rustix.workspace = true
 
+# posix_fadvise for run and blob files (E-0177); already in the tree,
+# through tempfile.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+# fcntl(F_RDAHEAD) on macOS (E-0177), which rustix does not wrap; nix
+# does, safely, where libc would need an unsafe block.
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.30", default-features = false, features = ["fs"] }
+
 [dev-dependencies]
 zeta-client.workspace = true

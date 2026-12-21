@@ -17,6 +17,11 @@ How to use it:
 
 ## Now
 
+- T-087 · 2026-12-21 · `scripts/bench/run.sh` cannot run prebuilt
+  binaries. The script it replaced took `ZETA_BIN`, a directory of
+  `zeta-server`, `zeta-bench` and `libfdb_c.so`, to compare server
+  builds without rebuilding this checkout. Port it when server builds
+  are compared again.
 - T-072 · 2026-12-21 · Benchmarks at a rate (R-PERF-5, E-0159, E-0160),
   written while builds were paused and not yet run in Docker: run the
   new scripts once per target (the MyRocks image build, the Galera
@@ -284,7 +289,10 @@ How to use it:
   operators; confirm that this is acceptable under R-K8S-4.
 - T-043 · 2026-12-18 · Blob files (E-0102), what is left. Reads cost
   2-10% more (W1, W4, W5): a second lookup and a second memory location
-  per value, and its checksum on every read. Ideas: remember which
+  per value, and its checksum on every read. (Point reads no longer read
+  a whole region once the cache is full, E-0164 and E-0167, nor cache
+  values then, and scans read spans per file, E-0172.)
+  Ideas: remember which
   values of a cached region were verified (values are at least 512 B, so
   64 bits per 32 KiB region suffice); keep small values of hot keys
   inline; give blob regions a lower cache priority than blocks, as
@@ -310,6 +318,114 @@ How to use it:
   least three runs.
 ## Next
 
+- T-073 · 2026-12-21 · Storage prototypes (E-0163): the owner picks from
+  `proposals/ssd-storage-directions.md` §4. A3 (point reads of blobs)
+  is done (E-0164); a form of A1 (compaction parts, for value rewrites
+  only) was built and removed with those rewrites (E-0165, E-0172); `scripts/bench-engines.sh` runs the in-process
+  comparison with RocksDB's three shapes and Bf-Tree on a RAM disk.
+- T-076 · 2026-12-21 · Engine gaps to RocksDB left after E-0172, in
+  process. Write amplification with 128 B values is now level with
+  RocksDB's (it was 4.4x), by a larger level-0 batch rather than
+  RocksDB's bottom-up level sizing, which at this size has the same
+  shape; RocksDB's runs are bigger per memtable (55 MB against Zeta's
+  36 MB from 64 MiB with 128 B values), since Zeta's memtable counts 144
+  bytes of overhead per entry, and a denser memtable would let level 0
+  batch more with fewer runs. The benchmark's reads still vary with how
+  many level-0 runs remain after settling; give it a canonical settled
+  shape so comparisons are steadier.
+- T-083 · 2026-12-21 · The engine series E-0164-E-0174 was measured
+  only on a RAM disk, where the page cache held everything and a miss
+  cost about a microsecond. Re-validate on a device with the page cache
+  bypassed (macOS F_NOCACHE, a Linux container's memory limit) the
+  decisions about I/O shape: E-0172's reversal of the key-order value
+  rewrite (E-0165), the 8 KiB scan span, value caching on a second miss,
+  E-0174's rejection of prefix-compressed blocks, and the Bf-Tree and
+  hash-log verdicts. Record any that flip as reversals. Done on Linux
+  (E-0176): E-0172 and E-0174 hold. The Bf-Tree and hash-log verdicts
+  need no device run: Bf-Tree was rejected for writing 12-15x its input
+  at a tenth of Zeta's write speed, which a device only makes costlier
+  (and a run would write about 30 GB), and the hash log for keeping
+  every key in memory and for its scans, which do not depend on the
+  medium. Value caching on a second miss holds: on Linux, Zeta's skewed
+  reads lead RocksDB's at both value sizes (802 against 698 k/s with
+  128 B values, 1,200 against 704 k/s with 1 KiB; E-0177). The 8 KiB
+  scan span holds: a scan of 1 KiB values reads 80 KiB from the device
+  for its 100 KiB of values (RocksDB 93 KiB), so a longer span could only
+  add bytes. Done.
+- T-084 · 2026-12-21 · Scans read far more from the device than
+  RocksDB's: on Linux with a 1 GiB limit, 81 KiB against 12 KiB per scan
+  of 100 with 128 B values, 258 KiB against 79 KiB with 1 KiB values
+  (E-0176). Found: the kernel's readahead (fixed in E-0177: 148 -> 44
+  KiB a scan with 128 B values, 268 -> 80 KiB with 1 KiB, where RocksDB
+  reads 13 and 93). What is left with 128 B values is level 0: with 11
+  runs when the reads began, each costs a scan one 4 KiB block, 44 KiB
+  in all, where RocksDB keeps 2-4 files in level 0. Reading ahead only
+  from a cursor's third block (1, 1, 2, 4 blocks instead of 1, 2, 4, 8)
+  changed device bytes by 0-12%, within noise, and was not kept. Closing
+  the rest is E-0172's trade of write amplification against level-0
+  runs, for the owner to weigh with numbers (a lower cap cost 25-55% of
+  overwrite throughput in E-0176).
+- T-086 · 2026-12-21 · Loading 1 M keys of 1 KiB on Linux (a 1 GiB
+  container) stalls some writes for 2-4 s in about a third of rounds,
+  in every Zeta build measured (E-0176, E-0177); the other rounds' worst
+  write is 4 ms. Find what blocks the writer then (a flush waiting on
+  dirty-page writeback under the memory limit, an fsync, a level-0
+  stall), with ENGINE_TRACE, and bound it.
+- T-085 · 2026-12-21 · Benchmarks read right after the writes, so their
+  reads depend on where the level-0 cycle stood when the writes ended:
+  with 4 M keys of 128 B, the same build read 137 or 171 k/s and scanned
+  8 or 18 k/s depending on whether level 0 held runs (E-0176). Make the
+  comparison independent of it, for example by reading both after a
+  settle that leaves level 0 empty and with level 0 half full, for every
+  engine alike. Done in part: the harnesses sample reads at each tenth
+  of the overwrite (`rw-get x4`, `rw-scan100`), which covers the cycle;
+  the reads after settling still depend on it.
+- T-082 · 2026-12-21 · Prefix-compressed run blocks (E-0174, branch
+  `trial/prefix-blocks`) saved 6-9% of disk with hashed keys and cost 7%
+  of in-cache point reads. Measure them with keys that share long
+  prefixes (secondary indexes, keys within a table), and with blocks
+  kept compressed in the cache, before deciding.
+- ~~T-081 · 2026-12-21 · Owner decision: scans triggering level-0
+  merges (E-0173) against SPEC §5's write-paced compaction.~~ Dropped
+  (E-0179).
+- T-080 · 2026-12-21 · Since E-0172 nothing rewrites blob values for
+  order, so a key range's values lie in about one file per flush until
+  garbage collection relocates them. Past 32 files under one scan, a
+  scanning cursor's per-file list thrashes and each value costs an
+  8 KiB read. Measure scans after long random-write histories (many more
+  flushes than the 16 per GiB measured), and if they degrade, rewrite
+  values for order only in ranges that scans read, or keep a larger,
+  byte-bounded list. Also: the in-process benchmarks run on a RAM disk,
+  where a missed value costs about a microsecond, so they cannot show
+  what caching hot values (E-0172's doorkeeper) is worth on an SSD;
+  measure a skewed read workload with direct I/O or a constrained page
+  cache.
+- T-078 · 2026-12-21 · Index scan (W4) CPU left after E-0168 and E-0169,
+  from a native profile: about 57% in the storage lookups (in a run's
+  lookup, the binary search of the block index, whose first keys are
+  separate allocations, and the in-block search), 20% in encoding the
+  response (prost recomputes nested `encoded_len`), 10% in socket writes,
+  and the allocator throughout (about 23%, much of it frees on another
+  thread). Candidates: batched primary-key fetches sorted by key (A10 in
+  the proposal), a flat block index, and encoding records straight from
+  their stored bytes.
+- T-079 · 2026-12-21 · Race, seen twice in the quick tier under load:
+  `nodes_are_removed_evacuated_and_admitted` failed with "node 4 started
+  on data marked removed". The removal probe (`zeta-server` lib.rs,
+  the loop that asks peers whether this node was removed) sets
+  `ctx.removed`, which `/readyz` reports, before it writes the `REMOVED`
+  file, so the test can kill the node between the two. Writing the file
+  first, as the other path does, would close it. Membership code, so
+  left for the owner.
+- T-074 · 2026-12-21 · Measure the log write path (B1-B3 in that
+  proposal) on an NVMe drive with power-loss protection. This host's VM
+  flushes in about 1 ms whatever the method, so it can compare only the
+  bytes written.
+- T-075 · 2026-12-21 · Simulate disk faults the way real drives fail:
+  writes lost or torn at a power cut, a single corrupted block, and a
+  misdirected write. Check that a replica repairs from its peers rather
+  than serving bad data or blocking (Protocol-Aware Recovery, FAST 2018;
+  `research/replication-aware-storage.md` §2).
 - T-054 · 2026-12-18 · Smaller hand-off gaps seen on Kubernetes (E-0112).
   A stopping leader answers "not leader" naming itself, so the client
   falls back to its seeds; with only the client Service as a seed, a

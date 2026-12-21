@@ -1,0 +1,552 @@
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 881518.0, "p50_us": 50.4, "p99_us": 118.6, "p999_us": 155.4, "max_ms": 0.3}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1034, "amp": 1.0}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 950225.0, "p50_us": 42.4, "p99_us": 115.1, "p999_us": 165.4, "max_ms": 1.8}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1655, "amp": 1.7}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 349064.0, "p50_us": 7.9, "p99_us": 55.7, "p999_us": 134.0, "max_ms": 37.7}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 4.7}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 3539.0, "p50_us": 258.7, "p99_us": 615.9, "p999_us": 1410.0, "max_ms": 22.3}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 371.4}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.0, "disk_mib": 1130}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2933, "amp": 1.5}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 181868.0, "p50_us": 4.5, "p99_us": 28.3, "p999_us": 115.7, "max_ms": 0.9}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.1}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 569949.0, "p50_us": 4.3, "p99_us": 49.2, "p999_us": 176.1, "max_ms": 5.3}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.2}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 3957050.0, "p50_us": 0.2, "p99_us": 1.4, "p999_us": 2.1, "max_ms": 0.0}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 221221.0, "p50_us": 3.1, "p99_us": 25.3, "p999_us": 106.6, "max_ms": 1.4}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 2.8}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 902655.0, "p50_us": 3.1, "p99_us": 24.3, "p999_us": 97.7, "max_ms": 4.9}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 1.9}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5331.0, "p50_us": 157.3, "p99_us": 603.1, "p999_us": 1040.9, "max_ms": 40.0}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 243.3}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 538}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1477176.0, "p50_us": 50.1, "p99_us": 87.6, "p999_us": 135.2, "max_ms": 0.3}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1000, "amp": 1.7}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1461178.0, "p50_us": 51.5, "p99_us": 88.3, "p999_us": 135.4, "max_ms": 0.2}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1556, "amp": 2.7}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 466863.0, "p50_us": 6.3, "p99_us": 42.0, "p999_us": 154.1, "max_ms": 3.1}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 3.5}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 5395.0, "p50_us": 173.7, "p99_us": 388.1, "p999_us": 957.4, "max_ms": 1.5}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 201.0}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 0.33, "disk_mib": 1121}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 2657, "amp": 2.3}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 159308.0, "p50_us": 4.6, "p99_us": 41.5, "p999_us": 152.7, "max_ms": 1.0}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 4.2}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 542237.0, "p50_us": 4.6, "p99_us": 47.1, "p999_us": 198.3, "max_ms": 1.6}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 4.0}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 826193.0, "p50_us": 0.7, "p99_us": 8.5, "p999_us": 37.2, "max_ms": 1.0}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.3}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 169020.0, "p50_us": 4.0, "p99_us": 33.4, "p999_us": 179.8, "max_ms": 38.5}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 3.5}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 611140.0, "p50_us": 4.3, "p99_us": 40.9, "p999_us": 207.7, "max_ms": 25.9}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 3.4}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 9078.0, "p50_us": 92.8, "p99_us": 378.9, "p999_us": 760.8, "max_ms": 1.3}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 147.6}
+{"label": "je-nofadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 548}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 282374.0, "p50_us": 48.0, "p99_us": 2644.0, "p999_us": 3979.3, "max_ms": 2000.7}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 996, "amp": 1.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 990423.0, "p50_us": 41.0, "p99_us": 75.1, "p999_us": 134.5, "max_ms": 4.3}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1610, "amp": 1.6}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 397515.0, "p50_us": 7.8, "p99_us": 52.5, "p999_us": 112.2, "max_ms": 21.8}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 3.7}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 3854.0, "p50_us": 245.0, "p99_us": 450.3, "p999_us": 642.0, "max_ms": 37.9}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 247.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.24, "disk_mib": 1189}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2925, "amp": 1.5}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 185527.0, "p50_us": 4.8, "p99_us": 16.1, "p999_us": 64.4, "max_ms": 0.4}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 3.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 740632.0, "p50_us": 4.1, "p99_us": 30.3, "p999_us": 47.8, "max_ms": 4.3}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 2.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 3468207.0, "p50_us": 0.2, "p99_us": 1.5, "p999_us": 3.9, "max_ms": 0.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 286023.0, "p50_us": 2.9, "p99_us": 9.0, "p999_us": 33.3, "max_ms": 0.1}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 0.7}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 1164396.0, "p50_us": 3.1, "p99_us": 8.3, "p999_us": 22.5, "max_ms": 8.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 0.2}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 7687.0, "p50_us": 129.0, "p99_us": 214.7, "p999_us": 350.2, "max_ms": 34.8}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 79.1}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 558}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load", "ops": 501562.0, "p50_us": 124.5, "p99_us": 299.5, "p999_us": 6025.2, "max_ms": 10.0}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1645, "amp": 1.6}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 476963.0, "p50_us": 143.5, "p99_us": 353.0, "p999_us": 481.5, "max_ms": 3.7}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 3574, "amp": 3.6}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 204105.0, "p50_us": 14.7, "p99_us": 58.1, "p999_us": 141.1, "max_ms": 33.5}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 6.9}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 2711.0, "p50_us": 314.1, "p99_us": 599.0, "p999_us": 19251.2, "max_ms": 42.1}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 401.8}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "settle", "secs": 3.59, "disk_mib": 1172}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 6989, "amp": 3.5}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 135282.0, "p50_us": 7.6, "p99_us": 24.7, "p999_us": 34.8, "max_ms": 0.3}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 3.7}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 487291.0, "p50_us": 8.2, "p99_us": 35.4, "p999_us": 52.9, "max_ms": 48.0}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 3.1}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 1545977.0, "p50_us": 0.5, "p99_us": 4.5, "p999_us": 14.3, "max_ms": 0.1}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 175917.0, "p50_us": 4.8, "p99_us": 28.9, "p999_us": 40.9, "max_ms": 0.2}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 1.9}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 704130.0, "p50_us": 3.5, "p99_us": 30.5, "p999_us": 48.0, "max_ms": 5.6}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 1.5}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 7530.0, "p50_us": 127.3, "p99_us": 264.2, "p999_us": 314.6, "max_ms": 1.2}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 85.2}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 575}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1517429.0, "p50_us": 48.4, "p99_us": 78.1, "p999_us": 123.5, "max_ms": 3.8}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 991, "amp": 1.7}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1393848.0, "p50_us": 51.4, "p99_us": 99.8, "p999_us": 157.1, "max_ms": 72.4}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1555, "amp": 2.7}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 515925.0, "p50_us": 6.3, "p99_us": 30.2, "p999_us": 77.1, "max_ms": 4.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 2.4}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 6300.0, "p50_us": 149.8, "p99_us": 286.7, "p999_us": 349.4, "max_ms": 18.1}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 89.4}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 0.33, "disk_mib": 1121}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 2660, "amp": 2.3}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 199639.0, "p50_us": 4.5, "p99_us": 14.6, "p999_us": 55.3, "max_ms": 0.4}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 2.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 675616.0, "p50_us": 4.5, "p99_us": 30.1, "p999_us": 49.2, "max_ms": 43.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 1.6}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 990984.0, "p50_us": 0.6, "p99_us": 7.3, "p999_us": 17.1, "max_ms": 0.1}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.1}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 234865.0, "p50_us": 3.7, "p99_us": 14.3, "p999_us": 32.2, "max_ms": 0.2}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 1.2}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 801677.0, "p50_us": 4.1, "p99_us": 16.0, "p999_us": 49.5, "max_ms": 5.7}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 1.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 12017.0, "p50_us": 74.6, "p99_us": 190.1, "p999_us": 262.4, "max_ms": 33.8}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 42.0}
+{"label": "je-fadv", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 536}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load", "ops": 668226.0, "p50_us": 137.0, "p99_us": 234.2, "p999_us": 298.8, "max_ms": 0.5}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1256, "amp": 2.2}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 667875.0, "p50_us": 137.2, "p99_us": 243.2, "p999_us": 304.6, "max_ms": 0.6}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1777, "amp": 3.1}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 330328.0, "p50_us": 10.0, "p99_us": 37.2, "p999_us": 82.9, "max_ms": 8.3}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 2.4}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 12867.0, "p50_us": 73.0, "p99_us": 147.3, "p999_us": 215.4, "max_ms": 0.9}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 35.0}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "settle", "secs": 0.97, "disk_mib": 914}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3357, "amp": 2.9}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1", "ops": 155826.0, "p50_us": 5.1, "p99_us": 18.7, "p999_us": 36.9, "max_ms": 36.1}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 1.7}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4", "ops": 641642.0, "p50_us": 5.4, "p99_us": 18.2, "p999_us": 57.3, "max_ms": 7.0}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 1.2}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 984378.0, "p50_us": 0.8, "p99_us": 7.7, "p999_us": 13.6, "max_ms": 0.1}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 192829.0, "p50_us": 4.8, "p99_us": 13.8, "p999_us": 32.7, "max_ms": 0.1}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 1.1}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 682317.0, "p50_us": 5.2, "p99_us": 17.7, "p999_us": 43.7, "max_ms": 9.5}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 0.9}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100", "ops": 19957.0, "p50_us": 48.6, "p99_us": 91.8, "p999_us": 106.6, "max_ms": 0.2}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 13.0}
+{"label": "je-fadv", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 477}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "load", "ops": 230580.0, "p50_us": 109.8, "p99_us": 316.9, "p999_us": 2609.6, "max_ms": 750.9}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1710, "amp": 1.7}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 384674.0, "p50_us": 118.6, "p99_us": 358.6, "p999_us": 2932.6, "max_ms": 217.5}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 4231, "amp": 4.2}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 43059.0, "p50_us": 30.5, "p99_us": 1859.1, "p999_us": 5816.2, "max_ms": 19.3}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 10.0}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 1930.0, "p50_us": 387.9, "p99_us": 2717.0, "p999_us": 7205.6, "max_ms": 11.1}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 492.7}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "settle", "secs": 20.23, "disk_mib": 1325}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 8573, "amp": 4.3}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 101414.0, "p50_us": 9.1, "p99_us": 30.7, "p999_us": 66.8, "max_ms": 2.5}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 4.5}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 127271.0, "p50_us": 9.5, "p99_us": 497.2, "p999_us": 3093.4, "max_ms": 35.9}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 4.0}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 109598.0, "p50_us": 8.7, "p99_us": 32.5, "p999_us": 43.8, "max_ms": 1.2}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 3.3}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 127687.0, "p50_us": 7.0, "p99_us": 31.8, "p999_us": 43.6, "max_ms": 3.1}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 2.2}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 138991.0, "p50_us": 8.4, "p99_us": 469.8, "p999_us": 2876.5, "max_ms": 9.7}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 1.7}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 6142.0, "p50_us": 150.4, "p99_us": 322.0, "p999_us": 724.5, "max_ms": 36.2}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 141.9}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 456}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "load", "ops": 728058.0, "p50_us": 130.7, "p99_us": 234.2, "p999_us": 466.8, "max_ms": 4.3}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1377, "amp": 2.4}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 650271.0, "p50_us": 153.7, "p99_us": 242.4, "p999_us": 369.4, "max_ms": 4.2}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 2562, "amp": 4.4}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 66529.0, "p50_us": 15.2, "p99_us": 1236.8, "p999_us": 3558.8, "max_ms": 73.7}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 2.7}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 8302.0, "p50_us": 98.7, "p99_us": 534.0, "p999_us": 2612.9, "max_ms": 3.5}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 57.9}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "settle", "secs": 20.23, "disk_mib": 873}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 4684, "amp": 4.0}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x1", "ops": 113709.0, "p50_us": 7.2, "p99_us": 25.0, "p999_us": 62.5, "max_ms": 16.8}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 2.0}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x4", "ops": 139696.0, "p50_us": 8.1, "p99_us": 440.8, "p999_us": 3204.0, "max_ms": 29.4}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 2.0}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 118775.0, "p50_us": 7.8, "p99_us": 27.0, "p999_us": 61.5, "max_ms": 1.0}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 2.5}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 124934.0, "p50_us": 7.2, "p99_us": 23.5, "p999_us": 38.5, "max_ms": 4.0}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 2.1}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 146056.0, "p50_us": 7.6, "p99_us": 421.1, "p999_us": 3100.0, "max_ms": 34.1}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 1.7}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "scan100", "ops": 16473.0, "p50_us": 57.8, "p99_us": 112.0, "p999_us": 138.6, "max_ms": 1.2}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 46.0}
+{"label": "pebble2", "round": 1, "engine": "pebble", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 521}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 937189.0, "p50_us": 45.3, "p99_us": 110.6, "p999_us": 226.0, "max_ms": 1.8}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1032, "amp": 1.0}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 962086.0, "p50_us": 40.4, "p99_us": 121.9, "p999_us": 166.0, "max_ms": 0.4}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1647, "amp": 1.6}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 360712.0, "p50_us": 7.9, "p99_us": 53.4, "p999_us": 130.0, "max_ms": 24.4}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 5.4}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 3481.0, "p50_us": 258.8, "p99_us": 635.4, "p999_us": 1572.9, "max_ms": 36.8}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 378.7}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 0.78, "disk_mib": 1072}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2878, "amp": 1.4}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 189079.0, "p50_us": 4.5, "p99_us": 24.8, "p999_us": 99.4, "max_ms": 0.8}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.2}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 580758.0, "p50_us": 5.3, "p99_us": 45.0, "p999_us": 147.2, "max_ms": 2.7}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.3}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 4781221.0, "p50_us": 0.2, "p99_us": 0.8, "p999_us": 2.0, "max_ms": 0.0}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 239959.0, "p50_us": 2.9, "p99_us": 24.9, "p999_us": 97.5, "max_ms": 0.9}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 3.1}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 794378.0, "p50_us": 3.2, "p99_us": 35.4, "p999_us": 117.3, "max_ms": 4.6}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.8}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5297.0, "p50_us": 162.2, "p99_us": 579.1, "p999_us": 1026.6, "max_ms": 30.2}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 292.6}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 535}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1621427.0, "p50_us": 43.8, "p99_us": 71.8, "p999_us": 99.8, "max_ms": 3.8}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 926, "amp": 1.6}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1539119.0, "p50_us": 48.7, "p99_us": 77.6, "p999_us": 109.1, "max_ms": 0.2}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1648, "amp": 2.8}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 450416.0, "p50_us": 7.0, "p99_us": 45.0, "p999_us": 129.9, "max_ms": 5.8}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 4.1}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 5275.0, "p50_us": 179.5, "p99_us": 379.4, "p999_us": 1254.4, "max_ms": 1.8}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 222.7}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 0.28, "disk_mib": 1121}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 2658, "amp": 2.3}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 169001.0, "p50_us": 4.3, "p99_us": 41.2, "p999_us": 143.0, "max_ms": 1.0}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 4.3}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 568102.0, "p50_us": 4.4, "p99_us": 44.4, "p999_us": 191.6, "max_ms": 4.6}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 4.1}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 928643.0, "p50_us": 0.6, "p99_us": 7.8, "p999_us": 31.5, "max_ms": 0.7}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.3}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 192672.0, "p50_us": 3.7, "p99_us": 30.3, "p999_us": 149.5, "max_ms": 1.0}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 3.3}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 585393.0, "p50_us": 4.2, "p99_us": 44.3, "p999_us": 219.6, "max_ms": 38.9}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 3.4}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 9219.0, "p50_us": 89.9, "p99_us": 370.4, "p999_us": 778.2, "max_ms": 1.8}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 147.4}
+{"label": "je-nofadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 546}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 964765.0, "p50_us": 44.4, "p99_us": 97.5, "p999_us": 174.1, "max_ms": 2.0}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1043, "amp": 1.0}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 977113.0, "p50_us": 39.7, "p99_us": 120.3, "p999_us": 160.8, "max_ms": 0.2}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1575, "amp": 1.6}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 411983.0, "p50_us": 7.8, "p99_us": 48.5, "p999_us": 96.3, "max_ms": 3.4}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 4.1}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 4398.0, "p50_us": 224.6, "p99_us": 354.6, "p999_us": 402.2, "max_ms": 0.7}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 261.5}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 0.63, "disk_mib": 1041}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2784, "amp": 1.4}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 205151.0, "p50_us": 4.4, "p99_us": 19.9, "p999_us": 26.8, "max_ms": 34.7}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 3.0}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 751367.0, "p50_us": 5.0, "p99_us": 29.9, "p999_us": 45.9, "max_ms": 2.4}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 2.6}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 5375567.0, "p50_us": 0.1, "p99_us": 0.2, "p999_us": 4.0, "max_ms": 0.0}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 312515.0, "p50_us": 2.5, "p99_us": 8.7, "p999_us": 27.9, "max_ms": 0.4}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 1.0}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 1199990.0, "p50_us": 2.8, "p99_us": 8.5, "p999_us": 39.4, "max_ms": 4.4}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 0.4}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 7761.0, "p50_us": 135.4, "p99_us": 177.7, "p999_us": 221.4, "max_ms": 0.4}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 111.1}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 544}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load", "ops": 529548.0, "p50_us": 115.3, "p99_us": 246.7, "p999_us": 5988.4, "max_ms": 10.3}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1712, "amp": 1.7}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 487298.0, "p50_us": 144.3, "p99_us": 305.4, "p999_us": 486.7, "max_ms": 3.0}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 3423, "amp": 3.4}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 190184.0, "p50_us": 15.1, "p99_us": 64.6, "p999_us": 224.5, "max_ms": 33.4}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 6.9}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 2684.0, "p50_us": 339.5, "p99_us": 752.1, "p999_us": 5115.9, "max_ms": 38.5}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 405.7}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "settle", "secs": 3.74, "disk_mib": 1252}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 6981, "amp": 3.5}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 145072.0, "p50_us": 7.2, "p99_us": 23.0, "p999_us": 31.0, "max_ms": 1.0}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 3.5}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 559902.0, "p50_us": 7.7, "p99_us": 29.6, "p999_us": 40.0, "max_ms": 1.5}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 3.0}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 1700302.0, "p50_us": 0.5, "p99_us": 2.5, "p999_us": 12.4, "max_ms": 0.0}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 204835.0, "p50_us": 4.3, "p99_us": 24.3, "p999_us": 29.1, "max_ms": 0.1}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 1.9}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 700341.0, "p50_us": 3.4, "p99_us": 28.0, "p999_us": 42.3, "max_ms": 38.2}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 1.5}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 7754.0, "p50_us": 119.2, "p99_us": 266.2, "p999_us": 290.6, "max_ms": 2.7}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 93.2}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 583}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1651024.0, "p50_us": 43.6, "p99_us": 67.3, "p999_us": 83.3, "max_ms": 0.4}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 966, "amp": 1.7}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1557972.0, "p50_us": 47.5, "p99_us": 79.5, "p999_us": 116.2, "max_ms": 0.2}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1508, "amp": 2.6}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 537872.0, "p50_us": 5.7, "p99_us": 35.5, "p999_us": 90.3, "max_ms": 4.1}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 2.3}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 6373.0, "p50_us": 149.0, "p99_us": 299.5, "p999_us": 342.0, "max_ms": 0.4}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 92.0}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 0.56, "disk_mib": 1121}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 2657, "amp": 2.3}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 200985.0, "p50_us": 4.7, "p99_us": 17.3, "p999_us": 32.4, "max_ms": 0.5}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 2.0}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 718384.0, "p50_us": 4.3, "p99_us": 27.4, "p999_us": 42.1, "max_ms": 39.1}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 1.6}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 1005371.0, "p50_us": 0.6, "p99_us": 8.5, "p999_us": 14.5, "max_ms": 0.2}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.1}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 227656.0, "p50_us": 3.7, "p99_us": 16.0, "p999_us": 33.0, "max_ms": 0.1}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 1.2}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 828423.0, "p50_us": 4.1, "p99_us": 16.2, "p999_us": 44.5, "max_ms": 8.8}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 1.0}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 12473.0, "p50_us": 71.8, "p99_us": 183.9, "p999_us": 242.3, "max_ms": 2.9}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 43.6}
+{"label": "je-fadv", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 552}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load", "ops": 747270.0, "p50_us": 118.3, "p99_us": 209.9, "p999_us": 254.0, "max_ms": 0.4}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1256, "amp": 2.2}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 698878.0, "p50_us": 127.1, "p99_us": 246.5, "p999_us": 330.8, "max_ms": 6.9}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1789, "amp": 3.1}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 286440.0, "p50_us": 10.5, "p99_us": 34.7, "p999_us": 89.5, "max_ms": 32.7}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 3.0}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 12035.0, "p50_us": 76.2, "p99_us": 150.4, "p999_us": 195.5, "max_ms": 17.0}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 38.8}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "settle", "secs": 0.93, "disk_mib": 914}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3357, "amp": 2.9}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1", "ops": 178953.0, "p50_us": 4.9, "p99_us": 15.6, "p999_us": 27.6, "max_ms": 0.2}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 1.6}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4", "ops": 663083.0, "p50_us": 5.3, "p99_us": 16.9, "p999_us": 57.7, "max_ms": 9.4}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 1.2}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 1060127.0, "p50_us": 0.8, "p99_us": 6.7, "p999_us": 12.0, "max_ms": 0.2}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 201573.0, "p50_us": 4.7, "p99_us": 12.6, "p999_us": 30.6, "max_ms": 0.1}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 1.0}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 710000.0, "p50_us": 5.1, "p99_us": 16.5, "p999_us": 40.5, "max_ms": 5.6}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 0.9}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100", "ops": 18820.0, "p50_us": 49.9, "p99_us": 103.5, "p999_us": 160.8, "max_ms": 32.6}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 12.4}
+{"label": "je-fadv", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 475}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "load", "ops": 216368.0, "p50_us": 103.6, "p99_us": 268.3, "p999_us": 1661.0, "max_ms": 586.0}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1605, "amp": 1.6}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 313187.0, "p50_us": 116.3, "p99_us": 359.5, "p999_us": 3045.6, "max_ms": 575.5}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 4140, "amp": 4.1}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 47429.0, "p50_us": 26.0, "p99_us": 1581.0, "p999_us": 4849.5, "max_ms": 22.0}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 9.0}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 1757.0, "p50_us": 412.0, "p99_us": 3041.3, "p999_us": 5032.4, "max_ms": 37.3}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 470.2}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "settle", "secs": 20.94, "disk_mib": 1347}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 7952, "amp": 4.0}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 96144.0, "p50_us": 9.5, "p99_us": 32.0, "p999_us": 81.9, "max_ms": 3.1}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 4.2}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 130829.0, "p50_us": 9.3, "p99_us": 484.0, "p999_us": 3071.2, "max_ms": 38.2}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 3.8}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 106538.0, "p50_us": 9.0, "p99_us": 31.9, "p999_us": 42.2, "max_ms": 3.0}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 3.6}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 122542.0, "p50_us": 7.3, "p99_us": 32.1, "p999_us": 47.3, "max_ms": 3.9}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 2.4}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 134019.0, "p50_us": 8.6, "p99_us": 501.2, "p999_us": 2854.8, "max_ms": 45.1}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.0}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5979.0, "p50_us": 159.7, "p99_us": 321.6, "p999_us": 964.6, "max_ms": 3.8}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 152.4}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 463}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "load", "ops": 708877.0, "p50_us": 130.5, "p99_us": 252.4, "p999_us": 428.8, "max_ms": 3.7}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1385, "amp": 2.4}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 631531.0, "p50_us": 153.4, "p99_us": 282.9, "p999_us": 499.0, "max_ms": 3.9}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 2443, "amp": 4.2}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 60250.0, "p50_us": 17.1, "p99_us": 1355.7, "p999_us": 3865.4, "max_ms": 48.0}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 2.8}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 6919.0, "p50_us": 111.0, "p99_us": 705.5, "p999_us": 2737.3, "max_ms": 8.1}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 62.2}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "settle", "secs": 5.03, "disk_mib": 870}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 4829, "amp": 4.2}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x1", "ops": 122110.0, "p50_us": 7.1, "p99_us": 22.6, "p999_us": 56.9, "max_ms": 4.5}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 1.8}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x4", "ops": 118129.0, "p50_us": 8.7, "p99_us": 515.0, "p999_us": 3798.8, "max_ms": 39.4}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 1.9}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 125028.0, "p50_us": 7.2, "p99_us": 27.8, "p999_us": 38.1, "max_ms": 1.1}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 2.4}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 140661.0, "p50_us": 6.4, "p99_us": 27.6, "p999_us": 38.3, "max_ms": 0.2}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 1.5}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 135067.0, "p50_us": 7.8, "p99_us": 449.4, "p999_us": 3468.8, "max_ms": 31.7}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 1.5}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "scan100", "ops": 17924.0, "p50_us": 51.9, "p99_us": 111.4, "p999_us": 137.4, "max_ms": 1.2}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 42.0}
+{"label": "pebble2", "round": 2, "engine": "pebble", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 490}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 835337.0, "p50_us": 44.8, "p99_us": 113.7, "p999_us": 3471.4, "max_ms": 4.2}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 983, "amp": 1.0}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 958893.0, "p50_us": 39.6, "p99_us": 105.6, "p999_us": 2445.3, "max_ms": 4.2}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1671, "amp": 1.7}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 388742.0, "p50_us": 7.9, "p99_us": 54.8, "p999_us": 139.0, "max_ms": 3.3}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 5.7}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 3592.0, "p50_us": 262.1, "p99_us": 521.2, "p999_us": 1194.0, "max_ms": 22.5}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 395.1}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 0.8, "disk_mib": 1041}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2849, "amp": 1.4}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 189959.0, "p50_us": 4.4, "p99_us": 24.0, "p999_us": 92.5, "max_ms": 0.9}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.2}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 659959.0, "p50_us": 4.9, "p99_us": 36.4, "p999_us": 128.8, "max_ms": 1.7}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.3}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 5492085.0, "p50_us": 0.1, "p99_us": 0.2, "p999_us": 2.0, "max_ms": 0.0}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 215525.0, "p50_us": 2.9, "p99_us": 27.2, "p999_us": 119.0, "max_ms": 33.6}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 3.1}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 868188.0, "p50_us": 3.0, "p99_us": 31.9, "p999_us": 108.5, "max_ms": 2.2}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.8}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 5867.0, "p50_us": 143.7, "p99_us": 579.6, "p999_us": 944.1, "max_ms": 1.9}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 267.7}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 541}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1635215.0, "p50_us": 44.0, "p99_us": 72.1, "p999_us": 101.2, "max_ms": 1.3}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 898, "amp": 1.5}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1546978.0, "p50_us": 48.3, "p99_us": 80.3, "p999_us": 113.6, "max_ms": 0.2}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1577, "amp": 2.7}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 496480.0, "p50_us": 5.6, "p99_us": 41.4, "p999_us": 124.2, "max_ms": 3.2}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 3.5}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 4756.0, "p50_us": 187.0, "p99_us": 441.9, "p999_us": 1132.5, "max_ms": 36.9}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 212.0}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 0.57, "disk_mib": 1121}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 2657, "amp": 2.3}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 172353.0, "p50_us": 4.2, "p99_us": 37.8, "p999_us": 135.3, "max_ms": 1.0}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 4.2}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 602174.0, "p50_us": 4.3, "p99_us": 39.0, "p999_us": 181.5, "max_ms": 6.5}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 4.0}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 949151.0, "p50_us": 0.6, "p99_us": 7.4, "p999_us": 30.1, "max_ms": 0.7}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.3}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 190897.0, "p50_us": 3.7, "p99_us": 29.4, "p999_us": 163.6, "max_ms": 1.1}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 3.5}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 656664.0, "p50_us": 4.1, "p99_us": 37.5, "p999_us": 180.4, "max_ms": 6.5}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 3.4}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 9296.0, "p50_us": 88.3, "p99_us": 375.3, "p999_us": 795.6, "max_ms": 29.8}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 149.4}
+{"label": "je-nofadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 556}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 194113.0, "p50_us": 43.5, "p99_us": 2715.6, "p999_us": 4094.0, "max_ms": 2566.9}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 994, "amp": 1.0}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 996405.0, "p50_us": 37.6, "p99_us": 90.6, "p999_us": 2390.0, "max_ms": 4.7}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1598, "amp": 1.6}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 399692.0, "p50_us": 7.8, "p99_us": 52.7, "p999_us": 110.0, "max_ms": 9.7}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 4.2}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 4083.0, "p50_us": 238.6, "p99_us": 382.0, "p999_us": 465.4, "max_ms": 6.3}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 268.5}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.29, "disk_mib": 1189}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2924, "amp": 1.5}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 189727.0, "p50_us": 4.6, "p99_us": 15.8, "p999_us": 54.3, "max_ms": 33.2}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 3.4}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 766539.0, "p50_us": 5.0, "p99_us": 25.1, "p999_us": 37.2, "max_ms": 11.2}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 2.9}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 3776755.0, "p50_us": 0.2, "p99_us": 1.2, "p999_us": 2.0, "max_ms": 0.0}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 322958.0, "p50_us": 2.6, "p99_us": 7.8, "p999_us": 27.5, "max_ms": 0.1}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 0.8}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 1360458.0, "p50_us": 2.6, "p99_us": 7.1, "p999_us": 16.8, "max_ms": 3.1}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 0.2}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 8621.0, "p50_us": 117.3, "p99_us": 175.2, "p999_us": 211.1, "max_ms": 3.1}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 80.0}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 552}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load", "ops": 579814.0, "p50_us": 112.6, "p99_us": 238.0, "p999_us": 316.9, "max_ms": 0.5}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1652, "amp": 1.7}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 154064.0, "p50_us": 139.5, "p99_us": 7299.1, "p999_us": 9609.2, "max_ms": 17.9}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 3198, "amp": 3.2}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 192375.0, "p50_us": 15.0, "p99_us": 61.4, "p999_us": 138.8, "max_ms": 32.1}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 6.8}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 3031.0, "p50_us": 311.6, "p99_us": 556.0, "p999_us": 1105.9, "max_ms": 34.8}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 363.3}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "settle", "secs": 2.5, "disk_mib": 1359}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 6391, "amp": 3.2}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 136709.0, "p50_us": 7.5, "p99_us": 23.1, "p999_us": 29.6, "max_ms": 2.0}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 4.2}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 513245.0, "p50_us": 8.2, "p99_us": 30.5, "p999_us": 41.1, "max_ms": 7.5}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 3.7}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 1392003.0, "p50_us": 0.5, "p99_us": 7.6, "p999_us": 13.4, "max_ms": 0.0}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.1}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 190344.0, "p50_us": 4.3, "p99_us": 25.2, "p999_us": 31.1, "max_ms": 29.1}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 2.1}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 727193.0, "p50_us": 3.4, "p99_us": 28.1, "p999_us": 40.1, "max_ms": 8.5}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 1.6}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 6488.0, "p50_us": 152.8, "p99_us": 275.7, "p999_us": 304.1, "max_ms": 0.4}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 122.0}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 719}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1551556.0, "p50_us": 47.7, "p99_us": 70.4, "p999_us": 87.9, "max_ms": 0.5}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 974, "amp": 1.7}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1463893.0, "p50_us": 52.1, "p99_us": 80.6, "p999_us": 110.3, "max_ms": 0.4}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1510, "amp": 2.6}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 534764.0, "p50_us": 6.0, "p99_us": 28.9, "p999_us": 84.9, "max_ms": 3.5}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 2.4}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 6856.0, "p50_us": 142.5, "p99_us": 261.1, "p999_us": 301.1, "max_ms": 0.3}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 85.8}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 0.57, "disk_mib": 1121}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 2657, "amp": 2.3}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 198158.0, "p50_us": 5.1, "p99_us": 15.7, "p999_us": 56.1, "max_ms": 1.3}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 2.1}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 741643.0, "p50_us": 4.4, "p99_us": 15.6, "p999_us": 82.6, "max_ms": 5.6}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 1.7}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 989312.0, "p50_us": 0.6, "p99_us": 7.3, "p999_us": 19.1, "max_ms": 0.1}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.1}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 225945.0, "p50_us": 3.8, "p99_us": 22.8, "p999_us": 34.0, "max_ms": 0.2}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 1.3}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 770675.0, "p50_us": 4.1, "p99_us": 19.3, "p999_us": 44.3, "max_ms": 41.0}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 1.1}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 12283.0, "p50_us": 73.0, "p99_us": 183.7, "p999_us": 222.7, "max_ms": 3.4}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 45.1}
+{"label": "je-fadv", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 553}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load", "ops": 756725.0, "p50_us": 117.6, "p99_us": 211.1, "p999_us": 257.0, "max_ms": 0.4}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1256, "amp": 2.2}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 706861.0, "p50_us": 125.4, "p99_us": 237.6, "p999_us": 274.2, "max_ms": 1.1}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1765, "amp": 3.0}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 307082.0, "p50_us": 10.0, "p99_us": 37.2, "p999_us": 76.4, "max_ms": 22.6}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 2.5}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 13037.0, "p50_us": 73.5, "p99_us": 142.1, "p999_us": 201.2, "max_ms": 0.3}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 33.2}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "settle", "secs": 1.18, "disk_mib": 914}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3357, "amp": 2.9}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1", "ops": 163473.0, "p50_us": 5.1, "p99_us": 18.3, "p999_us": 36.9, "max_ms": 0.2}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 1.8}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4", "ops": 655945.0, "p50_us": 5.3, "p99_us": 17.2, "p999_us": 58.0, "max_ms": 8.4}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 1.2}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 1013970.0, "p50_us": 0.8, "p99_us": 7.1, "p999_us": 13.5, "max_ms": 0.1}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 199312.0, "p50_us": 4.7, "p99_us": 13.2, "p999_us": 30.7, "max_ms": 2.8}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 1.0}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 697747.0, "p50_us": 5.1, "p99_us": 16.7, "p999_us": 41.8, "max_ms": 10.0}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 0.9}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100", "ops": 20426.0, "p50_us": 47.6, "p99_us": 89.1, "p999_us": 103.1, "max_ms": 1.1}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 12.7}
+{"label": "je-fadv", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 476}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "load", "ops": 202984.0, "p50_us": 110.8, "p99_us": 305.9, "p999_us": 2965.2, "max_ms": 599.1}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1599, "amp": 1.6}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 324097.0, "p50_us": 117.9, "p99_us": 404.6, "p999_us": 3997.5, "max_ms": 629.0}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 4162, "amp": 4.2}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-get x4", "ops": 44902.0, "p50_us": 25.2, "p99_us": 1780.9, "p999_us": 5168.0, "max_ms": 17.0}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-get x4_read", "kib_per_op": 8.6}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-scan100", "ops": 1890.0, "p50_us": 410.0, "p99_us": 2537.7, "p999_us": 4485.3, "max_ms": 6.0}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "rw-scan100_read", "kib_per_op": 419.2}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "settle", "secs": 20.37, "disk_mib": 1327}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 8198, "amp": 4.1}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 99532.0, "p50_us": 9.2, "p99_us": 30.4, "p999_us": 68.9, "max_ms": 4.2}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 4.0}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 134030.0, "p50_us": 9.3, "p99_us": 465.1, "p999_us": 3156.5, "max_ms": 8.5}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 4.0}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 103627.0, "p50_us": 8.9, "p99_us": 30.6, "p999_us": 47.8, "max_ms": 32.8}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 3.7}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 131013.0, "p50_us": 6.8, "p99_us": 29.2, "p999_us": 37.1, "max_ms": 2.8}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 2.6}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 154463.0, "p50_us": 7.3, "p99_us": 399.0, "p999_us": 2817.6, "max_ms": 9.2}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 2.2}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 6058.0, "p50_us": 154.5, "p99_us": 313.6, "p999_us": 462.4, "max_ms": 31.9}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 161.1}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 1000000, "value": 1024, "op": "memory", "peak_mib": 501}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "load", "ops": 719208.0, "p50_us": 136.1, "p99_us": 232.5, "p999_us": 410.5, "max_ms": 4.0}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1438, "amp": 2.5}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 706470.0, "p50_us": 136.5, "p99_us": 222.0, "p999_us": 371.6, "max_ms": 4.0}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 2375, "amp": 4.1}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-get x4", "ops": 64000.0, "p50_us": 16.2, "p99_us": 1249.5, "p999_us": 3828.9, "max_ms": 108.5}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-get x4_read", "kib_per_op": 3.2}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-scan100", "ops": 8133.0, "p50_us": 100.4, "p99_us": 486.0, "p999_us": 2477.8, "max_ms": 3.5}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "rw-scan100_read", "kib_per_op": 64.7}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "settle", "secs": 20.35, "disk_mib": 879}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 4704, "amp": 4.1}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x1", "ops": 129173.0, "p50_us": 6.4, "p99_us": 23.3, "p999_us": 55.3, "max_ms": 2.8}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 1.6}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x4", "ops": 157010.0, "p50_us": 6.9, "p99_us": 348.9, "p999_us": 3421.1, "max_ms": 27.7}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 1.5}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 122210.0, "p50_us": 7.6, "p99_us": 27.8, "p999_us": 36.5, "max_ms": 1.3}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 2.6}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 142948.0, "p50_us": 6.2, "p99_us": 23.5, "p999_us": 36.5, "max_ms": 1.1}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 1.4}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 159793.0, "p50_us": 6.8, "p99_us": 349.4, "p999_us": 3226.2, "max_ms": 9.6}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 1.4}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "scan100", "ops": 17223.0, "p50_us": 55.1, "p99_us": 111.5, "p999_us": 166.2, "max_ms": 30.7}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 43.0}
+{"label": "pebble2", "round": 3, "engine": "pebble", "keys": 4000000, "value": 128, "op": "memory", "peak_mib": 485}

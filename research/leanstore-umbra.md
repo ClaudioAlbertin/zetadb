@@ -1,6 +1,6 @@
 # LeanStore, vmcache and Umbra: what Zeta can learn from them
 
-Research note for Zeta (Raft-replicated nodes whose state machine is Zeta's own LSM, with the fsynced Raft log as the only WAL). Date: 2026-12-17.
+Research note for Zeta (Raft-replicated nodes whose state machine is Zeta's own LSM, with the fsynced Raft log as the only WAL). Date: 2026-12-17, extended 2026-12-21.
 
 Method and confidence: I read the full text of five papers from the authors' own pages and extracted the numbers myself:
 
@@ -144,3 +144,36 @@ What Zeta should not take: pointer swizzling and optimistic latch coupling (Zeta
 ## 9. Verdict on adopting LeanStore outright
 
 No. Research prototype (REPO), C++ with no Rust binding, no stable on-disk format promise, own I/O stack (SPDK, io_uring, custom RAID) that bypasses any injectable interface, its own WAL and recovery (which Zeta wants to avoid), and no published tail-latency work for durable flash commits. Licence (MIT) and speed are fine; determinism under the simulator is not possible without rewriting its I/O and threading. The value is in the ideas above.
+
+## Source reading (2026-12-21)
+
+Added 2026-12-21 from a reading of the source code and design documents through the web (nothing cloned or built). The reading was done by a small model and checked only in part: constants and figures should be re-checked against the source before they enter the spec.
+
+### LeanStore: "How to Write to SSDs" (Lee, Ziegler, Leis; arXiv 2603.09927; VLDB 2026, PVLDB vol 19, p1469)
+
+Sources: https://arxiv.org/html/2603.09927v3 (read; sections cited below) and https://arxiv.org/abs/2603.09927. Code is said to be at github.com/LeeBohyun/ZLeanStore, from search results [unverified]. Its baseline is a B-tree, not an LSM.
+
+#### 3.1 Out-of-place writes with a page-to-offset table
+- **What.** Evicted pages are compressed, appended to an open zone, and the old copy is marked invalid. `PID2OffsetTable` maps each page ID to its offset and compressed size; a reverse table `StorageSpace` records which pages occupy each 4 KiB offset. A checkpoint persists the mapping, and recovery reloads it and replays the WAL. Doublewrite is not needed, because the old copy stays valid until the new one is durable. (Sec. 6.1, 6.2)
+- **Measured.** At 800 GB, YCSB-A, on a 90%-full drive: in-place 229 K OPS, DB WAF 2.00, SSD WAF 2.36, 4,378 physical bytes per op; with all optimisations 535 K OPS, DB WAF 0.60, SSD WAF 1.00, 567 bytes per op (Table 1, Sec. 7.3). Throughput up 1.65–2.24× on YCSB-A; flash writes per op down 6.2–9.8× across four SSDs (Sec. 7.4). Hit ratio stays near 0.93; CPU rises 5% to 8.3%; mapping metadata up to 10.9 GB in the worst case.
+- **[analysis] for Zeta.** The LSM already writes out of place, so the gain is smaller. The transferable part is the accounting: measure SSD WAF separately from DB WAF, using the device's own counters. Zeta's blob GC is where a mapping table would matter.
+
+#### 3.2 Page packing after compression
+- **What.** Each 4 KiB page is compressed on its own. A batch of about 64 is packed into 4 KiB slots by best fit, so no compressed page crosses a slot boundary, and each page costs one 4 KiB read. (Sec. 3.2)
+- **Measured.** A 3,000-byte page straddling a boundary needs two reads: about 2.73× read amplification; even 512 B reads show about 1.19×. LZ4 gives 41.2% of original size on YCSB and 49.0% on TPC-C; ZSTD 34.4% and 36.5% (Sec. 3.1).
+- **[analysis] for Zeta.** Blob values are the analogue. Pack compressed values or blocks so none straddles a 4 KiB (or device-sector) boundary, so a read is one I/O. Zeta's blob reads for values of 512 B and up are exactly where this matters.
+
+#### 3.3 Grouping pages by expected death time
+- **What.** Each page header keeps the last n = 4 write timestamps. Expected death time is EDT = current_LSN + (WH_n − WH_1)/(n − 1). Pages with similar EDTs go to the same zone, and GC sorts valid pages by descending EDT. GC writes do not update the history. (Sec. 4.2)
+- **Measured.** In the paper's example, random placement leaves 50% of the victim zone valid, and EDT grouping leaves 0%. WAF = 1/(1 − valid ratio), so 75% valid gives WAF 4 (Sec. 4.1).
+- **[analysis] for Zeta.** This is the most transferable idea here. Under MVCC with a 30 s horizon, values written together usually die together (overwritten or expired together). Group blob writes by expected lifetime, using the key's recent write history, so blob files become almost entirely dead before GC picks them. This is cheaper than the greedy GC that compaction does now.
+
+#### 3.4 Match the zone to the SSD's own GC unit
+- **What.** DB GC units should equal the drive's internal reclaim unit so that a zone's pages die together. On FDP drives the reclaim unit can be read directly (8,496 MB on one drive, WAF 1 at a 16 GB zone). On commodity drives the unit is found by growing the zone until WAF reaches 1: about 4–8 GB on four drives. For unknown drives, 32 GB is the safe bound. (Sec. 5.3)
+- **[analysis] for Zeta.** Zeta cannot rely on FDP, but it can make blob-file size a tunable with a default, and measure SSD WAF on the target NVMe with a probe like the paper's. Use a size that is a multiple of the likely erase unit.
+
+#### 3.5 Deferred zone opening and frequency compensation (NoWA)
+- **What.** Open a new zone only when the open zones are full, detect frequency imbalance among open zones, and issue compensation writes. Keep max-open-zones × zone size a multiple of the GC unit. This holds SSD WAF near 1 even at full utilisation. (Sec. 5.4)
+- **[analysis] for Zeta.** A useful rule for the blob allocator: fill one open file at a time rather than spreading writes across many, so the drive sees sequential, similarly-aged data.
+
+---
