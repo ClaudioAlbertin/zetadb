@@ -342,35 +342,39 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
       <div data-c="2" hidden><h3>Counters that don't fight</h3><p>Numbers change in place on the server, within bounds you set. No read first, so clients updating the same record never conflict.</p></div>
       <div data-c="3" hidden><h3>All or nothing, nothing locked</h3><p>Several writes across any keys, in one round trip. The bounds do the checking, so a best-seller never makes checkouts queue, and a resend can't apply it twice.</p></div>
     </div>
-<pre data-c="0"><code>db.create_keyspace("users", indexes=[Index("by_email", unique=True)])
+<pre data-c="0"><code>db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("by_email"))
 
-db.put("users", user_id, {"name": "Ada"},
-       index={"by_email": "ada@example.com"},
-       only_if=NotExists())
+err := db.Put(ctx, "users", zeta.Key(userID), ada,
+    zeta.IndexKey("by_email", "ada@example.com"),
+    zeta.IfNotExists())
 
-ada  = db.get("users", user_id)
-same = db.get_by("users", "by_email", "ada@example.com")</code></pre>
-<pre data-c="1" hidden><code>user = db.get("users", user_id)
-user.value["name"] = "Ada Lovelace"
+user, err := db.Get(ctx, "users", zeta.Key(userID))
+same, err := db.GetBy(ctx, "users", "by_email", zeta.Key("ada@example.com"))</code></pre>
+<pre data-c="1" hidden><code>user, err := db.Get(ctx, "users", zeta.Key(userID))
+renamed := rename(user.Value)
 
-try:
-    db.put("users", user_id, user.value, only_if=VersionIs(user.version))
-except ConditionFailed:
-    ...  # someone wrote first: read again and retry</code></pre>
-<pre data-c="2" hidden><code>db.add("stock", item_id, 10)                # restock ten
-left = db.add("stock", item_id, -3, min=0)  # sell three, never below zero
+err = db.Put(ctx, "users", zeta.Key(userID), renamed,
+    zeta.IfVersion(user.Version))
+if errors.Is(err, zeta.ErrConditionFailed) {
+    // someone wrote first: read again and retry
+}</code></pre>
+<pre data-c="2" hidden><code>// Restock ten.
+db.Add(ctx, "stock", zeta.Key(itemID), 10)
 
-# raises OutOfRange if there weren't three left</code></pre>
-<pre data-c="3" hidden><code>committed = db.txn([
-    Add("stock", item_id, -1, min=0),
-    Add("credit", user_id, -price, min=0),
-    Put("orders", (user_id, order_id), order, only_if=NotExists()),
-])
+// Sell three, never going below zero.
+left, err := db.Add(ctx, "stock", zeta.Key(itemID), -3, zeta.Min(0))
 
-if not committed:
-    ...  # out of stock or credit: nothing was applied</code></pre>
+// errors.Is(err, zeta.ErrOutOfRange) if there weren't three left</code></pre>
+<pre data-c="3" hidden><code>committed, err := db.Txn(ctx,
+    zeta.AddOp("stock", zeta.Key(itemID), -1, zeta.Min(0)),
+    zeta.AddOp("credit", zeta.Key(userID), -price, zeta.Min(0)),
+    zeta.PutOp("orders", zeta.Key(userID, orderID), order, zeta.IfNotExists()),
+)
+if !committed {
+    // out of stock or credit: nothing was applied
+}</code></pre>
   </div>
-  <p class="note">Sketched in Python for readability. Today's client is Rust, and Go comes next; the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">client guide</a> covers the real API.</p>
+  <p class="note">Sketched with the Go client that comes next. Today's client is Rust; the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">client guide</a> covers its API.</p>
 
   <div class="also a4">
     <div><b>Read modes</b>Strong by default. Relax a read to serve it from the nearest fresh-enough copy, or read as of a past moment.</div>
@@ -508,7 +512,7 @@ if not committed:
   function press(btns,attr,v){btns.forEach(function(b){b.setAttribute('aria-pressed',b.dataset[attr]===v)})}
 
   /* syntax highlighting */
-  var TOK=/(#[^\n]*)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|\b(try|except|if|not|else|for|in|return|None|True|False)\b|(\b[a-z_]+=)|\b([A-Z][A-Za-z0-9]*)\b|(-?\b\d+\b)/g;
+  var TOK=/(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*"|`[^`]*`)|\b(if|else|for|range|return|func|var|nil|true|false)\b|(\bzeta\.)|\b([A-Z][A-Za-z0-9]*)\b|(-?\b\d+\b)/g;
   function esc(t){return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
   function hl(src){var out='',last=0,m;TOK.lastIndex=0;
     while((m=TOK.exec(src))){out+=esc(src.slice(last,m.index));var c=m[1]?'c':m[2]?'s':m[3]?'y':m[4]?'m':m[5]?'t':'n';out+='<span class="'+c+'">'+esc(m[0])+'</span>';last=TOK.lastIndex}
@@ -519,10 +523,10 @@ if not committed:
   var P=[['(5b07…, 0193a2…)','open'],['(c41e…, 01939f…)','paid'],['(c41e…, 0193a7…)','open'],['(c41e…, 0193b1…)','paid'],['(c41e…, 0193c6…)','open'],['(e9a2…, 0193a9…)','paid'],['(e9a2…, 0193c0…)','open']];
   var I=[['("open")','→ (5b07…, 0193a2…)'],['("open")','→ (c41e…, 0193a7…)'],['("open")','→ (c41e…, 0193c6…)'],['("open")','→ (e9a2…, 0193c0…)'],['("paid")','→ (c41e…, 01939f…)'],['("paid")','→ (c41e…, 0193b1…)'],['("paid")','→ (e9a2…, 0193a9…)']];
   var Q={
-    get:{l:P,h:'orders · (customer, order)',hit:[3],c:'db.get("orders", (customer, order))',t:'<b>One record</b>, by its primary key.'},
-    prefix:{l:P,h:'orders · (customer, order)',hit:[1,2,3,4],c:'db.scan("orders", prefix=customer)',t:'<b>Everything that starts with this customer.</b> One contiguous read, oldest first.'},
-    range:{l:P,h:'orders · (customer, order)',hit:[4,3],c:'db.scan("orders", prefix=customer,\n        reverse=True, limit=2)',t:'<b>The same range, backwards</b>, stopping after two. Newest first costs nothing extra.'},
-    index:{l:I,h:'index by_status · (status) → order',hit:[0,1,2,3],c:'db.scan("orders", index="by_status",\n        prefix="open")',t:'<b>Through an index</b>, across all customers. It changes in the same step as each record, so it\'s never behind.'}};
+    get:{l:P,h:'orders · (customer, order)',hit:[3],c:'db.Get(ctx, "orders", zeta.Key(customer, order))',t:'<b>One record</b>, by its primary key.'},
+    prefix:{l:P,h:'orders · (customer, order)',hit:[1,2,3,4],c:'db.Scan(ctx, "orders", zeta.Prefix(customer))',t:'<b>Everything that starts with this customer.</b> One contiguous read, oldest first.'},
+    range:{l:P,h:'orders · (customer, order)',hit:[4,3],c:'db.Scan(ctx, "orders", zeta.Prefix(customer),\n    zeta.Reverse(), zeta.Limit(2))',t:'<b>The same range, backwards</b>, stopping after two. Newest first costs nothing extra.'},
+    index:{l:I,h:'index by_status · (status) → order',hit:[0,1,2,3],c:'db.Scan(ctx, "orders", zeta.Prefix("open"),\n    zeta.ByIndex("by_status"))',t:'<b>Through an index</b>, across all customers. It changes in the same step as each record, so it\'s never behind.'}};
   var kb=$$('#kd [data-q]');
   function kd(k){var q=Q[k],h='<h5>'+q.h+'</h5>';press(kb,'q',k);
     q.l.forEach(function(r,i){var n=q.hit.indexOf(i);h+='<div class="kr'+(n>=0?' hit':'')+'">'+(n>=0&&k==='range'?'<span class="o">'+(n+1)+'</span>':'')+'<span>'+r[0]+'</span><em>'+r[1]+'</em></div>'});
