@@ -198,6 +198,27 @@ to 31 k requests per second. W4 remains the narrowest lead: its CPU goes
 to about 100 primary-key lookups per request, response encoding and the
 allocator (TODO T-076).
 
+W4 and W7 alone, the start build against E-0160 (commit e919f3a), 3
+interleaved rounds (raw rows: `bench-results/stage2-20261221-0922*` to
+`-0927*`, start build first in each pair). Run without the workloads
+before them, both score higher than in the full sequence:
+
+| | start | E-0160 |
+|---|---|---|
+| W4 index scan | 11.6-11.9 k (11.9 ms) | **13.1-13.4 k** (10.7 ms) |
+| W7 transfer | 30.8-31.9 k (5.6 ms) | 30.6-31.2 k (5.2 ms) |
+
+In process after E-0160 (RAM disk, 3 interleaved runs, ops/s):
+
+| 1 M × 1 KiB | Zeta | RocksDB, blob files |
+|---|---|---|
+| get, 1 thread | 330-364 k (p99 10 µs) | 333-345 k (p99 4.5 µs) |
+| get, 4 threads | 923-987 k | 999-1,020 k |
+| scan of 100 | 12.7-16.2 k | 9.0-9.3 k |
+
+At 4 M × 128 B, point reads from 4 threads went from 881-897 k to
+1,003-1,019 k (RocksDB levelled: 848 k).
+
 ## Raft log write path (2026-12-21)
 
 A prototype of the log's write path (`bench/logwrite`, run by
