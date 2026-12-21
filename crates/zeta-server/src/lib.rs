@@ -196,6 +196,10 @@ pub struct Config {
     pub changes: bool,
     /// The zone this node runs in (R-K8S-3), if known: see [`zone`].
     pub zone: Option<String>,
+    /// How long change feeds keep delete markers (R-CDC-5); `None` for
+    /// the default day. Each log entry carries its leader's value, so
+    /// nodes may differ while it is being changed.
+    pub cdc_retention: Option<Duration>,
 }
 
 impl Default for Config {
@@ -219,6 +223,7 @@ impl Default for Config {
             admin: None,
             changes: true,
             zone: None,
+            cdc_retention: None,
         }
     }
 }
@@ -402,6 +407,9 @@ struct Ctx {
     /// This node learned from the meta range's leader that it was
     /// removed (R-REPL-4b).
     removed: AtomicBool,
+    /// The change feed retention its leaders propose with, shortened while
+    /// the data volume is nearly full (R-CDC-5).
+    cdc_retention: Arc<AtomicU64>,
     /// When the server started.
     started: Instant,
     /// This node's replica id ([`slot_of`]).
@@ -487,6 +495,7 @@ pub struct Server {
     announce: Option<tokio::task::JoinHandle<()>>,
     zone_report: Option<tokio::task::JoinHandle<()>>,
     removal_check: Option<tokio::task::JoinHandle<()>>,
+    disk_budget: tokio::task::JoinHandle<()>,
 }
 
 impl Ctx {
@@ -769,6 +778,7 @@ impl Server {
         // The clock of read gates and the pacer.
         let epoch = Instant::now();
         let members: Members = Arc::default();
+        let cdc_retention = Arc::new(AtomicU64::new(retention_ms(cfg.cdc_retention)));
         let book: Arc<PeerBook> = Arc::default();
         let mut peer_tx = BTreeMap::new();
         for (&id, a) in &cfg.peers {
@@ -812,6 +822,7 @@ impl Server {
                 book: book.clone(),
                 book_seen: 0,
                 next_reconcile: Instant::now(),
+                cdc_retention: cdc_retention.clone(),
                 heard: HashMap::new(),
                 marked_removed: false,
                 meta: meta.clone(),
@@ -864,6 +875,7 @@ impl Server {
             status,
             caught_up: AtomicBool::new(false),
             removed: AtomicBool::new(false),
+            cdc_retention: cdc_retention.clone(),
             started: Instant::now(),
             id,
             members,
@@ -883,6 +895,7 @@ impl Server {
         // one removed while down hears it from nobody else.
         let removal_check =
             (!ctx.cfg.peers.is_empty()).then(|| tokio::spawn(check_removed(ctx.clone())));
+        let disk_budget = tokio::spawn(cdc_disk_budget(ctx.clone()));
         let zone_report = ctx
             .cfg
             .zone
@@ -938,6 +951,7 @@ impl Server {
             announce,
             zone_report,
             removal_check,
+            disk_budget,
         })
     }
 
@@ -990,6 +1004,7 @@ impl Server {
         if let Some(a) = &self.removal_check {
             a.abort();
         }
+        self.disk_budget.abort();
     }
 
     /// Stop abruptly, as in a crash: no hand-off.
@@ -1007,6 +1022,7 @@ impl Server {
         if let Some(a) = &self.removal_check {
             a.abort();
         }
+        self.disk_budget.abort();
         let _ = self.input.send(Input::Kill);
     }
 }
@@ -1042,6 +1058,9 @@ struct Driver {
     /// (R-REPL-4b). Raft's own flag of it is cleared every election
     /// timeout, so on its own it flickers.
     heard: HashMap<u64, Instant>,
+    /// The change feed retention this node's leaders write into their
+    /// entries, in milliseconds; 0 for the default (R-CDC-5).
+    cdc_retention: Arc<AtomicU64>,
     /// Whether this thread marked the data directory as removed.
     marked_removed: bool,
     /// This node's replica of the meta range, whose directory the ranges
@@ -1222,6 +1241,7 @@ impl Driver {
             .collect();
         let me = self.id;
         let removed = self.meta.removed_nodes();
+        let retention = self.cdc_retention.load(Ordering::Relaxed);
         if !self.marked_removed && removed.contains(&self.cfg.id) {
             match write_file(&self.cfg.data, REMOVED_FILE, "removed from the cluster\n") {
                 Ok(()) => {
@@ -1241,6 +1261,7 @@ impl Driver {
         // the members heard from lately.
         self.heard.retain(|_, t| now.duration_since(*t) < window);
         for (range, mut x) in self.store.replicas_mut() {
+            x.set_cdc_retention(retention);
             let (voters, learners) = x.conf();
             let settled = voters.contains(&me)
                 && !voters
@@ -2216,6 +2237,71 @@ async fn announce(ctx: Arc<Ctx>) {
         // arguments it had before the cluster grew learns the address again.
         let pause = if ctx.settled() { 10 } else { 1 };
         tokio::time::sleep(Duration::from_secs(pause)).await;
+    }
+}
+
+/// The change feed retention, in milliseconds, for `--cdc-retention`; 0
+/// for the default day (R-CDC-5).
+fn retention_ms(r: Option<Duration>) -> u64 {
+    r.map_or(0, |d| d.as_millis().clamp(1, u64::MAX as u128) as u64)
+}
+
+/// Below this share of free space on the data volume, change feeds keep
+/// delete markers for at most [`CDC_SHORT_RETENTION`] (R-CDC-5).
+const CDC_DISK_LOW: f64 = 0.10;
+const CDC_SHORT_RETENTION: Duration = Duration::from_secs(3600);
+
+/// Parse a duration such as `90m`, `24h`, `7d` or `3600s`.
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    let split = s.find(|c: char| !c.is_ascii_digit())?;
+    let (n, unit) = s.split_at(split);
+    let n: u64 = n.parse().ok()?;
+    let secs = match unit {
+        "s" => n,
+        "m" => n.checked_mul(60)?,
+        "h" => n.checked_mul(3600)?,
+        "d" => n.checked_mul(86_400)?,
+        _ => return None,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+/// The share of the data volume that is free, if it can be read.
+fn free_share(dir: &std::path::Path) -> Option<f64> {
+    let s = rustix::fs::statvfs(dir).ok()?;
+    (s.f_blocks > 0).then(|| s.f_bavail as f64 / s.f_blocks as f64)
+}
+
+/// Keep change feeds' delete markers within the disk (R-CDC-5): every ten
+/// seconds, while less than [`CDC_DISK_LOW`] of the data volume is free,
+/// this node's leaders propose a retention of at most an hour, so every
+/// replica purges older markers; the configured one otherwise.
+async fn cdc_disk_budget(ctx: Arc<Ctx>) {
+    let configured = retention_ms(ctx.cfg.cdc_retention);
+    let short = CDC_SHORT_RETENTION.as_millis() as u64;
+    let mut low = false;
+    loop {
+        let now_low = free_share(&ctx.cfg.data).is_some_and(|f| f < CDC_DISK_LOW);
+        if now_low != low {
+            low = now_low;
+            if low {
+                tracing::warn!(
+                    "the data volume is nearly full: change feeds keep deletions for an hour"
+                );
+            } else {
+                tracing::info!("the data volume has room again: change feed retention restored");
+            }
+        }
+        let ms = if low {
+            match configured {
+                0 => short,
+                c => c.min(short),
+            }
+        } else {
+            configured
+        };
+        ctx.cdc_retention.store(ms, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 
@@ -3896,5 +3982,23 @@ mod tests {
         a.release(half);
         assert_eq!(a.bytes.load(Ordering::Relaxed), 0);
         assert_eq!(a.count.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::*;
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration("90m"), Some(Duration::from_secs(5400)));
+        assert_eq!(parse_duration("24h"), Some(Duration::from_secs(86_400)));
+        assert_eq!(parse_duration("7d"), Some(Duration::from_secs(604_800)));
+        assert_eq!(parse_duration("30s"), Some(Duration::from_secs(30)));
+        for bad in ["", "h", "10", "10x", "1.5h", "-1h"] {
+            assert_eq!(parse_duration(bad), None, "{bad}");
+        }
+        assert_eq!(retention_ms(None), 0);
+        assert_eq!(retention_ms(Some(Duration::from_secs(60))), 60_000);
     }
 }

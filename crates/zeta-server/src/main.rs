@@ -50,6 +50,14 @@ fn main() {
                     << 20
             }
             "--ranges" => cfg.ranges = val().parse().unwrap_or_else(|_| usage("bad --ranges")),
+            "--cdc-retention" => {
+                let d = zeta_server::parse_duration(&val())
+                    .filter(|d| *d >= std::time::Duration::from_secs(60))
+                    .unwrap_or_else(|| {
+                        usage("bad --cdc-retention: e.g. 24h, 90m, 7d; at least 1m")
+                    });
+                cfg.cdc_retention = Some(d);
+            }
             "--changes" => {
                 cfg.changes = match val().as_str() {
                     "on" => true,
@@ -163,7 +171,7 @@ fn init_logs() -> tracing_appender::non_blocking::WorkerGuard {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
     );
     std::process::exit(2)
 }

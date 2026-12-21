@@ -32,8 +32,8 @@ How to use it:
      subscription from `now` or a timestamp, one whose round outlives the
      history, or a follower forwarding a page;
   4. ~~retention of delete markers and `CursorExpired`~~ done (E-0141);
-     left: R-CDC-5's disk budget, and `cdc_retention` as a setting
-     (a new knob, so the owner's call); a purge visits at most 1024
+     the disk budget and `--cdc-retention` are done (E-0153); left: the
+     budget follows only the leader's disk, not a follower's; a purge visits at most 1024
      entries a second per range, so a range deleting faster than that,
      or one keyspace with a large backlog of old live entries, falls
      behind; untested: a purge in a commit that also re-creates or

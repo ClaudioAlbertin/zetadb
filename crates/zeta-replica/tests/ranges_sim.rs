@@ -138,6 +138,21 @@ fn node_hlc(clock: &Clock, id: u64) -> Arc<zeta_core::hlc::Hlc> {
     })))
 }
 
+/// Most seeds give each node's leaders a change feed retention of a few
+/// second or two, a different one on each node, so that delete markers are
+/// purged within a run and replicas must purge by each entry's value to
+/// agree (R-CDC-5).
+fn set_retention(store: &mut Store, seed: u64, id: u64) {
+    let ms = if seed.is_multiple_of(3) {
+        0
+    } else {
+        (1 + id) * 500
+    };
+    for (_, mut x) in store.replicas_mut() {
+        x.set_cdc_retention(ms);
+    }
+}
+
 fn config(id: u64, seed: u64, clock: &Clock) -> ReplicaConfig {
     ReplicaConfig {
         id,
@@ -408,7 +423,7 @@ impl Sim {
                     vfs.clone()
                 };
                 let writer = Arc::new(QueueWriter::default());
-                let store = Store::open(
+                let mut store = Store::open(
                     &config(id, seed, &clock),
                     &ALL_RANGES,
                     Arc::new(vfs.clone()),
@@ -416,6 +431,7 @@ impl Sim {
                     writer.clone(),
                 )
                 .unwrap();
+                set_retention(&mut store, seed, id);
                 Node {
                     vfs,
                     log_vfs,
@@ -752,6 +768,9 @@ impl Sim {
                     )
                     .unwrap_or_else(|e| panic!("seed {}: reopen of {}: {e}", self.seed, i + 1)),
                 );
+                if let Some(s) = n.store.as_mut() {
+                    set_retention(s, self.seed, i as u64 + 1);
+                }
             }
         }
     }
@@ -977,6 +996,16 @@ impl Sim {
                 | Error::Unavailable(_)
                 | Error::KeyspaceNotFound(_),
             ) => {
+                self.consumer = Some(c);
+                return;
+            }
+            // Away longer than the retention: start again from the
+            // beginning, as a consumer must (R-CDC-5).
+            Err(Error::CursorExpired) => {
+                *self.stats.entry("cursors expired").or_default() += 1;
+                let checks = c.checks;
+                c = Consumer::new();
+                c.checks = checks;
                 self.consumer = Some(c);
                 return;
             }
@@ -1476,6 +1505,26 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     // only move it (R-TXN-10).
     let wall = WALL_START_MS + sim.now;
     let recent = zeta_core::hlc::from_millis(wall - 2_000);
+    // Replicas at the same index hold the same delete markers, whatever
+    // retention their own leaders proposed with (R-CDC-5).
+    for r in RANGES {
+        let mut seen: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for id in 1..=NODES {
+            let x = sim.store(id).unwrap().replica(r).unwrap();
+            let markers: Vec<u64> = [KS.to_string(), acct_ks(r)]
+                .iter()
+                .map(|k| x.db().delete_markers(k).unwrap_or(0))
+                .collect();
+            let at = x.db().applied_index();
+            if let Some(m) = seen.get(&at) {
+                assert_eq!(
+                    m, &markers,
+                    "{ctx}: range {r}: node {id}'s delete markers differ"
+                );
+            }
+            seen.insert(at, markers);
+        }
+    }
     for r in ALL_RANGES {
         for id in 1..=NODES {
             let x = sim.store(id).unwrap().replica(r).unwrap();

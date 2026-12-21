@@ -64,6 +64,7 @@ node):
 |---|---|---|
 | `--ranges N` | 1 | How many ranges keyspaces are spread over, each with its own leader. Each new keyspace goes whole to the range holding the fewest. More ranges let more nodes lead writes at once. It cannot change after the cluster is created, until ranges split by themselves (planned). |
 | `--changes on\|off` | on | Whether a keyspace created without saying keeps a change feed. |
+| `--cdc-retention DURATION` | 24h | How long change feeds keep deletions, e.g. `90m`, `7d`; at least `1m`. A consumer away longer gets `CursorExpired` and reads the whole state again. While less than 10% of the data volume is free, at most an hour. |
 
 Other flags:
 
@@ -121,6 +122,7 @@ Values:
 | `storage.size`, `storage.className` | 10Gi, the cluster default | Each node's volume. |
 | `ranges` | 1 | Fixed at creation; the chart refuses a change. |
 | `changes` | true | Change feeds on by default for new keyspaces. |
+| `cdcRetention` | unset (24h) | How long change feeds keep deletions (`--cdc-retention`). |
 | `spread.zones`, `spread.nodes` | DoNotSchedule | Set to `ScheduleAnyway` on a single-zone or single-node test cluster. |
 | `resources` | none | Requests and limits for the pods. |
 

@@ -52,6 +52,8 @@ pub struct Db {
     directory: RwLock<Arc<Directory>>,
     /// The meta range's table of nodes: empty in every other range.
     nodes: RwLock<Arc<Nodes>>,
+    /// The change feed retention of the entry being applied (R-CDC-5).
+    cdc_retention: std::sync::atomic::AtomicU64,
     /// The directory version this range's catalog matches (R-PART-6).
     catalog_version: std::sync::atomic::AtomicU64,
     /// How many installs this range's catalog has applied.
@@ -142,6 +144,7 @@ impl Db {
             catalog: RwLock::new(Arc::new(catalog)),
             directory: RwLock::new(Arc::new(directory)),
             nodes: RwLock::new(Arc::new(nodes)),
+            cdc_retention: std::sync::atomic::AtomicU64::new(0),
             catalog_version: std::sync::atomic::AtomicU64::new(catalog_version),
             catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),
             locks: std::sync::atomic::AtomicU64::new(state.locks),
@@ -173,6 +176,7 @@ impl Db {
             catalog: RwLock::new(Arc::new(catalog)),
             directory: RwLock::new(Arc::new(directory)),
             nodes: RwLock::new(Arc::new(nodes)),
+            cdc_retention: std::sync::atomic::AtomicU64::new(0),
             catalog_version: std::sync::atomic::AtomicU64::new(catalog_version),
             catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),
             locks: std::sync::atomic::AtomicU64::new(state.locks),
@@ -219,7 +223,14 @@ impl Db {
         if !crate::feed::purge_due(prev, ts) {
             return Ok(());
         }
-        let old = crate::hlc::millis(ts).saturating_sub(crate::feed::CDC_RETENTION_MS);
+        let retention = match self
+            .cdc_retention
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            0 => crate::feed::CDC_RETENTION_MS,
+            ms => ms,
+        };
+        let old = crate::hlc::millis(ts).saturating_sub(retention);
         let cutoff = crate::hlc::from_millis(old).min(self.resolved_in(w.base())?.0);
         crate::feed::purge_markers(w, self.sys, cat, cutoff)
     }
@@ -774,6 +785,13 @@ impl Db {
     /// timestamp is this, unless that is not above the last one (R-TXN-10).
     pub fn stamp_next(&self, stamp: u64) {
         self.lock_writer().stamp = stamp;
+    }
+
+    /// The change feed retention the next commits purge by, as their log
+    /// entry says; 0 for the default day (R-CDC-5).
+    pub fn set_cdc_retention(&self, ms: u64) {
+        self.cdc_retention
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The last replicated log index applied. After a crash this is the last

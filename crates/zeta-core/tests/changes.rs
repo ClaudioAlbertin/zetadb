@@ -765,3 +765,46 @@ fn old_deletions_are_purged_and_old_cursors_expire() {
     let live: Vec<_> = page.changes.iter().map(|c| c.pk.clone()).collect();
     assert_eq!(live, vec![pk(5), pk(N + 1)]);
 }
+
+/// The retention a commit purges by is the one its log entry carries:
+/// an hour purges an hour-old deletion that the default day keeps.
+// spec: R-CDC-5
+#[test]
+fn the_retention_comes_with_each_commit() {
+    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+    setup(&db, &mut Model::new());
+    let pk = |i: i64| Tuple(vec![Component::I64(i)]);
+    let mut at = db.applied_index();
+    let mut commit = |op: WriteOp, ms: u64, retention: u64| {
+        at += 1;
+        db.stamp_next(hlc::from_millis(ms));
+        db.set_cdc_retention(retention);
+        for r in db.write_batch_at(&[op], Some(at)).unwrap() {
+            r.unwrap();
+        }
+    };
+    let put = |i| WriteOp::Put {
+        keyspace: "a".into(),
+        pk: pk(i),
+        value: b"v".to_vec(),
+        keys: None,
+        cond: None,
+    };
+    commit(put(1), 1_000, 0);
+    commit(
+        WriteOp::Delete {
+            keyspace: "a".into(),
+            pk: pk(1),
+            cond: None,
+        },
+        2_000,
+        0,
+    );
+    const HOUR: u64 = 60 * 60 * 1000;
+    // Two hours on, the default day keeps it.
+    commit(put(2), 2_000 + 2 * HOUR, 0);
+    assert_eq!(db.delete_markers("a").unwrap(), 1);
+    // An entry saying an hour purges it.
+    commit(put(3), 2_000 + 2 * HOUR + 2_000, HOUR);
+    assert_eq!(db.delete_markers("a").unwrap(), 0);
+}

@@ -37,6 +37,10 @@ message Command {
   // For create_keyspace, which only the meta range applies: the cluster's
   // range count, to place the keyspace in one of them (R-PART-6).
   uint32 ranges = 12;
+  // How long the change feed keeps delete markers, as the proposing
+  // leader was configured; 0 means the default day (R-CDC-5). Every
+  // replica purges by the entry's value, so all keep the same markers.
+  uint64 cdc_retention_ms = 13;
 }
 
 // Install keyspace definitions, and record that the catalog matches the

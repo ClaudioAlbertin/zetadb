@@ -18,6 +18,9 @@ ranges: 1
 # Whether a keyspace created without saying keeps a change feed (CDC,
 # SPEC R-CDC-5). A keyspace can still choose for itself when created.
 changes: true
+# How long change feeds keep deletions, e.g. 90m, 7d; unset means a day.
+# A consumer away longer reads the whole state again.
+cdcRetention: ""
 
 image:
   # Published by CI (.github/workflows/image.yml).

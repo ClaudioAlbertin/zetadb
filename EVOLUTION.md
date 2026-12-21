@@ -4896,3 +4896,28 @@ hold is taken, by far less than that, so a hold that is granted is never
 already passed. Holds live in memory, bounded at 4096 per node; a
 restart drops them. Expiry is checked lazily, by commit timestamp, on
 the write path only when the earliest hold has ended.
+
+## E-0153 · 2026-12-21 · Decision · Change feed retention is a setting, carried in each entry, with a disk budget
+
+The owner asked for `cdc_retention` as a setting (R-CDC-5): one day
+suits most consumers, but a consumer that is often away longer, or a
+cluster with little disk and many deletions, needs another. This is a
+new knob against R-K8S-4, justified because no single value fits both
+and a wrong one either breaks consumers or fills the disk; unset, it
+stays a day.
+
+Purging is part of applying an entry, so replicas must agree on it. A
+per-node value applied locally would let replicas keep different
+markers, and a feed served by one of them would differ from another.
+So each entry carries its leader's retention, and every replica purges
+by that. Nodes may then be set differently, as during a rolling change,
+without replicas disagreeing. The range simulator gives each node a
+different, short retention and checks that replicas at the same index
+hold the same markers; purging by the local value instead fails it.
+
+The disk budget is the same mechanism: while less than 10% of a node's
+data volume is free, its leaders propose at most an hour, so every
+replica of the ranges it leads purges sooner. A full disk on a follower
+alone does not shorten anything; leadership spreads across nodes, so in
+practice every node's ranges are affected. Ten percent and an hour are
+constants, not settings, until something shows they are wrong.

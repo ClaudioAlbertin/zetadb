@@ -545,9 +545,14 @@ version.
   markers for `cdc_retention` (default 24 h *(tbd)*), within a disk budget.
   If a cursor is older than the oldest marker kept, the subscription fails
   with `CursorExpired`, and the consumer subscribes again from `beginning`.
-  - (E-0141) For now the retention is a fixed day, not a setting, and
-    there is no disk budget. Each range purges older markers about once a
-    second, a bounded number at a time. A round reads the markers as of
+  - [PROPOSED] (E-0141, E-0153) `cdc_retention` is a node setting,
+    `--cdc-retention`, a day if unset and at least a minute. Each log
+    entry carries the retention its leader was set to, and every replica
+    purges by the entry's value, so replicas keep the same markers even
+    while nodes differ. **Disk budget:** while less than 10% of a node's
+    data volume is free, its leaders propose a retention of at most an
+    hour, and the configured one again once there is room. Each range
+    purges older markers about once a second, a bounded number at a time. A round reads the markers as of
     its own watermark, so it expires only once that falls out of the
     history kept. A cursor expires once it is below how far the purge
     has gone, whether or not a deletion it needed was purged.

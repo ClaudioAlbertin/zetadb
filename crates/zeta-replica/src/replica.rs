@@ -180,6 +180,8 @@ struct Batch {
     origins: Vec<Option<Origin>>,
     /// The leader's stamp (R-TXN-10).
     ts: u64,
+    /// The leader's change feed retention; 0 for the default (R-CDC-5).
+    retention: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -336,6 +338,9 @@ pub struct Replica {
     pin_used: u64,
     /// As leader: the stamp of the last `Advance` entry proposed.
     advanced_at: u64,
+    /// The change feed retention this replica writes into the entries it
+    /// proposes as leader; 0 for the default (R-CDC-5).
+    cdc_retention_ms: u64,
     /// As leader: each follower's last reported storage debt, and when it
     /// arrived.
     follower_debts: BTreeMap<u64, (u64, Debt)>,
@@ -563,6 +568,7 @@ impl Replica {
             fetched: None,
             pin_used: 0,
             advanced_at: 0,
+            cdc_retention_ms: 0,
             follower_debts: BTreeMap::new(),
             chunk_budget: CHUNKS_PER_TICK,
             deferred_fetches: BTreeMap::new(),
@@ -1136,6 +1142,7 @@ impl Replica {
             origin: None,
             ts: now,
             ranges: 0,
+            cdc_retention_ms: self.cdc_retention_ms,
         }
         .encode_to_vec();
         // Dropped (for instance during a leadership transfer): the next
@@ -1220,6 +1227,12 @@ impl Replica {
         self.node.raft.prs().get(id).map(|pr| pr.matched)
     }
 
+    /// Set the change feed retention this replica, as leader, writes into
+    /// the entries it proposes (R-CDC-5); 0 for the default day.
+    pub fn set_cdc_retention(&mut self, ms: u64) {
+        self.cdc_retention_ms = ms;
+    }
+
     /// Configuration changes this replica has applied since it opened.
     pub fn conf_changes(&self) -> u64 {
         self.conf_changes
@@ -1288,7 +1301,7 @@ impl Replica {
                     self.fail(Waiting::Write(tokens), not_leader());
                     return;
                 }
-                let (data, tokens, batch) = join_batch(ops, self.hlc.now());
+                let (data, tokens, batch) = join_batch(ops, self.hlc.now(), self.cdc_retention_ms);
                 self.propose_data(data, Waiting::Write(tokens), Some(batch));
                 return;
             }
@@ -1334,6 +1347,7 @@ impl Replica {
             origin: None,
             ts: self.hlc.now(),
             ranges,
+            cdc_retention_ms: self.cdc_retention_ms,
         }
         .encode_to_vec();
         self.propose_data(data, waiting, None);
@@ -1356,6 +1370,7 @@ impl Replica {
             origin: None,
             ts: self.hlc.now(),
             ranges: 0,
+            cdc_retention_ms: self.cdc_retention_ms,
         }
         .encode_to_vec();
         self.node.propose(vec![], data).is_ok()
@@ -1661,11 +1676,13 @@ impl Replica {
                     assert!(
                         decoded.as_ref().is_some_and(|d| d.ops == b.ops
                             && d.origins == b.origins
-                            && d.ts == b.ts),
+                            && d.ts == b.ts
+                            && d.retention == b.retention),
                         "the entry at {index} does not decode to the ops proposed"
                     );
                 }
                 self.db.stamp_next(b.ts);
+                self.db.set_cdc_retention(b.retention);
                 let results = self
                     .db
                     .apply_batch_from_at(&b.ops, &b.origins, Some(index))
@@ -1834,12 +1851,13 @@ impl Replica {
             .map_err(|e| bad(format!("undecodable command at {index}: {e}")))?;
         let at = Some(index);
         self.db.stamp_next(cmd.ts);
+        self.db.set_cdc_retention(cmd.cdc_retention_ms);
         // A storage error while applying a committed entry cannot be
         // skipped: it is fatal for this replica.
         let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
         Ok(match cmd.cmd {
             Some(ipb::command::Cmd::Write(b)) => {
-                let b = batch_from_pb(index, b, cmd.ts)?;
+                let b = batch_from_pb(index, b, cmd.ts, cmd.cdc_retention_ms)?;
                 let results = self
                     .db
                     .apply_batch_from_at(&b.ops, &b.origins, at)
@@ -2065,12 +2083,17 @@ enum Applied {
 /// encodings, written as prost would write it (field 1, length-delimited,
 /// at both levels), then the leader's stamp (field 11), as prost would
 /// write it last.
-fn join_batch(ops: Vec<(Token, Prepared)>, ts: u64) -> (Vec<u8>, Vec<Token>, Batch) {
+fn join_batch(
+    ops: Vec<(Token, Prepared)>,
+    ts: u64,
+    retention: u64,
+) -> (Vec<u8>, Vec<Token>, Batch) {
     use prost::encoding::{encode_varint, encoded_len_varint};
     const FIELD_1_LEN: u8 = (1 << 3) | 2;
     let field = |n: usize| 1 + encoded_len_varint(n as u64) + n;
     let len: usize = ops.iter().map(|(_, p)| field(p.encoded.len())).sum();
-    let mut data = Vec::with_capacity(field(len) + 1 + encoded_len_varint(ts));
+    let mut data =
+        Vec::with_capacity(field(len) + 2 + encoded_len_varint(ts) + encoded_len_varint(retention));
     data.push(FIELD_1_LEN); // Command.write
     encode_varint(len as u64, &mut data);
     let mut tokens = Vec::with_capacity(ops.len());
@@ -2078,6 +2101,7 @@ fn join_batch(ops: Vec<(Token, Prepared)>, ts: u64) -> (Vec<u8>, Vec<Token>, Bat
         ops: Vec::with_capacity(ops.len()),
         origins: Vec::with_capacity(ops.len()),
         ts,
+        retention,
     };
     for (t, p) in ops {
         data.push(FIELD_1_LEN); // WriteBatch.ops
@@ -2089,15 +2113,20 @@ fn join_batch(ops: Vec<(Token, Prepared)>, ts: u64) -> (Vec<u8>, Vec<Token>, Bat
     }
     data.push(11 << 3); // Command.ts, a varint
     encode_varint(ts, &mut data);
+    if retention != 0 {
+        data.push(13 << 3); // Command.cdc_retention_ms, a varint
+        encode_varint(retention, &mut data);
+    }
     (data, tokens, batch)
 }
 
-fn batch_from_pb(index: u64, b: ipb::WriteBatch, ts: u64) -> io::Result<Batch> {
+fn batch_from_pb(index: u64, b: ipb::WriteBatch, ts: u64, retention: u64) -> io::Result<Batch> {
     let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
     let mut batch = Batch {
         ops: Vec::with_capacity(b.ops.len()),
         origins: Vec::with_capacity(b.ops.len()),
         ts,
+        retention,
     };
     for op in b.ops {
         let origin = wire::origin_from_pb(op.origin.clone())
@@ -2120,7 +2149,9 @@ fn decode_batch(index: u64, data: &[u8]) -> io::Result<Option<Batch>> {
         )
     })?;
     match cmd.cmd {
-        Some(ipb::command::Cmd::Write(b)) => Ok(Some(batch_from_pb(index, b, cmd.ts)?)),
+        Some(ipb::command::Cmd::Write(b)) => {
+            Ok(Some(batch_from_pb(index, b, cmd.ts, cmd.cdc_retention_ms)?))
+        }
         _ => Ok(None),
     }
 }
@@ -2178,6 +2209,7 @@ mod tests {
             origin: None,
             ts: 0,
             ranges: 0,
+            cdc_retention_ms: 0,
         }
         .encode_to_vec();
         r.node.propose(vec![], data).unwrap();

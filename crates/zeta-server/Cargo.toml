@@ -21,6 +21,7 @@ tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 ureq.workspace = true
 serde_json.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 zeta-client.workspace = true
