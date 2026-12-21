@@ -203,6 +203,61 @@ commit and an EVOLUTION entry.
   measured at startup.
 - *Measure:* W5 at rising load; p99.9 against throughput.
 
+**A10. Batch an index scan's record fetches.**
+- *What:* an index scan now fetches each record with its own point lookup,
+  inside the scan, in index order (`scan_in` in `db.rs`). Collect a page of
+  primary keys, sort them, and fetch them in one merged pass over the runs,
+  so each block and filter is touched once per page rather than once per
+  record.
+- *From:* RocksDB's `MultiGet` (batched filter probes and prefetch);
+  Postgres's bitmap heap scan does the same for index scans
+  (`research/read-path-techniques.md` §4).
+- *Expect:* fewer probes and block reads per W4 scan, which is where
+  Postgres leads Zeta. **[analysis]**
+- *Changes:* engine and `db.rs`; no format change.
+- *Measure:* W4, CPU per scan, blocks read per scan.
+
+**A11. A row cache for hot keys beside the block cache, sized adaptively.**
+- *What:* keep hot records themselves in part of the memory budget, and
+  shift the split between records and blocks by which one serves more hits
+  per byte.
+- *From:* AC-Key (ATC 2020); at Meta, 1% of keys took half of ZippyDB's
+  lookups **[unverified]** (`research/read-path-techniques.md` §7).
+- *Expect:* more reads served from memory under skew, for the same memory.
+  **[analysis]**
+- *Changes:* engine only.
+- *Measure:* the harness's get with skewed keys and data larger than the
+  cache.
+
+**A12. Compaction that copies unchanged blocks instead of rewriting them.**
+- *What:* when a block of an input run overlaps no key of the other inputs,
+  copy it to the output as it is, without decoding and encoding its entries
+  (the block-level form of RocksDB's trivial move).
+- *From:* X-Engine's data reuse in compaction; it reported compaction at
+  about 60% of its CPU on SSDs **[unverified]**
+  (`research/storage-without-file-systems.md` §4).
+- *Expect:* less CPU per compaction, most with sequential or skewed keys.
+  **[analysis]**
+- *Changes:* engine only, if an output run may hold blocks with different
+  restart layouts (it can).
+- *Measure:* compaction CPU and time in the harness, with sequential,
+  skewed and uniform keys.
+
+**A13. Compaction that adapts to the workload.**
+- *What:* score each possible compaction by its long-term read benefit
+  against its short-term cost, and drop fixed level sizes and run counts,
+  stalling only on a bound on the total number of runs.
+- *From:* ArceKV (arXiv 2508.03565, read in full): on RocksDB on one
+  NVMe drive, about 2-3× the throughput of fixed leveling or tiering under
+  workloads that change, and about 3× Pebble's, for space amplification
+  only 0.05 above leveling (`research/storage-papers-2025-2026.md`).
+- *Expect:* the best of leveling and tiering as the mix changes, which also
+  answers C4 without tying the layout to the replica's role. **[analysis]**
+- *Changes:* engine only. It replaces fixed thresholds rather than adding
+  a knob.
+- *Measure:* the harness with a workload that shifts from writes to reads
+  and back.
+
 ### Tier B: the Raft log
 
 **B1. Pre-zeroed, recycled log segments written with direct, synchronous
@@ -266,6 +321,32 @@ writes.**
   at once. **[analysis]**
 - *Measure:* only on a drive with power-loss protection. Defer until one is
   available.
+
+**B4. The log on its own device.**
+- *What:* put the log, and perhaps the engine's top levels, on a separate
+  volume, so its writes never queue behind compaction.
+- *From:* SpanDB (FAST 2021) put the log and top levels on a fast NVMe drive
+  and the rest on slower SSDs: up to 8.8× RocksDB's throughput by its
+  abstract **[unverified]** (`research/storage-without-file-systems.md` §5).
+  T-005 already plans a second volume for the log.
+- *Expect:* a log tail that does not depend on compaction. **[analysis]**
+- *Changes:* deployment, as B2.
+- *Measure:* the log prototype with the competing writer on another device.
+
+**B5. Atomic writes for the log's last page.**
+- *What:* NVMe drives guarantee that a write up to their AWUPF size survives
+  a power cut whole or not at all. Rewriting the log's last partial page
+  (the `direct-tail` mode) is then safe without padding each batch to a new
+  page, which saves the padding of each batch at low rates.
+- *From:* "AWUPF Rediscovered" (FAST 2025, abstract read): sizes of several
+  to tens of KB, and up to 3.6× random-write throughput from dropping a
+  journal. Linux developers have questioned whether drives honour it
+  **[unverified]** (`research/storage-papers-2025-2026.md`).
+- *Expect:* fewer bytes for the log at low rates. **[analysis]**
+- *Changes:* only valid on drives whose atomic size is reported and tested,
+  so it needs a check at startup and a fallback.
+- *Measure:* the prototype's bytes per record, `direct-tail` against
+  `direct-pad`; a power-cut test on real drives before relying on it.
 
 ### Tier C: structural bets, settled by a contest
 
@@ -372,6 +453,81 @@ contest in section 3 shows it can beat an LSM that has the tier A fixes.
 - *Changes:* the run format.
 - *Measure:* CPU per 100-record scan with history present.
 
+**C8. One index over all runs.**
+- *What:* a compact index over the keys of every run, so a point read or a
+  seek goes to the one run that holds the key: at most one I/O, without
+  probing filters run by run. That frees compaction to be lazier (tiered),
+  since more runs no longer slow reads.
+- *From:* Disco (SIGMOD 2025, abstract read): up to 220% better point and
+  range queries than RocksDB, with efficient writes; its memory per key was
+  not reached. It extends REMIX. A minimal perfect hash per run is the
+  point-read-only form, at about 2.4-3 bits per key
+  (`research/read-path-techniques.md` §1).
+- *Expect:* the same aim as C5, and it serves scans too. **[analysis]**
+- *Changes:* the engine and its format.
+- *Measure:* get, seek and scan at 1 M and 10 M keys; memory per key; the
+  cost of keeping the index current through compactions.
+
+**C9. Compact once per cluster.**
+- *What:* each range's three replicas now flush and compact the same data
+  independently. Instead:
+  - the leader compacts and ships the output runs to its followers (or they
+    fetch them lazily, by content hash);
+  - or every replica compacts deterministically, cutting runs at the same
+    keys, and replicas compare run checksums, which also detects silent
+    corruption across replicas.
+- *From:* RubbleDB and Tebis ship SSTables and indexes to replicas; the
+  RocksDB team's offloaded compaction (`research/replication-aware-storage.md`
+  §1). Deterministic runs are this proposal's own idea. **[analysis]**
+- *Expect:* compaction CPU and reads cut from three replicas' worth to one;
+  followers still write the shipped runs. The checksum form adds
+  cross-replica scrubbing at no I/O cost. **[analysis]**
+- *Changes:* the wire protocol and replication, which are human-gated, and
+  the shared engine (R-STOR-5), whose runs would have to align with ranges.
+- *Measure:* CPU and device reads per node in a 3-node run of W2 and W3.
+
+**C10. A structure chosen per range.**
+- *What:* ranges are small and move independently, so each could pick its
+  own layout from its observed workload:
+  - a small, hot range: in memory, checkpointed;
+  - a write-heavy range: an LSM;
+  - a read-mostly range: one fully compacted run with a perfect-hash or
+    learned index, so a point read is one I/O.
+
+  Changing a range's layout rewrites only that range.
+- *From:* this proposal **[analysis]**. ArceKV (A13) adapts policy within
+  one LSM; this adapts the structure per range.
+- *Expect:* each range near the best structure for its workload.
+  **[analysis]**
+- *Changes:* the engine, which would need runs aligned with ranges (as C9
+  and C6). It is the largest bet after C1.
+- *Measure:* only after A13 and C8: a mixed cluster workload with hot,
+  write-heavy and read-mostly ranges.
+
+**C11. Node layouts from current B-tree research, for runs or for C1.**
+- *What:* prefix truncation, hints for searching within a node, key
+  fingerprints and dense nodes, for variable-length keys.
+- *From:* "B-Trees Are Back" (Müller, Benson, Leis; SIGMOD 2025). Its full
+  text could not be read here, so the techniques and their effects are
+  **[unverified]**; read it before building either C1 or a new block
+  format.
+- *Expect:* fewer comparisons and cache misses per lookup within a block or
+  node. **[analysis]**
+- *Changes:* the run format, or C1's design.
+- *Measure:* CPU per get and per seek in the harness.
+
+**C12. Secondary index maintenance.**
+- *What:* keep Zeta's index entries non-covering (index key plus primary
+  key, no value), as now, and validate on read rather than check on write.
+  Weigh a covering form only for small values read through an index.
+- *From:* "Are Joins over LSM-trees Ready?" (PVLDB 18, read in full): eager
+  index maintenance won when lookups are frequent, but its build cost on
+  skewed keys was 30× the others; non-covering with validation won for
+  entries over 512 B (`research/storage-papers-2025-2026.md`).
+- *Expect:* confirmation of today's shape rather than a change, plus a
+  measure of backfill cost on skewed keys. **[analysis]**
+- *Measure:* W2 and W4, and building an index over skewed data.
+
 ### Tier D: needs hardware we do not have
 
 **D1. Lifetime hints for flexible data placement (FDP), and files aligned
@@ -416,14 +572,16 @@ proposal's log rerun were discarded for that reason.
 ## 4. Decisions for the owner
 
 1. **Which tier A items to build first.** Recommended: A1 (stalls), A2
-   (scans), A3 (blob point reads) and A4 (compression). They aim at the
+   and A10 (scans), A3 (blob point reads) and A4 (compression). They aim at the
    measured gaps, need no decided item reversed, and make the contest fair.
 2. **Whether to adopt B1 for the log now.** It saves bytes on any drive and
    needs no knob. Its latency gain stays unproven until it runs on a drive
    with power-loss protection.
-3. **Whether a raw block volume for the log (B2) is acceptable** in
-   deployments.
-4. **The bar a structural bet must clear** before its prototype is built.
+3. **Whether a raw block volume or a separate device for the log (B2, B4)
+   is acceptable** in deployments.
+4. **Whether compacting once per cluster (C9) is worth a design note.** It
+   touches replication and the wire protocol, which are human-gated.
+5. **The bar a structural bet must clear** before its prototype is built.
    Proposed: it beats the improved LSM by 1.5× or more on a metric in
    section 1's table, in a regime that matters, without being worse than
    2× on any other metric.
@@ -444,6 +602,15 @@ proposal's log rerun were discarded for that reason.
   to guard against.
 - **HOT updates.** Zeta already skips index entries that did not change
   (`update_index_entries` in `db.rs`).
+- **Acknowledging a write once a quorum holds it in memory, before fsync.**
+  Redpanda reports p99 falling from 113 ms to 8.5 ms on cloud block storage
+  **[unverified]**, but it gives up RPO 0, and studies of SSDs under power
+  faults (FAST 2013: 13 of 15 drives lost data) and of replicated systems
+  (FAST 2017) show why that matters. Drives with power-loss protection make
+  fsync cheap instead (`research/replication-aware-storage.md` §2).
+- **Offloading compaction or garbage collection to FPGAs, SmartSSDs or
+  DPUs** (X-Engine, AegonKV, Scalio): gains are real but need hardware a
+  Kubernetes deployment cannot assume.
 - **RocksDB's hash index inside data blocks, and HyperClockCache as
   written.** Try a sharded clock first (A5).
 
@@ -452,8 +619,12 @@ proposal's log rerun were discarded for that reason.
 The research notes behind this proposal, all dated 2026-12-21 or extended
 then:
 - new: `research/postgres.md`, `research/myrocks.md`,
-  `research/on-disk-structures-2026.md` and
-  `research/ssd-and-replicated-storage-2026.md`;
+  `research/on-disk-structures-2026.md`,
+  `research/ssd-and-replicated-storage-2026.md`,
+  `research/storage-without-file-systems.md`,
+  `research/replication-aware-storage.md`,
+  `research/read-path-techniques.md` and
+  `research/storage-papers-2025-2026.md`;
 - with "Source reading" sections added: `research/rocksdb.md`,
   `research/pebble.md`, `research/scylladb-cassandra-storage.md`,
   `research/tigerbeetle-lsm.md`, `research/foundationdb.md`,

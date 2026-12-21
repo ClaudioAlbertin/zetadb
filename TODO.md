@@ -274,6 +274,11 @@ How to use it:
   proposal) on an NVMe drive with power-loss protection. This host's VM
   flushes in about 1 ms whatever the method, so it can compare only the
   bytes written.
+- T-073 · 2026-12-21 · Simulate disk faults the way real drives fail:
+  writes lost or torn at a power cut, a single corrupted block, and a
+  misdirected write. Check that a replica repairs from its peers rather
+  than serving bad data or blocking (Protocol-Aware Recovery, FAST 2018;
+  `research/replication-aware-storage.md` §2).
 - T-054 · 2026-12-18 · Smaller hand-off gaps seen on Kubernetes (E-0112).
   A stopping leader answers "not leader" naming itself, so the client
   falls back to its seeds; with only the client Service as a seed, a

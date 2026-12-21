@@ -22,6 +22,10 @@ Design proposals built on these notes live in
 | [myrocks.md](myrocks.md) | MyRocks: a relational schema and its secondary indexes on an LSM | 2026-12-21 |
 | [postgres.md](postgres.md) | PostgreSQL storage, its write cost against LSM-trees, out-of-place B-trees on SSDs, techniques from its source | 2026-12-21 |
 | [on-disk-structures-2026.md](on-disk-structures-2026.md) | Newer on-disk structures: KV-Tandem, Tidehunter, Jungle, UniKV, WipDB, TSB-tree, ZKV | 2026-12-21 |
+| [storage-without-file-systems.md](storage-without-file-systems.md) | BlueStore, SeaStore, Aurora, Socrates, X-Engine, SpanDB, DAOS: what leaving the file system bought | 2026-12-21 |
+| [replication-aware-storage.md](replication-aware-storage.md) | Compaction offload and file shipping, durability through replication, log and state deduplication | 2026-12-21 |
+| [read-path-techniques.md](read-path-techniques.md) | Perfect hashing on immutable runs, searchable compression, batched lookups, hot-key caches | 2026-12-21 |
+| [storage-papers-2025-2026.md](storage-papers-2025-2026.md) | A sweep of 2025-2026 storage-engine papers (FAST, SIGMOD, VLDB, OSDI and others) | 2026-12-21 |
 | [ssd-and-replicated-storage-2026.md](ssd-and-replicated-storage-2026.md) | SSD interfaces (fsync latency, FDP, atomic writes, io_uring), recent LSM work, replicated log and state machine | 2026-12-21 |
 | [pebble.md](pebble.md) | Pebble (CockroachDB): L0 sublevels, flush splitting, compaction pacing; columnar blocks, virtual files, value separation | 2026-12-21 |
 | [speedb.md](speedb.md) | Speedb, the RocksDB fork, and what its changes measured | 2026-12-17 |
