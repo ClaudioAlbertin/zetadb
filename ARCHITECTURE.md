@@ -824,9 +824,11 @@ fsynced before it is installed.
   to them (E-0102). A run entry of kind 3 holds a 24-byte pointer: blob
   file number, offset, length, CRC32C of the value. Compaction copies
   pointers; readers resolve them through the block cache, which holds
-  blob files in 32 KiB regions beside blocks, so neighbouring values come
-  in with one read; a scanning cursor keeps its last region and serves
-  the next value from it without a lookup. Each value is checked against
+  blob files in 32 KiB regions beside blocks, so a scan brings in
+  neighbouring values with one read; a scanning cursor keeps its last
+  region and serves the next value from it without a lookup. A point read
+  uses a region only if it is cached, and otherwise reads and caches the
+  value alone (E-0153). Each value is checked against
   its pointer's checksum as it is served. A scan reads a value only for
   the entry the merge returns, never for shadowed versions.
 - Each run records the blob files it points into and how many bytes of

@@ -296,7 +296,18 @@ impl Run {
     /// across two regions is read and cached on its own. Every value is
     /// checked against its pointer's checksum as it is served, as a region
     /// has none of its own.
-    pub fn blob_value(&self, ptr: &[u8], near: Option<&BlobValue>) -> Result<BlobValue> {
+    ///
+    /// A point read (`scan` false) uses a region only if one is cached;
+    /// otherwise it reads and caches the value alone. Reading the whole
+    /// region would cost a point read of a 1 KiB value 32 times the bytes,
+    /// and fill the cache with neighbours nobody asked for: point reads of
+    /// such values ran at less than half of RocksDB's (E-0153).
+    pub fn blob_value(
+        &self,
+        ptr: &[u8],
+        near: Option<&BlobValue>,
+        scan: bool,
+    ) -> Result<BlobValue> {
         let (num, len) = blob_target(ptr);
         let off = u64::from_le_bytes(ptr[8..16].try_into().expect("8 bytes"));
         let crc = u32::from_le_bytes(ptr[20..24].try_into().expect("4 bytes"));
@@ -310,6 +321,7 @@ impl Run {
             _ if off + len > start + BLOB_REGION => None,
             _ => match self.cache.get(num, REGION_KEY | start) {
                 Some(r) => Some(r),
+                None if !scan => None,
                 None => {
                     let size = file.len().map_err(se)?;
                     let mut r = vec![0u8; size.saturating_sub(start).min(BLOB_REGION) as usize];
@@ -570,7 +582,7 @@ impl Run {
         Ok(Some(match block.raw(i) {
             Raw::Put(v) => f(t, Some(v)),
             Raw::Delete => f(t, None),
-            Raw::Blob(p) => f(t, Some(self.blob_value(p, None)?.data())),
+            Raw::Blob(p) => f(t, Some(self.blob_value(p, None, false)?.data())),
         }))
     }
 }
@@ -949,7 +961,7 @@ impl<'a> RunCursor<'a> {
             && let Some((block, i)) = &self.cur
             && let Raw::Blob(p) = block.raw(*i)
         {
-            self.blob = Some(self.run.blob_value(p, self.near.as_ref())?);
+            self.blob = Some(self.run.blob_value(p, self.near.as_ref(), true)?);
         }
         Ok(())
     }

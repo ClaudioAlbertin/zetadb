@@ -78,6 +78,59 @@ newest W3, W4 and W5 cells are in the table above. The Zeta-only run
 after the change feed index is in "Zeta with the change feed index"
 below.
 
+## Storage engine against RocksDB and Bf-Tree (2026-12-21)
+
+In process, natively on macOS (M1 Pro), on a RAM disk so that iterating
+costs the SSD nothing: `scripts/bench-engines.sh`, the harness in
+`bench/engines`. Same setup as the 2026-12-17 comparison (no synced WAL,
+no compression, 64 MiB memtable, 256 MiB cache), writes in batches of 100
+random keys. Medians of 3 interleaved runs, except where *n* is smaller;
+ops/s, with p99.9 latency in µs in brackets. Raw rows:
+`bench-results/engines-20261221.jsonl`, labelled by build.
+
+RocksDB runs three ways: leveled, leveled with values of 512 B and more in
+blob files (as Zeta keeps them), and universal (tiered). Bf-Tree 0.5 is a
+B-tree whose leaves are cached as variable-size mini-pages (VLDB 2024);
+its direct-I/O backend exists only on Linux, so it uses buffered files.
+
+1 M keys, 1 KiB values (the `a3` column is Zeta after the fix below):
+
+| | Zeta (a3) | Zeta (base) | RocksDB | RocksDB blob | RocksDB universal | Bf-Tree |
+|---|---|---|---|---|---|---|
+| load | **1,055 k** (69) | 1,035 k (117) | 740 k (144) | 707 k (201) | 680 k (180) | 86 k (2,073) |
+| overwrite | **1,026 k** (57) | 1,018 k (77) | 743 k (142) | 788 k (124) | 647 k (191) | 77 k (1,760) |
+| get, 1 thread | **362 k** (13) | 131 k (94) | 274 k (12) | 311 k (10) | 248 k (45) | 246 k (47) |
+| get, 4 threads | 857 k (30) | 386 k (58) | 833 k (20) | **902 k** (17) | 818 k (19) | 584 k (87) |
+| get of absent keys | **4,761 k** (3) | 4,579 k (4) | 1,644 k (8) | 1,975 k (3) | 1,275 k (37) | 455 k (41) |
+| scan of 100 | 9 k (374) | 9 k (189) | **13 k** (408) | 9 k (174) | 10 k (306) | 11 k (248) |
+| write amplification, all | **1.3×** | 1.3× | 3.7× | 1.5× | 3.2× | 15.1× |
+| worst write, ms | 1.6 | 2.9 | 0.3 | 0.9 | **0.2** | 11.0 |
+| on disk, MiB | **1,040** | 1,040 | 1,133 | 1,623 | 1,510 | 2,261 |
+
+4 M keys, 128 B values (inline in every engine; Zeta n=2):
+
+| | Zeta (a3) | RocksDB | RocksDB universal | Bf-Tree |
+|---|---|---|---|---|
+| load | **1,639 k** (74) | 890 k (159) | 931 k (157) | 447 k (432) |
+| overwrite | **1,439 k** (98) | 869 k (175) | 834 k (162) | 389 k (476) |
+| get, 1 thread | 301 k (13) | 290 k (10) | 282 k (16) | **436 k** (33) |
+| get, 4 threads | 841 k (24) | 848 k (16) | **883 k** (14) | 831 k (77) |
+| get of absent keys | **2,927 k** (6) | 1,213 k (8) | 1,131 k (7) | 469 k (6) |
+| scan of 100 | **44 k** (45) | 28 k (62) | 21 k (71) | 24 k (194) |
+| write amplification, all | 4.4× | 3.1× | **3.0×** | 11.9× |
+| worst write, ms | 8.2 | 0.4 | **0.3** | 5.1 |
+| on disk, MiB | **801** | 821 | 1,154 | 1,377 |
+
+Since 2026-12-17 Zeta's engine has gained parallel flushes and blob
+files, and it now writes faster than RocksDB in every shape. Where it
+still loses: the worst write (a stall of milliseconds against RocksDB's
+fraction of one), write amplification with small values, and scans of
+large values. **Fixed here:** a point read of a blob value read the value's
+whole 32 KiB region; it now reads only the value unless the region is
+cached, which nearly tripled point reads of 1 KiB values (E-0153). The
+B-tree is far behind on writes: Bf-Tree writes 12-15 times the data it is
+given, as every dirty 4 KiB leaf is written back whole.
+
 ## Raft log write path (2026-12-21)
 
 A prototype of the log's write path (`bench/logwrite`, run by

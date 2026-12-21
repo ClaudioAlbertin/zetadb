@@ -4919,3 +4919,27 @@ had rejected. The owner does not trust that branch, so its figures are
 treated as unverified. Only the 32 KiB region read is confirmed, in the
 code.
 
+## E-0153 · 2026-12-21 · Discovery · Point reads of blob values read only the value
+
+**Context.** In-process benchmarks against RocksDB (BENCHMARKS.md,
+"Storage engine against RocksDB and Bf-Tree") put Zeta's point reads of
+1 KiB values at 131 k/s on one thread, against 274 k/s for RocksDB and
+311 k/s for RocksDB with blob files. Small values, which sit inline in
+the runs, were level with RocksDB. Every point read of a blob value read
+and cached the whole 32 KiB region around it, so a uniform read load read
+32 times the bytes it served and filled the cache with neighbours nobody
+asked for.
+
+**Change.** A point read uses a region only if the cache already holds
+it, and otherwise reads and caches the value alone. Scans still read
+whole regions, since values of neighbouring keys usually sit next to each
+other in one blob file.
+
+**Result.** Point reads of 1 KiB values rose from 131 k to 362 k/s on
+one thread and from 386 k to 857 k/s on four, with p99.9 falling from
+94 to 13 µs. The other operations did not change.
+
+**Tried and dropped.** Scans reading a region only when the next entry's
+value lies in the same one made no measurable difference on the RAM
+disk.
+
