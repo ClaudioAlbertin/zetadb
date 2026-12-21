@@ -115,7 +115,8 @@ Not done, carried forward:
   below.
 - **Close the storage engine's gap to RocksDB** (E-0052): mostly done.
   In process on a RAM disk, Zeta now loads, overwrites and scans faster
-  than RocksDB and reads points as fast or faster (E-0153-E-0160,
+  than RocksDB, and reads points faster with 128 B values and level
+  with 1 KiB ones (6% behind from 4 threads; E-0153-E-0160,
   BENCHMARKS.md). Left: its worst single write (5-6 ms against 0.3 ms)
   and write amplification with small values (4.4× against 3.1×; T-074).
 - ~~**Snapshots** are one message, ≤ 256 MiB~~: fetched in chunks of about
