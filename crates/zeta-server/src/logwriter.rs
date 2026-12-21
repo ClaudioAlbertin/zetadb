@@ -2,7 +2,7 @@
 //! while the replica thread goes on. Whatever queues up during one fsync
 //! shares the next one.
 //!
-//! With `Durability::Replicated` (E-0185) a second thread does the
+//! With `Ack::Memory` (E-0185) a second thread does the
 //! fsyncs: the writer reports each batch as written as soon as it is in
 //! the page cache, and the syncer makes everything written so far durable,
 //! one fsync after another. The writer stays at most [`MAX_UNSYNCED`] jobs

@@ -756,16 +756,18 @@ Requirements, whatever the design:
     report how far the disk lags, and never be the default. Open: a
     majority in memory or the leader alone, the bound on the lag, and how
     the mode is chosen without adding configuration (R-K8S-4) (E-0070).
-    Proposed (E-0183, proposals/durability-modes.md), each opt-in:
-    `replicated`, acknowledged once in the page cache of a majority and
-    fsynced within a bound, losing writes only if a majority of machines
-    fail within it; `async`, acknowledged by the leader under its lease,
-    losing the writes no follower had if the leader fails, with reads
-    still seeing only majority-committed state. Raft's term and vote are
-    fsynced in every mode. An entirely ephemeral cluster for caches,
-    writing nothing to disk, not even the Raft log, is deferred.
-    `replicated` exists as a provisional node-wide setting
-    (`--durability replicated`, E-0185) until a keyspace can choose it.
+    Proposed (E-0183, proposals/durability-modes.md): one setting, `ack`,
+    says what a write waits for (E-0187). `disk`, the default, is the
+    rule above. The others are opt-in: `memory`, acknowledged once in
+    the page cache of a majority and fsynced within a bound, losing
+    writes only if a majority of machines fail within it; `leader`,
+    acknowledged by the leader under its lease, losing the writes no
+    follower had if the leader fails, with reads still seeing only
+    majority-committed state. Raft's term and vote are fsynced in every
+    mode. An entirely ephemeral cluster for caches, writing nothing to
+    disk, not even the Raft log, is deferred. `memory` exists as a
+    provisional node-wide setting (`--ack memory`, E-0185) until a
+    keyspace can choose it.
     A rebooted node neither votes nor campaigns until its leader's
     appends have confirmed its log through that leader's commit index,
     or until ten election timeouts pass with no leader. A node's log is
@@ -1363,4 +1365,4 @@ tier.
 | Q-23 | Online upgrades and compatibility of the on-disk and wire formats across versions | §5, §3.4 | Open |
 | Q-24 | Across regions: how standby regions replicate (per range or per node, log shipping or learners), how failover is decided, and when it ships | §6.4 | Open: R-HA-6 sets the targets |
 | Q-25 | Deferred indexes, filled in after the write is acknowledged | §2.1 | Open (idea) |
-| Q-26 | Relaxed durability (R-STOR-3): a majority in memory or the leader alone, the bound on how far the disk lags, and how the mode is chosen | §5 | Proposed: two opt-in modes, `replicated` and `async`, chosen per keyspace; a memory-only mode deferred (proposals/durability-modes.md, E-0183); details open |
+| Q-26 | Relaxed durability (R-STOR-3): a majority in memory or the leader alone, the bound on how far the disk lags, and how the mode is chosen | §5 | Proposed: one setting, `ack`, with two opt-in values, `memory` and `leader`, meant to be chosen per keyspace (for now `--ack memory`, node-wide); an ephemeral cluster deferred (proposals/durability-modes.md, E-0183, E-0187); details open |

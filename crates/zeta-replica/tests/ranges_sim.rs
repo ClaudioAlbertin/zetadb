@@ -184,7 +184,7 @@ fn config(id: u64, seed: u64, clock: &Clock) -> ReplicaConfig {
         seed,
         record_applied: false,
         hlc: node_hlc(clock, seed, id),
-        durability: zeta_replica::Durability::Durable,
+        ack: zeta_replica::Ack::Disk,
     }
 }
 

@@ -1,6 +1,8 @@
-# Durability modes: majority in memory, asynchronous (memory only deferred)
+# Durability modes: majority in memory, the leader alone (ephemeral deferred)
 
-Date: 2026-12-21. Answers Q-26 (relaxed durability, R-STOR-3) and part
+Date: 2026-12-21. The modes are the values of one setting, `ack` (what a
+write waits for): `disk`, `memory` and `leader` (E-0187; first drafted
+as `durable`, `replicated` and `async`). Answers Q-26 (relaxed durability, R-STOR-3) and part
 of Q-24 (replicas in other regions). Research:
 [durability-modes.md](../research/durability-modes.md).
 
@@ -13,20 +15,20 @@ asynchronous standbys, MongoDB with writes acknowledged by the primary
 alone, Kafka relying on replication rather than fsync, and Redpanda's
 write caching and MongoDB with `writeConcernMajorityJournalDefault`
 off acknowledge a write once a majority holds it in memory, which is
-`replicated` below (research note, sections 2-3). This proposal
+`memory` below (research note, sections 2-3). This proposal
 adds three opt-in modes, each a distinct trade:
 
 | Mode | A write is acknowledged once | Loses acknowledged writes when | Gains |
 |---|---|---|---|
-| `durable` (default) | fsynced on a majority | never (RPO 0) | |
-| `replicated` | in the page cache of a majority; fsynced within a bound | a majority of machines lose power or their kernel within the bound | the fsync leaves the commit path |
-| `async` | applied by the leader, which holds its lease | the leader fails before a majority has the write | the round trip to a majority leaves the commit path |
-| `memory` (deferred; a kind of cluster) | in the memory of a majority; nothing ever written to disk | a majority restarts; a cluster restart empties it | no disk writes at all: a replicated cache |
+| `disk` (default) | fsynced on a majority | never (RPO 0) | |
+| `memory` | in the page cache of a majority; fsynced within a bound | a majority of machines lose power or their kernel within the bound | the fsync leaves the commit path |
+| `leader` | applied by the leader, which holds its lease | the leader fails before a majority has the write | the round trip to a majority leaves the commit path |
+| `ephemeral` (deferred; a kind of cluster) | in the memory of a majority; nothing ever written to disk | a majority restarts; a cluster restart empties it | no disk writes at all: a replicated cache |
 
 The recommendation, in order of work: measure with cheap stand-ins,
-build `replicated` first (small, and it changes no semantics but the
-loss window), then `async`, which changes the most. The owner has
-deferred `memory`: it may come later, and then without writing even the
+build `memory` first (small, and it changes no semantics but the
+loss window), then `leader`, which changes the most. The owner has
+deferred `ephemeral`: it may come later, and then without writing even the
 Raft log to disk.
 
 ## Where the time goes today **[analysis]**
@@ -54,7 +56,7 @@ network round trip to the nearest follower plus one fsync.
 
 How much each mode saves depends on which of the two dominates:
 
-| Deployment | Round trip | fsync | `replicated` saves | `async` saves |
+| Deployment | Round trip | fsync | `memory` saves | `leader` saves |
 |---|---|---|---|---|
 | Zones in one region, cloud block storage | 0.3-1 ms | 0.5-2 ms **[unverified]** | about half the latency | most of it |
 | Zones in one region, NVMe with power-loss protection | 0.3-1 ms | 20-50 µs **[unverified]** | little | most of it |
@@ -67,7 +69,7 @@ are few and large, flush more bytes per fsync. Rated capacity (R-PERF-5)
 shows the gain: a lower p99 lets the rate climb further before the
 target is missed. **[analysis]**
 
-## Mode 1: `replicated` (majority in memory)
+## Mode 1: `memory` (majority in memory)
 
 **What changes.** A follower acknowledges an append once its log writer
 has written the entry to the file (the page cache), before the fsync. A
@@ -98,7 +100,7 @@ entries it acknowledged. Raft assumes that never happens, and raft-rs
 ignores a rejection at or below what it believes the follower holds, so
 the leader would never resend them. The leader must instead reset its
 view of that follower (probe from the follower's hint) when a follower
-rejects below its match index, which only `replicated` and `memory`
+rejects below its match index, which only `memory` and `ephemeral`
 allow. If the leader is still up, nothing is lost. **[analysis]**
 
 Building it (E-0185) showed three more needs. A leader with no new
@@ -119,7 +121,7 @@ metric. **[analysis]**
 A majority of machines within one fsync of each other: the writes of
 that fsync.
 
-## Mode 2: `async` (the leader alone)
+## Mode 2: `leader` (the leader alone)
 
 **What changes.** The leader answers a write once it has applied it,
 before a majority has it; replication continues in the background. This
@@ -151,7 +153,7 @@ from observing that tail as if it were real:
 **Results before commit.** Zeta's entries hold operations, and their
 results (versions, condition failures) come from applying them in log
 order. The leader knows that order, but its engine applies only
-committed entries. `async` needs the leader to apply its own entries
+committed entries. `leader` needs the leader to apply its own entries
 when it appends them and keep them invisible until they commit, then
 undo them if a new leader truncates them. That is the largest piece of
 work here. **[analysis]**
@@ -168,7 +170,7 @@ fails), much as an asynchronous Postgres standby needs promoting. It is
 the right shape for measuring the gain, and possibly a mode in its own
 right for standby regions (Q-24).
 
-## Mode 3: `memory` (a replicated cache), deferred
+## Mode 3: `ephemeral` (a replicated cache), deferred
 
 Deferred by the owner; recorded here for when it returns. It is a kind
 of cluster, not a keyspace mode: an entirely ephemeral cluster that
@@ -179,7 +181,7 @@ its ranges from the others. A majority restarting loses the data; a
 cluster restart empties it.
 
 A cache also needs to stay within memory: eviction, or record expiry
-(TTL, on the roadmap) as the only bound. Without one, `memory` is a
+(TTL, on the roadmap) as the only bound. Without one, `ephemeral` is a
 database that loses data, not a cache. **[analysis]**
 
 ## How a mode is chosen
@@ -191,7 +193,7 @@ different modes must never share a range. Recommended:
 
 - The mode is part of a keyspace's definition (`create_keyspace`), not
   a server setting, so a cluster still needs no configuration
-  (R-K8S-4) and the default stays `durable`.
+  (R-K8S-4) and the default stays `disk`.
 - A range takes the mode of its keyspaces; placement keeps keyspaces of
   different modes apart.
 - A transaction across keyspaces of different modes is as durable as its
@@ -205,27 +207,28 @@ Two stand-ins give the numbers without the modes:
 
 | Mode | Stand-in |
 |---|---|
-| `replicated` | Zeta's data and log directories on tmpfs: writes reach memory and fsyncs return at once. An upper bound, since `replicated` still fsyncs in the background |
-| `async` | one voter and two learners: the leader commits alone, learners replicate behind it |
+| `memory` | Zeta's data and log directories on tmpfs: writes reach memory and fsyncs return at once. An upper bound, since `memory` still fsyncs in the background |
+| `leader` | one voter and two learners: the leader commits alone, learners replicate behind it |
 
 Run W1-W8 on three nodes, default against each, then build the modes
 that earn it and measure them for real.
 
 As run: the tmpfs stand-in filled its 3 GiB in-memory disk partway
-through the workloads, and `replicated` turned out cheap to build, so
-it is measured for real (`zeta3repl`, E-0185) instead. One node
-(`zeta1`) remains the bound for `async`.
+through the workloads, and `memory` turned out cheap to build, so
+it is measured for real (`zeta3mem`, E-0185) instead. One node
+(`zeta1`) remains the bound for `leader`.
 
 ## Questions for the owner
 
-1. The four modes and their names.
+1. The four modes and their names. Settled: `ack` with `disk`,
+   `memory` and `leader`, and `ephemeral` deferred (E-0187).
 2. The mode as a keyspace attribute, with a server flag for the first
    cut.
-3. `replicated`'s bound: as small as the fsync allows (no timer), or a
+3. `memory`'s bound: as small as the fsync allows (no timer), or a
    stated time bound such as 10 ms.
-4. `async`: versions carrying the term (a format change) or replaced by
+4. `leader`: versions carrying the term (a format change) or replaced by
    commit timestamps; and settling the clock-drift bound.
-5. `memory`, when it returns: eviction, or TTL as its only bound.
+5. `ephemeral`, when it returns: eviction, or TTL as its only bound.
 6. Whether one voter with learners should also be a supported way to run
    a standby region (Q-24).
 

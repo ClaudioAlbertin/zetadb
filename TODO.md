@@ -17,7 +17,7 @@ How to use it:
 
 ## Now
 
-- T-088 · 2026-12-21 · `replicated` durability (E-0185), still to do:
+- T-088 · 2026-12-21 · `--ack memory` (E-0185, E-0187), still to do:
   - Test the case where power loss uncovers another term's entries under
     a follower's last index. The heartbeat rule stops it from committing
     them, but no test builds it: it needs a follower that fsynced old
@@ -25,8 +25,8 @@ How to use it:
   - Test the writer's bound blocking, an fsync failure on the sync
     thread, and dropping the writer while it waits on the bound.
   - Let a keyspace choose its mode instead of the node-wide
-    `--durability` setting (Q-26).
-  - Measure it on the SSD against `durable`, with network delay between
+    `--ack` setting (Q-26).
+  - Measure it on the SSD against `--ack disk`, with network delay between
     the nodes.
 
 - T-087 · 2026-12-21 · `scripts/bench/run.sh` cannot run prebuilt

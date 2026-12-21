@@ -12,7 +12,7 @@
 //!   exactly the result every client was told (R-VER-1).
 //! - **Durability (RPO 0).** Every acknowledged write is in the final log of
 //!   every replica, despite crashes (R-HA-1, R-STOR-3). One seed in four
-//!   runs with `Durability::Replicated` (E-0185): replicas acknowledge
+//!   runs with `Ack::Memory` (E-0185): replicas acknowledge
 //!   writes still in the page cache, and a machine that loses power
 //!   forgets them. Its promise is kept as long as no other machine loses
 //!   power while one is down or recovering, so those seeds keep to that,
@@ -123,12 +123,12 @@ impl NetMsg {
 // a new replica that joins the group (E-0113), as the server's nodes do.
 use zeta_replica::membership::{SLOT_BITS, must_hand_off, plan_member_change, slot_of};
 
-/// Seeds that run with `Durability::Replicated` (E-0185).
-fn replicated(seed: u64) -> bool {
+/// Seeds that run with `Ack::Memory` (E-0185).
+fn acks_memory(seed: u64) -> bool {
     seed % 4 == 1
 }
 
-fn config(id: u64, seed: u64, durability: Durability) -> ReplicaConfig {
+fn config(id: u64, seed: u64, ack: zeta_replica::Ack) -> ReplicaConfig {
     ReplicaConfig {
         id,
         // A wiped node joins with no configuration of its own.
@@ -149,13 +149,13 @@ fn config(id: u64, seed: u64, durability: Durability) -> ReplicaConfig {
         seed,
         record_applied: true,
         hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
-        durability,
+        ack,
     }
 }
 
 /// Log writes completed at moments the simulation picks, like the server's
 /// log-writer thread (E-0048); lost if the node crashes first. With
-/// `apart`, as with `Durability::Replicated`, a job is first written (to
+/// `apart`, as with `Ack::Memory`, a job is first written (to
 /// the page cache) and later synced, each a step of its own.
 #[derive(Default)]
 struct QueueWriter {
@@ -271,12 +271,12 @@ fn open_replica(
     log_vfs: &SimVfs,
     rebooted: bool,
 ) -> (Replica, Option<Arc<QueueWriter>>) {
-    let durability = if replicated(seed) {
-        Durability::Replicated { rebooted }
+    let ack = if acks_memory(seed) {
+        zeta_replica::Ack::Memory { rebooted }
     } else {
-        Durability::Durable
+        zeta_replica::Ack::Disk
     };
-    let cfg = config(id, cfg_seed, durability);
+    let cfg = config(id, cfg_seed, ack);
     if !log_vfs.same(vfs) {
         apart(seed, vfs, log_vfs);
     }
@@ -292,7 +292,7 @@ fn open_replica(
             None,
         )
     } else {
-        let w = Arc::new(if replicated(seed) {
+        let w = Arc::new(if acks_memory(seed) {
             QueueWriter::apart()
         } else {
             QueueWriter::default()
@@ -639,7 +639,7 @@ struct Stats {
     applied_ahead: u64,
     slow_disks: u64,
     process_crashes: u64,
-    /// `Durability::Replicated`: power losses, and followers found lacking
+    /// `Ack::Memory`: power losses, and followers found lacking
     /// entries they had acknowledged.
     power_losses: u64,
     forgotten: u64,
@@ -882,11 +882,11 @@ impl Sim {
     }
 
     fn crash(&mut self, id: u64) {
-        // With `Durability::Replicated`, a power loss is safe only while
+        // With `Ack::Memory`, a power loss is safe only while
         // every other machine holds what it acknowledged: none is down or
         // recovering, and their writes reach the disk first.
         let mut power_may_fail = true;
-        if replicated(self.seed) {
+        if acks_memory(self.seed) {
             for o in self.nodes.iter().filter(|o| o.id != id) {
                 match &o.replica {
                     Some(r) if !r.recovering() => {}
@@ -918,7 +918,7 @@ impl Sim {
         // keeps what was written but not synced, until a later power loss.
         if self.rng.chance(1, 2) && power_may_fail {
             n.power_lost = true;
-            if replicated(self.seed) {
+            if acks_memory(self.seed) {
                 self.stats.power_losses += 1;
             }
             if n.log_vfs.same(&n.vfs) {
@@ -2284,7 +2284,7 @@ fn replicated_group_is_consistent_under_faults() {
         // spec: R-STOR-3 (E-0185)
         assert!(
             total.forgotten > 0,
-            "no follower forgot entries it acknowledged: {} power losses with Durability::Replicated",
+            "no follower forgot entries it acknowledged: {} power losses with Ack::Memory",
             total.power_losses
         );
     }
@@ -2410,7 +2410,7 @@ fn isolated_leader_never_serves_stale_reads() {
     eprintln!("reads served by the isolated leader: {served}, through its gate: {gate_served}");
 }
 
-/// `Durability::Replicated` (E-0185): a write is committed by the leader
+/// `Ack::Memory` (E-0185): a write is committed by the leader
 /// and one follower, and that follower's machine loses power and forgets
 /// it.
 /// - With the leader then cut off before the follower catches up, the
@@ -2433,10 +2433,10 @@ fn power_loss_after_a_write(cut_leader: bool) {
     let (mut lost, mut ran) = (0, 0);
     let seeds = match std::env::var("ZETA_SEED") {
         Ok(_) => seeds(1),
-        Err(_) => (0..64 * scale()).filter(|&s| replicated(s)).collect(),
+        Err(_) => (0..64 * scale()).filter(|&s| acks_memory(s)).collect(),
     };
     for seed in seeds {
-        assert!(replicated(seed), "seed {seed} does not run Replicated");
+        assert!(acks_memory(seed), "seed {seed} does not run Ack::Memory");
         let mut sim = Sim::new(seed);
         sim.faults = false;
         sim.clients_on = false;
@@ -2590,7 +2590,7 @@ fn a_leader_that_applies_its_own_removal_steps_down() {
     let (mut led, mut ran) = (0, 0);
     let seeds = match std::env::var("ZETA_SEED") {
         Ok(_) => seeds(1),
-        Err(_) => (0..48 * scale()).filter(|&s| !replicated(s)).collect(),
+        Err(_) => (0..48 * scale()).filter(|&s| !acks_memory(s)).collect(),
     };
     for seed in seeds {
         let mut sim = Sim::new(seed);

@@ -123,22 +123,23 @@ pub struct ReplicaConfig {
     pub record_applied: bool,
     /// The node's clock, shared by its ranges (R-TXN-7).
     pub hlc: Arc<zeta_core::hlc::Hlc>,
-    pub durability: Durability,
+    pub ack: Ack,
 }
 
-/// When a write counts as held by a replica (R-STOR-3, E-0185,
+/// What a write waits for before it is acknowledged: when a replica
+/// counts its log entry as held (R-STOR-3, E-0185, E-0187,
 /// proposals/durability-modes.md).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Durability {
+pub enum Ack {
     /// Once its log entry is fsynced: a majority holds every acknowledged
     /// write on stable storage (R-HA-1).
     #[default]
-    Durable,
+    Disk,
     /// Once its log entry is written to the file, in the page cache, and
     /// fsynced in the background. A process crash loses nothing; a majority
     /// of machines losing power within one fsync loses the writes of that
     /// fsync. Raft's term and vote are still fsynced before they count.
-    Replicated {
+    Memory {
         /// The machine restarted since the log was last open: the log may
         /// lack entries this replica acknowledged. Until it holds them
         /// again it neither votes nor campaigns, or it could help elect a
@@ -266,7 +267,7 @@ fn snapshot_conf_index(data: &[u8]) -> Option<u64> {
 /// leader sends the snapshot message again).
 const FETCH_RETRY_TICKS: u64 = 5;
 const FETCH_MAX_RETRIES: u32 = 10;
-/// A rebooted replica with [`Durability::Replicated`] votes again after
+/// A rebooted replica with [`Ack::Memory`] votes again after
 /// this many election timeouts with no leader.
 const RECOVERY_TICKS: u64 = 10;
 
@@ -317,19 +318,19 @@ pub struct Replica {
     /// The last index the durable log holds as the log holds it now, by
     /// our own count: see [`Replica::persisted`].
     written: u64,
-    /// With [`Durability::Replicated`], readies Raft has been told are
+    /// With [`Ack::Memory`], readies Raft has been told are
     /// persisted (their entries in the page cache) whose writes are not
     /// yet durable: the job and the log's last index once it is.
     unsynced: VecDeque<(u64, u64)>,
-    durability: Durability,
+    ack: Ack,
     /// Rebooted and not yet holding every entry the leader has committed
-    /// (see [`Durability::Replicated`]); ends early after
+    /// (see [`Ack::Memory`]); ends early after
     /// `RECOVERY_TICKS` without a leader, so that a cluster whose
     /// machines all restarted can elect one.
     recovering: bool,
     /// The highest commit index a leader of the current term has sent.
     leader_commit: u64,
-    /// [`Durability::Replicated`]: the last index up to which an append
+    /// [`Ack::Memory`]: the last index up to which an append
     /// from the current term's leader made this log match the leader's.
     /// Past it, a log that lost power may hold another term's entries.
     confirmed: u64,
@@ -599,8 +600,8 @@ impl Replica {
             snapshots_installed: 0,
             written,
             unsynced: VecDeque::new(),
-            durability: cfg.durability,
-            recovering: matches!(cfg.durability, Durability::Replicated { rebooted: true }),
+            ack: cfg.ack,
+            recovering: matches!(cfg.ack, Ack::Memory { rebooted: true }),
             leader_commit: 0,
             confirmed: 0,
             leaderless_ticks: 0,
@@ -653,7 +654,7 @@ impl Replica {
         self.node.raft.id
     }
 
-    /// Rebooted with [`Durability::Replicated`] and not yet holding every
+    /// Rebooted with [`Ack::Memory`] and not yet holding every
     /// entry a leader has committed: it neither votes nor campaigns.
     pub fn recovering(&self) -> bool {
         self.recovering
@@ -744,7 +745,7 @@ impl Replica {
     }
 
     /// How often, as leader, this replica found a follower lacking entries
-    /// it had acknowledged ([`Durability::Replicated`]).
+    /// it had acknowledged ([`Ack::Memory`]).
     pub fn forgotten(&self) -> u64 {
         self.forgotten
     }
@@ -946,7 +947,7 @@ impl Replica {
             // depends on our vote. Dropping is like losing the message.
             return;
         }
-        if self.durability != Durability::Durable && !self.screen_forgetful(&mut msg) {
+        if self.ack != Ack::Disk && !self.screen_forgetful(&mut msg) {
             return;
         }
         if t == MessageType::MsgSnapshot {
@@ -965,7 +966,7 @@ impl Replica {
         self.fix_election_timeout();
     }
 
-    /// [`Durability::Replicated`]: a replica whose machine restarted may
+    /// [`Ack::Memory`]: a replica whose machine restarted may
     /// have lost entries it acknowledged, which Raft assumes never happens.
     /// Returns false to drop `msg`.
     /// - A leader that learns a follower lacks entries it acknowledged
@@ -1976,16 +1977,16 @@ impl Replica {
     /// Note which readies' writes are now durable: tell Raft, and release
     /// the messages that waited for them.
     ///
-    /// With [`Durability::Replicated`], a ready counts as persisted once
+    /// With [`Ack::Memory`], a ready counts as persisted once
     /// its writes are in the page cache, unless it changed the term or vote
     /// or installed a snapshot; [`Replica::persisted`], which bounds what
     /// the state machine may make durable, still waits for the fsync.
     fn poll_persisted(&mut self) -> io::Result<()> {
         let writer = self.node.store().writer();
         let done = writer.completed()?;
-        let written = match self.durability {
-            Durability::Durable => done,
-            Durability::Replicated { .. } => writer.written()?.max(done),
+        let written = match self.ack {
+            Ack::Disk => done,
+            Ack::Memory { .. } => writer.written()?.max(done),
         };
         while self.unsynced.front().is_some_and(|&(job, _)| job <= done) {
             let (_, last) = self.unsynced.pop_front().expect("checked above");
@@ -2316,7 +2317,7 @@ struct Unpersisted {
     /// conflicting suffix replaces part of it meanwhile).
     last: u64,
     /// The ready changed the term or vote, or installed a snapshot: it
-    /// counts only once durable, whatever the [`Durability`].
+    /// counts only once durable, whatever the [`Ack`].
     sync: bool,
     messages: Vec<Message>,
 }
@@ -2423,7 +2424,7 @@ mod tests {
             seed: 1,
             record_applied: false,
             hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
-            durability: Durability::Durable,
+            ack: Ack::Disk,
         };
         let mut r = Replica::open(cfg, Arc::new(SimVfs::new())).unwrap();
         let settle = |r: &mut Replica| {
@@ -2482,7 +2483,7 @@ mod tests {
             seed: 1,
             record_applied: false,
             hlc: hlc.clone(),
-            durability: Durability::Durable,
+            ack: Ack::Disk,
         };
         let first = Arc::new(zeta_core::hlc::Hlc::logical());
         let mut r = Replica::open(cfg(&first), vfs.clone()).unwrap();
@@ -2534,7 +2535,7 @@ mod tests {
             seed: 1,
             record_applied: false,
             hlc: Arc::new(Hlc::new(Arc::new(move || w.load(Ordering::Relaxed)))),
-            durability: Durability::Durable,
+            ack: Ack::Disk,
         };
         let mut r = Replica::open(cfg, Arc::new(SimVfs::new())).unwrap();
         let step = |r: &mut Replica| {

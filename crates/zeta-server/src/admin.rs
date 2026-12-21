@@ -265,7 +265,7 @@ fn metrics(ctx: &Ctx) -> String {
          # TYPE zeta_paced_writes_total counter\nzeta_paced_writes_total {}\n\
          # HELP zeta_paced_seconds_total Time writes spent delayed by write pacing.\n\
          # TYPE zeta_paced_seconds_total counter\nzeta_paced_seconds_total {}\n\
-         # HELP zeta_log_unsynced_jobs Log writes acknowledged but not yet fsynced: what a power loss can take from this node (R-STOR-3; 0 unless --durability replicated).\n\
+         # HELP zeta_log_unsynced_jobs Log writes acknowledged but not yet fsynced: what a power loss can take from this node (R-STOR-3; 0 unless --ack memory).\n\
          # TYPE zeta_log_unsynced_jobs gauge\nzeta_log_unsynced_jobs {}",
         crate::metrics::format_seconds(g.storage_busy_ns.load(Ordering::Relaxed) / 1000),
         g.paced.load(Ordering::Relaxed),

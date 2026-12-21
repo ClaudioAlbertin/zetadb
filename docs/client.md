@@ -10,7 +10,10 @@ and Zeta spreads them over a cluster of nodes, keeps copies of each
 record on several of them (three by default) and carries on when a node
 fails. From the
 application's side, it behaves like one database that never loses an
-acknowledged write and, by default, never returns stale data.
+acknowledged write and, by default, never returns stale data. (A cluster
+can be run to acknowledge writes from memory instead, for speed; then a
+majority of its machines losing power, or their operating system
+crashing, at once can lose the last writes. See `--ack` in [running a Zeta cluster](cluster.md).)
 
 ## Contents
 

@@ -6006,3 +6006,17 @@ themselves.
 A `replicated` simulation seed found it (61, now a regression seed). The
 same sequence can happen in a durable cluster when the leader crashes;
 the `replicated` seeds just reached it first.
+
+## E-0187 · 2026-12-21 · Decision · The durability setting is `ack`: `disk`, `memory`, `leader`
+
+Affects: E-0183, E-0185, R-STOR-3, Q-26.
+
+The owner pointed out that `replicated` is a poor name, since every
+mode replicates. The modes differ in what a write waits for before it
+is acknowledged, so the setting is now `ack`, and its values name that
+wait. `disk` (was `durable`) waits until a majority has fsynced the
+write. `memory` (was `replicated`) waits until it is in a majority's
+memory. `leader` (was `async`, not built) waits for the leader alone.
+The flag is `--ack disk|memory`, and the code's enum is `Ack`. The
+deferred cluster that never writes to disk is called `ephemeral`, which
+keeps `memory` free. Earlier entries keep the old names.

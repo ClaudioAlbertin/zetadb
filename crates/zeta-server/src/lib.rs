@@ -60,7 +60,7 @@ use zeta_proto::{
     self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_HELLO, MSG_PEER,
     MSG_PROBE, MSG_PROBE_REPLY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, ipb, pb,
 };
-pub use zeta_replica::Durability;
+pub use zeta_replica::Ack;
 pub use zeta_replica::Tuning;
 use zeta_replica::raft::prelude::Message as RaftMessage;
 use zeta_replica::store::Store;
@@ -203,9 +203,9 @@ pub struct Config {
     pub cdc_retention: Option<Duration>,
     /// When a write counts as held by a replica (E-0185): durable on
     /// disk (the default), or in the page cache with
-    /// `Durability::Replicated`, for the whole node. Provisional: the
+    /// `Ack::Memory`, for the whole node. Provisional: the
     /// proposal makes it a keyspace's choice.
-    pub durability: Durability,
+    pub ack: Ack,
 }
 
 impl Default for Config {
@@ -230,7 +230,7 @@ impl Default for Config {
             changes: true,
             zone: None,
             cdc_retention: None,
-            durability: Durability::Durable,
+            ack: Ack::Disk,
         }
     }
 }
@@ -715,14 +715,14 @@ impl Server {
             .map(|_| Arc::new(AtomicBool::new(false)))
             .collect();
         let queued = wake_queued.clone();
-        let (durability, boot) = match cfg.durability {
-            Durability::Durable => (Durability::Durable, None),
-            Durability::Replicated { .. } => {
+        let (ack, boot) = match cfg.ack {
+            Ack::Disk => (Ack::Disk, None),
+            Ack::Memory { .. } => {
                 let (rebooted, boot) = rebooted(&cfg)?;
-                (Durability::Replicated { rebooted }, boot)
+                (Ack::Memory { rebooted }, boot)
             }
         };
-        let sync_apart = durability != Durability::Durable;
+        let sync_apart = ack != Ack::Disk;
         let writer = logwriter::ThreadWriter::spawn(sync_apart, move || {
             let Some(txs) = wake.upgrade() else {
                 return;
@@ -752,7 +752,7 @@ impl Server {
                 seed,
                 record_applied: false,
                 hlc: hlc.clone(),
-                durability,
+                ack,
             },
             &ranges,
             vfs,
@@ -1057,7 +1057,7 @@ impl Server {
 
 /// Owns the node's ranges; runs on its own thread.
 struct Driver {
-    /// After a restart of the machine, with `Durability::Replicated`: told
+    /// After a restart of the machine, with `Ack::Memory`: told
     /// as each replica recovers.
     boot: Option<Arc<BootMark>>,
     leaders: Arc<Vec<AtomicU64>>,
@@ -2089,7 +2089,7 @@ fn removed_error(slot: u64) -> Error {
 }
 
 /// Whether the machine restarted since this node's replicas last all held
-/// what their leaders had committed (`Durability::Replicated`, E-0185):
+/// what their leaders had committed (`Ack::Memory`, E-0185):
 /// the log may lack writes that were only in the page cache. The data
 /// directory's `BOOT` file keeps Linux's boot id from then. A node on new
 /// data has nothing to forget; without a boot id to compare, any start
