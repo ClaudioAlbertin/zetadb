@@ -484,7 +484,9 @@ at zero, plus the transfer record (R-API-7, E-0076): one round trip, no
 read, no version condition. Postgres runs one statement that updates both
 rows, locked in key order, under a `CHECK (balance >= 0)`, and inserts the
 transfer: one round trip. After each run the balances added up to what
-they started as. All four rows were run back to back.
+they started as. All four rows were run back to back. Postgres now runs
+the transfer as an interactive transaction instead, as applications
+write it (E-0181), so these Postgres numbers flatter it.
 
 | 64 clients, 20 s | transfers/s | p50 | p99 | p99.9 | max |
 |---|---|---|---|---|---|

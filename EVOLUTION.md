@@ -5861,3 +5861,16 @@ Postgres's lock, serializable and advisory styles and MariaDB's lock
 style. Postgres's W7 transfer is still a single statement, not a
 procedure; whether it should become an interactive transaction too is
 open (T-072).
+
+## E-0181 · 2026-12-21 · Reversal · Postgres's W7 transfer is an interactive transaction
+
+E-0076 ran a Postgres transfer as one statement, a CTE that updates
+both balances and inserts the transfer row: one round trip. It is the
+fastest form Postgres has, but few applications could write it, so it
+flattered Postgres just as the stored procedures of E-0180 did. At the
+owner's request the transfer is now what MariaDB's is: begin, one UPDATE
+that moves the amount between both accounts (locked in index order, so
+opposite transfers cannot deadlock, and refused by the CHECK on an
+overdraft), the INSERT of the transfer, commit; four round trips, with
+the connection held for the whole transaction. The W7 numbers in
+BENCHMARKS.md predate this and are to be measured again.

@@ -2,7 +2,10 @@
 //!
 //! Table `bench (id, tenant, ext UNIQUE, version, value)` with an index
 //! on `(tenant, id)`; W7 adds `accounts` (with `CHECK (balance >= 0)`) and
-//! `transfers`. A write is acknowledged once committed, durable on the
+//! `transfers`, and a transfer is an interactive transaction: one UPDATE
+//! moves the amount between both accounts, the CHECK refuses an
+//! overdraft, then the transfer is recorded and committed, 4 round trips.
+//! A write is acknowledged once committed, durable on the
 //! nodes `synchronous_commit` and the standbys' settings require (the
 //! benchmark scripts set those up). Postgres needs a connection per
 //! concurrent request; a client's `--inflight` requests pipeline on it.
@@ -25,7 +28,8 @@
 //! their own code.
 //!
 //! An interactive transaction needs its connection to itself, so a
-//! client's `--inflight` orders take turns on it, as on a pool.
+//! client's `--inflight` transfers and orders take turns on it, as on a
+//! pool.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -65,6 +69,7 @@ struct Statements {
     update: Statement,
     scan: Statement,
     transfer: Statement,
+    record: Statement,
     customer: Statement,
     customer_lock: Statement,
     stock: Statement,
@@ -137,15 +142,18 @@ impl Target for Postgres {
                     "SELECT id, tenant, ext, version, value FROM bench WHERE tenant = $1 ORDER BY id LIMIT 100",
                 )
                 .await,
-                // One round trip. Both rows are locked in index order, so
-                // opposite transfers cannot deadlock; the CHECK constraint
-                // refuses an overdraft, which aborts the whole statement.
+                // Both rows change in one statement, locked in index order,
+                // so opposite transfers cannot deadlock; the CHECK
+                // constraint refuses an overdraft.
                 transfer: prepare(
                     &c,
-                    "WITH u AS (UPDATE accounts SET balance = balance + CASE WHEN id = $1 THEN -$3::bigint ELSE $3::bigint END
-                                WHERE id IN ($1, $2) RETURNING id)
-                     INSERT INTO transfers (id, debit, credit, amount)
-                     SELECT $4, $1, $2, $3 WHERE (SELECT count(*) FROM u) = 2",
+                    "UPDATE accounts SET balance = balance + CASE WHEN id = $1 THEN -$3::bigint ELSE $3::bigint END
+                     WHERE id IN ($1, $2)",
+                )
+                .await,
+                record: prepare(
+                    &c,
+                    "INSERT INTO transfers (id, debit, credit, amount) VALUES ($1, $2, $3, $4)",
                 )
                 .await,
                 customer: prepare(&c, "SELECT credit FROM customer WHERE id = $1").await,
@@ -211,6 +219,30 @@ impl Target for Postgres {
             let _turn = conn.txn.lock().await;
             return self.order(conn, id, customer, lines).await;
         }
+        if let Op::Transfer {
+            id,
+            debit,
+            credit,
+            amount,
+        } = *op
+        {
+            let _turn = conn.txn.lock().await;
+            return match transfer(conn, id, debit, credit, amount).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    // The transaction is aborted; end it before the next.
+                    c.batch_execute("ROLLBACK")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if e.code() == Some(&SqlState::CHECK_VIOLATION) {
+                        // Insufficient funds: a valid outcome that changes nothing.
+                        Ok(())
+                    } else {
+                        Err(format!("transfer {id}: {e}"))
+                    }
+                }
+            };
+        }
         match *op {
             Op::Read(id) => c.query_one(&s.read, &[&(id as i64)]).await.map(|_| ()),
             Op::Insert(id) => c
@@ -230,28 +262,7 @@ impl Target for Postgres {
                 .await
                 .map(|_| ()),
             Op::Scan(t) => c.query(&s.scan, &[&(t as i64)]).await.map(|_| ()),
-            Op::Transfer {
-                id,
-                debit,
-                credit,
-                amount,
-            } => match c
-                .execute(
-                    &s.transfer,
-                    &[
-                        &(debit as i64),
-                        &(credit as i64),
-                        &(amount as i64),
-                        &(id as i64),
-                    ],
-                )
-                .await
-            {
-                // Insufficient funds: a valid outcome that changes nothing.
-                Err(e) if e.code() == Some(&SqlState::CHECK_VIOLATION) => Ok(()),
-                r => r.map(|_| ()),
-            },
-            Op::Order { .. } => unreachable!("orders are placed above"),
+            Op::Transfer { .. } | Op::Order { .. } => unreachable!("handled above"),
         }
         .map_err(|e| e.to_string())
     }
@@ -338,6 +349,23 @@ impl Target for Postgres {
     fn retries(&self) -> u64 {
         self.retries.load(Ordering::Relaxed)
     }
+}
+
+/// A W7 transfer, as an interactive transaction: 4 round trips.
+async fn transfer(
+    conn: &Conn,
+    id: u64,
+    debit: u64,
+    credit: u64,
+    amount: u64,
+) -> Result<(), tokio_postgres::Error> {
+    let (c, s) = (&conn.c, &conn.s);
+    let (id, d, cr, a) = (id as i64, debit as i64, credit as i64, amount as i64);
+    c.batch_execute("BEGIN").await?;
+    let moved = c.execute(&s.transfer, &[&d, &cr, &a]).await?;
+    assert_eq!(moved, 2, "both accounts exist");
+    c.execute(&s.record, &[&id, &d, &cr, &a]).await?;
+    c.batch_execute("COMMIT").await
 }
 
 impl Postgres {
