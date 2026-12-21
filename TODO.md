@@ -341,7 +341,14 @@ How to use it:
   asks for an explicit budget. Either accept reads as a second source of
   compaction debt, paced the same way, and say so in the spec, or drop
   the trigger and accept slower scans over level 0 at rest (29 k against
-  42 k a second with 1 M keys of 128 bytes in the cache).
+  42 k a second with 1 M keys of 128 bytes in the cache). Measured on
+  Linux (2 rounds, `engines-20261221-linux-trigger.jsonl`): with 4 M
+  keys of 128 B, the trigger makes scans after the writes 22% faster
+  (12.2 k against 9.9 k a second) at the cost of a merge that writes
+  0.7x the data during the reads, taking write amplification from 2.3x
+  to 3.0x, above RocksDB's 2.9x. With 1 KiB values, 6% faster scans for
+  0.1x. Scans during writes gain nothing (6.0 k against 6.3 k a
+  second), nor do point reads or writes.
 - T-078 · 2026-12-21 · Since E-0161 nothing rewrites blob values for
   order, so a key range's values lie in about one file per flush until
   garbage collection relocates them. Past 32 files under one scan, a
