@@ -2,9 +2,11 @@
 //! `--maria-engine` names: InnoDB (a B-tree, the default) or RocksDB
 //! (MyRocks, an LSM tree).
 //!
-//! The Postgres target's schema in MariaDB's types. A W7 transfer is one
-//! call to a stored procedure, one round trip as Postgres's single
-//! statement is. A write is acknowledged once committed; how durable that
+//! The Postgres target's schema in MariaDB's types. A W7 transfer is an
+//! interactive transaction: one UPDATE moves the amount between both
+//! accounts, locking them in key order so that opposite transfers cannot
+//! deadlock, and the CHECK constraint refuses an overdraft; then the
+//! transfer is recorded and committed. A write is acknowledged once committed; how durable that
 //! is depends on the server's settings (the benchmark scripts flush the log
 //! on every commit). The protocol has no pipelining, so the connection
 //! pool holds one connection per request that may be out, all opened
@@ -19,8 +21,8 @@
 //! no `FOR UPDATE OF`, so the prices are read in a statement of their
 //! own: joined, the lock would cover the item rows too, and every order
 //! for a hot item would queue on its price.
-//! `--order-style procedure` does the same in a stored procedure, one
-//! round trip. A deadlock is tried again. No foreign keys: MyRocks has
+//! A deadlock is tried again. Neither workload uses a stored procedure:
+//! applications keep this logic in their own code. No foreign keys: MyRocks has
 //! none, and the other targets neither.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,7 +45,6 @@ const DEADLOCK: u16 = 1213;
 
 pub struct MariaDb {
     pool: Pool,
-    procedure: bool,
     retries: AtomicU64,
 }
 
@@ -66,10 +67,7 @@ fn pool(cfg: &Config, conns: usize) -> Pool {
 impl Target for MariaDb {
     const LEDGER: bool = true;
 
-    /// The tables, in the engine named, and the transfer procedure. Both
-    /// accounts are locked in key order, so opposite transfers cannot
-    /// deadlock; the CHECK constraint refuses an overdraft, and the
-    /// handler then rolls the whole transfer back.
+    /// The tables, in the engine named.
     async fn setup(cfg: &Config) {
         let mut c = pool(cfg, 1).get_conn().await.expect("connect to mariadb");
         let engine = &cfg.maria_engine;
@@ -87,9 +85,7 @@ impl Target for MariaDb {
                 .expect("install MyRocks");
         }
         let statements = [
-            "DROP PROCEDURE IF EXISTS transfer".to_string(),
             "DROP TABLE IF EXISTS bench, accounts, transfers".to_string(),
-            "DROP PROCEDURE IF EXISTS place_order".to_string(),
             "DROP TABLE IF EXISTS item, stock, customer, orders, order_line".to_string(),
             format!("CREATE TABLE item (id BIGINT PRIMARY KEY, price BIGINT NOT NULL) ENGINE={engine}"),
             format!(
@@ -107,42 +103,6 @@ impl Target for MariaDb {
                 "CREATE TABLE order_line (order_id BIGINT NOT NULL, item BIGINT NOT NULL, qty BIGINT NOT NULL,
                      price BIGINT NOT NULL, PRIMARY KEY (order_id, item)) ENGINE={engine}"
             ),
-            // The lines come as JSON, [[item, qty], ...] sorted by item.
-            // Local names differ from every column name: MariaDB would
-            // read a column's name as the variable.
-            "CREATE PROCEDURE place_order(o BIGINT, cust BIGINT, ls TEXT)
-             BEGIN
-               DECLARE credit_left, cost, have, unit, it, q BIGINT DEFAULT 0;
-               DECLARE n, k INT DEFAULT 0;
-               DECLARE enough BOOLEAN DEFAULT TRUE;
-               DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
-               START TRANSACTION;
-               SELECT credit INTO credit_left FROM customer WHERE id = cust FOR UPDATE;
-               SET n = JSON_LENGTH(ls);
-               WHILE k < n DO
-                 SET it = JSON_VALUE(ls, CONCAT('$[', k, '][0]')), q = JSON_VALUE(ls, CONCAT('$[', k, '][1]'));
-                 SELECT qty INTO have FROM stock WHERE item = it FOR UPDATE;
-                 SELECT price INTO unit FROM item WHERE id = it;
-                 IF have < q THEN SET enough = FALSE; END IF;
-                 SET cost = cost + unit * q, k = k + 1;
-               END WHILE;
-               IF NOT enough OR cost > credit_left THEN
-                 ROLLBACK;
-               ELSE
-                 SET k = 0;
-                 WHILE k < n DO
-                   SET it = JSON_VALUE(ls, CONCAT('$[', k, '][0]')), q = JSON_VALUE(ls, CONCAT('$[', k, '][1]'));
-                   UPDATE stock SET qty = qty - q WHERE item = it;
-                   INSERT INTO order_line (order_id, item, qty, price)
-                     SELECT o, it, q, price FROM item WHERE id = it;
-                   SET k = k + 1;
-                 END WHILE;
-                 UPDATE customer SET credit = credit - cost WHERE id = cust;
-                 INSERT INTO orders (id, customer, total) VALUES (o, cust, cost);
-                 COMMIT;
-               END IF;
-             END"
-            .to_string(),
             // ext is binary: MyRocks indexes only binary collations by default.
             format!(
                 "CREATE TABLE bench (id BIGINT PRIMARY KEY, tenant BIGINT NOT NULL,
@@ -157,17 +117,6 @@ impl Target for MariaDb {
                 "CREATE TABLE transfers (id BIGINT PRIMARY KEY, debit BIGINT NOT NULL, credit BIGINT NOT NULL,
                      amount BIGINT NOT NULL) ENGINE={engine}"
             ),
-            "CREATE PROCEDURE transfer(d BIGINT, c BIGINT, a BIGINT, t BIGINT)
-             BEGIN
-               DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
-               START TRANSACTION;
-               UPDATE accounts SET balance = balance + IF(id = d, -a, a) WHERE id IN (d, c) ORDER BY id;
-               IF ROW_COUNT() = 2 THEN
-                 INSERT INTO transfers (id, debit, credit, amount) VALUES (t, d, c, a);
-               END IF;
-               COMMIT;
-             END"
-            .to_string(),
         ];
         for s in statements {
             c.query_drop(s).await.expect("create the schema");
@@ -186,7 +135,6 @@ impl Target for MariaDb {
         drop(held);
         MariaDb {
             pool,
-            procedure: cfg.order_style.as_deref() == Some("procedure"),
             retries: AtomicU64::new(0),
         }
     }
@@ -235,16 +183,18 @@ impl Target for MariaDb {
                 debit,
                 credit,
                 amount,
-            } => match c
-                .exec_drop(
-                    "CALL transfer(?, ?, ?, ?)",
-                    (debit as i64, credit as i64, amount as i64, id as i64),
-                )
-                .await
-            {
-                // Insufficient funds: a valid outcome that changes nothing.
-                Err(mysql_async::Error::Server(e)) if e.code == CONSTRAINT_FAILED => Ok(()),
-                r => r,
+            } => match transfer(&mut c, id, debit, credit, amount).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    // The connection goes back to the pool as it is, so no
+                    // transaction may stay open on it.
+                    c.query_drop("ROLLBACK").await.map_err(|e| e.to_string())?;
+                    match e {
+                        // Insufficient funds: a valid outcome that changes nothing.
+                        mysql_async::Error::Server(s) if s.code == CONSTRAINT_FAILED => Ok(()),
+                        e => Err(e),
+                    }
+                }
             },
             Op::Order { .. } => unreachable!("orders are placed above"),
         }
@@ -346,17 +296,7 @@ impl MariaDb {
         lines: &[(u64, u64)],
     ) -> Result<(), String> {
         for attempt in 1..=MAX_ATTEMPTS {
-            let tried = if self.procedure {
-                let ls: Vec<String> = lines.iter().map(|(i, q)| format!("[{i},{q}]")).collect();
-                c.exec_drop(
-                    "CALL place_order(?, ?, ?)",
-                    (id as i64, customer as i64, format!("[{}]", ls.join(","))),
-                )
-                .await
-            } else {
-                try_order(c, id, customer, lines).await
-            };
-            match tried {
+            match try_order(c, id, customer, lines).await {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     // The connection goes back to the pool as it is, so no
@@ -373,6 +313,31 @@ impl MariaDb {
         }
         unreachable!("the last attempt returns")
     }
+}
+
+/// A W7 transfer, as an interactive transaction: 4 round trips. Both
+/// accounts change in one statement, locked in key order.
+async fn transfer(
+    c: &mut Conn,
+    id: u64,
+    debit: u64,
+    credit: u64,
+    amount: u64,
+) -> Result<(), mysql_async::Error> {
+    let (d, a) = (debit as i64, amount as i64);
+    c.query_drop("START TRANSACTION").await?;
+    c.exec_drop(
+        "UPDATE accounts SET balance = balance + IF(id = ?, -?, ?) WHERE id IN (?, ?) ORDER BY id",
+        (d, a, a, d, credit as i64),
+    )
+    .await?;
+    assert_eq!(c.affected_rows(), 2, "both accounts exist");
+    c.exec_drop(
+        "INSERT INTO transfers (id, debit, credit, amount) VALUES (?, ?, ?, ?)",
+        (id as i64, d, credit as i64, a),
+    )
+    .await?;
+    c.query_drop("COMMIT").await
 }
 
 /// One attempt at a W8 order, as an interactive transaction.

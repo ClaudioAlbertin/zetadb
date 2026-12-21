@@ -52,17 +52,14 @@ OPTIONS:
                         locks the rows it changes (SELECT ... FOR UPDATE);
                         serializable (postgres): no locks, SERIALIZABLE,
                         retried when it fails; advisory (postgres): an
-                        advisory lock per customer and item instead;
-                        procedure: one call to a stored procedure, the
-                        best case, which few applications use
+                        advisory lock per customer and item instead
 ";
 
 /// W8's ways of placing an order, and the targets that have each.
-const ORDER_STYLES: [(&str, &[&str]); 4] = [
+const ORDER_STYLES: [(&str, &[&str]); 3] = [
     ("lock", &["postgres", "mariadb"]),
     ("serializable", &["postgres"]),
     ("advisory", &["postgres"]),
-    ("procedure", &["postgres", "mariadb"]),
 ];
 
 /// The highest `--rate`: far above what one load generator can send.

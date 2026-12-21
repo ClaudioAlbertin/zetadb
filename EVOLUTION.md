@@ -5846,3 +5846,18 @@ scans during writes. If reads should trigger work again, the designs
 to try are a merge that is abandoned as soon as write debt appears, or
 one that merges level-0 runs only with each other, leaving level 1 to
 write-paced compaction. Block heads, the first half of E-0173, stay.
+
+## E-0180 · 2026-12-21 · Reversal · No stored procedures in the SQL targets
+
+E-0161 measured W8 on Postgres and MariaDB a second way, as one call to
+a stored procedure, and E-0159 ran MariaDB's W7 transfer as one. The
+owner ruled both out: applications keep this logic in their own code,
+not in the database, so a procedure measures a case almost nobody runs
+and flatters the SQL systems by saving the round trips their users
+actually pay. Both now use interactive transactions only: MariaDB's
+transfer takes four round trips (begin, one UPDATE that moves the amount
+between both accounts in key order, the INSERT, commit), and W8 keeps
+Postgres's lock, serializable and advisory styles and MariaDB's lock
+style. Postgres's W7 transfer is still a single statement, not a
+procedure; whether it should become an interactive transaction too is
+open (T-072).

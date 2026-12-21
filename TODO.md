@@ -34,7 +34,10 @@ How to use it:
   W8 (E-0161) has no results yet: run it on every target, then write the
   proposal on logic Zeta's transactions cannot express (server-side
   scripts against richer operations or R-TXN-5), citing them. Its
-  MariaDB procedure and MyRocks behaviour are unverified.
+  MyRocks behaviour is unverified.
+  Postgres's W7 transfer is one statement, which few applications
+  could write; an interactive transaction like MariaDB's would be fairer
+  (E-0180).
   The TiKV target drops an optimistic transaction that failed part way
   without rolling it back, which the client library turns into a panic;
   W8 rolls back, W2 and W3 do not yet.

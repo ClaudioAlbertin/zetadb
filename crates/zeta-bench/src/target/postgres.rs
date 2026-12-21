@@ -20,9 +20,9 @@
 //!   SERIALIZABLE, tried again when Postgres refuses to serialize them.
 //! - `advisory`: an advisory lock per customer and item, taken in one
 //!   statement in a fixed order, in place of the row locks.
-//! - `procedure`: one call to a PL/pgSQL function doing the same work in
-//!   the server: one round trip, the best Postgres can do, though few
-//!   applications keep their logic there.
+//!
+//! No style uses a stored procedure: applications keep this logic in
+//! their own code.
 //!
 //! An interactive transaction needs its connection to itself, so a
 //! client's `--inflight` orders take turns on it, as on a pool.
@@ -57,7 +57,6 @@ enum Style {
     Lock,
     Serializable,
     Advisory,
-    Procedure,
 }
 
 struct Statements {
@@ -75,7 +74,6 @@ struct Statements {
     charge: Statement,
     order: Statement,
     lines: Statement,
-    place: Statement,
 }
 
 async fn connect(cfg: &Config) -> Client {
@@ -116,27 +114,7 @@ impl Target for Postgres {
                  CREATE TABLE customer (id bigint PRIMARY KEY, credit bigint NOT NULL CHECK (credit >= 0));
                  CREATE TABLE orders (id bigint PRIMARY KEY, customer bigint NOT NULL, total bigint NOT NULL);
                  CREATE TABLE order_line (order_id bigint NOT NULL, item bigint NOT NULL, qty bigint NOT NULL,
-                                          price bigint NOT NULL, PRIMARY KEY (order_id, item));
-                 CREATE OR REPLACE FUNCTION place_order(o bigint, cust bigint, items bigint[], qtys bigint[])
-                 RETURNS boolean LANGUAGE plpgsql AS $$
-                 DECLARE
-                   credit_left bigint;
-                   short bigint;
-                   amount bigint;
-                 BEGIN
-                   SELECT credit INTO credit_left FROM customer WHERE id = cust FOR UPDATE;
-                   PERFORM 1 FROM stock WHERE item = ANY(items) ORDER BY item FOR UPDATE;
-                   SELECT count(*) FILTER (WHERE s.qty < t.q), coalesce(sum(t.q * i.price), 0)::bigint
-                     INTO short, amount
-                     FROM unnest(items, qtys) AS t(it, q) JOIN stock s ON s.item = t.it JOIN item i ON i.id = t.it;
-                   IF short > 0 OR amount > credit_left THEN RETURN false; END IF;
-                   UPDATE stock s SET qty = s.qty - t.q FROM unnest(items, qtys) AS t(it, q) WHERE s.item = t.it;
-                   UPDATE customer SET credit = credit - amount WHERE id = cust;
-                   INSERT INTO orders VALUES (o, cust, amount);
-                   INSERT INTO order_line
-                     SELECT o, t.it, t.q, i.price FROM unnest(items, qtys) AS t(it, q) JOIN item i ON i.id = t.it;
-                   RETURN true;
-                 END $$;",
+                                          price bigint NOT NULL, PRIMARY KEY (order_id, item));",
             )
             .await
             .expect("create tables");
@@ -200,7 +178,6 @@ impl Target for Postgres {
                      SELECT $1, i, q, p FROM unnest($2::bigint[], $3::bigint[], $4::bigint[]) AS t(i, q, p)",
                 )
                 .await,
-                place: prepare(&c, "SELECT place_order($1, $2, $3, $4)").await,
             };
             conns.push(Conn {
                 c,
@@ -213,7 +190,6 @@ impl Target for Postgres {
             Some("serializable") => Style::Serializable,
             Some("advisory") => Style::Advisory,
             // Invariant: cli accepts only the styles postgres has.
-            Some("procedure") => Style::Procedure,
             Some(s) => unreachable!("--order-style {s}"),
         };
         Postgres {
@@ -377,18 +353,6 @@ impl Postgres {
     ) -> Result<(), String> {
         let items: Vec<i64> = lines.iter().map(|&(i, _)| i as i64).collect();
         let qtys: Vec<i64> = lines.iter().map(|&(_, q)| q as i64).collect();
-        if self.style == Style::Procedure {
-            // Placed or declined (false), both valid outcomes.
-            return conn
-                .c
-                .query_one(
-                    &conn.s.place,
-                    &[&(id as i64), &(customer as i64), &items, &qtys],
-                )
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-        }
         for attempt in 1..=MAX_ATTEMPTS {
             match self
                 .try_order(conn, id, customer, lines, &items, &qtys)
@@ -447,7 +411,6 @@ impl Postgres {
                 c.execute(&s.advisory, &[&keys]).await?;
                 (&s.customer, &s.stock)
             }
-            Style::Procedure => unreachable!("placed in one call"),
         };
         let credit: i64 = c.query_one(credit_stmt, &[&cust]).await?.get(0);
         let stock = c.query(stock_stmt, &[&items]).await?;

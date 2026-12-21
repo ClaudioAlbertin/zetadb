@@ -25,8 +25,7 @@ LEDGER_TARGETS="zeta postgres mariadb"
 # W8's other ways of placing an order, each run again after the default.
 order_styles() {
   case $1 in
-    postgres) echo serializable advisory procedure ;;
-    mariadb) echo procedure ;;
+    postgres) echo serializable advisory ;;
   esac
 }
 

@@ -20,8 +20,8 @@
 # (innodb_flush_log_at_trx_commit=1), MyRocks's write-ahead log
 # (rocksdb_flush_log_at_trx_commit=1). Each gets a 512 MiB cache like
 # Postgres's shared buffers, and InnoDB a 128 MiB redo log, matching
-# Postgres's max_wal_size. A W7 transfer is one stored-procedure call, a
-# single round trip like Postgres's single statement.
+# Postgres's max_wal_size. Transfers and orders are interactive
+# transactions; nothing runs in a stored procedure.
 
 MARIA_IMG=mariadb:${MARIA_VERSION:-11.8}
 MARIA_URL="mysql://root:mariadb@zeta-maria:3306/zeta"
