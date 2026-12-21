@@ -619,9 +619,10 @@ version.
 
 - **R-PERF-1** **The Postgres baseline.** Compare against Postgres on the same
   hardware with **equivalent durability**: `synchronous_commit=on` and a
-  synchronous standby in another zone, which gives RPO 0. Zeta MUST beat
-  Postgres on throughput **and** on p99 and p99.9 for every standard workload
-  below.
+  synchronous standby in another zone, which gives RPO 0. For every standard
+  workload below, Zeta MUST beat Postgres on both counts, measured as R-PERF-5
+  says: a higher **rated capacity**, and a lower p99 and p99.9 at a **common
+  rate**, 80% of the lower of the two rated capacities, a load both serve.
 - **R-PERF-2** **Scale.** A reference cluster *(tbd: e.g. 9 nodes × 8 vCPU,
   NVMe, 3 zones)* sustains **≥ 100k writes/s** of workload W2. Throughput grows
   roughly linearly as nodes are added.

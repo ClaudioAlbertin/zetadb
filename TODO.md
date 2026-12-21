@@ -42,6 +42,8 @@ How to use it:
   Requests still out after the grace period include warmup ones and are
   counted as failures; one that finishes between the drain and the
   tally can be counted twice. Both matter only for short runs.
+  Compare by R-PERF-1's two counts in one run: find both rated
+  capacities, then run Zeta and Postgres at 80% of the lower (E-0162).
   Smaller gaps: one p99 per window cannot show R-LAT-1's "at all times"
   (per-second percentiles would); MariaDB opens W7's accounts in one
   transaction, which MyRocks's row-lock limit may refuse past about a

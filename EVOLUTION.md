@@ -5189,3 +5189,19 @@ That question waits for W8's numbers. W7 stays, so results remain
 comparable with earlier ones. Whether W8 counts for R-PERF-1 is the
 owner's call; it is [PROPOSED] until then.
 
+
+## E-0162 · 2026-12-21 · Decision · Zeta must beat Postgres on rated capacity and at a common rate
+
+R-PERF-1 said Zeta must beat Postgres on throughput and on p99 and p99.9,
+without saying under what load. Measured with a closed loop, those were
+the peak throughput at one concurrency and whatever latency came with it,
+which understates the tail (E-0160). The owner decided that R-PERF-1 is
+now judged by two comparisons, both of which Zeta must win for every
+standard workload: a higher rated capacity (R-PERF-5), and a lower p99 and
+p99.9 when both run at the same rate. That rate is 80% of the lower of
+the two rated capacities, so both can serve it and the comparison is of
+latency, not of which one is saturated; it matches the load R-LAT-1 names.
+
+The benchmark measures each part today (`MODE=slo:MS` for the capacities,
+`MODE=rate:N` for the common rate), but does not yet run the second from
+the first by itself (T-072).
