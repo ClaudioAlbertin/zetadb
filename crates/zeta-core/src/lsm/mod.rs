@@ -83,7 +83,7 @@ const L1_MEMTABLES: usize = 4;
 /// hold; or once it has [`L0_RUNS`] runs. Compacting level 0 rewrites all
 /// of level 1 it overlaps, so a larger batch spreads that over more new
 /// data. Runs of pointers to large values are small beside the data they
-/// stand for, and still go at `L0_MIN` (E-0171).
+/// stand for, and still go at `L0_MIN` (E-0172).
 const L0_BATCH: f64 = 2.0;
 /// Fewest runs level 0 is compacted at.
 const L0_MIN: usize = 4;
@@ -207,7 +207,7 @@ pub struct Lsm {
     /// last reference paid for freeing what only that version held, a
     /// flushed memtable (6 ms in a write, for small values) or removed
     /// runs and blob files, whose last close frees their data (4 ms)
-    /// (E-0165). At most [`MAX_RETIRED`]; past that the replacing thread
+    /// (E-0166). At most [`MAX_RETIRED`]; past that the replacing thread
     /// frees what it can.
     retired: Mutex<Vec<Arc<Version>>>,
     /// Held shared by each compaction and exclusively by `replace_all`,

@@ -5,7 +5,7 @@
 //!
 //! block  := entry* crc32c(entries):u32 zeros
 //!           zeros: up to the next multiple of 4096 bytes in the file
-//!           (E-0175), so each block starts on a page
+//!           (E-0176), so each block starts on a page
 //! entry  := kind:u8 klen:u32 vlen:u32 ts:u64 key value
 //!           kind: 0 put, 1 delete (no value), 2 range delete (value: the
 //!           exclusive end key; reserved for range-scoped snapshot installs,
@@ -57,11 +57,11 @@ const ENTRY_HEADER: usize = 17;
 /// Target block size. Small blocks keep point reads cheap.
 const BLOCK: usize = 4096;
 /// Blocks start at multiples of this, the page size of Linux and of most
-/// SSDs, padded with zeros in between (E-0175).
+/// SSDs, padded with zeros in between (E-0176).
 const ALIGN: u64 = 4096;
 
 /// Whether a run's blocks lie before its index, in order, within the file,
-/// each after its predecessor or its padding. Runs written before E-0175
+/// each after its predecessor or its padding. Runs written before E-0176
 /// have no padding, and stay readable. The padding is in no CRC, and no
 /// read parses it.
 fn blocks_in_order(index: &[(Vec<u8>, u64, u32)], index_off: u64) -> bool {
@@ -209,7 +209,7 @@ impl RunWriter {
         let len = self.out.len() - self.block_start;
         self.index.push((first, self.off, len as u32));
         // Zeros to the next page, so every block starts on one and a
-        // block read is one page read, never two (E-0175).
+        // block read is one page read, never two (E-0176).
         let pad = (ALIGN - (self.off + len as u64) % ALIGN) % ALIGN;
         self.out.resize(self.out.len() + pad as usize, 0);
         self.off += len as u64 + pad;
@@ -310,7 +310,7 @@ pub struct Run {
     index: Vec<(Vec<u8>, u64, u32)>,
     /// The index's search keys, side by side: the length of the prefix
     /// all first keys share, and 16 bytes of each first key after it
-    /// (E-0170).
+    /// (E-0171).
     skip: usize,
     heads: Vec<u128>,
     bloom: Bloom,
@@ -331,12 +331,12 @@ impl Run {
     /// holds is served from it. Otherwise a point read reads the value
     /// alone, and caches it on its second miss, in the values' share of
     /// the cache, so values read once do not evict the run blocks every
-    /// read needs (E-0163, E-0171). A scan reads [`SCAN_SPAN`] bytes from
+    /// read needs (E-0164, E-0172). A scan reads [`SCAN_SPAN`] bytes from
     /// the value on, in its direction, uncached: values next to each other
     /// in key order sit next to each other in their file, and `near`, the
     /// spans a scan read last from each file, serves the next ones without
     /// even a cache lookup. Every value is checked against its pointer's
-    /// checksum as it is served, as a span has none of its own (E-0174).
+    /// checksum as it is served, as a span has none of its own (E-0175).
     pub fn blob_value(&self, ptr: &[u8], near: &[BlobValue], read: BlobRead) -> Result<BlobValue> {
         let (num, len) = blob_target(ptr);
         let off = u64::from_le_bytes(ptr[8..16].try_into().expect("8 bytes"));
@@ -637,7 +637,7 @@ pub struct Block {
     /// The length of the prefix every key in the block shares, and the
     /// 4 bytes after it of each key, big-endian and zero-padded: a search
     /// compares these integers and reads the keys' bytes only on a tie,
-    /// as the index does (E-0170). Empty for blob values.
+    /// as the index does (E-0171). Empty for blob values.
     skip: usize,
     heads: Vec<u32>,
 }
@@ -802,7 +802,7 @@ impl Block {
 /// The cache is split into up to this many shards, each with its own
 /// lock, and at least [`SHARD_MIN`] bytes each. With 16, threads serving
 /// index scans (about 300 lookups each) spent most of their time waiting
-/// for one another's shard locks (E-0167).
+/// for one another's shard locks (E-0168).
 const CACHE_SHARDS: usize = 128;
 const SHARD_MIN: usize = 4 << 20;
 
@@ -1320,7 +1320,7 @@ pub struct BlobRef {
 const NEAR: usize = 32;
 
 /// Bytes a scan reads from a value on: about the values one file holds
-/// for a short scan's keys (E-0171).
+/// for a short scan's keys (E-0172).
 const SCAN_SPAN: u64 = 8 << 10;
 
 /// A blob value, in the span or cached value that holds it.
@@ -1517,7 +1517,7 @@ mod tests {
         Arc::new(Block::parse(block(&[(PUT, &[0; 8], &vec![0; n])]), 0).unwrap())
     }
 
-    // spec: R-DATA-5, R-DATA-6 (keys order as their bytes); E-0170: the
+    // spec: R-DATA-5, R-DATA-6 (keys order as their bytes); E-0171: the
     // head search finds what a search of whole keys finds.
     #[test]
     fn index_heads_search_as_whole_keys() {
@@ -1556,7 +1556,7 @@ mod tests {
         }
     }
 
-    // spec: R-DATA-5, R-DATA-6 (keys order as their bytes); E-0172: a
+    // spec: R-DATA-5, R-DATA-6 (keys order as their bytes); E-0173: a
     // block's head search finds what a search of whole keys finds, with
     // duplicate keys (a key's versions) and keys outside the prefix.
     #[test]
@@ -1601,7 +1601,7 @@ mod tests {
         }
     }
 
-    // spec: R-STOR-1, R-STOR-2; E-0175: every block starts on a page, the
+    // spec: R-STOR-1, R-STOR-2; E-0176: every block starts on a page, the
     // padding between blocks is skipped, and every entry reads back, with
     // entries larger than a block and runs reopened from their file.
     #[test]
@@ -1672,8 +1672,8 @@ mod tests {
         assert!(matches!(read(&reopened), Err(Error::Corruption(_))));
     }
 
-    // spec: R-STOR-1, R-STOR-2; E-0175: the index check accepts blocks
-    // laid end to end (runs written before E-0175) and padded to pages,
+    // spec: R-STOR-1, R-STOR-2; E-0176: the index check accepts blocks
+    // laid end to end (runs written before E-0176) and padded to pages,
     // and rejects overlaps, gaps of a page or more, and short blocks.
     #[test]
     fn block_index_checks_order_and_padding() {
@@ -1709,7 +1709,7 @@ mod tests {
         );
     }
 
-    // spec: R-STOR-1 (only verified blocks are cached); E-0167, E-0174
+    // spec: R-STOR-1 (only verified blocks are cached); E-0168, E-0175
     #[test]
     fn block_cache_shards_and_limits() {
         for (bytes, shards) in [

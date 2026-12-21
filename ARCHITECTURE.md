@@ -735,7 +735,7 @@ The write side: a write enters the active memtable. When a memtable is
 frozen, it waits to be flushed. Each memtable keeps a small filter of
 its keys' hashes (two bits in one word per key, a bit per 16 bytes of
 memtable), so a point read of a key it lacks skips its lock and tree
-(E-0168).
+(E-0169).
 
 ```mermaid
 flowchart LR
@@ -831,13 +831,13 @@ fsynced before it is installed.
   pointers only, so after random writes neighbouring keys' values lie in
   about one file per flush; each file holds its values in key order.
   Readers resolve pointers in one way, whatever the cache holds
-  (E-0174): a value the block cache holds, keyed by its blob file and
+  (E-0175): a value the block cache holds, keyed by its blob file and
   offset, is served from it; otherwise a
   point read reads the value alone, and a scan reads an 8 KiB span from
   the value on, in its direction, uncached. A value is cached only on
   its second miss (a doorkeeper of recent misses, as in TinyLFU), and
   values may take at most an eighth of each cache shard, so values read
-  once never evict the run blocks every read needs (E-0163, E-0171). A
+  once never evict the run blocks every read needs (E-0164, E-0172). A
   scanning cursor keeps the last span it read from each of up to 32
   files and serves the next values from them without a lookup, so a
   short scan reads each file about once. Each value is checked against
@@ -863,17 +863,17 @@ fsynced before it is installed.
   order their memtables were frozen (E-0059). A replaced version is freed by background work once no reader
   holds it (at most 64 wait), never by the reader or writer that drops
   the last reference, so none of them pays for freeing a flushed memtable
-  or closing removed files (E-0165). A writer over the
+  or closing removed files (E-0166). A writer over the
   frozen-memtable limit waits for the oldest flush in progress, and
   flushes itself only when none is (E-0058).
 - The block cache is first in, first out, split by hash into up to 128
-  shards of at least 4 MiB, each behind its own mutex (E-0167): 64 for
+  shards of at least 4 MiB, each behind its own mutex (E-0168): 64 for
   the default 256 MiB. A block larger than a shard is not cached.
 - A run's block index is searched by 16-byte heads of the blocks' first
   keys after the prefix they all share, kept side by side in memory;
-  whole keys are compared only when heads are equal (E-0170). A block,
+  whole keys are compared only when heads are equal (E-0171). A block,
   once read, is searched the same way, by 4-byte heads of its keys after
-  the prefix they share, built when the block is parsed (E-0172).
+  the prefix they share, built when the block is parsed (E-0173).
 - Cursors read ahead on a cache miss: one block, then twice as many at
   each further miss, up to 64 blocks (256 KiB) in one read. Merges read
   the same way but leave the block cache alone.
@@ -883,12 +883,12 @@ fsynced before it is installed.
   a block starts the next, and one larger than 4 KiB has a block of its
   own. Each block starts on a 4 KiB boundary of its file, zeros filling
   the gap, so reading a block of 4 KiB or less reads one page, not two
-  (E-0175). No CRC covers the padding, and no read parses it; it counts
+  (E-0176). No CRC covers the padding, and no read parses it; it counts
   in a run's size, where output runs are cut. Opening a run accepts gaps
-  of 0-4095 bytes, so runs written before E-0175, end to end, stay
+  of 0-4095 bytes, so runs written before E-0176, end to end, stay
   readable.
 - Run and blob files are opened with a hint that they are read at random
-  (`File::advise_random`, E-0176): on Linux the server's `Vfs` passes
+  (`File::advise_random`, E-0177): on Linux the server's `Vfs` passes
   `POSIX_FADV_RANDOM`, and on macOS turns readahead off with
   `F_RDAHEAD`, so the kernel does not read ahead of a cursor's
   reads of neighbouring blocks, which it takes for sequential. Readers
@@ -897,11 +897,11 @@ fsynced before it is installed.
 - Compaction is leveled, as in RocksDB (E-0057). Level 0 holds flushed
   runs, which overlap; all of them are merged with the level-1 runs they
   overlap once there are at least 4 holding, with the values they point
-  to, twice what level 1 holds, or once there are 12 (E-0171). Merging
+  to, twice what level 1 holds, or once there are 12 (E-0172). Merging
   level 0 rewrites all of level 1 it overlaps, so small values wait for a
   larger batch, while runs of pointers to large values, small beside
   their data, go at 4. Only writes trigger compaction: reads never do
-  (E-0178). Below, each level's runs have disjoint key ranges; level 1
+  (E-0179). Below, each level's runs have disjoint key ranges; level 1
   holds 4 memtables and each further level `size_ratio` times more. A level
   over its target pushes one run, taken in key order round-robin, into the
   runs it overlaps in the next level; a run that overlaps nothing moves
@@ -1129,7 +1129,7 @@ How to build Zeta and start a node, a cluster or a Kubernetes deployment.
   the bytes the process wrote and read from the device (macOS's
   resource counters, Linux's `/proc/self/io`) and reports device bytes
   per read and per scan, and the process's peak memory. It allocates
-  with jemalloc, as the server does (E-0106, E-0175). At each tenth of
+  with jemalloc, as the server does (E-0106, E-0176). At each tenth of
   the overwrite it also samples reads while the writes go on
   (`rw-get x4`, `rw-scan100`): reads after the writes see level 0 at one
   point of its cycle of flushes and merges, which differs between

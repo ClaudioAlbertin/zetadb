@@ -219,7 +219,7 @@ pub struct Memtable {
     /// A filter over the hashes ([`super::run::hash`]) of the keys
     /// written: two bits in one word per key. Most lookups are of keys a
     /// memtable does not hold, and the filter answers them without the lock
-    /// or the tree (E-0168).
+    /// or the tree (E-0169).
     filter: Box<[AtomicU64]>,
 }
 

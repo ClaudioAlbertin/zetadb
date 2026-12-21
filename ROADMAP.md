@@ -117,11 +117,11 @@ Not done, carried forward:
   write amplification done. In process on a RAM disk, Zeta now leads
   RocksDB's three shapes on every throughput figure at 128 B and 1 KiB,
   with the lowest write amplification at 1 KiB and level at 128 B
-  (E-0163-E-0171, BENCHMARKS.md). Those figures answered CPU questions
+  (E-0164-E-0172, BENCHMARKS.md). Those figures answered CPU questions
   only; past the page cache, on Linux with 1 GiB of memory, Zeta was
   then reading several times RocksDB's device bytes. Blocks aligned to
-  pages (E-0175) and run and blob files read without the kernel's
-  readahead (E-0176) closed most of it: Zeta now leads RocksDB and
+  pages (E-0176) and run and blob files read without the kernel's
+  readahead (E-0177) closed most of it: Zeta now leads RocksDB and
   Pebble on writes, point reads, skewed reads and write amplification at
   both value sizes, and ties RocksDB on scans of 1 KiB values. The
   device re-checks of earlier decisions are done (T-083). Left: scans of
@@ -291,10 +291,10 @@ Still to do:
 - **Storage.** Decide the storage engine (Q-5) from what earlier stages
   measured. Large values already go to blob files (E-0102); point reads
   of them read the value alone and cache it on its second miss, and
-  scans read a span per file (E-0163, E-0166, E-0171, E-0174); the rest
-  of their read cost is T-043. Run blocks start on 4 KiB pages (E-0175),
+  scans read a span per file (E-0164, E-0167, E-0172, E-0175); the rest
+  of their read cost is T-043. Run blocks start on 4 KiB pages (E-0176),
   and run and blob files are read without the kernel's readahead
-  (E-0176).
+  (E-0177).
 - **Execution model.** Thread-per-core execution and io_uring, and a
   zero-allocation hot path (R-EXEC-*). A node scales with its cores, from
   2 to 64 (R-PERF-4): benchmark at several core counts, and remove the

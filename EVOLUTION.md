@@ -4872,7 +4872,7 @@ fresh data would be marked and refused. The leader's table shows an
 admission once the request has returned, since the reply waits for the
 leader to apply it.
 
-## E-0162 · 2026-12-21 · Experiment · Which storage ideas to try, and the log's write path
+## E-0163 · 2026-12-21 · Experiment · Which storage ideas to try, and the log's write path
 
 The owner asked for storage techniques on SSDs that could make Zeta
 better than any competitor, including other on-disk structures, and
@@ -4919,7 +4919,7 @@ had rejected. The owner does not trust that branch, so its figures are
 treated as unverified. Only the 32 KiB region read is confirmed, in the
 code.
 
-## E-0163 · 2026-12-21 · Discovery · Point reads of blob values read only the value
+## E-0164 · 2026-12-21 · Discovery · Point reads of blob values read only the value
 
 **Context.** In-process benchmarks against RocksDB (BENCHMARKS.md,
 "Storage engine against RocksDB and Bf-Tree") put Zeta's point reads of
@@ -4943,9 +4943,9 @@ one thread and from 386 k to 857 k/s on four, with p99.9 falling from
 value lies in the same one made no measurable difference on the RAM
 disk.
 
-## E-0164 · 2026-12-21 · Decision · Values reaching the bottom are rewritten in key order
+## E-0165 · 2026-12-21 · Decision · Values reaching the bottom are rewritten in key order
 
-*Reversed by E-0171: the rewrite and compaction parts are removed.*
+*Reversed by E-0172: the rewrite and compaction parts are removed.*
 
 **Context.** With values in blob files (E-0102), a scan of 1 KiB values
 ran at 9 k scans of 100 per second against 13 k for RocksDB, which keeps
@@ -4994,7 +4994,7 @@ output level point into are no longer rewritten, so values already
 sorted at the bottom stay put. New tests cover parts taken by several
 workers at once.
 
-## E-0165 · 2026-12-21 · Discovery · Freeing replaced versions in the background
+## E-0166 · 2026-12-21 · Discovery · Freeing replaced versions in the background
 
 **Context.** Zeta's worst write in the in-process benchmark was 8-15 ms
 with 128 B values, against 0.3 ms for RocksDB. Timing each step of a
@@ -5014,7 +5014,7 @@ over three runs, and in most runs to 0.1-2 ms. One spike of about 4 ms
 per run remains with 1 KiB values, inside the buffering of a batch's
 inserts (copying into a fresh 1 MiB chunk); it was not traced further.
 
-## E-0166 · 2026-12-21 · Discovery · Value-only point reads slowed a server whose data fits in its cache
+## E-0167 · 2026-12-21 · Discovery · Value-only point reads slowed a server whose data fits in its cache
 
 **Context.** The full-system benchmark (W1-W5, W7 against Postgres, 3
 interleaved rounds; BENCHMARKS.md, "Against Postgres after the engine
@@ -5022,7 +5022,7 @@ work") showed this session's build 4-11% slower than the build it
 started from on W2-W7, though the engine had gained in process. W4
 fell from 8.3 k to 7.4 k requests per second, behind Postgres's 8.0 k.
 
-**Cause.** E-0163 made a point read of a blob value read the value
+**Cause.** E-0164 made a point read of a blob value read the value
 alone. In process, with 1 GiB of values and a 256 MiB cache, that
 avoided reading 32 times the bytes. In the server benchmark all 200 MB
 of values fit in the 1 GiB cache: reading whole regions had cached
@@ -5032,16 +5032,16 @@ needed one read per value, so the cache stayed cold for longer.
 **Change.** A point read reads whole regions until the cache first has
 to evict, and values alone after that. Measured over 3 interleaved
 rounds of W2-W5 (single node): the starting build, this change, and
-this change without the bottom-level rewrite of E-0164 are within noise
+this change without the bottom-level rewrite of E-0165 are within noise
 of each other (W2 34.5 k / 34.7 k / 33.5 k, W4 8.2 k / 8.1 k / 8.2 k).
 So the rewrite costs the server nothing visible, and the in-process gain
-of E-0163 stays (point reads of 1 KiB values 319 k/s on one thread).
+of E-0164 stays (point reads of 1 KiB values 319 k/s on one thread).
 
 **Lesson.** An engine change has to be measured in the server as well:
 the in-process harness keeps far more data than cache, the server
 benchmark far less.
 
-## E-0167 · 2026-12-21 · Discovery · Block cache shards were the index scan's bottleneck
+## E-0168 · 2026-12-21 · Discovery · Block cache shards were the index scan's bottleneck
 
 **Context.** Zeta and Postgres were level on W4, the index range scan of
 100 records (8.2 k against 8.0 k requests per second), the one workload
@@ -5062,7 +5062,7 @@ per second (+9%), p50 2.4 → 2.1 ms, but p99 5.3 → 7.0-7.5 ms: with the
 locks gone, requests queue elsewhere. Not yet measured in the 2-CPU
 containers of the comparison with Postgres.
 
-## E-0168 · 2026-12-21 · Decision · Memtables filter point reads by key hash
+## E-0169 · 2026-12-21 · Decision · Memtables filter point reads by key hash
 
 **Context.** A point read looks in the active memtable and each frozen
 one before the runs, taking each one's read lock and searching its
@@ -5083,7 +5083,7 @@ k → 30.3-31.3 k requests per second (+7%); W1 (point reads by primary
 key) unchanged at 222-225 k, as the load generator on the same machine
 limits it.
 
-## E-0169 · 2026-12-21 · Dead end · A cache-line-blocked bloom filter gained nothing measurable
+## E-0170 · 2026-12-21 · Dead end · A cache-line-blocked bloom filter gained nothing measurable
 
 **Context.** In a profile of the index scan (W4), the run point lookup
 was the largest CPU cost, and its bloom filter probes 7 bits spread over
@@ -5102,9 +5102,9 @@ attributed to the lookup is the block search's key comparisons and the
 binary search of the block index, whose first keys are separate heap
 allocations.
 
-## E-0170 · 2026-12-21 · Decision · Search a run's block index by key heads
+## E-0171 · 2026-12-21 · Decision · Search a run's block index by key heads
 
-**Context.** After E-0169 showed that the bloom filter's probes were not
+**Context.** After E-0170 showed that the bloom filter's probes were not
 the cost of a run lookup, the binary search of the block index stood
 out: each step compared against a block's first key, a heap allocation
 of its own, so a lookup in a run of thousands of blocks took a dozen
@@ -5124,20 +5124,20 @@ point reads 302-311 k → 359-366 k a second on one thread (+18%) and
 881-897 k → 1,003-1,019 k on four (+14%, against RocksDB's 848 k on this
 data); scans of 100 keys 39-43 k → 44.5-45.5 k.
 
-The same change follows the review of E-0166-E-0168: a cache too small
+The same change follows the review of E-0167-E-0169: a cache too small
 to hold a block now counts as full, so point reads stop reading regions
 they cannot keep, and the write view of `replace_all` makes its
 memtable with the smallest filter.
 
 
-## E-0171 · 2026-12-21 · Reversal · Level 0 batches by cost; scans read spans instead of values rewritten in key order
+## E-0172 · 2026-12-21 · Reversal · Level 0 batches by cost; scans read spans instead of values rewritten in key order
 
-Reverses E-0164.
+Reverses E-0165.
 
-**Context.** After E-0163-E-0170, Zeta still trailed RocksDB on write
+**Context.** After E-0164-E-0171, Zeta still trailed RocksDB on write
 amplification at both value sizes measured: 4.4× against 3.1× with 128 B
 values, and 2.2× against 1.5× (RocksDB with blob files) with 1 KiB ones.
-At 1 KiB the cause was E-0164's own rewrite of values into key order,
+At 1 KiB the cause was E-0165's own rewrite of values into key order,
 which also cost a worst write of 4-6 ms and 21% more disk. At 128 B,
 RocksDB's compaction statistics (`rocksdb.stats`, now printed under
 `ENGINE_TRACE`) and a trace of Zeta's compactions gave the cause. Both
@@ -5179,11 +5179,11 @@ of 8 runs, larger batches slowed overwrites by a third, since writers
 were paced while level 0 filled.
 
 **Result.** In process on a RAM disk, 3 interleaved rounds, medians,
-against the build before (E-0170) and RocksDB's three shapes
+against the build before (E-0171) and RocksDB's three shapes
 (`bench-results/engines-20261221b.jsonl`). Throughput is per second,
 followed by p99 latency:
 
-| | E-0170 | E-0171 | RocksDB | RocksDB blob files | RocksDB universal |
+| | E-0171 | E-0172 | RocksDB | RocksDB blob files | RocksDB universal |
 |---|---|---|---|---|---|
 | 1 KiB load | 962 k | **1,020 k** | 722 k | 747 k | 720 k |
 | 1 KiB overwrite | 927 k | **994 k** | 667 k | 713 k | 661 k |
@@ -5202,7 +5202,7 @@ followed by p99 latency:
 | 128 B on disk | **807 MiB** | 858 MiB | 821 MiB | 821 MiB | 1,154 MiB |
 | 128 B worst write | 1.1 ms | 0.8 ms | **0.3 ms** | **0.3 ms** | **0.3 ms** |
 
-The E-0171 column is the build after the review below (label `e161r`;
+The E-0172 column is the build after the review below (label `e161r`;
 `e161` is the build before it). Zeta now leads every throughput figure.
 What it still trails is tail latency: the p99 of a single thread's
 first pass of point reads over 1 KiB values (9.1 µs against 5.0; on a
@@ -5245,20 +5245,20 @@ small beside the data and wait for the cap. The crash test's bound on
 level 0 follows the new stall limit. The pacer's tests keep the same
 pressures, scaled to the new threshold.
 
-## E-0172 · 2026-12-21 · Decision · Search blocks by key heads; let scans trigger level-0 compaction
+## E-0173 · 2026-12-21 · Decision · Search blocks by key heads; let scans trigger level-0 compaction
 
 **Context.** With data that fits in the block cache (1 M keys of
 128 bytes), Bf-Tree, a B-tree, served point reads faster than Zeta
 (944 k against 763 k a second on one thread) and RocksDB served scans of
 100 keys faster (37 k against 29 k). A profile of Zeta's point reads
 showed `memcmp` in each block's binary search as the largest cost. Its
-scans merged the 5 small level-0 runs that E-0171's larger batches
+scans merged the 5 small level-0 runs that E-0172's larger batches
 leave waiting at rest, over data the overwrites had doubled.
 
 **Change.** A block, when parsed, keeps the length of the prefix its
 keys share and, for each key, the 4 bytes after it as a big-endian
 number padded with zeros; a search compares those and reads whole keys
-only on a tie, as the block index has since E-0170. Nothing on disk
+only on a tie, as the block index has since E-0171. Nothing on disk
 changes. Eight-byte heads were faster with the data in the cache but
 cost 2-4% past it, since cached blocks hold 5% fewer entries; four
 bytes kept most of the gain and lost little of that.
@@ -5282,7 +5282,7 @@ as a trial.
 **Result.** In process on a RAM disk, runs not disturbed by other load
 on the machine (3 of 5 rounds were):
 
-| | E-0171 | E-0172 | RocksDB | Bf-Tree |
+| | E-0172 | E-0173 | RocksDB | Bf-Tree |
 |---|---|---|---|---|
 | 1 M × 128 B get, 1 thread | 743-771 k | 883-918 k | 473-479 k | 944-1,006 k |
 | 1 M × 128 B get, 4 threads | 2.43-2.60 M | 3.05-3.07 M | 1.42-1.65 M | 2.95 M |
@@ -5310,11 +5310,11 @@ writes slower (overwrites 318-514 k, with pauses up to 347 ms from its
 collector), scans slower (13-18 k), and must hold every key in memory,
 so it is a reference point, not a direction.
 
-## E-0173 · 2026-12-21 · Dead end · Prefix-compressed run blocks, for hashed keys
+## E-0174 · 2026-12-21 · Dead end · Prefix-compressed run blocks, for hashed keys
 
 **Context.** The denser block format of the proposal (A14, from the
 B-tree paper and RocksDB's blocks) has two halves: search heads, done in
-E-0170 and E-0172, and storing less on disk. Every entry stored its
+E-0171 and E-0173, and storing less on disk. Every entry stored its
 whole key and a fixed 17-byte header.
 
 **Trial.** Each entry stored how many bytes its key shares with the
@@ -5323,7 +5323,7 @@ varints (run format 3). A block read from disk was expanded into the
 usual in-memory layout, so searches, cursors and the cache were
 unchanged. The code is on the branch `trial/prefix-blocks`.
 
-**Result.** In process on a RAM disk, interleaved with E-0172 (2 runs
+**Result.** In process on a RAM disk, interleaved with E-0173 (2 runs
 each, a busy machine): disk 326 → 307 MiB with 1 M keys of 128 bytes
 and 858 → 779 MiB with 4 M, but 1,040 → 1,029 MiB with 1 KiB values,
 whose values are in blob files; write amplification 1.6 → 1.5x and
@@ -5338,9 +5338,9 @@ indexes, keys within a table) would gain more; RocksDB also keeps
 blocks compressed in its cache, which holds more data per byte but
 decodes on every read. Revisit when such keys are measured (T-082).
 
-## E-0174 · 2026-12-21 · Decision · One read path for large values
+## E-0175 · 2026-12-21 · Decision · One read path for large values
 
-**Context.** Since E-0163 a large value could be read three ways: from
+**Context.** Since E-0164 a large value could be read three ways: from
 an 8 KiB region of its blob file held in the block cache, a mode that
 lasted only until the cache first had to evict; from an uncached span
 (scans); or alone (point reads), cached on its second miss. The region
@@ -5363,9 +5363,9 @@ on one thread and 626 → 604 k/s on four, skewed reads on four threads
 difference is within the runs' spread; with 4 M keys of 128 B, which
 have no blob values, results were the same.
 
-## E-0175 · 2026-12-21 · Decision · Align run blocks to pages; benchmark on Linux with jemalloc
+## E-0176 · 2026-12-21 · Decision · Align run blocks to pages; benchmark on Linux with jemalloc
 
-**Context.** E-0163-E-0173 were measured on a RAM disk, where the page
+**Context.** E-0164-E-0174 were measured on a RAM disk, where the page
 cache held every byte and a miss cost about a microsecond (T-083). On a
 device, with the page cache bypassed (macOS) or capped (a Linux
 container with 1 GiB of memory), Zeta read 4-16 times as many device
@@ -5421,22 +5421,22 @@ RAM disk alignment changed nothing (writes 1.59-1.78 M/s against 1.60
 M/s, point reads 381-386 k/s against 371-385 k/s) and disk grew 1%.
 
 **Tried and dropped: a lower level-0 cap.** More level-0 runs mean more
-filter checks and more cursors per scan, so the cap of 12 (E-0171) was
+filter checks and more cursors per scan, so the cap of 12 (E-0172) was
 tried at 8 and 4. At 8, with or without alignment, overwrites of 128 B
 values fell from 1.56-1.76 M/s to 0.90-1.22 M/s, as each level-0 merge
 rewrites level 1, and reads were no better; at 4, overwrites fell to
 0.68 M/s with 4.4x write amplification. The cap stays at 12.
 
-**Re-validated on the device (T-083).** E-0171's reversal of the
+**Re-validated on the device (T-083).** E-0172's reversal of the
 key-order value rewrite holds: on Linux with 1 KiB values the rewrite
 loaded 20-35% slower, wrote 2.3x against 1.3x, and its scans read 595
-KiB from the device against 253 KiB. E-0173's rejection of
+KiB from the device against 253 KiB. E-0174's rejection of
 prefix-compressed blocks holds for hashed keys: 9% less disk, and the
 same or slower point reads (4-thread reads 15% slower with 128 B).
 
-## E-0176 · 2026-12-21 · Decision · Run and blob files are read without the kernel's readahead
+## E-0177 · 2026-12-21 · Decision · Run and blob files are read without the kernel's readahead
 
-**Context.** After E-0175, Zeta still read several times RocksDB's
+**Context.** After E-0176, Zeta still read several times RocksDB's
 device bytes per scan on Linux. Counting the bytes the engine asked for
 against those the device delivered (1 GiB container, 4 M keys of
 128 B) showed the kernel reading ahead: a scan asked for 72 KiB and the
@@ -5472,9 +5472,9 @@ interleaved rounds, medians, against the same build without the hint):
 Read tails fell with the bytes: point reads' p99 on one thread with
 128 B values went from 41 to 16 µs. Writes did not change.
 
-## E-0177 · 2026-12-21 · Decision · The Pebble harness is removed
+## E-0178 · 2026-12-21 · Decision · The Pebble harness is removed
 
-Pebble was added to the engine comparison (E-0175) to learn from it.
+Pebble was added to the engine comparison (E-0176) to learn from it.
 On Linux it trailed RocksDB and Zeta almost everywhere, often by
 several times (BENCHMARKS.md; research/pebble.md, section 9), so as a
 reference point it adds nothing RocksDB does not, and keeping a Go
@@ -5484,9 +5484,9 @@ and the research note stay. What Zeta takes from Pebble's design
 (research/pebble.md, section 10) is unaffected: those ideas never
 depended on its measured speed.
 
-## E-0178 · 2026-12-21 · Reversal · Reads no longer trigger compaction
+## E-0179 · 2026-12-21 · Reversal · Reads no longer trigger compaction
 
-Reverses the second half of E-0172, which let scans set off a level-0
+Reverses the second half of E-0173, which let scans set off a level-0
 merge once they had paid its cost, as LevelDB does for seeks. Measured
 on Linux past the page cache (2 rounds, with 4 M keys of 128 B), the
 trigger made scans after the writes 22% faster (12.2 k against 9.9 k a
@@ -5511,4 +5511,4 @@ small values is level 0's run count, which this did not change for
 scans during writes. If reads should trigger work again, the designs
 to try are a merge that is abandoned as soon as write debt appears, or
 one that merges level-0 runs only with each other, leaving level 1 to
-write-paced compaction. Block heads, the first half of E-0172, stay.
+write-paced compaction. Block heads, the first half of E-0173, stay.
