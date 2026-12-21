@@ -1956,6 +1956,15 @@ impl Replica {
         // that does not apply here would leave this replica's view of the
         // group wrong, so it stops the replica rather than being skipped.
         let conf = self.node.apply_conf_change(&cc).map_err(io_err)?;
+        if self.is_leader() && !conf.voters.contains(&self.id()) {
+            // A leader that applies its own removal: elected with the
+            // change already in its log, after the leader that proposed it
+            // was lost. raft-rs keeps it leader, and panics on its next
+            // commit; it steps down instead, and the remaining voters elect
+            // one of their own.
+            let term = self.term();
+            self.node.raft.become_follower(term, raft::INVALID_ID);
+        }
         let log = self.node.mut_store();
         log.set_conf_state(conf, index);
         log.flush()?;

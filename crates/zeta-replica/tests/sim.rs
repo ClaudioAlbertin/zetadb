@@ -70,9 +70,16 @@ fn scale() -> u64 {
 fn seeds(n: u64) -> Vec<u64> {
     match std::env::var("ZETA_SEED").ok().and_then(|s| s.parse().ok()) {
         Some(s) => vec![s],
-        None => (0..n * scale()).collect(),
+        None => (0..n * scale())
+            .chain(REGRESSIONS.iter().copied().filter(|s| *s >= n * scale()))
+            .collect(),
     }
 }
+
+/// Seeds that once found a bug, run at every scale (R-VER-6). 61: a
+/// follower whose removal was in its log, not yet applied, was elected,
+/// then applied its own removal as leader, which raft-rs does not survive.
+const REGRESSIONS: &[u64] = &[61];
 
 fn tuning() -> Tuning {
     Tuning {
@@ -2568,6 +2575,77 @@ fn power_loss_after_a_write(cut_leader: bool) {
     eprintln!("leader cut off: {cut_leader}; ran {ran}, the follower forgot the write in {lost}");
     if std::env::var("ZETA_SEED").is_err() {
         assert!(lost > 0, "no rebooted follower forgot the write");
+    }
+}
+
+/// Regression (E-0186): a voter elected with its own removal in its log,
+/// not yet applied: here the leader hands over to it right after
+/// proposing the removal (a crash of the leader just after committing it
+/// does the same). Applying the removal as leader must not stop it
+/// (raft-rs keeps it leader, then panics); it steps down, and the others
+/// elect a leader of their own.
+// spec: R-REPL-4, R-VER-6
+#[test]
+fn a_leader_that_applies_its_own_removal_steps_down() {
+    let (mut led, mut ran) = (0, 0);
+    let seeds = match std::env::var("ZETA_SEED") {
+        Ok(_) => seeds(1),
+        Err(_) => (0..48 * scale()).filter(|&s| !replicated(s)).collect(),
+    };
+    for seed in seeds {
+        let mut sim = Sim::new(seed);
+        sim.faults = false;
+        sim.clients_on = false;
+        sim.create_schema();
+        let leader = |sim: &Sim| {
+            (1..=NODES).find(|id| {
+                sim.nodes[(*id - 1) as usize]
+                    .replica
+                    .as_ref()
+                    .is_some_and(|r| r.is_leader())
+            })
+        };
+        let voter = |sim: &Sim, of: u64, id: u64| {
+            sim.nodes[(of - 1) as usize]
+                .replica
+                .as_ref()
+                .is_some_and(|r| r.conf().0.contains(&id))
+        };
+        let mut l = None;
+        for _ in 0..5000 {
+            sim.step();
+            l = leader(&sim);
+            if l.is_some() {
+                break;
+            }
+        }
+        let l = l.unwrap_or_else(|| panic!("seed {seed}: no leader"));
+        let x = if l == 1 { 2 } else { 1 };
+        let r = sim.nodes[(l - 1) as usize].replica.as_mut().unwrap();
+        assert!(
+            r.propose_conf_change(MemberChange::Remove(x)),
+            "seed {seed}"
+        );
+        r.transfer_leader(x);
+        sim.ready(l);
+        ran += 1;
+        let mut x_led = false;
+        for _ in 0..20_000 {
+            sim.step();
+            if let Some(n) = leader(&sim) {
+                x_led |= n == x && voter(&sim, x, x);
+                if n != x && !voter(&sim, n, x) && !voter(&sim, x, x) {
+                    break;
+                }
+            }
+        }
+        led += u64::from(x_led);
+        let n = leader(&sim).unwrap_or_else(|| panic!("seed {seed}: no leader at the end"));
+        assert_ne!(n, x, "seed {seed}: the removed voter still leads");
+    }
+    eprintln!("ran {ran}, the removed voter was elected in {led}");
+    if std::env::var("ZETA_SEED").is_err() {
+        assert!(led > 0, "no removed voter was ever elected");
     }
 }
 

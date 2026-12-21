@@ -5987,3 +5987,22 @@ write on the leader and one follower, cuts that follower's power, and
 either keeps the leader or cuts it off. Removing the resend, the
 heartbeat rule or the recovery rule makes that test fail. No test yet
 builds the uncovered-entries case itself (TODO T-088).
+
+## E-0186 · 2026-12-21 · Discovery · A leader can apply its own removal
+
+Affects: R-REPL-4, E-0185.
+
+A voter can be elected with its own removal already in its log but not
+yet applied. That happens when the leader that proposed the removal is
+lost right after committing it, before the removed voter learns the
+commit index. Once the new leader applies the change, raft-rs 0.7 keeps
+it as leader, and its own code marks that branch as untested. The next
+commit then panics, because the leader is missing from its own progress
+table. `must_hand_off` only stops a leader from proposing its own
+removal; it does nothing about this case. A leader that applies its own
+removal now steps down, and the remaining voters elect a leader among
+themselves.
+
+A `replicated` simulation seed found it (61, now a regression seed). The
+same sequence can happen in a durable cluster when the leader crashes;
+the `replicated` seeds just reached it first.

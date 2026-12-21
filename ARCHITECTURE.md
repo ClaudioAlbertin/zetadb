@@ -1000,6 +1000,9 @@ grow without limit.
   use 10 ms.
 - Election timeouts are drawn from Zeta's seeded generator, not raft-rs's
   `thread_rng`.
+- A leader that applies its own removal steps down (E-0186): it can be
+  elected with the removal in its log before it learns it committed, and
+  raft-rs would keep it leader.
 
 #### Forgetful nodes (`--durability replicated`, E-0185)
 
@@ -1569,9 +1572,11 @@ flowchart LR
 - One seed in four runs `Durability::Replicated` with a writer that
   writes and syncs as separate steps. A machine loses power there only
   while every other node is up, out of recovery and synced: the single
-  failure the mode promises to survive. A scenario test cuts a
-  follower's power after a write and either keeps or cuts off the
-  leader.
+  failure the mode promises to survive. Scenario tests cut a follower's
+  power after a write and either keep or cut off the leader, and elect
+  a voter whose removal is in its log (E-0186).
+- `REGRESSIONS` lists seeds that once found a bug; they run at every
+  scale.
 
 **Range simulation** (`ranges_sim.rs`, E-0082). Three nodes, each a
 `Store` of three ranges.
