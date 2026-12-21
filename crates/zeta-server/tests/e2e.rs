@@ -2623,8 +2623,9 @@ async fn nodes_are_removed_evacuated_and_admitted() {
             panic!("never: {what}: {:?}", c.nodes().await);
         }
     };
-    let n = wait("every node reported its zone", |n| {
-        n.len() == 4 && n.iter().all(|n| !n.zone.is_empty() && n.member)
+    // Live as the meta range's leader sees them, whichever node is asked.
+    let n = wait("every node reported its zone and is live", |n| {
+        n.len() == 4 && n.iter().all(|n| !n.zone.is_empty() && n.member && n.live)
     })
     .await;
     assert_eq!(

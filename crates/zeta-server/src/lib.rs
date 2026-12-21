@@ -3110,8 +3110,12 @@ async fn run(
             }
         }
     }
-    // Kept to forward a read this replica is not fresh enough for.
-    let original = (mode.is_some() || feed).then(|| req.clone());
+    // Only the meta range's leader knows which nodes are live.
+    let lists =
+        matches!(&req.op, Some(Op::Nodes(n)) if n.action() == pb::nodes_request::Action::List);
+    // Kept to forward a read this replica is not fresh enough for, or a
+    // listing of nodes to the meta range's leader.
+    let original = (mode.is_some() || feed || lists).then(|| req.clone());
     let origin = wire::origin_from_pb(req.origin)?;
     let op = req
         .op
@@ -3318,6 +3322,9 @@ async fn run(
         )?,
         Op::Nodes(n) => {
             if n.action() == pb::nodes_request::Action::List {
+                if ctx.leaders[range as usize].load(Ordering::Relaxed) != ctx.id {
+                    return redirect(ctx, range, original, flags, deadline).await;
+                }
                 return Ok(pb::Response {
                     ts: 0,
                     result: Some(R::Nodes(node_list(ctx))),
@@ -3453,7 +3460,8 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
                 zone: info.map(|n| n.zone.clone()).unwrap_or_default(),
                 removed: info.is_some_and(|n| n.removed),
                 member: voters.iter().any(|&v| slot_of(v) == slot),
-                live: live.iter().any(|&v| slot_of(v) == slot),
+                // This node is live: it is answering.
+                live: slot == ctx.cfg.id || live.iter().any(|&v| slot_of(v) == slot),
             }
         })
         .collect();
