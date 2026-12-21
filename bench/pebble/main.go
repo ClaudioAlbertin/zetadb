@@ -419,6 +419,8 @@ func main() {
 	user := 2 * keys * uint64(24+valueLen())
 	fmt.Printf("%-8s in all       %s\n", name, wrote(w0, ok, user))
 
+	// What the engine writes while only reads run.
+	r0, rok := ioField("write_bytes")
 	reads(db, name, 1, keys, uniform)
 	reads(db, name, 4, keys, uniform)
 	reads(db, name, 1, keys, absent)
@@ -431,6 +433,7 @@ func main() {
 		reads(db, name, 4, keys, hot)
 	}
 	scans(db, name, keys)
+	fmt.Printf("%-8s reads        %s\n", name, wrote(r0, rok, user))
 	if st, err := os.ReadFile("/proc/self/status"); err == nil {
 		for _, l := range strings.Split(string(st), "\n") {
 			if v, ok := strings.CutPrefix(l, "VmHWM:"); ok {

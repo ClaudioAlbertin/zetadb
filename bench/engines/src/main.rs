@@ -853,6 +853,9 @@ fn main() {
     let user = 2 * keys * (key(0).len() + value_len()) as u64;
     println!("{name:8} in all       {}", wrote(w0, user));
 
+    // What the engine writes while only reads run: compaction left over,
+    // and any that reads set off (Zeta's scans, E-0162).
+    let r0 = disk_written();
     reads(&e, &name, 1, keys, Reads::Uniform);
     reads(&e, &name, 4, keys, Reads::Uniform);
     // ENGINE_WARM: point reads once more, once the cache has seen them all,
@@ -867,6 +870,8 @@ fn main() {
         reads(&e, &name, 4, keys, Reads::Hot);
     }
     scans(&*e, &name, keys);
+    println!("{name:8} reads        {}", wrote(r0, user));
+    println!("{name:8} after reads {}", e.shape());
     if let Some(m) = peak_rss_mib() {
         println!("{name:8} memory       peak {m} MiB");
     }
