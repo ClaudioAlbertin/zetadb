@@ -88,6 +88,8 @@ const BACKGROUND_COMPACTIONS: usize = 1;
 /// Flushes that run at once. A flush spends about half its time waiting for
 /// its data to reach the disk; a second one writes meanwhile (E-0059).
 const MAX_FLUSHES: usize = 2;
+/// Most replaced versions kept for background work to free.
+const MAX_RETIRED: usize = 64;
 /// Most key-range parts a compaction that rewrites values is split into,
 /// so that idle background workers share the rewriting (E-0154). It gets
 /// one part per file's worth of values to rewrite, up to this.
@@ -193,6 +195,14 @@ pub struct Lsm {
     flushing: Mutex<Vec<Arc<Memtable>>>,
     /// Signalled whenever a flush ends, whether it installed or not.
     flushed: Condvar,
+    /// Replaced versions, kept until no reader holds them, then freed by
+    /// background work: otherwise whichever reader or writer dropped the
+    /// last reference paid for freeing what only that version held, a
+    /// flushed memtable (6 ms in a write, for small values) or removed
+    /// runs and blob files, whose last close frees their data (4 ms)
+    /// (E-0155). At most [`MAX_RETIRED`]; past that the replacing thread
+    /// frees what it can.
+    retired: Mutex<Vec<Arc<Version>>>,
     /// Held shared by each compaction and exclusively by `replace_all`,
     /// which must not run alongside any.
     merge: RwLock<()>,
@@ -390,6 +400,7 @@ impl Lsm {
             chunks: Mutex::new(Vec::new()),
             flushing: Mutex::new(Vec::new()),
             flushed: Condvar::new(),
+            retired: Mutex::new(Vec::new()),
             merge: RwLock::new(()),
             claimed: Mutex::new(Claims::default()),
             parts: Mutex::new(std::collections::VecDeque::new()),
@@ -420,8 +431,19 @@ impl Lsm {
     }
 
     fn update(&self, f: impl FnOnce(&Version) -> Version) {
-        let mut cur = self.current.write().expect("version lock poisoned");
-        *cur = Arc::new(f(&cur));
+        let old = {
+            let mut cur = self.current.write().expect("version lock poisoned");
+            let new = Arc::new(f(&cur));
+            std::mem::replace(&mut *cur, new)
+        };
+        let full = {
+            let mut r = self.retired.lock().expect("retired lock poisoned");
+            r.push(old);
+            r.len() > MAX_RETIRED
+        };
+        if full {
+            self.free_retired();
+        }
     }
 
     /// A consistent snapshot of the latest committed state.
@@ -585,6 +607,12 @@ impl Lsm {
         self.claimed.lock().expect("claim lock poisoned").runs.len()
     }
 
+    /// Replaced versions not yet freed: a reader still holds them, or
+    /// background work has not run since none does.
+    pub fn retired(&self) -> usize {
+        self.retired.lock().expect("retired lock poisoned").len()
+    }
+
     /// Frozen memtables waiting for a flush.
     pub fn frozen(&self) -> usize {
         self.version().frozen.len()
@@ -644,6 +672,7 @@ impl Lsm {
     /// disjoint runs and key ranges. Returns whether there was anything to
     /// do.
     pub fn background_work(&self) -> Result<bool> {
+        self.free_retired();
         if self.flush_one()? {
             return Ok(true);
         }
@@ -658,6 +687,23 @@ impl Lsm {
             return Ok(false);
         }
         self.compact_one()
+    }
+
+    /// Free the replaced versions nothing but `retired` holds, outside its
+    /// lock.
+    fn free_retired(&self) {
+        let free: Vec<Arc<Version>> = {
+            let mut r = self.retired.lock().expect("retired lock poisoned");
+            if r.iter().all(|m| Arc::strong_count(m) > 1) {
+                return;
+            }
+            let (free, keep) = std::mem::take(&mut *r)
+                .into_iter()
+                .partition(|m| Arc::strong_count(m) == 1);
+            *r = keep;
+            free
+        };
+        drop(free);
     }
 
     fn new_file(&self) -> u64 {
@@ -789,16 +835,25 @@ impl Lsm {
         relocate: HashSet<u64>,
         fill: impl FnOnce(&mut Splitter<'_>) -> Result<()>,
     ) -> Result<Vec<Arc<Run>>> {
-        self.write_runs_sorting(split, blobs, relocate, HashSet::new(), fill)
+        self.write_runs_sorting(
+            split,
+            blobs,
+            relocate,
+            self.file_bytes(),
+            HashSet::new(),
+            fill,
+        )
     }
 
-    /// As `write_runs`, also rewriting every value in a blob file of
-    /// `sort` into the output's own blob file, in key order.
+    /// As `write_runs`, with `budget` bytes of values to relocate, also
+    /// rewriting every value in a blob file of `sort` into the output's own
+    /// blob file, in key order.
     fn write_runs_sorting(
         &self,
         split: u64,
         blobs: bool,
         relocate: HashSet<u64>,
+        budget: u64,
         sort: HashSet<u64>,
         fill: impl FnOnce(&mut Splitter<'_>) -> Result<()>,
     ) -> Result<Vec<Arc<Run>>> {
@@ -812,7 +867,7 @@ impl Lsm {
             blob: None,
             blob_num: None,
             relocate,
-            budget: self.file_bytes(),
+            budget,
             buf: Vec::new(),
             sort,
             ahead: Vec::new(),
@@ -1555,6 +1610,11 @@ impl Splitter<'_> {
                     .clone();
                 let size = file.len().map_err(se)?;
                 let n = SORT_CHUNK.max(len).min(size.saturating_sub(off));
+                if n < len {
+                    return Err(Error::Corruption(format!(
+                        "blob file {num:016x}: value at {off} runs past its end"
+                    )));
+                }
                 let i = match self.ahead.iter().position(|(n, ..)| *n == num) {
                     Some(i) => i,
                     None if self.ahead.len() < SORT_FILES => {
@@ -1676,11 +1736,15 @@ impl Compaction<'_> {
             // rewritten in key order (E-0154): flushes write each memtable's
             // values to a file of their own, so neighbouring keys' values
             // end up spread over many files, and a scan would read one
-            // place per value. Values already below stay where they are,
-            // so each value is rewritten once.
+            // place per value. Values in files that any run at or below
+            // the output level points into were sorted when they got there
+            // and stay where they are, so a value is rewritten once, and
+            // again only if the tree grows a level beneath it.
             let sort: HashSet<u64> = if bottom && from < out {
+                let v = lsm.version();
                 let below: HashSet<u64> = self.inputs[self.upper..]
                     .iter()
+                    .chain(v.levels.iter().skip(out - 1).flatten())
                     .flat_map(|r| r.blobs.iter().map(|b| b.num))
                     .collect();
                 self.inputs[..self.upper]
@@ -1692,8 +1756,9 @@ impl Compaction<'_> {
                 HashSet::new()
             };
             let horizon = lsm.horizon();
-            let parts: Vec<Arc<Part>> = self
-                .split(&sort)
+            let ranges = self.split(&sort);
+            let budget = lsm.file_bytes() / ranges.len() as u64;
+            let parts: Vec<Arc<Part>> = ranges
                 .into_iter()
                 .map(|(lo, hi)| {
                     Arc::new(Part {
@@ -1703,6 +1768,7 @@ impl Compaction<'_> {
                         horizon,
                         bottom,
                         relocate: relocate.clone(),
+                        budget,
                         sort: sort.clone(),
                         result: Mutex::new(None),
                     })
@@ -1807,6 +1873,8 @@ struct Part {
     horizon: u64,
     bottom: bool,
     relocate: HashSet<u64>,
+    /// Its share of the compaction's budget for relocated values.
+    budget: u64,
     sort: HashSet<u64>,
     /// Its output runs once done.
     result: Mutex<Option<Result<Vec<Arc<Run>>>>>,
@@ -1826,6 +1894,7 @@ impl Lsm {
             self.file_bytes(),
             false,
             p.relocate.clone(),
+            p.budget,
             p.sort.clone(),
             |s| {
                 while let Some(r) = merge.next_raw(|k, ts, v| {
@@ -1844,11 +1913,25 @@ impl Lsm {
 
     /// Do a part and record its result.
     fn do_part(&self, p: &Part) {
+        /// Records a failure if the part panics, so its compaction does
+        /// not wait for it forever.
+        struct Done<'a>(&'a Lsm, &'a Part);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let mut r = self.1.result.lock().unwrap_or_else(|e| e.into_inner());
+                if r.is_none() {
+                    *r = Some(Err(Error::Storage("a compaction part panicked".into())));
+                }
+                drop(r);
+                // Under the queue's lock, so a waiting compaction cannot
+                // miss it.
+                let _q = self.0.parts.lock().unwrap_or_else(|e| e.into_inner());
+                self.0.parted.notify_all();
+            }
+        }
+        let _done = Done(self, p);
         let r = self.merge_part(p);
         *p.result.lock().expect("part lock poisoned") = Some(r);
-        // Under the queue's lock, so a waiting compaction cannot miss it.
-        let _q = self.parts.lock().expect("parts lock poisoned");
-        self.parted.notify_all();
     }
 
     /// Do a compaction's parts, sharing them with idle workers, and return

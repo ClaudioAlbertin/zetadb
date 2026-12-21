@@ -1599,3 +1599,92 @@ fn values_reach_the_bottom_in_key_order() {
         }
     }
 }
+
+/// Compactions that rewrite values into key order are split into parts,
+/// which several background workers take at once while a writer goes on
+/// (E-0154). Every read matches a model, during and after, and after a
+/// reopen.
+// spec: R-STOR-3
+#[test]
+fn compaction_parts_shared_by_workers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for seed in seeds(3) {
+        let mut rng = SimRng::new(seed);
+        let vfs = SimVfs::new();
+        let opts = LsmOptions {
+            memtable_bytes: 64 << 10,
+            max_frozen: 3,
+            size_ratio: 4,
+            ..LsmOptions::default()
+        };
+        let lsm = Arc::new(Lsm::open(Arc::new(vfs.clone()), "s", opts.clone()).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let workers: Vec<_> = (0..3)
+            .map(|_| {
+                let (lsm, stop) = (lsm.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if !lsm.background_work().unwrap() {
+                            std::thread::yield_now();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut model = Model::new();
+        for tag in 1..=300u64 {
+            lsm.write(|w| {
+                for _ in 0..20 {
+                    let k = format!("k{:04}", rng.range(0, 2000)).into_bytes();
+                    let n = rng.range(400, 1500) as usize;
+                    let v = rng.bytes(n);
+                    w.insert(&k, &v)?;
+                    model.insert(k, v);
+                }
+                Ok(())
+            })
+            .unwrap();
+            lsm.make_room().unwrap();
+            if lsm.active_bytes() >= lsm.memtable_bytes() {
+                lsm.freeze(tag);
+            }
+            if tag % 50 == 0 {
+                assert_eq!(full(&lsm.read()), model, "seed {seed} tag {tag}");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(full(&lsm.read()), model, "seed {seed}");
+        lsm.freeze(301);
+        while lsm.background_work().unwrap() {}
+        drop(lsm);
+        let lsm = Lsm::open(Arc::new(vfs.clone()), "s", opts).unwrap();
+        assert_eq!(full(&lsm.read()), model, "seed {seed}: after reopen");
+    }
+}
+
+/// A replaced version, and the flushed memtable or removed runs only it
+/// holds, is freed by background work, not by whichever reader drops the
+/// last view of it: freeing a memtable of small values once took a writer
+/// 6 ms (E-0155).
+// spec: R-LAT-1
+#[test]
+fn flushed_memtables_are_freed_in_the_background() {
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "s", LsmOptions::default()).unwrap();
+    lsm.write(|w| w.insert(b"a", b"1")).unwrap();
+    let view = lsm.read();
+    lsm.freeze(1);
+    while lsm.background_work().unwrap() {}
+    assert_eq!(
+        lsm.retired(),
+        1,
+        "a view still holds the version before the freeze"
+    );
+    assert_eq!(view.get(b"a").unwrap(), Some(b"1".to_vec()));
+    drop(view);
+    assert_eq!(lsm.retired(), 1, "dropping the view does not free it");
+    lsm.background_work().unwrap();
+    assert_eq!(lsm.retired(), 0, "background work frees it");
+}

@@ -142,16 +142,24 @@ impl Engine for Zeta {
         if wait > 0 {
             std::thread::sleep(Duration::from_nanos(wait));
         }
+        let trace = std::env::var_os("ENGINE_TRACE").is_some();
+        if trace && wait > 2_000_000 {
+            eprintln!("slow: paced {:.1} ms, debt {debt:?}", wait as f64 / 1e6);
+        }
         let mut tag = self.tag.lock().unwrap();
         *tag += 1;
         let (frozen, levels) = (self.lsm.frozen(), self.lsm.levels());
         let t = Instant::now();
         self.lsm.make_room().unwrap();
         let el = t.elapsed();
+        if trace && el > Duration::from_millis(2) {
+            eprintln!("slow: make_room {el:?}, {frozen} frozen");
+        }
         if el > Duration::from_millis(20) {
             let levels: Vec<usize> = levels.iter().map(|l| l.0).collect();
             eprintln!("stall {el:?} in make_room: {frozen} frozen, runs by level {levels:?}");
         }
+        let t = Instant::now();
         self.lsm
             .write(|w| {
                 for (k, v) in kvs {
@@ -160,8 +168,15 @@ impl Engine for Zeta {
                 Ok(())
             })
             .unwrap();
+        if trace && t.elapsed() > Duration::from_millis(2) {
+            eprintln!("slow: write {:?}", t.elapsed());
+        }
+        let t = Instant::now();
         if self.lsm.active_bytes() >= self.lsm.memtable_bytes() {
             self.lsm.freeze(*tag);
+        }
+        if trace && t.elapsed() > Duration::from_millis(2) {
+            eprintln!("slow: freeze {:?}", t.elapsed());
         }
     }
     fn get(&self, key: &[u8]) -> bool {

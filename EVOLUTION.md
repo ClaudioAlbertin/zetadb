@@ -4982,3 +4982,33 @@ reads were slower. Parts apply only to compactions that rewrite values.
 remain when the benchmark settles; a canonical settled shape would make
 the comparison steadier.
 
+**Review follow-up (same day).** A fresh review of the change found that a
+corrupt pointer could panic in the sorting read and leave the
+compaction waiting forever for its part; the read now returns a
+corruption error, and a part that panics records an error. The budget
+for relocating garbage was given to each part whole, four times the
+bound; parts now share it. Values in files that runs at or below the
+output level point into are no longer rewritten, so values already
+sorted at the bottom stay put. New tests cover parts taken by several
+workers at once.
+
+## E-0155 · 2026-12-21 · Discovery · Freeing replaced versions in the background
+
+**Context.** Zeta's worst write in the in-process benchmark was 8-15 ms
+with 128 B values, against 0.3 ms for RocksDB. Timing each step of a
+write showed the time inside the commit, once per memtable. The writer
+holds a read view of the state, and when a flush has installed meanwhile,
+dropping that view dropped the last reference to the flushed memtable,
+so the writer freed its 440 thousand entries: about 6 ms. Removed runs
+and blob files cost the same way: the last close of a deleted file frees
+its data, up to 4 ms.
+
+**Change.** Every version that is replaced goes on a list, and background
+work frees those that nothing else holds any more. At most 64 wait;
+beyond that, the thread that replaces a version frees what it can.
+
+**Result.** The worst write with 128 B values fell from 15.4 ms to 5.5 ms
+over three runs, and in most runs to 0.1-2 ms. One spike of about 4 ms
+per run remains with 1 KiB values, inside the buffering of a batch's
+inserts (copying into a fresh 1 MiB chunk); it was not traced further.
+

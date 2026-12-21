@@ -826,8 +826,11 @@ fsynced before it is installed.
   pointers, except into the bottom of a key range: there the values that
   come from the level above are rewritten, in key order, into the
   compaction's own blob file, read from their files in 256 KiB chunks
-  (E-0154). Each value is so rewritten once, and neighbouring keys' values
-  end up in a few files instead of one per flush. Readers resolve pointers through the block cache, which holds
+  (at most 16 files at a time per part). Values in files that runs at or
+  below the output level point into stay put, so a value is rewritten
+  once, and again only if the tree grows a level beneath it (E-0154);
+  neighbouring keys' values end up in a few files instead of one per
+  flush. Readers resolve pointers through the block cache, which holds
   blob files in 32 KiB regions beside blocks, so a scan brings in
   neighbouring values with one read; a scanning cursor keeps its last
   region and serves the next value from it without a lookup. A point read
@@ -839,7 +842,8 @@ fsynced before it is installed.
   each; the manifest (format 3 on) lists those references and every live
   blob file with its size. A compaction whose inputs point into a file at
   least half garbage copies those values into its own blob file, up to
-  one output file's worth per compaction. When nothing is due, a run
+  one output file's worth per compaction (shared among its parts). When
+  nothing is due, a run
   pointing into such a file is rewritten in its own level, which
   collects garbage behind runs that only ever move down. A blob file no
   run points to is removed after the manifest that drops it is durable;
@@ -855,7 +859,12 @@ fsynced before it is installed.
   values into key order is split into key-range parts, one per 64 MiB of
   values up to 4, which idle workers take from a queue (`Lsm::parts`);
   the compacting worker runs any part nobody has taken and waits only for
-  parts in progress, then installs them all at once. A writer over the
+  parts in progress, then installs them all at once. A part that fails or
+  panics records an error, and the compaction then removes every part's
+  output. A replaced version is freed by background work once no reader
+  holds it (at most 64 wait), never by the reader or writer that drops
+  the last reference, so none of them pays for freeing a flushed memtable
+  or closing removed files (E-0155). A writer over the
   frozen-memtable limit waits for the oldest flush in progress, and
   flushes itself only when none is (E-0058).
 - Cursors read ahead on a cache miss: one block, then twice as many at

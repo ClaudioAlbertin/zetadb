@@ -139,6 +139,10 @@ Absent-key reads fell from 4.9 M to 3.2 M, but they track how many
 level-0 runs happen to remain after settling (3 against 2 here), not the
 change. Small values take the same path as before.
 
+**Replaced versions freed in the background** (E-0155), medians of 3
+runs: the worst write with 128 B values fell from 15.4 ms to 5.5 ms, and
+other cells did not move beyond run-to-run noise (1 KiB scans 14 k).
+
 ## Raft log write path (2026-12-21)
 
 A prototype of the log's write path (`bench/logwrite`, run by
