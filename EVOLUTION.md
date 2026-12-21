@@ -5471,3 +5471,15 @@ interleaved rounds, medians, against the same build without the hint):
 
 Read tails fell with the bytes: point reads' p99 on one thread with
 128 B values went from 41 to 16 µs. Writes did not change.
+
+## E-0167 · 2026-12-21 · Decision · The Pebble harness is removed
+
+Pebble was added to the engine comparison (E-0165) to learn from it.
+On Linux it trailed RocksDB and Zeta almost everywhere, often by
+several times (BENCHMARKS.md; research/pebble.md, section 9), so as a
+reference point it adds nothing RocksDB does not, and keeping a Go
+harness in step with the Rust one costs effort on every benchmark
+change. Its harness and build script are removed; its recorded results
+and the research note stay. What Zeta takes from Pebble's design
+(research/pebble.md, section 10) is unaffected: those ideas never
+depended on its measured speed.

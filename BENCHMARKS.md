@@ -129,8 +129,8 @@ container (OrbStack on an M1 Pro) limited to 4 CPUs and 1 GiB of memory,
 which caps the page cache too, so data beyond each engine's own cache
 costs device reads: `scripts/bench-engines-linux.sh`. The volume is a
 file on the Mac's SSD, so compare engines, not hosts. Every engine
-allocates with jemalloc. Pebble is v2.1.7 (`bench/pebble`, the same
-workload and settings in Go). Zeta is the build of E-0162; its
+allocates with jemalloc. Pebble is v2.1.7, run by a Go harness with
+the same workload and settings, since removed (E-0167). Zeta is the build of E-0162; its
 aligned column adds E-0164 and blocks aligned to pages (E-0165). Medians of 3 interleaved rounds; device bytes read per
 operation in brackets. Raw rows: `bench-results/engines-20261221-linux-je.jsonl`.
 

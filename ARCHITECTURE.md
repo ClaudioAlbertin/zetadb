@@ -1146,10 +1146,6 @@ How to build Zeta and start a node, a cluster or a Kubernetes deployment.
   measured on a device. `scripts/bench-engines-linux.sh` builds and runs
   the comparison in a Linux container whose memory limit (1 GiB) also
   caps the page cache, with RocksDB's C++ allocations on jemalloc too.
-  `bench/pebble` runs the same workload on Pebble v2 (Go, built by
-  `scripts/build-pebble-linux.sh`), with the same keys, seeds, settings
-  and output, as the engine `pebble`: name its binary in `ENGINE_BIN`,
-  as it is not in the default engine list.
 - The Raft log's write path, on its own: `bench/logwrite` (outside the
   workspace), run by `scripts/bench-logwrite.sh`.
 - `scripts/bench-stage2.sh` runs prebuilt Linux binaries when
