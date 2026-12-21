@@ -3,7 +3,9 @@
 //! ```text
 //! block*  index  bloom  footer
 //!
-//! block  := entry* crc32c(entries):u32
+//! block  := entry* crc32c(entries):u32 zeros
+//!           zeros: up to the next multiple of 4096 bytes in the file
+//!           (E-0165), so each block starts on a page
 //! entry  := kind:u8 klen:u32 vlen:u32 ts:u64 key value
 //!           kind: 0 put, 1 delete (no value), 2 range delete (value: the
 //!           exclusive end key; reserved for range-scoped snapshot installs,
@@ -54,6 +56,25 @@ pub const MIN_BLOB: usize = 512;
 const ENTRY_HEADER: usize = 17;
 /// Target block size. Small blocks keep point reads cheap.
 const BLOCK: usize = 4096;
+/// Blocks start at multiples of this, the page size of Linux and of most
+/// SSDs, padded with zeros in between (E-0165).
+const ALIGN: u64 = 4096;
+
+/// Whether a run's blocks lie before its index, in order, within the file,
+/// each after its predecessor or its padding. Runs written before E-0165
+/// have no padding, and stay readable. The padding is in no CRC, and no
+/// read parses it.
+fn blocks_in_order(index: &[(Vec<u8>, u64, u32)], index_off: u64) -> bool {
+    let padded = |end: u64, at: u64| at >= end && at - end < ALIGN;
+    let mut end = 0;
+    for (_, off, len) in index {
+        if !padded(end, *off) || *len < 4 {
+            return false;
+        }
+        end = off + u64::from(*len);
+    }
+    padded(end, index_off)
+}
 /// Finished blocks are written to the file in chunks of about this size.
 const WRITE_CHUNK: usize = 1 << 20;
 /// A run being written is synced every this many bytes.
@@ -150,6 +171,13 @@ impl RunWriter {
                 || (self.last.as_slice() == key && ts < self.last_ts),
             "run entries ascend by key, then descend by timestamp"
         );
+        // An entry that would take the block past [`BLOCK`] starts the next
+        // one, so blocks fit their 4 KiB pages; a larger entry gets a
+        // block of its own.
+        let need = ENTRY_HEADER + key.len() + value.map_or(0, <[u8]>::len) + 4;
+        if self.block_first.is_some() && self.out.len() - self.block_start + need > BLOCK {
+            self.finish_block()?;
+        }
         self.last.clear();
         self.last.extend_from_slice(key);
         self.last_ts = ts;
@@ -167,9 +195,6 @@ impl RunWriter {
             out.extend_from_slice(v);
         }
         self.hashes.push(hash(key));
-        if self.out.len() - self.block_start >= BLOCK {
-            self.finish_block()?;
-        }
         Ok(())
     }
 
@@ -181,7 +206,11 @@ impl RunWriter {
         self.out.extend_from_slice(&crc.to_le_bytes());
         let len = self.out.len() - self.block_start;
         self.index.push((first, self.off, len as u32));
-        self.off += len as u64;
+        // Zeros to the next page, so every block starts on one and a
+        // block read is one page read, never two (E-0165).
+        let pad = (ALIGN - (self.off + len as u64) % ALIGN) % ALIGN;
+        self.out.resize(self.out.len() + pad as usize, 0);
+        self.off += len as u64 + pad;
         self.block_start = self.out.len();
         if self.out.len() >= WRITE_CHUNK {
             self.write_out()?;
@@ -446,15 +475,7 @@ impl Run {
             k: b[0],
             bits: b[1..].to_vec(),
         };
-        // Blocks lie before the index, in order, within the file.
-        let mut end = 0;
-        for (_, off, len) in &index {
-            if *off != end || *len < 4 {
-                return Err(corrupt("bad block index", num));
-            }
-            end = off + *len as u64;
-        }
-        if end != index_off {
+        if !blocks_in_order(&index, index_off) {
             return Err(corrupt("bad block index", num));
         }
         let mut run = Run {
@@ -512,8 +533,8 @@ impl Run {
         Ok(b)
     }
 
-    /// Blocks `first..first + n`, with a single read, verified. Blocks are
-    /// contiguous in the file. With `fill_cache`, they are cached as well.
+    /// Blocks `first..first + n`, with a single read (padding between them
+    /// included), verified. With `fill_cache`, they are cached as well.
     fn read_blocks(&self, first: usize, n: usize, fill_cache: bool) -> Result<Vec<Arc<Block>>> {
         assert!(n > 0 && first + n <= self.index.len(), "blocks in range");
         let (_, start, _) = self.index[first];
@@ -534,7 +555,7 @@ impl Run {
             let at = (off - start) as usize;
             let block = buf
                 .get(at..at + *len as usize)
-                .ok_or_else(|| corrupt("blocks are not contiguous", self.num))?;
+                .ok_or_else(|| corrupt("blocks out of order", self.num))?;
             let b = Arc::new(Block::parse(block.to_vec(), self.num)?);
             if fill_cache {
                 self.cache.insert(self.num, *off, b.clone());
@@ -1579,6 +1600,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    // spec: R-STOR-1, R-STOR-2; E-0165: every block starts on a page, the
+    // padding between blocks is skipped, and every entry reads back, with
+    // entries larger than a block and runs reopened from their file.
+    #[test]
+    fn blocks_start_on_pages() {
+        use crate::vfs::Vfs;
+        let vfs = crate::vfs::SimVfs::new();
+        let file = vfs.open("r").unwrap();
+        let mut w = RunWriter::new(file.clone(), 1).unwrap();
+        let mut rng = 3u64;
+        let mut entries = Vec::new();
+        for i in 0..3000u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let len = if rng.is_multiple_of(50) {
+                5000 + rng as usize % 4000
+            } else {
+                rng as usize % 300
+            };
+            let (k, v) = (i.to_be_bytes().to_vec(), vec![i as u8; len]);
+            w.add(&k, 1, Some(&v)).unwrap();
+            entries.push((k, v));
+        }
+        let cache = BlockCache::new(1 << 20);
+        let written = w.finish(cache.clone()).unwrap();
+        let run = Run::open(file.clone(), 1, BlockCache::new(1 << 20)).unwrap();
+        assert_eq!(run.index.len(), written.index.len());
+        assert!(run.index.len() > 100);
+        for (_, off, len) in &run.index {
+            assert!(off.is_multiple_of(ALIGN), "block at {off}");
+            assert!(*len as usize <= BLOCK || *len as usize > 5000);
+        }
+        for (k, v) in &entries {
+            let got = run
+                .get_with(k, hash(k), u64::MAX, &mut |_, v| v.map(<[u8]>::to_vec))
+                .unwrap();
+            assert_eq!(got, Some(Some(v.clone())), "key {k:?}");
+        }
+        let mut c = RunCursor::new(&run, Bound::Unbounded, Bound::Unbounded, false, None);
+        c.advance().unwrap();
+        let mut n = 0;
+        while let Some(k) = c.key() {
+            assert_eq!(k, entries[n].0.as_slice());
+            n += 1;
+            c.advance().unwrap();
+        }
+        assert_eq!(n, entries.len());
+        let mut c = RunCursor::new(&run, Bound::Unbounded, Bound::Unbounded, true, None);
+        c.advance().unwrap();
+        while let Some(k) = c.key() {
+            n -= 1;
+            assert_eq!(k, entries[n].0.as_slice());
+            c.advance().unwrap();
+        }
+        assert_eq!(n, 0);
+        // A byte of padding changed goes unread; a byte of a block is
+        // caught by its CRC.
+        let (_, off, len) = run.index[0];
+        let pad = off + u64::from(len);
+        assert!(run.index[1].1 > pad, "the first block is padded");
+        file.write(pad, &[7]).unwrap();
+        let reopened = Run::open(file.clone(), 1, BlockCache::new(1 << 20)).unwrap();
+        let k = &entries[0].0;
+        let read = |r: &Run| r.get_with(k, hash(k), u64::MAX, &mut |_, v| v.map(<[u8]>::to_vec));
+        assert!(read(&reopened).is_ok());
+        file.write(off + 5, &[7]).unwrap();
+        let reopened = Run::open(file, 1, BlockCache::new(1 << 20)).unwrap();
+        assert!(matches!(read(&reopened), Err(Error::Corruption(_))));
+    }
+
+    // spec: R-STOR-1, R-STOR-2; E-0165: the index check accepts blocks
+    // laid end to end (runs written before E-0165) and padded to pages,
+    // and rejects overlaps, gaps of a page or more, and short blocks.
+    #[test]
+    fn block_index_checks_order_and_padding() {
+        let ix = |b: &[(u64, u32)]| {
+            b.iter()
+                .map(|&(o, l)| (Vec::new(), o, l))
+                .collect::<Vec<_>>()
+        };
+        assert!(blocks_in_order(&ix(&[(0, 4000), (4000, 3000)]), 7000));
+        assert!(blocks_in_order(&ix(&[(0, 4000), (4096, 3000)]), 8192));
+        assert!(blocks_in_order(&ix(&[(0, 9000), (12288, 100)]), 16384));
+        assert!(blocks_in_order(&ix(&[]), 0));
+        assert!(
+            !blocks_in_order(&ix(&[(0, 4000), (3999, 3000)]), 8192),
+            "overlap"
+        );
+        assert!(
+            !blocks_in_order(&ix(&[(0, 4000), (8096, 3000)]), 12288),
+            "gap"
+        );
+        assert!(
+            !blocks_in_order(&ix(&[(0, 4000), (4096, 3000)]), 7095),
+            "index inside"
+        );
+        assert!(
+            !blocks_in_order(&ix(&[(0, 4000), (4096, 3000)]), 11192),
+            "index far"
+        );
+        assert!(!blocks_in_order(&ix(&[(0, 3)]), 4096), "short");
+        assert!(
+            !blocks_in_order(&ix(&[(4096, 100)]), 8192),
+            "first not at 0"
+        );
     }
 
     // spec: R-STOR-1 (only verified blocks are cached); E-0157, E-0164

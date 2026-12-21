@@ -5363,3 +5363,73 @@ on one thread and 626 → 604 k/s on four, skewed reads on four threads
 difference is within the runs' spread; with 4 M keys of 128 B, which
 have no blob values, results were the same.
 
+## E-0165 · 2026-12-21 · Decision · Align run blocks to pages; benchmark on Linux with jemalloc
+
+**Context.** E-0153-E-0163 were measured on a RAM disk, where the page
+cache held every byte and a miss cost about a microsecond (T-081). On a
+device, with the page cache bypassed (macOS) or capped (a Linux
+container with 1 GiB of memory), Zeta read 4-16 times as many device
+bytes as RocksDB per point read and per scan. Three causes showed up.
+
+**Unaligned blocks.** Blocks were cut at the first entry that took them
+past 4 KiB and laid end to end, so most straddled two pages, and a
+block read cost two page reads (on macOS, whose pages are 16 KiB, often
+a 16 KiB read). Blocks now stay within 4 KiB (an entry that would
+overflow starts the next block, a larger one gets a block of its own)
+and each starts on a 4 KiB boundary of its file, zeros filling the gap,
+as RocksDB's `block_align` does. Runs written before stay readable:
+the index check accepts a gap of 0-4095 bytes between blocks. The run
+format number stays 2, so a binary from before this change refuses an
+aligned run as a corrupt index; Zeta is unreleased, so nothing depends
+on that. Padding costs little, because values of 512 bytes or more go
+to blob files and run entries stay under about 600 bytes unless keys
+are long (with 128 B values, 1% of disk); entries of 2-4 KiB, possible
+only with long keys, would waste up to half of each block.
+
+**The benchmark's allocator.** engine-compare ran Zeta on glibc's
+malloc, while the server uses jemalloc (E-0106). glibc's per-thread
+arenas kept the block cache's freed blocks: Zeta's memory grew from
+300 to 746 MiB over the read passes with a 256 MiB cache, against 446
+MiB on jemalloc (and 341 MiB with one glibc arena, which halved
+4-thread reads). Under a memory limit those bytes come out of the page
+cache, so every Linux comparison overstated Zeta's device reads.
+engine-compare now allocates with jemalloc, and the Linux script
+preloads jemalloc for RocksDB's C++ allocations, as RocksDB is commonly
+deployed.
+
+**Measured** on Linux (a container with 1 GiB of memory and 4 CPUs,
+jemalloc, 3 interleaved rounds against the build before):
+
+| | before | aligned |
+|---|---|---|
+| 4 M × 128 B: device bytes per point read | 6.3-6.6 KiB | 4.0-4.2 KiB |
+| point reads, 4 threads | 473-530 k/s | 553-606 k/s |
+| skewed reads (90% to 10% of keys), 4 threads | 477-542 k/s | 581-657 k/s |
+| overwrites | 1.48-1.56 M/s | 1.52-1.71 M/s |
+| 1 M × 1 KiB: device bytes per scan of 100 | 241-256 KiB | 125-172 KiB |
+| skewed reads, 4 threads | 1.02-1.03 M/s | 1.12-1.27 M/s |
+| overwrites | 686-742 k/s | 693-732 k/s |
+
+With 128 B values the aligned build's rounds ended with level 0 holding
+runs and the build before's with it empty, which made absent-key reads
+(0.9-1.0 M/s against 2.7-2.8 M/s) and scans (9-10 k/s against 16-18 k/s)
+look worse. Against a round of the build before that ended with level 0
+holding runs as well, the aligned build was better on every read: point
+reads 155-172 against 137 k/s (8.4 KiB a read from the device), scans
+9-10 against 8.3 k/s, absent keys 0.9-1.0 against 0.8 M/s (T-083). On a
+RAM disk alignment changed nothing (writes 1.59-1.78 M/s against 1.60
+M/s, point reads 381-386 k/s against 371-385 k/s) and disk grew 1%.
+
+**Tried and dropped: a lower level-0 cap.** More level-0 runs mean more
+filter checks and more cursors per scan, so the cap of 12 (E-0161) was
+tried at 8 and 4. At 8, with or without alignment, overwrites of 128 B
+values fell from 1.56-1.76 M/s to 0.90-1.22 M/s, as each level-0 merge
+rewrites level 1, and reads were no better; at 4, overwrites fell to
+0.68 M/s with 4.4x write amplification. The cap stays at 12.
+
+**Re-validated on the device (T-081).** E-0161's reversal of the
+key-order value rewrite holds: on Linux with 1 KiB values the rewrite
+loaded 20-35% slower, wrote 2.3x against 1.3x, and its scans read 595
+KiB from the device against 253 KiB. E-0163's rejection of
+prefix-compressed blocks holds for hashed keys: 9% less disk, and the
+same or slower point reads (4-thread reads 15% slower with 128 B).

@@ -877,8 +877,16 @@ fsynced before it is installed.
 - Cursors read ahead on a cache miss: one block, then twice as many at
   each further miss, up to 64 blocks (256 KiB) in one read. Merges read
   the same way but leave the block cache alone.
-- A run is blocks of 4 KiB with a CRC each, then a block index and a bloom
-  filter (10 bits per key), which stay in memory, then a footer.
+- A run is blocks with a CRC each, then a block index and a bloom filter
+  (10 bits per key), which stay in memory, then a footer. A block holds
+  at most 4 KiB, unless one entry is larger: an entry that would overflow
+  a block starts the next, and one larger than 4 KiB has a block of its
+  own. Each block starts on a 4 KiB boundary of its file, zeros filling
+  the gap, so reading a block of 4 KiB or less reads one page, not two
+  (E-0165). No CRC covers the padding, and no read parses it; it counts
+  in a run's size, where output runs are cut. Opening a run accepts gaps
+  of 0-4095 bytes, so runs written before E-0165, end to end, stay
+  readable.
 - Compaction is leveled, as in RocksDB (E-0057). Level 0 holds flushed
   runs, which overlap; all of them are merged with the level-1 runs they
   overlap once there are at least 4 holding, with the values they point
