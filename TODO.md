@@ -290,7 +290,21 @@ How to use it:
   decisions about I/O shape: E-0161's reversal of the key-order value
   rewrite (E-0154), the 8 KiB scan span, value caching on a second miss,
   E-0163's rejection of prefix-compressed blocks, and the Bf-Tree and
-  hash-log verdicts. Record any that flip as reversals.
+  hash-log verdicts. Record any that flip as reversals. Done on Linux
+  (E-0165): E-0161 and E-0163 hold. Left: the scan span, value caching
+  on a second miss, and the Bf-Tree and hash-log verdicts.
+- T-082 · 2026-12-21 · Scans read far more from the device than
+  RocksDB's: on Linux with a 1 GiB limit, 81 KiB against 12 KiB per scan
+  of 100 with 128 B values, 258 KiB against 79 KiB with 1 KiB values
+  (E-0165). Find where the bytes go (read-ahead doubling to 256 KiB,
+  level-0 cursors, blob spans) before changing anything.
+- T-083 · 2026-12-21 · Benchmarks read right after the writes, so their
+  reads depend on where the level-0 cycle stood when the writes ended:
+  with 4 M keys of 128 B, the same build read 137 or 171 k/s and scanned
+  8 or 18 k/s depending on whether level 0 held runs (E-0165). Make the
+  comparison independent of it, for example by reading both after a
+  settle that leaves level 0 empty and with level 0 half full, for every
+  engine alike.
 - T-080 · 2026-12-21 · Prefix-compressed run blocks (E-0163, branch
   `trial/prefix-blocks`) saved 6-9% of disk with hashed keys and cost 7%
   of in-cache point reads. Measure them with keys that share long

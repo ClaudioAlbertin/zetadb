@@ -78,6 +78,58 @@ newest W3, W4 and W5 cells are in the table above. The Zeta-only run
 after the change feed index is in "Zeta with the change feed index"
 below.
 
+## Storage engines on Linux, past the page cache, with Pebble (2026-12-21, E-0165)
+
+The tables below this one ran on a RAM disk, where the page cache holds
+every byte: they answer CPU questions only (T-081). These ran in a Linux
+container (OrbStack on an M1 Pro) limited to 4 CPUs and 1 GiB of memory,
+which caps the page cache too, so data beyond each engine's own cache
+costs device reads: `scripts/bench-engines-linux.sh`. The volume is a
+file on the Mac's SSD, so compare engines, not hosts. Every engine
+allocates with jemalloc. Pebble is v2.1.7 (`bench/pebble`, the same
+workload and settings in Go). Zeta is the build of E-0162; its
+aligned column adds E-0164 and blocks aligned to pages (E-0165). Medians of 3 interleaved rounds; device bytes read per
+operation in brackets. Raw rows: `bench-results/engines-20261221-linux-je.jsonl`.
+
+1 M keys, 1 KiB values:
+
+| | Zeta | RocksDB | RocksDB blob | Pebble |
+|---|---|---|---|---|
+| load | **670 k** | 560 k | 465 k | 173 k |
+| overwrite | **690 k** | 396 k | 393 k | 129 k |
+| get, 1 thread | **178 k** (4.9 KiB) | 147 k (3.9) | 147 k (2.0) | 108 k (3.4) |
+| get, 4 threads | **682 k** | 519 k | 564 k | 145 k |
+| skewed get, 4 threads | 968 k | 737 k | **1,007 k** | 169 k |
+| get of absent keys | **5,507 k** | 1,589 k | 2,358 k | 115 k |
+| scan of 100 | 6 k (258 KiB) | **8 k** (79) | 4 k (57) | 6 k (134) |
+| write amplification | **1.3×** | 3.2× | 1.4× | 4.1× |
+
+4 M keys, 128 B values:
+
+| | Zeta | Zeta, aligned | RocksDB | Pebble |
+|---|---|---|---|---|
+| load | **1,638 k** | 1,633 k | 752 k | 753 k |
+| overwrite | 1,602 k | 1,535 k | 715 k | 670 k |
+| get, 1 thread | 159 k (6.9 KiB) | 170 k (4.1) | **180 k** (1.2) | 143 k (1.2) |
+| get, 4 threads | 523 k | 603 k | **658 k** | 177 k |
+| skewed get, 4 threads | 533 k | 647 k | **710 k** | 181 k |
+| get of absent keys | **2,753 k** | 940 k* | 1,015 k | 128 k |
+| scan of 100 | 18 k (81 KiB) | 9 k* (152) | **20 k** (12) | **20 k** (28) |
+| write amplification | 3.1× | 2.3×* | 2.9× | 3.9× |
+
+The aligned column (E-0165) is from a later run of 3 rounds,
+`engines-20261221-linux-je3.jsonl`. \* Its rounds ended with level 0
+holding runs, and the build before's with level 0 empty, which shifts
+absent-key reads, scans and write amplification more than alignment
+does (T-083): against a round of the build before that ended with level
+0 holding runs, the aligned build was faster on every read.
+
+Pebble's 4-thread reads barely beat its 1-thread reads once they reach
+the device (p99 270-390 µs); in memory they doubled. Its compaction
+never reached zero debt, so settling ended at the 20 s limit with files
+left in level 0. Its value separation (blob files) is experimental in v2
+and off by default, so it was left off.
+
 ## Storage engine against RocksDB and Bf-Tree (2026-12-21)
 
 In process, natively on macOS (M1 Pro), on a RAM disk so that iterating

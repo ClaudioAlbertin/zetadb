@@ -13,7 +13,10 @@
 # limit. ENGINE_DIRECT is not used: Zeta has no O_DIRECT path, so RocksDB
 # alone would skip the page cache. Under OrbStack the volume is still a
 # file on macOS: device latency and fsync cost are the host's, so compare
-# engines, not hosts.
+# engines, not hosts. Every engine allocates with jemalloc: the Rust ones
+# through engine-compare's global allocator (the server's, E-0106),
+# RocksDB's C++ through the C library's malloc, which LD_PRELOAD points
+# at the system's libjemalloc, as RocksDB is commonly deployed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=${1:?usage: bench-engines-linux.sh <out.jsonl> [rounds] [engines] [configs]}
@@ -37,5 +40,6 @@ docker run --rm --cpus "${CPUS:-4}" --memory "${MEM:-1g}" --memory-swap "${MEM:-
   -e LABEL="${LABEL:-linux}" -e ROUND0="${ROUND0:-0}" \
   -e ENGINE_HOT=1 \
   "$IMG" \
-  bash -c "command -v python3 >/dev/null || (apt-get update -qq && apt-get install -y -qq python3 >/dev/null); \
+  bash -c "(command -v python3 && ldconfig -p | grep -q libjemalloc) >/dev/null || (apt-get update -qq && apt-get install -y -qq python3 libjemalloc2 >/dev/null); \
+           export LD_PRELOAD=\$(ldconfig -p | awk '/libjemalloc.so.2 /{print \$NF; exit}'); \
            scripts/bench-engines.sh /out/$(basename "$out") ${2:-1} ${3:-zeta,rocksdb,rocksdb-blob} ${4:-1000000:1024,4000000:128} /data"

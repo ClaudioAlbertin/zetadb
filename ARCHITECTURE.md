@@ -1120,13 +1120,24 @@ How to build Zeta and start a node, a cluster or a Kubernetes deployment.
   `hashlog`, a store with every key in memory and values in an
   append-only log, for comparison only).
   `scripts/bench-engines.sh` runs rounds of them, interleaved, and
-  `scripts/engines-table.py` makes the medians table; on macOS the
-  harness counts the bytes written from the process's own I/O counters.
+  `scripts/engines-table.py` makes the medians table. The harness counts
+  the bytes the process wrote and read from the device (macOS's
+  resource counters, Linux's `/proc/self/io`) and reports device bytes
+  per read and per scan. It allocates with jemalloc, as the server does
+  (E-0106, E-0165).
   `ENGINE_VALUE`, `ENGINE_MEMTABLE` and `ENGINE_SCANS` set the value
   size, memtable size and scan count; `ENGINE_TRACE` reports slow writes
   (and RocksDB's compaction statistics); `ENGINE_WARM` adds a second pass
-  of point reads, once the cache has seen them; `ENGINE_HOT` sends 90% of
-  reads to 1% of the keys.
+  of point reads, once the cache has seen them; `ENGINE_HOT` adds passes
+  that send 90% of reads to 10% of the keys; `ENGINE_DIRECT` bypasses
+  the page cache (F_NOCACHE for Zeta on macOS, direct I/O for RocksDB).
+  A RAM disk answers only CPU questions: decisions about I/O are
+  measured on a device. `scripts/bench-engines-linux.sh` builds and runs
+  the comparison in a Linux container whose memory limit (1 GiB) also
+  caps the page cache, with RocksDB's C++ allocations on jemalloc too.
+  `bench/pebble` runs the same workload on Pebble v2 (Go, built by
+  `scripts/build-pebble-linux.sh`), with the same keys, seeds, settings
+  and output, as the engine `pebble`.
 - The Raft log's write path, on its own: `bench/logwrite` (outside the
   workspace), run by `scripts/bench-logwrite.sh`.
 - `scripts/bench-stage2.sh` runs prebuilt Linux binaries when

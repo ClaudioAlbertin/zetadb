@@ -24,6 +24,14 @@ use std::time::{Duration, Instant};
 
 mod hashlog;
 
+// The server's allocator (E-0106), so Zeta and the other Rust engines run
+// as they would in production; glibc's per-thread arenas held 400 MiB of
+// freed cache blocks in a 4-thread read pass (E-0165). RocksDB's own C++
+// allocations use the C library's malloc: scripts/bench-engines-linux.sh
+// preloads jemalloc for them, as RocksDB is commonly deployed.
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use hdrhistogram::Histogram;
 use zeta_core::lsm::pace::Pacer;
 use zeta_core::lsm::{Lsm, LsmOptions};

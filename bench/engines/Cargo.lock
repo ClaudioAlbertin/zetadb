@@ -291,6 +291,7 @@ dependencies = [
  "libproc",
  "rocksdb",
  "rustix",
+ "tikv-jemallocator",
  "zeta-core",
  "zeta-server",
 ]
