@@ -91,10 +91,32 @@ generator for four hours cost about $3–4. Hetzner and Better Stack are
 cheaper but give no such guarantee; check with fsync measurements spread
 over a run.
 
+## An average node [analysis]
+
+The benchmarks compare systems on the same hardware, so the relative
+numbers matter more than absolute ones, and the hardware should be what
+most deployments run: a general-purpose VM with 2–4 vCPUs and 4–8 GB of
+memory, not a storage-optimised one. Its disk is one of two kinds, and
+fsync latency differs greatly between them:
+
+- local NVMe shared with the host's other VMs (Hetzner Cloud, Better
+  Stack Cloud);
+- network block storage (EBS gp3 on AWS, and the persistent volumes of
+  most managed Kubernetes clusters), slower per fsync and capped at a
+  baseline of IOPS and bandwidth **[unverified]**.
+
+Neighbours on a shared host add noise; interleaving the targets' runs
+(five per configuration) spreads it over all of them rather than
+favouring one. Burstable instances (AWS t-family, shared-vCPU plans that
+throttle) are not average under sustained load and would measure their
+CPU credits.
+
 ## What Zeta should take
 
-- Run routine multi-node benchmarks on an hourly provider with dedicated
-  vCPUs and local NVMe, created and deleted by a script per session.
+- Run routine multi-node benchmarks on average nodes (2–4 dedicated
+  vCPUs, 4–8 GB) on an hourly provider, created and deleted by a script
+  per session, with the targets' runs interleaved.
+- Cover both disk kinds in time: local NVMe and network block storage.
 - Measure fsync latency and CPU steal on a fresh server before the first
   run, and record them with the results.
 - Use AWS storage-optimised instances for numbers meant to be
