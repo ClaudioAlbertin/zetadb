@@ -113,12 +113,14 @@ Not done, carried forward:
 - **The state machine's storage blocks apply** during checkpoints (~190 ms
   stalls; E-0037). This is the top performance item; see "Storage decision"
   below.
-- **Close the storage engine's gap to RocksDB** (E-0052): mostly done.
-  In process on a RAM disk, Zeta now loads, overwrites and scans faster
-  than RocksDB, and reads points faster with 128 B values and level
-  with 1 KiB ones (6% behind from 4 threads; E-0153-E-0160,
-  BENCHMARKS.md). Left: its worst single write (5-6 ms against 0.3 ms)
-  and write amplification with small values (4.4× against 3.1×; T-074).
+- **Close the storage engine's gap to RocksDB** (E-0052): throughput and
+  write amplification done. In process on a RAM disk, Zeta now leads
+  RocksDB's three shapes on every throughput figure at 128 B and 1 KiB,
+  with the lowest write amplification at 1 KiB and level at 128 B
+  (E-0153-E-0161, BENCHMARKS.md). Left: tail latency, the p99 of a
+  first pass of single-thread point reads of 1 KiB values (9.1 µs
+  against 5.0) and the worst write with 128 B values (0.5-1.3 ms
+  against 0.3; T-074).
 - ~~**Snapshots** are one message, ≤ 256 MiB~~: fetched in chunks of about
   1 MiB with one in flight, from a pinned read view, written into runs
   as they arrive and installed in one commit (E-0077).
@@ -280,8 +282,9 @@ Still to do:
 
 - **Storage.** Decide the storage engine (Q-5) from what earlier stages
   measured. Large values already go to blob files (E-0102); point reads
-  of them read the value alone once the cache is full (E-0153, E-0156),
-  and the rest of their read cost is T-043.
+  of them read the value alone, uncached, once the cache is full, and
+  scans read a span per file (E-0153, E-0156, E-0161); the rest of their
+  read cost is T-043.
 - **Execution model.** Thread-per-core execution and io_uring, and a
   zero-allocation hot path (R-EXEC-*). A node scales with its cores, from
   2 to 64 (R-PERF-4): benchmark at several core counts, and remove the

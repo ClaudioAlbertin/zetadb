@@ -143,6 +143,34 @@ change. Small values take the same path as before.
 runs: the worst write with 128 B values fell from 15.4 ms to 5.5 ms, and
 other cells did not move beyond run-to-run noise (1 KiB scans 14 k).
 
+## Engine after level-0 batching and scan spans (2026-12-21, E-0161)
+
+The setup above, 3 interleaved rounds, medians: the build before (E-0160)
+against E-0161 and RocksDB's three shapes (raw rows:
+`bench-results/engines-20261221b.jsonl`). Throughput per second, p99 in
+brackets. The full table, with the worst writes, is in E-0161.
+
+| | E-0160 | E-0161 | RocksDB | RocksDB blob files | RocksDB universal |
+|---|---|---|---|---|---|
+| 1 KiB load | 962 k | **1,020 k** | 722 k | 747 k | 720 k |
+| 1 KiB overwrite | 927 k | **994 k** | 667 k | 713 k | 661 k |
+| 1 KiB get, 1 thread | 340 k (9.9 µs) | **426 k** (9.1) | 296 k (5.0) | 330 k (5.1) | 300 k (5.6) |
+| 1 KiB get, 4 threads | 950 k (10.4) | **1,229 k** (7.0) | 873 k (8.8) | 961 k (7.5) | 879 k (8.5) |
+| 1 KiB scan of 100 | 12 k | **20 k** | 13 k | 8 k | 15 k |
+| 1 KiB write amplification | 2.2× | **1.3×** | 3.8× | 1.5× | 3.5× |
+| 128 B load | 1,607 k | **1,647 k** | 942 k | 934 k | 957 k |
+| 128 B overwrite | 1,449 k | **1,622 k** | 891 k | 881 k | 841 k |
+| 128 B get, 1 thread | **358 k** | 356 k | 292 k | 288 k | 278 k |
+| 128 B get, 4 threads | 1,000 k | **1,005 k** | 869 k | 872 k | 873 k |
+| 128 B scan of 100 | **45 k** | 42 k | 28 k | 27 k | 20 k |
+| 128 B write amplification | 4.4× | **3.0×** | 3.1× | 3.1× | **3.0×** |
+| 128 B worst write | 1.1 ms | 0.8 ms | **0.3 ms** | **0.3 ms** | **0.3 ms** |
+
+The E-0161 column is the reviewed build (`e161r` in the raw rows). Zeta
+leads every throughput figure; it trails on the p99 of a first pass of
+single-thread point reads of 1 KiB values (on a second pass it leads,
+4.7 µs against 5.6) and on the worst write with 128 B values.
+
 ## Against Postgres after the engine work (2026-12-21)
 
 The Stage 2 setup above (Docker, 2 CPUs and 2 GiB per node, 200 k records

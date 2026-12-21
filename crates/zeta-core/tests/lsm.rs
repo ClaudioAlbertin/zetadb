@@ -339,7 +339,7 @@ fn run(seed: u64) {
             ctx(step)
         );
         let l0 = lsm.levels()[0].0;
-        assert!(l0 <= 20 + 4, "{}: {l0} runs in level 0", ctx(step));
+        assert!(l0 <= 36 + 4, "{}: {l0} runs in level 0", ctx(step));
     }
     while lsm.background_work().unwrap() {}
     assert_eq!(full(&lsm.read()), model, "{}: final state", ctx(3000));
@@ -565,28 +565,39 @@ fn bit_flips_are_detected() {
             f.read(at, &mut b).unwrap();
             b[0] ^= 1 << rng.range(0, 8);
             f.write(at, &b).unwrap();
-            let ctx = format!("seed {seed}: {name} byte {at}");
-            let lsm = match Lsm::open(Arc::new(copy), "state", opts.clone()) {
-                Err(Error::Corruption(_)) => continue,
-                Err(e) => panic!("{ctx}: open: {e}"),
-                Ok(l) => l,
-            };
-            let view = lsm.read();
-            for (k, v) in &model {
-                match view.get(k) {
-                    Ok(got) => assert_eq!(got.as_ref(), Some(v), "{ctx}: get"),
-                    Err(Error::Corruption(_)) => {}
-                    Err(e) => panic!("{ctx}: get: {e}"),
+            // With the default cache, and with one too small to hold
+            // anything, so that reads take the paths past a full cache:
+            // values read alone, and scans' spans in both directions.
+            for cache_bytes in [opts.cache_bytes, 0] {
+                let ctx = format!("seed {seed}: {name} byte {at}, cache {cache_bytes}");
+                let o = LsmOptions {
+                    cache_bytes,
+                    ..opts.clone()
+                };
+                let lsm = match Lsm::open(Arc::new(copy.clone()), "state", o) {
+                    Err(Error::Corruption(_)) => break,
+                    Err(e) => panic!("{ctx}: open: {e}"),
+                    Ok(l) => l,
+                };
+                let view = lsm.read();
+                for (k, v) in &model {
+                    match view.get(k) {
+                        Ok(got) => assert_eq!(got.as_ref(), Some(v), "{ctx}: get"),
+                        Err(Error::Corruption(_)) => {}
+                        Err(e) => panic!("{ctx}: get: {e}"),
+                    }
                 }
-            }
-            let mut got = Model::new();
-            match view.scan(Bound::Unbounded, Bound::Unbounded, false, |k, v| {
-                got.insert(k.to_vec(), v.to_vec());
-                Ok(true)
-            }) {
-                Ok(()) => assert_eq!(got, model, "{ctx}: scan"),
-                Err(Error::Corruption(_)) => {}
-                Err(e) => panic!("{ctx}: scan: {e}"),
+                for reverse in [false, true] {
+                    let mut got = Model::new();
+                    match view.scan(Bound::Unbounded, Bound::Unbounded, reverse, |k, v| {
+                        got.insert(k.to_vec(), v.to_vec());
+                        Ok(true)
+                    }) {
+                        Ok(()) => assert_eq!(got, model, "{ctx}: scan, reverse {reverse}"),
+                        Err(Error::Corruption(_)) => {}
+                        Err(e) => panic!("{ctx}: scan: {e}"),
+                    }
+                }
             }
         }
     }
@@ -1067,8 +1078,10 @@ fn deletions_reaching_the_bottom_are_dropped() {
     })
     .unwrap();
     assert_eq!(lsm.levels().len(), 2, "{:?}", lsm.levels());
-    // Delete it all over enough memtables to compact level 0.
-    for (tag, keys) in (0..200u64).collect::<Vec<_>>().chunks(50).enumerate() {
+    // Delete it all over enough memtables to compact level 0: runs of
+    // tombstones are small beside what they delete, so level 0 waits for
+    // its most runs, 12 (E-0161).
+    for (tag, keys) in (0..200u64).collect::<Vec<_>>().chunks(17).enumerate() {
         lsm.write(|w| {
             for i in keys {
                 w.remove(&i.to_be_bytes())?;
@@ -1518,14 +1531,15 @@ impl zeta_core::vfs::Vfs for CountingVfs {
     }
 }
 
-/// Values that reach the bottom level from above are rewritten there in
-/// key order (E-0154). Keys written in random order over many flushes
-/// leave neighbouring keys' values in as many blob files, one per flush;
-/// once compacted to the bottom, a short scan reads a few regions, not
-/// one per flush file. Everything reads back right, also after a reopen.
+/// Keys written in random order over many flushes leave neighbouring
+/// keys' values in as many blob files, one per flush, and compaction moves
+/// only their pointers. A scan still reads each file about once, not once
+/// per value: the values a file holds for a key range lie next to each
+/// other, and a scan keeps what it read last from each file (E-0161).
+/// Everything reads back right, also after a reopen.
 // spec: R-STOR-3
 #[test]
-fn values_reach_the_bottom_in_key_order() {
+fn scans_read_each_blob_file_once() {
     use std::sync::atomic::Ordering;
     for seed in seeds(2) {
         let mut rng = SimRng::new(seed);
@@ -1567,27 +1581,29 @@ fn values_reach_the_bottom_in_key_order() {
         }
         let levels = lsm.levels();
         assert_eq!(levels[0].0, 0, "seed {seed}: level 0 compacted, {levels:?}");
-        let short_scans = |lsm: &Lsm, rng: &mut SimRng| {
+        let scans = |lsm: &Lsm, rng: &mut SimRng| {
             reads.store(0, Ordering::Relaxed);
             let scans = 50u64;
             for _ in 0..scans {
-                let lo = format!("k{:05}", rng.range(0, 3980)).into_bytes();
+                let lo = format!("k{:05}", rng.range(0, 3800)).into_bytes();
                 let mut n = 0;
                 lsm.read()
                     .scan(Bound::Included(&lo[..]), Bound::Unbounded, false, |k, v| {
                         assert_eq!(model.get(k).map(|x| x.as_slice()), Some(v));
                         n += 1;
-                        Ok(n < 20)
+                        Ok(n < 200)
                     })
                     .unwrap();
             }
             reads.load(Ordering::Relaxed) as f64 / scans as f64
         };
-        // From 20 flush files, a scan of 20 keys would read about 18
-        // regions; in key order, a few per compaction that wrote them.
-        let per_scan = short_scans(&lsm, &mut rng);
+        // Fill the cache first: past it, scans read spans of their own.
+        scans(&lsm, &mut rng);
+        // 200 keys from 20 flush files: about 10 values of 1 KiB from
+        // each, two spans' worth; one read per value would be 200.
+        let per_scan = scans(&lsm, &mut rng);
         assert!(
-            per_scan <= 10.0,
+            per_scan <= 50.0,
             "seed {seed}: {per_scan} blob reads per scan"
         );
         assert_eq!(full(&lsm.read()), model, "seed {seed}");
@@ -1600,13 +1616,12 @@ fn values_reach_the_bottom_in_key_order() {
     }
 }
 
-/// Compactions that rewrite values into key order are split into parts,
-/// which several background workers take at once while a writer goes on
-/// (E-0154). Every read matches a model, during and after, and after a
-/// reopen.
+/// Several background workers flush and compact runs whose values are in
+/// blob files while a writer goes on. Every read matches a model, during
+/// and after, and after a reopen.
 // spec: R-STOR-3
 #[test]
-fn compaction_parts_shared_by_workers() {
+fn background_workers_compact_blob_values() {
     use std::sync::atomic::{AtomicBool, Ordering};
     for seed in seeds(3) {
         let mut rng = SimRng::new(seed);
@@ -1687,4 +1702,50 @@ fn flushed_memtables_are_freed_in_the_background() {
     assert_eq!(lsm.retired(), 1, "dropping the view does not free it");
     lsm.background_work().unwrap();
     assert_eq!(lsm.retired(), 0, "background work frees it");
+}
+
+/// Level 0 is compacted at 4 runs once they hold twice what level 1
+/// holds, and otherwise waits for 12 runs (E-0161): small runs over a
+/// large level 1 wait, large ones over a small level 1 do not.
+// spec: R-STOR-3
+#[test]
+fn level_zero_waits_for_a_batch_worth_its_cost() {
+    let opts = LsmOptions {
+        memtable_bytes: 16 << 10,
+        max_frozen: 4,
+        ..LsmOptions::default()
+    };
+    let flush_runs = |lsm: &Lsm, from: u64, runs: u64, per: u64, len: usize| {
+        for t in from..from + runs {
+            lsm.write(|w| {
+                for i in 0..per {
+                    w.insert(&(t * 1000 + i).to_be_bytes(), &vec![7; len])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            lsm.freeze(t);
+            lsm.make_room().unwrap();
+            while lsm.background_work().unwrap() {}
+        }
+    };
+    // A large level 1 and small runs above it: no compaction until 12.
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "s", opts.clone()).unwrap();
+    lsm.replace_all(1, |w| {
+        for i in 0..2000u64 {
+            w.insert(&(i * 7919).to_be_bytes(), &[1; 100])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    flush_runs(&lsm, 2, 11, 5, 100);
+    assert_eq!(lsm.levels()[0].0, 11, "{:?}", lsm.levels());
+    flush_runs(&lsm, 13, 1, 5, 100);
+    assert_eq!(lsm.levels()[0].0, 0, "at 12 runs: {:?}", lsm.levels());
+    // An empty level 1: compacted at 4 runs.
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "s", opts).unwrap();
+    flush_runs(&lsm, 1, 3, 50, 100);
+    assert_eq!(lsm.levels()[0].0, 3, "{:?}", lsm.levels());
+    flush_runs(&lsm, 4, 1, 50, 100);
+    assert_eq!(lsm.levels()[0].0, 0, "at 4 runs: {:?}", lsm.levels());
 }

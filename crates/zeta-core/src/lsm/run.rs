@@ -301,89 +301,114 @@ impl Run {
     /// bytes beside blocks, keyed by the blob file's number and the
     /// region's offset with [`REGION_KEY`] set (file numbers are unique).
     /// Values next to each other in key order sit next to each other in
-    /// their file, so a scan reads one region for many values: `near`, the
-    /// value read last, serves them without even a cache lookup. A value
-    /// across two regions is read and cached on its own. Every value is
-    /// checked against its pointer's checksum as it is served, as a region
-    /// has none of its own.
+    /// their file, so a scan reads one region or span for many values:
+    /// `near`, what a scan read last from each file, serves them without
+    /// even a cache lookup. Every value is checked against its pointer's
+    /// checksum as it is served, as a region has none of its own.
     ///
-    /// A point read (`scan` false) reads a whole region only while the
-    /// cache has never had to evict, so data that fits in it is cached in
-    /// 32 times fewer reads. Once the cache is full it uses a region only
-    /// if one is cached, and otherwise reads and caches the value alone:
-    /// reading the whole region would cost a point read of a 1 KiB value
-    /// 32 times the bytes and evict what readers use, and point reads of
-    /// such values ran at less than half of RocksDB's (E-0153).
-    pub fn blob_value(
-        &self,
-        ptr: &[u8],
-        near: Option<&BlobValue>,
-        scan: bool,
-    ) -> Result<BlobValue> {
+    /// Regions are read and cached only while the cache has never had to
+    /// evict, so data that fits in it is cached in fewer reads. Once the
+    /// cache is full, a read uses a region only if one is cached.
+    /// Otherwise a scan reads [`SCAN_SPAN`] bytes from the value on, in its
+    /// direction, uncached; and a point read, or a value across two
+    /// regions, reads the value alone, cached in the values' share of the
+    /// cache on its second miss, so values read once do not evict the run
+    /// blocks every read needs (E-0153, E-0161).
+    pub fn blob_value(&self, ptr: &[u8], near: &[BlobValue], read: BlobRead) -> Result<BlobValue> {
         let (num, len) = blob_target(ptr);
         let off = u64::from_le_bytes(ptr[8..16].try_into().expect("8 bytes"));
         let crc = u32::from_le_bytes(ptr[20..24].try_into().expect("4 bytes"));
-        let start = off - off % BLOB_REGION;
+        let checked = |v: BlobValue| {
+            if crc32c(v.data()) != crc {
+                return Err(Error::Corruption(format!(
+                    "blob file {num:016x}: bad value at {off}"
+                )));
+            }
+            Ok(v)
+        };
+        let at = |block: Arc<Block>, start: u64| BlobValue {
+            block,
+            num,
+            start,
+            at: (off - start) as usize,
+            len: len as usize,
+        };
+        // A span or region a scan read already holds it: the value read
+        // from the same file just before, most likely.
+        if let Some(n) = near.iter().find(|n| {
+            n.num == num && n.start <= off && off + len <= n.start + n.block.data.len() as u64
+        }) {
+            return checked(at(n.block.clone(), n.start));
+        }
         let b = self.blob_ref(num)?;
         let file = b.file.as_ref().expect("checked by blob_ref");
-        // A region as cached, if it holds the whole value: one read while
-        // the file was shorter would not (none should be).
-        let region = match near {
-            Some(n) if n.num == num && n.start == start => Some(n.block.clone()),
-            _ if off + len > start + BLOB_REGION => None,
-            _ => match self.cache.get(num, REGION_KEY | start) {
-                Some(r) => Some(r),
-                None if !scan && self.cache.is_full() => None,
-                None => {
-                    let size = file.len().map_err(se)?;
-                    let mut r = vec![0u8; size.saturating_sub(start).min(BLOB_REGION) as usize];
-                    file.read(start, &mut r).map_err(se)?;
-                    let r = Arc::new(Block {
-                        data: r,
-                        offsets: Vec::new(),
-                    });
-                    self.cache.insert(num, REGION_KEY | start, r.clone());
-                    Some(r)
-                }
-            },
-        }
-        .filter(|r| (off - start + len) as usize <= r.data.len());
-        let v = if let Some(block) = region {
-            BlobValue {
-                block,
-                num,
-                start,
-                at: (off - start) as usize,
-                len: len as usize,
+        let start = off - off % BLOB_REGION;
+        let in_region = off + len <= start + BLOB_REGION;
+        if in_region && let Some(r) = self.cache.get(num, REGION_KEY | start) {
+            // As cached: one read while the file was shorter would not
+            // hold the value (none should be).
+            if (off - start + len) as usize <= r.data.len() {
+                return checked(at(r, start));
             }
-        } else {
-            let block = match self.cache.get(num, off) {
-                Some(v) => v,
-                None => {
-                    let mut v = Vec::new();
-                    read_blob(file, ptr, &mut v)?;
-                    let v = Arc::new(Block {
-                        data: v,
-                        offsets: Vec::new(),
-                    });
-                    self.cache.insert(num, off, v.clone());
-                    v
-                }
+        }
+        if in_region && !self.cache.is_full() {
+            let size = file.len().map_err(se)?;
+            let mut r = vec![0u8; size.saturating_sub(start).min(BLOB_REGION) as usize];
+            file.read(start, &mut r).map_err(se)?;
+            let r = Arc::new(Block {
+                data: r,
+                offsets: Vec::new(),
+            });
+            self.cache.insert(num, REGION_KEY | start, r.clone());
+            if (off - start + len) as usize <= r.data.len() {
+                return checked(at(r, start));
+            }
+        }
+        if let BlobRead::Scan { reverse } = read
+            && self.cache.is_full()
+        {
+            // A scan past what the cache holds reads a span from this value
+            // on, in its direction, uncached: the values this file holds
+            // for the next keys lie beside it. Near the start or end of the
+            // file, the value alone.
+            let span = SCAN_SPAN.max(len);
+            let from = if reverse {
+                (off + len).saturating_sub(span)
+            } else {
+                off
             };
-            BlobValue {
-                block,
-                num,
-                start: off,
-                at: 0,
-                len: len as usize,
-            }
-        };
-        if crc32c(v.data()) != crc {
-            return Err(Error::Corruption(format!(
-                "blob file {num:016x}: bad value at {off}"
-            )));
+            let mut r = vec![0u8; span as usize];
+            let from = if file.read(from, &mut r).is_ok() {
+                from
+            } else {
+                r.truncate(len as usize);
+                file.read(off, &mut r).map_err(se)?;
+                off
+            };
+            let block = Arc::new(Block {
+                data: r,
+                offsets: Vec::new(),
+            });
+            return checked(at(block, from));
         }
-        Ok(v)
+        // The value alone. Past a full cache it is cached only on its
+        // second miss, so a hot set stays cached while values read once
+        // do not evict the run blocks every read needs (E-0161).
+        if let Some(v) = self.cache.get(num, off) {
+            return checked(at(v, off));
+        }
+        let mut v = Vec::new();
+        read_blob(file, ptr, &mut v)?;
+        let block = Arc::new(Block {
+            data: v,
+            offsets: Vec::new(),
+        });
+        if !self.cache.is_full() {
+            self.cache.insert(num, off, block.clone());
+        } else if self.cache.second_miss(num, off) {
+            self.cache.insert_value(num, off, block.clone());
+        }
+        Ok(at(block, off))
     }
 
     /// The blob file `num`, which this run points into, with its file.
@@ -525,6 +550,14 @@ impl Run {
         let end = last_off + u64::from(last_len);
         let mut buf = vec![0u8; (end - start) as usize];
         self.file.read(start, &mut buf).map_err(se)?;
+        if n == 1 {
+            // A point read's block: parsed where it was read, uncopied.
+            let b = Arc::new(Block::parse(buf, self.num)?);
+            if fill_cache {
+                self.cache.insert(self.num, start, b.clone());
+            }
+            return Ok(vec![b]);
+        }
         let mut out = Vec::with_capacity(n);
         for (_, off, len) in &self.index[first..first + n] {
             let at = (off - start) as usize;
@@ -541,16 +574,6 @@ impl Run {
     }
 
     /// The block that would hold `key`, if any.
-    /// How many blocks the run has.
-    pub fn blocks(&self) -> usize {
-        self.index.len()
-    }
-
-    /// The first key of each block, in order.
-    pub fn block_keys(&self) -> impl Iterator<Item = &[u8]> {
-        self.index.iter().map(|(k, _, _)| k.as_slice())
-    }
-
     fn block_for(&self, key: &[u8]) -> Option<usize> {
         self.index_partition(key, true).checked_sub(1)
     }
@@ -610,7 +633,7 @@ impl Run {
         Ok(Some(match block.raw(i) {
             Raw::Put(v) => f(t, Some(v)),
             Raw::Delete => f(t, None),
-            Raw::Blob(p) => f(t, Some(self.blob_value(p, None, false)?.data())),
+            Raw::Blob(p) => f(t, Some(self.blob_value(p, &[], BlobRead::Point)?.data())),
         }))
     }
 }
@@ -747,6 +770,14 @@ pub struct BlockCache {
     /// Set once any shard has evicted: from then on the cache cannot hold
     /// everything read, and stays full.
     full: std::sync::atomic::AtomicBool,
+    /// Values missed once, a bit per hash (a doorkeeper, as in TinyLFU):
+    /// past a full cache, a value is cached on its second miss. It is
+    /// cleared after as many misses as the values' share holds values, so
+    /// it remembers only recent ones, and a value read twice in a while
+    /// out of many more (uniform reads) is rarely admitted.
+    seen: Box<[std::sync::atomic::AtomicU64]>,
+    seen_set: std::sync::atomic::AtomicUsize,
+    seen_max: usize,
 }
 
 /// Hashes the cache's keys, two integers, with a multiply and a rotate:
@@ -779,7 +810,15 @@ struct CacheShard {
     map: KeyMap<Arc<Block>>,
     order: VecDeque<(u64, u64)>,
     bytes: usize,
+    /// Values cached past a full cache, apart from `order`, and their
+    /// bytes, which `bytes` includes.
+    values: VecDeque<(u64, u64)>,
+    value_bytes: usize,
 }
+
+/// The share of a shard that values cached past a full cache may take:
+/// the rest stays for run blocks and regions.
+const VALUE_SHARE: usize = 8;
 
 impl BlockCache {
     pub fn new(bytes: usize) -> Arc<BlockCache> {
@@ -789,7 +828,33 @@ impl BlockCache {
                 .collect(),
             shard_bytes: bytes / (bytes / SHARD_MIN).clamp(1, CACHE_SHARDS),
             full: std::sync::atomic::AtomicBool::new(false),
+            // Eight bits per value the share holds keep false positives
+            // near 12% when it clears.
+            seen: (0..(bytes / VALUE_SHARE / MIN_BLOB * 8 / 64).max(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            seen_set: std::sync::atomic::AtomicUsize::new(0),
+            seen_max: (bytes / VALUE_SHARE / MIN_BLOB).max(64),
         })
+    }
+
+    /// Whether the value at `off` of blob file `num` was missed before
+    /// since the doorkeeper last cleared; marks it missed.
+    fn second_miss(&self, num: u64, off: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let h = (num ^ off.rotate_left(17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let word = &self.seen[(h >> 32) as usize % self.seen.len()];
+        let bit = 1u64 << (h >> 58);
+        if word.fetch_or(bit, Relaxed) & bit != 0 {
+            return true;
+        }
+        if self.seen_set.fetch_add(1, Relaxed) + 1 >= self.seen_max {
+            self.seen_set.store(0, Relaxed);
+            for w in self.seen.iter() {
+                w.store(0, Relaxed);
+            }
+        }
+        false
     }
 
     /// Whether the cache has had to evict.
@@ -824,7 +889,46 @@ impl BlockCache {
         s.bytes += size;
         while s.bytes > self.shard_bytes {
             self.full.store(true, std::sync::atomic::Ordering::Relaxed);
-            let old = s.order.pop_front().expect("bytes > 0 means entries");
+            // Blocks first: values are held to their share already.
+            let (old, value) = match s.order.pop_front() {
+                Some(b) => (b, false),
+                None => (s.values.pop_front().expect("bytes > 0 means entries"), true),
+            };
+            let b = s.map.remove(&old).expect("order and map agree");
+            s.bytes -= b.bytes();
+            if value {
+                s.value_bytes -= b.bytes();
+            }
+        }
+    }
+
+    /// Cache a blob value past a full cache, in the values' share of its
+    /// shard ([`VALUE_SHARE`]), evicting the oldest values first.
+    fn insert_value(&self, num: u64, off: u64, block: Arc<Block>) {
+        let size = block.bytes();
+        let share = self.shard_bytes / VALUE_SHARE;
+        if size > share {
+            return;
+        }
+        let mut s = self.shard(num, off);
+        if s.map.contains_key(&(num, off)) {
+            return;
+        }
+        while s.value_bytes + size > share {
+            let old = s.values.pop_front().expect("value bytes > 0 means values");
+            let b = s.map.remove(&old).expect("values and map agree");
+            s.value_bytes -= b.bytes();
+            s.bytes -= b.bytes();
+        }
+        s.map.insert((num, off), block);
+        s.values.push_back((num, off));
+        s.value_bytes += size;
+        s.bytes += size;
+        while s.bytes > self.shard_bytes {
+            let old = s
+                .order
+                .pop_front()
+                .expect("bytes over the shard mean blocks");
             let b = s.map.remove(&old).expect("order and map agree");
             s.bytes -= b.bytes();
         }
@@ -866,8 +970,9 @@ pub struct RunCursor<'a> {
     /// as they are with `raw` (compaction), and the current blob's value.
     resolve: bool,
     blob: Option<BlobValue>,
-    /// The blob value read last, whose region likely holds the next.
-    near: Option<BlobValue>,
+    /// The blob values read last, one per file at most ([`NEAR`]), whose
+    /// regions or spans likely hold the next values from those files.
+    near: Vec<BlobValue>,
 }
 
 pub(super) fn after_lo(k: &[u8], lo: &Bound<Vec<u8>>) -> bool {
@@ -930,7 +1035,7 @@ impl<'a> RunCursor<'a> {
             peeked: None,
             resolve: fill_cache,
             blob: None,
-            near: None,
+            near: Vec::new(),
         }
     }
 
@@ -1010,7 +1115,10 @@ impl<'a> RunCursor<'a> {
             && let Some((block, i)) = &self.cur
             && let Raw::Blob(p) = block.raw(*i)
         {
-            self.blob = Some(self.run.blob_value(p, self.near.as_ref(), true)?);
+            let read = BlobRead::Scan {
+                reverse: self.reverse,
+            };
+            self.blob = Some(self.run.blob_value(p, &self.near, read)?);
         }
         Ok(())
     }
@@ -1024,8 +1132,18 @@ impl<'a> RunCursor<'a> {
     /// Move to the next entry: for a reader, the next key's newest version
     /// at its timestamp.
     pub fn advance(&mut self) -> Result<()> {
-        if let Some(b) = self.blob.take() {
-            self.near = Some(b);
+        // Only blocks that hold more than the value read can serve another
+        // value; with at most NEAR of them, of at most a region or a span
+        // each, a cursor holds at most 1 MiB.
+        if let Some(b) = self.blob.take().filter(|b| b.block.data.len() > b.len) {
+            if let Some(i) = self.near.iter().position(|n| n.num == b.num) {
+                self.near[i] = b;
+            } else {
+                if self.near.len() == NEAR {
+                    self.near.remove(0);
+                }
+                self.near.push(b);
+            }
         }
         let Some(at) = self.at else {
             self.cur = self.step()?.map(|i| (self.scanned(), i));
@@ -1165,12 +1283,29 @@ pub struct BlobRef {
 
 /// Blob files are cached in regions of this many bytes (see
 /// [`Run::blob_value`]).
-const BLOB_REGION: u64 = 32 << 10;
+const BLOB_REGION: u64 = 8 << 10;
+
+/// Blob files a scan's cursor keeps the last value read from: after random
+/// writes, a run's neighbouring keys have their values in about one file
+/// per flush.
+const NEAR: usize = 32;
+
+/// Bytes a scan reads from a value on, once the cache is full: about the
+/// values one file holds for a short scan's keys (E-0161).
+const SCAN_SPAN: u64 = 8 << 10;
 /// Set in a region's offset in the block cache, apart from blocks' and
 /// single values' offsets, which are below 2^63.
 const REGION_KEY: u64 = 1 << 63;
 
 /// A blob value, in the cached region or value that holds it.
+/// How a blob value is read: for a point read, or for a scan in the
+/// given direction.
+#[derive(Clone, Copy, Debug)]
+pub enum BlobRead {
+    Point,
+    Scan { reverse: bool },
+}
+
 pub struct BlobValue {
     block: Arc<Block>,
     num: u64,

@@ -4945,6 +4945,8 @@ disk.
 
 ## E-0154 · 2026-12-21 · Decision · Values reaching the bottom are rewritten in key order
 
+*Reversed by E-0161: the rewrite and compaction parts are removed.*
+
 **Context.** With values in blob files (E-0102), a scan of 1 KiB values
 ran at 9 k scans of 100 per second against 13 k for RocksDB, which keeps
 them inline. A profile put 86% of a scan in fetching values. Each flush
@@ -5127,3 +5129,118 @@ to hold a block now counts as full, so point reads stop reading regions
 they cannot keep, and the write view of `replace_all` makes its
 memtable with the smallest filter.
 
+
+## E-0161 · 2026-12-21 · Reversal · Level 0 batches by cost; scans read spans instead of values rewritten in key order
+
+Reverses E-0154.
+
+**Context.** After E-0153-E-0160, Zeta still trailed RocksDB on write
+amplification at both value sizes measured: 4.4× against 3.1× with 128 B
+values, and 2.2× against 1.5× (RocksDB with blob files) with 1 KiB ones.
+At 1 KiB the cause was E-0154's own rewrite of values into key order,
+which also cost a worst write of 4-6 ms and 21% more disk. At 128 B,
+RocksDB's compaction statistics (`rocksdb.stats`, now printed under
+`ENGINE_TRACE`) and a trace of Zeta's compactions gave the cause. Both
+engines flushed about the same bytes (1.2-1.3 GB), but Zeta's
+compactions wrote 3.8 GB against RocksDB's 2.3 GB. Zeta's level-0 runs
+were 36 MB from a 64 MiB memtable, since the memtable counts 144 bytes
+of overhead per entry, against RocksDB's 55 MB. So Zeta compacted level 0
+after 145 MB, and each time rewrote a level 1 larger than the batch.
+At this size both engines have the same two-level shape, so RocksDB's
+bottom-up level sizing (T-074's guess) was not the difference.
+
+**Decisions.**
+- **Level 0 compacts by cost.** It is merged into level 1 once it has
+  at least 4 runs that hold, counting the blob bytes they point to, twice
+  what level 1's runs hold, or once it has 12 runs. Each byte of level 0
+  costs `1 + level 1 / level 0` bytes written, so small values now wait
+  for a batch larger than level 1. Runs of pointers to large values are
+  small beside their data and still go at 4. Pacing starts at 24 runs
+  (twice the cap) and writers stall at 36, RocksDB's stop trigger.
+- **No value is rewritten for order.** The rewrite and the compaction
+  parts it needed are removed. Each flush already writes its blob file
+  in key order, so a scan finds the values one file holds for its keys
+  next to each other. Once the cache is full, a scan reads 8 KiB from a
+  value onwards, uncached, and its cursor keeps the last span or region
+  it read from each of up to 32 files. A profile of scans without the
+  rewrite had shown them spending most of their time copying whole
+  32 KiB regions; spans of 4 and 16 KiB scanned slower than 8.
+- **Values are not cached once the cache is full.** A point read then
+  reads the value alone, as before, but no longer inserts it. Caching
+  1 KiB values evicted the run blocks that every read needs.
+- A point read that misses the cache parses its block where it was
+  read, without a copy.
+
+**Tried on the way.** A level-0 trigger by bytes alone (512 MiB) gave
+3.0× at 128 B, but then runs of pointers never reached the trigger and
+eight of them stayed at rest, which cost point reads of 1 KiB values a
+third. A cap of 8 runs left 128 B at 3.4×. With the old pacing threshold
+of 8 runs, larger batches slowed overwrites by a third, since writers
+were paced while level 0 filled.
+
+**Result.** In process on a RAM disk, 3 interleaved rounds, medians,
+against the build before (E-0160) and RocksDB's three shapes
+(`bench-results/engines-20261221b.jsonl`). Throughput is per second,
+followed by p99 latency:
+
+| | E-0160 | E-0161 | RocksDB | RocksDB blob files | RocksDB universal |
+|---|---|---|---|---|---|
+| 1 KiB load | 962 k | **1,020 k** | 722 k | 747 k | 720 k |
+| 1 KiB overwrite | 927 k | **994 k** | 667 k | 713 k | 661 k |
+| 1 KiB get, 1 thread | 340 k (9.9 µs) | **426 k** (9.1) | 296 k (5.0) | 330 k (5.1) | 300 k (5.6) |
+| 1 KiB get, 4 threads | 950 k (10.4) | **1,229 k** (7.0) | 873 k (8.8) | 961 k (7.5) | 879 k (8.5) |
+| 1 KiB scan of 100 | 12 k (172 µs) | **20 k** (55) | 13 k (136) | 8 k (123) | 15 k (76) |
+| 1 KiB write amplification | 2.2× | **1.3×** | 3.8× | 1.5× | 3.5× |
+| 1 KiB on disk | 1,258 MiB | 1,040 MiB | 1,179 MiB | 1,730 MiB | **1,015 MiB** |
+| 1 KiB worst write | 4.1 ms | **0.1 ms** | 0.2 ms | 0.2 ms | 0.3 ms |
+| 128 B load | 1,607 k | **1,647 k** | 942 k | 934 k | 957 k |
+| 128 B overwrite | 1,449 k | **1,622 k** | 891 k | 881 k | 841 k |
+| 128 B get, 1 thread | **358 k** | 356 k | 292 k | 288 k | 278 k |
+| 128 B get, 4 threads | 1,000 k | **1,005 k** | 869 k | 872 k | 873 k |
+| 128 B scan of 100 | **45 k** | 42 k | 28 k | 27 k | 20 k |
+| 128 B write amplification | 4.4× | **3.0×** | 3.1× | 3.1× | **3.0×** |
+| 128 B on disk | **807 MiB** | 858 MiB | 821 MiB | 821 MiB | 1,154 MiB |
+| 128 B worst write | 1.1 ms | 0.8 ms | **0.3 ms** | **0.3 ms** | **0.3 ms** |
+
+The E-0161 column is the build after the review below (label `e161r`;
+`e161` is the build before it). Zeta now leads every throughput figure.
+What it still trails is tail latency: the p99 of a single thread's
+first pass of point reads over 1 KiB values (9.1 µs against 5.0; on a
+second pass, once the blocks are cached, 4.7 µs against 5.6), and the
+worst write with 128 B values (0.5-1.3 ms against 0.3).
+
+**Review follow-up (same change).** A fresh review found no wrong data
+served, and these, fixed here:
+- Once the cache was full, no blob value was cached again, so a hot set
+  of values would be read from the disk on every read. A value is now
+  cached on its second miss, remembered by a doorkeeper (a bitmap of
+  recent misses, as in TinyLFU, cleared after as many misses as the
+  values' share holds), and values may take at most an eighth of each
+  cache shard. Uniform reads admit few values; it cost them about 5% on
+  the RAM disk, where a missed value costs a microsecond. On an SSD,
+  where it costs tens, keeping a hot set cached matters more, which the
+  RAM disk cannot show (T-078).
+- Values crossing a region boundary were no longer cached even with
+  room to spare; they are again.
+- A scanning cursor kept values read alone in its list of recent reads,
+  pinning up to 1 MiB each; it keeps only spans and regions now, at
+  most 1 MiB per cursor.
+- Reverse scans read spans forward and gained nothing; spans now follow
+  the scan's direction.
+- Regions are 8 KiB instead of 32: the first pass of point reads, which
+  reads regions until the cache fills, had its p99.9 fall from 24 to
+  10-16 µs, with scans unchanged.
+
+New tests: corruption is detected on every read path past a full
+cache, scans in both directions included; and the level-0 rule waits
+for 12 small runs over a large level 1 but compacts 4 over an empty
+one.
+
+**Tests.** The test of blob reads per scan now checks that a scan of 200
+keys from 20 flush files reads at most 50 times (one read per value
+would be 200). The test of compaction parts became a test of several
+workers compacting blob values under a writer. The deletion test
+spreads its deletes over 12 memtables, since runs of tombstones are
+small beside the data and wait for the cap. The crash test's bound on
+level 0 follows the new stall limit. The pacer's tests keep the same
+pressures, scaled to the new threshold.

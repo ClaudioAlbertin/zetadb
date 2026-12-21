@@ -750,7 +750,7 @@ below hold the flushed runs:
 
 ```mermaid
 flowchart TD
-  L0["level 0: runs overlap, newest first"] -->|"all of it, at 4 runs"| L1["level 1: disjoint runs"]
+  L0["level 0: runs overlap, newest first"] -->|"all of it, at 4-12 runs"| L1["level 1: disjoint runs"]
   L1 -->|"one run at a time, when over target"| L2["level 2: size_ratio times larger"]
   L2 --> LN["... level n"]
   MAN["MANIFEST-n: live runs with their levels,<br/>and the durable tag"]
@@ -828,27 +828,27 @@ fsynced before it is installed.
   written in key order and synced like runs, before the runs that point
   to them (E-0102). A run entry of kind 3 holds a 24-byte pointer: blob
   file number, offset, length, CRC32C of the value. Compaction copies
-  pointers, except into the bottom of a key range: there the values that
-  come from the level above are rewritten, in key order, into the
-  compaction's own blob file, read from their files in 256 KiB chunks
-  (at most 16 files at a time per part). Values in files that runs at or
-  below the output level point into stay put, so a value is rewritten
-  once, and again only if the tree grows a level beneath it (E-0154);
-  neighbouring keys' values end up in a few files instead of one per
-  flush. Readers resolve pointers through the block cache, which holds
-  blob files in 32 KiB regions beside blocks, so a scan brings in
-  neighbouring values with one read; a scanning cursor keeps its last
-  region and serves the next value from it without a lookup. A point read
-  reads whole regions too until the cache first has to evict; from then
-  on it uses a region only if it is cached, and otherwise reads and
-  caches the value alone (E-0153). Each value is checked against
+  pointers only, so after random writes neighbouring keys' values lie in
+  about one file per flush; each file holds its values in key order.
+  Readers resolve pointers through the block cache, which holds blob
+  files in 8 KiB regions beside blocks, but only until the cache first
+  has to evict. From then on a read uses a region only if one is cached;
+  otherwise a scan reads an 8 KiB span from the value on, in its
+  direction, uncached, and a point read reads the value alone. Such a
+  value is cached only on its second miss (a doorkeeper of recent misses,
+  as in TinyLFU), and values may take at most an eighth of each cache
+  shard, so values read once never evict the run blocks every read needs
+  (E-0153, E-0161). A scanning cursor keeps the last region or span it
+  read from each of up to 32 files and serves the next values from them
+  without a lookup, so a short scan reads each file about once. Each
+  value is checked against
   its pointer's checksum as it is served. A scan reads a value only for
   the entry the merge returns, never for shadowed versions.
 - Each run records the blob files it points into and how many bytes of
   each; the manifest (format 3 on) lists those references and every live
   blob file with its size. A compaction whose inputs point into a file at
   least half garbage copies those values into its own blob file, up to
-  one output file's worth per compaction (shared among its parts). When
+  one output file's worth per compaction. When
   nothing is due, a run
   pointing into such a file is rewritten in its own level, which
   collects garbage behind runs that only ever move down. A blob file no
@@ -861,13 +861,7 @@ fsynced before it is installed.
   flushes first; background work runs one compaction at a time, so a
   worker is always free to flush (E-0057). Two flushes may run at once,
   since half of a flush is waiting for the disk; they install in the
-  order their memtables were frozen (E-0059). A compaction that rewrites
-  values into key order is split into key-range parts, one per
-  memtable's worth of values (64 MiB by default) up to 4, which idle workers take from a queue (`Lsm::parts`);
-  the compacting worker runs any part nobody has taken and waits only for
-  parts in progress, then installs them all at once. A part that fails or
-  panics records an error, and the compaction then removes every part's
-  output. A replaced version is freed by background work once no reader
+  order their memtables were frozen (E-0059). A replaced version is freed by background work once no reader
   holds it (at most 64 wait), never by the reader or writer that drops
   the last reference, so none of them pays for freeing a flushed memtable
   or closing removed files (E-0155). A writer over the
@@ -885,8 +879,12 @@ fsynced before it is installed.
 - A run is blocks of 4 KiB with a CRC each, then a block index and a bloom
   filter (10 bits per key), which stay in memory, then a footer.
 - Compaction is leveled, as in RocksDB (E-0057). Level 0 holds flushed
-  runs, which overlap; at 4 of them, all are merged with the level-1 runs
-  they overlap. Below, each level's runs have disjoint key ranges; level 1
+  runs, which overlap; all of them are merged with the level-1 runs they
+  overlap once there are at least 4 holding, with the values they point
+  to, twice what level 1 holds, or once there are 12 (E-0161). Merging
+  level 0 rewrites all of level 1 it overlaps, so small values wait for a
+  larger batch, while runs of pointers to large values, small beside
+  their data, go at 4. Below, each level's runs have disjoint key ranges; level 1
   holds 4 memtables and each further level `size_ratio` times more. A level
   over its target pushes one run, taken in key order round-robin, into the
   runs it overlaps in the next level; a run that overlaps nothing moves
@@ -896,8 +894,8 @@ fsynced before it is installed.
   merges the level-0 runs and one cursor per level.
 - Compactions claim their input runs and reserve the key range they write
   in their output level, so several can run at once without sharing a run
-  or writing overlapping runs into one level. At 20 runs in level 0,
-  writers stall and compact.
+  or writing overlapping runs into one level. Write pacing starts at 24
+  runs in level 0; at 36, writers stall and compact.
 - Writes are paced before they are queued (R-LAT-4, `lsm/pace.rs`): the
   leader asks a `Pacer` how long a write must wait, given the engine's
   debt (frozen memtables, level-0 runs), and waits on the request's own
@@ -1106,12 +1104,17 @@ How to build Zeta and start a node, a cluster or a Kubernetes deployment.
 - Benchmarks: `scripts/bench-stage2.sh [duration] [records] [concurrency] [targets]`
 - Storage engine against other engines, in process: `bench/engines`
   (its own crate, outside the workspace; engines `zeta`, `fjall`,
-  `rocksdb`, `rocksdb-blob`, `rocksdb-universal` and `bftree`).
+  `rocksdb`, `rocksdb-blob`, `rocksdb-universal`, `bftree`, and
+  `hashlog`, a store with every key in memory and values in an
+  append-only log, for comparison only).
   `scripts/bench-engines.sh` runs rounds of them, interleaved, and
   `scripts/engines-table.py` makes the medians table; on macOS the
   harness counts the bytes written from the process's own I/O counters.
   `ENGINE_VALUE`, `ENGINE_MEMTABLE` and `ENGINE_SCANS` set the value
-  size, memtable size and scan count; `ENGINE_TRACE` reports slow writes.
+  size, memtable size and scan count; `ENGINE_TRACE` reports slow writes
+  (and RocksDB's compaction statistics); `ENGINE_WARM` adds a second pass
+  of point reads, once the cache has seen them; `ENGINE_HOT` sends 90% of
+  reads to 1% of the keys.
 - The Raft log's write path, on its own: `bench/logwrite` (outside the
   workspace), run by `scripts/bench-logwrite.sh`.
 - `scripts/bench-stage2.sh` runs prebuilt Linux binaries when

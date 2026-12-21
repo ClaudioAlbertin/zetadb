@@ -25,9 +25,9 @@ pub struct Debt {
     pub l0_runs: usize,
 }
 
-/// Level-0 runs at which pacing starts: twice the count that triggers a
-/// compaction, well below the hard stall.
-const L0_SLOW: usize = 8;
+/// Level-0 runs at which pacing starts: twice the most that level 0
+/// gathers before a compaction, below the hard stall.
+const L0_SLOW: usize = 2 * super::L0_RUNS;
 /// How often the rate is adjusted.
 const PERIOD_NS: u64 = 100_000_000;
 /// The shortest stretch of writes whose rate pacing may start from.
@@ -162,11 +162,13 @@ mod tests {
 
     const MS: u64 = 1_000_000;
 
-    fn debt(l0_runs: usize) -> Debt {
+    /// A debt whose pressure is `eighths` / 8 (the tests were written when
+    /// pacing started at 8 level-0 runs).
+    fn debt(eighths: usize) -> Debt {
         Debt {
             frozen: 0,
             max_frozen: 4,
-            l0_runs,
+            l0_runs: eighths * L0_SLOW / 8,
         }
     }
 

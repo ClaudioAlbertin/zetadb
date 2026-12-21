@@ -240,8 +240,8 @@ How to use it:
 - T-043 · 2026-12-18 · Blob files (E-0102), what is left. Reads cost
   2-10% more (W1, W4, W5): a second lookup and a second memory location
   per value, and its checksum on every read. (Point reads no longer read
-  a whole region once the cache is full, E-0153 and E-0156, and values
-  reaching the bottom are rewritten in key order for scans, E-0154.)
+  a whole region once the cache is full, E-0153 and E-0156, nor cache
+  values then, and scans read spans per file, E-0161.)
   Ideas: remember which
   values of a cached region were verified (values are at least 512 B, so
   64 bits per 32 KiB region suffice); keep small values of hot keys
@@ -270,32 +270,31 @@ How to use it:
 
 - T-071 · 2026-12-21 · Storage prototypes (E-0152): the owner picks from
   `proposals/ssd-storage-directions.md` §4. A3 (point reads of blobs)
-  and a form of A1 (compaction parts, for value rewrites only) are done
-  (E-0153, E-0154); `scripts/bench-engines.sh` runs the in-process
+  is done (E-0153); a form of A1 (compaction parts, for value rewrites
+  only) was built and removed with those rewrites (E-0154, E-0161); `scripts/bench-engines.sh` runs the in-process
   comparison with RocksDB's three shapes and Bf-Tree on a RAM disk.
-- T-074 · 2026-12-21 · Engine gaps to RocksDB left after E-0153-E-0155,
-  in process: write amplification with 128 B values (4.4x against 3.1x;
-  level 0 into level 1 rewrites all of level 1 each time), one ~4 ms
-  write per run with 1 KiB values (inside a batch's buffering, not
-  traced further), and 4-thread point reads of 1 KiB values about 5%
-  behind RocksDB with blob files. The benchmark's reads also vary with
-  how many level-0 runs remain after settling; give it a canonical
-  settled shape so comparisons are steadier.
-  [analysis] The write amplification gap is likely level sizing, not
-  input picking (both engines take all of level 0 with what it overlaps,
-  and one run at a time below). Zeta's targets are fixed from the top
-  (level 1 = 4 memtables, then ×10), so 600 MB of data has a full level
-  1 between level 0 and the last level; RocksDB sizes levels from the
-  last one down (`level_compaction_dynamic_level_bytes`), so the same
-  data has level 0 compact straight into the last level and skips a
-  rewrite. Trying it means letting level 0 compact into a lower base
-  level while the levels above it stay empty, which touches the
-  planner's claims, the tombstone rule and compaction parts.
-- T-075 · 2026-12-21 · Tests the review of E-0154 found missing: a
-  compaction part failing with an injected I/O error (its outputs and
-  every other part's removed, the queue empty), a key with many versions
-  spanning a part boundary, and blob garbage accounting with values
-  rewritten at the bottom.
+- T-074 · 2026-12-21 · Engine gaps to RocksDB left after E-0161, in
+  process. Write amplification with 128 B values is now level with
+  RocksDB's (it was 4.4x), by a larger level-0 batch rather than
+  RocksDB's bottom-up level sizing, which at this size has the same
+  shape; RocksDB's runs are bigger per memtable (55 MB against Zeta's
+  36 MB from 64 MiB with 128 B values), since Zeta's memtable counts 144
+  bytes of overhead per entry, and a denser memtable would let level 0
+  batch more with fewer runs. The benchmark's reads still vary with how
+  many level-0 runs remain after settling; give it a canonical settled
+  shape so comparisons are steadier.
+- T-078 · 2026-12-21 · Since E-0161 nothing rewrites blob values for
+  order, so a key range's values lie in about one file per flush until
+  garbage collection relocates them. Past 32 files under one scan, a
+  scanning cursor's per-file list thrashes and each value costs an
+  8 KiB read. Measure scans after long random-write histories (many more
+  flushes than the 16 per GiB measured), and if they degrade, rewrite
+  values for order only in ranges that scans read, or keep a larger,
+  byte-bounded list. Also: the in-process benchmarks run on a RAM disk,
+  where a missed value costs about a microsecond, so they cannot show
+  what caching hot values (E-0161's doorkeeper) is worth on an SSD;
+  measure a skewed read workload with direct I/O or a constrained page
+  cache.
 - T-076 · 2026-12-21 · Index scan (W4) CPU left after E-0157 and E-0158,
   from a native profile: about 57% in the storage lookups (in a run's
   lookup, the binary search of the block index, whose first keys are

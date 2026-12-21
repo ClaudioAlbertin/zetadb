@@ -76,11 +76,22 @@ impl Default for LsmOptions {
     }
 }
 
-/// Level 0 is compacted into level 1 once it holds this many runs. Level 1
-/// holds as much as this many memtables.
-const L0_TRIGGER: usize = 4;
+/// Level 1 holds as much as this many memtables.
+const L1_MEMTABLES: usize = 4;
+/// Level 0 is compacted into level 1 once it has [`L0_MIN`] runs holding,
+/// with the values they point to, this many times what level 1's runs
+/// hold; or once it has [`L0_RUNS`] runs. Compacting level 0 rewrites all
+/// of level 1 it overlaps, so a larger batch spreads that over more new
+/// data. Runs of pointers to large values are small beside the data they
+/// stand for, and still go at `L0_MIN` (E-0161).
+const L0_BATCH: f64 = 2.0;
+/// Fewest runs level 0 is compacted at.
+const L0_MIN: usize = 4;
+/// Most runs level 0 gathers before it is compacted. Reads check every
+/// level-0 run, up to [`L0_STALL`] while compactions fall behind.
+pub(crate) const L0_RUNS: usize = 12;
 /// At this many runs in level 0, writers stall until a compaction is done.
-const L0_STALL: usize = 20;
+const L0_STALL: usize = 36;
 /// Compactions background work runs at once. With more workers than this,
 /// one is always free to flush, so writers rarely wait for memory, as with
 /// RocksDB's flush slot. A stalled writer may still start one more.
@@ -90,10 +101,6 @@ const BACKGROUND_COMPACTIONS: usize = 1;
 const MAX_FLUSHES: usize = 2;
 /// Most replaced versions kept for background work to free.
 const MAX_RETIRED: usize = 64;
-/// Most key-range parts a compaction that rewrites values is split into,
-/// so that idle background workers share the rewriting (E-0154). It gets
-/// one part per file's worth of values to rewrite, up to this.
-const MAX_PARTS: usize = 4;
 
 fn se(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
@@ -208,10 +215,6 @@ pub struct Lsm {
     merge: RwLock<()>,
     /// What compactions in progress hold; several may run at once.
     claimed: Mutex<Claims>,
-    /// Parts of compactions in progress that no worker has taken yet, and
-    /// a signal whenever a part is done.
-    parts: Mutex<std::collections::VecDeque<Arc<Part>>>,
-    parted: Condvar,
     /// Serializes manifest updates. Holds the next file number.
     manifest: Mutex<ManifestState>,
     cache: Arc<BlockCache>,
@@ -404,8 +407,6 @@ impl Lsm {
             retired: Mutex::new(Vec::new()),
             merge: RwLock::new(()),
             claimed: Mutex::new(Claims::default()),
-            parts: Mutex::new(std::collections::VecDeque::new()),
-            parted: Condvar::new(),
             manifest: Mutex::new(ManifestState {
                 next_file: m.next_file.max(1),
                 live,
@@ -677,12 +678,6 @@ impl Lsm {
         if self.flush_one()? {
             return Ok(true);
         }
-        // Help with a compaction in progress before starting another.
-        let part = self.parts.lock().expect("parts lock poisoned").pop_front();
-        if let Some(p) = part {
-            self.do_part(&p);
-            return Ok(true);
-        }
         let busy = self.claimed.lock().expect("claim lock poisoned").jobs.len();
         if busy >= BACKGROUND_COMPACTIONS {
             return Ok(false);
@@ -836,28 +831,6 @@ impl Lsm {
         relocate: HashSet<u64>,
         fill: impl FnOnce(&mut Splitter<'_>) -> Result<()>,
     ) -> Result<Vec<Arc<Run>>> {
-        self.write_runs_sorting(
-            split,
-            blobs,
-            relocate,
-            self.file_bytes(),
-            HashSet::new(),
-            fill,
-        )
-    }
-
-    /// As `write_runs`, with `budget` bytes of values to relocate, also
-    /// rewriting every value in a blob file of `sort` into the output's own
-    /// blob file, in key order.
-    fn write_runs_sorting(
-        &self,
-        split: u64,
-        blobs: bool,
-        relocate: HashSet<u64>,
-        budget: u64,
-        sort: HashSet<u64>,
-        fill: impl FnOnce(&mut Splitter<'_>) -> Result<()>,
-    ) -> Result<Vec<Arc<Run>>> {
         let mut s = Splitter {
             lsm: self,
             split,
@@ -868,10 +841,8 @@ impl Lsm {
             blob: None,
             blob_num: None,
             relocate,
-            budget,
+            budget: self.file_bytes(),
             buf: Vec::new(),
-            sort,
-            ahead: Vec::new(),
         };
         let r = fill(&mut s).and_then(|()| s.cut()).and_then(|()| {
             // The values before the runs that point to them.
@@ -933,7 +904,7 @@ impl Lsm {
     /// How much level `level` (1 and below) holds before it is compacted
     /// into the next.
     fn target(&self, level: usize) -> u64 {
-        let mut t = (L0_TRIGGER * self.opts.memtable_bytes) as u64;
+        let mut t = (L1_MEMTABLES * self.opts.memtable_bytes) as u64;
         for _ in 1..level {
             t = t.saturating_mul(self.opts.size_ratio);
         }
@@ -1033,15 +1004,24 @@ impl Lsm {
     }
 
     /// Choose a compaction and claim what it needs, without doing it yet.
-    /// Levels are tried by how far they are over their size (level 0 by its
-    /// run count), most urgent first. Public so that tests can interleave a
+    /// Levels are tried by how far they are over their size (level 0 as
+    /// [`L0_BATCH`] says), most urgent first. Public so that tests can interleave a
     /// compaction with other work.
     pub fn start_compaction(&self) -> Result<Option<Compaction<'_>>> {
         let shared = self.merge.read().expect("merge lock poisoned");
         self.check_failed()?;
         let mut claims = self.claimed.lock().expect("claim lock poisoned");
         let v = self.version();
-        let mut due: Vec<(f64, usize)> = vec![(v.l0.len() as f64 / L0_TRIGGER as f64, 0)];
+        let mut l0score = v.l0.len() as f64 / L0_RUNS as f64;
+        if v.l0.len() >= L0_MIN {
+            let data: u64 =
+                v.l0.iter()
+                    .map(|r| r.size + r.blobs.iter().map(|b| b.bytes).sum::<u64>())
+                    .sum();
+            let below = level_bytes(v.level(1)).max(1) as f64;
+            l0score = l0score.max((data as f64 / (L0_BATCH * below)).min(1.0));
+        }
+        let mut due: Vec<(f64, usize)> = vec![(l0score, 0)];
         for (i, l) in v.levels.iter().enumerate() {
             due.push((level_bytes(l) as f64 / self.target(i + 1) as f64, i + 1));
         }
@@ -1070,14 +1050,12 @@ impl Lsm {
             // A run from level 1 or below that overlaps nothing in the next
             // level moves down without being rewritten.
             let trivial = level > 0 && inputs.len() == 1;
-            let upper = if level == 0 { v.l0.len() } else { 1 };
             return Ok(Some(Compaction {
                 lsm: self,
                 id,
                 from: level,
                 out,
                 inputs,
-                upper,
                 bottom: !deeper,
                 trivial,
                 _shared: shared,
@@ -1131,7 +1109,6 @@ impl Lsm {
                     from: out,
                     out,
                     inputs: vec![run.clone()],
-                    upper: 1,
                     bottom: !deeper,
                     trivial: false,
                     _shared: shared,
@@ -1459,20 +1436,7 @@ pub struct Splitter<'a> {
     /// worth, which bounds the work of one compaction (R-LAT-3).
     budget: u64,
     buf: Vec<u8>,
-    /// Blob files whose values are all rewritten, in key order, into this
-    /// output's blob file, with no budget: the inputs bound the work.
-    sort: HashSet<u64>,
-    /// Read-ahead for `sort`: for some of its files, a chunk read from an
-    /// offset. Each file's values come in the order they were written, so
-    /// one read serves many.
-    ahead: Vec<(u64, u64, Vec<u8>)>,
 }
-
-/// Bytes read at a time from a blob file whose values are being sorted.
-const SORT_CHUNK: u64 = 256 << 10;
-/// Files read ahead at once while sorting values; beyond this, the least
-/// recently refilled chunk is reused.
-const SORT_FILES: usize = 16;
 
 /// Runs being written to replace the whole state ([`Lsm::run_sink`]).
 /// Dropped without being installed, it removes its files; after a crash,
@@ -1548,15 +1512,6 @@ impl Splitter<'_> {
     /// output's blob file if its file is to be collected.
     fn add_moved(&mut self, key: &[u8], ts: u64, raw: Raw<'_>) -> Result<()> {
         if let Raw::Blob(p) = raw
-            && self.sort.contains(&blob_target(p).0)
-        {
-            let mut v = std::mem::take(&mut self.buf);
-            self.read_ahead(p, &mut v)?;
-            let np = self.blob_out(&v)?;
-            self.buf = v;
-            return self.add_raw(key, ts, Raw::Blob(&np));
-        }
-        if let Raw::Blob(p) = raw
             && self.relocate.contains(&blob_target(p).0)
             && self.budget > 0
         {
@@ -1584,67 +1539,6 @@ impl Splitter<'_> {
             return self.add_raw(key, ts, Raw::Blob(&np));
         }
         self.add_raw(key, ts, raw)
-    }
-
-    /// Read the value `p` points to into `out`, through the read-ahead
-    /// chunks, and check it.
-    fn read_ahead(&mut self, p: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        let (num, len) = blob_target(p);
-        let off = u64::from_le_bytes(p[8..16].try_into().expect("8 bytes"));
-        let crc = u32::from_le_bytes(p[20..24].try_into().expect("4 bytes"));
-        let hit = self
-            .ahead
-            .iter()
-            .position(|(n, at, c)| *n == num && *at <= off && off + len <= at + c.len() as u64);
-        let i = match hit {
-            Some(i) => i,
-            None => {
-                // The compaction's inputs point into it, and they are still
-                // installed, so it is registered.
-                let file = self
-                    .lsm
-                    .blob_files
-                    .lock()
-                    .expect("blob files lock poisoned")
-                    .get(&num)
-                    .expect("an input's blob file is registered")
-                    .file
-                    .clone();
-                let size = file.len().map_err(se)?;
-                let n = SORT_CHUNK.max(len).min(size.saturating_sub(off));
-                if n < len {
-                    return Err(Error::Corruption(format!(
-                        "blob file {num:016x}: value at {off} runs past its end"
-                    )));
-                }
-                let i = match self.ahead.iter().position(|(n, ..)| *n == num) {
-                    Some(i) => i,
-                    None if self.ahead.len() < SORT_FILES => {
-                        self.ahead.push((num, 0, Vec::new()));
-                        self.ahead.len() - 1
-                    }
-                    None => 0,
-                };
-                // Least recently refilled last.
-                let mut e = self.ahead.remove(i);
-                e.0 = num;
-                e.1 = off;
-                e.2.resize(n as usize, 0);
-                file.read(off, &mut e.2).map_err(se)?;
-                self.ahead.push(e);
-                self.ahead.len() - 1
-            }
-        };
-        let (_, at, c) = &self.ahead[i];
-        let s = (off - at) as usize;
-        out.clear();
-        out.extend_from_slice(&c[s..s + len as usize]);
-        if crc32c(out) != crc {
-            return Err(Error::Corruption(format!(
-                "blob file {num:016x}: bad value at {off}"
-            )));
-        }
-        Ok(())
     }
 
     fn add_raw(&mut self, key: &[u8], ts: u64, raw: Raw<'_>) -> Result<()> {
@@ -1702,8 +1596,6 @@ pub struct Compaction<'a> {
     /// Runs from `from` (newest first), then the runs of `out` they
     /// overlap.
     inputs: Vec<Arc<Run>>,
-    /// How many of `inputs` come from `from`.
-    upper: usize,
     /// Whether nothing older for these keys lies below `out`, so
     /// tombstones can go.
     bottom: bool,
@@ -1734,49 +1626,25 @@ impl Compaction<'_> {
                     })
                     .collect()
             };
-            // Values reaching the bottom of their key range from above are
-            // rewritten in key order (E-0154): flushes write each memtable's
-            // values to a file of their own, so neighbouring keys' values
-            // end up spread over many files, and a scan would read one
-            // place per value. Values in files that any run at or below
-            // the output level points into were sorted when they got there
-            // and stay where they are, so a value is rewritten once, and
-            // again only if the tree grows a level beneath it.
-            let sort: HashSet<u64> = if bottom && from < out {
-                let v = lsm.version();
-                let below: HashSet<u64> = self.inputs[self.upper..]
-                    .iter()
-                    .chain(v.levels.iter().skip(out - 1).flatten())
-                    .flat_map(|r| r.blobs.iter().map(|b| b.num))
-                    .collect();
-                self.inputs[..self.upper]
-                    .iter()
-                    .flat_map(|r| r.blobs.iter().map(|b| b.num))
-                    .filter(|n| !below.contains(n))
-                    .collect()
-            } else {
-                HashSet::new()
-            };
-            let horizon = lsm.horizon();
-            let ranges = self.split(&sort);
-            let budget = lsm.file_bytes() / ranges.len() as u64;
-            let parts: Vec<Arc<Part>> = ranges
-                .into_iter()
-                .map(|(lo, hi)| {
-                    Arc::new(Part {
-                        inputs: self.inputs.clone(),
-                        lo,
-                        hi,
-                        horizon,
-                        bottom,
-                        relocate: relocate.clone(),
-                        budget,
-                        sort: sort.clone(),
-                        result: Mutex::new(None),
-                    })
-                })
+            let cursors: Vec<RunCursor> = self
+                .inputs
+                .iter()
+                .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false, None))
                 .collect();
-            lsm.run_parts(&parts)?
+            let mut merge = Merge::new(cursors, false, true)?;
+            let mut keep = Retain::new(lsm.horizon(), bottom);
+            lsm.write_runs(lsm.file_bytes(), false, relocate, |s| {
+                while let Some(r) = merge.next_raw(|k, ts, v| {
+                    if keep.keep(k, ts, v == Raw::Delete) {
+                        s.add_moved(k, ts, v)
+                    } else {
+                        Ok(())
+                    }
+                })? {
+                    r?;
+                }
+                Ok(())
+            })?
         };
         let inputs = &self.inputs;
         let install = |cur: &Version| {
@@ -1819,175 +1687,6 @@ impl Compaction<'_> {
             lsm.vfs.remove(&run_name(&lsm.prefix, r.num)).map_err(se)?;
         }
         Ok(())
-    }
-}
-
-impl Compaction<'_> {
-    /// Key ranges to compact apart, in key order: one per file's worth of
-    /// values to rewrite into key order (`sort`), up to [`MAX_PARTS`], cut
-    /// at block boundaries sampled evenly across the inputs, so each part
-    /// has about as many blocks. Other compactions stay whole: parts cut
-    /// smaller runs, which slowed reads, and gained writes little.
-    fn split(&self, sort: &HashSet<u64>) -> Vec<KeyRange> {
-        let whole = vec![(Bound::Unbounded, Bound::Unbounded)];
-        let bytes: u64 = self.inputs[..self.upper]
-            .iter()
-            .flat_map(|r| r.blobs.iter())
-            .filter(|b| sort.contains(&b.num))
-            .map(|b| b.bytes)
-            .sum();
-        let n = (bytes / self.lsm.file_bytes().max(1)).clamp(1, MAX_PARTS as u64) as usize;
-        if n == 1 {
-            return whole;
-        }
-        let blocks: usize = self.inputs.iter().map(|r| r.blocks()).sum();
-        let stride = (blocks / 256).max(1);
-        let mut keys: Vec<&[u8]> = self
-            .inputs
-            .iter()
-            .flat_map(|r| r.block_keys().step_by(stride))
-            .collect();
-        keys.sort_unstable();
-        let mut cuts: Vec<&[u8]> = (1..n).map(|i| keys[i * keys.len() / n]).collect();
-        cuts.dedup();
-        // An empty first key would make an empty first part.
-        cuts.retain(|k| !k.is_empty());
-        let mut out = Vec::with_capacity(cuts.len() + 1);
-        let mut lo = Bound::Unbounded;
-        for c in cuts {
-            out.push((lo, Bound::Excluded(c.to_vec())));
-            lo = Bound::Included(c.to_vec());
-        }
-        out.push((lo, Bound::Unbounded));
-        out
-    }
-}
-
-/// A range of keys, from its lower bound to its upper one.
-type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
-
-/// One key range of a compaction, done by whichever background worker
-/// takes it: the merge of the compaction's inputs over that range.
-struct Part {
-    inputs: Vec<Arc<Run>>,
-    lo: Bound<Vec<u8>>,
-    hi: Bound<Vec<u8>>,
-    horizon: u64,
-    bottom: bool,
-    relocate: HashSet<u64>,
-    /// Its share of the compaction's budget for relocated values.
-    budget: u64,
-    sort: HashSet<u64>,
-    /// Its output runs once done.
-    result: Mutex<Option<Result<Vec<Arc<Run>>>>>,
-}
-
-impl Lsm {
-    /// Merge one part's range of its inputs into new runs.
-    fn merge_part(&self, p: &Part) -> Result<Vec<Arc<Run>>> {
-        let cursors: Vec<RunCursor> = p
-            .inputs
-            .iter()
-            .map(|r| RunCursor::new(r, p.lo.clone(), p.hi.clone(), false, None))
-            .collect();
-        let mut merge = Merge::new(cursors, false, true)?;
-        let mut keep = Retain::new(p.horizon, p.bottom);
-        self.write_runs_sorting(
-            self.file_bytes(),
-            false,
-            p.relocate.clone(),
-            p.budget,
-            p.sort.clone(),
-            |s| {
-                while let Some(r) = merge.next_raw(|k, ts, v| {
-                    if keep.keep(k, ts, v == Raw::Delete) {
-                        s.add_moved(k, ts, v)
-                    } else {
-                        Ok(())
-                    }
-                })? {
-                    r?;
-                }
-                Ok(())
-            },
-        )
-    }
-
-    /// Do a part and record its result.
-    fn do_part(&self, p: &Part) {
-        /// Records a failure if the part panics, so its compaction does
-        /// not wait for it forever.
-        struct Done<'a>(&'a Lsm, &'a Part);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                let mut r = self.1.result.lock().unwrap_or_else(|e| e.into_inner());
-                if r.is_none() {
-                    *r = Some(Err(Error::Storage("a compaction part panicked".into())));
-                }
-                drop(r);
-                // Under the queue's lock, so a waiting compaction cannot
-                // miss it.
-                let _q = self.0.parts.lock().unwrap_or_else(|e| e.into_inner());
-                self.0.parted.notify_all();
-            }
-        }
-        let _done = Done(self, p);
-        let r = self.merge_part(p);
-        *p.result.lock().expect("part lock poisoned") = Some(r);
-    }
-
-    /// Do a compaction's parts, sharing them with idle workers, and return
-    /// all their runs in key order. This thread takes back any part no
-    /// worker has started, so it never waits for one that nobody runs: it
-    /// waits only for parts in progress elsewhere. If any part fails, every
-    /// part's output is removed.
-    fn run_parts(&self, parts: &[Arc<Part>]) -> Result<Vec<Arc<Run>>> {
-        if let [p] = parts {
-            return self.merge_part(p);
-        }
-        self.parts
-            .lock()
-            .expect("parts lock poisoned")
-            .extend(parts[1..].iter().cloned());
-        self.do_part(&parts[0]);
-        loop {
-            let mine = {
-                let mut q = self.parts.lock().expect("parts lock poisoned");
-                let i = q
-                    .iter()
-                    .position(|x| parts.iter().any(|p| Arc::ptr_eq(p, x)));
-                i.and_then(|i| q.remove(i))
-            };
-            match mine {
-                Some(p) => self.do_part(&p),
-                None => break,
-            }
-        }
-        let mut q = self.parts.lock().expect("parts lock poisoned");
-        while parts
-            .iter()
-            .any(|p| p.result.lock().expect("part lock poisoned").is_none())
-        {
-            q = self.parted.wait(q).expect("parts lock poisoned");
-        }
-        drop(q);
-        let mut new = Vec::new();
-        let mut failed = None;
-        for p in parts {
-            match p.result.lock().expect("part lock poisoned").take() {
-                Some(Ok(runs)) => new.extend(runs),
-                Some(Err(e)) => failed = failed.or(Some(e)),
-                None => unreachable!("waited for every part"),
-            }
-        }
-        if let Some(e) = failed {
-            for r in &new {
-                let _ = self.vfs.remove(&run_name(&self.prefix, r.num));
-            }
-            self.abandon_blobs(&new);
-            return Err(e);
-        }
-        Ok(new)
     }
 }
 
