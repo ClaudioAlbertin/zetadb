@@ -11,7 +11,8 @@
 //!
 //! Engines: zeta, fjall, rocksdb (leveled), rocksdb-blob (leveled, values
 //! of 512 B and more in blob files, as Zeta keeps them), rocksdb-universal
-//! (tiered), bftree (Bf-Tree, a B-tree with mini-pages). ENGINE_VALUE sets
+//! (tiered), bftree (Bf-Tree, a B-tree with mini-pages), hashlog (every key
+//! in memory, values in an append-only log). ENGINE_VALUE sets
 //! the value size (default 1024), ENGINE_MEMTABLE the memtable bytes.
 //! `scripts/bench-engines.sh` runs the comparison.
 
@@ -20,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod hashlog;
 
 use hdrhistogram::Histogram;
 use zeta_core::lsm::pace::Pacer;
@@ -30,7 +33,10 @@ use zeta_server::vfs::DirVfs;
 const CACHE: usize = 256 << 20;
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 /// Memtable bytes (ENGINE_MEMTABLE, default 64 MiB).
@@ -138,7 +144,12 @@ impl Engine for Zeta {
         let now = self.epoch.elapsed().as_nanos() as u64;
         let debt = self.lsm.debt();
         // No deadline here: a write always waits its turn.
-        let wait = self.pacer.lock().unwrap().admit(now, bytes, debt, u64::MAX).unwrap_or(0);
+        let wait = self
+            .pacer
+            .lock()
+            .unwrap()
+            .admit(now, bytes, debt, u64::MAX)
+            .unwrap_or(0);
         if wait > 0 {
             std::thread::sleep(Duration::from_nanos(wait));
         }
@@ -361,6 +372,16 @@ impl Engine for Rocks {
                     .unwrap_or_default()
             })
             .collect();
+        if std::env::var_os("ENGINE_TRACE").is_some() {
+            eprintln!(
+                "{}",
+                self.db
+                    .property_value("rocksdb.stats")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            );
+        }
         format!("   files by level {}", files.join("/"))
     }
 }
@@ -392,12 +413,18 @@ impl Bf {
 impl Engine for Bf {
     fn write_batch(&self, kvs: &[(Vec<u8>, Vec<u8>)]) {
         for (k, v) in kvs {
-            assert!(matches!(self.t.insert(k, v), bf_tree::LeafInsertResult::Success));
+            assert!(matches!(
+                self.t.insert(k, v),
+                bf_tree::LeafInsertResult::Success
+            ));
         }
     }
     fn get(&self, key: &[u8]) -> bool {
         let mut buf = [0u8; 4096];
-        matches!(self.t.read(key, &mut buf), bf_tree::LeafReadResult::Found(_))
+        matches!(
+            self.t.read(key, &mut buf),
+            bf_tree::LeafReadResult::Found(_)
+        )
     }
     fn scan(&self, lo: &[u8], n: usize) -> usize {
         let mut buf = [0u8; 4096];
@@ -412,6 +439,29 @@ impl Engine for Bf {
         seen
     }
     fn settle(&self) {}
+}
+
+// ---- hash log ----
+
+/// Every key in memory, values appended to segment files (`hashlog.rs`).
+struct Hash(hashlog::HashLog);
+
+impl Engine for Hash {
+    fn write_batch(&self, kvs: &[(Vec<u8>, Vec<u8>)]) {
+        self.0.write_batch(kvs)
+    }
+    fn get(&self, key: &[u8]) -> bool {
+        self.0.get(key)
+    }
+    fn scan(&self, lo: &[u8], n: usize) -> usize {
+        self.0.scan(lo, n)
+    }
+    fn settle(&self) {
+        self.0.settle()
+    }
+    fn shape(&self) -> String {
+        self.0.shape()
+    }
 }
 
 // ---- workloads ----
@@ -442,7 +492,10 @@ fn disk_written() -> Option<u64> {
     }
     #[allow(unreachable_code)]
     let io = std::fs::read_to_string("/proc/self/io").ok()?;
-    let field = format!("{}:", std::env::var("ENGINE_IO_FIELD").unwrap_or("write_bytes".into()));
+    let field = format!(
+        "{}:",
+        std::env::var("ENGINE_IO_FIELD").unwrap_or("write_bytes".into())
+    );
     io.lines()
         .find_map(|l| l.strip_prefix(field.as_str()))
         .and_then(|v| v.trim().parse().ok())
@@ -483,6 +536,7 @@ fn writes(e: &dyn Engine, name: &str, label: &str, order: &[u64], rng: &mut SimR
 
 fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64, absent: bool) {
     let per = 400_000;
+    let hot = std::env::var_os("ENGINE_HOT").is_some();
     let t = Instant::now();
     let hs: Vec<Histogram<u64>> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads)
@@ -493,7 +547,12 @@ fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64, absent: bool)
                     let mut h = hist();
                     for _ in 0..per {
                         let s = Instant::now();
-                        let i = rng.range(0, keys);
+                        // ENGINE_HOT: 90% of reads go to 1% of the keys.
+                        let i = if hot && rng.range(0, 10) < 9 {
+                            rng.range(0, (keys / 100).max(1))
+                        } else {
+                            rng.range(0, keys)
+                        };
                         // Absent keys: the same shape, past the loaded range.
                         let found = e.get(&key(if absent { keys + i } else { i }));
                         assert_eq!(found, !absent);
@@ -510,7 +569,11 @@ fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64, absent: bool)
     for x in &hs {
         h.add(x).unwrap();
     }
-    let label = if absent { format!("miss x{threads}") } else { format!("get x{threads}") };
+    let label = if absent {
+        format!("miss x{threads}")
+    } else {
+        format!("get x{threads}")
+    };
     report(name, &label, per * threads, el, &h);
 }
 
@@ -568,6 +631,7 @@ fn main() {
         "rocksdb-blob" => Arc::new(Rocks::open(&dir, false, true)),
         "rocksdb-universal" => Arc::new(Rocks::open(&dir, true, false)),
         "bftree" => Arc::new(Bf::open(&dir)),
+        "hashlog" => Arc::new(Hash(hashlog::HashLog::open(&dir))),
         other => panic!("unknown engine {other}"),
     };
     let mut rng = SimRng::new(1);
@@ -598,6 +662,11 @@ fn main() {
 
     reads(&e, &name, 1, keys, false);
     reads(&e, &name, 4, keys, false);
+    // ENGINE_WARM: point reads once more, once the cache has seen them all,
+    // to tell cold misses from steady-state latency.
+    if std::env::var_os("ENGINE_WARM").is_some() {
+        reads(&e, &name, 1, keys, false);
+    }
     reads(&e, &name, 1, keys, true);
     scans(&*e, &name, keys);
     drop(e);
