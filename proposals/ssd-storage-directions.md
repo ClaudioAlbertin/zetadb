@@ -629,6 +629,7 @@ EVOLUTION.md.
 | Blocks searched by 4-byte key heads (part of A14) | Kept: in-cache point reads +20%; none past the cache | E-0162 |
 | Scans trigger level-0 compaction (LevelDB's seek compaction) | Kept: in-cache scans 29 k → 42 k (RocksDB 37 k) | E-0162 |
 | Hash log (Bitcask), keys in memory | Reference only: fastest point reads past the cache, slow writes and scans, all keys in memory | E-0162 |
+| Prefix-compressed run blocks (rest of A14) | Not kept: disk −6-9% with hashed keys, in-cache point reads −7% | E-0163 |
 | Level 0 compacted by cost: at least twice level 1, or 12 runs (not on the list; found from RocksDB's compaction statistics) | Kept: write amplification at 128 B 4.4× → 3.0× (RocksDB 3.1×) | E-0161 |
 | Values cached past a full cache only on a second miss, in an eighth of the cache | Kept: 1 KiB point reads from 4 threads 950 k → 1,229 k | E-0161 |
 

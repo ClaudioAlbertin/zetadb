@@ -283,6 +283,11 @@ How to use it:
   batch more with fewer runs. The benchmark's reads still vary with how
   many level-0 runs remain after settling; give it a canonical settled
   shape so comparisons are steadier.
+- T-080 · 2026-12-21 · Prefix-compressed run blocks (E-0163, branch
+  `trial/prefix-blocks`) saved 6-9% of disk with hashed keys and cost 7%
+  of in-cache point reads. Measure them with keys that share long
+  prefixes (secondary indexes, keys within a table), and with blocks
+  kept compressed in the cache, before deciding.
 - T-079 · 2026-12-21 · Owner decision: E-0162 lets scans trigger a
   level-0 merge once they have paid its cost. SPEC §5 option (a)
   (E-0046) would pace compaction per batch of writes only, and R-LAT-3

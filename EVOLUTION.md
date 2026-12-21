@@ -5309,3 +5309,31 @@ point reads beat Zeta's when the data exceeds the cache (557 k against
 writes slower (overwrites 318-514 k, with pauses up to 347 ms from its
 collector), scans slower (13-18 k), and must hold every key in memory,
 so it is a reference point, not a direction.
+
+## E-0163 · 2026-12-21 · Dead end · Prefix-compressed run blocks, for hashed keys
+
+**Context.** The denser block format of the proposal (A14, from the
+B-tree paper and RocksDB's blocks) has two halves: search heads, done in
+E-0160 and E-0162, and storing less on disk. Every entry stored its
+whole key and a fixed 17-byte header.
+
+**Trial.** Each entry stored how many bytes its key shares with the
+previous key in its block, the rest of the key, and its lengths as
+varints (run format 3). A block read from disk was expanded into the
+usual in-memory layout, so searches, cursors and the cache were
+unchanged. The code is on the branch `trial/prefix-blocks`.
+
+**Result.** In process on a RAM disk, interleaved with E-0162 (2 runs
+each, a busy machine): disk 326 → 307 MiB with 1 M keys of 128 bytes
+and 858 → 779 MiB with 4 M, but 1,040 → 1,029 MiB with 1 KiB values,
+whose values are in blob files; write amplification 1.6 → 1.5x and
+3.0 → 2.9x; loads 2% slower; point reads on one thread with the data in
+the cache 7% slower (898-923 k → 841-847 k), as each block read is
+expanded; other reads unchanged.
+
+**Why not kept.** The benchmark's keys are hashed, as the server's
+primary keys are, so neighbours share about 6 bytes and the saving is
+small, while reads pay. Keys with long shared prefixes (secondary
+indexes, keys within a table) would gain more; RocksDB also keeps
+blocks compressed in its cache, which holds more data per byte but
+decodes on every read. Revisit when such keys are measured (T-080).
