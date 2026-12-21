@@ -191,4 +191,4 @@ starting with Go, are planned.
 
 ## License
 
-Not decided yet (SPEC Q-22).
+[MIT](LICENSE).

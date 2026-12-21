@@ -6020,3 +6020,12 @@ memory. `leader` (was `async`, not built) waits for the leader alone.
 The flag is `--ack disk|memory`, and the code's enum is `Ack`. The
 deferred cluster that never writes to disk is called `ephemeral`, which
 keeps `memory` free. Earlier entries keep the old names.
+
+## E-0188 · 2026-12-21 · Decision · Zeta is MIT licensed
+
+Affects: Q-22.
+
+The owner chose the MIT licence, which answers Q-22 on the permissive
+side: anyone may use, change and offer Zeta, cloud providers included,
+as long as the copyright notice travels with it. The text is in
+`LICENSE`, and every crate declares it through the workspace.
