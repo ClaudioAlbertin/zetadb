@@ -290,6 +290,7 @@ dependencies = [
  "hdrhistogram",
  "libproc",
  "rocksdb",
+ "rustix",
  "zeta-core",
  "zeta-server",
 ]

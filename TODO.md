@@ -283,6 +283,14 @@ How to use it:
   batch more with fewer runs. The benchmark's reads still vary with how
   many level-0 runs remain after settling; give it a canonical settled
   shape so comparisons are steadier.
+- T-081 · 2026-12-21 · The engine series E-0153-E-0163 was measured
+  only on a RAM disk, where the page cache held everything and a miss
+  cost about a microsecond. Re-validate on a device with the page cache
+  bypassed (macOS F_NOCACHE, a Linux container's memory limit) the
+  decisions about I/O shape: E-0161's reversal of the key-order value
+  rewrite (E-0154), the 8 KiB scan span, value caching on a second miss,
+  E-0163's rejection of prefix-compressed blocks, and the Bf-Tree and
+  hash-log verdicts. Record any that flip as reversals.
 - T-080 · 2026-12-21 · Prefix-compressed run blocks (E-0163, branch
   `trial/prefix-blocks`) saved 6-9% of disk with hashed keys and cost 7%
   of in-cache point reads. Measure them with keys that share long

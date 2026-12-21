@@ -19,6 +19,8 @@ bf-tree = "0.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "0.14"
+# F_NOCACHE, for ENGINE_DIRECT; already in the tree (through tempfile).
+rustix = { version = "1", features = ["fs"] }
 
 [profile.release]
 debug = 1

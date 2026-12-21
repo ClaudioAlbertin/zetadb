@@ -1,0 +1,324 @@
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 645271.0, "p50_us": 56.5, "p99_us": 275.5, "p999_us": 290.6, "max_ms": 61.5}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 919, "amp": 0.9}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 522450.0, "p50_us": 162.3, "p99_us": 236.7, "p999_us": 276.2, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1210, "amp": 1.2}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.58, "disk_mib": 1040}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2494, "amp": 1.2}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 9152.0, "p50_us": 104.9, "p99_us": 247.3, "p999_us": 344.3, "max_ms": 2.6}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 16.3}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 43526.0, "p50_us": 97.8, "p99_us": 178.3, "p999_us": 1515.5, "max_ms": 6.0}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 13.2}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 4292475.0, "p50_us": 0.2, "p99_us": 0.6, "p999_us": 3.0, "max_ms": 0.0}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 12130.0, "p50_us": 102.1, "p99_us": 146.0, "p999_us": 198.4, "max_ms": 2.1}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 12.7}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 61111.0, "p50_us": 93.2, "p99_us": 159.5, "p999_us": 268.8, "max_ms": 2.6}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 10.2}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 466.0, "p50_us": 2136.1, "p99_us": 2701.3, "p999_us": 4284.4, "max_ms": 6.9}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 458.4}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load", "ops": 708175.0, "p50_us": 78.5, "p99_us": 139.0, "p999_us": 189.4, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1619, "amp": 1.6}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 692610.0, "p50_us": 81.7, "p99_us": 143.0, "p999_us": 182.3, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 2012, "amp": 2.0}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "settle", "secs": 2.57, "disk_mib": 1015}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 5067, "amp": 2.5}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 11960.0, "p50_us": 93.6, "p99_us": 136.4, "p999_us": 250.1, "max_ms": 4.1}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 6.8}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 53617.0, "p50_us": 90.2, "p99_us": 139.9, "p999_us": 187.0, "max_ms": 8.0}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.9}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 796921.0, "p50_us": 0.4, "p99_us": 1.0, "p999_us": 126.6, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.1}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 15740.0, "p50_us": 90.3, "p99_us": 133.2, "p999_us": 159.4, "max_ms": 6.9}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 5.0}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 85646.0, "p50_us": 2.8, "p99_us": 126.7, "p999_us": 164.7, "max_ms": 1.8}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 3.7}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 1725.0, "p50_us": 575.5, "p99_us": 940.5, "p999_us": 1150.0, "max_ms": 2.2}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 138.3}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "load", "ops": 685257.0, "p50_us": 81.6, "p99_us": 155.6, "p999_us": 203.1, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1058, "amp": 1.1}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 686666.0, "p50_us": 77.6, "p99_us": 155.8, "p999_us": 195.5, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1172, "amp": 1.2}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "settle", "secs": 8.19, "disk_mib": 1073}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2523, "amp": 1.3}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 9771.0, "p50_us": 96.5, "p99_us": 221.1, "p999_us": 474.9, "max_ms": 2.0}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.6}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 51402.0, "p50_us": 83.8, "p99_us": 125.4, "p999_us": 175.0, "max_ms": 1.7}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 3.1}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 2374897.0, "p50_us": 0.4, "p99_us": 0.8, "p999_us": 2.7, "max_ms": 0.0}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 18102.0, "p50_us": 83.2, "p99_us": 131.3, "p999_us": 146.4, "max_ms": 1.6}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 2.7}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 212217.0, "p50_us": 2.4, "p99_us": 106.1, "p999_us": 129.9, "max_ms": 1.7}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 0.7}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 172.0, "p50_us": 6209.5, "p99_us": 8486.9, "p999_us": 16269.3, "max_ms": 73.8}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 410.1}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1524742.0, "p50_us": 41.8, "p99_us": 61.2, "p999_us": 78.0, "max_ms": 1.4}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 920, "amp": 1.6}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1583337.0, "p50_us": 38.8, "p99_us": 66.2, "p999_us": 87.1, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1054, "amp": 1.8}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 2.85, "disk_mib": 1003}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 2511, "amp": 2.2}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 9075.0, "p50_us": 115.6, "p99_us": 288.3, "p999_us": 1212.4, "max_ms": 3.8}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 17.3}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 45100.0, "p50_us": 104.5, "p99_us": 242.6, "p999_us": 345.9, "max_ms": 15.5}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 15.5}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 134172.0, "p50_us": 0.9, "p99_us": 147.1, "p999_us": 238.2, "max_ms": 0.7}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 1.0}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 11174.0, "p50_us": 110.0, "p99_us": 255.4, "p999_us": 404.0, "max_ms": 5.4}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 14.6}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 48449.0, "p50_us": 101.2, "p99_us": 237.7, "p999_us": 393.2, "max_ms": 3.6}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 14.4}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 831.0, "p50_us": 1230.8, "p99_us": 2287.6, "p999_us": 5324.8, "max_ms": 6.7}
+{"label": "mac-ssd", "round": 1, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 202.5}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load", "ops": 777542.0, "p50_us": 107.1, "p99_us": 176.0, "p999_us": 243.6, "max_ms": 0.6}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1266, "amp": 2.2}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 824334.0, "p50_us": 100.1, "p99_us": 161.3, "p999_us": 228.6, "max_ms": 0.4}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1646, "amp": 2.8}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "settle", "secs": 1.73, "disk_mib": 821}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3539, "amp": 3.1}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1", "ops": 10570.0, "p50_us": 105.2, "p99_us": 220.9, "p999_us": 348.2, "max_ms": 3.5}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 6.3}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4", "ops": 58921.0, "p50_us": 90.4, "p99_us": 166.5, "p999_us": 246.9, "max_ms": 3.6}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 5.0}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 307434.0, "p50_us": 0.8, "p99_us": 114.6, "p999_us": 160.6, "max_ms": 1.9}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.2}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 11020.0, "p50_us": 121.0, "p99_us": 202.5, "p999_us": 322.6, "max_ms": 3.1}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 4.9}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 60407.0, "p50_us": 90.3, "p99_us": 169.2, "p999_us": 265.2, "max_ms": 3.7}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 4.6}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100", "ops": 1714.0, "p50_us": 522.8, "p99_us": 1999.9, "p999_us": 22593.5, "max_ms": 44.6}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 43.6}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "load", "ops": 715681.0, "p50_us": 116.5, "p99_us": 197.4, "p999_us": 523.0, "max_ms": 7.4}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1266, "amp": 2.2}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 778107.0, "p50_us": 106.9, "p99_us": 167.2, "p999_us": 222.3, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1670, "amp": 2.9}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "settle", "secs": 1.68, "disk_mib": 821}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3539, "amp": 3.1}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x1", "ops": 11400.0, "p50_us": 101.2, "p99_us": 200.3, "p999_us": 293.9, "max_ms": 3.1}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 6.3}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x4", "ops": 50441.0, "p50_us": 103.8, "p99_us": 188.4, "p999_us": 290.3, "max_ms": 2.2}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 5.0}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 260536.0, "p50_us": 0.8, "p99_us": 133.2, "p999_us": 184.6, "max_ms": 2.4}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.2}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 13909.0, "p50_us": 96.1, "p99_us": 173.2, "p999_us": 256.4, "max_ms": 1.7}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 4.9}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 55342.0, "p50_us": 97.3, "p99_us": 171.3, "p999_us": 276.2, "max_ms": 7.9}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 4.6}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "scan100", "ops": 1683.0, "p50_us": 588.8, "p99_us": 1198.1, "p999_us": 1376.3, "max_ms": 1.9}
+{"label": "mac-ssd", "round": 1, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 43.6}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 613564.0, "p50_us": 52.9, "p99_us": 319.7, "p999_us": 408.6, "max_ms": 26.8}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 927, "amp": 0.9}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 490349.0, "p50_us": 144.1, "p99_us": 427.5, "p999_us": 468.2, "max_ms": 47.7}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1226, "amp": 1.2}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 8.97, "disk_mib": 1129}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2577, "amp": 1.3}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 8567.0, "p50_us": 111.2, "p99_us": 263.7, "p999_us": 386.8, "max_ms": 3.3}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 16.6}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 40441.0, "p50_us": 108.0, "p99_us": 185.3, "p999_us": 280.8, "max_ms": 1.8}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 13.4}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 3507941.0, "p50_us": 0.2, "p99_us": 1.2, "p999_us": 2.2, "max_ms": 0.0}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 10208.0, "p50_us": 112.5, "p99_us": 197.6, "p999_us": 276.7, "max_ms": 2.3}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 12.9}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 47204.0, "p50_us": 110.1, "p99_us": 198.8, "p999_us": 2025.5, "max_ms": 7.4}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 10.3}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 317.0, "p50_us": 3033.1, "p99_us": 6086.7, "p999_us": 12681.2, "max_ms": 27.4}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 460.6}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load", "ops": 697516.0, "p50_us": 80.5, "p99_us": 155.8, "p999_us": 198.5, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1585, "amp": 1.6}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 691038.0, "p50_us": 80.7, "p99_us": 148.6, "p999_us": 196.4, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 2002, "amp": 2.0}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "settle", "secs": 2.92, "disk_mib": 1015}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 5067, "amp": 2.5}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 10075.0, "p50_us": 105.1, "p99_us": 174.6, "p999_us": 2032.6, "max_ms": 7.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 6.8}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 48822.0, "p50_us": 93.6, "p99_us": 151.8, "p999_us": 2006.0, "max_ms": 3.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.9}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 724100.0, "p50_us": 0.4, "p99_us": 1.1, "p999_us": 135.8, "max_ms": 1.9}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 13511.0, "p50_us": 98.8, "p99_us": 147.8, "p999_us": 1996.8, "max_ms": 3.0}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 5.0}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 78468.0, "p50_us": 2.8, "p99_us": 136.4, "p999_us": 1818.6, "max_ms": 7.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 3.7}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 1570.0, "p50_us": 614.4, "p99_us": 2388.0, "p999_us": 3123.2, "max_ms": 5.8}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 138.3}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "load", "ops": 714979.0, "p50_us": 78.3, "p99_us": 120.6, "p999_us": 166.9, "max_ms": 0.4}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1051, "amp": 1.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 684401.0, "p50_us": 83.1, "p99_us": 135.3, "p999_us": 186.0, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1192, "amp": 1.2}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "settle", "secs": 0.59, "disk_mib": 1073}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2368, "amp": 1.2}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 8821.0, "p50_us": 101.3, "p99_us": 234.1, "p999_us": 2146.3, "max_ms": 7.2}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.6}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 45225.0, "p50_us": 88.7, "p99_us": 142.5, "p999_us": 1973.2, "max_ms": 3.2}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 3.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 2360335.0, "p50_us": 0.4, "p99_us": 0.7, "p999_us": 2.3, "max_ms": 0.0}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 15952.0, "p50_us": 86.0, "p99_us": 144.3, "p999_us": 2008.1, "max_ms": 3.2}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 2.7}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 191453.0, "p50_us": 2.6, "p99_us": 111.2, "p999_us": 166.7, "max_ms": 8.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 0.7}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 151.0, "p50_us": 6692.9, "p99_us": 12337.2, "p999_us": 22659.1, "max_ms": 359.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 410.0}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1587806.0, "p50_us": 39.1, "p99_us": 56.5, "p999_us": 64.9, "max_ms": 0.1}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 912, "amp": 1.6}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1533399.0, "p50_us": 40.5, "p99_us": 64.7, "p999_us": 81.6, "max_ms": 0.6}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1087, "amp": 1.9}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 2.62, "disk_mib": 1003}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 2511, "amp": 2.2}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 8768.0, "p50_us": 117.1, "p99_us": 304.1, "p999_us": 2330.6, "max_ms": 7.5}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 17.3}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 44145.0, "p50_us": 102.8, "p99_us": 249.1, "p999_us": 1992.7, "max_ms": 3.7}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 15.5}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 132668.0, "p50_us": 0.7, "p99_us": 145.2, "p999_us": 250.8, "max_ms": 3.0}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 1.0}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 9934.0, "p50_us": 114.6, "p99_us": 284.2, "p999_us": 2514.9, "max_ms": 14.8}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 14.6}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 46679.0, "p50_us": 102.0, "p99_us": 246.4, "p999_us": 2021.4, "max_ms": 7.0}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 14.4}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 818.0, "p50_us": 1217.5, "p99_us": 3872.8, "p999_us": 5271.6, "max_ms": 7.1}
+{"label": "mac-ssd", "round": 2, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 202.6}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load", "ops": 930164.0, "p50_us": 83.3, "p99_us": 133.4, "p999_us": 153.7, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1204, "amp": 2.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 913593.0, "p50_us": 86.3, "p99_us": 126.9, "p999_us": 139.1, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1648, "amp": 2.8}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "settle", "secs": 1.85, "disk_mib": 821}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3539, "amp": 3.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1", "ops": 11027.0, "p50_us": 101.5, "p99_us": 207.5, "p999_us": 1991.7, "max_ms": 3.4}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 6.3}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4", "ops": 55722.0, "p50_us": 90.4, "p99_us": 182.3, "p999_us": 1951.7, "max_ms": 7.3}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 5.0}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 331621.0, "p50_us": 0.7, "p99_us": 109.9, "p999_us": 134.5, "max_ms": 2.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.2}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 13082.0, "p50_us": 98.8, "p99_us": 191.5, "p999_us": 1952.8, "max_ms": 3.7}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 4.9}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 61282.0, "p50_us": 88.0, "p99_us": 173.2, "p999_us": 1961.0, "max_ms": 7.3}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 4.6}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100", "ops": 1767.0, "p50_us": 540.7, "p99_us": 2560.0, "p999_us": 4083.7, "max_ms": 7.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 43.6}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "load", "ops": 923529.0, "p50_us": 87.1, "p99_us": 135.6, "p999_us": 164.1, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1208, "amp": 2.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 963562.0, "p50_us": 81.9, "p99_us": 126.6, "p999_us": 139.5, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1583, "amp": 2.7}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "settle", "secs": 2.04, "disk_mib": 821}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3539, "amp": 3.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x1", "ops": 10975.0, "p50_us": 100.5, "p99_us": 213.2, "p999_us": 1979.4, "max_ms": 7.1}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 6.3}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x4", "ops": 56676.0, "p50_us": 89.2, "p99_us": 178.0, "p999_us": 1987.6, "max_ms": 3.8}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 5.0}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 328327.0, "p50_us": 0.7, "p99_us": 110.7, "p999_us": 136.7, "max_ms": 2.0}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.2}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 13624.0, "p50_us": 97.0, "p99_us": 175.9, "p999_us": 1970.2, "max_ms": 3.2}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 4.9}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 61077.0, "p50_us": 87.2, "p99_us": 170.0, "p999_us": 1935.4, "max_ms": 7.4}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 4.6}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "scan100", "ops": 1668.0, "p50_us": 523.3, "p99_us": 2631.7, "p999_us": 23085.1, "max_ms": 39.5}
+{"label": "mac-ssd", "round": 2, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 43.6}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load", "ops": 683744.0, "p50_us": 46.9, "p99_us": 387.6, "p999_us": 409.9, "max_ms": 64.8}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 919, "amp": 0.9}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 537902.0, "p50_us": 142.6, "p99_us": 234.2, "p999_us": 300.0, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1202, "amp": 1.2}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "settle", "secs": 1.64, "disk_mib": 1040}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2494, "amp": 1.2}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 8464.0, "p50_us": 108.7, "p99_us": 261.6, "p999_us": 2146.3, "max_ms": 7.5}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 16.3}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 39104.0, "p50_us": 106.0, "p99_us": 206.3, "p999_us": 2140.2, "max_ms": 7.6}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 13.2}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 4827381.0, "p50_us": 0.2, "p99_us": 0.3, "p999_us": 1.6, "max_ms": 0.0}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 11279.0, "p50_us": 104.4, "p99_us": 153.7, "p999_us": 1961.0, "max_ms": 3.1}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 12.8}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 54330.0, "p50_us": 98.5, "p99_us": 170.8, "p999_us": 2062.3, "max_ms": 3.2}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 10.2}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 417.0, "p50_us": 2205.7, "p99_us": 5357.6, "p999_us": 18137.1, "max_ms": 115.7}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 458.4}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load", "ops": 746968.0, "p50_us": 69.8, "p99_us": 113.7, "p999_us": 141.8, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1612, "amp": 1.6}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 702361.0, "p50_us": 78.1, "p99_us": 123.4, "p999_us": 163.2, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 2009, "amp": 2.0}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "settle", "secs": 2.7, "disk_mib": 1015}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 5067, "amp": 2.5}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 10609.0, "p50_us": 101.1, "p99_us": 153.2, "p999_us": 2035.7, "max_ms": 3.1}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 6.8}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 48668.0, "p50_us": 93.4, "p99_us": 153.5, "p999_us": 2072.6, "max_ms": 4.3}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 5.9}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 729910.0, "p50_us": 0.4, "p99_us": 1.2, "p999_us": 131.8, "max_ms": 2.5}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.1}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 13385.0, "p50_us": 99.6, "p99_us": 153.5, "p999_us": 1940.5, "max_ms": 6.9}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 5.0}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 75548.0, "p50_us": 2.8, "p99_us": 141.8, "p999_us": 1983.5, "max_ms": 8.9}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 3.7}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 1510.0, "p50_us": 633.9, "p99_us": 2510.8, "p999_us": 3299.3, "max_ms": 3.8}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 138.3}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "load", "ops": 721250.0, "p50_us": 74.8, "p99_us": 155.9, "p999_us": 228.1, "max_ms": 0.4}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "load_bytes", "wrote_mib": 1052, "amp": 1.1}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "overwrite", "ops": 704748.0, "p50_us": 78.5, "p99_us": 126.8, "p999_us": 163.2, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "overwrite_bytes", "wrote_mib": 1188, "amp": 1.2}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "settle", "secs": 0.62, "disk_mib": 1073}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "all_bytes", "wrote_mib": 2368, "amp": 1.2}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x1", "ops": 8644.0, "p50_us": 103.6, "p99_us": 248.3, "p999_us": 2144.3, "max_ms": 5.8}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x1_read", "kib_per_op": 5.6}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x4", "ops": 42643.0, "p50_us": 93.4, "p99_us": 158.0, "p999_us": 2007.0, "max_ms": 7.5}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "get x4_read", "kib_per_op": 3.1}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "miss x1", "ops": 2111748.0, "p50_us": 0.4, "p99_us": 1.8, "p999_us": 5.1, "max_ms": 0.0}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "miss x1_read", "kib_per_op": 0.0}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x1", "ops": 15539.0, "p50_us": 87.9, "p99_us": 153.2, "p999_us": 1930.2, "max_ms": 3.3}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x1_read", "kib_per_op": 2.7}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x4", "ops": 194348.0, "p50_us": 2.5, "p99_us": 111.9, "p999_us": 187.4, "max_ms": 2.8}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "hot x4_read", "kib_per_op": 0.7}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "scan100", "ops": 151.0, "p50_us": 6832.1, "p99_us": 11001.9, "p999_us": 13295.6, "max_ms": 38.4}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 1000000, "value": 1024, "op": "scan100_read", "kib_per_op": 410.0}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load", "ops": 1617925.0, "p50_us": 37.8, "p99_us": 56.4, "p999_us": 65.8, "max_ms": 1.0}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 903, "amp": 1.6}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 1561703.0, "p50_us": 39.6, "p99_us": 60.5, "p999_us": 75.1, "max_ms": 0.1}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1071, "amp": 1.8}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "settle", "secs": 2.89, "disk_mib": 973}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 2519, "amp": 2.2}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1", "ops": 8896.0, "p50_us": 118.8, "p99_us": 281.1, "p999_us": 2052.1, "max_ms": 4.3}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 17.2}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4", "ops": 41653.0, "p50_us": 107.7, "p99_us": 263.2, "p999_us": 2103.3, "max_ms": 16.1}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 15.3}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 114516.0, "p50_us": 0.8, "p99_us": 183.7, "p999_us": 336.1, "max_ms": 2.4}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.9}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 8590.0, "p50_us": 137.5, "p99_us": 345.1, "p999_us": 2097.2, "max_ms": 3.2}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 14.5}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 47720.0, "p50_us": 99.8, "p99_us": 242.6, "p999_us": 2014.2, "max_ms": 8.0}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 14.4}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100", "ops": 924.0, "p50_us": 1075.2, "p99_us": 3608.6, "p999_us": 4603.9, "max_ms": 6.5}
+{"label": "mac-ssd", "round": 3, "engine": "zeta", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 184.8}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load", "ops": 940136.0, "p50_us": 82.0, "p99_us": 125.9, "p999_us": 138.2, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1203, "amp": 2.1}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 890389.0, "p50_us": 88.0, "p99_us": 149.9, "p999_us": 180.2, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1677, "amp": 2.9}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "settle", "secs": 1.75, "disk_mib": 821}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3539, "amp": 3.1}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1", "ops": 11848.0, "p50_us": 99.1, "p99_us": 187.6, "p999_us": 243.8, "max_ms": 2.5}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 6.3}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4", "ops": 61404.0, "p50_us": 88.1, "p99_us": 153.3, "p999_us": 214.7, "max_ms": 2.0}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 5.0}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 355190.0, "p50_us": 0.7, "p99_us": 105.0, "p999_us": 130.7, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.2}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 14516.0, "p50_us": 95.6, "p99_us": 146.4, "p999_us": 233.7, "max_ms": 5.1}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 4.9}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 65319.0, "p50_us": 87.7, "p99_us": 151.7, "p999_us": 218.5, "max_ms": 3.0}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 4.6}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100", "ops": 1907.0, "p50_us": 529.9, "p99_us": 971.8, "p999_us": 1120.3, "max_ms": 2.3}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 43.5}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "load", "ops": 935467.0, "p50_us": 84.7, "p99_us": 128.9, "p999_us": 140.4, "max_ms": 0.2}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "load_bytes", "wrote_mib": 1198, "amp": 2.1}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "overwrite", "ops": 908509.0, "p50_us": 89.3, "p99_us": 136.4, "p999_us": 202.8, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "overwrite_bytes", "wrote_mib": 1643, "amp": 2.8}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "settle", "secs": 1.85, "disk_mib": 821}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "all_bytes", "wrote_mib": 3539, "amp": 3.1}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x1", "ops": 11511.0, "p50_us": 102.8, "p99_us": 199.8, "p999_us": 264.2, "max_ms": 4.3}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x1_read", "kib_per_op": 6.3}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x4", "ops": 60723.0, "p50_us": 89.3, "p99_us": 157.2, "p999_us": 225.4, "max_ms": 2.5}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "get x4_read", "kib_per_op": 5.0}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "miss x1", "ops": 331315.0, "p50_us": 0.8, "p99_us": 112.2, "p999_us": 146.4, "max_ms": 0.3}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "miss x1_read", "kib_per_op": 0.2}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x1", "ops": 14745.0, "p50_us": 94.8, "p99_us": 145.8, "p999_us": 226.7, "max_ms": 1.7}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x1_read", "kib_per_op": 4.9}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x4", "ops": 66808.0, "p50_us": 85.9, "p99_us": 146.9, "p999_us": 207.4, "max_ms": 1.7}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "hot x4_read", "kib_per_op": 4.6}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "scan100", "ops": 1727.0, "p50_us": 535.0, "p99_us": 1016.8, "p999_us": 22462.5, "max_ms": 45.6}
+{"label": "mac-ssd", "round": 3, "engine": "rocksdb-blob", "keys": 4000000, "value": 128, "op": "scan100_read", "kib_per_op": 43.6}

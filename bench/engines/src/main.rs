@@ -97,7 +97,11 @@ struct Zeta {
 
 impl Zeta {
     fn open(dir: &Path) -> Zeta {
-        let vfs = Arc::new(DirVfs::open(dir).unwrap());
+        let vfs: Arc<dyn zeta_core::vfs::Vfs> = if direct() {
+            Arc::new(UncachedVfs(DirVfs::open(dir).unwrap(), dir.to_path_buf()))
+        } else {
+            Arc::new(DirVfs::open(dir).unwrap())
+        };
         let opts = LsmOptions {
             memtable_bytes: memtable(),
             cache_bytes: CACHE,
@@ -299,7 +303,10 @@ struct Rocks {
 impl Rocks {
     fn open(dir: &Path, universal: bool, blobs: bool) -> Rocks {
         let mut bo = rocksdb::BlockBasedOptions::default();
-        bo.set_block_cache(&rocksdb::Cache::new_lru_cache(CACHE));
+        // One cache for blocks and blob values, as RocksDB recommends for
+        // blob files, like Zeta's.
+        let cache = rocksdb::Cache::new_lru_cache(CACHE);
+        bo.set_block_cache(&cache);
         bo.set_bloom_filter(10.0, false);
         bo.set_block_size(4096);
         let mut o = rocksdb::Options::default();
@@ -315,9 +322,14 @@ impl Rocks {
             o.set_enable_blob_files(true);
             o.set_min_blob_size(512);
             o.set_enable_blob_gc(true);
+            o.set_blob_cache(&cache);
         }
         // Three background threads, as Zeta's harness runs.
         o.set_max_background_jobs(3);
+        if direct() {
+            o.set_use_direct_reads(true);
+            o.set_use_direct_io_for_flush_and_compaction(true);
+        }
         o.set_max_write_buffer_number(4);
         o.set_compression_type(rocksdb::DBCompressionType::None);
         let db = rocksdb::DB::open(&o, dir).unwrap();
@@ -501,6 +513,33 @@ fn disk_written() -> Option<u64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+/// Bytes this process has read from storage so far (not from the page
+/// cache), where the OS reports it: what a read phase cost the device.
+fn disk_read() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        use libproc::pid_rusage::{pidrusage, RUsageInfoV2};
+        return pidrusage::<RUsageInfoV2>(std::process::id() as i32)
+            .ok()
+            .map(|r| r.ri_diskio_bytesread);
+    }
+    #[allow(unreachable_code)]
+    let io = std::fs::read_to_string("/proc/self/io").ok()?;
+    io.lines()
+        .find_map(|l| l.strip_prefix("read_bytes:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// "read N KiB an operation from the device" since `since`.
+fn read_per_op(name: &str, label: &str, since: Option<u64>, ops: u64) {
+    if let (Some(a), Some(b)) = (since, disk_read()) {
+        println!(
+            "{name:8} {label:12}    read {:.1} KiB an op from the device",
+            (b - a) as f64 / 1024.0 / ops as f64
+        );
+    }
+}
+
 /// "wrote N MiB (x per byte written by the user)" since `since`.
 fn wrote(since: Option<u64>, user_bytes: u64) -> String {
     match (since, disk_written()) {
@@ -534,9 +573,20 @@ fn writes(e: &dyn Engine, name: &str, label: &str, order: &[u64], rng: &mut SimR
     println!("{name:8} {label:12} {}", wrote(w0, user));
 }
 
-fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64, absent: bool) {
-    let per = 400_000;
-    let hot = std::env::var_os("ENGINE_HOT").is_some();
+#[derive(Clone, Copy, PartialEq)]
+enum Reads {
+    /// Keys loaded, chosen uniformly.
+    Uniform,
+    /// Keys never loaded.
+    Absent,
+    /// 90% of reads to 10% of the keys, spread over the key space.
+    Hot,
+}
+
+fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64, mode: Reads) {
+    let per = if direct() { 100_000 } else { 400_000 };
+    let (hot, absent) = (mode == Reads::Hot, mode == Reads::Absent);
+    let r0 = disk_read();
     let t = Instant::now();
     let hs: Vec<Histogram<u64>> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads)
@@ -547,9 +597,8 @@ fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64, absent: bool)
                     let mut h = hist();
                     for _ in 0..per {
                         let s = Instant::now();
-                        // ENGINE_HOT: 90% of reads go to 1% of the keys.
                         let i = if hot && rng.range(0, 10) < 9 {
-                            rng.range(0, (keys / 100).max(1))
+                            rng.range(0, (keys / 10).max(1))
                         } else {
                             rng.range(0, keys)
                         };
@@ -569,19 +618,22 @@ fn reads(e: &Arc<dyn Engine>, name: &str, threads: u64, keys: u64, absent: bool)
     for x in &hs {
         h.add(x).unwrap();
     }
-    let label = if absent {
-        format!("miss x{threads}")
-    } else {
-        format!("get x{threads}")
+    let label = match mode {
+        Reads::Uniform => format!("get x{threads}"),
+        Reads::Absent => format!("miss x{threads}"),
+        Reads::Hot => format!("hot x{threads}"),
     };
     report(name, &label, per * threads, el, &h);
+    read_per_op(name, &label, r0, per * threads);
 }
 
 fn scans(e: &dyn Engine, name: &str, keys: u64) {
     // ENGINE_SCANS: how many (default 50,000; more to profile them).
-    let n = env_usize("ENGINE_SCANS", 50_000) as u64;
+    // Fewer past the page cache, where each costs device reads.
+    let n = env_usize("ENGINE_SCANS", if direct() { 5_000 } else { 50_000 }) as u64;
     let mut rng = SimRng::new(7);
     let mut h = hist();
+    let r0 = disk_read();
     let t = Instant::now();
     for _ in 0..n {
         let s = Instant::now();
@@ -590,6 +642,7 @@ fn scans(e: &dyn Engine, name: &str, keys: u64) {
         h.record(s.elapsed().as_nanos() as u64).unwrap();
     }
     report(name, "scan100", n, t.elapsed(), &h);
+    read_per_op(name, "scan100", r0, n);
 }
 
 fn dir_bytes(p: &Path) -> u64 {
@@ -660,15 +713,76 @@ fn main() {
     let user = 2 * keys * (key(0).len() + value_len()) as u64;
     println!("{name:8} in all       {}", wrote(w0, user));
 
-    reads(&e, &name, 1, keys, false);
-    reads(&e, &name, 4, keys, false);
+    reads(&e, &name, 1, keys, Reads::Uniform);
+    reads(&e, &name, 4, keys, Reads::Uniform);
     // ENGINE_WARM: point reads once more, once the cache has seen them all,
     // to tell cold misses from steady-state latency.
     if std::env::var_os("ENGINE_WARM").is_some() {
-        reads(&e, &name, 1, keys, false);
+        reads(&e, &name, 1, keys, Reads::Uniform);
     }
-    reads(&e, &name, 1, keys, true);
+    reads(&e, &name, 1, keys, Reads::Absent);
+    // ENGINE_HOT: skewed reads as well, 90% of them to 10% of the keys.
+    if std::env::var_os("ENGINE_HOT").is_some() {
+        reads(&e, &name, 1, keys, Reads::Hot);
+        reads(&e, &name, 4, keys, Reads::Hot);
+    }
     scans(&*e, &name, keys);
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// ENGINE_DIRECT: bypass the operating system's page cache, so that reads
+/// the engines' own caches miss cost a real device read (RocksDB's direct
+/// I/O; for Zeta, files opened with F_NOCACHE on macOS).
+fn direct() -> bool {
+    std::env::var_os("ENGINE_DIRECT").is_some()
+}
+
+/// Zeta's directory with the page cache bypassed: as `DirVfs`, but each
+/// file is opened uncached.
+struct UncachedVfs(DirVfs, std::path::PathBuf);
+
+#[derive(Debug)]
+struct UncachedFile(std::fs::File);
+
+impl zeta_core::vfs::File for UncachedFile {
+    fn len(&self) -> std::io::Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(&self.0, out, offset)
+    }
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.0.set_len(len)
+    }
+    fn sync_data(&self) -> std::io::Result<()> {
+        self.0.sync_data()
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(&self.0, data, offset)
+    }
+}
+
+impl zeta_core::vfs::Vfs for UncachedVfs {
+    fn open(&self, name: &str) -> std::io::Result<zeta_core::vfs::VfsFile> {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.1.join(name))?;
+        #[cfg(target_os = "macos")]
+        rustix::fs::fcntl_nocache(&f, true)?;
+        Ok(zeta_core::vfs::VfsFile(Arc::new(UncachedFile(f))))
+    }
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.0.remove(name)
+    }
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.0.list()
+    }
+    fn sync_dir(&self) -> std::io::Result<()> {
+        self.0.sync_dir()
+    }
+}
+
