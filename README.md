@@ -15,8 +15,8 @@ read modes served by any replica, and change feeds. Ranges do not yet
 split or move by themselves, and there are no backups. See
 [ROADMAP.md](ROADMAP.md).
 
-To use it: [the client guide](docs/client.md) and [deploying and
-operating Zeta](docs/operations.md).
+To use it: [the client guide](docs/client.md) and [running a Zeta
+cluster](docs/cluster.md).
 
 ## The idea
 

@@ -898,7 +898,7 @@ let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
 | `db.evacuate_zone(zone)` | Removes every node of a zone. |
 
 Each returns the list of nodes after the change. The `zeta` command
-does the same from a shell; see [operations](operations.md).
+does the same from a shell; see [running a Zeta cluster](cluster.md).
 
 ## Errors
 

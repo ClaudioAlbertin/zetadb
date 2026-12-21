@@ -1,4 +1,4 @@
-# Deploying and operating Zeta
+# Running a Zeta cluster
 
 This guide covers running Zeta as a single node, as a cluster of
 machines you manage yourself, and on Kubernetes with the Helm chart. It

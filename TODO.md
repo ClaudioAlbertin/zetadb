@@ -161,7 +161,7 @@ How to use it:
   namespace cannot follow leaders: nodes report leaders by their peer
   addresses, which the chart makes short pod names
   (`zeta-0.zeta-peers:7400`) that resolve only in the namespace. Found
-  while writing docs/operations.md. Options: give peers fully qualified
+  while writing docs/cluster.md. Options: give peers fully qualified
   names, or let a node advertise a client address of its own, separate
   from its peer address (needed anyway for clients outside Kubernetes,
   behind NAT or a load balancer).

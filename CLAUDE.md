@@ -52,12 +52,15 @@ measured.
    reversal gets an entry appended to EVOLUTION.md. If you spent more than a few
    minutes discovering something the next agent would otherwise rediscover,
    write it down.
-   **Keep the roadmap and architecture current in the same commit.** A
-   commit that builds a ROADMAP.md item marks it (done, or what is left)
-   and updates the stage table if the stage's status changed. A commit
-   that changes what exists updates ARCHITECTURE.md, including its
-   "Current state" summary, and replaces any sentence it makes false
-   instead of adding a new one beside it.
+   **Keep the roadmap, architecture and user docs current in the same
+   commit.** A commit that builds a ROADMAP.md item marks it (done, or
+   what is left) and updates the stage table if the stage's status
+   changed. A commit that changes what exists updates ARCHITECTURE.md,
+   including its "Current state" summary, and replaces any sentence it
+   makes false instead of adding a new one beside it. A commit that
+   changes what users see (a flag, a metric, a guarantee, the client
+   API) updates [docs/cluster.md](docs/cluster.md) or
+   [docs/client.md](docs/client.md) the same way.
 3. **Respect the status markers.** Code may implement anything marked
    **[DECIDED]** or **[PROPOSED]**. For anything **[OPEN]**, do not quietly pick
    an answer: either keep the design neutral (an abstraction, a feature flag) or
@@ -155,9 +158,10 @@ to full rather than slowing down iteration.
 - SPEC.md and EVOLUTION.md are updated if they need to be, and so are
   ROADMAP.md and ARCHITECTURE.md (rule 2 of "How to work").
 - At the end of a session, alongside the full tier, a cheap fresh agent
-  audits ROADMAP.md and ARCHITECTURE.md against the code and the
-  session's commits, read-only, and lists statements that are now false
-  or missing. Fix what it finds before the session ends.
+  audits ROADMAP.md, ARCHITECTURE.md, docs/cluster.md and
+  docs/client.md against the code and the session's commits, read-only,
+  and lists statements that are now false or missing. Fix what it finds
+  before the session ends.
 - The change is small enough to review. Split anything that touches more than
   one subsystem.
 
@@ -168,9 +172,10 @@ code. Give it **only the spec and the diff**, and ask: "Does this conform to the
 spec? What spec requirement does it violate or leave untested?" This catches
 the case where the author agent's context has drifted from the spec.
 
-Also give it the sections of ROADMAP.md and ARCHITECTURE.md that the diff
-concerns, and ask: "Which statements in these does the diff make false,
-and which new facts are missing?"
+Also give it the sections of ROADMAP.md, ARCHITECTURE.md,
+docs/cluster.md and docs/client.md that the diff concerns, and ask:
+"Which statements in these does the diff make false, and which new facts
+are missing?"
 
 ## Commits
 
