@@ -296,12 +296,25 @@ How to use it:
   at a tenth of Zeta's write speed, which a device only makes costlier
   (and a run would write about 30 GB), and the hash log for keeping
   every key in memory and for its scans, which do not depend on the
-  medium. Left: the scan span and value caching on a second miss.
+  medium. Value caching on a second miss holds: on Linux, Zeta's skewed
+  reads lead RocksDB's at both value sizes (802 against 698 k/s with
+  128 B values, 1,200 against 704 k/s with 1 KiB; E-0166). The 8 KiB
+  scan span holds: a scan of 1 KiB values reads 80 KiB from the device
+  for its 100 KiB of values (RocksDB 93 KiB), so a longer span could only
+  add bytes. Done.
 - T-082 · 2026-12-21 · Scans read far more from the device than
   RocksDB's: on Linux with a 1 GiB limit, 81 KiB against 12 KiB per scan
   of 100 with 128 B values, 258 KiB against 79 KiB with 1 KiB values
-  (E-0165). Find where the bytes go (read-ahead doubling to 256 KiB,
-  level-0 cursors, blob spans) before changing anything.
+  (E-0165). Found: the kernel's readahead (fixed in E-0166: 148 -> 44
+  KiB a scan with 128 B values, 268 -> 80 KiB with 1 KiB, where RocksDB
+  reads 13 and 93). What is left with 128 B values is level 0: with 11
+  runs when the reads began, each costs a scan one 4 KiB block, 44 KiB
+  in all, where RocksDB keeps 2-4 files in level 0. Reading ahead only
+  from a cursor's third block (1, 1, 2, 4 blocks instead of 1, 2, 4, 8)
+  changed device bytes by 0-12%, within noise, and was not kept. Closing
+  the rest is E-0161's trade of write amplification against level-0
+  runs, for the owner to weigh with numbers (a lower cap cost 25-55% of
+  overwrite throughput in E-0165).
 - T-084 · 2026-12-21 · Loading 1 M keys of 1 KiB on Linux (a 1 GiB
   container) stalls some writes for 2-4 s in about a third of rounds,
   in every Zeta build measured (E-0165, E-0166); the other rounds' worst
