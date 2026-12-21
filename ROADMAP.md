@@ -225,17 +225,18 @@ Still to do:
   one timestamp per cross-range transaction (E-0125), versions kept for a
   history window, reads of a range as of a timestamp with resolved
   timestamps and history floors (E-0127), and entries that keep an idle
-  range's commit timestamp moving (E-0130). Still to do: the R-CONS-1
-  checker that allows the R-CONS-7 anomaly, with clock skew injected, and
-  a review of time-based history retention (T-062).
+  range's commit timestamp moving (E-0130), and snapshots that scans
+  hold while their pages keep coming (E-0152). Still to do: the R-CONS-1
+  checker that allows the R-CONS-7 anomaly, with clock skew injected.
 
 - **Snapshots and follower reads.**
   - ~~Closed timestamps~~: done, the resolved timestamp serves (E-0130).
   - Follower reads in the `session`, `bounded` and `as_of` modes
     (R-CONS-3..6): mostly done (E-0139), on the wire, tested end to end,
     and checked in every mode by the range simulator under faults;
-    the rest of T-066 remains (nearest replica, the single-range
-    simulator, a per-range session timestamp for the owner).
+    idle ranges read at followers are advanced every 200 ms (E-0154);
+    reads go to the client's zone once it names it (E-0155); the rest
+    of T-066 remains (the single-range simulator).
   - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
     at the first page's timestamp (E-0128).
 - **Change data capture** (E-0131): a state feed, the current state then

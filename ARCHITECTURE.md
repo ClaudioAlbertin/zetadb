@@ -63,7 +63,9 @@ What each box does:
 
 - **`zeta-client`**: one multiplexed connection per node. It sends each
   request to its range's leader, except a read in a mode other than
-  strong and a change feed page, which go to each node in turn; it
+  strong and a change feed page, which go to each node in turn, or to
+  each live node of the client's zone once `prefer_zone` names it
+  (E-0155); a scan's later pages all go to one node (E-0152); it
   follows `NOT_LEADER` redirects, retries what is safe to retry, keeps
   the session's latest timestamp (R-CONS-6), and turns feed pages into
   subscriptions (R-CDC-1).

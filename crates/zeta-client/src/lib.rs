@@ -103,6 +103,9 @@ struct Shared {
     /// (R-CONS-6).
     session_ts: AtomicU64,
     next_seed: AtomicUsize,
+    /// Live nodes in the client's zone, to which reads in every mode but
+    /// `Strong` go ([`Client::prefer_zone`]); empty for any node.
+    near: Mutex<Vec<String>>,
     /// The cluster's ranges, learned on connecting.
     ranges: AtomicU32,
     /// Open connections, by node address.
@@ -355,6 +358,7 @@ impl Client {
             shared: Arc::new(Shared {
                 seeds: seeds.to_vec(),
                 next_seed: AtomicUsize::new(0),
+                near: Mutex::new(Vec::new()),
                 session_ts: AtomicU64::new(0),
                 ranges: AtomicU32::new(1),
                 conns: Mutex::new(HashMap::new()),
@@ -797,7 +801,12 @@ impl Client {
                 Some(ts) => (ts.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize,
                 None => self.shared.next_seed.fetch_add(1, Ordering::Relaxed),
             };
-            self.shared.seeds[i % self.shared.seeds.len()].clone()
+            // The nearest nodes, if known (R-CONS-3); else any seed.
+            let near = self.shared.near.lock().expect("client lock");
+            match near.len() {
+                0 => self.shared.seeds[i % self.shared.seeds.len()].clone(),
+                n => near[i % n].clone(),
+            }
         });
         self.send_to(op, range, None, read, to, deadline, &mut false)
             .await
@@ -947,6 +956,29 @@ impl Client {
 
     /// The cluster's nodes, as the meta range's leader knows them
     /// (R-REPL-4b).
+    /// Send reads in every mode but `Strong` to the live nodes in `zone`,
+    /// the zone this client runs in, rather than to any node: they are
+    /// nearest (R-CONS-3). A replica there that is not fresh enough still
+    /// sends the read on to the leader. The nodes are listed once, now:
+    /// call again to see nodes that joined or left since. With no live
+    /// node in `zone`, or an empty one, reads go to any node. Returns how
+    /// many nodes are near.
+    pub async fn prefer_zone(&self, zone: &str) -> Result<usize, Error> {
+        let near: Vec<String> = if zone.is_empty() {
+            Vec::new()
+        } else {
+            self.nodes()
+                .await?
+                .into_iter()
+                .filter(|n| n.zone == zone && n.live && !n.removed && !n.addr.is_empty())
+                .map(|n| n.addr)
+                .collect()
+        };
+        let n = near.len();
+        *self.shared.near.lock().expect("client lock") = near;
+        Ok(n)
+    }
+
     pub async fn nodes(&self) -> Result<Vec<Node>, Error> {
         self.nodes_call(pb::nodes_request::Action::List, vec![], "")
             .await

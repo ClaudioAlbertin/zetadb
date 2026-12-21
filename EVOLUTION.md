@@ -4949,3 +4949,27 @@ follower learns of the next advance up to 200 ms later, and waiting
 that long would cost more than the hop to the leader. Only a timestamp
 per range, which the owner ruled out, or a leader that advances on each
 such read would fix them.
+
+## E-0155 · 2026-12-21 · Decision · A client named its zone reads from the nodes there
+
+R-CONS-3 sends `bounded` reads to the nearest fresh replica, but the
+client spread every follower-mode read over all nodes in turn (T-066).
+Nodes know their zones (E-0149), and the meta range's leader lists them
+with each node's address and liveness, so a client that knows its own
+zone can pick the nodes there. `Client::prefer_zone(zone)` lists the
+nodes once and sends follower-mode reads to the live ones in that zone;
+with none, reads go to any node as before. A replica there that is not
+fresh enough forwards the read to the leader, so correctness never
+depends on the choice.
+
+The client does not find its own zone: in Kubernetes that takes the
+node's labels and API access, which an application should not need for
+a database client, so the application passes it (from `ZETA_ZONE` or
+the downward API). Nor does it refresh the list by itself: a node that
+leaves fails over like any unreachable node, and calling `prefer_zone`
+again picks up changes. Measured latency between zones would justify
+more.
+
+Building it showed that a node listing answered by a node other than
+the meta range's leader reported every node as down; such a node now
+forwards the listing.

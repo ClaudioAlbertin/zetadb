@@ -263,7 +263,15 @@ acknowledged sees both.
 
 `with_read_mode` returns a handle sharing the same connections and
 session. A read never fails because a replica is behind: it goes to one
-that is fresh enough, or to the leader. `db.session_ts()` is the latest
+that is fresh enough, or to the leader.
+
+Such reads go to each node in turn. To keep them in the client's own
+zone, name it once; the nodes there are listed then, so call it again
+after nodes join or leave:
+
+```rust
+db.prefer_zone(&std::env::var("ZETA_ZONE").unwrap_or_default()).await?;
+``` `db.session_ts()` is the latest
 timestamp this client has seen, usable with `AsOf`. A scan page reports
 its snapshot's timestamp in `page.ts`.
 

@@ -2832,3 +2832,62 @@ async fn bounded_reads_at_the_leader_keep_an_idle_range_fresher() {
         "with bounded reads, it trails by less: {wanted}"
     );
 }
+
+/// A client told its zone sends reads in the follower modes to the nodes
+/// there, and strong ones wherever the leader is.
+// spec: R-CONS-3
+#[tokio::test(flavor = "multi_thread")]
+async fn follower_reads_go_to_the_clients_zone() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id: u64| Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        zone: Some(["a", "b", "c"][id as usize - 1].to_string()),
+        ..node_config(id, &peers, &data)
+    };
+    let nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 10).await;
+    let mut near = 0;
+    for _ in 0..3000 {
+        near = c.prefer_zone("b").await.unwrap();
+        if near == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        near,
+        1,
+        "node 2 reported zone b and is live: {:?}",
+        c.nodes().await
+    );
+    let gets = |id: u64| {
+        let admin = nodes[&id].admin_addr.unwrap();
+        async move {
+            let (_, m) = admin_get(admin, "/metrics").await;
+            m.lines()
+                .find_map(|l| l.strip_prefix("zeta_request_duration_seconds_count{op=\"get\"} "))
+                .map_or(0, |v| v.parse::<u64>().unwrap())
+        }
+    };
+    let before = [gets(1).await, gets(2).await, gets(3).await];
+    let bounded = c.with_read_mode(zeta_client::ReadMode::Bounded(Duration::from_secs(5)));
+    for i in 0..30 {
+        bounded.get("k", &tuple![i % 10]).await.unwrap();
+    }
+    let after = [gets(1).await, gets(2).await, gets(3).await];
+    assert_eq!(after[1] - before[1], 30, "every read went to zone b");
+    assert_eq!((after[0] - before[0], after[2] - before[2]), (0, 0));
+    // Nothing near: any node again.
+    assert_eq!(c.prefer_zone("z").await.unwrap(), 0);
+    for i in 0..30 {
+        bounded.get("k", &tuple![i % 10]).await.unwrap();
+    }
+    let last = [gets(1).await, gets(2).await, gets(3).await];
+    assert!(last[0] > after[0] && last[2] > after[2], "{last:?}");
+}
