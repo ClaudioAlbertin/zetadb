@@ -172,3 +172,5 @@ Summary of coverage:
 ### Papers not found
 
 - None of the five is missing. For B-Trees Are Back and Disco, the full text could not be reached (see above).
+
+Update (2026-12-21): the owner supplied the full text of "B-Trees Are Back". It is summarised in `b-tree-node-layouts.md`, which supersedes the unverified entry above.

@@ -25,6 +25,7 @@ Design proposals built on these notes live in
 | [storage-without-file-systems.md](storage-without-file-systems.md) | BlueStore, SeaStore, Aurora, Socrates, X-Engine, SpanDB, DAOS: what leaving the file system bought | 2026-12-21 |
 | [replication-aware-storage.md](replication-aware-storage.md) | Compaction offload and file shipping, durability through replication, log and state deduplication | 2026-12-21 |
 | [read-path-techniques.md](read-path-techniques.md) | Perfect hashing on immutable runs, searchable compression, batched lookups, hot-key caches | 2026-12-21 |
+| [b-tree-node-layouts.md](b-tree-node-layouts.md) | "B-Trees Are Back" (SIGMOD 2025): node layouts for variable-length keys, and what carries over to LSM blocks | 2026-12-21 |
 | [storage-papers-2025-2026.md](storage-papers-2025-2026.md) | A sweep of 2025-2026 storage-engine papers (FAST, SIGMOD, VLDB, OSDI and others) | 2026-12-21 |
 | [ssd-and-replicated-storage-2026.md](ssd-and-replicated-storage-2026.md) | SSD interfaces (fsync latency, FDP, atomic writes, io_uring), recent LSM work, replicated log and state machine | 2026-12-21 |
 | [pebble.md](pebble.md) | Pebble (CockroachDB): L0 sublevels, flush splitting, compaction pacing; columnar blocks, virtual files, value separation | 2026-12-21 |

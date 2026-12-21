@@ -258,6 +258,30 @@ commit and an EVOLUTION entry.
 - *Measure:* the harness with a workload that shifts from writes to reads
   and back.
 
+**A14. A denser block format.**
+- *What:*
+  - store the common prefix of a block's keys once, rather than in every
+    entry (today every entry carries its full key behind a 17-byte header,
+    `lsm/run.rs`);
+  - shrink the entry header;
+  - add a small hint array to the block header to narrow its binary search;
+  - where a block's keys differ only in a trailing integer, index the
+    entries by that integer's offset (a dense block).
+- *From:* "B-Trees Are Back" (SIGMOD 2025, read in full):
+  - prefix truncation cut space by 7-64%;
+  - hints sped integer lookups by 25-26%;
+  - fully dense leaves made lookups 71% and inserts 213% faster at full
+    density, in 52% less space;
+  - the authors expect these to carry over to LSM blocks
+    (`research/b-tree-node-layouts.md`).
+- *Expect:* more entries per block and per cache byte; fewer bytes read per
+  scan; cheaper searches within a block. Zeta's keys all begin with their
+  keyspace and index identifiers, so every block shares a prefix.
+  **[analysis]**
+- *Changes:* the run format.
+- *Measure:* space, get and scan CPU in the harness with Zeta-shaped tuple
+  keys; W1 and W4.
+
 ### Tier B: the Raft log
 
 **B1. Pre-zeroed, recycled log segments written with direct, synchronous
@@ -504,17 +528,16 @@ contest in section 3 shows it can beat an LSM that has the tier A fixes.
 - *Measure:* only after A13 and C8: a mixed cluster workload with hot,
   write-heavy and read-mostly ranges.
 
-**C11. Node layouts from current B-tree research, for runs or for C1.**
-- *What:* prefix truncation, hints for searching within a node, key
-  fingerprints and dense nodes, for variable-length keys.
-- *From:* "B-Trees Are Back" (Müller, Benson, Leis; SIGMOD 2025). Its full
-  text could not be read here, so the techniques and their effects are
-  **[unverified]**; read it before building either C1 or a new block
-  format.
-- *Expect:* fewer comparisons and cache misses per lookup within a block or
-  node. **[analysis]**
-- *Changes:* the run format, or C1's design.
-- *Measure:* CPU per get and per seek in the harness.
+**C11. B-tree node layouts: the evidence for C1, read.**
+- "B-Trees Are Back" (Müller, Benson, Leis; SIGMOD 2025), read in full
+  (`research/b-tree-node-layouts.md`). It shows that a well-built B-tree
+  node layout competes with in-memory indexes: within 5-14% of the
+  fastest trie on string lookups, and 85-219% faster on scans. It also
+  shows that once data exceeds memory, space efficiency decides
+  performance.
+- It measures neither writes nor an LSM, so it neither supports nor rules
+  out C1. Its techniques for searching within a node carry over to Zeta's
+  run blocks, which is A14.
 
 **C12. Secondary index maintenance.**
 - *What:* keep Zeta's index entries non-covering (index key plus primary
@@ -571,8 +594,8 @@ proposal's log rerun were discarded for that reason.
 
 ## 4. Decisions for the owner
 
-1. **Which tier A items to build first.** Recommended: A1 (stalls), A2
-   and A10 (scans), A3 (blob point reads) and A4 (compression). They aim at the
+1. **Which tier A items to build first.** Recommended: A1 (stalls), A2,
+   A10 and A14 (scans), A3 (blob point reads) and A4 (compression). They aim at the
    measured gaps, need no decided item reversed, and make the contest fair.
 2. **Whether to adopt B1 for the log now.** It saves bytes on any drive and
    needs no knob. Its latency gain stays unproven until it runs on a drive
@@ -624,7 +647,8 @@ then:
   `research/storage-without-file-systems.md`,
   `research/replication-aware-storage.md`,
   `research/read-path-techniques.md` and
-  `research/storage-papers-2025-2026.md`;
+  `research/storage-papers-2025-2026.md` and
+  `research/b-tree-node-layouts.md`;
 - with "Source reading" sections added: `research/rocksdb.md`,
   `research/pebble.md`, `research/scylladb-cassandra-storage.md`,
   `research/tigerbeetle-lsm.md`, `research/foundationdb.md`,
