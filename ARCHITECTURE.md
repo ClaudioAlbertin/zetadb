@@ -492,7 +492,8 @@ The numbered points below give the details.
      being written and one job waiting to be queued) ahead of the disk (the `zeta_log_unsynced_jobs`
      metric), and the replica counts it as persisted then, unless it
      changed the term or vote or installed a snapshot. A graceful stop
-     waits for the queue to be durable and leaves a `CLEAN` file. The freeze rule still uses the synced log. How Raft copes
+     waits up to 5 s for the queue to be durable and then leaves a `CLEAN`
+     file; past that it leaves none, and the next start is forgetful. The freeze rule still uses the synced log. How Raft copes
      with a node that forgets is in §3.6.
    - Tests use an inline writer. The simulator completes writes at random
      moments and loses queued ones in crashes.

@@ -363,18 +363,20 @@ Still to do:
   pollers. Needs the semantics settled in SPEC §2.1 first; likely built on
   the CDC stream (stage 4).
 
-- **Configurable durability (Q-26).** An opt-in mode in which a write is
-  acknowledged once it is in memory, with the fsync done in the background,
-  for workloads that prefer lower write latency to surviving every power
-  loss. The default stays acknowledged only once on disk on a majority.
-  R-STOR-3 allows the mode (E-0070); before it is built:
-  - State exactly what it can lose: for example, writes from the last few
-    milliseconds if a majority of replicas lose power at once.
-  - Decide whether "in memory" means on a majority of replicas (one node
-    failing loses nothing) or on the leader alone, and how far the disk may
-    lag (a bound in time or bytes).
-  - Decide how it is chosen (per cluster, per keyspace or per request),
-    keeping R-K8S-4's goal of almost no configuration.
+- **Configurable durability (Q-26).** Opt-in modes in which a write is
+  acknowledged before it is on disk, for workloads that prefer lower write
+  latency to surviving every failure. The default stays acknowledged only
+  once on disk on a majority (proposals/durability-modes.md).
+  - Done: `--ack memory`, node-wide and provisional. A write is
+    acknowledged once a majority holds it in process memory; it can be lost
+    only when a majority fails at once, at least one node uncleanly. A
+    graceful stop loses nothing, a node that crashed recovers before it
+    votes or reports ready, and a log behind its fsyncs paces writes
+    (E-0185 to E-0189).
+  - Left: choosing the mode per keyspace instead of per node; the `leader`
+    value (the leader alone, async followers); a lag bound in time or bytes
+    rather than log writes; the tests and measurements in T-088. An
+    entirely ephemeral cluster is deferred.
 
   Benchmarks then report both modes. The relaxed mode is compared with the
   other databases in their own relaxed settings: Postgres with
