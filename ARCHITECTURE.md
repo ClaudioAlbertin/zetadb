@@ -128,7 +128,7 @@ flowchart BT
 | `zeta-core` | Tuple encoding, data model, engine (`Db`), the log-structured storage engine (`lsm/`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. **No async runtime, no direct I/O** except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
-| `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the metrics it renders (`metrics.rs`: per-thread shards of atomic request counters, plus node gauges for replica queues, storage background time and write pacing). Structured logs as JSON lines on stderr, through `tracing` and a lossy background writer (R-OBS-2). The node's zone (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or its Kubernetes node's zone label read from the API server at startup. The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
+| `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), three storage threads (`zeta-storage-*`, LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the metrics it renders (`metrics.rs`: per-thread shards of atomic request counters, plus node gauges for replica queues, storage background time and write pacing). Structured logs as JSON lines on stderr, through `tracing` and a lossy background writer (R-OBS-2). The node's zone (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or its Kubernetes node's zone label read from the API server at startup. The binary allocates with jemalloc (E-0106). | zeta-core, zeta-proto, zeta-replica, protobuf, prost, bytes, tokio, socket2, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1). | zeta-core, zeta-proto, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone (R-REPL-4b, R-HA-5), through any node. In the server image. | zeta-client, tokio |
 | `zeta-bench` | Closed-loop load generator for W1–W7 (and W7z) against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
@@ -920,7 +920,7 @@ fsynced before it is installed.
   debt (frozen memtables, level-0 runs), and waits on the request's own
   task. A write may wait at most half the time left before its deadline;
   otherwise it is answered `Overloaded` at once and reserves nothing.
-  Past the soft limit (8 level-0 runs, or the frozen-memtable limit) the
+  Past the soft limit (24 level-0 runs, or the frozen-memtable limit) the
   admitted rate starts at 80% of the arriving rate, then every 100 ms
   falls by 20% while debt grows and rises by 25% while it shrinks, never
   below 1 MiB/s. The pacer takes the time as an argument, so it is
@@ -1148,7 +1148,8 @@ How to build Zeta and start a node, a cluster or a Kubernetes deployment.
   caps the page cache, with RocksDB's C++ allocations on jemalloc too.
   `bench/pebble` runs the same workload on Pebble v2 (Go, built by
   `scripts/build-pebble-linux.sh`), with the same keys, seeds, settings
-  and output, as the engine `pebble`.
+  and output, as the engine `pebble`: name its binary in `ENGINE_BIN`,
+  as it is not in the default engine list.
 - The Raft log's write path, on its own: `bench/logwrite` (outside the
   workspace), run by `scripts/bench-logwrite.sh`.
 - `scripts/bench-stage2.sh` runs prebuilt Linux binaries when
