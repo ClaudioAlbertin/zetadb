@@ -78,6 +78,49 @@ newest W3, W4 and W5 cells are in the table above. The Zeta-only run
 after the change feed index is in "Zeta with the change feed index"
 below.
 
+## Storage engines on Linux, without the kernel's readahead (2026-12-21, E-0166)
+
+As the section below (a Linux container with 1 GiB and 4 CPUs, jemalloc,
+3 interleaved rounds, medians, device bytes per operation in brackets),
+with Zeta's run and blob files read without the kernel's readahead
+(E-0166) and reads sampled at each tenth of the overwrite ("during
+writes"), which cover the level-0 cycle (T-083). Raw rows:
+`bench-results/engines-20261221-linux-fadv.jsonl`.
+
+4 M keys, 128 B values:
+
+| | Zeta | RocksDB | Pebble |
+|---|---|---|---|
+| load | **1,552 k** | 747 k | 719 k |
+| overwrite | **1,464 k** | 699 k | 650 k |
+| get, 4 threads, during writes | **535 k** (2.4 KiB) | 307 k (2.5) | 64 k (2.8) |
+| scan of 100, during writes | 6 k (89 KiB) | **13 k** (35) | 8 k (62) |
+| get, 1 thread | **200 k** (2.0 KiB) | 163 k (1.7) | 122 k (1.8) |
+| get, 4 threads | **718 k** | 656 k | 140 k |
+| skewed get, 4 threads | **802 k** | 698 k | 146 k |
+| get of absent keys | 991 k | **1,014 k** | 122 k |
+| scan of 100 | 12 k (44 KiB) | **20 k** (13) | 17 k (43) |
+| write amplification | **2.3×** | 2.9× | 4.1× |
+| peak memory, MiB | 552 | **476** | 490 |
+
+1 M keys, 1 KiB values:
+
+| | Zeta | RocksDB | Pebble |
+|---|---|---|---|
+| overwrite | **990 k** | 477 k | 324 k |
+| get, 4 threads, during writes | **400 k** (4.1 KiB) | 192 k (6.9) | 45 k (9.0) |
+| scan of 100, during writes | **4 k** (262 KiB) | 3 k (402) | 2 k (470) |
+| get, 1 thread | **190 k** (3.0 KiB) | 137 k (3.7) | 100 k (4.2) |
+| get, 4 threads | **751 k** | 513 k | 131 k |
+| skewed get, 4 threads | **1,200 k** | 704 k | 139 k |
+| get of absent keys | **3,777 k** | 1,546 k | 107 k |
+| scan of 100 | **8 k** (80 KiB) | **8 k** (93) | 6 k (152) |
+| write amplification | **1.5×** | 3.5× | 4.1× |
+
+Loads of 1 KiB values are left out: in about a third of rounds a Zeta
+load stalls writes for 2-4 s (T-084), which sets its median; the other
+rounds load at 0.8-0.97 M a second.
+
 ## Storage engines on Linux, past the page cache, with Pebble (2026-12-21, E-0165)
 
 The tables below this one ran on a RAM disk, where the page cache holds

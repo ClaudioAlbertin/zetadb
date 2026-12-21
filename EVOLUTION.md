@@ -5433,3 +5433,41 @@ loaded 20-35% slower, wrote 2.3x against 1.3x, and its scans read 595
 KiB from the device against 253 KiB. E-0163's rejection of
 prefix-compressed blocks holds for hashed keys: 9% less disk, and the
 same or slower point reads (4-thread reads 15% slower with 128 B).
+
+## E-0166 · 2026-12-21 · Decision · Run and blob files are read without the kernel's readahead
+
+**Context.** After E-0165, Zeta still read several times RocksDB's
+device bytes per scan on Linux. Counting the bytes the engine asked for
+against those the device delivered (1 GiB container, 4 M keys of
+128 B) showed the kernel reading ahead: a scan asked for 72 KiB and the
+device read 149 KiB; with 1 KiB values, 164 against 269 KiB. A cursor
+reads a block, then the next ones, which the kernel takes for a
+sequential read of the file and reads ahead of, by up to 128 KiB, in
+every run and blob file a scan touches. Zeta's cursors already read
+ahead by as much as they will visit, so the kernel's readahead was
+waste, and under a memory limit it pushed useful pages out of the cache.
+RocksDB turns it off for its table files (`advise_random_on_open`).
+
+**Decision.** The `Vfs` file trait has a hint, `advise_random`, which
+does nothing by default and in the simulator. The server's `Vfs` passes
+`POSIX_FADV_RANDOM` on Linux and `fcntl(F_RDAHEAD, 0)` on macOS (through
+`nix`, which wraps it safely; `rustix` does not). The engine gives the
+hint for every run and blob file it creates or opens. The Raft log is
+read sequentially and keeps the kernel's readahead.
+
+**Measured** on Linux (a container with 1 GiB and 4 CPUs, jemalloc, 3
+interleaved rounds, medians, against the same build without the hint):
+
+| | without | with |
+|---|---|---|
+| 4 M × 128 B: point reads, 4 threads | 568 k/s | 718 k/s |
+| device bytes per point read | 4.2 KiB | 2.0 KiB |
+| scans of 100 | 9 k/s (148 KiB) | 12 k/s (44 KiB) |
+| point reads sampled during the overwrite | 467 k/s | 535 k/s |
+| 1 M × 1 KiB: point reads, 4 threads | 581 k/s | 751 k/s |
+| skewed reads, 4 threads | 868 k/s | 1,200 k/s |
+| scans of 100 | 5 k/s (268 KiB) | 8 k/s (80 KiB) |
+| overwrites | 959 k/s | 990 k/s |
+
+Read tails fell with the bytes: point reads' p99 on one thread with
+128 B values went from 41 to 16 µs. Writes did not change.

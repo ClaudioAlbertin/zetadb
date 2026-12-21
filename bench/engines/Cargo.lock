@@ -1905,6 +1905,7 @@ dependencies = [
  "bytes",
  "prost",
  "protobuf",
+ "rustix",
  "serde_json",
  "socket2",
  "tikv-jemallocator",

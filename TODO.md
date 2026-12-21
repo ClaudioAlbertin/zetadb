@@ -291,13 +291,23 @@ How to use it:
   rewrite (E-0154), the 8 KiB scan span, value caching on a second miss,
   E-0163's rejection of prefix-compressed blocks, and the Bf-Tree and
   hash-log verdicts. Record any that flip as reversals. Done on Linux
-  (E-0165): E-0161 and E-0163 hold. Left: the scan span, value caching
-  on a second miss, and the Bf-Tree and hash-log verdicts.
+  (E-0165): E-0161 and E-0163 hold. The Bf-Tree and hash-log verdicts
+  need no device run: Bf-Tree was rejected for writing 12-15x its input
+  at a tenth of Zeta's write speed, which a device only makes costlier
+  (and a run would write about 30 GB), and the hash log for keeping
+  every key in memory and for its scans, which do not depend on the
+  medium. Left: the scan span and value caching on a second miss.
 - T-082 · 2026-12-21 · Scans read far more from the device than
   RocksDB's: on Linux with a 1 GiB limit, 81 KiB against 12 KiB per scan
   of 100 with 128 B values, 258 KiB against 79 KiB with 1 KiB values
   (E-0165). Find where the bytes go (read-ahead doubling to 256 KiB,
   level-0 cursors, blob spans) before changing anything.
+- T-084 · 2026-12-21 · Loading 1 M keys of 1 KiB on Linux (a 1 GiB
+  container) stalls some writes for 2-4 s in about a third of rounds,
+  in every Zeta build measured (E-0165, E-0166); the other rounds' worst
+  write is 4 ms. Find what blocks the writer then (a flush waiting on
+  dirty-page writeback under the memory limit, an fsync, a level-0
+  stall), with ENGINE_TRACE, and bound it.
 - T-083 · 2026-12-21 · Benchmarks read right after the writes, so their
   reads depend on where the level-0 cycle stood when the writes ended:
   with 4 M keys of 128 B, the same build read 137 or 171 k/s and scanned
