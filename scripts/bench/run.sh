@@ -8,7 +8,7 @@
 #
 # Usage: scripts/bench/run.sh [TARGET...]
 #   With no targets, the default set:
-#     zeta1 zeta3 postgres pgsync mariadb myrocks redis redis3 sqlite tikv fdb
+#     zeta1 zeta3 postgres pgsync mariadb myrocks redis sqlite tikv fdb
 #   On request only: zeta3r galera3 tigerbeetle. `all` runs every target.
 #
 # Settings, as environment variables:
@@ -54,7 +54,7 @@ for f in "$HERE"/targets/*.sh; do
   source "$f"
 done
 
-DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb myrocks redis redis3 sqlite tikv fdb"
+DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb myrocks redis sqlite tikv fdb"
 ALL_TARGETS="$DEFAULT_TARGETS zeta3r galera3 tigerbeetle"
 if [ $# -eq 0 ]; then
   read -ra targets <<< "$DEFAULT_TARGETS"

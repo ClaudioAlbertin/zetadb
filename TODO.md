@@ -524,7 +524,7 @@ How to use it:
   ([raft-rs.md](research/raft-rs.md)).
 - T-008 · 2026-12-17 · BENCHMARKS.md still shows results from before
   leveled compaction. Refresh it from a full stage-2 run, including the
-  3-node Postgres quorum (`pgsync`) and the 3-node Redis shard (`redis3`).
+  3-node Postgres quorum (`pgsync`).
 
 ## Later
 
@@ -535,9 +535,8 @@ How to use it:
 - T-009 · 2026-12-17 · Relaxed durability (R-STOR-3, Q-26, E-0070): a
   majority in memory or the leader alone, the bound on disk lag, how it is
   chosen. Benchmark it like for like against the others' relaxed modes:
-  Postgres with `synchronous_commit = off` (3 nodes too), Redis's 3-node
-  shard with `WAIT 1` and `appendfsync everysec` (`redis3` today waits
-  for fsyncs with `WAITAOF`), RocksDB without a log sync.
+  Postgres with `synchronous_commit = off` (3 nodes too), Redis with
+  `appendfsync everysec`, RocksDB without a log sync.
 - T-024 · 2026-12-17 · Real-cluster histories are now checked by an
   end-to-end test (E-0080), but it is weak: seeded bugs that the
   simulator catches pass it. Record histories in the benchmark driver

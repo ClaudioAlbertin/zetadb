@@ -4,9 +4,8 @@
 //! the tenant index a sorted set `t:{tenant}`, the unique index a key
 //! `e:{ext}`. Each operation is one server-side script, so it is atomic and
 //! takes one round trip, like the other systems. A write is acknowledged
-//! once in the append-only file (the scripts set `appendfsync always`);
-//! with `--redis-waitaof L,R` the client then waits until it is in the
-//! file on L local and R replica nodes too. No W7: Redis cannot refuse an
+//! once in the append-only file (the scripts set `appendfsync always`).
+//! No W7: Redis cannot refuse an
 //! overdraft and roll back the rest of a transfer.
 //!
 //! W8 is a Lua script, Redis's own way to run logic atomically: it reads
@@ -33,7 +32,6 @@ pub struct Redis {
     update: Script,
     scan: Script,
     order: Script,
-    waitaof: Option<(u32, u32)>,
 }
 
 impl Target for Redis {
@@ -54,8 +52,8 @@ impl Target for Redis {
         let mut conns = Vec::new();
         for _ in 0..cfg.connections {
             // The client's own 500 ms response timeout would fail writes
-            // that WAITAOF holds for fsyncs on two nodes; allow what the
-            // latency histogram can record.
+            // that queue behind a slow fsync; allow what the latency
+            // histogram can record.
             let opts =
                 AsyncConnectionConfig::new().set_response_timeout(Some(Duration::from_secs(60)));
             conns.push(
@@ -114,7 +112,6 @@ impl Target for Redis {
                  redis.call('HSET', KEYS[2 + 2 * n], unpack(order))
                  return 1",
             ),
-            waitaof: cfg.redis_waitaof,
         }
     }
 
@@ -174,26 +171,7 @@ impl Target for Redis {
                 call.invoke_async::<i64>(&mut c).await.map(|_| ())
             }
         }
-        .map_err(|e| e.to_string())?;
-        // A write counts once it is durable on enough nodes. WAITAOF waits
-        // for every write this connection sent before it, this one included.
-        match (self.waitaof, op) {
-            (Some((local, replicas)), Op::Insert(_) | Op::Update(_) | Op::Order { .. }) => {
-                let (l, rep) = redis::cmd("WAITAOF")
-                    .arg(local)
-                    .arg(replicas)
-                    .arg(5000)
-                    .query_async::<(u32, u32)>(&mut c)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if l >= local && rep >= replicas {
-                    Ok(())
-                } else {
-                    Err(format!("WAITAOF: {l} local, {rep} replicas"))
-                }
-            }
-            _ => Ok(()),
-        }
+        .map_err(|e| e.to_string())
     }
 
     async fn open_shop(&self) {

@@ -5874,3 +5874,16 @@ opposite transfers cannot deadlock, and refused by the CHECK on an
 overdraft), the INSERT of the transfer, commit; four round trips, with
 the connection held for the whole transaction. The W7 numbers in
 BENCHMARKS.md predate this and are to be measured again.
+
+## E-0182 · 2026-12-21 · Reversal · Redis is measured on one node only
+
+The benchmark ran Redis a second way, a primary and two replicas with
+every write followed by `WAITAOF 1 1`, so that an acknowledged write was
+fsynced on two of three nodes like Raft's majority. The owner dropped
+it. Redis's replication is asynchronous and its failover is not
+consensus: a promoted replica can lose writes `WAITAOF` acknowledged, so
+the setup never matched Zeta's guarantee, and it measured mostly the
+extra round trip. It also ran with 64 connections against the single
+node's 8, which made the two disagree on write throughput for reasons
+unrelated to replication. Redis stays in the comparison as one node with
+`appendfsync always`; the `--redis-waitaof` option is gone with it.
