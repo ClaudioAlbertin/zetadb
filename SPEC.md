@@ -249,6 +249,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 | `get_by(ks, index, key)` | Exact lookup on a unique index. |
 | `scan(ks, index_or_primary, range, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
 | `txn(conds[], ops[])` | Atomic multi-record transaction (§3.3). |
+| `get_many(ks, pks[])` | Many records at one snapshot (R-API-8). |
+| `write_many(ops[])` | Many independent single operations, each with its own result (R-API-8). |
+| `delete_range(ks, start, end)` | Delete every record in a primary-key range or prefix, in bounded steps (R-API-8). |
 | `subscribe(...)` | Change data capture stream (§3.5). |
 
 - **R-API-4** **Operation semantics** that the reference model (R-VER-1) pins
@@ -345,6 +348,33 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     transfer is a transaction of two adds on two records, with `min: 0` on
     the debit: it needs no read and no version condition, so concurrent
     transfers on a hot account never conflict with each other.
+- **R-API-8** [PROPOSED] **Bulk operations** (E-0157). Many operations in
+  one request, to save round trips and to load or delete much data without
+  holding up other traffic (R-LAT-3).
+  - **Batched reads.** `get_many(ks, pks[])` reads up to 1000 records of
+    one keyspace in one request, in any read mode (R-CONS-3), all at one
+    snapshot. The results come in the order of `pks`, each the record or
+    not-found.
+  - **Batched writes.** `write_many(ops[])` sends up to 1000 single
+    operations (`put`, `add_keys`, `remove_keys`, `delete`, `add`), in
+    any keyspaces. Each succeeds or fails on its own and has its own
+    result, in the order of `ops`; the group is not atomic, which is what
+    `txn` is for. Each is idempotent within the client's session
+    (R-API-6). The client sends one request per range.
+  - **Bulk load** is `write_many` in large batches, several in flight at
+    once, through the Raft log like any write. Replication, secondary
+    indexes and change feeds (§3.5) treat loaded records like any others.
+    Nothing bypasses the log until a measurement shows the log is the
+    bottleneck.
+  - **Range delete.** `delete_range(ks, start, end)` deletes the records
+    whose primary keys fall within the bounds, with the prefix semantics
+    of `scan` (R-DATA-6), so a prefix deletes every key that starts with
+    it. It runs in steps: each step deletes at most 1000 records, as one
+    log entry, atomically, with their index entries and change feed
+    entries, and reports how many it deleted and whether more remain. The
+    whole is not atomic: a record written into the bounds behind the
+    steps survives, and a reader may see part of the deletion. The client
+    runs the steps one after another until none remain.
 
 ### 3.2 Consistency [PROPOSED]
 

@@ -2891,3 +2891,175 @@ async fn follower_reads_go_to_the_clients_zone() {
     let last = [gets(1).await, gets(2).await, gets(3).await];
     assert!(last[0] > after[0] && last[2] > after[2], "{last:?}");
 }
+
+/// Many records at one snapshot in one request, continued at the same
+/// timestamp once values fill a response (R-API-8).
+// spec: R-API-8, R-CONS-3
+#[tokio::test(flavor = "multi_thread")]
+async fn get_many_reads_records_in_order() {
+    let server = Server::start(single_node_config()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 20).await;
+    let pks: Vec<Tuple> = (0..25u64).rev().map(|i| tuple![i]).collect();
+    for mode in [
+        zeta_client::ReadMode::Strong,
+        zeta_client::ReadMode::Bounded(Duration::from_secs(5)),
+    ] {
+        let got = c.with_read_mode(mode).get_many("k", &pks).await.unwrap();
+        let want: Vec<Option<Vec<u8>>> = (0..25u64)
+            .rev()
+            .map(|i| (i < 20).then(|| i.to_be_bytes().to_vec()))
+            .collect();
+        assert_eq!(
+            got.into_iter()
+                .map(|r| r.map(|r| r.value))
+                .collect::<Vec<_>>(),
+            want
+        );
+    }
+    // Six values of 1 MiB do not fit one response.
+    c.create_keyspace("big", &[]).await.unwrap();
+    for i in 0..6u64 {
+        c.put("big", tuple![i], vec![i as u8; 1 << 20])
+            .await
+            .unwrap();
+    }
+    let pks: Vec<Tuple> = (0..6u64).map(|i| tuple![i]).collect();
+    let got = c.get_many("big", &pks).await.unwrap();
+    assert_eq!(got.len(), 6);
+    for (i, r) in got.iter().enumerate() {
+        assert_eq!(r.as_ref().unwrap().value, vec![i as u8; 1 << 20]);
+    }
+    let too_many: Vec<Tuple> = (0..1001u64).map(|i| tuple![i]).collect();
+    assert!(matches!(
+        c.get_many("k", &too_many).await,
+        Err(Error::LimitExceeded("batch size"))
+    ));
+}
+
+/// Independent writes in one request per range, each with its own
+/// result; a bulk load; deleting a prefix in steps (R-API-8).
+// spec: R-API-8, R-API-4
+#[tokio::test(flavor = "multi_thread")]
+async fn batched_writes_load_and_range_deletes() {
+    let server = Server::start(Config {
+        ranges: 2,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("a", &[IndexDef::new("email", true)])
+        .await
+        .unwrap();
+    c.create_keyspace("b", &[]).await.unwrap();
+    let put = |ks: &str, pk: Tuple, v: u8, cond| WriteOp::Put {
+        keyspace: ks.into(),
+        pk,
+        value: vec![v],
+        keys: None,
+        cond,
+    };
+    // Mixed keyspaces; the third fails its condition and nothing else.
+    let ops = vec![
+        put("a", tuple![1u64], 1, None),
+        put("b", tuple![1u64], 2, None),
+        put("a", tuple![2u64], 3, Some(Condition::Exists)),
+        WriteOp::Add {
+            keyspace: "b".into(),
+            pk: tuple![2u64],
+            delta: 5,
+            min: None,
+            max: None,
+            cond: None,
+        },
+    ];
+    let r = c.write_many(&ops).await.unwrap();
+    assert!(r[0].is_ok() && r[1].is_ok() && r[3].is_ok(), "{r:?}");
+    assert!(matches!(r[2], Err(Error::ConditionFailed { .. })), "{r:?}");
+    assert_eq!(
+        c.get("a", &tuple![1u64]).await.unwrap().unwrap().value,
+        vec![1]
+    );
+    assert_eq!(
+        c.get("b", &tuple![1u64]).await.unwrap().unwrap().value,
+        vec![2]
+    );
+    assert!(c.get("a", &tuple![2u64]).await.unwrap().is_none());
+
+    // A load of 5000 records, in five groups, each with a unique key.
+    let n = c
+        .load((0..5000u64).map(|i| WriteOp::Put {
+            keyspace: "a".into(),
+            pk: tuple![i % 5, i],
+            value: i.to_be_bytes().to_vec(),
+            keys: Some(vec![IndexKey::new("email", tuple![format!("u{i}")])]),
+            cond: None,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(n, 5000);
+    let count = |start: std::ops::Bound<Tuple>, end: std::ops::Bound<Tuple>| {
+        let c = c.clone();
+        async move {
+            let mut req = ScanRequest {
+                keyspace: "a".into(),
+                index: None,
+                start,
+                end,
+                reverse: false,
+                limit: 1000,
+                cursor: None,
+            };
+            let mut n = 0;
+            loop {
+                let p = c.scan(&req).await.unwrap();
+                n += p.items.len();
+                match p.cursor {
+                    Some(cur) => req.cursor = Some(cur),
+                    None => return n,
+                }
+            }
+        }
+    };
+    use std::ops::Bound::*;
+    // The record written before, and the load.
+    assert_eq!(count(Unbounded, Unbounded).await, 5001);
+    // Group 3 holds 1000 records: more than one step's worth with the
+    // records around it.
+    assert_eq!(c.delete_prefix("a", &tuple![3u64]).await.unwrap(), 1000);
+    assert_eq!(
+        count(Included(tuple![3u64]), Included(tuple![3u64])).await,
+        0
+    );
+    assert_eq!(count(Unbounded, Unbounded).await, 4001);
+    // Their unique keys went with them; the others' stay.
+    assert!(
+        c.get_by("a", "email", &tuple!["u3"])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        c.get_by("a", "email", &tuple!["u4"])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // A range across groups 0 and 1, and the record (1) written first,
+    // then nothing left to delete there.
+    assert_eq!(
+        c.delete_range("a", Included(tuple![0u64]), Excluded(tuple![2u64]))
+            .await
+            .unwrap(),
+        2001
+    );
+    assert_eq!(
+        c.delete_range("a", Included(tuple![0u64]), Excluded(tuple![2u64]))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(count(Unbounded, Unbounded).await, 2000);
+}

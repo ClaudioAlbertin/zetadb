@@ -4993,3 +4993,36 @@ The range simulator's clocks were 7 ms apart per node; they are now up
 to 250 ms apart, chosen per seed and kept across restarts, half the
 jump a node accepts from another's timestamp. Cross-range transactions,
 session and bounded reads and change feeds pass with them.
+
+## E-0157 · 2026-12-21 · Decision · Bulk operations reuse the single-operation paths
+
+The owner asked for bulk operations and chose, among the options in
+ROADMAP's note: batches of gets and of independent writes, bulk load as
+large batches through the normal Raft log, and deletes by key range or
+prefix in bounded steps (R-API-8).
+
+Each one reuses what single operations already do, so replication,
+secondary indexes, change feeds, admission, pacing and sessions apply
+unchanged. `write_many` runs every item as a request of its own on the
+server, at once, and the replica's batching proposes them together; each
+item carries its own session origin, so a resent batch applies each
+write at most once. A client batch takes only the sequence numbers that
+are free, at least one, so two concurrent batches can never deadlock on
+the session window. If leadership moves mid-batch, the whole batch is
+redirected rather than answering some items with `NotLeader`; the new
+leader answers the items already applied from their sessions.
+
+A range-delete step could not be one transaction: transactions hold at
+most 256 parts. It is a `write_many` of up to 1000 deletes that the
+leader picks by scanning the bounds, so a step is not atomic either,
+which the spec says. A step returns where the next one starts, so the
+steps never rescan the tombstones they left.
+
+`get_many` reads every key in one view, so the records come from one
+snapshot in any mode. A response stops at 4 MiB of values, as scan
+pages do, and the client asks for the rest at the first response's
+timestamp, so a large batch is still one snapshot.
+
+Bulk load does not bypass the log, as TiKV's SST ingestion does: that
+would need its own path for replicas, indexes and change feeds, and
+nothing has measured the log as the bottleneck.

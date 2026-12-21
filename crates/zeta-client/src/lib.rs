@@ -149,6 +149,9 @@ impl Session {
 }
 
 /// A sequence number in flight, released when dropped.
+/// Batches of a [`Client::load`] in flight at once.
+const LOAD_IN_FLIGHT: usize = 4;
+
 struct HeldSeq<'a> {
     shared: &'a Shared,
     range: u32,
@@ -612,7 +615,7 @@ impl Client {
             | Op::Delete(_)
             | Op::Add(_)
             | Op::Txn(_) => self.call_in_session(op, range, deadline).await,
-            Op::Get(_) | Op::GetBy(_) | Op::Scan(_) => {
+            Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) | Op::Scan(_) => {
                 use pb::read_mode::Mode;
                 let mode = match self.read_mode {
                     ReadMode::Strong => None,
@@ -676,6 +679,79 @@ impl Client {
                 r => return r,
             }
         }
+    }
+
+    /// Another sequence number in the range's session, if one is free
+    /// now: never waits.
+    fn try_take_seq(&self, range: u32) -> Option<(u128, u64)> {
+        let mut s = self.shared.sessions.lock().expect("session lock");
+        let s = s.get_mut(&range)?;
+        s.take_seq().map(|seq| (s.id, seq))
+    }
+
+    /// Send `ops`, all of range `range`, as batches in its session: each
+    /// batch takes as many sequence numbers as are free, at least one, so
+    /// concurrent batches never wait on each other's (R-API-6, R-API-8).
+    async fn write_many_in(
+        &self,
+        range: u32,
+        ops: &[(usize, pb::request::Op)],
+        out: &mut [Option<Result<WriteOutcome, Error>>],
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        let mut rest = ops;
+        while !rest.is_empty() {
+            let mut held = Vec::with_capacity(rest.len());
+            let first = self.take_seq(range, deadline).await?;
+            held.push(first);
+            while held.len() < rest.len()
+                && let Some(s) = self.try_take_seq(range)
+            {
+                held.push(s);
+            }
+            let _held: Vec<HeldSeq> = held
+                .iter()
+                .map(|&(session, seq)| HeldSeq {
+                    shared: &self.shared,
+                    range,
+                    session,
+                    seq,
+                })
+                .collect();
+            let (now, later) = rest.split_at(held.len());
+            let items = now
+                .iter()
+                .zip(&held)
+                .map(|((_, op), &(session, seq))| pb::Request {
+                    origin: Some(wire::origin_to_pb(Origin { session, seq })),
+                    op: Some(op.clone()),
+                    ..Default::default()
+                })
+                .collect();
+            let op = pb::request::Op::WriteMany(pb::WriteManyRequest { ops: items });
+            let (r, _) = self.send(op, range, None, deadline, &mut false).await?;
+            let pb::response::Result::WriteMany(w) = r else {
+                return Err(unavailable("unexpected response type"));
+            };
+            if w.results.len() != now.len() {
+                return Err(unavailable("a batch answered with the wrong count"));
+            }
+            for (&(i, _), r) in now.iter().zip(w.results) {
+                out[i] = Some(match r.result {
+                    Some(pb::response::Result::Write(w)) => wire::write_outcome_from_pb(w),
+                    Some(pb::response::Result::Error(e)) => {
+                        let e = wire::error_from_pb(e);
+                        if matches!(e, Error::SessionExpired) {
+                            self.expire(range, first.0);
+                        }
+                        Err(e)
+                    }
+                    _ => Err(unavailable("unexpected response type")),
+                });
+            }
+            rest = later;
+        }
+        Ok(())
     }
 
     /// A sequence number in the range's session, registering one first if
@@ -824,8 +900,18 @@ impl Client {
         maybe_executed: &mut bool,
     ) -> Result<(pb::response::Result, u64), Error> {
         use pb::request::Op;
-        let read = matches!(op, Op::Get(_) | Op::GetBy(_) | Op::Scan(_) | Op::Changes(_));
-        let retry_after_send = read || origin.is_some() || matches!(op, Op::RegisterSession(_));
+        let read = matches!(
+            op,
+            Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) | Op::Scan(_) | Op::Changes(_)
+        );
+        // A batch's writes each carry an origin, and a range delete's step
+        // only deletes what is there: safe to send again (R-API-8).
+        let retry_after_send = read
+            || origin.is_some()
+            || matches!(
+                op,
+                Op::RegisterSession(_) | Op::WriteMany(_) | Op::DeleteRange(_)
+            );
         let mut hint: Option<String> = to;
         let gave_up = |maybe_executed: bool| {
             if maybe_executed && !read {
@@ -1042,6 +1128,147 @@ impl Client {
             pb::response::Result::Write(w) => wire::write_outcome_from_pb(w),
             _ => Err(unavailable("unexpected response type")),
         }
+    }
+
+    /// Many records of one keyspace in this handle's read mode, all at one
+    /// snapshot, in the order of `pks`: each the record or `None`
+    /// (R-API-8). At most [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS).
+    pub async fn get_many(
+        &self,
+        keyspace: &str,
+        pks: &[Tuple],
+    ) -> Result<Vec<Option<Record>>, Error> {
+        if pks.len() > zeta_core::limits::MAX_BATCH_OPS {
+            return Err(Error::LimitExceeded("batch size"));
+        }
+        let mut out = Vec::with_capacity(pks.len());
+        let mut at = self.clone();
+        while out.len() < pks.len() {
+            let op = pb::request::Op::GetMany(pb::GetManyRequest {
+                keyspace: keyspace.into(),
+                pks: pks[out.len()..].iter().map(wire::tuple_to_pb).collect(),
+            });
+            let (r, ts) = at.call_ts(op).await?;
+            let pb::response::Result::GetMany(g) = r else {
+                return Err(unavailable("unexpected response type"));
+            };
+            if g.records.is_empty() {
+                return Err(unavailable("a batched read answered nothing"));
+            }
+            for r in g.records {
+                out.push(r.record.map(wire::record_from_pb).transpose()?);
+            }
+            // The rest, once values filled a response, at the same snapshot.
+            at = self.with_read_mode(ReadMode::AsOf(ts));
+        }
+        Ok(out)
+    }
+
+    /// Many single writes, in any keyspaces, each with its own result in
+    /// the order of `ops` (R-API-8). Not atomic as a group: use
+    /// [`Client::txn`] for that. Each is executed at most once (R-API-6).
+    /// The writes of each range go in one request. At most
+    /// [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS).
+    pub async fn write_many(
+        &self,
+        ops: &[WriteOp],
+    ) -> Result<Vec<Result<WriteOutcome, Error>>, Error> {
+        if ops.len() > zeta_core::limits::MAX_BATCH_OPS {
+            return Err(Error::LimitExceeded("batch size"));
+        }
+        let deadline = Instant::now() + self.timeout;
+        let mut by_range: std::collections::BTreeMap<u32, Vec<(usize, pb::request::Op)>> =
+            std::collections::BTreeMap::new();
+        for (i, op) in ops.iter().enumerate() {
+            let op = wire::write_op_to_pb(op);
+            let range = self.range(&op).await?;
+            by_range.entry(range).or_default().push((i, op));
+        }
+        let mut out: Vec<Option<Result<WriteOutcome, Error>>> = Vec::new();
+        out.resize_with(ops.len(), || None);
+        for (range, ops) in by_range {
+            self.write_many_in(range, &ops, &mut out, deadline).await?;
+        }
+        // Invariant: `write_many_in` answers every operation it was given.
+        Ok(out
+            .into_iter()
+            .map(|r| r.expect("every write answered"))
+            .collect())
+    }
+
+    /// Load many writes: batches of
+    /// [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS), a few in flight
+    /// at once, through the log like any write (R-API-8). Stops at the
+    /// first write that fails, and returns its error; the writes before
+    /// it, and some after, may have been applied. Returns how many were
+    /// written.
+    pub async fn load(&self, ops: impl IntoIterator<Item = WriteOp>) -> Result<u64, Error> {
+        let mut ops = ops.into_iter();
+        let mut flight = tokio::task::JoinSet::new();
+        let mut written = 0u64;
+        loop {
+            while flight.len() < LOAD_IN_FLIGHT {
+                let batch: Vec<WriteOp> = ops
+                    .by_ref()
+                    .take(zeta_core::limits::MAX_BATCH_OPS)
+                    .collect();
+                if batch.is_empty() {
+                    break;
+                }
+                let c = self.clone();
+                flight.spawn(async move { c.write_many(&batch).await });
+            }
+            let Some(done) = flight.join_next().await else {
+                return Ok(written);
+            };
+            let results = done.map_err(|e| unavailable(format!("a load batch failed: {e}")))??;
+            for r in results {
+                r?;
+                written += 1;
+            }
+        }
+    }
+
+    /// Delete every record of `keyspace` whose primary key falls within
+    /// `start` and `end`, with the prefix semantics of a scan, in steps of
+    /// at most [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS) records
+    /// (R-API-8). Not atomic: a record written into the range behind the
+    /// steps survives. Returns how many it deleted.
+    pub async fn delete_range(
+        &self,
+        keyspace: &str,
+        start: Bound<Tuple>,
+        end: Bound<Tuple>,
+    ) -> Result<u64, Error> {
+        let end = wire::bound_to_pb(&end);
+        let mut start = start;
+        let mut deleted = 0u64;
+        loop {
+            let op = pb::request::Op::DeleteRange(pb::DeleteRangeRequest {
+                keyspace: keyspace.into(),
+                start: Some(wire::bound_to_pb(&start)),
+                end: Some(end.clone()),
+            });
+            let pb::response::Result::DeleteRange(d) = self.call(op).await? else {
+                return Err(unavailable("unexpected response type"));
+            };
+            deleted += u64::from(d.deleted);
+            match d.next {
+                Some(next) => start = wire::bound_from_pb(Some(next))?,
+                None => return Ok(deleted),
+            }
+        }
+    }
+
+    /// Delete every record of `keyspace` whose primary key starts with
+    /// `prefix` ([`Client::delete_range`]).
+    pub async fn delete_prefix(&self, keyspace: &str, prefix: &Tuple) -> Result<u64, Error> {
+        self.delete_range(
+            keyspace,
+            Bound::Included(prefix.clone()),
+            Bound::Included(prefix.clone()),
+        )
+        .await
     }
 
     /// A transaction (R-TXN-1): if every condition holds, its operations

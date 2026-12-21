@@ -346,9 +346,39 @@ Failovers, redirects and lost answers within the deadline are handled
 by the client and never reach the application. Overload does: the
 client retries it only for a write that may already have run.
 
+## Bulk operations
+
+Many operations in one call save round trips. None of them is atomic
+as a whole; use a transaction for that.
+
+```rust
+// Up to 1000 records at one snapshot, in order; None where missing.
+let users = db.get_many("users", &[tuple![1u64], tuple![2u64]]).await?;
+
+// Up to 1000 single writes in any keyspaces, each with its own result.
+let results = db.write_many(&ops).await?;
+for r in results {
+    r?; // a failed condition fails that write alone
+}
+
+// Any number of writes, in batches of 1000, a few at once.
+let written = db.load(rows.into_iter().map(|r| WriteOp::Put { /* ... */ })).await?;
+
+// Every record whose primary key starts with (tenant 42), in steps of
+// up to 1000 records; writes in between are not held up.
+let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
+```
+
+`delete_range(keyspace, start, end)` takes the bounds of a scan. A
+record written into the range while it runs may survive it, and a
+reader may see part of the deletion. Each write in a batch is applied
+at most once, as a single write is, even when the client sends the
+batch again.
+
 ## Limits
 
 Keys at most 1 KiB, values at most 1 MiB, at most 32 indexes per
 keyspace and 64 index keys per record, names of at most 128 bytes, at
-most 256 conditions and operations together per transaction, and scan
-pages of at most 1000 records or 4 MiB.
+most 256 conditions and operations together per transaction, scan
+pages of at most 1000 records or 4 MiB, and at most 1000 records or
+operations per `get_many` or `write_many`.

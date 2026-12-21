@@ -17,6 +17,13 @@ How to use it:
 
 ## Now
 
+- T-071 · 2026-12-21 · Bulk operations (R-API-8, E-0157), left out of
+  the first cut: no test resends a batch after an unknown outcome to
+  show each write applies once; no simulator runs batches or range
+  deletes under faults; `write_many` sends each range's batch one after
+  another rather than at once; `load` stops at the first failed write
+  rather than collecting failures; and ingesting sorted runs that bypass
+  the log waits for a measurement.
 - T-064 · 2026-12-19 · Build CDC as a state feed (E-0131,
   proposals/cdc.md), in steps:
   1. ~~the changes index and delete markers, maintained by every write

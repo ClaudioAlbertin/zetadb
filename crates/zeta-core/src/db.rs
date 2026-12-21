@@ -1491,6 +1491,21 @@ impl Db {
         Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
     }
 
+    /// Many records of one keyspace, all from one state, with its commit
+    /// timestamp (R-API-8). Stops after the record that brings the values
+    /// read to `max_bytes`, so the result may be shorter than `pks`; it
+    /// always has at least one record.
+    pub fn get_many_ts(
+        &self,
+        keyspace: &str,
+        pks: &[Tuple],
+        max_bytes: usize,
+    ) -> Result<(Vec<Option<Record>>, u64)> {
+        let view = self.store.read();
+        let r = get_many_in(pks, max_bytes, |pk| self.get_in(&view, true, keyspace, pk))?;
+        Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
+    }
+
     /// [`Db::get_by`], with the commit timestamp of the state read
     /// (R-CONS-4).
     pub fn get_by_ts(
@@ -1816,6 +1831,29 @@ impl Db {
 }
 
 /// The range's state at one commit timestamp ([`Db::at`]).
+/// Read `pks` in order with `get` until the values read reach
+/// `max_bytes` (R-API-8).
+fn get_many_in(
+    pks: &[Tuple],
+    max_bytes: usize,
+    mut get: impl FnMut(&Tuple) -> Result<Option<Record>>,
+) -> Result<Vec<Option<Record>>> {
+    if pks.len() > crate::limits::MAX_BATCH_OPS {
+        return Err(Error::LimitExceeded("batch size"));
+    }
+    let mut out = Vec::with_capacity(pks.len());
+    let mut bytes = 0;
+    for pk in pks {
+        if bytes >= max_bytes {
+            break;
+        }
+        let r = get(pk)?;
+        bytes += r.as_ref().map_or(0, |r| r.value.len());
+        out.push(r);
+    }
+    Ok(out)
+}
+
 pub struct At<'a> {
     db: &'a Db,
     pub(crate) view: crate::lsm::ReadView,
@@ -1830,6 +1868,16 @@ impl At<'_> {
 
     pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
         self.db.get_in(&self.view, false, keyspace, pk)
+    }
+
+    /// [`Db::get_many_ts`] at this timestamp.
+    pub fn get_many(
+        &self,
+        keyspace: &str,
+        pks: &[Tuple],
+        max_bytes: usize,
+    ) -> Result<Vec<Option<Record>>> {
+        get_many_in(pks, max_bytes, |pk| self.get(keyspace, pk))
     }
 
     /// Exact lookup on a unique index.

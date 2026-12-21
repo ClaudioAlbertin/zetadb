@@ -2778,7 +2778,10 @@ fn read_mode(req: &pb::Request) -> Result<Option<Mode>, Error> {
     let Some(m) = req.read.as_ref() else {
         return Ok(None);
     };
-    if !matches!(req.op, Some(Op::Get(_) | Op::GetBy(_) | Op::Scan(_))) {
+    if !matches!(
+        req.op,
+        Some(Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) | Op::Scan(_))
+    ) {
         return Err(Error::InvalidArgument("only reads take a read mode".into()));
     }
     Ok(match m.mode {
@@ -3202,6 +3205,91 @@ async fn run(
                 })),
             });
         }
+        Op::GetMany(g) => {
+            let pks = g
+                .pks
+                .into_iter()
+                .map(|t| wire::tuple_from_pb(Some(t)))
+                .collect::<Result<Vec<_>, _>>()?;
+            // A few frames' worth of values at most: the client asks for
+            // the rest at the same timestamp (R-API-8).
+            let budget = zeta_core::limits::MAX_SCAN_BYTES;
+            let strong = || db.get_many_ts(&g.keyspace, &pks, budget);
+            let (recs, ts) = match fresh(ctx, db, range, mode, None)? {
+                Fresh::At(at) => (at.get_many(&g.keyspace, &pks, budget)?, at.ts()),
+                Fresh::Strong => strong_read(ctx, range, deadline, strong).await?,
+                Fresh::Elsewhere => return redirect(ctx, range, original, flags, deadline).await,
+            };
+            return Ok(pb::Response {
+                ts,
+                result: Some(R::GetMany(pb::GetManyResponse {
+                    records: recs
+                        .into_iter()
+                        .map(|r| pb::GetResponse {
+                            record: r.map(wire::record_to_pb),
+                        })
+                        .collect(),
+                })),
+            });
+        }
+        Op::WriteMany(w) => {
+            let results = write_many(ctx, w.ops, flags, deadline).await?;
+            return Ok(pb::Response {
+                ts: results.iter().map(|r| r.ts).max().unwrap_or(0),
+                result: Some(R::WriteMany(pb::WriteManyResponse { results })),
+            });
+        }
+        Op::DeleteRange(d) => {
+            // The leader picks the records: a follower's state may lag.
+            if ctx.leaders[range as usize].load(Ordering::Relaxed) != ctx.id {
+                return redirect(ctx, range, None, flags, deadline).await;
+            }
+            let start = wire::bound_from_pb(d.start)?;
+            let end = wire::bound_from_pb(d.end)?;
+            let page = db.scan(&zeta_core::ScanRequest {
+                keyspace: d.keyspace.clone(),
+                index: None,
+                start,
+                end: end.clone(),
+                reverse: false,
+                limit: zeta_core::limits::MAX_BATCH_OPS as u32,
+                cursor: None,
+            })?;
+            let next = page
+                .cursor
+                .and(page.items.last())
+                .map(|i| std::ops::Bound::Excluded(i.record.pk.clone()));
+            let ops = page
+                .items
+                .iter()
+                .map(|i| pb::Request {
+                    op: Some(Op::Delete(pb::DeleteRequest {
+                        keyspace: d.keyspace.clone(),
+                        pk: Some(wire::tuple_to_pb(&i.record.pk)),
+                        cond: None,
+                    })),
+                    ..Default::default()
+                })
+                .collect();
+            let results = write_many(ctx, ops, flags, deadline).await?;
+            let mut deleted = 0;
+            let mut ts = 0;
+            for r in results {
+                ts = ts.max(r.ts);
+                match r.result {
+                    Some(R::Write(w)) => deleted += u32::from(w.existed),
+                    Some(R::Error(e)) => return Err(wire::error_from_pb(e)),
+                    _ => return Err(Error::Unavailable("unexpected response type".into())),
+                }
+            }
+            return Ok(pb::Response {
+                ts,
+                result: Some(R::DeleteRange(pb::DeleteRangeResponse {
+                    deleted,
+                    next: next.as_ref().map(wire::bound_to_pb),
+                })),
+            });
+        }
         Op::GetBy(g) => {
             let key = wire::tuple_from_pb(g.key)?;
             let strong = || db.get_by_ts(&g.keyspace, &g.index, &key);
@@ -3436,6 +3524,68 @@ async fn run(
             Reply::Cross(o) => R::Cross(wire::cross_outcome_to_pb(o)),
         }),
     })
+}
+
+/// Run single writes of one range at once, each as a request of its own
+/// with its own origin, and give each one's response in order: a write
+/// result or an error (R-API-8). The replica's batching proposes them
+/// together.
+///
+/// Boxed, as a `Send` future: it runs requests through [`run`], which
+/// runs it, and the compiler cannot see through that cycle otherwise.
+fn write_many(
+    ctx: &Arc<Ctx>,
+    ops: Vec<pb::Request>,
+    flags: u16,
+    deadline: Instant,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<pb::Response>, Error>> + Send + '_>> {
+    Box::pin(write_many_inner(ctx, ops, flags, deadline))
+}
+
+async fn write_many_inner(
+    ctx: &Arc<Ctx>,
+    ops: Vec<pb::Request>,
+    flags: u16,
+    deadline: Instant,
+) -> Result<Vec<pb::Response>, Error> {
+    use pb::request::Op;
+    if ops.len() > zeta_core::limits::MAX_BATCH_OPS {
+        return Err(Error::LimitExceeded("batch size"));
+    }
+    if ops.iter().any(|r| {
+        !matches!(
+            r.op,
+            Some(Op::Put(_) | Op::AddKeys(_) | Op::RemoveKeys(_) | Op::Delete(_) | Op::Add(_))
+        ) || r.read.is_some()
+    }) {
+        return Err(Error::InvalidArgument(
+            "a batch holds only puts, add_keys, remove_keys, deletes and adds".into(),
+        ));
+    }
+    let mut set = tokio::task::JoinSet::new();
+    let n = ops.len();
+    for (i, op) in ops.into_iter().enumerate() {
+        let ctx = ctx.clone();
+        set.spawn(async move { (i, Box::pin(run(&ctx, op, flags, deadline)).await) });
+    }
+    let mut out: Vec<Option<pb::Response>> = vec![None; n];
+    while let Some(r) = set.join_next().await {
+        let (i, r) = r.map_err(|e| Error::Unavailable(format!("a batched write failed: {e}")))?;
+        // Leadership moved: the whole batch goes to the new leader, where
+        // the writes already applied are answered from their sessions.
+        if let Err(e @ Error::NotLeader { .. }) = r {
+            return Err(e);
+        }
+        out[i] = Some(r.unwrap_or_else(|e| pb::Response {
+            ts: 0,
+            result: Some(pb::response::Result::Error(wire::error_to_pb(&e))),
+        }));
+    }
+    // Invariant: every task above sent its index once.
+    Ok(out
+        .into_iter()
+        .map(|r| r.expect("every write answered"))
+        .collect())
 }
 
 /// The cluster's nodes as this node knows them (R-REPL-4b): those of the

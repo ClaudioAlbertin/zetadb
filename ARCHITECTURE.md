@@ -74,7 +74,12 @@ What each box does:
   ask for a read permit, then run on a snapshot; reads in other modes run
   on a resolved snapshot, with no permit; change feed pages likewise,
   within a budget of four at once per node. Writes and schema changes go to the
-  input queue. `MSG_RAFT` frames from peers go there too.
+  input queue. `MSG_RAFT` frames from peers go there too. Bulk requests
+  (R-API-8, E-0157) reuse these paths: `get_many` reads its keys from
+  one snapshot, stopping at 4 MiB of values for the client to continue
+  at the same timestamp; `write_many` runs each item as a request of its
+  own, at once, so the replica batches them; a `delete_range` step, on
+  the leader, scans up to 1000 keys and deletes them as a `write_many`.
 - **Input queue**: a bounded queue (16384) per replica thread.
 - **Replica threads**: one per core and at most one per range (range `r`
   runs on thread `r mod n`). Each thread drains its inputs, batches each

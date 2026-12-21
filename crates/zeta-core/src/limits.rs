@@ -7,6 +7,9 @@ pub const MAX_KEYS_PER_RECORD: usize = 64;
 pub const MAX_SCAN_LIMIT: u32 = 1000;
 pub const MAX_SCAN_BYTES: usize = 4 << 20;
 pub const MAX_NAME_BYTES: usize = 128;
+/// Records in one `get_many`, and operations in one `write_many` or one
+/// step of `delete_range` (R-API-8).
+pub const MAX_BATCH_OPS: usize = 1000;
 /// Conditions plus operations in one transaction (R-TXN-1, SPEC §2.3).
 pub const MAX_TXN_PARTS: usize = 256;
 
@@ -27,6 +30,7 @@ pub const LIMIT_NAMES: &[&str] = &[
     "transaction size",
     "snapshot size",
     "changes per add",
+    "batch size",
 ];
 
 /// The static name of a limit given as text, so errors that crossed the

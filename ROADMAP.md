@@ -294,8 +294,10 @@ Still to do:
 
 ## Later, not scheduled
 
-- **Bulk operations.** The spec does not cover them yet, so they need a
-  spec section first. Three kinds:
+- **Bulk operations.** Batched gets and writes, bulk load through the
+  log and range deletes in bounded steps are done (R-API-8, E-0157).
+  Left: ingesting sorted runs that bypass the log, if a measurement ever
+  shows the log is the bottleneck. The original note:
   - **Batched requests:** many gets, or many independent writes, in one
     request, each with its own result. Writes are not atomic as a group;
     atomicity is the `txn` API's job (stage 3). This saves a round trip per
