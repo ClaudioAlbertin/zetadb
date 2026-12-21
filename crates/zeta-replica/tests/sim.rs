@@ -262,11 +262,31 @@ struct Node {
     missed_ticks: u64,
     /// Reads that arrived during the stall.
     deferred_reads: Vec<Token>,
+    /// This node's clock: ahead of simulated time by `phase` ms, and
+    /// running `rate_ppm` millionths fast or slow (T-048). Its ticks and
+    /// read gate follow it.
+    phase: u64,
+    rate_ppm: i64,
 }
+
+/// How fast or slow a node's clock may run against simulated time: the
+/// bounded drift that the lease margin assumes (R-HA-2, R-HA-2a).
+const MAX_DRIFT_PPM: i64 = 10_000;
 
 impl Node {
     fn stalled(&self, now: u64) -> bool {
         now < self.stalled_until
+    }
+
+    /// Simulated time `now` on this node's clock, in ms.
+    fn local(&self, now: u64) -> u64 {
+        let drift = (i128::from(now) * i128::from(self.rate_ppm) / 1_000_000) as i64;
+        (now as i64 + drift) as u64 + self.phase
+    }
+
+    /// Whether this node's clock passed a tick in step `now`.
+    fn ticks_at(&self, now: u64) -> bool {
+        now > 0 && self.local(now) / TICK_MS > self.local(now - 1) / TICK_MS
     }
 }
 
@@ -557,6 +577,8 @@ struct Stats {
 
 impl Sim {
     fn new(seed: u64) -> Sim {
+        // Their own generator, so that seeds replay the rest unchanged.
+        let mut clocks = SimRng::new(seed ^ 0x5eed_c10c);
         let nodes = (1..=NODES)
             .map(|id| {
                 let vfs = SimVfs::new();
@@ -580,6 +602,8 @@ impl Sim {
                     stalled_until: 0,
                     missed_ticks: 0,
                     deferred_reads: Vec::new(),
+                    phase: clocks.range(0, TICK_MS),
+                    rate_ppm: clocks.range(0, 2 * MAX_DRIFT_PPM as u64 + 1) as i64 - MAX_DRIFT_PPM,
                 }
             })
             .collect();
@@ -700,12 +724,15 @@ impl Sim {
             }
         }
         self.net.extend(waiting);
-        if self.now.is_multiple_of(TICK_MS) {
+        {
             // Each node's ready below follows its own tick at once.
             self.ticked = true;
             for id in 1..=NODES {
                 let now = self.now;
                 let n = &mut self.nodes[(id - 1) as usize];
+                if !n.ticks_at(now) {
+                    continue;
+                }
                 if n.stalled(now) {
                     n.missed_ticks += 1;
                     continue;
@@ -1088,20 +1115,23 @@ impl Sim {
         }
     }
 
-    /// The time of the next tick a running node has not been given: every
-    /// tick before now was delivered (a stalled node is caught up as it
-    /// resumes), and this step's, if it has one, once `ticked`.
-    fn next_tick(&self) -> u64 {
-        if self.now.is_multiple_of(TICK_MS) && !self.ticked {
-            self.now
+    /// The time, on node `id`'s clock, of the next tick it has not been
+    /// given: every tick before now was delivered (a stalled node is
+    /// caught up as it resumes), and this step's, if it has one, once
+    /// `ticked`.
+    fn next_tick(&self, id: u64) -> u64 {
+        let n = &self.nodes[(id - 1) as usize];
+        let local = n.local(self.now);
+        if n.ticks_at(self.now) && !self.ticked {
+            local / TICK_MS * TICK_MS
         } else {
-            (self.now / TICK_MS + 1) * TICK_MS
+            (local / TICK_MS + 1) * TICK_MS
         }
     }
 
     /// Process a replica's work and route its output.
     fn ready(&mut self, id: u64) {
-        let next_tick = self.next_tick();
+        let next_tick = self.next_tick(id);
         let r = self.nodes[(id - 1) as usize]
             .replica
             .as_mut()
@@ -1323,13 +1353,14 @@ impl Sim {
             );
             let n = &mut self.nodes[(g.node - 1) as usize];
             let stalled = n.stalled(now);
+            let local = n.local(now);
             let Some(r) = n.replica.as_mut() else {
                 continue;
             };
             if !waiting {
                 continue;
             }
-            if r.read_gate().held(g.ticket, now) {
+            if r.read_gate().held(g.ticket, local) {
                 self.stats.gate_reads += 1;
                 self.clients[g.client].req = None;
                 self.served_read(g.client, g.pk, g.rec);
@@ -1608,6 +1639,7 @@ impl Sim {
             };
             let n = &mut self.nodes[(node - 1) as usize];
             let stalled = n.stalled(self.now);
+            let local = n.local(self.now);
             let Some(r) = n.replica.as_mut() else {
                 continue; // times out next step
             };
@@ -1632,7 +1664,7 @@ impl Sim {
                     // that seeds replay the rest of a run unchanged.
                     if self.gate_rng.chance(1, 2) {
                         let gate = r.read_gate();
-                        if let Some(ticket) = gate.open(self.now) {
+                        if let Some(ticket) = gate.open(local) {
                             let rec = r.db().get(KS, &pk).expect("strong read");
                             let due = self.now + self.gate_rng.range(0, 3 * TICK_MS);
                             if due > self.now {
@@ -1647,7 +1679,7 @@ impl Sim {
                                 });
                                 continue;
                             }
-                            if gate.held(ticket, self.now) {
+                            if gate.held(ticket, local) {
                                 self.stats.gate_reads += 1;
                                 self.clients[c].req = None;
                                 self.served_read(c, pk, rec);
@@ -1699,13 +1731,10 @@ impl Sim {
                 }
             }
             self.run_log_writers();
-            if self.now.is_multiple_of(TICK_MS) {
-                for id in 1..=NODES {
-                    self.nodes[(id - 1) as usize]
-                        .replica
-                        .as_mut()
-                        .unwrap()
-                        .tick();
+            for id in 1..=NODES {
+                let n = &mut self.nodes[(id - 1) as usize];
+                if n.ticks_at(self.now) {
+                    n.replica.as_mut().unwrap().tick();
                     self.ready(id);
                 }
             }

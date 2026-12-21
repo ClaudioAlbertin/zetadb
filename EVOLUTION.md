@@ -4973,3 +4973,23 @@ more.
 Building it showed that a node listing answered by a node other than
 the meta range's leader reported every node as down; such a node now
 forwards the listing.
+
+## E-0156 · 2026-12-21 · Discovery · The lease margin holds for clocks up to 5% apart
+
+Every node in the single-range simulator ticked in phase on one clock,
+so the margin that protects leases and read gates against drift
+(`LEASE_MARGIN_TICKS`, R-HA-2a) was never exercised (T-048). Each node
+now has its own clock, ahead by a random fraction of a tick and running
+up to 1% fast or slow; its ticks, its read gate and the lease it
+publishes all follow that clock.
+
+Every test passes with clocks up to 5% apart, over four times the usual
+seeds. At 30% the isolated-leader test serves a stale read through the
+old leader's gate, so the checks do see a broken bound. Real clocks
+differ by well under 0.1%. SPEC R-HA-2 assumes "bounded clock drift"
+without a number; 1% would be a safe statement of it.
+
+The range simulator's clocks were 7 ms apart per node; they are now up
+to 250 ms apart, chosen per seed and kept across restarts, half the
+jump a node accepts from another's timestamp. Cross-range transactions,
+session and bounded reads and change feeds pass with them.

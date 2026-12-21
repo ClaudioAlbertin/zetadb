@@ -226,8 +226,9 @@ Still to do:
   history window, reads of a range as of a timestamp with resolved
   timestamps and history floors (E-0127), and entries that keep an idle
   range's commit timestamp moving (E-0130), and snapshots that scans
-  hold while their pages keep coming (E-0152). Still to do: the R-CONS-1
-  checker that allows the R-CONS-7 anomaly, with clock skew injected.
+  hold while their pages keep coming (E-0152). Clocks are skewed and
+  drift in the simulators (E-0156). Still to do: the R-CONS-1 checker
+  that allows the R-CONS-7 anomaly.
 
 - **Snapshots and follower reads.**
   - ~~Closed timestamps~~: done, the resolved timestamp serves (E-0130).

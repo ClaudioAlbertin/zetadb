@@ -129,16 +129,23 @@ const REGRESSIONS: &[u64] = &[89];
 /// The simulated wall clock, in milliseconds, before each node's skew.
 type Clock = Arc<AtomicU64>;
 
-/// Node `id`'s view of the simulated wall clock: a few milliseconds off
-/// the others', as real clocks are.
-fn node_hlc(clock: &Clock, id: u64) -> Arc<zeta_core::hlc::Hlc> {
+/// How far apart nodes' clocks may be, at most: half the jump a node
+/// accepts from another's timestamp (`MAX_CLOCK_JUMP_MS`).
+const MAX_SKEW_MS: u64 = zeta_core::hlc::MAX_CLOCK_JUMP_MS / 2;
+
+/// Node `id`'s view of the simulated wall clock: ahead by up to
+/// [`MAX_SKEW_MS`], chosen by the run's seed and kept across restarts, as
+/// real clocks are off (R-TXN-7, R-CONS-7).
+fn node_hlc(clock: &Clock, seed: u64, id: u64) -> Arc<zeta_core::hlc::Hlc> {
+    let base = seed & ((1 << 48) - 1);
+    let skew = SimRng::new(base ^ (id << 52) ^ 0xc10c).range(0, MAX_SKEW_MS + 1);
     let clock = clock.clone();
     Arc::new(zeta_core::hlc::Hlc::new(Arc::new(move || {
-        clock.load(Ordering::Relaxed) + 7 * id
+        clock.load(Ordering::Relaxed) + skew
     })))
 }
 
-/// Most seeds give each node's leaders a change feed retention of a few
+/// Most seeds give each node's leaders a change feed retention of a
 /// second or two, a different one on each node, so that delete markers are
 /// purged within a run and replicas must purge by each entry's value to
 /// agree (R-CDC-5).
@@ -176,7 +183,7 @@ fn config(id: u64, seed: u64, clock: &Clock) -> ReplicaConfig {
         },
         seed,
         record_applied: false,
-        hlc: node_hlc(clock, id),
+        hlc: node_hlc(clock, seed, id),
     }
 }
 

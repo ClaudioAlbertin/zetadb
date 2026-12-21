@@ -215,13 +215,12 @@ How to use it:
   on the hot path: reuse buffers per connection, or hand them back to
   the thread that allocated them.
 
-- T-048 · 2026-12-18 · Simulate clocks that drift. Every node in the
-  simulator ticks in phase on one clock, so the margins that protect
-  leases and read gates against a clock running fast or ticks drifting
-  in phase (R-HA-2, R-HA-2a, `LEASE_MARGIN_TICKS`) are never tested:
-  give each node its own rate and offset within the bounds the spec
-  assumes, and check that reads stay linearizable. From the review of
-  the simulated gate reads.
+- T-048 · 2026-12-18 · Simulate clocks that drift: done (E-0156) in
+  the single-range simulator, each node's ticks and read gate at its own
+  phase and rate (up to 1% off); the range simulator's clocks are up to
+  250 ms apart. Left: SPEC R-HA-2 states no drift bound (the margin
+  holds at 5% and fails at 30%); the range simulator still lacks an
+  R-CONS-1 checker that allows R-CONS-7's anomaly.
 - T-046 · 2026-12-18 · Measure tail latency on a file system that does
   not stall every sync at once: on this host btrfs makes every fsync,
   the log's and the engine's alike, take 100-370 ms about every 5 s,
