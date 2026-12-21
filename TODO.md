@@ -265,6 +265,15 @@ How to use it:
   least three runs.
 ## Next
 
+- T-071 · 2026-12-21 · Storage prototypes (E-0152): the owner picks from
+  `proposals/ssd-storage-directions.md` §4. The engine harness
+  (`bench/engines`) has RocksDB tiered and Bf-Tree added but not yet
+  built. Run the regime matrix of §3 on a RAM file system, on a quiet
+  host, before any structural prototype.
+- T-072 · 2026-12-21 · Measure the log write path (B1-B3 in that
+  proposal) on an NVMe drive with power-loss protection. This host's VM
+  flushes in about 1 ms whatever the method, so it can compare only the
+  bytes written.
 - T-054 · 2026-12-18 · Smaller hand-off gaps seen on Kubernetes (E-0112).
   A stopping leader answers "not leader" naming itself, so the client
   falls back to its seeds; with only the client Service as a seed, a

@@ -4871,3 +4871,51 @@ admitted and restarted with empty data that it is removed, and its
 fresh data would be marked and refused. The leader's table shows an
 admission once the request has returned, since the reply waits for the
 leader to apply it.
+
+## E-0152 · 2026-12-21 · Experiment · Which storage ideas to try, and the log's write path
+
+The owner asked for storage techniques on SSDs that could make Zeta
+better than any competitor, including other on-disk structures, and
+asked whether a B-tree would serve better than the LSM, since Postgres
+beats Zeta on some workloads. The research is in new and extended notes
+under `research/`. The ranked list of what to prototype is
+`proposals/ssd-storage-directions.md`. Nothing there is decided.
+
+The main findings:
+- **The measured gaps come from the engine's build, not from the choice of
+  an LSM.** Zeta's gaps to Postgres and RocksDB come from how its engine
+  is built and from the log's file system:
+  - compaction stalls, with one compaction at a time and output files cut
+    by size only;
+  - the scan path;
+  - no compression;
+  - a first-in-first-out cache;
+  - a point read of a blob value reading its whole 32 KiB region;
+  - fsyncs through btrfs.
+- **The out-of-place B-tree is the one structural rival with strong
+  evidence.** LeanStore wrote B-tree pages out of place, grouped by
+  expected death time and compressed, and brought total write
+  amplification down from 4.7 to 0.6 (PVLDB 2026). It should be measured
+  against an LSM that has the cheap fixes, not against today's. Reversing
+  Q-5 (E-0046) would need that contest first.
+- **Direct writes into pre-zeroed segments cut the log's device writes
+  2.5-10×.** A prototype wrote 1.9-2.8 KB to the device per 1.2 KB record,
+  against 5.3-6.8 KB for buffered writes on ext4 and 12-28 KB on btrfs
+  (BENCHMARKS.md, "Raft log write path"). ScyllaDB's commit log does the
+  same. On this VM a flush costs about 1 ms whatever the method, so the
+  latency effect, and that of overlapping durable writes, needs a drive
+  with power-loss protection.
+- **The method matters as much as the numbers.** Another session was
+  running builds and tests on the same host during the first matrix. A
+  check of the VM alone did not see that, because those builds ran
+  natively on macOS. The runner now also checks the host's processes and
+  disk.
+
+A Codex branch had tried a log-structured engine (`codex/storage-engine-experiments`).
+It was not promising: with its persistent index, overwrite throughput was
+about half of Zeta's, and p99.9 was 94-267 ms against 13-17 ms. Its gain
+in bytes written came from keeping values in the journal, which E-0102
+had rejected. The owner does not trust that branch, so its figures are
+treated as unverified. Only the 32 KiB region read is confirmed, in the
+code.
+

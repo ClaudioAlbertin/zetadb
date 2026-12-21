@@ -19,4 +19,5 @@ replaced.
 | [multi-raft.md](multi-raft.md) | Many ranges per node: shared log, shared engine, steps M1-M6, questions for the owner | 2026-12-17 |
 | [hlc-mvcc-cdc.md](hlc-mvcc-cdc.md) | Stage 4 plan: HLC commit timestamps, resolved timestamps from the log, MVCC retention in the engine, a change log per range for CDC (superseded by cdc.md) | 2026-12-19 |
 | [cdc.md](cdc.md) | CDC as a state feed: a changes index with one entry per record, bootstrap from the beginning, retention of delete markers only; options compared | 2026-12-19 |
+| [ssd-storage-directions.md](ssd-storage-directions.md) | Storage on SSDs: a ranked list of engine techniques, Raft log write paths and structural bets (an out-of-place B-tree among them) to prototype and measure | 2026-12-21 |
 | [cross-range-txns.md](cross-range-txns.md) | Cross-range transactions (M5): HLC, MVCC, parallel commit with intents, wait-die, recovery; the gated changes it needs | 2026-12-18 |
