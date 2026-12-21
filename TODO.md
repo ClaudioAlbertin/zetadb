@@ -333,11 +333,8 @@ How to use it:
   allows a shrink, a pre-upgrade hook that asks the cluster with
   `zeta nodes`, or nodes that publish their removal where the chart can
   read it.
-- T-070 · 2026-12-20 · A node down when it was removed (R-REPL-4b)
-  may never apply its removal: nothing replicates to it afterwards. It
-  starts on its old data, is never added back, and stays unready, but
-  does not say it was removed or refuse to start. Peers could tell it
-  in a probe reply.
+- T-070 · 2026-12-20 · A node down when it was removed never learned
+  it: done (E-0151), peers tell it.
 - T-069 · 2026-12-20 · The gRPC gateway (R-WIRE-5) does not exist yet;
   the owner wants the whole API reachable through gRPC or HTTP, and the
   `zeta` command to grow beyond node management (reads, writes, scans,

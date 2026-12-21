@@ -893,8 +893,10 @@ The system tolerates, with no data loss:
     removal is refused if the nodes left would not hold a live majority
     or would be none; removing down to one node is allowed. A removed
     node is never ready, and once it learns of its removal it marks its
-    data and refuses to start on it (a node down at the time may never
-    learn it; it then stays out, unready, T-070): it comes back only once admitted,
+    data and refuses to start on it. It learns it by applying the change,
+    or, if it was down then, from the meta range's leader, which every
+    node asks now and then (only the leader answers, so a peer with a
+    stale table cannot mark an admitted node's new data): it comes back only once admitted,
     with empty data, as a new replica (R-REPL-4a).
 - **R-HA-2** **Leaseholder reads.** Each range has a leaseholder, normally the
   same node as the Raft leader. It serves `strong` reads (R-CONS-1)

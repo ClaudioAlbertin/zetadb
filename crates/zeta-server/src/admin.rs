@@ -136,10 +136,11 @@ async fn respond(stream: &mut TcpStream, code: u16, kind: &str, body: &str) -> s
 /// then that dead replica still counts towards each quorum, and a rolling
 /// restart that moved on would stop the cluster.
 fn readiness(ctx: &Ctx) -> Result<(), String> {
-    if ctx.dbs[layout::META_RANGE as usize]
-        .nodes()
-        .get(&ctx.cfg.id)
-        .is_some_and(|n| n.removed)
+    if ctx.removed.load(Ordering::Relaxed)
+        || ctx.dbs[layout::META_RANGE as usize]
+            .nodes()
+            .get(&ctx.cfg.id)
+            .is_some_and(|n| n.removed)
     {
         return Err("this node was removed from the cluster".into());
     }

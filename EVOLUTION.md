@@ -4857,3 +4857,17 @@ owner chose its rules:
 The simulator removes a slot in some membership seeds and checks that no
 replica of it ever returns, including the wiped node's new replica, which
 keeps announcing itself.
+
+## E-0151 · 2026-12-21 · Decision · A node removed while down learns it from the meta leader
+
+A node down when its removal committed (E-0150) never applied it:
+nothing replicates to a removed replica. It started on its old data,
+was never added back, and stayed unready without saying why or
+refusing to start. Every node now probes its peers on start and every
+ten seconds, and a reply says `removed` when the asker's slot is
+removed. Only the meta range's leader sets it: any peer with a stale
+table (another removed node, say) could otherwise tell a node that was
+admitted and restarted with empty data that it is removed, and its
+fresh data would be marked and refused. The leader's table shows an
+admission once the request has returned, since the reply waits for the
+leader to apply it.

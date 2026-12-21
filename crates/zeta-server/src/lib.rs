@@ -399,6 +399,9 @@ struct Ctx {
     status: Arc<Vec<metrics::RangeStatus>>,
     /// Set once the node has caught up since it started (R-K8S-5).
     caught_up: AtomicBool,
+    /// This node learned from the meta range's leader that it was
+    /// removed (R-REPL-4b).
+    removed: AtomicBool,
     /// When the server started.
     started: Instant,
     /// This node's replica id ([`slot_of`]).
@@ -483,6 +486,7 @@ pub struct Server {
     id: u64,
     announce: Option<tokio::task::JoinHandle<()>>,
     zone_report: Option<tokio::task::JoinHandle<()>>,
+    removal_check: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Ctx {
@@ -569,10 +573,17 @@ impl Ctx {
         } else {
             ipb::peer_probe_reply::State::Founding
         };
+        let meta = layout::META_RANGE as usize;
+        let removed = self.leaders[meta].load(Ordering::Relaxed) == self.id
+            && self.dbs[meta]
+                .nodes()
+                .get(&p.slot)
+                .is_some_and(|n| n.removed);
         ipb::PeerProbeReply {
             state: state as i32,
             id: self.id,
             voters: self.founders.clone(),
+            removed,
         }
     }
 
@@ -852,6 +863,7 @@ impl Server {
             gauges,
             status,
             caught_up: AtomicBool::new(false),
+            removed: AtomicBool::new(false),
             started: Instant::now(),
             id,
             members,
@@ -867,6 +879,10 @@ impl Server {
         // A joining node keeps telling its peers it is there until it is a
         // voter in every range (E-0114).
         let announce = (id != slot_of(id)).then(|| tokio::spawn(announce(ctx.clone())));
+        // Every node asks its peers now and then whether it was removed:
+        // one removed while down hears it from nobody else.
+        let removal_check =
+            (!ctx.cfg.peers.is_empty()).then(|| tokio::spawn(check_removed(ctx.clone())));
         let zone_report = ctx
             .cfg
             .zone
@@ -921,6 +937,7 @@ impl Server {
             id,
             announce,
             zone_report,
+            removal_check,
         })
     }
 
@@ -970,6 +987,9 @@ impl Server {
         if let Some(a) = &self.zone_report {
             a.abort();
         }
+        if let Some(a) = &self.removal_check {
+            a.abort();
+        }
     }
 
     /// Stop abruptly, as in a crash: no hand-off.
@@ -982,6 +1002,9 @@ impl Server {
             a.abort();
         }
         if let Some(a) = &self.zone_report {
+            a.abort();
+        }
+        if let Some(a) = &self.removal_check {
             a.abort();
         }
         let _ = self.input.send(Input::Kill);
@@ -2078,6 +2101,7 @@ async fn probe_until_decided(cfg: &Config, listener: &TcpListener) -> Start {
                             state: ipb::peer_probe_reply::State::Empty as i32,
                             id: 0,
                             voters,
+                            removed: false,
                         })
                         .await;
                         drop(permit);
@@ -2192,6 +2216,45 @@ async fn announce(ctx: Arc<Ctx>) {
         // arguments it had before the cluster grew learns the address again.
         let pause = if ctx.settled() { 10 } else { 1 };
         tokio::time::sleep(Duration::from_secs(pause)).await;
+    }
+}
+
+/// How often a node asks its peers whether it was removed.
+const REMOVAL_CHECK_EVERY: Duration = Duration::from_secs(10);
+
+/// Ask every peer, now and then, whether this node was removed from the
+/// cluster (R-REPL-4b). Only the meta range's leader says so. Told it was,
+/// the node marks its data, as it does when it applies its removal
+/// itself, and stops being ready.
+async fn check_removed(ctx: Arc<Ctx>) {
+    let ask = ipb::PeerProbe {
+        slot: ctx.cfg.id,
+        id: ctx.id,
+        joining: false,
+        ranges: ctx.cfg.ranges,
+        addr: String::new(),
+    };
+    let addrs: Vec<String> = ctx
+        .cfg
+        .peers
+        .iter()
+        .filter(|(slot, _)| **slot != ctx.cfg.id)
+        .map(|(_, a)| a.clone())
+        .collect();
+    loop {
+        let told = probe_all(&addrs, &ask)
+            .await
+            .into_iter()
+            .flatten()
+            .any(|r| r.removed);
+        if told && !ctx.removed.swap(true, Ordering::AcqRel) {
+            tracing::warn!("the meta range's leader says this node was removed from the cluster");
+            if let Err(e) = write_file(&ctx.cfg.data, REMOVED_FILE, "removed from the cluster\n") {
+                tracing::error!(error = %e, "cannot mark the data as removed");
+            }
+            return;
+        }
+        tokio::time::sleep(REMOVAL_CHECK_EVERY).await;
     }
 }
 
@@ -3750,6 +3813,7 @@ mod tests {
                 state: s as i32,
                 id: 0,
                 voters: voters.to_vec(),
+                removed: false,
             })
         };
         let d = |replies: &[Option<ipb::PeerProbeReply>]| decide_start(replies, &mine);

@@ -2657,6 +2657,31 @@ async fn nodes_are_removed_evacuated_and_admitted() {
     .await;
     write_range(&c, 200, 300).await;
 
+    // Down when it was removed, it starts on its old data, learns of the
+    // removal from the meta range's leader, and marks its data (T-070).
+    let ghost = start_again(|| cfg(4)).await;
+    let admin4 = ghost.admin_addr.unwrap();
+    let mut told = false;
+    for _ in 0..1500 {
+        let (_, body) = admin_get(admin4, "/readyz").await;
+        if body.contains("removed") {
+            told = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(told, "node 4 never learned it was removed");
+    let n = c.nodes().await.unwrap();
+    assert!(
+        n.iter().any(|n| n.slot == 4 && !n.member),
+        "re-added: {n:?}"
+    );
+    ghost.kill();
+    match start_again_result(|| cfg(4)).await {
+        Err(e) => assert!(e.to_string().contains("removed"), "{e}"),
+        Ok(_) => panic!("node 4 started on data marked removed"),
+    }
+
     // Node 3 removed while it runs: it learns so, and is not ready.
     c.remove_nodes(&[3]).await.unwrap();
     wait("node 3 left", |n| {

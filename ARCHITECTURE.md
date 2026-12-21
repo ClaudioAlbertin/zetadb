@@ -952,9 +952,10 @@ commit timestamps.
   members are live, so `nodes` listings, answered at the meta range's
   leader, carry it and others leave it empty. A node that sees itself
   removed writes `REMOVED` into its data directory, fails readiness, and
-  refuses to start while the file is there. A node down when it was
-  removed never learns it (T-070): it starts, nobody adds it back, and
-  it stays unready.
+  refuses to start while the file is there. Every node also probes its
+  peers on start and every 10 s (`check_removed`); only the meta range's
+  leader sets `removed` in its reply, so a node removed while it was down,
+  to which nothing replicates any more, learns it this way.
 - **Commit timestamps (R-TXN-10, E-0123, E-0130).** Each node has one
   HLC, from the wall clock in the server and from simulated time in the
   simulator. A leader stamps each entry it proposes (`Command.ts`); every
