@@ -157,6 +157,7 @@ code{font:13px var(--mono);background:rgba(243,241,236,.07);padding:1px 6px;bord
 .br.z{color:var(--paper)}
 .br.z .t i{background:repeating-linear-gradient(to bottom,var(--acc) 0 2px,transparent 2px 3px)}
 .pr .x{font:600 22px/1 var(--sans);letter-spacing:-.02em;color:var(--acc);text-align:right}
+.pr .x.lo{color:var(--mute)}
 .pr .x small{display:block;font:400 11.5px var(--mono);color:var(--dim);margin-top:4px;letter-spacing:0}
 .row3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:16px}
 @media(max-width:860px){.row3{grid-template-columns:1fr}}
@@ -271,8 +272,8 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   <p class="lede">Zeta is a distributed key-value database for the data you can't afford to lose. You tell it how your application looks things up. It keeps those lookups fast, every read up to date, and every confirmed write safe, even when a whole availability zone goes down.</p>
   <div class="cta"><a class="btn p" href="#model">See how it works</a><a class="btn" href="#performance">See the numbers</a><a class="btn" href="https://github.com/ClaudioAlbertin/zetadb">GitHub</a></div>
   <div class="mini">
-    <div><b>2.7×</b><span>the reads per second of Postgres on the same two CPUs</span></div>
-    <div><b>5 ms</b><span>p99 latency on a mixed workload, where Postgres takes 35 ms</span></div>
+    <div><b>9×</b><span>the orders per second of Postgres, on the same two CPUs</span></div>
+    <div><b>8 ms</b><span>p99 to place an order, where Postgres takes 388 ms</span></div>
     <div><b>0</b><span>confirmed writes lost when a node or a whole zone fails</span></div>
     <div><b>1</b><span>binary to run, with no coordinator or sidecar beside it</span></div>
   </div>
@@ -381,7 +382,7 @@ match db.txn(&amp;Txn { conditions: vec![], ops }).await? {
       <div data-c="0"><h3>Write once, find it two ways</h3><p>The record and its email index entry are written in one atomic step, even when they live on different machines. A read through the index never misses a record or finds a stale one.</p><p>The index is unique, so a second account with the same address fails with <code>UniqueViolation</code>.</p></div>
       <div data-c="1" hidden><h3>Safe updates without locks</h3><p>Every record carries a version. Write on condition that it hasn't moved, and two clients editing the same record can never silently overwrite each other.</p><p>Nothing is locked while your code thinks, so a slow client can't hold anyone else up.</p></div>
       <div data-c="2" hidden><h3>Counters that don't fight</h3><p>Balances, stock levels and quotas change in place on the server, with optional bounds. There is no read first, so many clients updating the same record never conflict or retry.</p><p>A missing record counts as zero, so the first add creates it.</p></div>
-      <div data-c="3" hidden><h3>A whole order in two round trips</h3><p>One read for the prices, then one transaction across stock, credit and orders. The stock and credit checks are bounds on atomic adds, so nothing is locked, and orders for the same best-seller never queue behind each other.</p><p>On Postgres, written the usual way, the same order locks the customer and every item's stock row and holds the locks across seven or more round trips. Because the order must not exist yet, a resend can never place it twice.</p></div>
+      <div data-c="3" hidden><h3>A whole order in two round trips</h3><p>One read for the prices, then one transaction across stock, credit and orders. The stock and credit checks are bounds on atomic adds, so nothing is locked, and orders for the same best-seller never queue behind each other.</p><p>On Postgres, written the usual way, the same order locks the customer and every item's stock row across seven or more round trips. In our benchmark Zeta places nine times as many orders a second. And because the order must not exist yet, a resend can never place it twice.</p></div>
     </div>
   </div>
   <p class="note">Examples use the Rust client. Clients for other languages, Go first, are planned. The <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">client guide</a> walks through the whole API, from a first program to change feeds.</p>
@@ -417,19 +418,19 @@ match db.txn(&amp;Txn { conditions: vec![], ops }).await? {
 
 <section id="performance"><div class="wrap">
   <div class="eyebrow">Performance</div>
-  <h2>Ahead of Postgres on every workload we run.</h2>
+  <h2>Up to nine times Postgres, on the same hardware.</h2>
   <p class="sub">One Zeta node against one Postgres 17, each in a container with 2 CPUs and 2 GiB, both writing every change to disk before confirming it.</p>
   <div class="perf" id="pc">
     <div class="top"><div class="tabs" role="group" aria-label="Measure"><button type="button" data-p="ops" aria-pressed="true">throughput</button><button type="button" data-p="p99" aria-pressed="false">p99 latency</button></div>
       <div class="lg"><span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i>Postgres 17</span></div></div>
     <div id="pcr"></div>
   </div>
-  <p class="note">200,000 records of 1 KiB, 64 clients with one request in flight each, medians of three interleaved rounds, December 2026. The transfer ran on Postgres as a single SQL statement, a shortcut that favours it. Next to measure: placing orders with a few best-selling items, on every system, the way its applications are usually written. Method and every result: <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.</p>
+  <p class="note">200,000 records of 1 KiB, 64 clients with one request in flight each, one run, December 2026. Each system runs a transfer or an order the way its applications usually do: on Postgres, a transaction that locks the rows it changes. The index scan is the one workload where Postgres is ahead on throughput, with four times Zeta's p99. Method and every result: <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.</p>
 
   <div class="row3" style="margin-top:28px">
-    <div class="pf"><div class="x">6×</div><h3>Busy records</h3><p>Money transfers per second when a few accounts get most of the traffic: 26.5 k against 4.4 k, with a p99 of 8 ms against 291 ms. Atomic adds don't queue behind row locks.</p></div>
+    <div class="pf"><div class="x">6×</div><h3>Busy accounts</h3><p>Money transfers per second when a few accounts get most of the traffic: 26.5 k against 4.4 k, with a p99 of 8 ms against 291 ms. Atomic adds don't queue behind row locks.</p></div>
     <div class="pf"><div class="x">3.3×</div><h3>Many requests at once</h3><p>Inserts per second when each client keeps 16 requests in flight, as a busy service does: 78.6 k against 24.0 k on one node.</p></div>
-    <div class="pf"><div class="x">3.5×</div><h3>Three copies</h3><p>Inserts on three-node clusters that confirm a write once a majority has it: 45.1 k against Postgres with two synchronous standbys, 12.8 k.</p></div>
+    <div class="pf"><div class="x">16×</div><h3>Three copies</h3><p>Orders per second on three-node clusters that confirm a write once a majority has it: 11.4 k against 0.7 k for Postgres with two synchronous standbys.</p></div>
   </div>
 
   <div class="grid g2" style="margin-top:16px">
@@ -450,11 +451,11 @@ match db.txn(&amp;Txn { conditions: vec![], ops }).await? {
   </div>
 
   <details><summary>Every system we compare against</summary><div class="in">
-    <p class="note" style="margin-top:0">The newest run that includes every system, from an older Zeta build (2026-12-18, one run each). Operations per second with p99 latency under each; the best in each column is highlighted. Same setup as above, every system confirming writes only once they are on disk.</p>
+    <p class="note" style="margin-top:0">The same run as the chart above. Operations per second with p99 latency under each; the best in each column is highlighted. Every system confirms a write only once it is on disk.</p>
     <div class="scroll" style="margin-top:18px"><table class="tbl">
-      <thead><tr><th></th><th>Read one</th><th>Insert</th><th>Update</th><th>Scan 100</th><th>Mixed</th><th>Transfer</th></tr></thead>
-      <tbody><tr class="zr"><th scope="row">Zeta, 1 node</th><td>176.8 k<small>p99 1.1 ms</small></td><td>20.4 k<small>p99 8.9 ms</small></td><td class="best">15.0 k<small>p99 13 ms</small></td><td>5.5 k<small>p99 23 ms</small></td><td class="best">37.1 k<small>p99 7.7 ms</small></td><td class="best">28.1 k<small>p99 6.1 ms</small></td></tr><tr class="zr"><th scope="row">Zeta, 3 nodes</th><td>174.8 k<small>p99 1.1 ms</small></td><td>9.7 k<small>p99 20 ms</small></td><td>8.6 k<small>p99 24 ms</small></td><td>5.6 k<small>p99 24 ms</small></td><td>26.4 k<small>p99 13 ms</small></td><td>11.0 k<small>p99 14 ms</small></td></tr><tr><th scope="row">Postgres 17, 1 node</th><td>65.8 k<small>p99 3.4 ms</small></td><td class="best">23.5 k<small>p99 11 ms</small></td><td>11.9 k<small>p99 35 ms</small></td><td class="best">7.7 k<small>p99 80 ms</small></td><td>31.3 k<small>p99 36 ms</small></td><td>19.6 k<small>p99 20 ms</small></td></tr><tr><th scope="row">Postgres 17, 3 nodes</th><td>65.2 k<small>p99 3.9 ms</small></td><td>12.6 k<small>p99 12 ms</small></td><td>3.3 k<small>p99 129 ms</small></td><td>8.0 k<small>p99 80 ms</small></td><td>16.4 k<small>p99 50 ms</small></td><td>12.6 k<small>p99 11 ms</small></td></tr><tr><th scope="row">Redis 7, 1 node</th><td class="best">192.0 k<small>p99 0.5 ms</small></td><td>14.2 k<small>p99 10 ms</small></td><td>12.7 k<small>p99 11 ms</small></td><td>2.2 k<small>p99 52 ms</small></td><td>8.4 k<small>p99 18 ms</small></td><td>–<small></small></td></tr><tr><th scope="row">TiKV 8.5</th><td>37.3 k<small>p99 19 ms</small></td><td>3.8 k<small>p99 35 ms</small></td><td>4.1 k<small>p99 31 ms</small></td><td>2.3 k<small>p99 78 ms</small></td><td>10.0 k<small>p99 39 ms</small></td><td>–<small></small></td></tr><tr><th scope="row">FoundationDB 7.4</th><td>38.9 k<small>p99 3.3 ms</small></td><td>9.0 k<small>p99 29 ms</small></td><td>4.3 k<small>p99 178 ms</small></td><td>0.6 k<small>p99 154 ms</small></td><td>6.6 k<small>p99 61 ms</small></td><td>–<small></small></td></tr><tr><th scope="row">SQLite</th><td>89.3 k<small>p99 5.1 ms</small></td><td>1.1 k<small>p99 1,774 ms</small></td><td>1.3 k<small>p99 1,663 ms</small></td><td>5.5 k<small>p99 119 ms</small></td><td>1.0 k<small>p99 651 ms</small></td><td>–<small></small></td></tr></tbody></table></div>
-    <p class="note">Redis is shown with its append-only file synced on every write, the setting that makes it durable. All runs are on one development machine; the scripts to reproduce them, and every result, are in the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">repository</a>.</p>
+      <thead><tr><th></th><th>Read one</th><th>Insert</th><th>Update</th><th>Scan 100</th><th>Mixed</th><th>Transfer</th><th>Order</th></tr></thead>
+      <tbody><tr class="zr"><th scope="row">Zeta, 1 node</th><td>189.6 k<small>p99 1.0 ms</small></td><td class="best">33.6 k<small>p99 5.6 ms</small></td><td class="best">27.1 k<small>p99 12 ms</small></td><td>5.9 k<small>p99 22 ms</small></td><td class="best">46.8 k<small>p99 5.6 ms</small></td><td class="best">28.4 k<small>p99 5.2 ms</small></td><td class="best">18.3 k<small>p99 8.5 ms</small></td></tr><tr class="zr"><th scope="row">Zeta, 3 nodes</th><td class="best">189.7 k<small>p99 1.1 ms</small></td><td>19.0 k<small>p99 9.9 ms</small></td><td>13.0 k<small>p99 16 ms</small></td><td>6.1 k<small>p99 21 ms</small></td><td>36.8 k<small>p99 13 ms</small></td><td>17.3 k<small>p99 13 ms</small></td><td>11.4 k<small>p99 18 ms</small></td></tr><tr><th scope="row">Postgres 17, 1 node</th><td>71.6 k<small>p99 1.8 ms</small></td><td>24.1 k<small>p99 23 ms</small></td><td>10.1 k<small>p99 39 ms</small></td><td>7.9 k<small>p99 83 ms</small></td><td>34.7 k<small>p99 34 ms</small></td><td>15.2 k<small>p99 36 ms</small></td><td>2.0 k<small>p99 388 ms</small></td></tr><tr><th scope="row">Postgres 17, 3 nodes</th><td>70.9 k<small>p99 1.9 ms</small></td><td>12.3 k<small>p99 20 ms</small></td><td>3.3 k<small>p99 101 ms</small></td><td class="best">8.3 k<small>p99 82 ms</small></td><td>16.1 k<small>p99 47 ms</small></td><td>10.6 k<small>p99 22 ms</small></td><td>0.7 k<small>p99 1,196 ms</small></td></tr><tr><th scope="row">MariaDB 11.8, InnoDB</th><td>73.9 k<small>p99 1.7 ms</small></td><td>21.1 k<small>p99 19 ms</small></td><td>13.8 k<small>p99 16 ms</small></td><td>6.7 k<small>p99 84 ms</small></td><td>35.3 k<small>p99 38 ms</small></td><td>18.2 k<small>p99 24 ms</small></td><td>5.2 k<small>p99 47 ms</small></td></tr><tr><th scope="row">MariaDB 11.8, MyRocks</th><td>58.1 k<small>p99 56 ms</small></td><td>11.5 k<small>p99 19 ms</small></td><td>12.8 k<small>p99 14 ms</small></td><td>2.1 k<small>p99 108 ms</small></td><td>23.9 k<small>p99 61 ms</small></td><td>14.7 k<small>p99 22 ms</small></td><td>1.9 k<small>p99 387 ms</small></td></tr><tr><th scope="row">Redis 7, 1 node</th><td>185.9 k<small>p99 0.5 ms</small></td><td>8.2 k<small>p99 17 ms</small></td><td>10.2 k<small>p99 15 ms</small></td><td>2.2 k<small>p99 52 ms</small></td><td>6.5 k<small>p99 24 ms</small></td><td>–<small></small></td><td>5.9 k<small>p99 18 ms</small></td></tr><tr><th scope="row">SQLite</th><td>110.9 k<small>p99 4.1 ms</small></td><td>1.1 k<small>p99 1,664 ms</small></td><td>1.2 k<small>p99 1,737 ms</small></td><td>6.3 k<small>p99 123 ms</small></td><td>0.9 k<small>p99 30 ms</small></td><td>–<small></small></td><td>1.0 k<small>p99 1,660 ms</small></td></tr><tr><th scope="row">TiKV 8.5</th><td>42.8 k<small>p99 9.8 ms</small></td><td>3.8 k<small>p99 30 ms</small></td><td>4.3 k<small>p99 30 ms</small></td><td>2.5 k<small>p99 72 ms</small></td><td>11.1 k<small>p99 42 ms</small></td><td>–<small></small></td><td>0.3 k<small>p99 2,630 ms</small></td></tr></tbody></table></div>
+    <p class="note">Redis has its append-only file synced on every write, the setting that makes it durable, and places an order with a Lua script. FoundationDB's results are from an earlier run, in the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">repository</a> with the scripts to reproduce every number here.</p>
   </div></details>
 </div></section>
 
@@ -584,15 +585,15 @@ match db.txn(&amp;Txn { conditions: vec![], ops }).await? {
   cfDraw();$('#cfo').textContent='Try an update.';
 
   /* performance chart */
-  var W=[['Read one record','by primary key',196.1,73.5,1.0,1.9],['Insert','with two indexes',33.3,26.0,6.5,27.7],['Update','one value',29.8,11.7,6.5,38.2],['Scan 100','through an index',8.6,8.1,15.3,81.7],['Mixed','70% reads',52.3,33.2,5.4,35.4],['Transfer money','all or nothing',23.7,21.0,11.3,31.9]];
+  var W=[['Place an order','a few best-sellers',18.3,2.0,8.5,387.6],['Transfer money','all or nothing',28.4,15.2,5.2,36.3],['Read one record','by primary key',189.6,71.6,1.0,1.8],['Insert','with two indexes',33.6,24.1,5.6,23.5],['Update','one value',27.1,10.1,12.4,38.7],['Mixed','70% reads',46.8,34.7,5.6,34.2],['Scan 100','through an index',5.9,7.9,21.7,82.7]];
   var pb=$$('#pc [data-p]');
-  function fmt(v,lat){return lat?(v<10?v.toFixed(1):Math.round(v))+' ms':v.toFixed(1)+' k'}
+  function fmt(v,lat){return lat?(v<10?v.toFixed(1):Math.round(v).toLocaleString('en'))+' ms':v.toFixed(1)+' k'}
   function pc(m){press(pb,'p',m);var lat=m==='p99',h='';
     W.forEach(function(w){var z=lat?w[4]:w[2],p=lat?w[5]:w[3],mx=Math.max(z,p),r=lat?p/z:z/p;
       h+='<div class="pr"><div class="w">'+w[0]+'<small>'+w[1]+'</small></div><div class="bars">'
         +'<div class="br z"><div class="t"><i style="width:'+(z/mx*100)+'%"></i></div><span>'+fmt(z,lat)+'</span></div>'
         +'<div class="br"><div class="t"><i style="width:'+(p/mx*100)+'%"></i></div><span>'+fmt(p,lat)+'</span></div></div>'
-        +'<div class="x">'+r.toFixed(1)+'×<small>'+(lat?'shorter':'faster')+'</small></div></div>'});
+        +'<div class="x'+(r<1?' lo':'')+'">'+(r<1?r.toFixed(2):r.toFixed(1))+'×<small>'+(lat?'shorter':(r<1?'Postgres ahead':'faster'))+'</small></div></div>'});
     $('#pcr').innerHTML=h}
   pb.forEach(function(b){b.onclick=function(){pc(b.dataset.p)}});pc('ops');
 
