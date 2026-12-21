@@ -5915,3 +5915,14 @@ partition.
 The plan is to measure before building: tmpfs directories stand in for
 `replicated` and `memory`, one voter with two learners for `async`. The
 design questions stay open until the owner answers them.
+
+## E-0184 · 2026-12-21 · Decision · The memory-only mode is deferred
+
+Affects: E-0183, Q-26.
+
+The owner set the memory-only mode of E-0183 aside: it may come later,
+and then as an entirely ephemeral cluster that writes nothing to disk,
+not even the Raft log, rather than a keyspace mode that writes and never
+fsyncs. Its restarted nodes would rejoin as new members, since they
+cannot remember their votes. Work goes to `replicated`
+and `async`.

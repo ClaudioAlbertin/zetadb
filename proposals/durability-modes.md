@@ -1,4 +1,4 @@
-# Durability modes: majority in memory, asynchronous, memory only
+# Durability modes: majority in memory, asynchronous (memory only deferred)
 
 Date: 2026-12-21. Answers Q-26 (relaxed durability, R-STOR-3) and part
 of Q-24 (replicas in other regions). Research:
@@ -21,12 +21,13 @@ adds three opt-in modes, each a distinct trade:
 | `durable` (default) | fsynced on a majority | never (RPO 0) | |
 | `replicated` | in the page cache of a majority; fsynced within a bound | a majority of machines lose power or their kernel within the bound | the fsync leaves the commit path |
 | `async` | applied by the leader, which holds its lease | the leader fails before a majority has the write | the round trip to a majority leaves the commit path |
-| `memory` | in the page cache of a majority; never fsynced, never kept across restarts | a majority restarts; a cluster restart empties it | no disk writes at all: a replicated cache |
+| `memory` (deferred; a kind of cluster) | in the memory of a majority; nothing ever written to disk | a majority restarts; a cluster restart empties it | no disk writes at all: a replicated cache |
 
-The recommendation, in order of work: build `replicated` first (small,
-and it changes no semantics but the loss window), measure all four with
-cheap stand-ins before building the other two, then `memory`, then
-`async`, which changes the most.
+The recommendation, in order of work: measure with cheap stand-ins,
+build `replicated` first (small, and it changes no semantics but the
+loss window), then `async`, which changes the most. The owner has
+deferred `memory`: it may come later, and then without writing even the
+Raft log to disk.
 
 ## Where the time goes today **[analysis]**
 
@@ -160,13 +161,15 @@ fails), much as an asynchronous Postgres standby needs promoting. It is
 the right shape for measuring the gain, and possibly a mode in its own
 right for standby regions (Q-24).
 
-## Mode 3: `memory` (a replicated cache)
+## Mode 3: `memory` (a replicated cache), deferred
 
-Like `replicated`, but the log and the engine are never fsynced, and a
-restarted node does not trust what it finds on disk: it rejoins empty
-and copies its ranges from the others. Only Raft's hard state and
-membership reach the disk, for the reason above. A majority restarting
-loses the data; a cluster restart empties it.
+Deferred by the owner; recorded here for when it returns. It is a kind
+of cluster, not a keyspace mode: an entirely ephemeral cluster that
+writes nothing to disk, not even the Raft log or its vote. Entries and
+data live in memory only. A restarted node comes back as a new member
+with a new identity, so it can never vote twice in a term, and copies
+its ranges from the others. A majority restarting loses the data; a
+cluster restart empties it.
 
 A cache also needs to stay within memory: eviction, or record expiry
 (TTL, on the roadmap) as the only bound. Without one, `memory` is a
@@ -195,7 +198,7 @@ Two stand-ins give the numbers without the modes:
 
 | Mode | Stand-in |
 |---|---|
-| `replicated`, `memory` | Zeta's data and log directories on tmpfs: writes reach memory and fsyncs return at once. An upper bound, since `replicated` still fsyncs in the background |
+| `replicated` | Zeta's data and log directories on tmpfs: writes reach memory and fsyncs return at once. An upper bound, since `replicated` still fsyncs in the background |
 | `async` | one voter and two learners: the leader commits alone, learners replicate behind it |
 
 Run W1-W8 on three nodes, default against each, then build the modes
@@ -210,7 +213,7 @@ that earn it and measure them for real.
    stated time bound such as 10 ms.
 4. `async`: versions carrying the term (a format change) or replaced by
    commit timestamps; and settling the clock-drift bound.
-5. `memory`: eviction, or TTL as its only bound.
+5. `memory`, when it returns: eviction, or TTL as its only bound.
 6. Whether one voter with learners should also be a supported way to run
    a standby region (Q-24).
 
