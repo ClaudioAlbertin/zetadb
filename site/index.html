@@ -325,7 +325,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   </div>
 
   <div class="code" id="cx">
-    <div class="tabs" role="group" aria-label="Example"><button type="button" data-c="0" aria-pressed="true">write and read</button><button type="button" data-c="1" aria-pressed="false">compare-and-set</button><button type="button" data-c="2" aria-pressed="false">atomic add</button><button type="button" data-c="3" aria-pressed="false">transaction</button></div>
+    <div class="tabs" role="group" aria-label="Example"><button type="button" data-c="0" aria-pressed="true">write and read</button><button type="button" data-c="1" aria-pressed="false">compare-and-set</button><button type="button" data-c="2" aria-pressed="false">atomic add</button><button type="button" data-c="3" aria-pressed="false">place an order</button></div>
 <pre data-c="0"><code>db.create_keyspace(<span class="s">"users"</span>, &amp;[IndexDef::new(<span class="s">"by_email"</span>, <span class="y">true</span>)]).await?;
 
 db.write(&amp;WriteOp::Put {
@@ -358,27 +358,30 @@ db.add(<span class="s">"stock"</span>, tuple![<span class="s">"widget"</span>], 
 let (_, left) = db.add(<span class="s">"stock"</span>, tuple![<span class="s">"widget"</span>], <span class="y">-3</span>, Some(<span class="y">0</span>), None).await?;
 
 <span class="c">// Err(OutOfRange) if there weren't three left.</span></code></pre>
-<pre data-c="3" hidden><code>let transfer = Txn {
-    conditions: vec![],
-    ops: vec![
-        WriteOp::Add { keyspace: <span class="s">"balances"</span>.into(), pk: tuple![from],
-                       delta: -amount, min: Some(<span class="y">0</span>), max: None, cond: None },
-        WriteOp::Add { keyspace: <span class="s">"balances"</span>.into(), pk: tuple![to],
-                       delta: amount, min: None, max: None, cond: None },
-        WriteOp::Put { keyspace: <span class="s">"transfers"</span>.into(), pk: tuple![from, transfer_id],
-                       value: details, keys: None, cond: Some(Condition::NotExists) },
-    ],
-};
+<pre data-c="3" hidden><code><span class="c">// 1. Read the prices of what's in the cart.</span>
+let prices = db.get_many(<span class="s">"prices"</span>, &amp;item_keys).await?;
 
-match db.txn(&amp;transfer).await? {
-    TxnOutcome::Committed(_) =&gt; { <span class="c">/* all three applied */</span> }
-    TxnOutcome::Aborted(why) =&gt; { <span class="c">/* none applied, and why says which failed */</span> }
+<span class="c">// 2. Take the stock, charge the customer, record the order. All or nothing.</span>
+let mut ops = vec![];
+for (&amp;(item, qty), price) in cart.iter().zip(&amp;prices) {
+    total += qty * price_of(price);
+    ops.push(WriteOp::Add { keyspace: <span class="s">"stock"</span>.into(), pk: tuple![item],
+                            delta: -qty, min: Some(<span class="y">0</span>), max: None, cond: None });
+}
+ops.push(WriteOp::Add { keyspace: <span class="s">"credit"</span>.into(), pk: tuple![customer],
+                        delta: -total, min: Some(<span class="y">0</span>), max: None, cond: None });
+ops.push(WriteOp::Put { keyspace: <span class="s">"orders"</span>.into(), pk: tuple![customer, order_id],
+                        value: order, keys: None, cond: Some(Condition::NotExists) });
+
+match db.txn(&amp;Txn { conditions: vec![], ops }).await? {
+    TxnOutcome::Committed(_) =&gt; { <span class="c">/* placed */</span> }
+    TxnOutcome::Aborted(_)   =&gt; { <span class="c">/* out of stock or credit: nothing changed */</span> }
 }</code></pre>
     <div class="why">
       <div data-c="0"><h3>Write once, find it two ways</h3><p>The record and its email index entry are written in one atomic step, even when they live on different machines. A read through the index never misses a record or finds a stale one.</p><p>The index is unique, so a second account with the same address fails with <code>UniqueViolation</code>.</p></div>
       <div data-c="1" hidden><h3>Safe updates without locks</h3><p>Every record carries a version. Write on condition that it hasn't moved, and two clients editing the same record can never silently overwrite each other.</p><p>Nothing is locked while your code thinks, so a slow client can't hold anyone else up.</p></div>
       <div data-c="2" hidden><h3>Counters that don't fight</h3><p>Balances, stock levels and quotas change in place on the server, with optional bounds. There is no read first, so many clients updating the same record never conflict or retry.</p><p>A missing record counts as zero, so the first add creates it.</p></div>
-      <div data-c="3" hidden><h3>All or nothing, in one round trip</h3><p>A transaction is a list of checks and writes across any keys and keyspaces. If every check holds, every write applies; otherwise none does.</p><p>This transfer needs no read: the debit's lower bound refuses an overdraft, and the whole transfer aborts with it.</p></div>
+      <div data-c="3" hidden><h3>A whole order in two round trips</h3><p>One read for the prices, then one transaction across stock, credit and orders. The stock and credit checks are bounds on atomic adds, so nothing is locked, and orders for the same best-seller never queue behind each other.</p><p>On Postgres, written the usual way, the same order locks the customer and every item's stock row and holds the locks across seven or more round trips. Because the order must not exist yet, a resend can never place it twice.</p></div>
     </div>
   </div>
   <p class="note">Examples use the Rust client. Clients for other languages, Go first, are planned. The <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">client guide</a> walks through the whole API, from a first program to change feeds.</p>
@@ -421,7 +424,7 @@ match db.txn(&amp;transfer).await? {
       <div class="lg"><span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i>Postgres 17</span></div></div>
     <div id="pcr"></div>
   </div>
-  <p class="note">200,000 records of 1 KiB, 64 clients with one request in flight each, medians of three interleaved rounds, December 2026. The transfer ran on Postgres as a single SQL statement, a shortcut that favours it. Method and every result: <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.</p>
+  <p class="note">200,000 records of 1 KiB, 64 clients with one request in flight each, medians of three interleaved rounds, December 2026. The transfer ran on Postgres as a single SQL statement, a shortcut that favours it. Next to measure: placing orders with a few best-selling items, on every system, the way its applications are usually written. Method and every result: <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.</p>
 
   <div class="row3" style="margin-top:28px">
     <div class="pf"><div class="x">6×</div><h3>Busy records</h3><p>Money transfers per second when a few accounts get most of the traffic: 26.5 k against 4.4 k, with a p99 of 8 ms against 291 ms. Atomic adds don't queue behind row locks.</p></div>
