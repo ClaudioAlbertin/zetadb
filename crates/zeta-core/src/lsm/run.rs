@@ -715,7 +715,12 @@ impl Block {
     }
 }
 
-const CACHE_SHARDS: usize = 16;
+/// The cache is split into up to this many shards, each with its own
+/// lock, and at least [`SHARD_MIN`] bytes each. With 16, threads serving
+/// index scans (about 300 lookups each) spent most of their time waiting
+/// for one another's shard locks (E-0157).
+const CACHE_SHARDS: usize = 128;
+const SHARD_MIN: usize = 4 << 20;
 
 /// Verified blocks, shared by all runs of an engine, bounded in bytes.
 /// Eviction is first-in, first-out: simple, and enough while the hot set
@@ -763,8 +768,10 @@ struct CacheShard {
 impl BlockCache {
     pub fn new(bytes: usize) -> Arc<BlockCache> {
         Arc::new(BlockCache {
-            shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
-            shard_bytes: bytes / CACHE_SHARDS,
+            shards: (0..(bytes / SHARD_MIN).clamp(1, CACHE_SHARDS))
+                .map(|_| Mutex::default())
+                .collect(),
+            shard_bytes: bytes / (bytes / SHARD_MIN).clamp(1, CACHE_SHARDS),
             full: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -775,7 +782,8 @@ impl BlockCache {
     }
 
     fn shard(&self, run: u64, off: u64) -> std::sync::MutexGuard<'_, CacheShard> {
-        let i = (run.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (off >> 12)) as usize % CACHE_SHARDS;
+        let h = (run ^ (off >> 12)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let i = (h >> 32) as usize % self.shards.len();
         // A panic while holding the lock is fatal to the node (R-IMPL-3).
         self.shards[i].lock().expect("cache lock poisoned")
     }

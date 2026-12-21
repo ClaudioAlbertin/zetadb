@@ -5039,3 +5039,24 @@ of E-0153 stays (point reads of 1 KiB values 319 k/s on one thread).
 the in-process harness keeps far more data than cache, the server
 benchmark far less.
 
+## E-0157 · 2026-12-21 · Discovery · Block cache shards were the index scan's bottleneck
+
+**Context.** Zeta and Postgres were level on W4, the index range scan of
+100 records (8.2 k against 8.0 k requests per second), the one workload
+without a clear lead. A profile of a native server under W4 (`sample`)
+found 7,381 of 7,390 samples of threads blocked on a lock in the block
+cache's 16 shard mutexes: each request makes about 300 cache lookups
+(the run blocks and the value for each record), some 7 M a second.
+
+**Change.** Up to 128 shards, at least 4 MiB each, so a small cache
+(tests) keeps shards big enough for a 32 KiB blob region; the shard is
+picked from a multiplied hash. Reader-writer locks per shard did as well
+for throughput (a hit changes nothing in a first-in, first-out cache)
+but were not kept: more shards is the simpler change.
+
+**Result.** W4 on a native single-node server (10 cores, RAM disk, 64
+clients), 3 interleaved runs each: 26.1-26.5 k → 28.6-29.0 k requests
+per second (+9%), p50 2.4 → 2.1 ms, but p99 5.3 → 7.0-7.5 ms: with the
+locks gone, requests queue elsewhere. Not yet measured in the 2-CPU
+containers of the comparison with Postgres.
+

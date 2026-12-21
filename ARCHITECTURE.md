@@ -868,6 +868,8 @@ fsynced before it is installed.
   or closing removed files (E-0155). A writer over the
   frozen-memtable limit waits for the oldest flush in progress, and
   flushes itself only when none is (E-0058).
+- The block cache is first in, first out, split by hash into up to 128
+  shards of at least 4 MiB, each behind its own mutex (E-0157).
 - Cursors read ahead on a cache miss: one block, then twice as many at
   each further miss, up to 64 blocks (256 KiB) in one read. Merges read
   the same way but leave the block cache alone.
