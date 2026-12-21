@@ -7,13 +7,16 @@
 > already constrains today's code. Update it in the same change as the code it
 > describes.
 
-**Current state (2026-12-20): stages 3, 4 and 5 in progress.** A cluster of 1
+**Current state (2026-12-21): stages 3, 4 and 5 in progress.** A cluster of 1
 or 3 nodes runs a fixed set of ranges, each its own Raft group over a
 shared log and engine, with transactions within and across ranges, HLC
 commit timestamps, MVCC reads as of a timestamp, read modes served by
 any replica fresh enough (strong, session, bounded, as of), and change
 feed subscriptions over several keyspaces, served by any replica, whose
-deletions are kept for a day. Range 0 is the meta range: it holds every
+deletions are kept for `--cdc-retention` (a day by default, an hour
+while the disk is nearly full). Scans hold their snapshot while their
+pages keep coming; clients can read from their own zone and send bulk
+reads, writes, loads and range deletes (R-API-8). Range 0 is the meta range: it holds every
 keyspace's definition and places new keyspaces in the range with the
 fewest. Nodes learn their zone, and can be removed for good, admitted
 again, or removed by zone, with the `zeta` command (R-REPL-4b, R-HA-5).
@@ -133,8 +136,8 @@ flowchart BT
 | `zeta-core` | Tuple encoding, data model, engine (`Db`), the log-structured storage engine (`lsm/`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. **No async runtime, no direct I/O** except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`) and `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`. No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
-| `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the metrics it renders (`metrics.rs`: per-thread shards of atomic request counters, plus node gauges for replica queues, storage background time and write pacing). Structured logs as JSON lines on stderr, through `tracing` and a lossy background writer (R-OBS-2). The node's zone (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or its Kubernetes node's zone label read from the API server at startup. The binary allocates with jemalloc (E-0106). | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json |
-| `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1). | zeta-core, zeta-proto, tokio |
+| `zeta-server` | Network shell: client and peer connections on one port, the replica thread, the log-writer thread (`logwriter.rs`), the storage thread (LSM background work), deadlines, bounded queues, the real-directory `Vfs`. The admin endpoint (`admin.rs`: health, readiness, Prometheus metrics, a status page, on its own port; R-WIRE-3) and the metrics it renders (`metrics.rs`: per-thread shards of atomic request counters, plus node gauges for replica queues, storage background time and write pacing). Structured logs as JSON lines on stderr, through `tracing` and a lossy background writer (R-OBS-2). The node's zone (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or its Kubernetes node's zone label read from the API server at startup. The binary allocates with jemalloc (E-0106). A task checks the data volume's free space every 10 s (`statvfs`) for the change feed's disk budget (E-0153). | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix |
+| `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads from the client's zone (`prefer_zone`, E-0155); bulk `get_many`, `write_many`, `load`, `delete_range` (R-API-8). | zeta-core, zeta-proto, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone (R-REPL-4b, R-HA-5), through any node. In the server image. | zeta-client, tokio |
 | `zeta-bench` | Closed-loop load generator for W1–W7 (and W7z) against Zeta, Postgres, Redis, SQLite, TiKV and FoundationDB. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, redis, rusqlite, tikv-client, foundationdb (optional), hdrhistogram |
 
@@ -964,9 +967,11 @@ commit timestamps.
   never adds or promotes a removed slot's replica and removes its
   replicas one at a time while a live majority stays; a leader on a
   removed node transfers its leadership first. Only a leader knows which
-  members are live, so `nodes` listings, answered at the meta range's
-  leader, carry it and others leave it empty. A node that sees itself
-  removed writes `REMOVED` into its data directory, fails readiness, and
+  members are live, so a node that does not lead the meta range
+  forwards a `nodes` listing to its leader, and every node reports
+  itself live. A node that sees itself removed writes `REMOVED` into its
+  data directory, then fails readiness (in that order, so a node stopped
+  once it reports removal never starts on that data again), and
   refuses to start while the file is there. Every node also probes its
   peers on start and every 10 s (`check_removed`); only the meta range's
   leader sets `removed` in its reply, so a node removed while it was down,
@@ -1008,7 +1013,14 @@ bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a
 limit of 1 to 1000 entries and an optional round end `upto`; the
 response holds the changes, each with its cursor, the watermark if the
 round ended, the page's cursor and the replica's resolved timestamp.
-Error codes added with them: `SNAPSHOT_EXPIRED` (19), `NOT_RESOLVED`
+Bulk requests (R-API-8, E-0157): `get_many` (op 26: a keyspace and up
+to 1000 keys; the response holds fewer once values reach 4 MiB),
+`write_many` (op 27: up to 1000 requests of single writes, each with its
+own origin; the response holds one response per item) and
+`delete_range` (op 28: one step; the response says how many records it
+deleted and where the next step starts). Internally, each log entry
+carries its leader's change feed retention (`Command.cdc_retention_ms`,
+0 for a day). Error codes added with them: `SNAPSHOT_EXPIRED` (19), `NOT_RESOLVED`
 (20, between nodes only) and `CURSOR_EXPIRED` (21). Between nodes, `MSG_RAFT` and `MSG_PEER`
 frames use the same header, its request id naming the range.
 
@@ -1033,6 +1045,9 @@ each limit and what happens when it is reached.
 | Change feed pages read at once | 4 per node; a page visits at most 1000 entries (the client asks for 256) | `Overloaded`, retried by the client after 5 ms |
 | Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
+| Bulk requests | 1000 keys per `get_many`, 1000 writes per `write_many`, 1000 records per `delete_range` step; `get_many` values 4 MiB per response | `LimitExceeded`; a full `get_many` response is continued by the client at the same timestamp |
+| Held scan snapshots | 4096 per node; each 60 s past its last page, an hour at most | a scan not held has the 30 s history window |
+| Change feed disk budget | free space checked every 10 s | under 10% free, retention at most an hour |
 
 ## 6. Testing architecture
 
@@ -1047,11 +1062,11 @@ table lists each test and what it proves.
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
-| Range simulation | `zeta-replica/tests/ranges_sim.rs` | 3 nodes, each a `Store` of 3 ranges with the same keyspace name, installed in each range by a hand-made `InstallCatalog` (the ranges are not numbered 0..n, so the directory's placement does not apply), under loss, duplication, delay, partitions and crashes with lost and torn log writes; small logs, so lagging ranges install snapshots of their own span: every key's history linearizable, every range's replicas converge (E-0082); reads from random replicas in every mode (session, bounded, as of): session reads see the client's writes and never go back, and every replica agrees on each snapshot served; a change feed consumer of six keyspaces in three ranges, reading from random replicas and resuming from saved places, matches an as-of read at every common watermark, with the funds of cross-range transfers adding up (R-VER-7, E-0142) |
-| Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes), clients writing, reading and sending transactions, each client in its own session and retrying writes with unknown outcomes (R-API-6): agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence, and linearizability of the clients' own history, checked black-box (below); tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) |
+| Range simulation | `zeta-replica/tests/ranges_sim.rs` | 3 nodes, each a `Store` of 3 ranges with the same keyspace name, installed in each range by a hand-made `InstallCatalog` (the ranges are not numbered 0..n, so the directory's placement does not apply), under loss, duplication, delay, partitions and crashes with lost and torn log writes; small logs, so lagging ranges install snapshots of their own span: every key's history linearizable, every range's replicas converge (E-0082); reads from random replicas in every mode (session, bounded, as of): session reads see the client's writes and never go back, and every replica agrees on each snapshot served; a change feed consumer of six keyspaces in three ranges, reading from random replicas and resuming from saved places, matches an as-of read at every common watermark, with the funds of cross-range transfers adding up (R-VER-7, E-0142) Node clocks up to 250 ms apart; each node proposes a different change feed retention and replicas must hold the same markers; odd seeds keep idle ranges advanced every 200 ms (E-0153, E-0154, E-0156). |
+| Replication simulation | `zeta-replica/tests/sim.rs` | 3 replicas with loss, duplication, delay, partitions, crashes and slow disks (log writes completed at random moments, two thirds of seeds; queued writes lost or half-written in crashes), clients writing, reading and sending transactions, each client in its own session and retrying writes with unknown outcomes (R-API-6): agreement, results equal the model's, durability, no stale reads (each read checked against a window of log indexes), convergence, and linearizability of the clients' own history, checked black-box (below); tiny memtables and cache, so flushes, merges and evictions are constant; plus the isolated-leader lease regression (E-0036) Each node ticks and checks its read gate on its own clock, a part of a tick ahead and up to 1% fast or slow (E-0156). |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark Also: a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes. |
 | Benchmarks | `zeta-bench`, `scripts/bench-*.sh` | W1–W7 vs Postgres, Redis, SQLite, TiKV and FoundationDB in identical containers |
 
 The linearizability checker itself reads only client-side records, so it
