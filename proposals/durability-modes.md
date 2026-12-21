@@ -101,6 +101,13 @@ view of that follower (probe from the follower's hint) when a follower
 rejects below its match index, which only `replicated` and `memory`
 allow. If the leader is still up, nothing is lost. **[analysis]**
 
+Building it (E-0185) showed three more needs. A leader with no new
+entries sends only heartbeats, so the follower must say where its log
+matches. A heartbeat's commit index must not commit entries that power
+loss uncovered, which may belong to another term. And a rebooted node
+must not vote or campaign until the leader's appends have confirmed its
+log, or it can help elect a node that never had a committed write.
+
 **The bound and pacing.** The log writer may run at most a fixed amount
 ahead of the fsync (for example 64 MiB or 1024 jobs); beyond it the
 writer waits, which blocks the replica thread as a full writer queue
@@ -203,6 +210,11 @@ Two stand-ins give the numbers without the modes:
 
 Run W1-W8 on three nodes, default against each, then build the modes
 that earn it and measure them for real.
+
+As run: the tmpfs stand-in filled its 3 GiB in-memory disk partway
+through the workloads, and `replicated` turned out cheap to build, so
+it is measured for real (`zeta3repl`, E-0185) instead. One node
+(`zeta1`) remains the bound for `async`.
 
 ## Questions for the owner
 

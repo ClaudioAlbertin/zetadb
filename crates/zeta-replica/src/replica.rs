@@ -123,6 +123,28 @@ pub struct ReplicaConfig {
     pub record_applied: bool,
     /// The node's clock, shared by its ranges (R-TXN-7).
     pub hlc: Arc<zeta_core::hlc::Hlc>,
+    pub durability: Durability,
+}
+
+/// When a write counts as held by a replica (R-STOR-3, E-0185,
+/// proposals/durability-modes.md).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// Once its log entry is fsynced: a majority holds every acknowledged
+    /// write on stable storage (R-HA-1).
+    #[default]
+    Durable,
+    /// Once its log entry is written to the file, in the page cache, and
+    /// fsynced in the background. A process crash loses nothing; a majority
+    /// of machines losing power within one fsync loses the writes of that
+    /// fsync. Raft's term and vote are still fsynced before they count.
+    Replicated {
+        /// The machine restarted since the log was last open: the log may
+        /// lack entries this replica acknowledged. Until it holds them
+        /// again it neither votes nor campaigns, or it could help elect a
+        /// leader without them.
+        rebooted: bool,
+    },
 }
 
 /// A change to a group's members, one at a time
@@ -244,6 +266,10 @@ fn snapshot_conf_index(data: &[u8]) -> Option<u64> {
 /// leader sends the snapshot message again).
 const FETCH_RETRY_TICKS: u64 = 5;
 const FETCH_MAX_RETRIES: u32 = 10;
+/// A rebooted replica with [`Durability::Replicated`] votes again after
+/// this many election timeouts with no leader.
+const RECOVERY_TICKS: u64 = 10;
+
 /// A state pinned for a snapshot is released after this many ticks with no
 /// one fetching it.
 const PIN_IDLE_TICKS: u64 = 100;
@@ -291,6 +317,29 @@ pub struct Replica {
     /// The last index the durable log holds as the log holds it now, by
     /// our own count: see [`Replica::persisted`].
     written: u64,
+    /// With [`Durability::Replicated`], readies Raft has been told are
+    /// persisted (their entries in the page cache) whose writes are not
+    /// yet durable: the job and the log's last index once it is.
+    unsynced: VecDeque<(u64, u64)>,
+    durability: Durability,
+    /// Rebooted and not yet holding every entry the leader has committed
+    /// (see [`Durability::Replicated`]); ends early after
+    /// `RECOVERY_TICKS` without a leader, so that a cluster whose
+    /// machines all restarted can elect one.
+    recovering: bool,
+    /// The highest commit index a leader of the current term has sent.
+    leader_commit: u64,
+    /// [`Durability::Replicated`]: the last index up to which an append
+    /// from the current term's leader made this log match the leader's.
+    /// Past it, a log that lost power may hold another term's entries.
+    confirmed: u64,
+    /// Ticks since this replica last knew a leader.
+    leaderless_ticks: u64,
+    /// Recovery ended and [`Replica::take_recovered`] has not said so yet.
+    just_recovered: bool,
+    /// How often, as leader, it found a follower lacking entries the
+    /// follower had acknowledged (its machine lost power).
+    forgotten: u64,
     db: Arc<Db>,
     rng: SimRng,
     tuning: Tuning,
@@ -549,6 +598,14 @@ impl Replica {
             applied_ahead: 0,
             snapshots_installed: 0,
             written,
+            unsynced: VecDeque::new(),
+            durability: cfg.durability,
+            recovering: matches!(cfg.durability, Durability::Replicated { rebooted: true }),
+            leader_commit: 0,
+            confirmed: 0,
+            leaderless_ticks: 0,
+            just_recovered: false,
+            forgotten: 0,
             db,
             rng: SimRng::new(cfg.seed ^ cfg.id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             tuning: cfg.tuning,
@@ -594,6 +651,12 @@ impl Replica {
 
     pub fn id(&self) -> u64 {
         self.node.raft.id
+    }
+
+    /// Rebooted with [`Durability::Replicated`] and not yet holding every
+    /// entry a leader has committed: it neither votes nor campaigns.
+    pub fn recovering(&self) -> bool {
+        self.recovering
     }
 
     pub fn is_leader(&self) -> bool {
@@ -680,6 +743,12 @@ impl Replica {
         self.applied_ahead
     }
 
+    /// How often, as leader, this replica found a follower lacking entries
+    /// it had acknowledged ([`Durability::Replicated`]).
+    pub fn forgotten(&self) -> u64 {
+        self.forgotten
+    }
+
     /// How many snapshots this replica has installed since it opened.
     pub fn snapshots_installed(&self) -> u64 {
         self.snapshots_installed
@@ -715,6 +784,11 @@ impl Replica {
         } else {
             0
         };
+        self.check_recovered(periods);
+        if self.recovering {
+            // No campaign while it may lack committed entries.
+            self.node.raft.election_elapsed = 0;
+        }
         self.node.tick();
         self.fix_election_timeout();
         self.drop_lost();
@@ -863,13 +937,16 @@ impl Replica {
             .map(|(id, _)| *id)
     }
 
-    pub fn step(&mut self, msg: Message) {
+    pub fn step(&mut self, mut msg: Message) {
         let t = msg.get_msg_type();
         if self.ticks < self.tuning.election_ticks as u64
             && (t == MessageType::MsgRequestVote || t == MessageType::MsgRequestPreVote)
         {
             // Just started: we may have acknowledged a leader whose lease
             // depends on our vote. Dropping is like losing the message.
+            return;
+        }
+        if self.durability != Durability::Durable && !self.screen_forgetful(&mut msg) {
             return;
         }
         if t == MessageType::MsgSnapshot {
@@ -886,6 +963,112 @@ impl Replica {
             self.revoke_lease_for_transfer();
         }
         self.fix_election_timeout();
+    }
+
+    /// [`Durability::Replicated`]: a replica whose machine restarted may
+    /// have lost entries it acknowledged, which Raft assumes never happens.
+    /// Returns false to drop `msg`.
+    /// - A leader that learns a follower lacks entries it acknowledged
+    ///   (a rejection below what the follower matched) probes it again
+    ///   from where its log ends; raft-rs would take the rejection for a
+    ///   stale one and never resend them.
+    /// - A follower takes a heartbeat's commit index only as far as an
+    ///   append of this term has made its log match the leader's. Past
+    ///   that, its log may end early, which raft-rs would take for a
+    ///   corrupt log, or hold another term's entries that power loss
+    ///   uncovered, which raft-rs would commit. It tells the leader where
+    ///   its log is known to match instead.
+    /// - A rebooted replica neither votes nor campaigns until it holds
+    ///   everything a leader of its term has committed: with its vote, a
+    ///   majority without those entries could elect a leader.
+    fn screen_forgetful(&mut self, msg: &mut Message) -> bool {
+        let t = msg.get_msg_type();
+        if t == MessageType::MsgAppendResponse
+            && msg.reject
+            && msg.term == self.term()
+            && self.is_leader()
+        {
+            if let Some(pr) = self.node.raft.mut_prs().get_mut(msg.from)
+                && msg.reject_hint < pr.matched
+                && pr.state != raft::ProgressState::Snapshot
+            {
+                pr.matched = msg.reject_hint;
+                pr.become_probe();
+                self.forgotten += 1;
+            }
+            return true;
+        }
+        if matches!(t, MessageType::MsgAppend | MessageType::MsgHeartbeat)
+            && msg.term >= self.term()
+        {
+            if msg.term > self.term() {
+                self.leader_commit = 0;
+                self.confirmed = 0;
+            }
+            self.leader_commit = self.leader_commit.max(msg.commit);
+            let log = &self.node.raft.raft_log;
+            if t == MessageType::MsgAppend {
+                // Raft takes its entries, and the log then matches the
+                // leader's through the last of them (one before the
+                // commit index is answered without being looked at).
+                if msg.index >= log.committed && log.match_term(msg.index, msg.log_term) {
+                    let end = msg.index + msg.entries.len() as u64;
+                    self.confirmed = self.confirmed.max(end);
+                }
+                return true;
+            }
+            let matched = self.confirmed.max(log.committed).min(log.last_index());
+            if msg.commit > matched {
+                msg.commit = matched;
+                // With no new entries to send, the leader would never
+                // learn the rest: reject as an append would.
+                let mut reject = Message::default();
+                reject.set_msg_type(MessageType::MsgAppendResponse);
+                reject.from = self.id();
+                reject.to = msg.from;
+                reject.term = msg.term;
+                reject.index = matched;
+                reject.reject = true;
+                reject.reject_hint = matched;
+                self.out.messages.push(reject);
+            }
+            return true;
+        }
+        let refuses = matches!(
+            t,
+            MessageType::MsgRequestVote
+                | MessageType::MsgRequestPreVote
+                | MessageType::MsgTimeoutNow
+        );
+        !(self.recovering && refuses)
+    }
+
+    /// Whether a rebooted replica has recovered: its leader's appends
+    /// made its log match the leader's through everything that leader has
+    /// committed, or no leader came for [`RECOVERY_TICKS`] election
+    /// timeouts (all of the cluster's machines may have restarted; what
+    /// they all lost is lost).
+    fn check_recovered(&mut self, periods: u64) {
+        if !self.recovering {
+            return;
+        }
+        let following = self.leader_id() != 0 && self.leader_commit > 0;
+        self.leaderless_ticks = if self.leader_id() == 0 {
+            self.leaderless_ticks + periods
+        } else {
+            0
+        };
+        if (following && self.confirmed >= self.leader_commit)
+            || self.leaderless_ticks >= RECOVERY_TICKS * self.tuning.election_ticks as u64
+        {
+            self.recovering = false;
+            self.just_recovered = true;
+        }
+    }
+
+    /// True once, after a rebooted replica recovered.
+    pub fn take_recovered(&mut self) -> bool {
+        std::mem::take(&mut self.just_recovered)
     }
 
     /// A Raft snapshot message: fetch the state it names before Raft sees
@@ -1600,7 +1783,13 @@ impl Replica {
             }
             let log = self.node.mut_store();
             log.append(rd.entries())?;
+            // A new term or vote must be durable before anything that
+            // depends on it is sent, in every mode: a replica that forgot
+            // its vote could vote twice in a term.
+            let mut sync = has_snapshot;
             if let Some(hs) = rd.hs() {
+                let old = log.hard_state();
+                sync |= hs.term != old.term || hs.vote != old.vote;
                 log.set_hard_state(hs.clone());
             }
             // Durable in the background; messages that acknowledge these
@@ -1621,12 +1810,14 @@ impl Replica {
                 Some(u) if u.job == job => {
                     u.ready = rd.number();
                     u.last = last;
+                    u.sync |= sync;
                     u.messages.extend(messages);
                 }
                 _ => self.unpersisted.push_back(Unpersisted {
                     ready: rd.number(),
                     job,
                     last,
+                    sync,
                     messages,
                 }),
             }
@@ -1775,13 +1966,35 @@ impl Replica {
 
     /// Note which readies' writes are now durable: tell Raft, and release
     /// the messages that waited for them.
+    ///
+    /// With [`Durability::Replicated`], a ready counts as persisted once
+    /// its writes are in the page cache, unless it changed the term or vote
+    /// or installed a snapshot; [`Replica::persisted`], which bounds what
+    /// the state machine may make durable, still waits for the fsync.
     fn poll_persisted(&mut self) -> io::Result<()> {
-        let done = self.node.store().writer().completed()?;
+        let writer = self.node.store().writer();
+        let done = writer.completed()?;
+        let written = match self.durability {
+            Durability::Durable => done,
+            Durability::Replicated { .. } => writer.written()?.max(done),
+        };
+        while self.unsynced.front().is_some_and(|&(job, _)| job <= done) {
+            let (_, last) = self.unsynced.pop_front().expect("checked above");
+            self.written = self.written.max(last);
+        }
         let mut ready = None;
-        while self.unpersisted.front().is_some_and(|u| u.job <= done) {
+        while self
+            .unpersisted
+            .front()
+            .is_some_and(|u| u.job <= done || (u.job <= written && !u.sync))
+        {
             let u = self.unpersisted.pop_front().expect("checked above");
             ready = Some(u.ready);
-            self.written = self.written.max(u.last);
+            if u.job <= done {
+                self.written = self.written.max(u.last);
+            } else {
+                self.unsynced.push_back((u.job, u.last));
+            }
             self.out.messages.extend(u.messages);
         }
         if let Some(n) = ready {
@@ -1796,6 +2009,9 @@ impl Replica {
         self.written = self.written.min(index);
         for u in &mut self.unpersisted {
             u.last = u.last.min(index);
+        }
+        for (_, last) in &mut self.unsynced {
+            *last = (*last).min(index);
         }
     }
 
@@ -2090,6 +2306,9 @@ struct Unpersisted {
     /// The log's last index once the job is durable (lowered if a
     /// conflicting suffix replaces part of it meanwhile).
     last: u64,
+    /// The ready changed the term or vote, or installed a snapshot: it
+    /// counts only once durable, whatever the [`Durability`].
+    sync: bool,
     messages: Vec<Message>,
 }
 
@@ -2195,6 +2414,7 @@ mod tests {
             seed: 1,
             record_applied: false,
             hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
+            durability: Durability::Durable,
         };
         let mut r = Replica::open(cfg, Arc::new(SimVfs::new())).unwrap();
         let settle = |r: &mut Replica| {
@@ -2253,6 +2473,7 @@ mod tests {
             seed: 1,
             record_applied: false,
             hlc: hlc.clone(),
+            durability: Durability::Durable,
         };
         let first = Arc::new(zeta_core::hlc::Hlc::logical());
         let mut r = Replica::open(cfg(&first), vfs.clone()).unwrap();
@@ -2304,6 +2525,7 @@ mod tests {
             seed: 1,
             record_applied: false,
             hlc: Arc::new(Hlc::new(Arc::new(move || w.load(Ordering::Relaxed)))),
+            durability: Durability::Durable,
         };
         let mut r = Replica::open(cfg, Arc::new(SimVfs::new())).unwrap();
         let step = |r: &mut Replica| {

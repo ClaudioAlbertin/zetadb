@@ -5926,3 +5926,64 @@ not even the Raft log, rather than a keyspace mode that writes and never
 fsyncs. Its restarted nodes would rejoin as new members, since they
 cannot remember their votes. Work goes to `replicated`
 and `async`.
+
+## E-0185 · 2026-12-21 · Decision · `replicated` durability, node-wide for now
+
+Affects: E-0183, R-STOR-3, Q-26.
+
+The `replicated` mode of E-0183 now exists, behind a provisional
+node-wide setting (`--durability replicated`), so it can be measured
+before the owner decides how a keyspace chooses it. Durable stays the
+default, and the item stays [PROPOSED].
+
+**What it does.** A second log thread does the fsyncs. The writer
+reports each batch once it is in the page cache, and the replica counts
+an entry as held from then on, so followers acknowledge and the leader
+commits without waiting for a disk. The writer stays at most 1024 jobs
+ahead of the fsyncs, and `zeta_log_unsynced_jobs` reports how far.
+Three things still wait for the fsync: a ready that changes the term
+or vote, a snapshot install, and the engine's freezes, which the
+freeze rule keeps behind the synced log. A machine that restarts finds
+out from Linux's boot id. The data directory's `BOOT` file keeps the
+id, and it is rewritten only once every range has recovered, so a
+process that stops during recovery starts as rebooted again.
+
+**Raft assumes a node never forgets what it acknowledged.** A machine
+that loses power does, and three changes cover it:
+- The leader resends. raft-rs takes a rejection below what it believes a
+  follower holds for a stale message and drops it, so the leader would
+  never resend the lost entries. It now resets that follower's progress
+  and probes from where the follower's log ends.
+- The follower speaks up. A heartbeat's commit index comes with no
+  entries to check against. After a power loss, the follower's log may
+  end before it, which raft-rs treats as fatal. Or the lost writes may
+  uncover another term's entries at those indexes, which the follower
+  would then commit. So a follower takes a heartbeat's commit index
+  only as far as an append of this term confirmed its log. Beyond that,
+  it answers with a rejection naming that index, which starts the
+  resend even when the leader has nothing new to send.
+- A rebooted node waits before it votes. Until its leader's appends
+  have confirmed its log through that leader's commit index, it neither
+  votes nor campaigns. With its vote, the third node, which may never
+  have had a committed entry, could be elected and overwrite it. The
+  simulator found this: a write committed by the leader and one
+  follower, and the leader cut off after that follower rebooted.
+
+The fresh-agent review found the uncovered entries, and that recovery
+first ended once the log was merely long enough, which those entries
+also satisfy.
+
+**The limit.** A rebooted node that has had no leader for ten election
+timeouts votes again, since every machine may have restarted and the
+cluster must come back. So a power loss together with the leader cut off
+for that long can lose the writes the rebooted node forgot. That is two
+failures at once, which `replicated` does not promise to survive.
+
+**How it is checked.** One simulation seed in four runs `replicated`.
+There, a machine loses power only while every other node is up and has
+synced, which is the single failure the mode promises to survive, and
+every acknowledged write must still survive. A scenario test commits a
+write on the leader and one follower, cuts that follower's power, and
+either keeps the leader or cuts it off. Removing the resend, the
+heartbeat rule or the recovery rule makes that test fail. No test yet
+builds the uncovered-entries case itself (TODO T-088).

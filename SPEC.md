@@ -764,6 +764,14 @@ Requirements, whatever the design:
     still seeing only majority-committed state. Raft's term and vote are
     fsynced in every mode. An entirely ephemeral cluster for caches,
     writing nothing to disk, not even the Raft log, is deferred.
+    `replicated` exists as a provisional node-wide setting
+    (`--durability replicated`, E-0185) until a keyspace can choose it.
+    A rebooted node neither votes nor campaigns until its leader's
+    appends have confirmed its log through that leader's commit index,
+    or until ten election timeouts pass with no leader. A node's log is
+    at most 1024 writes ahead of its disk, reported as
+    `zeta_log_unsynced_jobs`; what a crash can lose is the writes a
+    majority of machines held only in memory when they lost power.
 - **R-STOR-4** It supports snapshot reads at a timestamp (MVCC), as R-CONS-2,
   R-CONS-3 and R-CDC-3 require.
   - [PROPOSED] Every version carries its commit timestamp (R-TXN-10). Storage

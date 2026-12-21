@@ -264,10 +264,13 @@ fn metrics(ctx: &Ctx) -> String {
          # HELP zeta_paced_writes_total Writes delayed by write pacing (R-LAT-4).\n\
          # TYPE zeta_paced_writes_total counter\nzeta_paced_writes_total {}\n\
          # HELP zeta_paced_seconds_total Time writes spent delayed by write pacing.\n\
-         # TYPE zeta_paced_seconds_total counter\nzeta_paced_seconds_total {}",
+         # TYPE zeta_paced_seconds_total counter\nzeta_paced_seconds_total {}\n\
+         # HELP zeta_log_unsynced_jobs Log writes acknowledged but not yet fsynced: what a power loss can take from this node (R-STOR-3; 0 unless --durability replicated).\n\
+         # TYPE zeta_log_unsynced_jobs gauge\nzeta_log_unsynced_jobs {}",
         crate::metrics::format_seconds(g.storage_busy_ns.load(Ordering::Relaxed) / 1000),
         g.paced.load(Ordering::Relaxed),
         crate::metrics::format_seconds(g.paced_ns.load(Ordering::Relaxed) / 1000),
+        ctx.log.unsynced(),
         workers = crate::STORAGE_WORKERS,
     );
     let wall_ms = std::time::SystemTime::now()

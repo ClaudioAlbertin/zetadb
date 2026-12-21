@@ -78,6 +78,13 @@ fn main() {
                 )
             }
             "--pod-name" => pod_name = Some(val()),
+            "--durability" => {
+                cfg.durability = match val().as_str() {
+                    "durable" => zeta_server::Durability::Durable,
+                    "replicated" => zeta_server::Durability::Replicated { rebooted: false },
+                    _ => usage("--durability is durable or replicated"),
+                }
+            }
             _ => usage(&format!("unknown argument {a}")),
         }
     }
@@ -171,7 +178,7 @@ fn init_logs() -> tracing_appender::non_blocking::WorkerGuard {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--durability durable|replicated] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
     );
     std::process::exit(2)
 }

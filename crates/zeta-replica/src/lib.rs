@@ -9,8 +9,8 @@ pub mod replica;
 pub mod store;
 
 pub use replica::{
-    MemberChange, Output, Prepared, Proposal, ReadGate, Replica, ReplicaConfig, Reply, Token,
-    Tuning, lease_until,
+    Durability, MemberChange, Output, Prepared, Proposal, ReadGate, Replica, ReplicaConfig, Reply,
+    Token, Tuning, lease_until,
 };
 
 pub use raft;

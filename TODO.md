@@ -17,6 +17,18 @@ How to use it:
 
 ## Now
 
+- T-088 · 2026-12-21 · `replicated` durability (E-0185), still to do:
+  - Test the case where power loss uncovers another term's entries under
+    a follower's last index. The heartbeat rule stops it from committing
+    them, but no test builds it: it needs a follower that fsynced old
+    uncommitted entries, then held their replacements only in memory.
+  - Test the writer's bound blocking, an fsync failure on the sync
+    thread, and dropping the writer while it waits on the bound.
+  - Let a keyspace choose its mode instead of the node-wide
+    `--durability` setting (Q-26).
+  - Measure it on the SSD against `durable`, with network delay between
+    the nodes.
+
 - T-087 · 2026-12-21 · `scripts/bench/run.sh` cannot run prebuilt
   binaries. The script it replaced took `ZETA_BIN`, a directory of
   `zeta-server`, `zeta-bench` and `libfdb_c.so`, to compare server

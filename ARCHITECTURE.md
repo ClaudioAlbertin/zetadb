@@ -20,6 +20,9 @@
 - Change feeds can be followed over several keyspaces at once, from any
   replica. Deletions stay in the feed for `--cdc-retention` (a day by
   default, an hour while the disk is nearly full).
+- Writes are durable on a majority's disks by default. A node-wide
+  `--durability replicated` setting acknowledges them from a majority's
+  page cache instead (E-0185, provisional).
 - Range 0 is the meta range: it holds every keyspace's definition and
   places a new keyspace in the range with the fewest.
 - The `zeta` command removes nodes for good, admits them again and
@@ -118,7 +121,7 @@ the snapshot is fresh enough (§3.4).
 | network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. |
 | input queue | A bounded queue (16384) per replica thread for writes, schema changes and Raft messages from peers. |
 | replica threads | One per core, and no more than there are ranges. Each batches its ranges' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). |
-| log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs. |
+| log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs. With `--durability replicated`, a second thread does the fsyncs. |
 | storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). |
 | peer tasks | One outgoing connection per peer, with a bounded queue (4096). A full queue drops messages; Raft retransmits. |
 | `Store` | Holds one `Replica` per range (§3.2). |
@@ -303,7 +306,8 @@ Range 0 is `sys = 0` with keyspaces from 1, which is the layout from
 before ranges existed: older data is range 0, unchanged.
 
 A cluster's range count is fixed when it is created (`--ranges`, default
-1, kept as `Config::ranges` in the data directory's `RANGES` file;
+1, kept as `Config::ranges` in the data directory's `RANGES` file
+(next to `NODE` and, with `replicated`, `BOOT`);
 R-PART-5, E-0084). Each range is a `Db` opened with `Db::open_range` on
 the shared engine.
 
@@ -446,8 +450,10 @@ sequenceDiagram
 ```
 
 The leader's own disk is one vote in that majority, but the leader does
-not wait for it if two followers already have the entry. The numbered
-points below give the details.
+not wait for it if two followers already have the entry. With
+`--durability replicated` (E-0185), "durable" in the diagram means
+"in the page cache": the fsync follows in the background (point 5).
+The numbered points below give the details.
 
 1. **Group commit.** Writes and transactions wait in the bounded input
    queue. The replica thread drains all of them and proposes them, in
@@ -469,15 +475,25 @@ points below give the details.
 5. **Asynchronous log writes** (E-0048). The replica thread hands each
    ready's records to a `LogWriter` and moves on; raft-rs's async ready
    API tracks what is durable. Messages that acknowledge a write (a
-   follower's append responses, votes) wait until it is. Committed
+   follower's append responses, votes) wait until it is (with
+   `replicated`, until it is written; a vote always waits for the
+   fsync). Committed
    entries are applied as soon as raft-rs's commit index covers them, even
    before this node's own copy is durable (Raft thesis §10.2.1), so a
    leader with a slow disk still answers. The state machine never freezes
-   past raft-rs's persisted index, so after a crash it is never ahead of
-   the log.
+   past what this node's log has fsynced (`Replica::persisted`, the
+   smaller of raft-rs's persisted index and its own count), so after a
+   crash it is never ahead of the log.
    - The server's writer is a thread (`zeta-log`) with a bounded queue
      of 1024 jobs, at most 256 per fsync; a full queue blocks the replica
      thread.
+   - With `--durability replicated` (E-0185), a second thread
+     (`zeta-log-sync`) does the fsyncs. The writer reports each batch
+     once it is in the page cache, at most 1024 jobs ahead of the disk
+     (the `zeta_log_unsynced_jobs` metric), and the replica counts it as
+     persisted then, unless it changed the term or vote or installed a
+     snapshot. The freeze rule still uses the synced log. How Raft copes
+     with a node that forgets is in §3.6.
    - Tests use an inline writer. The simulator completes writes at random
      moments and loses queued ones in crashes.
 6. **Lost proposals.** A proposal is keyed by (log index, term). If another
@@ -985,6 +1001,24 @@ grow without limit.
 - Election timeouts are drawn from Zeta's seeded generator, not raft-rs's
   `thread_rng`.
 
+#### Forgetful nodes (`--durability replicated`, E-0185)
+
+A node acknowledges entries still in its page cache, so a machine that
+loses power forgets some. Raft assumes it never does, so
+`Replica::screen_forgetful` screens messages:
+- A leader that gets a rejection below what it thought a follower held
+  probes that follower again from the rejection's hint.
+- A follower takes a heartbeat's commit index only as far as an append
+  of this term made its log match the leader's (`confirmed`): past that,
+  its log may end early or hold another term's entries that power loss
+  uncovered. It answers with a rejection naming that index, so a leader
+  with nothing new to send still resends.
+- A node whose machine restarted (Linux's boot id differs from the one
+  in the data directory's `BOOT` file; without a boot id, every start)
+  neither votes nor campaigns until appends have confirmed its log
+  through its leader's commit index, or no leader came for ten election
+  timeouts. `BOOT` is rewritten only once every range has recovered.
+
 #### Node identity
 
 Peers are configured by slot (`--id`, `--peers`, or derived from the
@@ -1470,6 +1504,7 @@ refuses or delays work instead of running out of memory.
 | Replica input queue | 16384 | `Overloaded`, immediately; Raft messages are dropped |
 | Writes per proposal | 1024 ops or 4 MiB | the rest go in the next proposal |
 | Log-writer queue | 1024 jobs, at most 256 per fsync | the replica thread blocks |
+| Log written but not fsynced (`replicated` only) | 1024 jobs | the writer waits for the fsync, then the replica thread blocks |
 | Queued client request bytes | 256 MiB per node, in the input queue or waiting in the pacer | `Overloaded` |
 | Peer send queue | 4096 messages | dropped; Raft retransmits |
 | Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |
@@ -1531,6 +1566,12 @@ flowchart LR
   reads (each read checked against a window of log indexes),
   convergence, and linearizability of the clients' own history, checked
   black-box. It includes the isolated-leader lease regression (E-0036).
+- One seed in four runs `Durability::Replicated` with a writer that
+  writes and syncs as separate steps. A machine loses power there only
+  while every other node is up, out of recovery and synced: the single
+  failure the mode promises to survive. A scenario test cuts a
+  follower's power after a write and either keeps or cuts off the
+  leader.
 
 **Range simulation** (`ranges_sim.rs`, E-0082). Three nodes, each a
 `Store` of three ranges.

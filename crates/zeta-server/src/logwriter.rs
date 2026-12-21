@@ -1,12 +1,19 @@
 //! The log-writer thread (E-0048): makes the Raft log's writes durable
 //! while the replica thread goes on. Whatever queues up during one fsync
 //! shares the next one.
+//!
+//! With `Durability::Replicated` (E-0185) a second thread does the
+//! fsyncs: the writer reports each batch as written as soon as it is in
+//! the page cache, and the syncer makes everything written so far durable,
+//! one fsync after another. The writer stays at most [`MAX_UNSYNCED`] jobs
+//! ahead of the disk.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as smpsc;
 use std::sync::{Arc, Condvar, Mutex};
 
+use zeta_core::vfs::VfsFile;
 use zeta_replica::log::{LogJob, LogWriter};
 
 /// Jobs waiting for the thread. A full queue blocks the replica thread:
@@ -14,11 +21,14 @@ use zeta_replica::log::{LogJob, LogWriter};
 const QUEUE: usize = 1024;
 /// At most this many jobs share one fsync.
 const MAX_BATCH: usize = 256;
+/// With a separate syncer, the most jobs written but not yet durable: the
+/// bound on what a machine's power loss can take from this node's log.
+const MAX_UNSYNCED: u64 = 1024;
 
 pub struct ThreadWriter {
     tx: Option<smpsc::SyncSender<LogJob>>,
     shared: Arc<Shared>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -33,29 +43,65 @@ struct Shared {
 #[derive(Default)]
 struct State {
     submitted: u64,
+    /// Written to the file, durable or not.
+    written: u64,
     done: u64,
     failed: Option<String>,
+    /// With a syncer: the files written since its last fsync, each with
+    /// the last job written to it, in order. At most one per segment.
+    to_sync: Vec<(u64, VfsFile)>,
 }
 
 impl ThreadWriter {
-    /// Start the thread. `wake` is called after each batch is durable.
-    pub fn spawn(wake: impl Fn() + Send + 'static) -> io::Result<Arc<ThreadWriter>> {
+    /// Jobs written but not yet durable: how far the disk lags.
+    pub fn unsynced(&self) -> u64 {
+        let st = self.lock();
+        st.written.saturating_sub(st.done)
+    }
+
+    /// Start the thread. `wake` is called after each batch is durable,
+    /// and, with `sync_apart`, also after each is written: a second thread
+    /// then does the fsyncs.
+    pub fn spawn(
+        sync_apart: bool,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Arc<ThreadWriter>> {
         let (tx, rx) = smpsc::sync_channel::<LogJob>(QUEUE);
         let shared = Arc::new(Shared::default());
-        let s = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("zeta-log".into())
-            .spawn(move || {
-                let r = std::panic::AssertUnwindSafe(|| run(rx, &s, wake));
+        let wake = Arc::new(wake);
+        let fatal = |f: Box<dyn FnOnce() + Send>| {
+            move || {
+                let r = std::panic::AssertUnwindSafe(f);
                 if std::panic::catch_unwind(r).is_err() {
                     // The log's durability is unknown: fatal (R-IMPL-3).
                     std::process::abort();
                 }
-            })?;
+            }
+        };
+        let mut threads = Vec::with_capacity(2);
+        let (s, w) = (shared.clone(), wake.clone());
+        let write: Box<dyn FnOnce() + Send> = if sync_apart {
+            Box::new(move || write_only(rx, &s, &*w))
+        } else {
+            Box::new(move || run(rx, &s, &*w))
+        };
+        threads.push(
+            std::thread::Builder::new()
+                .name("zeta-log".into())
+                .spawn(fatal(write))?,
+        );
+        if sync_apart {
+            let (s, w) = (shared.clone(), wake);
+            threads.push(
+                std::thread::Builder::new()
+                    .name("zeta-log-sync".into())
+                    .spawn(fatal(Box::new(move || sync_only(&s, &*w))))?,
+            );
+        }
         Ok(Arc::new(ThreadWriter {
             tx: Some(tx),
             shared,
-            thread: Some(thread),
+            threads,
         }))
     }
 
@@ -64,7 +110,7 @@ impl ThreadWriter {
     }
 }
 
-fn run(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: impl Fn()) {
+fn run(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: &dyn Fn()) {
     let mut batch = Vec::with_capacity(MAX_BATCH);
     while let Ok(first) = rx.recv() {
         if shared.stop.load(Ordering::Acquire) {
@@ -84,7 +130,7 @@ fn run(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: impl Fn()) {
         {
             let mut st = shared.state.lock().expect("log writer lock poisoned");
             match result {
-                Ok(()) => st.done = last,
+                Ok(()) => (st.written, st.done) = (last, last),
                 Err(e) => st.failed = Some(e.to_string()),
             }
         }
@@ -94,6 +140,91 @@ fn run(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: impl Fn()) {
             // Nothing after a failed write may land: the log is unusable.
             return;
         }
+    }
+}
+
+/// With a syncer: write each batch and report it written, staying at
+/// most [`MAX_UNSYNCED`] jobs ahead of the fsyncs.
+fn write_only(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: &dyn Fn()) {
+    let mut batch = Vec::with_capacity(MAX_BATCH);
+    while let Ok(first) = rx.recv() {
+        let room = {
+            let mut st = shared.state.lock().expect("log writer lock poisoned");
+            while st.written >= st.done + MAX_UNSYNCED
+                && st.failed.is_none()
+                && !shared.stop.load(Ordering::Acquire)
+            {
+                st = shared.cv.wait(st).expect("log writer lock poisoned");
+            }
+            if st.failed.is_some() || shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            (st.done + MAX_UNSYNCED - st.written) as usize
+        };
+        batch.push(first);
+        while batch.len() < MAX_BATCH.min(room) {
+            match rx.try_recv() {
+                Ok(j) => batch.push(j),
+                Err(_) => break,
+            }
+        }
+        let result = batch.iter().try_for_each(|j| j.write());
+        {
+            let mut st = shared.state.lock().expect("log writer lock poisoned");
+            match result {
+                Ok(()) => {
+                    for j in &batch {
+                        match st.to_sync.last_mut() {
+                            Some((n, f)) if Arc::ptr_eq(&f.0, &j.file.0) => *n = j.number,
+                            _ => st.to_sync.push((j.number, j.file.clone())),
+                        }
+                    }
+                    st.written = batch.last().map_or(st.written, |j| j.number);
+                }
+                Err(e) => st.failed = Some(e.to_string()),
+            }
+        }
+        batch.clear();
+        shared.cv.notify_all();
+        wake();
+    }
+}
+
+/// With a syncer: fsync whatever has been written, one fsync after
+/// another, until stopped.
+fn sync_only(shared: &Shared, wake: &dyn Fn()) {
+    loop {
+        let files = {
+            let mut st = shared.state.lock().expect("log writer lock poisoned");
+            while st.to_sync.is_empty()
+                && st.failed.is_none()
+                && !shared.stop.load(Ordering::Acquire)
+            {
+                st = shared.cv.wait(st).expect("log writer lock poisoned");
+            }
+            if st.failed.is_some() || shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::mem::take(&mut st.to_sync)
+        };
+        let mut result = Ok(());
+        let mut last = 0;
+        for (n, f) in &files {
+            result = f.sync_data();
+            if result.is_err() {
+                break;
+            }
+            last = *n;
+        }
+        {
+            let mut st = shared.state.lock().expect("log writer lock poisoned");
+            match result {
+                Ok(()) => st.done = last,
+                Err(e) => st.failed = Some(e.to_string()),
+            }
+        }
+        shared.cv.notify_all();
+        wake();
     }
 }
 
@@ -149,6 +280,14 @@ impl LogWriter for ThreadWriter {
             None => Ok(st.done),
         }
     }
+
+    fn written(&self) -> io::Result<u64> {
+        let st = self.lock();
+        match &st.failed {
+            Some(e) => Err(io::Error::other(e.clone())),
+            None => Ok(st.written),
+        }
+    }
 }
 
 impl Drop for ThreadWriter {
@@ -158,7 +297,12 @@ impl Drop for ThreadWriter {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         self.tx = None;
-        if let Some(t) = self.thread.take() {
+        {
+            // Hold the lock, so a thread about to wait sees the stop.
+            let _st = self.lock();
+            self.shared.cv.notify_all();
+        }
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
@@ -184,7 +328,7 @@ mod tests {
         let vfs = SimVfs::new();
         let file = vfs.open("log").unwrap();
         vfs.sync_dir().unwrap();
-        let w = ThreadWriter::spawn(|| {}).unwrap();
+        let w = ThreadWriter::spawn(false, || {}).unwrap();
         for i in 0..100u64 {
             w.submit(job(&file, i + 1, i * 4, &(i as u32).to_le_bytes()))
                 .unwrap();
@@ -204,11 +348,39 @@ mod tests {
         }
     }
 
+    // spec: R-STOR-3 (E-0185)
+    #[test]
+    fn a_syncer_apart_reports_writes_then_makes_them_durable() {
+        let vfs = SimVfs::new();
+        let file = vfs.open("log").unwrap();
+        vfs.sync_dir().unwrap();
+        let w = ThreadWriter::spawn(true, || {}).unwrap();
+        for i in 0..100u64 {
+            w.submit(job(&file, i + 1, i * 4, &(i as u32).to_le_bytes()))
+                .unwrap();
+            assert!(w.written().unwrap() >= w.completed().unwrap());
+        }
+        w.wait_all().unwrap();
+        assert_eq!(w.completed().unwrap(), 100);
+        assert_eq!(w.written().unwrap(), 100);
+        let file = vfs
+            .crash(&mut zeta_core::rng::SimRng::new(1))
+            .open("log")
+            .unwrap();
+        let mut buf = vec![0; 400];
+        file.read(0, &mut buf).unwrap();
+        for i in 0..100u32 {
+            let at = i as usize * 4;
+            assert_eq!(u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()), i);
+        }
+        drop(w);
+    }
+
     #[test]
     fn a_failure_stops_everything_after_it() {
         let vfs = SimVfs::new();
         let file = vfs.open("log").unwrap();
-        let w = ThreadWriter::spawn(|| {}).unwrap();
+        let w = ThreadWriter::spawn(false, || {}).unwrap();
         w.submit(job(&file, 1, 0, b"ok")).unwrap();
         w.wait_all().unwrap();
         vfs.arm_failure(0);
@@ -222,7 +394,7 @@ mod tests {
     fn dropping_the_writer_joins_its_thread() {
         let vfs = SimVfs::new();
         let file = vfs.open("log").unwrap();
-        let w = ThreadWriter::spawn(|| {}).unwrap();
+        let w = ThreadWriter::spawn(false, || {}).unwrap();
         for i in 0..50u64 {
             w.submit(job(&file, i + 1, i, b"x")).unwrap();
         }
