@@ -232,8 +232,9 @@ Still to do:
   The benchmark can now also load a target at a fixed rate and search
   for its rated capacity, the most throughput within a p99 target
   (R-PERF-5, E-0160), and W8 places orders across stock and customers
-  the way each system's applications would (E-0161). Neither has
-  results yet (T-072).
+  the way each system's applications would (E-0161). W8 has results
+  from 2026-12-21 (BENCHMARKS.md); the rated-capacity search has none
+  yet (T-072).
 
 ## Stage 4 — Read modes and CDC
 
