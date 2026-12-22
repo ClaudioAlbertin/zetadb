@@ -6390,3 +6390,25 @@ clocks that differ), whatever the deadline, and the client hears
 `DeadlineExceeded`. Recoveries are no longer started twice for one
 transaction, and the sweep resumes at the first it could not start
 rather than skipping past it.
+
+## E-0198 · 2026-12-22 · Discovery · The capacity search measured its own overload
+
+Affects: R-PERF-5.
+
+The search for rated capacity starts at the closed loop's throughput,
+which is overload by construction, and halves its way down. In the
+remote run of W2 over 12 ranges (3 nodes, 65,536 requests in flight), the
+steps after the first failure went: 24,630 ops/s with p99 677 ms, then
+12,315 ops/s with a 19 ms median but p99 2.8 s, then 6,158 and 3,079
+failing too, and the search settled at 2,886. A 12 ms median under a
+multi-second p99 is a backlog being paid, not the rate: the first
+overload had left about 640 MB of writes behind, and their flushes and
+compaction ran into every later step. The same workload in the closed
+loop sustained 49,000 ops/s.
+
+The search now leaves the target idle after the closed loop and after
+each failed step, for as long as that step lasted (warmup plus
+duration), so that each step starts from a target that has caught up.
+A plain pause was chosen over probing until latency recovers: it is
+simple, bounded, and a debt that outlasts a full step's length is
+itself worth seeing as a lower capacity.

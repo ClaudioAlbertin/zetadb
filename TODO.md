@@ -88,6 +88,8 @@ How to use it:
   Requests still out after the grace period include warmup ones and are
   counted as failures; one that finishes between the drain and the
   tally can be counted twice. Both matter only for short runs.
+  The search now rests after each overload (E-0198); rates found before
+  2026-12-22 that followed a failed step may be understated.
   Compare by R-PERF-1's two counts in one run: find both rated
   capacities, then run Zeta and Postgres at 80% of the lower (E-0162).
   Smaller gaps: one p99 per window cannot show R-LAT-1's "at all times"

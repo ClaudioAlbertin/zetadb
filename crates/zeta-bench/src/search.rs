@@ -5,7 +5,12 @@
 //! The search starts from the closed loop's throughput, the most the
 //! target serves over `--connections`. A rate that passes is doubled until
 //! one fails; then the gap between the highest pass and the lowest
-//! failure is halved until it is within 10% of the failure.
+//! failure is halved until it is within 10% of the failure. After the
+//! closed loop and after each failed step, the target is left idle for as
+//! long as that overload lasted: otherwise the next step pays for the
+//! background work (flushes, compaction, a backlog of retries) the
+//! overload left behind, and the capacity found depends on the order of
+//! the steps (E-0198).
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -58,6 +63,12 @@ impl Search {
     }
 }
 
+/// Leave the target idle for as long as a step lasted, so that it can
+/// finish what an overload left it before the next step.
+async fn settle(cfg: &Config) {
+    tokio::time::sleep(cfg.warmup + cfg.duration).await;
+}
+
 fn passes(s: &Sample, p99_ms: f64) -> bool {
     !s.hist.is_empty() && s.ms(0.99) <= p99_ms && s.error_rate() <= MAX_ERROR_RATE
 }
@@ -74,6 +85,7 @@ pub async fn rated<T: Target>(
 ) {
     let peak = driver::closed(t, cfg, w, next_id).await;
     report::record(cfg, w, "closed", &peak, json!({}));
+    settle(cfg).await;
     let seed = peak.ops_per_s().max(1.0);
     let mut search = Search::default();
     for _ in 0..MAX_STEPS {
@@ -88,6 +100,9 @@ pub async fn rated<T: Target>(
             json!({ "slo_p99_ms": p99_ms, "passed": passed }),
         );
         search.record(rate, passed);
+        if !passed {
+            settle(cfg).await;
+        }
     }
     if search.pass == 0.0 {
         println!(
