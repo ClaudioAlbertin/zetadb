@@ -178,6 +178,11 @@ Main metrics:
   resolved timestamp trails the clock, and so how stale a change feed or
   a follower read of it can be. Normally about a second; growing values
   mean the range cannot advance, for example because it has no leader.
+- `zeta_range_cross_locks{range}`: keys each range holds locked for
+  cross-range transactions not yet resolved. Normally near zero between
+  bursts; a count that stays up for more than a few seconds means
+  transactions whose coordinator vanished, which the node recovers in
+  the background.
 - `zeta_log_unsynced_jobs`: with `--ack memory`, log writes this node
   has acknowledged but not yet fsynced, which an unclean stop could take
   from it. Always 0 with `--ack disk`.

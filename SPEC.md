@@ -1071,7 +1071,13 @@ The system tolerates, with no data loss:
   - [PROPOSED] **Recovery.** Whoever needs the outcome of a `STAGING`
     record whose coordinator is gone asks every participant. One that has
     not prepared records a refusal through its log, so a late prepare
-    fails. All prepared: committed; otherwise aborted.
+    fails. All prepared: committed; otherwise aborted. A coordinator
+    stops trying 8 s after the transaction began, whatever the client's
+    deadline (`DeadlineExceeded`, outcome unknown, R-API-5), so one that
+    began over 10 s ago is taken for abandoned: the leader of each range
+    holding a part of it recovers it in the background, on a budget
+    (R-LAT-3), and a request that meets one of its locks recovers it at
+    once instead of waiting first.
   - A transaction within one range keeps its single log entry, with no
     intents and no record.
 - **R-TXN-9** [PROPOSED] **Multi-range strong reads, until Stage 4.** A

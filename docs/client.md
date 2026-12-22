@@ -599,7 +599,9 @@ same account then never conflict.
 
 Cost: a transaction within one range costs about as much as a single
 write. One across ranges takes an extra round of messages between the
-ranges. Keyspaces are placed in ranges by the cluster; you do not
+ranges, and is given at most 8 seconds, whatever its deadline: past that,
+it ends with `DeadlineExceeded` (its outcome unknown, so read before
+retrying). Keyspaces are placed in ranges by the cluster; you do not
 choose.
 
 ## Read modes

@@ -538,3 +538,51 @@ fn an_unresolved_part_holds_back_the_resolved_timestamp() {
     let view = db.at(249).unwrap();
     assert!(view.get("b", &zeta_core::tuple![2u64]).unwrap().is_none());
 }
+
+/// The search for abandoned transactions finds every part prepared by one
+/// that began before the cutoff, and only those, however small the slice
+/// it visits per call: each call resumes where the last stopped.
+// spec: R-TXN-6, R-LAT-3
+#[test]
+fn stale_transactions_are_found_a_slice_at_a_time() {
+    let mut r = Range::new(1);
+    let mut want = Vec::new();
+    for i in 0..7u64 {
+        // Every other one began long ago (age 10); the rest at 1000.
+        let age = if i % 2 == 0 { 10 } else { 1000 };
+        let id = 100 + u128::from(i);
+        let op = CrossOp::Prepare {
+            id,
+            anchor: 9,
+            age,
+            part: Txn {
+                conditions: vec![],
+                ops: vec![WriteOp::Put {
+                    keyspace: "a".into(),
+                    pk: tuple![i],
+                    value: vec![1],
+                    keys: None,
+                    cond: None,
+                }],
+            },
+            participants: vec![],
+        };
+        assert!(matches!(r.cross(op), Ok(CrossOutcome::Prepared { .. })));
+        if age < 500 {
+            want.push((9, id));
+        }
+    }
+    let (mut found, mut after, mut calls) = (Vec::new(), None, 0);
+    loop {
+        let (stale, next) = r.db.stale_transactions(500, after, 2).unwrap();
+        found.extend(stale);
+        calls += 1;
+        match next {
+            Some(n) => after = Some(n),
+            None => break,
+        }
+    }
+    found.sort();
+    assert_eq!(found, want);
+    assert_eq!(calls, 4, "7 intents, 2 a call");
+}

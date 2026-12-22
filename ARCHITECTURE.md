@@ -1237,9 +1237,16 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   touches a locked key stops with `Locked`, undone and never remembered.
   The server re-runs it from its request bytes after a pause doubling
   from 1 ms to 8 ms. After 200 ms on the same transaction, it recovers
-  that transaction (`coord::Recovery`, at most 64 at once). A cross-range
+  that transaction (`coord::Recovery`, at most 64 at once); at once, if
+  the transaction began over 10 s ago (`STALE_AFTER`); its coordinator
+  stops trying at 8 s, whatever the deadline. A cross-range
   transaction that keeps giving way to the same older one, across its
   attempts, recovers it the same way.
+- **Abandoned transactions.** Each node looks every second through the
+  intents of the ranges it leads, 1024 per range per round from where the
+  last stopped (`Db::stale_transactions`), and recovers the transactions
+  that began over 10 s ago. `zeta_range_cross_locks` reports the locks
+  each replica holds.
 - **Routing steps.** Steps travel as `CrossRequest`s: run on the node if
   it leads the range, forwarded otherwise, trying every node when none
   names a leader.
@@ -1545,7 +1552,8 @@ refuses or delays work instead of running out of memory.
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed disk budget | free space checked every 10 s | under 10% free, retention at most an hour |
 | Bulk requests | 1000 keys per `get_many`, 1000 writes per `write_many`, 1000 records per `delete_range` step; `get_many` values 4 MiB per response | `LimitExceeded`; a full `get_many` response is continued by the client at the same timestamp |
-| Cross-range recoveries | 64 at once per node | — |
+| Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
+| Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |
 
 ## 6. Testing architecture

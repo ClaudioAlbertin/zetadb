@@ -3301,3 +3301,101 @@ async fn requests_past_the_node_limit_are_refused_at_once() {
         assert!(c.get("k", &tuple![1u64]).await.unwrap().is_some());
     }
 }
+
+/// Cross-range transactions abandoned with a part prepared (a coordinator
+/// that gave up while overloaded never resolved them) are recovered by
+/// the range's leader in the background, without waiting for a request to
+/// meet their locks; and a request that meets the lock of one long dead
+/// recovers it at once rather than waiting on it first. Neither aborted
+/// transaction takes effect.
+// spec: R-TXN-6, R-LAT-3
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_cross_range_transactions_are_recovered() {
+    use zeta_core::{CrossOp, Txn};
+    use zeta_proto::{self as wire, pb};
+    let names = three_keyspaces_in_three_ranges(4);
+    let server = Server::start(Config {
+        ranges: 4,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let admin = server.admin_addr.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let (anchor, held) = (
+        placed(server.addr, &names[0]).await,
+        placed(server.addr, &names[1]).await,
+    );
+    assert_ne!(anchor, held);
+    let minute_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 60_000;
+    // A part prepared in one range, whose anchor never heard of it.
+    let abandon = |id: u128, pk: u64| {
+        let part = Txn {
+            conditions: vec![],
+            ops: vec![WriteOp::Put {
+                keyspace: names[1].clone(),
+                pk: tuple![pk],
+                value: vec![9],
+                keys: None,
+                cond: None,
+            }],
+        };
+        let op = CrossOp::Prepare {
+            id,
+            anchor,
+            age: minute_ago,
+            part,
+            participants: vec![],
+        };
+        async move {
+            let r = raw_call(
+                server.addr,
+                None,
+                pb::request::Op::Cross(wire::cross_to_pb(&op, held)),
+            )
+            .await;
+            assert!(
+                matches!(r.result, Some(pb::response::Result::Cross(_))),
+                "{r:?}"
+            );
+        }
+    };
+    let locks = || async {
+        let (_, m) = admin_get(admin, "/metrics").await;
+        let line = format!("zeta_range_cross_locks{{range=\"{held}\"}} ");
+        m.lines()
+            .find_map(|l| l.strip_prefix(&line))
+            .unwrap_or_else(|| panic!("no {line}in\n{m}"))
+            .parse::<u64>()
+            .unwrap()
+    };
+
+    abandon(1 << 100, 1).await;
+    abandon((1 << 100) + 1, 2).await;
+    assert!(locks().await > 0);
+    let t0 = std::time::Instant::now();
+    while locks().await > 0 {
+        assert!(t0.elapsed() < Duration::from_secs(10), "never recovered");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for pk in [1u64, 2] {
+        assert!(c.get(&names[1], &tuple![pk]).await.unwrap().is_none());
+    }
+
+    abandon((1 << 100) + 2, 3).await;
+    let t0 = std::time::Instant::now();
+    assert!(c.get(&names[1], &tuple![3u64]).await.unwrap().is_none());
+    assert!(
+        t0.elapsed() < Duration::from_millis(150),
+        "a read waited {:?} on a lock long abandoned",
+        t0.elapsed()
+    );
+}

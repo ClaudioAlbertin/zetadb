@@ -533,6 +533,7 @@ pub struct Server {
     zone_report: Option<tokio::task::JoinHandle<()>>,
     removal_check: Option<tokio::task::JoinHandle<()>>,
     disk_budget: tokio::task::JoinHandle<()>,
+    stale_sweep: tokio::task::JoinHandle<()>,
     /// `Ack::Memory`: what a graceful stop needs to leave the log durable
     /// and say so.
     clean_stop: Option<CleanStop>,
@@ -973,6 +974,7 @@ impl Server {
         let removal_check =
             (!ctx.cfg.peers.is_empty()).then(|| tokio::spawn(check_removed(ctx.clone())));
         let disk_budget = tokio::spawn(cdc_disk_budget(ctx.clone()));
+        let stale_sweep = tokio::spawn(sweep_stale(ctx.clone()));
         let zone_report = ctx
             .cfg
             .zone
@@ -1035,6 +1037,7 @@ impl Server {
             zone_report,
             removal_check,
             disk_budget,
+            stale_sweep,
         })
     }
 
@@ -1093,6 +1096,7 @@ impl Server {
             a.abort();
         }
         self.disk_budget.abort();
+        self.stale_sweep.abort();
     }
 
     /// Stop abruptly, as in a crash: no hand-off.
@@ -1111,6 +1115,7 @@ impl Server {
             a.abort();
         }
         self.disk_budget.abort();
+        self.stale_sweep.abort();
         let _ = self.input.send(Input::Kill);
     }
 }
@@ -3189,8 +3194,8 @@ async fn run_waiting(
             None => again()?,
         };
         match run(ctx, req, no_forward, deadline).await {
-            Err(Error::Locked { anchor, id, .. }) => {
-                wait_for_lock(ctx, &mut waiting, (anchor, id), range, deadline).await?;
+            Err(Error::Locked { anchor, id, age }) => {
+                wait_for_lock(ctx, &mut waiting, (anchor, id), Some(age), range, deadline).await?;
             }
             Err(Error::NotResolved { .. }) => {
                 let now = Instant::now();
@@ -3266,6 +3271,70 @@ async fn wait_installed(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), 
 /// this is well above how long one normally holds its locks.
 const RECOVER_AFTER: Duration = Duration::from_millis(200);
 
+/// How old (by its start, a lock's `age`) a cross-range transaction is
+/// once taken for abandoned: its coordinator stops trying 2 s before
+/// (`STALE_MARGIN`), whatever the client's deadline. A recovery of one still running only aborts it if it has not prepared
+/// everywhere, so taking a live one for abandoned costs a retry, never
+/// correctness.
+const STALE_AFTER: Duration = Duration::from_secs(10);
+
+/// How long before `STALE_AFTER` a coordinator stops trying: room for the
+/// clocks of the nodes that judge its age to run ahead of its own.
+const STALE_MARGIN: Duration = Duration::from_secs(2);
+
+/// Whether a transaction that began at `age` (ms) is taken for abandoned.
+fn stale(age: u64) -> bool {
+    now_ms().saturating_sub(age) >= STALE_AFTER.as_millis() as u64
+}
+
+/// How often a node looks for abandoned transactions in the ranges it
+/// leads, and how many intents it visits in each per round: a budget, as
+/// for any background work (R-LAT-3).
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
+const SWEEP_VISIT: usize = 1024;
+
+/// Recover the abandoned cross-range transactions whose parts the ranges
+/// this node leads hold prepared (R-TXN-6). A coordinator that gave up
+/// while overloaded may never have resolved them; until something met
+/// their locks and waited on them, they blocked every read and write of
+/// those keys. Each round visits a bounded slice of each range's intents,
+/// resuming where the last left off, and starts at most as many
+/// recoveries as `spawn_recovery` allows.
+async fn sweep_stale(ctx: Arc<Ctx>) {
+    let mut cursors: Vec<Option<u128>> = vec![None; ctx.dbs.len()];
+    loop {
+        tokio::time::sleep(SWEEP_EVERY).await;
+        let older_than = now_ms().saturating_sub(STALE_AFTER.as_millis() as u64);
+        for (range, cursor) in cursors.iter_mut().enumerate() {
+            if ctx.leaders[range].load(Ordering::Relaxed) != ctx.id {
+                *cursor = None;
+                continue;
+            }
+            match ctx.dbs[range].stale_transactions(older_than, *cursor, SWEEP_VISIT) {
+                Ok((stale, next)) => {
+                    // Intents are keyed by transaction id, so the slice
+                    // comes in id order: past the recoveries' limit, the
+                    // next round resumes at the first one not started.
+                    let mut resume = next;
+                    let mut last = *cursor;
+                    for holder in stale {
+                        if !spawn_recovery(&ctx, holder, range as u32) {
+                            resume = last;
+                            break;
+                        }
+                        last = Some(holder.1);
+                    }
+                    *cursor = resume;
+                }
+                Err(e) => {
+                    tracing::warn!(range, error = %e, "cannot look for abandoned transactions");
+                    *cursor = None;
+                }
+            }
+        }
+    }
+}
+
 /// The longest pause between two tries of a request that meets a lock.
 const MAX_LOCK_PAUSE: Duration = Duration::from_millis(8);
 
@@ -3284,9 +3353,15 @@ fn note_wait(
     ctx: &Arc<Ctx>,
     waiting: &mut Option<LockWait>,
     holder: (u32, u128),
+    age: Option<u64>,
     range: u32,
 ) -> Duration {
     let now = Instant::now();
+    // A transaction that began this long ago has almost surely lost its
+    // coordinator: recover it at once rather than wait on it first.
+    if age.is_some_and(stale) && waiting.as_ref().is_none_or(|w| w.holder != holder.1) {
+        spawn_recovery(ctx, holder, range);
+    }
     match waiting {
         Some(w) if w.holder == holder.1 => {
             if now - w.since >= RECOVER_AFTER {
@@ -3317,10 +3392,11 @@ async fn wait_for_lock(
     ctx: &Arc<Ctx>,
     waiting: &mut Option<LockWait>,
     holder: (u32, u128),
+    age: Option<u64>,
     range: u32,
     deadline: Instant,
 ) -> Result<(), Error> {
-    let pause = note_wait(ctx, waiting, holder, range);
+    let pause = note_wait(ctx, waiting, holder, age, range);
     let now = Instant::now();
     if now >= deadline {
         return Err(Error::DeadlineExceeded);
@@ -4163,7 +4239,7 @@ async fn decide(
         match next {
             coord::Next::Wait => {}
             coord::Next::Retry { range, holder } => {
-                let pause = note_wait(ctx, waiting, holder, range);
+                let pause = note_wait(ctx, waiting, holder, None, range);
                 let p = a.prepare_for(range);
                 spawn_step(set, ctx, Step::Prepare, p, pause, deadline);
             }
@@ -4173,7 +4249,7 @@ async fn decide(
                 // coordinator, and blocks every younger one until
                 // recovered.
                 if let Some(h) = holder {
-                    note_wait(ctx, waiting, h, range);
+                    note_wait(ctx, waiting, h, None, range);
                 }
                 // Asked again after an error: back off, as the range may
                 // be electing a leader.
@@ -4201,6 +4277,10 @@ async fn coordinate(
     // Wall-clock milliseconds: across nodes, skew only shifts which of
     // two conflicting transactions counts as older.
     let age = now_ms();
+    // Done before others could take it for abandoned (`STALE_AFTER`),
+    // allowing for their clocks to differ from this one: past that, its
+    // attempts would be recovered, aborted, as soon as they prepared.
+    let deadline = deadline.min(Instant::now() + STALE_AFTER - STALE_MARGIN);
     let mut pause = Duration::from_millis(1);
     let mut waiting = None;
     loop {
@@ -4237,22 +4317,44 @@ async fn coordinate(
     }
 }
 
-/// Recoveries running at once, at most [`MAX_RECOVERIES`].
-static RECOVERIES: AtomicU64 = AtomicU64::new(0);
 const MAX_RECOVERIES: u64 = 64;
 
+/// The transactions being recovered, at most [`MAX_RECOVERIES`]: one is
+/// not recovered twice at once.
+static RECOVERING: std::sync::Mutex<Vec<u128>> = std::sync::Mutex::new(Vec::new());
+
 /// Recover transaction `holder` (anchor, id), whose lock was met at range
-/// `met`, in the background (R-TXN-6).
-fn spawn_recovery(ctx: &Arc<Ctx>, holder: (u32, u128), met: u32) {
-    if RECOVERIES.fetch_add(1, Ordering::AcqRel) >= MAX_RECOVERIES {
-        RECOVERIES.fetch_sub(1, Ordering::AcqRel);
-        return;
+/// `met`, in the background (R-TXN-6). False if the recoveries running are
+/// at their limit; true if it started, or one was already running.
+fn spawn_recovery(ctx: &Arc<Ctx>, holder: (u32, u128), met: u32) -> bool {
+    {
+        let mut r = RECOVERING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if r.contains(&holder.1) {
+            return true;
+        }
+        if r.len() as u64 >= MAX_RECOVERIES {
+            return false;
+        }
+        r.push(holder.1);
     }
     let ctx = ctx.clone();
     tokio::spawn(async move {
+        // Released however the recovery ends, a panic included.
+        struct Done(u128);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                let mut r = RECOVERING
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                r.retain(|id| *id != self.0);
+            }
+        }
+        let _done = Done(holder.1);
         recover(&ctx, holder, met).await;
-        RECOVERIES.fetch_sub(1, Ordering::AcqRel);
     });
+    true
 }
 
 async fn recover(ctx: &Arc<Ctx>, (anchor, id): (u32, u128), met: u32) {

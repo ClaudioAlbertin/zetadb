@@ -6353,3 +6353,40 @@ deadlock.
 the bound stops unbounded queueing without making the tail short. A
 bound derived from throughput and the deadline would shed earlier; that
 waits for a measurement.
+
+## E-0197 · 2026-12-22 · Discovery · Abandoned cross-range transactions blocked their keys
+
+Affects: R-TXN-6, R-LAT-3.
+
+In the remote run of W7 over 12 ranges (E-0194), the search opened with
+65,536 transfers in flight; 52,000 failed, and coordinators that gave up
+left parts prepared, holding their locks. From then on every transfer
+took about 280 ms, at 300 a second and at 2 a second alike, and the
+benchmark's final scan of the accounts ran out of time. Nothing looked
+for abandoned transactions: one was recovered only when a request met
+its lock and had waited 200 ms (`RECOVER_AFTER`) on it, so each transfer
+that touched one paid that wait, and a scan paid it for every lock in
+turn.
+
+A transaction that began more than 10 s ago (`STALE_AFTER`, above the
+default 5 s deadline and the 5 s its coordinator keeps resolving after
+one) is now taken for abandoned. A request that meets one of its locks
+recovers it at once, and each node sweeps the intents of the ranges it
+leads once a second, a bounded slice per range, recovering those. A
+recovery of a transaction still running aborts it only if it has not
+prepared everywhere, so a wrong guess costs that transaction a retry,
+never correctness. `zeta_range_cross_locks` now shows the locks each
+replica holds.
+
+The deeper cause, coordinators failing to resolve under overload, is
+partly the refusal of their steps; T-060 notes that a refused recovery
+step is taken as "may have run".
+
+A review found that attempts keep the transaction's age and client
+deadlines are unbounded, so a transaction retried past 10 s would have
+been taken for abandoned and aborted as each attempt prepared. A
+coordinator now stops 8 s after the transaction began (2 s of margin for
+clocks that differ), whatever the deadline, and the client hears
+`DeadlineExceeded`. Recoveries are no longer started twice for one
+transaction, and the sweep resumes at the first it could not start
+rather than skipping past it.

@@ -764,6 +764,10 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
     }
 }
 
+/// What [`Db::stale_transactions`] found: (anchor, id) of each abandoned
+/// transaction, and the id to resume after.
+pub type StaleTransactions = (Vec<(u32, u128)>, Option<u128>);
+
 impl Db {
     /// How many keys cross-range transactions hold locked (R-TXN-6).
     pub fn lock_count(&self) -> u64 {
@@ -1574,6 +1578,48 @@ impl Db {
     /// commit at or below it.
     pub fn resolved_ts(&self) -> Result<u64> {
         Ok(self.resolved_in(&self.store.read())?.0)
+    }
+
+    /// Cross-range transactions with a part prepared here that began
+    /// before `older_than` (in the coordinator's milliseconds, a lock's
+    /// `age`), as (anchor, id): ones whose coordinator has most likely
+    /// given up, for recovery (R-TXN-6). Visits at most `visit` intents
+    /// from just after transaction `after`; the second value is where the
+    /// next call resumes, `None` once it reached the end.
+    pub fn stale_transactions(
+        &self,
+        older_than: u64,
+        after: Option<u128>,
+        visit: usize,
+    ) -> Result<StaleTransactions> {
+        let view = self.store.read();
+        let (lo, hi) = layout::prefix_range(&layout::prefix(self.sys, layout::INTENT_INDEX));
+        let lo = match after {
+            Some(id) => Bound::Excluded(layout::xtxn_key(self.sys, layout::INTENT_INDEX, id)),
+            None => lo,
+        };
+        let (mut stale, mut seen, mut last) = (Vec::new(), 0, None);
+        view.scan(as_ref(&lo), as_ref(&hi), false, |k, v| {
+            if seen == visit {
+                return Ok(false);
+            }
+            seen += 1;
+            let id = k
+                .len()
+                .checked_sub(16)
+                .and_then(|at| k[at..].try_into().ok())
+                .map(u128::from_be_bytes)
+                .ok_or_else(|| Error::Corruption("intent key".into()))?;
+            last = Some(id);
+            if let Some((anchor, holder, age)) = crate::cross::intent_holder(&view, self.sys, v)?
+                && age < older_than
+            {
+                stale.push((anchor, holder));
+            }
+            Ok(true)
+        })?;
+        let next = if seen == visit { last } else { None };
+        Ok((stale, next))
     }
 
     /// The oldest timestamp this replica can read the range at (R-STOR-4).

@@ -300,6 +300,18 @@ fn metrics(ctx: &Ctx) -> String {
             );
         }
     }
+    let _ = writeln!(
+        out,
+        "# HELP zeta_range_cross_locks Keys this replica holds locked for cross-range transactions not yet resolved (R-TXN-6); a count that stays up means abandoned transactions.\n\
+         # TYPE zeta_range_cross_locks gauge"
+    );
+    for (r, db) in ctx.dbs.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "zeta_range_cross_locks{{range=\"{r}\"}} {}",
+            db.lock_count()
+        );
+    }
     let ranges: [RangeGauge; 5] = [
         ("term", "The range's Raft term.", |s| {
             s.term.load(Ordering::Relaxed)
