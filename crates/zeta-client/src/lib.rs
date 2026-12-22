@@ -25,7 +25,27 @@ use zeta_core::{
     ChangesFrom, ChangesPage, ChangesRequest, Error, IndexDef, Origin, Record, ScanPage,
     ScanRequest, Tuple, Txn, TxnOutcome, WriteOp, WriteOutcome,
 };
-use zeta_proto::{self as wire, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_REQUEST, MSG_RESPONSE, pb};
+use zeta_proto::{self as wire, MAX_FRAME_BODY, pb};
+
+/// Read the next frame on a connection, which must hold a response; `None`
+/// once the connection ends or breaks the protocol (R-WIRE-1).
+async fn read_response(rd: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<pb::Response> {
+    let mut prefix = wire::FramePrefix::default();
+    let len = loop {
+        if let Some(n) = prefix.push(rd.read_u8().await.ok()?).ok()? {
+            break n;
+        }
+    };
+    if len > MAX_FRAME_BODY as u64 {
+        return None;
+    }
+    let mut body = vec![0u8; len as usize];
+    rd.read_exact(&mut body).await.ok()?;
+    match pb::Frame::decode(bytes::Bytes::from(body)).ok()?.body? {
+        pb::frame::Body::Response(r) => Some(r),
+        pb::frame::Body::Request(_) => None,
+    }
+}
 
 pub use zeta_core::{
     Component, Condition, IndexKey, ScanItem, decode_number, encode_number, tuple,
@@ -241,27 +261,15 @@ impl Conn {
         let p = pending.clone();
         tokio::spawn(async move {
             let mut rd = BufReader::with_capacity(64 << 10, rd);
-            let mut hdr = [0u8; HEADER_LEN];
             loop {
-                if rd.read_exact(&mut hdr).await.is_err() {
-                    break;
-                }
-                let h = Header::decode(&hdr);
-                if h.msg_type != MSG_RESPONSE || h.len as usize > MAX_FRAME_BODY {
-                    break;
-                }
-                let mut body = vec![0u8; h.len as usize];
-                if rd.read_exact(&mut body).await.is_err() {
-                    break;
-                }
-                let Ok(resp) = pb::Response::decode(bytes::Bytes::from(body)) else {
+                let Some(resp) = read_response(&mut rd).await else {
                     break;
                 };
                 let tx = p
                     .lock()
                     .expect("pending lock")
                     .as_mut()
-                    .and_then(|m| m.remove(&h.request_id));
+                    .and_then(|m| m.remove(&resp.id));
                 if let Some(tx) = tx {
                     let _ = tx.send(resp);
                 }
@@ -309,10 +317,11 @@ impl Conn {
             origin: origin.map(wire::origin_to_pb),
             read,
             op: Some(op),
+            ..Default::default()
         };
         let mut frame = BytesMut::new();
         // This client follows leaders itself: redirect it, never forward.
-        wire::encode_frame_with(&mut frame, id, MSG_REQUEST, wire::FLAG_NO_FORWARD, &req);
+        wire::request_frame(&mut frame, id, true, req);
         if self.frames.send(frame).await.is_err() {
             return Err(not_sent("connection closed"));
         }

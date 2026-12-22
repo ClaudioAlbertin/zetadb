@@ -10,9 +10,10 @@
 //! - **Reads** ask the replica thread for permission (the leader's lease,
 //!   R-HA-2), then run on the request's own task against a snapshot,
 //!   concurrently with everything else.
-//! - **Peers** use the same port as clients: frames of type `MSG_RAFT` carry
-//!   Raft messages, and `MSG_PEER` frames the chunks of a snapshot
-//!   being fetched; the frame header's request id names the range. Each peer has one outgoing connection with a bounded
+//! - **Peers** use the same port as clients: their frames
+//!   (`ipb::NodeFrame`) carry `ReplicaMessage`s, each naming its range and
+//!   holding a Raft message or one of Zeta's own (snapshot chunks, storage
+//!   debt). Each peer has one outgoing connection with a bounded
 //!   queue; when it is full, messages are dropped (Raft tolerates loss).
 //! - Every queue is bounded. Client requests are admitted into the input
 //!   queue only up to a count and a byte budget, and are otherwise rejected
@@ -25,7 +26,7 @@
 //! - Each request goes to the range holding its keyspace
 //!   (`wire::request_range`). A node that does not lead that range forwards
 //!   the request to the range's leader (R-WIRE-2), or, if the request asks
-//!   for it with `FLAG_NO_FORWARD` (smart clients do), answers `NotLeader`
+//!   for it with `no_forward` (smart clients do), answers `NotLeader`
 //!   with the leader's address, and the client retries there.
 
 mod admin;
@@ -44,6 +45,7 @@ use std::sync::mpsc as smpsc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use ipb::node_frame::Body;
 use prost::Message;
 use protobuf::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -56,10 +58,7 @@ use zeta_core::{
     BatchOp, CrossOp, CrossOutcome, Db, DbOptions, Error, IndexDef, NodeChange, ScanRequest,
     TxnOutcome, coord, layout,
 };
-use zeta_proto::{
-    self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_HELLO, MSG_PEER,
-    MSG_PROBE, MSG_PROBE_REPLY, MSG_RAFT, MSG_REQUEST, MSG_RESPONSE, ipb, pb,
-};
+use zeta_proto::{self as wire, MAX_FRAME_BODY, ipb, pb};
 pub use zeta_replica::Ack;
 pub use zeta_replica::Tuning;
 use zeta_replica::raft::prelude::Message as RaftMessage;
@@ -2304,17 +2303,13 @@ async fn probe_peer(addr: &str, ask: &ipb::PeerProbe) -> Option<ipb::PeerProbeRe
     let exchange = async {
         let mut s = dial_peer(addr).await.ok()?;
         let mut buf = BytesMut::new();
-        wire::encode_frame(&mut buf, 0, MSG_PROBE, ask);
+        wire::encode_frame(&mut buf, &node_frame(Body::Probe(ask.clone())));
         s.write_all(&buf).await.ok()?;
-        let mut hdr = [0u8; HEADER_LEN];
-        s.read_exact(&mut hdr).await.ok()?;
-        let h = Header::decode(&hdr);
-        if h.msg_type != MSG_PROBE_REPLY || h.len as usize > 1024 {
-            return None;
+        let body = read_frame(&mut s, MAX_PROBE_FRAME).await?;
+        match decode_node_frame(body)? {
+            Body::ProbeReply(r) => Some(r),
+            _ => None,
         }
-        let mut body = vec![0u8; h.len as usize];
-        s.read_exact(&mut body).await.ok()?;
-        <ipb::PeerProbeReply as prost::Message>::decode(body.as_slice()).ok()
     };
     tokio::time::timeout(Duration::from_secs(2), exchange)
         .await
@@ -2328,37 +2323,57 @@ async fn answer_probe(
     mut stream: TcpStream,
     reply: impl FnOnce(&ipb::PeerProbe) -> ipb::PeerProbeReply,
 ) {
-    let mut hdr = [0u8; HEADER_LEN];
-    if tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut hdr))
-        .await
-        .is_err()
-    {
+    let read = read_frame(&mut stream, MAX_PROBE_FRAME);
+    let Ok(Some(body)) = tokio::time::timeout(Duration::from_secs(2), read).await else {
         return;
+    };
+    if let Some(Body::Probe(ask)) = decode_node_frame(body) {
+        let _ = send_probe_reply(&mut stream, reply(&ask)).await;
     }
-    let h = Header::decode(&hdr);
-    if h.msg_type != MSG_PROBE {
-        return;
-    }
-    let _ = answer_probe_body(&mut stream, h, reply).await;
 }
 
-async fn answer_probe_body(
-    stream: &mut TcpStream,
-    h: Header,
-    reply: impl FnOnce(&ipb::PeerProbe) -> ipb::PeerProbeReply,
-) -> Option<()> {
-    if h.len as usize > 1024 {
+async fn send_probe_reply(stream: &mut TcpStream, reply: ipb::PeerProbeReply) -> Option<()> {
+    let mut buf = BytesMut::new();
+    wire::encode_frame(&mut buf, &node_frame(Body::ProbeReply(reply)));
+    stream.write_all(&buf).await.ok()
+}
+
+/// The largest probe or probe reply accepted.
+const MAX_PROBE_FRAME: usize = 1024;
+
+fn node_frame(body: Body) -> ipb::NodeFrame {
+    ipb::NodeFrame { body: Some(body) }
+}
+
+/// A frame's body as a node reads it; `None` if it does not decode or is
+/// empty.
+fn decode_node_frame(body: Bytes) -> Option<Body> {
+    <ipb::NodeFrame as prost::Message>::decode(body).ok()?.body
+}
+
+/// Read the next frame on a connection (R-WIRE-1): its encoded `Frame`,
+/// of at most `limit` bytes. `None` once the connection ends, or if it
+/// breaks the protocol.
+pub(crate) async fn read_frame(
+    rd: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: usize,
+) -> Option<Bytes> {
+    let mut prefix = wire::FramePrefix::default();
+    let len = loop {
+        if let Some(n) = prefix.push(rd.read_u8().await.ok()?).ok()? {
+            break n;
+        }
+    };
+    if len > limit as u64 {
         return None;
     }
-    let mut body = vec![0u8; h.len as usize];
-    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut body))
-        .await
-        .ok()?
-        .ok()?;
-    let ask = <ipb::PeerProbe as prost::Message>::decode(body.as_slice()).ok()?;
-    let mut buf = BytesMut::new();
-    wire::encode_frame(&mut buf, 0, MSG_PROBE_REPLY, &reply(&ask));
-    stream.write_all(&buf).await.ok()
+    // Grow the buffer as bytes arrive, rather than trusting the length
+    // for the allocation.
+    let mut body = Vec::with_capacity((len as usize).min(1 << 20));
+    match rd.take(len).read_to_end(&mut body).await {
+        Ok(n) if n as u64 == len => Some(Bytes::from(body)),
+        _ => None,
+    }
 }
 
 /// A node that joined tells its peers it is there, and where: once a second
@@ -2549,17 +2564,20 @@ fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Sender<PeerMsg>
                     continue;
                 }
             };
-            wire::encode_frame(&mut buf, 0, MSG_HELLO, &ipb::PeerHello { ranges });
+            wire::encode_frame(
+                &mut buf,
+                &node_frame(Body::Hello(ipb::PeerHello { ranges })),
+            );
             let (mut rd, mut wr) = stream.split();
             let mut scratch = [0u8; 64];
             loop {
                 tokio::select! {
                     m = rx.recv() => {
                         let Some(m) = m else { return };
-                        encode_peer(&mut buf, &m, hlc.peek());
+                        encode_peer(&mut buf, m, hlc.peek());
                         while buf.len() < (1 << 20) {
                             match rx.try_recv() {
-                                Ok(m) => encode_peer(&mut buf, &m, hlc.peek()),
+                                Ok(m) => encode_peer(&mut buf, m, hlc.peek()),
                                 Err(_) => break,
                             }
                         }
@@ -2603,37 +2621,38 @@ fn clock_jump(ahead: u64) {
     }
 }
 
-/// A frame between nodes: its body starts with the sender's HLC (R-TXN-7).
-fn encode_peer(buf: &mut BytesMut, m: &PeerMsg, hlc: u64) {
-    use bytes::BufMut;
-    let (kind, range, body) = match m {
+/// A frame between nodes, stamped with the sender's HLC (R-TXN-7).
+fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
+    use ipb::replica_message::Kind;
+    let (range, kind) = match m {
         PeerMsg::Raft(r, m) => (
-            MSG_RAFT,
-            *r,
-            m.write_to_bytes()
-                .expect("encoding a raft message into memory cannot fail"),
+            r,
+            Kind::Raft(Bytes::from(
+                m.write_to_bytes()
+                    .expect("encoding a raft message into memory cannot fail"),
+            )),
         ),
-        PeerMsg::Peer(r, m) => (MSG_PEER, *r, prost::Message::encode_to_vec(m)),
+        PeerMsg::Peer(r, m) => (r, Kind::Peer(m)),
     };
-    buf.put_u32(body.len() as u32 + 8);
-    // Between nodes, the request id names the range.
-    buf.put_u64(u64::from(range));
-    buf.put_u16(kind);
-    buf.put_u16(0);
-    buf.put_u64(hlc);
-    buf.extend_from_slice(&body);
+    let m = ipb::ReplicaMessage {
+        range,
+        hlc,
+        kind: Some(kind),
+    };
+    wire::encode_frame(buf, &node_frame(Body::Replica(m)));
 }
 
 async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
-    // A probe comes alone on a connection of its own (E-0114).
-    let mut first = [0u8; HEADER_LEN];
-    if stream.read_exact(&mut first).await.is_err() {
+    let Some(first) = read_frame(&mut stream, MAX_FRAME_BODY).await else {
         return;
-    }
-    let h = Header::decode(&first);
-    if h.msg_type == MSG_PROBE {
-        let _ = answer_probe_body(&mut stream, h, |p| ctx.probe_reply(p)).await;
+    };
+    let Some(first) = decode_node_frame(first.clone()).map(|b| (b, first)) else {
+        return;
+    };
+    // A probe comes alone on a connection of its own (E-0114).
+    if let Body::Probe(ask) = &first.0 {
+        let _ = send_probe_reply(&mut stream, ctx.probe_reply(ask)).await;
         return;
     }
     let mut first = Some(first);
@@ -2644,11 +2663,11 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
     let writer = tokio::spawn(async move {
         let mut buf = BytesMut::with_capacity(64 << 10);
         while let Some((id, resp)) = resp_rx.recv().await {
-            wire::encode_frame(&mut buf, id, MSG_RESPONSE, &resp);
+            wire::response_frame(&mut buf, id, resp);
             // Coalesce whatever else is ready into the same write.
             while buf.len() < (256 << 10) {
                 match resp_rx.try_recv() {
-                    Ok((id, resp)) => wire::encode_frame(&mut buf, id, MSG_RESPONSE, &resp),
+                    Ok((id, resp)) => wire::response_frame(&mut buf, id, resp),
                     Err(_) => break,
                 }
             }
@@ -2661,84 +2680,79 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
     let inflight = Arc::new(Semaphore::new(ctx.cfg.max_inflight_per_conn));
     // Whether the peer on this connection said hello with our range count.
     let mut hello_ok = false;
-    let mut hdr = [0u8; HEADER_LEN];
     loop {
-        if let Some(f) = first.take() {
-            hdr = f;
-        } else if rd.read_exact(&mut hdr).await.is_err() {
-            break;
-        }
-        let h = Header::decode(&hdr);
-        let limit = match h.msg_type {
-            MSG_REQUEST => MAX_FRAME_BODY,
-            MSG_RAFT | MSG_PEER | MSG_HELLO => MAX_PEER_FRAME,
-            _ => break, // protocol violation: drop the connection
+        let (frame, raw) = match first.take() {
+            Some(f) => f,
+            None => {
+                // Only a peer that said hello sends replica frames, which
+                // may be larger than a client's.
+                let limit = if hello_ok {
+                    MAX_PEER_FRAME
+                } else {
+                    MAX_FRAME_BODY
+                };
+                let Some(raw) = read_frame(&mut rd, limit).await else {
+                    break;
+                };
+                // A frame that does not decode breaks the protocol.
+                let Some(frame) = decode_node_frame(raw.clone()) else {
+                    break;
+                };
+                (frame, raw)
+            }
         };
-        if h.len as usize > limit {
-            break;
-        }
-        // Grow the buffer as bytes arrive, rather than trusting the
-        // header's length for the allocation.
-        let mut body = Vec::with_capacity((h.len as usize).min(1 << 20));
-        match (&mut rd).take(h.len as u64).read_to_end(&mut body).await {
-            Ok(n) if n == h.len as usize => {}
-            _ => break,
-        }
-        if h.msg_type == MSG_HELLO {
-            let Ok(hello) = <ipb::PeerHello as prost::Message>::decode(body.as_slice()) else {
-                break;
-            };
-            if hello.ranges != ctx.cfg.ranges {
-                // A configuration error, which no retry repairs: refuse the
-                // peer rather than let the two place keyspaces differently.
-                tracing::error!(
-                    peer_ranges = hello.ranges,
-                    ranges = ctx.cfg.ranges,
-                    "a peer has another range count: every node of a cluster needs the same --ranges"
-                );
-                break;
-            }
-            hello_ok = true;
-            continue;
-        }
-        if h.msg_type == MSG_RAFT || h.msg_type == MSG_PEER {
-            let Ok(range) = u32::try_from(h.request_id) else {
-                break;
-            };
-            // Only after a matching hello, so every range number is ours.
-            if !hello_ok || range >= ctx.cfg.ranges {
-                break;
-            }
-            // The sender's HLC first: one too far ahead is dropped, as
-            // a lost message (R-TXN-7).
-            let Some((ts, body)) = body.split_first_chunk::<8>() else {
-                break;
-            };
-            if let Err(ahead) = ctx.hlc.receive(u64::from_be_bytes(*ts)) {
-                clock_jump(ahead);
+        let req = match frame {
+            Body::Request(req) if raw.len() <= MAX_FRAME_BODY => req,
+            Body::Hello(hello) => {
+                if hello.ranges != ctx.cfg.ranges {
+                    // A configuration error, which no retry repairs: refuse
+                    // the peer rather than let the two place keyspaces
+                    // differently.
+                    tracing::error!(
+                        peer_ranges = hello.ranges,
+                        ranges = ctx.cfg.ranges,
+                        "a peer has another range count: every node of a cluster needs the same --ranges"
+                    );
+                    break;
+                }
+                hello_ok = true;
                 continue;
             }
-            let input = if h.msg_type == MSG_RAFT {
-                RaftMessage::parse_from_bytes(body)
-                    .map(|m| Input::Raft(range, m))
-                    .ok()
-            } else {
-                <ipb::PeerMessage as prost::Message>::decode(body)
-                    .map(|m| Input::Peer(range, m))
-                    .ok()
-            };
-            match input {
-                Some(i) => match ctx.input.try_send(i) {
-                    // A full queue drops the message; Raft retransmits.
-                    Ok(()) | Err(smpsc::TrySendError::Full(_)) => {}
-                    // This node stopped: close, so the peer reconnects to
-                    // whatever replaces it.
-                    Err(smpsc::TrySendError::Disconnected(_)) => break,
-                },
-                None => break,
+            Body::Replica(m) => {
+                let range = m.range;
+                // Only after a matching hello, so every range number is ours.
+                if !hello_ok || range >= ctx.cfg.ranges {
+                    break;
+                }
+                // One whose clock is too far ahead is dropped, as a lost
+                // message (R-TXN-7).
+                if let Err(ahead) = ctx.hlc.receive(m.hlc) {
+                    clock_jump(ahead);
+                    continue;
+                }
+                use ipb::replica_message::Kind;
+                let input = match m.kind {
+                    Some(Kind::Raft(b)) => RaftMessage::parse_from_bytes(&b)
+                        .map(|m| Input::Raft(range, m))
+                        .ok(),
+                    Some(Kind::Peer(p)) => Some(Input::Peer(range, p)),
+                    None => None,
+                };
+                match input {
+                    Some(i) => match ctx.input.try_send(i) {
+                        // A full queue drops the message; Raft retransmits.
+                        Ok(()) | Err(smpsc::TrySendError::Full(_)) => {}
+                        // This node stopped: close, so the peer reconnects
+                        // to whatever replaces it.
+                        Err(smpsc::TrySendError::Disconnected(_)) => break,
+                    },
+                    None => break,
+                }
+                continue;
             }
-            continue;
-        }
+            // Anything else here breaks the protocol: drop the connection.
+            _ => break,
+        };
         let Ok(permit) = inflight.clone().acquire_owned().await else {
             break;
         };
@@ -2747,11 +2761,13 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
         tokio::spawn(async move {
             let start = Instant::now();
             let mut op = metrics::INVALID;
-            let resp = match execute(&ctx, Bytes::from(body), h.flags, &mut op).await {
+            let id = req.id;
+            let resp = match execute(&ctx, req, raw, &mut op).await {
                 Ok(r) => r,
                 Err(e) => pb::Response {
-                    ts: 0,
+                    id: 0,
                     result: Some(pb::response::Result::Error(wire::error_to_pb(&e))),
+                    ..Default::default()
                 },
             };
             let code = match &resp.result {
@@ -2759,7 +2775,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
                 _ => None,
             };
             ctx.metrics.record(op, start.elapsed(), code);
-            let _ = resp_tx.send((h.request_id, resp)).await;
+            let _ = resp_tx.send((id, resp)).await;
             drop(permit);
         });
     }
@@ -3034,15 +3050,13 @@ async fn redirect(
     ctx: &Ctx,
     range: u32,
     req: Option<pb::Request>,
-    flags: u16,
+    no_forward: bool,
     deadline: Instant,
 ) -> Result<pb::Response, Error> {
     let leader = ctx.leaders[range as usize].load(Ordering::Relaxed);
     let addr = ctx.peer_addr(slot_of(leader)).filter(|_| leader != ctx.id);
     match (addr, req) {
-        (Some(addr), Some(req)) if flags & FLAG_NO_FORWARD == 0 => {
-            ctx.forwarder.forward(&addr, req, deadline).await
-        }
+        (Some(addr), Some(req)) if !no_forward => ctx.forwarder.forward(&addr, req, deadline).await,
         (addr, _) => Err(Error::NotLeader { leader: addr }),
     }
 }
@@ -3060,17 +3074,20 @@ async fn read_permit(ctx: &Ctx, range: u32, deadline: Instant) -> Result<(), Err
 
 /// Execute one request; `op` is set to its operation's index in
 /// [`metrics::OPS`] once it is decoded.
+///
+/// `raw` is the frame `req` came in: a request run again is decoded from
+/// it once more, rather than cloned up front for a retry that is rare.
 async fn execute(
     ctx: &Arc<Ctx>,
-    body: Bytes,
-    flags: u16,
+    req: pb::Request,
+    raw: Bytes,
     op_kind: &mut usize,
 ) -> Result<pb::Response, Error> {
-    let decode = |b: Bytes| {
-        pb::Request::decode(b)
-            .map_err(|e| Error::InvalidArgument(format!("undecodable request: {e}")))
+    let no_forward = req.no_forward;
+    let decode = move || match decode_node_frame(raw.clone()) {
+        Some(Body::Request(r)) => Ok(r),
+        _ => Err(Error::InvalidArgument("undecodable request".into())),
     };
-    let req = decode(body.clone())?;
     *op_kind = metrics::op_index(req.op.as_ref());
     let timeout = if req.timeout_ms == 0 {
         ctx.cfg.default_timeout
@@ -3078,7 +3095,7 @@ async fn execute(
         Duration::from_millis(req.timeout_ms as u64)
     };
     let deadline = Instant::now() + timeout;
-    run_waiting(ctx, req, flags, deadline, || decode(body.clone())).await
+    run_waiting(ctx, req, no_forward, deadline, decode).await
 }
 
 /// Run a request; one that meets a cross-range transaction's lock did
@@ -3089,7 +3106,7 @@ async fn execute(
 async fn run_waiting(
     ctx: &Arc<Ctx>,
     req: pb::Request,
-    flags: u16,
+    no_forward: bool,
     deadline: Instant,
     again: impl Fn() -> Result<pb::Request, Error>,
 ) -> Result<pb::Response, Error> {
@@ -3107,7 +3124,7 @@ async fn run_waiting(
             Some(r) => r,
             None => again()?,
         };
-        match run(ctx, req, flags, deadline).await {
+        match run(ctx, req, no_forward, deadline).await {
             Err(Error::Locked { anchor, id, .. }) => {
                 wait_for_lock(ctx, &mut waiting, (anchor, id), range, deadline).await?;
             }
@@ -3251,7 +3268,7 @@ async fn wait_for_lock(
 async fn run(
     ctx: &Arc<Ctx>,
     req: pb::Request,
-    flags: u16,
+    no_forward: bool,
     deadline: Instant,
 ) -> Result<pb::Response, Error> {
     use pb::request::Op;
@@ -3262,7 +3279,7 @@ async fn run(
     // and is answered `NotLeader`. A read that need not be strong runs
     // here first (R-CONS-3).
     let feed = matches!(req.op, Some(Op::Changes(_)));
-    if flags & FLAG_NO_FORWARD == 0
+    if !no_forward
         && mode.is_none()
         && !feed
         && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
@@ -3344,6 +3361,7 @@ async fn run(
                 })
                 .collect();
             return Ok(pb::Response {
+                id: 0,
                 ts: 0,
                 result: Some(R::Topology(pb::TopologyResponse {
                     ranges: ctx.cfg.ranges,
@@ -3358,9 +3376,12 @@ async fn run(
             let (rec, ts) = match fresh(ctx, db, range, mode, None)? {
                 Fresh::At(at) => (at.get(&g.keyspace, &pk)?, at.ts()),
                 Fresh::Strong => strong_read(ctx, range, deadline, strong).await?,
-                Fresh::Elsewhere => return redirect(ctx, range, original, flags, deadline).await,
+                Fresh::Elsewhere => {
+                    return redirect(ctx, range, original, no_forward, deadline).await;
+                }
             };
             return Ok(pb::Response {
+                id: 0,
                 ts,
                 result: Some(R::Get(pb::GetResponse {
                     record: rec.map(wire::record_to_pb),
@@ -3380,9 +3401,12 @@ async fn run(
             let (recs, ts) = match fresh(ctx, db, range, mode, None)? {
                 Fresh::At(at) => (at.get_many(&g.keyspace, &pks, budget)?, at.ts()),
                 Fresh::Strong => strong_read(ctx, range, deadline, strong).await?,
-                Fresh::Elsewhere => return redirect(ctx, range, original, flags, deadline).await,
+                Fresh::Elsewhere => {
+                    return redirect(ctx, range, original, no_forward, deadline).await;
+                }
             };
             return Ok(pb::Response {
+                id: 0,
                 ts,
                 result: Some(R::GetMany(pb::GetManyResponse {
                     records: recs
@@ -3395,8 +3419,9 @@ async fn run(
             });
         }
         Op::WriteMany(w) => {
-            let results = write_many(ctx, w.ops, flags, deadline).await?;
+            let results = write_many(ctx, w.ops, no_forward, deadline).await?;
             return Ok(pb::Response {
+                id: 0,
                 ts: results.iter().map(|r| r.ts).max().unwrap_or(0),
                 result: Some(R::WriteMany(pb::WriteManyResponse { results })),
             });
@@ -3404,7 +3429,7 @@ async fn run(
         Op::DeleteRange(d) => {
             // The leader picks the records: a follower's state may lag.
             if ctx.leaders[range as usize].load(Ordering::Relaxed) != ctx.id {
-                return redirect(ctx, range, None, flags, deadline).await;
+                return redirect(ctx, range, None, no_forward, deadline).await;
             }
             let start = wire::bound_from_pb(d.start)?;
             let end = wire::bound_from_pb(d.end)?;
@@ -3431,6 +3456,8 @@ async fn run(
                 .items
                 .iter()
                 .map(|i| pb::Request {
+                    id: 0,
+                    no_forward: false,
                     op: Some(Op::Delete(pb::DeleteRequest {
                         keyspace: d.keyspace.clone(),
                         pk: Some(wire::tuple_to_pb(&i.record.pk)),
@@ -3439,7 +3466,7 @@ async fn run(
                     ..Default::default()
                 })
                 .collect();
-            let results = write_many(ctx, ops, flags, deadline).await?;
+            let results = write_many(ctx, ops, no_forward, deadline).await?;
             let mut deleted = 0;
             let mut ts = 0;
             for r in results {
@@ -3451,6 +3478,7 @@ async fn run(
                 }
             }
             return Ok(pb::Response {
+                id: 0,
                 ts,
                 result: Some(R::DeleteRange(pb::DeleteRangeResponse {
                     deleted,
@@ -3464,9 +3492,12 @@ async fn run(
             let (rec, ts) = match fresh(ctx, db, range, mode, None)? {
                 Fresh::At(at) => (at.get_by(&g.keyspace, &g.index, &key)?, at.ts()),
                 Fresh::Strong => strong_read(ctx, range, deadline, strong).await?,
-                Fresh::Elsewhere => return redirect(ctx, range, original, flags, deadline).await,
+                Fresh::Elsewhere => {
+                    return redirect(ctx, range, original, no_forward, deadline).await;
+                }
             };
             return Ok(pb::Response {
+                id: 0,
                 ts,
                 result: Some(R::Get(pb::GetResponse {
                     record: rec.map(wire::record_to_pb),
@@ -3501,7 +3532,9 @@ async fn run(
             let page = match fresh(ctx, db, range, mode, at_cursor)? {
                 Fresh::At(at) => at.scan(&req)?,
                 Fresh::Strong => strong_read(ctx, range, deadline, || db.scan(&req)).await?,
-                Fresh::Elsewhere => return redirect(ctx, range, original, flags, deadline).await,
+                Fresh::Elsewhere => {
+                    return redirect(ctx, range, original, no_forward, deadline).await;
+                }
             };
             if page.cursor.is_some() && at_cursor.is_none() {
                 db.hold_snapshot(page.ts, ctx.hlc.now());
@@ -3515,6 +3548,7 @@ async fn run(
                 })
                 .collect();
             return Ok(pb::Response {
+                id: 0,
                 ts: page.ts,
                 result: Some(R::Scan(pb::ScanResponse {
                     items,
@@ -3541,11 +3575,12 @@ async fn run(
                     return Err(e);
                 }
                 Err(Error::NotResolved { .. } | Error::Locked { .. }) => {
-                    return redirect(ctx, range, original, flags, deadline).await;
+                    return redirect(ctx, range, original, no_forward, deadline).await;
                 }
                 Err(e) => return Err(e),
             };
             return Ok(pb::Response {
+                id: 0,
                 // A page reports its watermark instead.
                 ts: 0,
                 result: Some(R::Changes(wire::changes_page_to_pb(page))),
@@ -3582,9 +3617,10 @@ async fn run(
         Op::Nodes(n) => {
             if n.action() == pb::nodes_request::Action::List {
                 if ctx.leaders[range as usize].load(Ordering::Relaxed) != ctx.id {
-                    return redirect(ctx, range, original, flags, deadline).await;
+                    return redirect(ctx, range, original, no_forward, deadline).await;
                 }
                 return Ok(pb::Response {
+                    id: 0,
                     ts: 0,
                     result: Some(R::Nodes(node_list(ctx))),
                 });
@@ -3602,6 +3638,7 @@ async fn run(
                 // deduplicated by its session (T-059).
                 let (o, ts) = coordinate(ctx, parts, deadline).await?;
                 return Ok(pb::Response {
+                    id: 0,
                     ts,
                     result: Some(R::Txn(wire::txn_outcome_to_pb(o))),
                 });
@@ -3674,6 +3711,7 @@ async fn run(
     }
     if lists {
         return Ok(pb::Response {
+            id: 0,
             ts: 0,
             result: Some(R::Nodes(node_list(ctx))),
         });
@@ -3684,6 +3722,7 @@ async fn run(
     // session's as it was.
     let ts = db.applied_ts().unwrap_or(0);
     Ok(pb::Response {
+        id: 0,
         ts,
         result: Some(match r {
             Reply::Write(w) => R::Write(wire::write_outcome_to_pb(w)),
@@ -3704,16 +3743,16 @@ async fn run(
 fn write_many(
     ctx: &Arc<Ctx>,
     ops: Vec<pb::Request>,
-    flags: u16,
+    no_forward: bool,
     deadline: Instant,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<pb::Response>, Error>> + Send + '_>> {
-    Box::pin(write_many_inner(ctx, ops, flags, deadline))
+    Box::pin(write_many_inner(ctx, ops, no_forward, deadline))
 }
 
 async fn write_many_inner(
     ctx: &Arc<Ctx>,
     ops: Vec<pb::Request>,
-    flags: u16,
+    no_forward: bool,
     deadline: Instant,
 ) -> Result<Vec<pb::Response>, Error> {
     use pb::request::Op;
@@ -3737,7 +3776,7 @@ async fn write_many_inner(
         // As a request of its own: it waits for locks and installs too.
         set.spawn(async move {
             let again = op.clone();
-            let r = Box::pin(run_waiting(&ctx, op, flags, deadline, move || {
+            let r = Box::pin(run_waiting(&ctx, op, no_forward, deadline, move || {
                 Ok(again.clone())
             }))
             .await;
@@ -3753,6 +3792,7 @@ async fn write_many_inner(
             return Err(e);
         }
         out[i] = Some(r.unwrap_or_else(|e| pb::Response {
+            id: 0,
             ts: 0,
             result: Some(pb::response::Result::Error(wire::error_to_pb(&e))),
         }));
@@ -3814,6 +3854,8 @@ async fn report_zone(ctx: Arc<Ctx>, zone: String) {
             pause = ZONE_REPORT_EVERY;
         } else {
             let req = pb::Request {
+                id: 0,
+                no_forward: false,
                 op: Some(pb::request::Op::Nodes(pb::NodesRequest {
                     action: pb::nodes_request::Action::Zone as i32,
                     slots: vec![ctx.cfg.id],
@@ -3823,7 +3865,7 @@ async fn report_zone(ctx: Arc<Ctx>, zone: String) {
             };
             let deadline = Instant::now() + Duration::from_secs(5);
             // Until the cluster has formed, this fails: try again soon.
-            if run(&ctx, req, 0, deadline).await.is_ok() {
+            if run(&ctx, req, false, deadline).await.is_ok() {
                 pause = ZONE_REPORT_EVERY;
             }
         }
@@ -3894,6 +3936,8 @@ async fn cross_at(
         let mut i = 0;
         while i < tries.len() && Instant::now() < deadline {
             let req = pb::Request {
+                id: 0,
+                no_forward: false,
                 timeout_ms: deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis()

@@ -1,5 +1,5 @@
 //! The Zeta wire protocol (SPEC R-WIRE-1): protobuf messages generated from
-//! `proto/zeta/v1/zeta.proto`, the frame header, and conversions between
+//! `proto/zeta/v1/zeta.proto`, framing, and conversions between
 //! wire messages and core types.
 
 use std::ops::Bound;
@@ -31,71 +31,74 @@ pub use generated::zeta::v1 as pb;
 
 // ---- framing -------------------------------------------------------------
 
-pub const HEADER_LEN: usize = 16;
 /// Largest accepted frame body. Bounds per-connection memory (SPEC §4.2).
 pub const MAX_FRAME_BODY: usize = 8 << 20;
-pub const MSG_REQUEST: u16 = 1;
-pub const MSG_RESPONSE: u16 = 2;
-/// Node to node: a Raft message (raft-rs `eraftpb::Message`). In node to
-/// node frames the header's request id is the range the message is for.
-pub const MSG_RAFT: u16 = 3;
-/// Node to node: Zeta's own messages between replicas (`ipb::PeerMessage`):
-/// snapshot fetches and storage debt.
-pub const MSG_PEER: u16 = 4;
-/// Node to node: the first frame on a connection (`ipb::PeerHello`), which
-/// the receiver checks before it accepts `MSG_RAFT` or `MSG_PEER` frames.
-pub const MSG_HELLO: u16 = 5;
-/// Node to node, on a connection of its own: a `ipb::PeerProbe`, answered
-/// with one `MSG_PROBE_REPLY` frame (`ipb::PeerProbeReply`), after which
-/// the connection closes.
-pub const MSG_PROBE: u16 = 6;
-pub const MSG_PROBE_REPLY: u16 = 7;
+/// The byte before every frame: field 1 of `Stream`, length-delimited.
+pub const FRAME_TAG: u8 = 0x0A;
 
-/// Request flag: answer `NOT_LEADER` with the leader's address rather than
-/// forward the request to it (R-WIRE-2). Smart clients set it, since they
-/// learn leaders from the answer, and so does a node forwarding a request,
-/// so a request is forwarded at most once.
-pub const FLAG_NO_FORWARD: u16 = 1;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Header {
-    pub len: u32,
-    pub request_id: u64,
-    pub msg_type: u16,
-    pub flags: u16,
+/// Append one frame (`pb::Frame` or `ipb::NodeFrame`) to `out`, as an
+/// element of the endless `Stream { repeated Frame frame = 1; }` that a
+/// connection carries (R-WIRE-1).
+pub fn encode_frame(out: &mut BytesMut, frame: &impl Message) {
+    let len = frame.encoded_len();
+    out.reserve(1 + prost::length_delimiter_len(len) + len);
+    out.put_u8(FRAME_TAG);
+    frame
+        .encode_length_delimited(out)
+        .expect("BytesMut grows as needed");
 }
 
-impl Header {
-    pub fn decode(b: &[u8; HEADER_LEN]) -> Header {
-        Header {
-            len: u32::from_be_bytes(b[0..4].try_into().expect("4 bytes")),
-            request_id: u64::from_be_bytes(b[4..12].try_into().expect("8 bytes")),
-            msg_type: u16::from_be_bytes(b[12..14].try_into().expect("2 bytes")),
-            flags: u16::from_be_bytes(b[14..16].try_into().expect("2 bytes")),
+/// A frame holding `req`, sent as request `id`.
+pub fn request_frame(out: &mut BytesMut, id: u64, no_forward: bool, mut req: pb::Request) {
+    req.id = id;
+    req.no_forward = no_forward;
+    encode_frame(
+        out,
+        &pb::Frame {
+            body: Some(pb::frame::Body::Request(req)),
+        },
+    );
+}
+
+/// A frame holding `resp`, the answer to request `id`.
+pub fn response_frame(out: &mut BytesMut, id: u64, mut resp: pb::Response) {
+    resp.id = id;
+    encode_frame(
+        out,
+        &pb::Frame {
+            body: Some(pb::frame::Body::Response(resp)),
+        },
+    );
+}
+
+/// A frame's prefix (its tag and length), read one byte at a time, so
+/// the length can be checked against a limit before the body is read.
+#[derive(Debug, Default)]
+pub struct FramePrefix {
+    read: u32,
+    len: u64,
+}
+
+impl FramePrefix {
+    /// Take the prefix's next byte: the frame's body length once the
+    /// prefix is complete, or an error if it is not a frame's prefix.
+    pub fn push(&mut self, b: u8) -> Result<Option<u64>, Error> {
+        let n = self.read;
+        self.read += 1;
+        if n == 0 {
+            return if b == FRAME_TAG {
+                Ok(None)
+            } else {
+                Err(bad("frame tag"))
+            };
         }
+        // A u64 varint has at most ten bytes.
+        if n > 10 {
+            return Err(bad("frame length"));
+        }
+        self.len |= u64::from(b & 0x7f) << (7 * (n - 1));
+        Ok((b & 0x80 == 0).then_some(self.len))
     }
-}
-
-/// Append a complete frame (header and body) to `out`.
-pub fn encode_frame(out: &mut BytesMut, request_id: u64, msg_type: u16, msg: &impl Message) {
-    encode_frame_with(out, request_id, msg_type, 0, msg);
-}
-
-/// [`encode_frame`] with header flags (`FLAG_*`).
-pub fn encode_frame_with(
-    out: &mut BytesMut,
-    request_id: u64,
-    msg_type: u16,
-    flags: u16,
-    msg: &impl Message,
-) {
-    let len = msg.encoded_len();
-    out.reserve(HEADER_LEN + len);
-    out.put_u32(len as u32);
-    out.put_u64(request_id);
-    out.put_u16(msg_type);
-    out.put_u16(flags);
-    msg.encode(out).expect("BytesMut grows as needed");
 }
 
 // ---- core <-> wire conversions --------------------------------------------
@@ -1309,29 +1312,63 @@ mod tests {
         }
     }
 
+    /// A connection is one protobuf `Stream { repeated Frame frame = 1; }`:
+    /// frames written one after another decode as its elements.
+    // spec: R-WIRE-1
     #[test]
-    fn frame_header() {
-        let mut out = BytesMut::new();
-        let msg = pb::Request {
-            origin: None,
-            read: None,
+    fn frames_form_a_protobuf_stream() {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct Stream {
+            #[prost(message, repeated, tag = "1")]
+            frame: Vec<ipb::NodeFrame>,
+        }
+        let req = pb::Request {
             timeout_ms: 5,
             op: Some(pb::request::Op::Get(pb::GetRequest {
                 keyspace: "a".into(),
                 pk: Some(tuple_to_pb(&tuple![1u64])),
             })),
+            ..Default::default()
         };
-        encode_frame(&mut out, 42, MSG_REQUEST, &msg);
-        let h = Header::decode(out[..HEADER_LEN].try_into().unwrap());
-        assert_eq!(
-            h,
-            Header {
-                len: (out.len() - HEADER_LEN) as u32,
-                request_id: 42,
-                msg_type: MSG_REQUEST,
-                flags: 0
-            }
+        let mut out = BytesMut::new();
+        request_frame(&mut out, 42, true, req.clone());
+        response_frame(&mut out, 7, pb::Response::default());
+        let replica = ipb::ReplicaMessage {
+            range: 3,
+            hlc: 1 << 56,
+            kind: Some(ipb::replica_message::Kind::Raft(Bytes::from_static(b"x"))),
+        };
+        encode_frame(
+            &mut out,
+            &ipb::NodeFrame {
+                body: Some(ipb::node_frame::Body::Replica(replica.clone())),
+            },
         );
-        assert_eq!(pb::Request::decode(&out[HEADER_LEN..]).unwrap(), msg);
+        let s = Stream::decode(&out[..]).unwrap();
+        use ipb::node_frame::Body;
+        let want_req = pb::Request {
+            id: 42,
+            no_forward: true,
+            ..req
+        };
+        assert_eq!(s.frame[0].body, Some(Body::Request(want_req)));
+        let want_resp = pb::Response {
+            id: 7,
+            ..Default::default()
+        };
+        assert_eq!(s.frame[1].body, Some(Body::Response(want_resp)));
+        assert_eq!(s.frame[2].body, Some(Body::Replica(replica)));
+
+        // The prefix reader finds each frame's length.
+        let mut p = FramePrefix::default();
+        let mut at = 0;
+        let len = loop {
+            if let Some(n) = p.push(out[at]).unwrap() {
+                break n as usize;
+            }
+            at += 1;
+        };
+        assert!(pb::Frame::decode(&out[at + 1..at + 1 + len]).is_ok());
+        assert!(FramePrefix::default().push(0x0B).is_err());
     }
 }

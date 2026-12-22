@@ -108,7 +108,7 @@ flowchart LR
   STG --> ENG
   RT -->|"Raft messages"| PT
   PT --> PEER
-  PEER -->|"MSG_RAFT, MSG_PEER"| NET
+  PEER -->|"replica frames"| NET
 ```
 
 Look at the two paths out of the network tasks. Writes go through the
@@ -143,7 +143,7 @@ flowchart TD
   KIND -->|"session, bounded or as_of read,<br/>change feed page"| ANY["send to the next node in turn,<br/>or the next live node in the<br/>client's zone with prefer_zone"]
   LDR --> SRV{"does this node<br/>lead the range?"}
   SRV -->|"yes"| RUN["serve it"]
-  SRV -->|"no, FLAG_NO_FORWARD set"| NL["answer NOT_LEADER<br/>with the leader's address"]
+  SRV -->|"no, no_forward set"| NL["answer NOT_LEADER<br/>with the leader's address"]
   SRV -->|"no, flag not set"| FWD["forward once to the leader"]
   NL -->|"client retries"| LDR
 ```
@@ -162,8 +162,8 @@ On the server side (`forward.rs`, R-WIRE-2):
   knows of, over one multiplexed connection per peer, keeping the
   request's deadline and origin. With no leader known it answers
   `NotLeader`.
-- A request with `FLAG_NO_FORWARD` in its frame header is redirected
-  instead. The Rust client sets the flag because it follows leaders
+- A request with `no_forward` set is redirected
+  instead. The Rust client sets it because it follows leaders
   itself. A forwarding node sets it too, so a request is forwarded at
   most once.
 - `zeta_proto::request_range` maps each request to its range, for both
@@ -208,7 +208,7 @@ Arrows point from a crate to what it depends on.
 | Crate | Responsibility | Depends on |
 |---|---|---|
 | `zeta-core` | Tuple encoding, data model, engine (`Db`), the log-structured storage engine (`lsm/`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
-| `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands (`zeta.internal.v1`); frame header; conversions. | zeta-core, prost, bytes |
+| `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix (`statvfs`; Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads from the client's zone (`prefer_zone`, E-0155); bulk `get_many`, `write_many`, `load`, `delete_range` (R-API-8). | zeta-core, zeta-proto, tokio |
@@ -627,8 +627,8 @@ sequenceDiagram
   another snapshot.
 - **No fetch needed.** A snapshot Raft would not need (the follower
   already has its entry, or committed past it) goes straight to Raft.
-- Peer frames: Raft's message is `MSG_RAFT`; the fetch and chunks are
-  `MSG_PEER` frames (`ipb::PeerMessage`).
+- Peer frames: Raft's message and the fetch and chunks
+  (`ipb::PeerMessage`) each travel in a `ReplicaMessage` frame.
 
 #### Recovery
 
@@ -1048,7 +1048,7 @@ incarnation above them, recorded in the data directory's `NODE` file
 so every replica of a slot is reached at its address. Raft messages for
 another replica of this node's own slot are dropped.
 
-Each peer connection opens with a hello (`MSG_HELLO`) carrying the
+Each peer connection opens with a hello frame carrying the
 sender's range count, and a node refuses a peer whose count differs.
 
 #### Starting with empty data
@@ -1059,7 +1059,7 @@ It binds its listener first, then asks every peer.
 ```mermaid
 flowchart TD
   S["node starts with empty data"] --> B["bind the listener"]
-  B --> P["probe every peer<br/>(MSG_PROBE, one exchange<br/>on a connection of its own)"]
+  B --> P["probe every peer<br/>(a probe, one exchange<br/>on a connection of its own)"]
   P --> Q{"answers?"}
   Q -->|"all answer empty or founding"| F["found the cluster:<br/>every slot's incarnation 0 is a voter"]
   Q -->|"one answers formed"| J["join: random incarnation, no voters"]
@@ -1461,28 +1461,32 @@ Clients and nodes talk over one framed protocol on one port. The schema is
 `crates/zeta-proto/proto/zeta/v1/zeta.proto`; the replication commands are
 in `zeta.internal.v1`.
 
-A frame is a 16-byte header and one protobuf message:
+Each direction of a connection is one endless protobuf message,
+`Stream { repeated Frame frame = 1; }`, so every frame is a tag byte, a
+varint length and one `Frame` (E-0192):
 
 ```text
- 0         4                12        14        16
- +---------+-----------------+---------+---------+------------------------+
- | length  | request id      | type    | flags   | protobuf message ...   |
- | u32     | u64             | u16     | u16     |                        |
- +---------+-----------------+---------+---------+------------------------+
+ +------+----------------+------------------------------------------+
+ | 0x0A | length, varint | Frame { oneof body }                      |
+ +------+----------------+------------------------------------------+
 ```
 
-Requests are multiplexed and may complete out of order. Between nodes,
-the request id names the range.
+The reader checks the length against the limit (8 MiB for clients, 32 MiB
+on a peer connection after its hello) before reading the body. Requests
+carry their own `id` (`fixed64`), which the response echoes; they are
+multiplexed and may complete out of order. Nodes decode every frame as
+`ipb::NodeFrame`, a superset of the public `pb::Frame`:
 
-| Frame type | Between | Carries |
+| `NodeFrame` field | Between | Carries |
 |---|---|---|
-| `MSG_REQUEST` (1), `MSG_RESPONSE` (2) | client and node, node and node (forwarding) | a request or a response |
-| `MSG_RAFT` (3) | nodes | a raft-rs message for one range |
-| `MSG_PEER` (4) | nodes | `ipb::PeerMessage`: a snapshot fetch, a snapshot chunk, or a `PeerStatus` (storage debt) |
-| `MSG_HELLO` (5) | nodes | the first frame on a peer connection, with the sender's range count |
-| `MSG_PROBE` (6), `MSG_PROBE_REPLY` (7) | nodes | one start-up probe exchange, on a connection of its own |
+| `request` (1), `response` (2) | client and node, node and node (forwarding) | a request or a response; the public `Frame` has only these |
+| `replica` (3) | nodes | `ReplicaMessage`: the range (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch, a snapshot chunk, or a `PeerStatus` with storage debt) |
+| `hello` (4) | nodes | the first frame on a peer connection, with the sender's range count |
+| `probe` (5), `probe_reply` (6) | nodes | one start-up probe exchange, on a connection of its own |
 
-The only flag is `FLAG_NO_FORWARD` (§1.2).
+`Request.no_forward` asks for a redirect rather than forwarding (§1.2).
+HLC timestamps in `zeta.v1` are `fixed64`: they are always near 2^56, where
+a varint takes 8 or 9 bytes.
 
 | Request op | Number | Notes |
 |---|---|---|

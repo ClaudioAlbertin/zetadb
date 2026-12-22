@@ -37,7 +37,7 @@ In scope:
 - **Storage.** A provisional storage engine behind a trait, with group commit.
   It runs on a simulated disk in tests. This is a stepping stone, not the
   answer to Q-5.
-- **Network.** The native protocol: our own framing around protobuf bodies
+- **Network.** The native protocol: a stream of protobuf frames
   (R-WIRE-1). A server binary and a Rust client.
 - **Bounded server.** Request deadlines (R-API-3) and load shedding on bounded
   queues (R-LAT-2).

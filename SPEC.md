@@ -496,13 +496,23 @@ keeps the guarantee of R-CONS-1.
 
 ### 3.4 Wire protocol and clients [PROPOSED]
 
-- **R-WIRE-1** **Native protocol: our own framing around protobuf messages.**
+- **R-WIRE-1** **Native protocol: protobuf throughout.**
   - **Transport.** TCP, with TLS optional. The exact frame and message
     definitions are `crates/zeta-proto/proto/zeta/v1/zeta.proto`, which is
     normative.
-  - **Framing.** Each frame is a fixed header (length, request id, message
-    type, flags) followed by a body. Frames are multiplexed and pipelined over
-    one connection, and responses may arrive out of order.
+  - **Framing.** Each direction of a connection is one endless protobuf
+    message, `Stream { repeated Frame frame = 1; }`: every frame is the
+    byte 0x0A (field 1, length-delimited), its length as a varint, then
+    one `Frame`, whose `oneof` holds a request or a response. Nothing is
+    encoded by hand. A request carries its own `id`, which its response
+    echoes; frames are multiplexed and pipelined over one connection, and
+    responses may arrive out of order. A frame longer than 8 MiB is
+    refused from its length, before its body is read, by closing the
+    connection; so is a frame that does not decode.
+
+    ```text
+    0x0A | varint length | Frame { request | response }
+    ```
   - **Bodies.** Every message body is **standard protobuf (proto3)**, defined
     in `.proto` files that are the published API schema. Any protobuf tool can
     decode the messages, and clients in any language get generated code.
@@ -513,13 +523,18 @@ keeps the guarantee of R-CONS-1.
     exactly the protobuf wire format (R-EXEC-2).
   - **Evolution.** The protocol evolves by protobuf's own rules: field numbers
     are never reused, and unknown fields are ignored.
-  - **Between nodes.** Nodes use the same framing for Raft messages and
-    their own replication messages; there the header's request id names
-    the range the message is for. A node opens each connection to a peer
-    with a hello naming its range count; the peer closes a connection
-    whose count differs from its own, or that sends Raft or replication
-    messages before a hello, since nodes with different counts would place
-    keyspaces in different ranges.
+  - **Between nodes.** Nodes read and write the same stream, with frames
+    of `zeta.internal.v1.NodeFrame`, a superset of `Frame` that adds a
+    replica message, a hello, a probe and a probe reply in fields the
+    public `Frame` reserves. A replica message names its range, carries
+    the sender's HLC (R-TXN-7) and holds either a Raft message (raft-rs's
+    own encoding, as `bytes`) or one of Zeta's replication messages. A
+    node opens each connection to a peer with a hello naming its range
+    count; the peer closes a connection whose count differs from its own,
+    or that sends replica messages before a hello, since nodes with
+    different counts would place keyspaces in different ranges. A probe
+    comes alone on a connection of its own, and is answered with one
+    probe reply, after which the connection closes.
 - **R-WIRE-5** **gRPC gateway.** Each node also exposes the same `.proto`
   services over gRPC. It is for tooling (`grpcurl`, Postman, service meshes)
   and for languages that have no native client yet. It has the same semantics
@@ -528,9 +543,9 @@ keeps the guarantee of R-CONS-1.
   each request straight to a node that can serve it, which saves a network
   hop. Any node also accepts any request and forwards it, so a simple client
   works too, and a stale map costs a redirect, never a wrong answer.
-  - A request whose frame sets the `NO_FORWARD` flag is answered
+  - A request with `no_forward` set is answered
     `NOT_LEADER` with the leader's address instead, so a smart client
-    learns where to go. A node forwarding a request sets the flag, so a
+    learns where to go. A node forwarding a request sets it, so a
     request is forwarded at most once.
   - A forwarded request keeps its deadline and its origin (R-API-6). If
     the forwarding node loses its connection to the leader after sending,

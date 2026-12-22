@@ -567,42 +567,54 @@ async fn raw_call_on(
     origin: Option<Origin>,
     op: zeta_proto::pb::request::Op,
 ) -> zeta_proto::pb::Response {
-    raw_call_flags(s, origin, op, 0).await
+    raw_call_flags(s, origin, op, false).await
 }
 
 async fn raw_call_flags(
     s: &mut tokio::net::TcpStream,
     origin: Option<Origin>,
     op: zeta_proto::pb::request::Op,
-    flags: u16,
+    no_forward: bool,
 ) -> zeta_proto::pb::Response {
     use zeta_proto::{self as wire, pb};
     let req = pb::Request {
+        id: 0,
+        no_forward: false,
         timeout_ms: 5000,
         origin: origin.map(wire::origin_to_pb),
         read: None,
         op: Some(op),
     };
-    raw_request(s, &req, flags).await
+    raw_request(s, &req, no_forward).await
 }
 
 async fn raw_request(
     s: &mut tokio::net::TcpStream,
     req: &zeta_proto::pb::Request,
-    flags: u16,
+    no_forward: bool,
 ) -> zeta_proto::pb::Response {
     use prost::Message;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zeta_proto::{self as wire, pb};
     let mut out = bytes::BytesMut::new();
-    wire::encode_frame_with(&mut out, 1, wire::MSG_REQUEST, flags, req);
+    wire::request_frame(&mut out, 1, no_forward, req.clone());
     s.write_all(&out).await.unwrap();
-    let mut h = [0u8; wire::HEADER_LEN];
-    s.read_exact(&mut h).await.unwrap();
-    let h = wire::Header::decode(&h);
-    let mut body = vec![0u8; h.len as usize];
+    // The frame's tag, its length as a varint, then the frame.
+    let mut prefix = wire::FramePrefix::default();
+    let len = loop {
+        if let Some(n) = prefix.push(s.read_u8().await.unwrap()).unwrap() {
+            break n as usize;
+        }
+    };
+    let mut body = vec![0u8; len];
     s.read_exact(&mut body).await.unwrap();
-    pb::Response::decode(&body[..]).unwrap()
+    match pb::Frame::decode(&body[..]).unwrap().body {
+        Some(pb::frame::Body::Response(r)) => {
+            assert_eq!(r.id, 1);
+            r
+        }
+        b => panic!("not a response: {b:?}"),
+    }
 }
 
 /// A write sent twice in a session with the same sequence number, as a
@@ -1424,7 +1436,7 @@ async fn any_node_forwards_to_the_range_leader() {
         keyspace: names[0].clone(),
         pk: Some(wire::tuple_to_pb(&tuple![1u64])),
     });
-    let r = raw_call_flags(&mut s, None, get, wire::FLAG_NO_FORWARD).await;
+    let r = raw_call_flags(&mut s, None, get, true).await;
     let Some(pb::response::Result::Error(e)) = r.result else {
         panic!("{r:?}");
     };
@@ -2084,22 +2096,24 @@ async fn a_cluster_grows_by_a_node() {
     check_values(&c, 400).await;
 }
 
-/// A read in a mode on node `addr`, with `flags`.
+/// A read in a mode on node `addr`, asked not to be forwarded if `no_forward`.
 async fn raw_read(
     addr: std::net::SocketAddr,
     mode: zeta_proto::pb::read_mode::Mode,
     op: zeta_proto::pb::request::Op,
-    flags: u16,
+    no_forward: bool,
 ) -> zeta_proto::pb::Response {
     use zeta_proto::pb;
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     let req = pb::Request {
+        id: 0,
+        no_forward: false,
         timeout_ms: 5000,
         origin: None,
         read: Some(pb::ReadMode { mode: Some(mode) }),
         op: Some(op),
     };
-    raw_request(&mut s, &req, flags).await
+    raw_request(&mut s, &req, no_forward).await
 }
 
 /// Reads in every mode (R-CONS-3): a follower serves a snapshot it has
@@ -2203,13 +2217,7 @@ async fn reads_in_every_mode() {
     let (t, _) = stamps[5];
     let mut served = None;
     for _ in 0..200 {
-        let r = raw_read(
-            addr(follower),
-            pb::read_mode::Mode::AsOf(t),
-            get(),
-            wire::FLAG_NO_FORWARD,
-        )
-        .await;
+        let r = raw_read(addr(follower), pb::read_mode::Mode::AsOf(t), get(), true).await;
         match r.result {
             Some(pb::response::Result::Get(g)) => {
                 served = Some((g, r.ts));
@@ -2231,7 +2239,7 @@ async fn reads_in_every_mode() {
         .unwrap()
         .as_millis() as u64;
     let ahead = pb::read_mode::Mode::Session(hlc::from_millis(wall + 400));
-    let r = raw_read(addr(follower), ahead, get(), wire::FLAG_NO_FORWARD).await;
+    let r = raw_read(addr(follower), ahead, get(), true).await;
     let Some(pb::response::Result::Error(e)) = r.result else {
         panic!("{r:?}")
     };
@@ -2239,12 +2247,12 @@ async fn reads_in_every_mode() {
     assert_eq!(e.message, peers[&leader]);
     // So does a timestamp it has not resolved: never an older snapshot.
     let later = pb::read_mode::Mode::AsOf(hlc::from_millis(wall + 800));
-    let r = raw_read(addr(follower), later, get(), wire::FLAG_NO_FORWARD).await;
+    let r = raw_read(addr(follower), later, get(), true).await;
     let Some(pb::response::Result::Error(e)) = r.result else {
         panic!("{r:?}")
     };
     assert_eq!(e.code, pb::ErrorCode::NotLeader as i32);
-    let r = raw_read(addr(follower), ahead, get(), 0).await;
+    let r = raw_read(addr(follower), ahead, get(), false).await;
     let Some(pb::response::Result::Get(g)) = r.result else {
         panic!("{r:?}")
     };
@@ -2263,7 +2271,7 @@ async fn reads_in_every_mode() {
             pb::read_mode::Mode::Session(u64::MAX / 2),
             pb::read_mode::Mode::AsOf(hlc::from_millis(wall + 60_000)),
         ] {
-            let r = raw_read(addr(id), forged, get(), 0).await;
+            let r = raw_read(addr(id), forged, get(), false).await;
             let Some(pb::response::Result::Error(e)) = r.result else {
                 panic!("{r:?}")
             };
@@ -2278,7 +2286,7 @@ async fn reads_in_every_mode() {
         keys: None,
         cond: None,
     });
-    let r = raw_read(addr(leader), pb::read_mode::Mode::AsOf(t), put, 0).await;
+    let r = raw_read(addr(leader), pb::read_mode::Mode::AsOf(t), put, false).await;
     let Some(pb::response::Result::Error(e)) = r.result else {
         panic!("{r:?}")
     };

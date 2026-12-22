@@ -3,7 +3,7 @@
 //!
 //! One multiplexed connection per peer, opened when first needed, carries
 //! the forwarded requests; each keeps its deadline and its origin, and is
-//! sent with `FLAG_NO_FORWARD`, so the leader answers it or redirects, but
+//! sent with `no_forward` set, so the leader answers it or redirects, but
 //! never forwards it again.
 
 use std::collections::HashMap;
@@ -13,13 +13,10 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use prost::Message;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use zeta_core::Error;
-use zeta_proto::{
-    self as wire, FLAG_NO_FORWARD, HEADER_LEN, Header, MAX_FRAME_BODY, MSG_REQUEST, MSG_RESPONSE,
-    pb,
-};
+use zeta_proto::{self as wire, MAX_FRAME_BODY, pb};
 
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
 
@@ -81,20 +78,14 @@ impl Conn {
         let counted = answers.clone();
         let reader = tokio::spawn(async move {
             let mut rd = BufReader::with_capacity(64 << 10, rd);
-            let mut hdr = [0u8; HEADER_LEN];
             loop {
-                if rd.read_exact(&mut hdr).await.is_err() {
+                let Some(body) = crate::read_frame(&mut rd, MAX_FRAME_BODY).await else {
                     break;
-                }
-                let h = Header::decode(&hdr);
-                if h.msg_type != MSG_RESPONSE || h.len as usize > MAX_FRAME_BODY {
-                    break;
-                }
-                let mut body = vec![0u8; h.len as usize];
-                if rd.read_exact(&mut body).await.is_err() {
-                    break;
-                }
-                let Ok(resp) = pb::Response::decode(bytes::Bytes::from(body)) else {
+                };
+                let Ok(pb::Frame {
+                    body: Some(pb::frame::Body::Response(resp)),
+                }) = pb::Frame::decode(body)
+                else {
                     break;
                 };
                 counted.fetch_add(1, Ordering::Relaxed);
@@ -103,7 +94,7 @@ impl Conn {
                     .lock()
                     .expect("pending lock")
                     .as_mut()
-                    .and_then(|m| m.remove(&h.request_id));
+                    .and_then(|m| m.remove(&resp.id));
                 if let Some(tx) = tx {
                     let _ = tx.send(resp);
                 }
@@ -201,7 +192,7 @@ impl Forwarder {
             None => return Err(not_sent()),
         };
         let mut frame = BytesMut::new();
-        wire::encode_frame_with(&mut frame, id, MSG_REQUEST, FLAG_NO_FORWARD, &req);
+        wire::request_frame(&mut frame, id, true, req);
         let answers = c.answers.load(Ordering::Relaxed);
         // Never wait for room: time queued here would count against the
         // deadline the leader was just given.
@@ -254,12 +245,11 @@ mod tests {
     fn get() -> pb::Request {
         pb::Request {
             timeout_ms: 60_000,
-            origin: None,
-            read: None,
             op: Some(pb::request::Op::Get(pb::GetRequest {
                 keyspace: "k".into(),
                 pk: None,
             })),
+            ..Default::default()
         }
     }
 
@@ -292,24 +282,23 @@ mod tests {
         let addr = l.local_addr().unwrap().to_string();
         tokio::spawn(async move {
             let (s, _) = l.accept().await.unwrap();
-            let (mut rd, mut wr) = s.into_split();
-            let mut hdr = [0u8; HEADER_LEN];
-            rd.read_exact(&mut hdr).await.unwrap();
-            let h = Header::decode(&hdr);
-            assert_eq!(h.flags & FLAG_NO_FORWARD, FLAG_NO_FORWARD);
-            let mut body = vec![0u8; h.len as usize];
-            rd.read_exact(&mut body).await.unwrap();
-            let req = pb::Request::decode(&body[..]).unwrap();
+            let (rd, mut wr) = s.into_split();
+            let mut rd = BufReader::new(rd);
+            let body = crate::read_frame(&mut rd, MAX_FRAME_BODY).await.unwrap();
+            let Some(pb::frame::Body::Request(req)) = pb::Frame::decode(body).unwrap().body else {
+                panic!("not a request");
+            };
+            assert!(req.no_forward);
             // Answer with the timeout received, as an error message.
             let resp = pb::Response {
-                ts: 0,
                 result: Some(pb::response::Result::Error(pb::Error {
                     message: req.timeout_ms.to_string(),
                     ..Default::default()
                 })),
+                ..Default::default()
             };
             let mut out = BytesMut::new();
-            wire::encode_frame(&mut out, h.request_id, MSG_RESPONSE, &resp);
+            wire::response_frame(&mut out, req.id, resp);
             wr.write_all(&out).await.unwrap();
             tokio::time::sleep(Duration::from_secs(1)).await;
         });

@@ -6157,3 +6157,63 @@ Only W1-W5 vary the value size. The load generator sizes the values of
 inserts and updates; W7 and W8 rows have their own shape, so at sizes
 other than 1 KiB the scripts run W1-W5 unless `WORKLOADS` names others.
 Results record `value_size`, and the report shows it per row.
+
+## E-0192 · 2026-12-21 · Reversal · Every frame is a protobuf message; the hand-written header goes (amends E-0019)
+
+Affects: R-WIRE-1, R-WIRE-2.
+
+E-0019 put protobuf bodies inside our own 16-byte header (length, request
+id, message type, flags). The owner asked whether the header could be
+protobuf too, and decided, after a microbenchmark, that it should. A
+connection is now, in each direction, one endless protobuf message
+`Stream { repeated Frame frame = 1; }`: each frame is the byte 0x0A, a
+varint length and a `Frame`, whose `oneof` holds a request or a response.
+Nothing on the wire is encoded by hand, so any protobuf tool can read a
+captured connection.
+
+Every field moved onto the message it applies to:
+- The request id is `Request.id`, echoed in `Response.id`. It is
+  `fixed64`: ids are arbitrary, and a varint would grow with them.
+- The only flag, NO_FORWARD, applied only to requests, so it became
+  `Request.no_forward`, a named bool, rather than a flags word.
+- Between nodes, `ReplicaMessage` replaces the MSG_RAFT and MSG_PEER
+  types, the range in the request id and the 8-byte HLC prefix on peer
+  bodies: `uint32 range` (small, so a varint), `fixed64 hlc` (always near
+  2^56) and a `oneof` of the raft-rs message, carried as `bytes` because
+  raft-rs encodes it with rust-protobuf, or a `PeerMessage`.
+- HLC timestamps in `zeta.v1` (`Response.ts`, the read modes, the change
+  feed's timestamps and the cross-range commit timestamps) became
+  `fixed64`: near 2^56 a varint takes 8 or 9 bytes, so fixed is never
+  larger and is cheaper to code. Plain millisecond values and wait-die
+  ages stay varints. `Command.ts` in the log stays a varint, since the
+  replica writes that field by hand (`join_batch`) and it is on-disk
+  format, not wire.
+
+The public `zeta.v1.Frame` holds only `request` and `response`, and
+reserves fields 3 to 6. Nodes decode every frame as
+`zeta.internal.v1.NodeFrame`, which repeats fields 1 and 2 and uses 3 to 6
+for the replica message, the hello, the probe and the probe reply. One
+`Frame` in a file importing both packages would have made the public
+schema depend on internal messages, and clients in other languages would
+have needed them; a superset keeps the public file self-contained while a
+node still reads clients' and peers' frames as one message on one port.
+
+Limits are unchanged: a reader takes the varint length first and refuses
+a frame over 8 MiB (32 MiB on a peer connection after its hello) before
+reading the body. A frame that does not decode now closes the connection;
+before, an undecodable body with a valid header got an error answer, but
+without a header there is no id to answer.
+
+Evidence (microbenchmark on the owner's Mac, prost, 15 interleaved rounds
+of 100,000 iterations each; variance 1-3% except for large-buffer
+copies): against the old header, frames are within ±3 bytes for client
+messages and up to 7 bytes smaller for Raft messages; encoding or
+decoding costs 10-30 ns more per client message and 25-40 ns more per Raft
+message. A hand-written custom format was 2-5x faster to encode and about
+2x faster to decode, saving roughly 50-100 ns a message; most of what
+decoding still costs is allocation, not parsing. FlatBuffers and Cap'n
+Proto were not benchmarked. Protobuf was kept for the gRPC gateway
+(R-WIRE-5), tooling and generated clients; tens of nanoseconds are
+negligible next to a network hop. If decoding ever shows in a profile,
+R-WIRE-1 already allows a borrowing protobuf decoder that reads the same
+bytes.

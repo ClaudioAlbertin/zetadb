@@ -94,15 +94,42 @@ message WriteOp {
   zeta.v1.Origin origin = 5;
 }
 
-// Node to node, in MSG_PEER frames: what Zeta's replicas exchange besides
-// Raft's own messages. A snapshot is fetched in chunks: the Raft snapshot
-// message names only the log index; the receiver then asks the sender for
-// the state as of that index, one chunk at a time (ARCHITECTURE §3.3,
-// item 7). Followers also report their storage debt to the leader.
-// The first frame a node sends on a connection to a peer (`MSG_HELLO`).
-// The peer accepts Raft and replication frames on it only if the cluster
-// shapes match: nodes with different range counts would place keyspaces
-// in different ranges.
+// A frame as nodes send it (SPEC R-WIRE-1). It extends the public
+// zeta.v1.Frame, whose fields 1 and 2 it repeats and whose reserved 3 to 6
+// it uses, so a node reads clients' and peers' frames as this one message
+// while clients never need this file. Kept here rather than in a file
+// importing both, since the public protocol must not depend on internal
+// messages.
+message NodeFrame {
+  oneof body {
+    zeta.v1.Request request = 1;
+    zeta.v1.Response response = 2;
+    ReplicaMessage replica = 3;
+    // The first frame a node sends on a connection to a peer.
+    PeerHello hello = 4;
+    // Alone on a connection of its own, answered by one probe_reply.
+    PeerProbe probe = 5;
+    PeerProbeReply probe_reply = 6;
+  }
+}
+
+// A message from one replica of a range to another.
+message ReplicaMessage {
+  // The range it is for. Small, so a varint.
+  uint32 range = 1;
+  // The sender's HLC (R-TXN-7): 48-bit milliseconds << 16 | 16-bit
+  // logical counter. Always large, so fixed width.
+  fixed64 hlc = 2;
+  oneof kind {
+    // A Raft message: an eraftpb.Message encoded by raft-rs.
+    bytes raft = 3;
+    PeerMessage peer = 4;
+  }
+}
+
+// The first frame a node sends on a connection to a peer. The peer accepts
+// replica frames on it only if the cluster shapes match: nodes with
+// different range counts would place keyspaces in different ranges.
 message PeerHello {
   uint32 ranges = 1;
 }
@@ -147,6 +174,11 @@ message PeerProbeReply {
   bool removed = 4;
 }
 
+// What Zeta's replicas exchange besides Raft's own messages. A snapshot is
+// fetched in chunks: the Raft snapshot message names only the log index;
+// the receiver then asks the sender for the state as of that index, one
+// chunk at a time (ARCHITECTURE §3.3, item 7). Followers also report their
+// storage debt to the leader.
 message PeerMessage {
   uint64 from = 1;
   uint64 to = 2;

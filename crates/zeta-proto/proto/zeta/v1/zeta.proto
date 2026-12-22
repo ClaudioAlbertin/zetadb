@@ -1,14 +1,12 @@
 // Zeta native protocol, version 1 (SPEC §3.4, R-WIRE-1).
 //
-// Every frame is a 16-byte header followed by one protobuf message:
-//   u32 body_length | u64 request_id | u16 message_type | u16 flags   (big-endian)
-// message_type 1 = Request (client to server), 2 = Response (server to client).
-// Requests are multiplexed: responses carry the request id and may arrive in
+// A connection carries, in each direction, one endless protobuf message
+// `Stream { repeated Frame frame = 1; }`: every frame is the byte 0x0A
+// (field 1, length-delimited), the frame's length as a varint, then one
+// `Frame`. Nothing on the wire is encoded by hand. A client sends frames
+// holding a `Request` and receives frames holding a `Response`. Requests
+// are multiplexed: a response carries its request's `id` and may arrive in
 // any order.
-//
-// Request flags: bit 0 (value 1) is NO_FORWARD. A node that does not lead
-// the request's range answers NOT_LEADER with the leader's address instead
-// of forwarding the request there (R-WIRE-2). Other bits must be zero.
 //
 // Evolution rules: never reuse or renumber a field; unknown fields are ignored.
 
@@ -206,19 +204,19 @@ message ChangesRequest {
   oneof from {
     Empty beginning = 4;
     Empty now = 5;
-    uint64 timestamp = 6;
+    fixed64 timestamp = 6;
     bytes cursor = 7;
   }
   // Feed entries to visit at most (1 to 1000).
   uint32 limit = 8;
   // Where a round starting with this page ends; absent: the replica's
   // resolved timestamp.
-  optional uint64 upto = 9;
+  optional fixed64 upto = 9;
 }
 
 message ChangeEvent {
   Tuple pk = 1;
-  uint64 ts = 2;
+  fixed64 ts = 2;
   Record record = 3; // absent: deleted
   bytes cursor = 4;  // where to continue from just after this change
 }
@@ -226,10 +224,10 @@ message ChangeEvent {
 message ChangesResponse {
   repeated ChangeEvent changes = 1;
   // Present when the page ends a round (R-CDC-3).
-  optional uint64 watermark = 2;
+  optional fixed64 watermark = 2;
   bytes cursor = 3;
   // The serving replica's resolved timestamp.
-  uint64 resolved = 4;
+  fixed64 resolved = 4;
 }
 
 // How fresh a read must be (R-CONS-3); absent: strong. A replica that
@@ -240,11 +238,11 @@ message ReadMode {
   oneof mode {
     // At or after the session's latest timestamp: read-your-writes and
     // monotonic reads.
-    uint64 session = 1;
+    fixed64 session = 1;
     // A snapshot no older than this many milliseconds.
     uint32 bounded_ms = 2;
     // A snapshot at exactly this timestamp.
-    uint64 as_of = 3;
+    fixed64 as_of = 3;
   }
 }
 
@@ -256,6 +254,14 @@ message Request {
   Origin origin = 2;
   // Reads only: get, get_by and scan.
   ReadMode read = 3;
+  // Names the request on its connection; the response echoes it. Set
+  // only on the request a frame carries, not on those inside it.
+  fixed64 id = 4;
+  // Answer NOT_LEADER with the leader's address instead of forwarding the
+  // request there (R-WIRE-2). Smart clients set it, since they learn
+  // leaders from the answer, and so does a node forwarding a request, so
+  // a request is forwarded at most once.
+  bool no_forward = 5;
   oneof op {
     CreateKeyspaceRequest create_keyspace = 10;
     CreateIndexRequest create_index = 11;
@@ -308,7 +314,7 @@ message CrossResolve {
   bool commit = 1;
   uint64 at = 2;
   // A commit's timestamp: the highest of the parts' prepare timestamps.
-  uint64 ts = 3;
+  fixed64 ts = 3;
 }
 
 // For recovery: what the range knows; if it has not prepared, it never will.
@@ -336,7 +342,7 @@ message CrossPrepared {
   repeated WriteResult results = 1;
   repeated uint32 participants = 2;
   // The prepare's commit timestamp.
-  uint64 ts = 3;
+  fixed64 ts = 3;
 }
 
 message CrossLocked {
@@ -349,7 +355,7 @@ message CrossDecided {
   bool committed = 1;
   repeated WriteResult results = 2;
   // The transaction's commit timestamp, if it committed.
-  uint64 ts = 3;
+  fixed64 ts = 3;
 }
 
 // How the cluster's keyspaces are split into ranges, and which node leads
@@ -557,7 +563,10 @@ message Error {
 message Response {
   // A read's snapshot timestamp; a write's or transaction's commit
   // timestamp, or a later one of its range; 0 if none (R-CONS-4).
-  uint64 ts = 9;
+  fixed64 ts = 9;
+  // The id of the request answered. Set only on the response a frame
+  // carries, not on those inside it.
+  fixed64 id = 15;
   oneof result {
     Error error = 1;
     Empty ok = 2;
@@ -573,4 +582,15 @@ message Response {
     WriteManyResponse write_many = 13;
     DeleteRangeResponse delete_range = 14;
   }
+}
+
+// One frame of a connection (see the top of this file).
+message Frame {
+  oneof body {
+    Request request = 1;
+    Response response = 2;
+  }
+  // Between nodes only: zeta.internal.v1.NodeFrame, a superset of this
+  // message, uses fields 3 to 6.
+  reserved 3 to 6;
 }
