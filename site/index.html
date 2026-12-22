@@ -602,7 +602,7 @@ for ev := range sub.Events() {
         +'<div class="x'+(r<1?' lo':'')+'">'+(r<1?r.toFixed(2):r.toFixed(1))+'×<small>'+(lat?'shorter':(r<1?'Postgres ahead':'faster'))+'</small></div></div>'});
     $('#pcr').innerHTML=h}
   /* every system: throughput against p99, with the Pareto frontier */
-  var S={'Transactions on hot records':[['Zeta',18.3,8.5],['Postgres',2.0,388],['Postgres',1.9,136,'advisory locks'],['Postgres',0.6,759,'serializable'],['MariaDB',5.2,47],['Redis',5.9,18],['SQLite',1.0,1660],['TiKV',0.3,2630]],
+  var S={'Transactions on hot records':[['Zeta',18.3,8.5],['Postgres',2.0,388,'select for update'],['Postgres',1.9,136,'advisory locks'],['Postgres',0.6,759,'serializable'],['MariaDB',5.2,47],['Redis',5.9,18],['SQLite',1.0,1660],['TiKV',0.3,2630]],
     'Read':[['Zeta',189.6,1.0],['Postgres',71.6,1.8],['MariaDB',73.9,1.7],['Redis',185.9,0.5],['SQLite',110.9,4.1],['TiKV',42.8,9.8]],
     'Insert':[['Zeta',33.6,5.6],['Postgres',24.1,23.5],['MariaDB',21.1,19],['Redis',8.2,17],['SQLite',1.1,1664],['TiKV',3.8,30]],
     'Update':[['Zeta',27.1,12.4],['Postgres',10.1,38.7],['MariaDB',13.8,16],['Redis',10.2,15],['SQLite',1.2,1737],['TiKV',4.3,30]],
