@@ -115,10 +115,19 @@ fn seeds(n: u64) -> Vec<u64> {
         .unwrap_or(1);
     match std::env::var("ZETA_SEED").ok().and_then(|s| s.parse().ok()) {
         Some(s) => vec![s],
-        None => (0..n * scale)
+        None => (seed_base()..seed_base() + n * scale)
             .chain(REGRESSIONS.iter().copied().filter(|s| *s >= n * scale))
             .collect(),
     }
+}
+
+/// Where the seeds start: `ZETA_SEED_BASE`, 0 by default. The extended
+/// tier sets it to run seeds no other run has (SPEC §10.1, R-VER-2).
+fn seed_base() -> u64 {
+    std::env::var("ZETA_SEED_BASE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Seeds that once found a bug, run with every scale (R-VER-6). 89: a

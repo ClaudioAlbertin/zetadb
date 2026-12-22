@@ -22,8 +22,17 @@ pub fn scale() -> u64 {
 pub fn seeds(n: u64) -> Vec<u64> {
     match std::env::var("ZETA_SEED").ok().and_then(|s| s.parse().ok()) {
         Some(s) => vec![s],
-        None => (0..n * scale()).collect(),
+        None => (seed_base()..seed_base() + n * scale()).collect(),
     }
+}
+
+/// Where the seeds start: `ZETA_SEED_BASE`, 0 by default. The extended
+/// tier sets it to run seeds no other run has (SPEC §10.1, R-VER-2).
+pub fn seed_base() -> u64 {
+    std::env::var("ZETA_SEED_BASE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
 }
 
 pub fn schema() -> Vec<(&'static str, Vec<IndexDef>)> {

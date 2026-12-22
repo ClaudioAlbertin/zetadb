@@ -31,7 +31,13 @@ fn seeds(n: u64) -> Vec<u64> {
         .unwrap_or(1);
     match std::env::var("ZETA_SEED").ok().and_then(|s| s.parse().ok()) {
         Some(s) => vec![s],
-        None => (0..n * scale).collect(),
+        None => {
+            let base: u64 = std::env::var("ZETA_SEED_BASE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            (base..base + n * scale).collect()
+        }
     }
 }
 

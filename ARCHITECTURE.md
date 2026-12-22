@@ -1639,10 +1639,14 @@ otherwise given the result it had, with its return time still unknown.
 unsynced writes, torn at 512-byte sectors. `arm_failure(n)` fails all I/O
 after `n` operations. Every random choice comes from `SimRng` and one
 seed: `ZETA_SEED=n` reproduces a failure, and `ZETA_TEST_SCALE=k`
-multiplies the seed count (the full tier uses 20).
+multiplies the seed count (the full tier uses 20); `ZETA_SEED_BASE=b`
+starts the seeds at `b` rather than 0.
 
-**Tiers** (SPEC §10.1): `scripts/test-quick.sh` (about 30 s today) and
-`scripts/test-full.sh` (the quick tier plus the scaled tests).
+**Tiers** (SPEC §10.1): `scripts/test-quick.sh` (about 30 s today),
+`scripts/test-full.sh` (the quick tier plus the scaled tests), and, on
+request only, `scripts/test-extended.sh`, which reruns the randomized
+tests on fresh seed ranges for `HOURS`. The accelerated soak (R-PERF-3)
+has no script yet.
 
 ## 7. Build and run
 
