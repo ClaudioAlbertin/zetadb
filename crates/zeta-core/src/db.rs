@@ -17,7 +17,7 @@ use crate::catalog::{Catalog, IndexMeta, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout::{self, PREFIX_LEN, PRIMARY_INDEX, SEP};
 use crate::limits::*;
-use crate::lsm::{Lsm, LsmOptions, ReadView, WriteView};
+use crate::lsm::{Lsm, LsmOptions, ReadView, Savepoint, WriteView};
 use crate::record::StoredRecord;
 use crate::session::{self, Admission, Remembered, Sessions};
 use crate::tuple::Tuple;
@@ -27,7 +27,7 @@ use crate::vfs::Vfs;
 mod meta;
 mod nodes;
 pub use meta::{CatalogInstall, Directory};
-use meta::{load_catalog_version, load_directory};
+use meta::{load_catalog_version, load_directory, validate_keyspace};
 pub use nodes::{MAX_NODE_CHANGE, MAX_ZONE_BYTES, NodeChange, NodeInfo};
 use nodes::{Nodes, load_nodes};
 
@@ -184,34 +184,15 @@ impl Db {
     /// the log from there.
     pub fn open(vfs: Arc<dyn Vfs>, prefix: &str, opts: DbOptions) -> Result<Db> {
         let store = Arc::new(Lsm::open(vfs, prefix, opts)?);
-        let sys = layout::system_ks(0);
-        let (catalog, state) = load_state(sys, &store)?;
-        let directory = load_directory(sys, &store)?;
-        let nodes = load_nodes(sys, &store)?;
-        let (catalog_version, catalog_installs) = load_catalog_version(sys, &store)?;
+        let db = Db::load(store, layout::META_RANGE, false)?;
         // Each flushed memtable ends with the write that recorded its tag.
-        let t = store.durable_tag();
-        if t != state.applied {
+        let (tag, applied) = (db.store.durable_tag(), db.applied_index());
+        if tag != applied {
             return Err(Error::Corruption(format!(
-                "durable state is at index {t} but records index {}",
-                state.applied
+                "durable state is at index {tag} but records index {applied}"
             )));
         }
-        Ok(Db {
-            store,
-            shared: false,
-            sys,
-            pinned: Mutex::new(None),
-            freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
-            catalog: RwLock::new(Arc::new(catalog)),
-            directory: RwLock::new(Arc::new(directory)),
-            nodes: RwLock::new(Arc::new(nodes)),
-            cdc_retention: std::sync::atomic::AtomicU64::new(0),
-            catalog_version: std::sync::atomic::AtomicU64::new(catalog_version),
-            catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),
-            locks: LockCount::new(state.locks),
-            writer: Mutex::new(state),
-        })
+        Ok(db)
     }
 
     /// Open range `range` of an engine that other ranges share (R-STOR-5).
@@ -224,6 +205,11 @@ impl Db {
         if range >= layout::MAX_RANGES {
             return Err(Error::LimitExceeded("ranges"));
         }
+        Db::load(store, range, true)
+    }
+
+    /// The database of range `range`, as `store` holds it.
+    fn load(store: Arc<Lsm>, range: u32, shared: bool) -> Result<Db> {
         let sys = layout::system_ks(range);
         let (catalog, state) = load_state(sys, &store)?;
         let directory = load_directory(sys, &store)?;
@@ -231,7 +217,7 @@ impl Db {
         let (catalog_version, catalog_installs) = load_catalog_version(sys, &store)?;
         Ok(Db {
             store,
-            shared: true,
+            shared,
             sys,
             pinned: Mutex::new(None),
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -886,10 +872,15 @@ impl Db {
         Ok(self.store.durable_tag())
     }
 
-    /// Note that the state now reflects log index `i`, committed at `ts`:
-    /// freeze the memtable once it is full. Infallible, so a write that
-    /// succeeded is never reported as failed.
-    fn written(&self, i: u64, ts: u64) {
+    /// Note that the state now reflects a commit at `ts`, of log index `at`
+    /// if it came from the log: then the memtable is frozen once it is
+    /// full. Infallible, so a write that succeeded is never reported as
+    /// failed.
+    fn committed(&self, w: &mut WriterState, at: Option<u64>, ts: u64) {
+        // With or without a log index: the next commit goes above it.
+        w.commit_ts = ts;
+        let Some(i) = at else { return };
+        w.applied = i;
         // Keep the history reads at a timestamp need (R-STOR-4).
         self.store
             .advance_horizon(ts.saturating_sub(crate::hlc::from_millis(HISTORY_MS)), ts);
@@ -955,61 +946,24 @@ impl Db {
         changes: bool,
         at: Option<u64>,
     ) -> Result<()> {
-        validate_name(name)?;
-        if indexes.len() > MAX_INDEXES_PER_KEYSPACE {
-            return Err(Error::LimitExceeded("indexes per keyspace"));
-        }
-        for (i, d) in indexes.iter().enumerate() {
-            validate_name(&d.name)?;
-            if indexes[..i].iter().any(|o| o.name == d.name) {
-                return Err(Error::InvalidArgument(format!(
-                    "duplicate index name {}",
-                    d.name
-                )));
-            }
-        }
+        validate_keyspace(name, indexes)?;
         let mut w = self.lock_writer();
         let ts = w.next_ts();
         let cat = self.catalog();
         if let Some(existing) = cat.by_name.get(name) {
-            let same = existing.changes == changes
-                && existing.indexes.len() == indexes.len()
-                && existing
-                    .indexes
-                    .iter()
-                    .zip(indexes)
-                    .all(|(a, b)| a.name == b.name && a.unique == b.unique);
-            return if same {
+            return if existing.is_same(indexes, changes) {
                 Ok(())
             } else {
                 Err(Error::AlreadyExists(name.to_string()))
             };
         }
-        let def = KeyspaceDef {
-            id: cat.next_keyspace_id(self.sys)?,
-            name: name.to_string(),
-            indexes: indexes
-                .iter()
-                .enumerate()
-                .map(|(i, d)| IndexMeta {
-                    id: i as u16 + 1,
-                    name: d.name.clone(),
-                    unique: d.unique,
-                })
-                .collect(),
-            changes,
-        };
+        let def = KeyspaceDef::new(cat.next_keyspace_id(self.sys)?, name, indexes, changes);
         self.store.make_room()?;
         self.commit(ts, |tx| {
             tx.insert(&layout::catalog_key(self.sys, name), &def.encode())?;
             record_applied(self.sys, tx, at, ts)
         })?;
-        // With or without a log index: the next commit goes above it.
-        w.commit_ts = ts;
-        if let Some(i) = at {
-            w.applied = i;
-            self.written(i, ts);
-        }
+        self.committed(&mut w, at, ts);
         w.catalog_changes += 1;
         self.publish(cat, def);
         Ok(())
@@ -1029,34 +983,15 @@ impl Db {
         let ts = w.next_ts();
         let cat = self.catalog();
         let ks = cat.get(keyspace)?;
-        if let Some(i) = ks.indexes.iter().find(|i| i.name == index.name) {
-            return if i.unique == index.unique {
-                Ok(())
-            } else {
-                Err(Error::AlreadyExists(index.name.clone()))
-            };
-        }
-        if ks.indexes.len() >= MAX_INDEXES_PER_KEYSPACE {
-            return Err(Error::LimitExceeded("indexes per keyspace"));
-        }
-        let mut def = (**ks).clone();
-        let id = def.indexes.iter().map(|i| i.id).max().unwrap_or(0) + 1;
-        def.indexes.push(IndexMeta {
-            id,
-            name: index.name.clone(),
-            unique: index.unique,
-        });
+        let Some(def) = ks.with_index(index)? else {
+            return Ok(());
+        };
         self.store.make_room()?;
         self.commit(ts, |tx| {
             tx.insert(&layout::catalog_key(self.sys, keyspace), &def.encode())?;
             record_applied(self.sys, tx, at, ts)
         })?;
-        // With or without a log index: the next commit goes above it.
-        w.commit_ts = ts;
-        if let Some(i) = at {
-            w.applied = i;
-            self.written(i, ts);
-        }
+        self.committed(&mut w, at, ts);
         w.catalog_changes += 1;
         self.publish(cat, def);
         Ok(())
@@ -1173,166 +1108,68 @@ impl Db {
             _ => t,
         });
         let cat = self.catalog();
-        let mut version = guard.last_version;
-        let mut clock = guard.sessions.clock;
-        let mut locks = guard.locks;
-        let mut touched = Vec::new();
         let prev = guard.commit_ts;
+        let mut batch = Batch {
+            sys: self.sys,
+            cat: &cat,
+            ts,
+            version: guard.last_version,
+            locks: guard.locks,
+            clock: guard.sessions.clock,
+            touched: Vec::new(),
+        };
         self.store.make_room()?;
         let results = self.commit(ts, |w| {
             let mut results = Vec::with_capacity(ops.len());
             for (i, op) in ops.iter().enumerate() {
                 let origin = origins.get(i).copied().flatten();
-                let admission = match origin {
-                    None => Admission::Execute,
-                    Some(o) if !guard.sessions.contains(o.session) => {
-                        Admission::Refuse(Error::SessionExpired)
-                    }
-                    Some(o) => {
-                        clock += 1;
-                        touched.push((o.session, clock));
-                        w.insert(
-                            &layout::session_key(self.sys, o.session),
-                            &session::encode_header(clock),
-                        )?;
-                        let key = layout::reply_key(self.sys, o.session, session::slot(o.seq));
-                        w.get_with(&key, |slot| session::admit(true, o, slot))??
-                    }
-                };
-                let result = match (op, admission) {
-                    (BatchOp::Write(_), Admission::Answer(Remembered::Write(r))) => {
-                        BatchResult::Write(r)
-                    }
-                    (BatchOp::Txn(_), Admission::Answer(Remembered::Txn(r))) => BatchResult::Txn(r),
-                    (BatchOp::Write(_), Admission::Answer(Remembered::Txn(_))) => {
-                        BatchResult::Write(Err(reused()))
-                    }
-                    (BatchOp::Txn(_), Admission::Answer(Remembered::Write(_))) => {
-                        BatchResult::Txn(Err(reused()))
-                    }
-                    (BatchOp::Cross(_), Admission::Answer(_)) => BatchResult::Cross(Err(reused())),
-                    (BatchOp::Write(_), Admission::Refuse(e)) => BatchResult::Write(Err(e)),
-                    (BatchOp::Txn(_), Admission::Refuse(e)) => BatchResult::Txn(Err(e)),
-                    (BatchOp::Cross(_), Admission::Refuse(e)) => BatchResult::Cross(Err(e)),
-                    (BatchOp::Cross(op), Admission::Execute) => {
-                        let r = crate::cross::apply(
-                            w,
-                            self.sys,
-                            &cat,
-                            op,
-                            ts,
-                            &mut version,
-                            &mut locks,
-                        );
-                        if let Err(e) = &r
-                            && fatal(e)
-                        {
-                            return Err(e.clone());
-                        }
-                        BatchResult::Cross(r)
-                    }
-                    (BatchOp::Write(op), Admission::Execute) if locks > 0 => {
-                        // Locks are held: the write waits for any it meets,
-                        // and so is not remembered.
-                        let before = version;
-                        w.track_reads();
-                        let sp = w.savepoint();
-                        let r = apply(w, &cat, op, &mut version, Some(ts));
-                        match self.settle(w, sp, r, |r| r.is_ok(), &mut version, before)? {
-                            Err(e @ Error::Locked { .. }) => BatchResult::Write(Err(e)),
-                            r => {
-                                if let Some(o) = origin {
-                                    remember(self.sys, w, o, &Remembered::Write(r.clone()))?;
-                                }
-                                BatchResult::Write(r)
-                            }
-                        }
-                    }
-                    (BatchOp::Write(op), Admission::Execute) => {
-                        let r = apply(w, &cat, op, &mut version, Some(ts));
-                        // A storage error inside an op poisons the whole
-                        // batch: nothing is committed.
-                        if let Err(e) = &r
-                            && fatal(e)
-                        {
-                            return Err(e.clone());
-                        }
-                        if let Some(o) = origin {
-                            remember(self.sys, w, o, &Remembered::Write(r.clone()))?;
-                        }
-                        BatchResult::Write(r)
-                    }
-                    (BatchOp::Txn(txn), Admission::Execute) => {
-                        let r = match crate::model::check_txn(txn) {
-                            Err(e) => Err(e),
-                            Ok(()) if locks > 0 => {
-                                let before = version;
-                                w.track_reads();
-                                let sp = w.savepoint();
-                                let r = txn_in(w, &cat, txn, &mut version, Some(ts));
-                                let keep = |r: &Result<TxnOutcome>| {
-                                    matches!(r, Ok(TxnOutcome::Committed(_)))
-                                };
-                                match self.settle(w, sp, r, keep, &mut version, before)? {
-                                    Err(e @ Error::Locked { .. }) => {
-                                        results.push(BatchResult::Txn(Err(e)));
-                                        continue;
-                                    }
-                                    r => r,
-                                }
-                            }
-                            Ok(()) => {
-                                let before = version;
-                                let sp = w.savepoint();
-                                let r = txn_in(w, &cat, txn, &mut version, Some(ts))?;
-                                if let TxnOutcome::Aborted(_) = r {
-                                    w.rollback(sp);
-                                    version = before;
-                                } else {
-                                    w.release(sp);
-                                }
-                                Ok(r)
-                            }
-                        };
-                        if let Some(o) = origin {
-                            remember(self.sys, w, o, &Remembered::Txn(r.clone()))?;
-                        }
-                        BatchResult::Txn(r)
-                    }
-                };
-                results.push(result);
+                let admission = batch.admit(w, &guard.sessions, origin)?;
+                results.push(match op {
+                    BatchOp::Write(op) => BatchResult::Write(match admission {
+                        Admission::Execute => batch.write(w, op, origin)?,
+                        Admission::Answer(Remembered::Write(r)) => r,
+                        Admission::Answer(_) => Err(reused()),
+                        Admission::Refuse(e) => Err(e),
+                    }),
+                    BatchOp::Txn(txn) => BatchResult::Txn(match admission {
+                        Admission::Execute => batch.txn(w, txn, origin)?,
+                        Admission::Answer(Remembered::Txn(r)) => r,
+                        Admission::Answer(_) => Err(reused()),
+                        Admission::Refuse(e) => Err(e),
+                    }),
+                    BatchOp::Cross(op) => BatchResult::Cross(match admission {
+                        Admission::Execute => batch.cross(w, op)?,
+                        Admission::Answer(_) => Err(reused()),
+                        Admission::Refuse(e) => Err(e),
+                    }),
+                });
             }
-            if version != guard.last_version {
+            if batch.version != guard.last_version {
                 w.insert(
                     &layout::meta_key(self.sys, LAST_VERSION),
-                    &version.to_be_bytes(),
+                    &batch.version.to_be_bytes(),
                 )?;
             }
-            if clock != guard.sessions.clock {
+            if batch.clock != guard.sessions.clock {
                 w.insert(
                     &layout::meta_key(self.sys, SESSION_CLOCK),
-                    &clock.to_be_bytes(),
+                    &batch.clock.to_be_bytes(),
                 )?;
             }
             self.purge_markers(w, &cat, prev, ts)?;
             record_applied(self.sys, w, at, ts)?;
             // Last before the commit, which is all that follows.
-            self.locks.before(locks);
+            self.locks.before(batch.locks);
             Ok(results)
         })?;
-        guard.last_version = version;
-        guard.sessions.clock = clock;
-        guard.locks = locks;
-        self.locks.after(locks);
-        for (id, at) in touched {
+        guard.last_version = batch.version;
+        guard.sessions.clock = batch.clock;
+        guard.locks = batch.locks;
+        self.locks.after(batch.locks);
+        for (id, at) in batch.touched {
             guard.sessions.touch(id, at);
         }
-        // With or without a log index: the next commit goes above it.
-        guard.commit_ts = ts;
-        if let Some(i) = at {
-            guard.applied = i;
-            self.written(i, ts);
-        }
+        self.committed(&mut guard, at, ts);
         Ok(results)
     }
 
@@ -1349,11 +1186,7 @@ impl Db {
             self.purge_markers(w, &cat, prev, ts)?;
             record_applied(self.sys, w, at, ts)
         })?;
-        guard.commit_ts = ts;
-        if let Some(i) = at {
-            guard.applied = i;
-            self.written(i, ts);
-        }
+        self.committed(&mut guard, at, ts);
         Ok(())
     }
 
@@ -1402,12 +1235,7 @@ impl Db {
         }
         guard.sessions.clock = clock;
         guard.sessions.touch(id, clock);
-        // With or without a log index: the next commit goes above it.
-        guard.commit_ts = ts;
-        if let Some(i) = at {
-            guard.applied = i;
-            self.written(i, ts);
-        }
+        self.committed(&mut guard, at, ts);
         Ok(())
     }
 
@@ -1423,50 +1251,9 @@ impl Db {
             .expect("one result per op")
     }
 
-    /// Finish an operation run on savepoint `sp` with its reads tracked,
-    /// while cross-range transactions hold locks (R-TXN-6). If it touched a
-    /// locked key it is undone and its result is `Locked`. Otherwise it is
-    /// kept if `keep` says so, and undone if not. A fatal error is returned
-    /// as is, to poison the batch.
-    fn settle<T>(
-        &self,
-        w: &mut WriteView,
-        sp: crate::lsm::Savepoint,
-        r: Result<T>,
-        keep: impl Fn(&Result<T>) -> bool,
-        version: &mut u64,
-        before: u64,
-    ) -> Result<Result<T>> {
-        let reads = w.take_reads();
-        if let Err(e) = &r
-            && fatal(e)
-        {
-            w.rollback(sp);
-            return Err(e.clone());
-        }
-        let written = w.written();
-        let keys = reads
-            .iter()
-            .map(Vec::as_slice)
-            .chain(written.iter().map(|(k, _)| &k[..]))
-            .filter(|k| crate::cross::is_user(self.sys, k));
-        if let Some(l) = crate::cross::first_lock(w, self.sys, keys, None)? {
-            w.rollback(sp);
-            *version = before;
-            return Ok(Err(locked_error(l)));
-        }
-        if keep(&r) {
-            w.release(sp);
-        } else {
-            w.rollback(sp);
-            *version = before;
-        }
-        Ok(r)
-    }
-
     /// `Locked` if a cross-range transaction holds the lock on storage key
     /// `key` (R-TXN-6), read in `view`.
-    fn check_lock(&self, view: &crate::lsm::ReadView, key: &[u8]) -> Result<()> {
+    fn check_lock(&self, view: &ReadView, key: &[u8]) -> Result<()> {
         match view.get(&layout::lock_key(self.sys, key))? {
             None => Ok(()),
             Some(l) => {
@@ -1479,7 +1266,7 @@ impl Db {
     /// The record at `pk_enc`, or `Locked` (R-TXN-6) if `locks`.
     fn read_unlocked(
         &self,
-        view: &crate::lsm::ReadView,
+        view: &ReadView,
         locks: bool,
         ks: &KeyspaceDef,
         pk_enc: &[u8],
@@ -1492,7 +1279,7 @@ impl Db {
 
     /// `Locked` if a cross-range transaction holds any key of keyspace
     /// `ks` (R-TXN-6): a scan waits for all of them.
-    fn check_keyspace_locks(&self, view: &crate::lsm::ReadView, ks: u32) -> Result<()> {
+    fn check_keyspace_locks(&self, view: &ReadView, ks: u32) -> Result<()> {
         let lo = layout::lock_key(self.sys, &ks.to_be_bytes());
         let hi = layout::lock_key(self.sys, &(ks + 1).to_be_bytes());
         let mut found = None;
@@ -1522,7 +1309,7 @@ impl Db {
     /// The commit timestamp of the latest state applied, read without
     /// waiting for the writer.
     pub fn applied_ts(&self) -> Result<u64> {
-        meta_u64_in(&self.store.read(), self.sys, COMMIT_TS)
+        self.commit_ts_in(&self.store.read())
     }
 
     /// Keep the history of snapshot `ts` for a scan that reads at it, for
@@ -1551,7 +1338,7 @@ impl Db {
     pub fn get_ts(&self, keyspace: &str, pk: &Tuple) -> Result<(Option<Record>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
         let r = self.get_in(&view, locks, keyspace, pk)?;
-        Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
+        Ok((r, self.commit_ts_in(&view)?))
     }
 
     /// Many records of one keyspace, all from one state, with its commit
@@ -1566,7 +1353,7 @@ impl Db {
     ) -> Result<(Vec<Option<Record>>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
         let r = get_many_in(pks, max_bytes, |pk| self.get_in(&view, locks, keyspace, pk))?;
-        Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
+        Ok((r, self.commit_ts_in(&view)?))
     }
 
     /// [`Db::get_by`], with the commit timestamp of the state read
@@ -1579,7 +1366,7 @@ impl Db {
     ) -> Result<(Option<Record>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
         let r = self.get_by_in(&view, locks, keyspace, index, key)?;
-        Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
+        Ok((r, self.commit_ts_in(&view)?))
     }
 
     /// A page of a scan. Every page reads the state of the first one
@@ -1589,7 +1376,7 @@ impl Db {
         match req.cursor.as_deref() {
             None => {
                 let (view, locks) = self.locks.read(&self.store);
-                let ts = meta_u64_in(&view, self.sys, COMMIT_TS)?;
+                let ts = self.commit_ts_in(&view)?;
                 self.scan_in(&view, locks, ts, None, req)
             }
             Some(c) => {
@@ -1767,7 +1554,7 @@ impl Db {
     /// The last commit timestamp in `view`, or just below the lowest
     /// prepare timestamp of an unresolved part: its resolve commits at or
     /// above that. With the stored intent of that part, if one sets it.
-    fn resolved_in(&self, view: &crate::lsm::ReadView) -> Result<(u64, Option<Vec<u8>>)> {
+    fn resolved_in(&self, view: &ReadView) -> Result<(u64, Option<Vec<u8>>)> {
         let mut resolved = self.commit_ts_in(view)?;
         let mut holder = None;
         let (lo, hi) = layout::prefix_range(&layout::prefix(self.sys, layout::INTENT_INDEX));
@@ -1782,7 +1569,7 @@ impl Db {
         Ok((resolved, holder))
     }
 
-    fn commit_ts_in(&self, view: &crate::lsm::ReadView) -> Result<u64> {
+    fn commit_ts_in(&self, view: &ReadView) -> Result<u64> {
         meta_u64_in(view, self.sys, COMMIT_TS)
     }
 
@@ -1794,7 +1581,7 @@ impl Db {
     /// lagging range on an engine others move on). Never below the last
     /// installed snapshot's commit timestamp, under which the range holds
     /// newest versions only.
-    fn floor_in(&self, view: &crate::lsm::ReadView) -> Result<u64> {
+    fn floor_in(&self, view: &ReadView) -> Result<u64> {
         // The horizon after taking the view: a flush or compaction whose
         // runs are in it raised the horizon before installing them.
         let kept = self.store.horizon().min(self.commit_ts_in(view)?);
@@ -1803,7 +1590,7 @@ impl Db {
 
     fn get_in(
         &self,
-        view: &crate::lsm::ReadView,
+        view: &ReadView,
         locks: bool,
         keyspace: &str,
         pk: &Tuple,
@@ -1811,15 +1598,12 @@ impl Db {
         let cat = self.catalog();
         let ks = cat.get(keyspace)?;
         let pk_enc = encode_key(pk)?;
-        if locks {
-            self.check_lock(view, &layout::record_key(ks.id, &pk_enc))?;
-        }
-        read_record(view, ks, &pk_enc)
+        self.read_unlocked(view, locks, ks, &pk_enc)
     }
 
     fn get_by_in(
         &self,
-        view: &crate::lsm::ReadView,
+        view: &ReadView,
         locks: bool,
         keyspace: &str,
         index: &str,
@@ -1856,7 +1640,7 @@ impl Db {
     /// after `cursor` (a storage key) if set; `req.cursor` is not read.
     fn scan_in(
         &self,
-        view: &crate::lsm::ReadView,
+        view: &ReadView,
         locks: bool,
         ts: u64,
         cursor: Option<&[u8]>,
@@ -1961,7 +1745,7 @@ fn get_many_in(
 /// The range's state at one commit timestamp ([`Db::at`]).
 pub struct At<'a> {
     db: &'a Db,
-    pub(crate) view: crate::lsm::ReadView,
+    pub(crate) view: ReadView,
     ts: u64,
 }
 
@@ -2018,7 +1802,7 @@ fn split_cursor(c: &[u8]) -> Result<(u64, &[u8])> {
 }
 
 /// A `u64` meta value of range `sys` in `view`, 0 if unset.
-fn meta_u64_in(view: &crate::lsm::ReadView, sys: u32, name: &str) -> Result<u64> {
+fn meta_u64_in(view: &ReadView, sys: u32, name: &str) -> Result<u64> {
     match view.get(&layout::meta_key(sys, name))? {
         Some(b) => Ok(u64::from_be_bytes(
             b.try_into()
@@ -2040,15 +1824,181 @@ fn fatal(e: &Error) -> bool {
     matches!(e, Error::Storage(_) | Error::Corruption(_))
 }
 
-fn reused() -> Error {
-    Error::InvalidArgument("sequence number already used by another kind of request".into())
+/// A batch being applied in one commit. What it counts becomes the
+/// range's once the commit is through.
+struct Batch<'a> {
+    sys: u32,
+    cat: &'a Catalog,
+    /// The commit's timestamp.
+    ts: u64,
+    /// The last version assigned.
+    version: u64,
+    /// Keys locked by cross-range transactions (R-TXN-6).
+    locks: u64,
+    /// The session clock.
+    clock: u64,
+    /// The sessions used, and the clock at each use.
+    touched: Vec<(u128, u64)>,
 }
 
-fn remember(sys: u32, w: &mut WriteView, o: Origin, r: &Remembered) -> Result<()> {
-    w.insert(
-        &layout::reply_key(sys, o.session, session::slot(o.seq)),
-        &session::encode_reply(o.seq, r),
-    )
+impl Batch<'_> {
+    /// Whether to execute a request from `origin`, or what to answer it
+    /// (R-API-6). Outside a session, everything is executed.
+    fn admit(
+        &mut self,
+        w: &mut WriteView,
+        sessions: &Sessions,
+        origin: Option<Origin>,
+    ) -> Result<Admission> {
+        let Some(o) = origin else {
+            return Ok(Admission::Execute);
+        };
+        if !sessions.contains(o.session) {
+            return Ok(Admission::Refuse(Error::SessionExpired));
+        }
+        self.clock += 1;
+        self.touched.push((o.session, self.clock));
+        w.insert(
+            &layout::session_key(self.sys, o.session),
+            &session::encode_header(self.clock),
+        )?;
+        let key = layout::reply_key(self.sys, o.session, session::slot(o.seq));
+        w.get_with(&key, |slot| session::admit(true, o, slot))?
+    }
+
+    /// Keep the reply to a request sent in a session, for its retries. One
+    /// that met a lock has not run yet, so it has none.
+    fn remember(&self, w: &mut WriteView, origin: Option<Origin>, r: Remembered) -> Result<()> {
+        let locked = matches!(
+            r,
+            Remembered::Write(Err(Error::Locked { .. }))
+                | Remembered::Txn(Err(Error::Locked { .. }))
+        );
+        match origin {
+            Some(o) if !locked => w.insert(
+                &layout::reply_key(self.sys, o.session, session::slot(o.seq)),
+                &session::encode_reply(o.seq, &r),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The outer error is a storage error, which poisons the whole batch:
+    /// nothing is committed. The same goes for the methods below.
+    fn write(
+        &mut self,
+        w: &mut WriteView,
+        op: &WriteOp,
+        origin: Option<Origin>,
+    ) -> Result<Result<WriteOutcome>> {
+        let r = if self.locks > 0 {
+            self.unless_locked(w, Result::is_ok, |b, w| {
+                apply(w, b.cat, op, &mut b.version, Some(b.ts))
+            })?
+        } else {
+            storage_error_out(apply(w, self.cat, op, &mut self.version, Some(self.ts)))?
+        };
+        if origin.is_some() {
+            self.remember(w, origin, Remembered::Write(r.clone()))?;
+        }
+        Ok(r)
+    }
+
+    fn txn(
+        &mut self,
+        w: &mut WriteView,
+        txn: &Txn,
+        origin: Option<Origin>,
+    ) -> Result<Result<TxnOutcome>> {
+        let committed = |r: &Result<TxnOutcome>| matches!(r, Ok(TxnOutcome::Committed(_)));
+        let r = match crate::model::check_txn(txn) {
+            Err(e) => Err(e),
+            Ok(()) if self.locks > 0 => self.unless_locked(w, committed, |b, w| {
+                txn_in(w, b.cat, txn, &mut b.version, Some(b.ts))
+            })?,
+            Ok(()) => {
+                let before = self.version;
+                let sp = w.savepoint();
+                let r = Ok(txn_in(w, self.cat, txn, &mut self.version, Some(self.ts))?);
+                self.keep_if(w, sp, before, committed(&r));
+                r
+            }
+        };
+        if origin.is_some() {
+            self.remember(w, origin, Remembered::Txn(r.clone()))?;
+        }
+        Ok(r)
+    }
+
+    fn cross(&mut self, w: &mut WriteView, op: &CrossOp) -> Result<Result<CrossOutcome>> {
+        storage_error_out(crate::cross::apply(
+            w,
+            self.sys,
+            self.cat,
+            op,
+            self.ts,
+            &mut self.version,
+            &mut self.locks,
+        ))
+    }
+
+    /// Run `f` while cross-range transactions hold locks (R-TXN-6). If it
+    /// touched a locked key it is undone and its result is `Locked`.
+    /// Otherwise it is kept if `keep` says so, and undone if not.
+    fn unless_locked<T>(
+        &mut self,
+        w: &mut WriteView,
+        keep: impl Fn(&Result<T>) -> bool,
+        f: impl FnOnce(&mut Self, &mut WriteView) -> Result<T>,
+    ) -> Result<Result<T>> {
+        let before = self.version;
+        w.track_reads();
+        let sp = w.savepoint();
+        let r = f(self, w);
+        let reads = w.take_reads();
+        let r = match storage_error_out(r) {
+            Ok(r) => r,
+            Err(e) => {
+                w.rollback(sp);
+                return Err(e);
+            }
+        };
+        let written = w.written();
+        let keys = reads
+            .iter()
+            .map(Vec::as_slice)
+            .chain(written.iter().map(|(k, _)| &k[..]))
+            .filter(|k| crate::cross::is_user(self.sys, k));
+        if let Some(l) = crate::cross::first_lock(w, self.sys, keys, None)? {
+            self.keep_if(w, sp, before, false);
+            return Ok(Err(locked_error(l)));
+        }
+        self.keep_if(w, sp, before, keep(&r));
+        Ok(r)
+    }
+
+    /// Keep what was written since savepoint `sp`, or undo it and the
+    /// versions it took since `before`.
+    fn keep_if(&mut self, w: &mut WriteView, sp: Savepoint, before: u64, keep: bool) {
+        if keep {
+            w.release(sp);
+        } else {
+            w.rollback(sp);
+            self.version = before;
+        }
+    }
+}
+
+/// An operation's result, with a storage error taken out of it.
+fn storage_error_out<T>(r: Result<T>) -> Result<Result<T>> {
+    match r {
+        Err(e) if fatal(&e) => Err(e),
+        r => Ok(r),
+    }
+}
+
+fn reused() -> Error {
+    Error::InvalidArgument("sequence number already used by another kind of request".into())
 }
 
 /// A well-formed transaction within one write. Storage errors are `Err`;

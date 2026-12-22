@@ -118,14 +118,7 @@ impl Db {
         let mut w = self.lock_writer();
         let dir = self.directory();
         if let Some(existing) = dir.keyspaces.by_name.get(name) {
-            let same = existing.changes == changes
-                && existing.indexes.len() == indexes.len()
-                && existing
-                    .indexes
-                    .iter()
-                    .zip(indexes)
-                    .all(|(a, b)| a.name == b.name && a.unique == b.unique);
-            return if same {
+            return if existing.is_same(indexes, changes) {
                 Ok((**existing).clone())
             } else {
                 Err(Error::AlreadyExists(name.to_string()))
@@ -146,20 +139,7 @@ impl Db {
             .filter_map(|r| Some((r, next_id(&dir.keyspaces, r).ok()?)))
             .min_by_key(|(r, _)| (count[*r as usize], *r))
             .ok_or(Error::LimitExceeded("keyspaces per range"))?;
-        let def = KeyspaceDef {
-            id,
-            name: name.to_string(),
-            indexes: indexes
-                .iter()
-                .enumerate()
-                .map(|(i, d)| IndexMeta {
-                    id: i as u16 + 1,
-                    name: d.name.clone(),
-                    unique: d.unique,
-                })
-                .collect(),
-            changes,
-        };
+        let def = KeyspaceDef::new(id, name, indexes, changes);
         self.commit_definition(&mut w, &dir, def, at)
     }
 
@@ -177,23 +157,9 @@ impl Db {
         let mut w = self.lock_writer();
         let dir = self.directory();
         let ks = dir.keyspaces.get(keyspace)?;
-        if let Some(i) = ks.indexes.iter().find(|i| i.name == index.name) {
-            return if i.unique == index.unique {
-                Ok((**ks).clone())
-            } else {
-                Err(Error::AlreadyExists(index.name.clone()))
-            };
-        }
-        if ks.indexes.len() >= MAX_INDEXES_PER_KEYSPACE {
-            return Err(Error::LimitExceeded("indexes per keyspace"));
-        }
-        let mut def = (**ks).clone();
-        let id = def.indexes.iter().map(|i| i.id).max().unwrap_or(0) + 1;
-        def.indexes.push(IndexMeta {
-            id,
-            name: index.name.clone(),
-            unique: index.unique,
-        });
+        let Some(def) = ks.with_index(index)? else {
+            return Ok((**ks).clone());
+        };
         self.commit_definition(&mut w, &dir, def, at)
     }
 
@@ -226,11 +192,7 @@ impl Db {
             )?;
             record_applied(self.sys, tx, at, ts)
         })?;
-        w.commit_ts = ts;
-        if let Some(i) = at {
-            w.applied = i;
-            self.written(i, ts);
-        }
+        self.committed(w, at, ts);
         self.catalog_version.store(version, Ordering::Release);
         if own {
             w.catalog_changes += 1;
@@ -348,11 +310,7 @@ impl Db {
             }
             record_applied(self.sys, tx, at, ts)
         })?;
-        w.commit_ts = ts;
-        if let Some(i) = at {
-            w.applied = i;
-            self.written(i, ts);
-        }
+        self.committed(&mut w, at, ts);
         if !apply {
             return Ok(());
         }

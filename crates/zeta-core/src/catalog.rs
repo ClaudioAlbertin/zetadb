@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
+use crate::limits::MAX_INDEXES_PER_KEYSPACE;
+use crate::types::IndexDef;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexMeta {
@@ -23,6 +25,55 @@ pub struct KeyspaceDef {
 }
 
 impl KeyspaceDef {
+    pub fn new(id: u32, name: &str, indexes: &[IndexDef], changes: bool) -> KeyspaceDef {
+        KeyspaceDef {
+            id,
+            name: name.to_string(),
+            indexes: (1..)
+                .zip(indexes)
+                .map(|(id, d)| IndexMeta {
+                    id,
+                    name: d.name.clone(),
+                    unique: d.unique,
+                })
+                .collect(),
+            changes,
+        }
+    }
+
+    /// Whether creating the keyspace this way again would change nothing.
+    pub fn is_same(&self, indexes: &[IndexDef], changes: bool) -> bool {
+        self.changes == changes
+            && self.indexes.len() == indexes.len()
+            && self
+                .indexes
+                .iter()
+                .zip(indexes)
+                .all(|(a, b)| a.name == b.name && a.unique == b.unique)
+    }
+
+    /// This definition with `index` added; `None` if it has the same index
+    /// already.
+    pub fn with_index(&self, index: &IndexDef) -> Result<Option<KeyspaceDef>> {
+        if let Some(i) = self.indexes.iter().find(|i| i.name == index.name) {
+            return if i.unique == index.unique {
+                Ok(None)
+            } else {
+                Err(Error::AlreadyExists(index.name.clone()))
+            };
+        }
+        if self.indexes.len() >= MAX_INDEXES_PER_KEYSPACE {
+            return Err(Error::LimitExceeded("indexes per keyspace"));
+        }
+        let mut def = self.clone();
+        def.indexes.push(IndexMeta {
+            id: self.indexes.iter().map(|i| i.id).max().unwrap_or(0) + 1,
+            name: index.name.clone(),
+            unique: index.unique,
+        });
+        Ok(Some(def))
+    }
+
     pub fn index(&self, name: &str) -> Result<&IndexMeta> {
         self.indexes
             .iter()

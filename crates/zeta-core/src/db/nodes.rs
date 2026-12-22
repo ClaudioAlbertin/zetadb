@@ -141,11 +141,7 @@ impl Db {
             }
             record_applied(self.sys, tx, at, ts)
         })?;
-        w.commit_ts = ts;
-        if let Some(i) = at {
-            w.applied = i;
-            self.written(i, ts);
-        }
+        self.committed(&mut w, at, ts);
         *self.nodes.write().expect("nodes lock poisoned") = Arc::new(next);
         Ok(())
     }
