@@ -308,6 +308,24 @@ struct Pending {
     batch: Option<Batch>,
 }
 
+/// The leader's right to serve strong reads alone (R-HA-2): in `term`,
+/// before tick `until`. Term 0 is none.
+#[derive(Clone, Copy, Debug, Default)]
+struct Lease {
+    term: u64,
+    until: u64,
+}
+
+/// A ReadIndex round: a quorum confirms that this replica still leads. It
+/// allows the reads waiting on it, and renews the lease from when it began.
+struct ReadRound {
+    /// The tick and term it began at.
+    tick: u64,
+    term: u64,
+    /// None for a round that only renews the lease.
+    reads: Vec<Token>,
+}
+
 pub struct Replica {
     node: RawNode<RaftLog>,
     /// Readies whose log writes are not yet durable, oldest first, with the
@@ -353,15 +371,13 @@ pub struct Replica {
     pending: BTreeMap<u64, Pending>,
     /// Reads not yet given to Raft.
     new_reads: Vec<Token>,
-    /// Reads waiting for ReadIndex, by request context, with the tick and
-    /// term the round started at. An empty list is a lease renewal.
-    reads_by_ctx: BTreeMap<u64, (u64, u64, Vec<Token>)>,
+    /// ReadIndex rounds not answered yet, by request context.
+    read_rounds: BTreeMap<u64, ReadRound>,
     /// Ticks since this replica started.
     ticks: u64,
     /// Ticks since this replica last became leader, 0 when it is not.
     led_ticks: u64,
-    /// The lease: (term, valid before this tick).
-    lease: (u64, u64),
+    lease: Lease,
     /// The lease as readers on other threads see it.
     gate: Arc<ReadGate>,
     /// The last term in which a leadership transfer was started: no lease
@@ -616,10 +632,10 @@ impl Replica {
             record_applied: cfg.record_applied,
             pending: BTreeMap::new(),
             new_reads: Vec::new(),
-            reads_by_ctx: BTreeMap::new(),
+            read_rounds: BTreeMap::new(),
             ticks: 0,
             led_ticks: 0,
-            lease: (0, 0),
+            lease: Lease::default(),
             gate: Arc::new(ReadGate::default()),
             transfer_term: 0,
             renewing: false,
@@ -715,7 +731,7 @@ impl Replica {
     /// Ticks left of the lease, counting the current one; 0 without one.
     pub fn lease_ticks_left(&self) -> u64 {
         if self.has_lease() {
-            self.lease.1 - self.ticks
+            self.lease.until - self.ticks
         } else {
             0
         }
@@ -934,8 +950,8 @@ impl Replica {
     /// Whether this replica may serve a strong read locally right now.
     pub fn has_lease(&self) -> bool {
         self.is_leader()
-            && self.lease.0 == self.term()
-            && self.ticks < self.lease.1
+            && self.lease.term == self.term()
+            && self.ticks < self.lease.until
             && self.transfer_term != self.term()
             && self.node.raft.lead_transferee.is_none()
     }
@@ -1513,7 +1529,7 @@ impl Replica {
 
     fn revoke_lease_for_transfer(&mut self) {
         self.transfer_term = self.term();
-        self.lease = (0, 0);
+        self.lease = Lease::default();
         // Before any TimeoutNow leaves: its target may win at once.
         self.gate.close();
     }
@@ -1685,40 +1701,8 @@ impl Replica {
         mut send: Option<&mut dyn FnMut(Vec<Message>)>,
         mut reply: Option<&mut ReplySink<'_>>,
     ) -> io::Result<()> {
-        let e = self.tuning.election_ticks as u64;
-        // A round that has not completed within an election timeout (its
-        // heartbeats lost) is retried; a late answer is still used.
-        if self.renewing
-            && self
-                .reads_by_ctx
-                .values()
-                .map(|(t, _, _)| *t)
-                .max()
-                .is_none_or(|t| t + e <= self.ticks)
-        {
-            self.renewing = false;
-        }
-        // raft-rs silently drops ReadIndex requests until the leader has
-        // committed an entry in its own term: wait for that.
         self.try_install();
-        let can_read = self.is_leader() && self.node.raft.commit_to_current_term();
-        if self.node.raft.lead_transferee.is_some() {
-            self.revoke_lease_for_transfer();
-        }
-        let renew = can_read
-            && !self.renewing
-            && self.transfer_term != self.term()
-            && self.node.raft.lead_transferee.is_none()
-            && (self.lease.0 != self.term() || self.lease.1 <= self.ticks + e / 2);
-        if can_read && (!self.new_reads.is_empty() || renew) {
-            let ctx = self.next_read_ctx;
-            self.next_read_ctx += 1;
-            self.renewing = true;
-            let tokens = std::mem::take(&mut self.new_reads);
-            self.reads_by_ctx
-                .insert(ctx, (self.ticks, self.term(), tokens));
-            self.node.read_index(ctx.to_be_bytes().to_vec());
-        }
+        self.start_read_round();
         loop {
             self.poll_persisted()?;
             if !self.node.has_ready() {
@@ -1735,67 +1719,10 @@ impl Replica {
             }
             let has_snapshot = !rd.snapshot().is_empty();
             if has_snapshot {
-                let s = rd.snapshot();
-                let (index, term) = (s.get_metadata().index, s.get_metadata().term);
-                // Invariant: Raft hands back only a snapshot this replica
-                // fetched in full and stepped in itself (step_peer), in
-                // the same call: raft-rs puts a snapshot in a ready only
-                // from a snapshot message it accepted.
-                let stage = self.fetched.take();
-                assert!(
-                    stage.as_ref().is_some_and(|f| f.index() == index),
-                    "Raft restored a snapshot at {index} (term {term}) that was not fetched"
-                );
-                let stage = stage.expect("checked just above");
-                let back = self.db.install_snapshot_stage(stage).map_err(io_err)?;
-                // Invariant: a whole-engine install never waits for a
-                // flush, and a shared-engine range hands a snapshot to Raft
-                // only once it can be installed (`try_install`); nothing
-                // has written the range since, as applying is paused.
-                assert!(back.is_none(), "a snapshot install came back");
-                // The installed state's commit timestamp, like an applied
-                // entry's, is never given out again (R-TXN-10).
-                self.hlc.observe(self.db.commit_ts());
-                self.durable_applied = self.durable_applied.max(index);
-                self.snapshots_installed += 1;
-                // The snapshot's configuration is the group's as of its
-                // index; the reset below makes it durable with it.
-                let conf = s.get_metadata().get_conf_state().clone();
-                // Checked when the message arrived (receive_snapshot).
-                let conf_index = snapshot_conf_index(s.get_data()).unwrap_or(0).max(index);
-                self.node.mut_store().set_conf_state(conf, conf_index);
-                self.node.mut_store().apply_snapshot(index, term)?;
-                // The log now durably holds nothing past the snapshot.
-                self.truncate_written(index);
-                self.written = index;
-                // Anything waiting on an index the snapshot covers may or
-                // may not be in it: its outcome is unknown.
-                let covered: Vec<u64> = self.pending.range(..=index).map(|(i, _)| *i).collect();
-                for i in covered {
-                    let p = self.pending.remove(&i).expect("listed above");
-                    self.fail(p.waiting, unknown_outcome());
-                }
-                self.applied = index;
-                self.applied_bytes = 0;
+                self.install_snapshot(rd.snapshot())?;
             }
             for rs in rd.take_read_states() {
-                // Contexts are ours, 8 bytes; anything else is not ours.
-                let Ok(ctx) = <[u8; 8]>::try_from(rs.request_ctx.as_slice()) else {
-                    continue;
-                };
-                let ctx = u64::from_be_bytes(ctx);
-                if let Some((tick, term, tokens)) = self.reads_by_ctx.remove(&ctx) {
-                    self.renewing = false;
-                    if term == self.term() {
-                        let until = tick + e - LEASE_MARGIN_TICKS;
-                        if self.lease.0 != term || self.lease.1 < until {
-                            self.lease = (term, until);
-                        }
-                    }
-                    if !tokens.is_empty() {
-                        self.reads_by_index.push_back((rs.index, tokens));
-                    }
-                }
+                self.finish_read_round(rs);
             }
             let committed = rd.take_committed_entries();
             if let Some(first) = rd.entries().first()
@@ -1865,6 +1792,112 @@ impl Replica {
         self.check_role();
         self.maybe_checkpoint()?;
         self.fix_election_timeout();
+        Ok(())
+    }
+
+    /// Start a ReadIndex round if reads wait for one or the lease is due for
+    /// renewal.
+    fn start_read_round(&mut self) {
+        let election = self.tuning.election_ticks as u64;
+        // A round that has not completed within an election timeout (its
+        // heartbeats lost) is retried; a late answer is still used.
+        let newest = self.read_rounds.values().map(|r| r.tick).max();
+        if newest.is_none_or(|t| t + election <= self.ticks) {
+            self.renewing = false;
+        }
+        // raft-rs silently drops ReadIndex requests until the leader has
+        // committed an entry in its own term: wait for that.
+        let can_read = self.is_leader() && self.node.raft.commit_to_current_term();
+        if self.node.raft.lead_transferee.is_some() {
+            self.revoke_lease_for_transfer();
+        }
+        let renew = can_read
+            && !self.renewing
+            && self.transfer_term != self.term()
+            && self.node.raft.lead_transferee.is_none()
+            && (self.lease.term != self.term() || self.lease.until <= self.ticks + election / 2);
+        if can_read && (!self.new_reads.is_empty() || renew) {
+            let ctx = self.next_read_ctx;
+            self.next_read_ctx += 1;
+            self.renewing = true;
+            let round = ReadRound {
+                tick: self.ticks,
+                term: self.term(),
+                reads: std::mem::take(&mut self.new_reads),
+            };
+            self.read_rounds.insert(ctx, round);
+            self.node.read_index(ctx.to_be_bytes().to_vec());
+        }
+    }
+
+    /// A quorum answered a ReadIndex round: renew the lease, and let the
+    /// round's reads run once the state has reached the index it gave.
+    fn finish_read_round(&mut self, rs: raft::ReadState) {
+        // Contexts are ours, 8 bytes; anything else is not ours.
+        let Ok(ctx) = <[u8; 8]>::try_from(rs.request_ctx.as_slice()) else {
+            return;
+        };
+        let Some(round) = self.read_rounds.remove(&u64::from_be_bytes(ctx)) else {
+            return;
+        };
+        self.renewing = false;
+        if round.term == self.term() {
+            let until = round.tick + self.tuning.election_ticks as u64 - LEASE_MARGIN_TICKS;
+            if self.lease.term != round.term || self.lease.until < until {
+                self.lease = Lease {
+                    term: round.term,
+                    until,
+                };
+            }
+        }
+        if !round.reads.is_empty() {
+            self.reads_by_index.push_back((rs.index, round.reads));
+        }
+    }
+
+    /// Replace the state and the log with the snapshot Raft restored.
+    fn install_snapshot(&mut self, s: &raft::prelude::Snapshot) -> io::Result<()> {
+        let (index, term) = (s.get_metadata().index, s.get_metadata().term);
+        // Invariant: Raft hands back only a snapshot this replica
+        // fetched in full and stepped in itself (step_peer), in
+        // the same call: raft-rs puts a snapshot in a ready only
+        // from a snapshot message it accepted.
+        let stage = self.fetched.take();
+        assert!(
+            stage.as_ref().is_some_and(|f| f.index() == index),
+            "Raft restored a snapshot at {index} (term {term}) that was not fetched"
+        );
+        let stage = stage.expect("checked just above");
+        let back = self.db.install_snapshot_stage(stage).map_err(io_err)?;
+        // Invariant: a whole-engine install never waits for a
+        // flush, and a shared-engine range hands a snapshot to Raft
+        // only once it can be installed (`try_install`); nothing
+        // has written the range since, as applying is paused.
+        assert!(back.is_none(), "a snapshot install came back");
+        // The installed state's commit timestamp, like an applied
+        // entry's, is never given out again (R-TXN-10).
+        self.hlc.observe(self.db.commit_ts());
+        self.durable_applied = self.durable_applied.max(index);
+        self.snapshots_installed += 1;
+        // The snapshot's configuration is the group's as of its
+        // index; the reset below makes it durable with it.
+        let conf = s.get_metadata().get_conf_state().clone();
+        // Checked when the message arrived (receive_snapshot).
+        let conf_index = snapshot_conf_index(s.get_data()).unwrap_or(0).max(index);
+        self.node.mut_store().set_conf_state(conf, conf_index);
+        self.node.mut_store().apply_snapshot(index, term)?;
+        // The log now durably holds nothing past the snapshot.
+        self.truncate_written(index);
+        self.written = index;
+        // Anything waiting on an index the snapshot covers may or
+        // may not be in it: its outcome is unknown.
+        let covered: Vec<u64> = self.pending.range(..=index).map(|(i, _)| *i).collect();
+        for i in covered {
+            let p = self.pending.remove(&i).expect("listed above");
+            self.fail(p.waiting, unknown_outcome());
+        }
+        self.applied = index;
+        self.applied_bytes = 0;
         Ok(())
     }
 
@@ -2249,8 +2282,8 @@ impl Replica {
         }
         if self.was_leader && !leader {
             let mut refused: Vec<Token> = std::mem::take(&mut self.new_reads);
-            for (_, (_, _, ts)) in std::mem::take(&mut self.reads_by_ctx) {
-                refused.extend(ts);
+            for (_, round) in std::mem::take(&mut self.read_rounds) {
+                refused.extend(round.reads);
             }
             self.renewing = false;
             for (_, ts) in std::mem::take(&mut self.reads_by_index) {
