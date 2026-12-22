@@ -114,10 +114,10 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .ex{margin-top:44px}
 .ex .rows{position:relative;overflow:hidden;transition:max-height .5s ease}
 .ex.fold .rows::after{content:"";position:absolute;left:0;right:0;bottom:0;height:var(--fade,34px);background:linear-gradient(rgba(13,15,20,0),var(--bg) 90%);pointer-events:none}
-.ex .tog{position:relative;z-index:1;display:flex;align-items:center;gap:12px;margin-top:-16px}
+.ex .tog{position:relative;z-index:1;display:flex;align-items:center;gap:12px;margin-top:-6px}
 .ex .tog::after{content:"";flex:1;height:1px;background:var(--line)}
 .ex:not(.fold) .tog{margin-top:6px}
-.ex .more{width:32px;height:32px;padding:0;border-radius:50%;border:1px solid var(--line);background:var(--bg2);color:var(--acc2);display:grid;place-items:center;cursor:pointer;transition:border-color .2s,color .2s}
+.ex .more{width:32px;height:32px;margin:0;padding:0;border-radius:50%;border:1px solid var(--line);background:var(--bg2);color:var(--acc2);display:grid;place-items:center;cursor:pointer;transition:border-color .2s,color .2s}
 .ex .more:hover{border-color:var(--acc);color:var(--paper)}
 .ex .more svg{width:14px;height:14px;transition:transform .3s}
 .ex:not(.fold) .more svg{transform:rotate(180deg)}
@@ -351,7 +351,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     <div class="card from"><div class="fh"><span>Coming from a NoSQL store</span><b>DynamoDB, Cassandra, ScyllaDB</b></div><div class="fb"><h3>Keep the simplicity, gain strong consistency</h3>
       <ul class="vs">
         <li class="y"><b>Kept:</b> a small API, horizontal scale, a predictable cost per request.</li>
-        <li class="y"><b>Added:</b> secondary indexes that are never behind their records, and transactions across any keys.</li>
+        <li class="y"><b>Added:</b> secondary indexes that are never behind their values, and transactions across any keys.</li>
         <li class="n"><b>Left out:</b> eventual consistency. By default every read sees every write confirmed before it.</li>
       </ul></div></div>
   </div>
@@ -359,8 +359,8 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 
 <section id="model"><div class="wrap">
   <div class="eyebrow">Data model</div>
-  <h2>Records, keys and indexes. That's the whole model.</h2>
-  <p class="sub">A keyspace is a table without columns: your code decides what a record holds.</p>
+  <h2>Keys, values and indexes. That's the whole model.</h2>
+  <p class="sub">Each value lives under a primary key in a keyspace, with a version and the index keys your code gives it.</p>
   <div class="recwrap"><table class="rec">
     <caption>keyspace “orders”</caption>
     <thead><tr><th>primary key</th><th>value</th><th>version</th><th>index keys</th></tr></thead>
@@ -370,12 +370,19 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
       <tr><td>(e9a2…41, 0193c0…5d)</td><td class="s">{"item":"chair","total":150}</td><td>5</td><td>by_status ("open")</td></tr>
     </tbody></table></div>
   <div class="parts">
-    <div><b>Primary key</b>A tuple of typed parts, here a customer and an order UUID. Records are stored in its order.</div>
+    <div><b>Primary key</b>A tuple of typed parts, here a customer and an order UUID. Values are stored in its order.</div>
     <div><b>Value</b>Bytes, up to 1 MiB. JSON, protobuf, anything.</div>
     <div><b>Version</b>Bumped on every change, for “only if nobody wrote since”.</div>
-    <div><b>Index keys</b>Set by your code, updated atomically with the record.</div>
+    <div><b>Index keys</b>Set by your code, updated atomically with the value.</div>
   </div>
 
+  <div class="ex">
+    <h3>Setting up</h3>
+    <div class="r"><div class="d"><b>Create a keyspace</b>A keyspace is a named set of values, like a table without columns: your code decides what a value holds. Creating one names its indexes and whether it keeps a change feed, and that is all the schema there is.</div><pre><code>db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("by_email"))
+
+db.CreateKeyspace(ctx, "orders", zeta.Index("by_status"),
+    zeta.ChangeFeed())</code></pre></div>
+  </div>
   <div class="ex">
     <h3>Reading</h3>
     <div class="rows">
@@ -383,7 +390,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     <div class="r"><div class="d"><b>A customer's orders</b>Keys that share a prefix are stored together, so this is one contiguous read.</div><pre><code>db.Scan(ctx, "orders", zeta.Prefix(customer))</code></pre></div>
     <div class="r"><div class="d"><b>Their latest two</b>Order ids are UUIDv7, which sort by time, so newest first is the same range read backwards.</div><pre><code>db.Scan(ctx, "orders", zeta.Prefix(customer),
     zeta.Reverse(), zeta.Limit(2))</code></pre></div>
-    <div class="r"><div class="d"><b>Every open order</b>Through an index, across all customers. Indexes change in the same step as their record, so they are never behind.</div><pre><code>db.Scan(ctx, "orders", zeta.Prefix("open"),
+    <div class="r"><div class="d"><b>Every open order</b>Through an index, across all customers. Indexes change in the same step as their value, so they are never behind.</div><pre><code>db.Scan(ctx, "orders", zeta.Prefix("open"),
     zeta.ByIndex("by_status"))</code></pre></div>
     </div>
     <div class="tog"><button type="button" class="more" aria-expanded="false" aria-label="More ways to read" title="More ways to read"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div>
@@ -391,7 +398,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   <div class="ex">
     <h3>Writing</h3>
     <div class="rows">
-    <div class="r"><div class="d"><b>Write with an index</b>The record and its index entries change together. A unique index refuses a second account with the same email.</div><pre><code>db.Put(ctx, "users", zeta.Key(userID), ada,
+    <div class="r"><div class="d"><b>Write with an index</b>The value and its index entries change together. A unique index refuses a second account with the same email.</div><pre><code>db.Put(ctx, "users", zeta.Key(userID), ada,
     zeta.IndexKey("by_email", "ada@example.com"),
     zeta.IfNotExists())</code></pre></div>
     <div class="r"><div class="d"><b>All or nothing</b>Several writes across any keys, in one round trip. Conditions guard it: here the cart must be unchanged since it was read, the order new, and stock and credit must not drop below zero. If any fails, nothing applies.</div><pre><code>db.Txn(ctx,
@@ -409,11 +416,11 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   <div class="ex">
     <h3>Following changes</h3>
     <div class="rows">
-    <div class="r"><div class="d"><b>Keep another system in step</b>Subscribe and get every record's current state, then every change after it. At each watermark your copy, a cache, a search index or another service, matches Zeta exactly, and its saved cursor resumes the feed where it stopped.</div><pre><code>sub := db.Subscribe(ctx, []string{"orders"}, zeta.FromBeginning())
+    <div class="r"><div class="d"><b>Keep another system in step</b>Subscribe and get every value's current state, then every change after it. At each watermark your copy, a cache, a search index or another service, matches Zeta exactly, and its saved cursor resumes the feed where it stopped.</div><pre><code>sub := db.Subscribe(ctx, []string{"orders"}, zeta.FromBeginning())
 for ev := range sub.Events() {
     switch ev.Kind {
     case zeta.Change:
-        copy.Set(ev.Key, ev.Record) // nil once deleted
+        copy.Set(ev.Key, ev.Value) // nil once deleted
     case zeta.Watermark:
         copy.Save(ev.Cursor) // exact as of ev.Time
     }
@@ -425,7 +432,7 @@ for ev := range sub.Events() {
 
   <div class="also a4">
     <div><b>Read modes</b>Strong by default. Relax a read to serve it from the nearest fresh-enough copy, or read as of a past moment.</div>
-    <div><b>Bulk operations</b>Read or write up to a thousand records in one call, load any number, or delete everything under a key prefix.</div>
+    <div><b>Bulk operations</b>Read or write up to a thousand values in one call, load any number, or delete everything under a key prefix.</div>
     <div><b>Safe retries</b>A resent write is recognised and applied once.</div>
     <div><b>Consistent scans</b>Every page of a long scan reads the same snapshot.</div>
   </div>
