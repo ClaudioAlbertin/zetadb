@@ -64,10 +64,13 @@ TAG=zeta-bench
 DO_REGION=${DO_REGION:-fra1}
 DO_SIZE=${DO_SIZE:-s-4vcpu-8gb}
 DO_CLIENT_SIZE=${DO_CLIENT_SIZE:-s-4vcpu-8gb}
-IMAGE=ubuntu-24-04-x64
+# DigitalOcean's Docker image: Ubuntu 24.04 with Docker installed.
+IMAGE=docker-20-04
 SINGLE_TARGETS="zeta1 postgres redis"
 MULTI_TARGETS="zeta3 zeta3r zeta3mem pgsync"
-BIN_AMD64="$PWD/target/linux-amd64/release"
+# Without debug information (scripts/build-linux.sh): the same code,
+# a fifth of the upload.
+BIN_AMD64="$PWD/target/linux-amd64/stripped"
 
 die() {
   echo "$*" >&2
@@ -90,6 +93,8 @@ check_targets() {
 # The firewall on every droplet tagged zeta-bench; created the first time.
 firewall() {
   doctl compute firewall list --format Name --no-header | grep -qx $TAG && return
+  # A firewall names only tags that exist.
+  doctl compute tag create $TAG >/dev/null
   local any="address:0.0.0.0/0,address:::/0"
   doctl compute firewall create --name $TAG --tag-names $TAG \
     --inbound-rules "protocol:tcp,ports:22,$any protocol:tcp,ports:all,tag:$TAG protocol:udp,ports:all,tag:$TAG protocol:icmp,tag:$TAG" \
@@ -123,11 +128,16 @@ up() {
   mkdir -p "$BENCH_REMOTE"
   rm -f "$BENCH_REMOTE/hosts" "$BENCH_REMOTE/known_hosts"
   init="$BENCH_REMOTE/cloud-init.sh"
-  # A fresh droplet's own apt jobs may hold the lock for a while.
+  # The image turns on Ubuntu's firewall, which would block the swarm's
+  # ports between the servers; the cloud firewall guards them instead.
+  # rsync is installed only if the image lacks it; a fresh droplet's own
+  # apt jobs may hold the lock for a while.
   printf '%s\n' '#!/bin/sh' 'export DEBIAN_FRONTEND=noninteractive' \
+    'ufw disable || true' \
+    'command -v rsync >/dev/null && exit 0' \
     'for i in $(seq 1 30); do' \
     '  apt-get -o DPkg::Lock::Timeout=300 update -q &&' \
-    '    apt-get -o DPkg::Lock::Timeout=300 install -y -q docker.io rsync && exit 0' \
+    '    apt-get -o DPkg::Lock::Timeout=300 install -y -q rsync && exit 0' \
     '  sleep 10' 'done' 'exit 1' >"$init"
   echo "creating $n x $DO_SIZE and 1 x $DO_CLIENT_SIZE in $DO_REGION; billed until: $0 down"
   # Without --wait each create returns as soon as DigitalOcean has the

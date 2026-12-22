@@ -3,6 +3,8 @@
 # Output: target/linux/release/{zeta-server,zeta-bench,libfdb_c.so}, for
 # Docker's own platform. PLATFORM=linux/amd64 builds for x86 servers
 # instead, into target/linux-amd64 (emulated on an Arm Mac, so slower).
+# Copies without debug information, for uploading to remote servers, go
+# to <output>/stripped; the code is the same, only smaller.
 #
 # zeta-bench's FoundationDB target links FoundationDB's C client library. We
 # take it from the official server image of the version we benchmark, so
@@ -34,4 +36,7 @@ docker run --rm ${PLAT[@]+"${PLAT[@]}"} \
   "rust:${TOOLCHAIN}-bookworm" \
   bash -c "command -v protoc >/dev/null || (apt-get update -qq && apt-get install -y -qq protobuf-compiler >/dev/null); \
            ldconfig -p | grep -q libclang || apt-get install -y -qq libclang-dev >/dev/null; \
-           cargo build --release -p zeta-server -p zeta-bench --features zeta-bench/fdb"
+           cargo build --release -p zeta-server -p zeta-bench --features zeta-bench/fdb && \
+           mkdir -p '/src/$OUT/stripped' && \
+           for b in zeta-server zeta-bench; do objcopy --strip-debug '/src/$OUT/release/'\$b '/src/$OUT/stripped/'\$b; done && \
+           cp '/src/$OUT/release/libfdb_c.so' '/src/$OUT/stripped/'"
