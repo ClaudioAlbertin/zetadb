@@ -6263,3 +6263,8 @@ SSH from anywhere (key only) and any traffic between the servers, and
 nothing else. Both are created on first use and kept, since they cost
 nothing without droplets; the token needs vpc and firewall scopes for
 them.
+
+The dedicated VPC was dropped again the same day: the account runs no
+other droplets for it to separate the servers from, so the region's
+default VPC serves. The firewall stays, since without it the swarm ports
+and the overlay network are open to the internet.

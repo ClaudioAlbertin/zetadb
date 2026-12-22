@@ -28,14 +28,12 @@
 # stays in doctl's own configuration, outside the repository. The token
 # needs only these custom scopes: account:read, droplet:create,
 # droplet:read, droplet:delete, ssh_key:create, ssh_key:read, tag:create,
-# tag:read, vpc:create, vpc:read, firewall:create and firewall:read.
+# tag:read, firewall:create and firewall:read.
 #
 # The first `up` also creates, and later ones reuse, what the servers need
 # beyond themselves; all of it is free while no droplet runs:
 #   - an SSH key for these servers only (~/.ssh/zeta-bench), registered
 #     with DigitalOcean;
-#   - a VPC per region (zeta-bench-<region>), so that no other droplet in
-#     the account shares the servers' private network;
 #   - a cloud firewall (zeta-bench) on every droplet tagged zeta-bench: SSH
 #     from anywhere (key only), anything between the servers, nothing else
 #     in. Docker's swarm ports and the unencrypted overlay network stay
@@ -86,18 +84,6 @@ check_targets() {
   done
 }
 
-# The VPC for the benchmark servers in DO_REGION; created the first time.
-vpc() {
-  local name="zeta-bench-$DO_REGION" id
-  id=$(doctl vpcs list --format ID,Name --no-header | awk -v n="$name" '$2 == n { print $1 }')
-  if [ -z "$id" ]; then
-    id=$(doctl vpcs create --name "$name" --region "$DO_REGION" \
-      --description "zeta benchmark servers (scripts/bench/do.sh)" --format ID --no-header)
-  fi
-  [ -n "$id" ] || die "no VPC $name"
-  echo "$id"
-}
-
 # The firewall on every droplet tagged zeta-bench; created the first time.
 firewall() {
   doctl compute firewall list --format Name --no-header | grep -qx $TAG && return
@@ -128,9 +114,8 @@ up() {
   [[ $n == 1 || $n == 3 ]] || die "up takes 1 or 3 database servers, not $n"
   need_doctl
   [ -z "$(droplets)" ] || die "droplets tagged $TAG exist already; delete them with: $0 down"
-  local fp init vpc_id
+  local fp init
   fp=$(ssh_key)
-  vpc_id=$(vpc)
   firewall
   mkdir -p "$BENCH_REMOTE"
   rm -f "$BENCH_REMOTE/hosts" "$BENCH_REMOTE/known_hosts"
@@ -145,7 +130,7 @@ up() {
   # Without --wait each create returns as soon as DigitalOcean has the
   # droplets, so an interrupt leaves none that `down` cannot find by tag.
   local common=(--tag-name $TAG --region "$DO_REGION" --image "$IMAGE" --ssh-keys "$fp"
-    --vpc-uuid "$vpc_id" --user-data-file "$init")
+    --user-data-file "$init")
   local i dbs=()
   for i in $(seq 1 "$n"); do dbs+=("zeta-bench-db$i"); done
   doctl compute droplet create "${dbs[@]}" --size "$DO_SIZE" "${common[@]}" >/dev/null
