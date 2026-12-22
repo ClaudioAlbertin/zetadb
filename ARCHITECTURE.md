@@ -5,14 +5,17 @@
 > [ROADMAP.md](ROADMAP.md) says what comes next. Update this file in the
 > same change as the code it describes.
 
-**Current state (2026-12-21): stages 3, 4 and 5 in progress.**
+**Current state (2026-12-22): stages 3, 4 and 5 in progress.**
 
 - A cluster has 1 or 3 nodes and a fixed number of ranges. Each range is
   its own Raft group; all ranges on a node share one log and one engine.
   Range splits do not exist yet (see ROADMAP).
 - Transactions work within a range and across ranges. Every commit has
   an HLC timestamp, and the engine keeps versions (MVCC), so data can be
-  read as of a timestamp.
+  read as of a timestamp. A range's leader recovers cross-range
+  transactions abandoned by their coordinator in the background.
+- A node admits at most 16,384 requests at once, and refuses the rest as
+  `Overloaded` before running them.
 - Reads come in four modes: strong, session, bounded and as of. Any
   replica that is fresh enough serves the last three, and clients can
   prefer replicas in their own zone. Scans hold their snapshot across
@@ -1233,6 +1236,11 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   (`LOCK_INDEX`, keyed by the locked storage key), with intents
   (`INTENT_INDEX`) and markers of decided transactions (`DONE_INDEX`).
   `Db` counts the locks: with none, writes and reads skip every check.
+  A read samples the count, and a counter of its changes, around taking
+  its view, so a view taken while a commit laid or released locks still
+  checks them; the writer raises the count before the commit that lays
+  locks and lowers it only after the one that releases them, and a
+  snapshot install counts as locked while it runs (E-0204).
 - **Meeting a lock.** A single-range write, transaction or read that
   touches a locked key stops with `Locked`, undone and never remembered.
   The server re-runs it from its request bytes after a pause doubling

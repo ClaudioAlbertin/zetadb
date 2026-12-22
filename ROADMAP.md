@@ -203,7 +203,9 @@ Still to do:
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
   - Cross-range parallel commit, ordered by locks (R-TXN-6, E-0117):
-    done, with recovery of a lost coordinator (E-0118..E-0120). Still to
+    done, with recovery of a lost coordinator (E-0118..E-0120), of
+    transactions abandoned with a part prepared, in the background
+    (E-0197), and retries of steps refused as overloaded (E-0199). Still to
     do: deduplicating retries by session (T-059), forgetting markers and
     peer-only steps (T-060).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
@@ -255,7 +257,8 @@ Still to do:
     and checked in every mode by the range simulator under faults;
     idle ranges read at followers are advanced every 200 ms (E-0154);
     reads go to the client's zone once it names it (E-0155); the rest
-    of T-066 remains (the single-range simulator).
+    of T-066 remains (the single-range simulator, the leader's fallback
+    on `SnapshotExpired`, a lagging follower).
   - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
     at the first page's timestamp (E-0128).
 - **Change data capture** (E-0131): a state feed, the current state then
@@ -311,7 +314,9 @@ Still to do:
   replica threads per group of ranges (E-0103) and strong reads off the
   replica threads (E-0104); next, applying on its own thread (T-039) for
   a single hot range.
-- **Gates.** Latency gates and the accelerated soak (R-PERF-3).
+- **Gates.** Latency gates and the accelerated soak (R-PERF-3). The
+  extended tier's fuzzing on fresh seeds exists (`scripts/test-extended.sh`,
+  `ZETA_SEED_BASE`); the soak does not.
 - **Product.** Security (Q-8), and clients in other languages (Q-15).
 
 ## Later, not scheduled
