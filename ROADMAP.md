@@ -104,8 +104,9 @@ Done:
   ticks).
 - The deterministic simulator covers crashes, partitions, loss and
   duplication.
-- Benchmarks against Postgres, MariaDB, Redis, SQLite, TiKV and
-  FoundationDB (E-0038, E-0159).
+- Benchmarks against Postgres, MariaDB, Redis, SQLite, TiKV,
+  FoundationDB and ScyllaDB (E-0038, E-0159); the ScyllaDB target has
+  not been run against a real server yet.
 
 Results: point reads beat Postgres 2.4× and match Redis. Writes run at about
 half of Postgres, with a 10× worse tail.
