@@ -560,7 +560,7 @@ for ev := range sub.Events() {
 
   /* folded example lists: one example and a peek of the next */
   $$('.ex').forEach(function(ex){var rows=$('.rows',ex),b=$('.more',ex);if(!rows||!b)return;var label=b.textContent;
-    function peek(){var r=$$('.r',rows);return r.length>1?r[1].offsetTop+18:Math.min(r[0].offsetHeight*.45,84)}
+    function peek(){var r=$$('.r',rows);return r.length>1?r[1].offsetTop+4:Math.min(r[0].offsetHeight*.45,84)}
     function set(open){ex.classList.toggle('fold',!open);b.setAttribute('aria-expanded',open);b.textContent=open?'Show less':label;rows.style.maxHeight=(open?rows.scrollHeight:peek())+'px'}
     set(false);b.onclick=function(){var open=ex.classList.contains('fold');set(open);if(!open)ex.scrollIntoView({block:'nearest'})};
     addEventListener('resize',function(){set(!ex.classList.contains('fold'))})});
