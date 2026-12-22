@@ -403,8 +403,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     Every replica makes the same deletions at the same place in the log,
     so every read, condition and snapshot agrees on whether the record is
     there, and none needs to look at a clock.
-  - **When.** A record is never deleted before its expiry by the clock of
-    the range's leader, and stays readable until it is deleted. The leader
+  - **When.** A record is never deleted before its expiry by the HLC of
+    the range's leader (R-TXN-7), so clocks that disagree between nodes can
+    shift it by as much. It stays readable until it is deleted. The leader
     of a range where a record is due, with nothing else in flight,
     proposes an entry for it, checking at least every 100 ms *(tbd)*. A
     client that must not use a record past its expiry compares the expiry

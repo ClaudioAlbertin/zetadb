@@ -322,6 +322,19 @@ fn metrics(ctx: &Ctx) -> String {
     }
     let _ = writeln!(
         out,
+        "# HELP zeta_range_expiry_lag_seconds How long the range's earliest record that is past its expiry has been so; 0 if none is (R-API-9).\n\
+         # TYPE zeta_range_expiry_lag_seconds gauge"
+    );
+    for (r, db) in ctx.dbs.iter().enumerate() {
+        let lag_ms = wall_ms.saturating_sub(db.next_expiry_ms());
+        let _ = writeln!(
+            out,
+            "zeta_range_expiry_lag_seconds{{range=\"{r}\"}} {}",
+            crate::metrics::format_seconds(lag_ms * 1000)
+        );
+    }
+    let _ = writeln!(
+        out,
         "# HELP zeta_range_cross_locks Keys this replica holds locked for cross-range transactions not yet resolved (R-TXN-6); a count that stays up means abandoned transactions.\n\
          # TYPE zeta_range_cross_locks gauge"
     );

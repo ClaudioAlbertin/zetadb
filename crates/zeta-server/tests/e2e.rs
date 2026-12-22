@@ -4321,3 +4321,125 @@ async fn reads_in_every_mode_recover_a_locked_cross_range_transaction() {
         n.kill();
     }
 }
+
+/// Records with a time to live, through the client: read back with their
+/// expiry, gone after it with their index entries, their keys free again,
+/// and reported as deleted by a change feed. The same for one written by a
+/// transaction across ranges.
+// spec: R-API-9, R-CDC-2
+#[tokio::test(flavor = "multi_thread")]
+async fn records_expire() {
+    use zeta_client::{Event, SubscribeFrom};
+    const TTL: Duration = Duration::from_millis(600);
+    let server = Server::start(Config {
+        ranges: 4,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let names = three_keyspaces_in_three_ranges(4);
+    for name in &names {
+        c.create_keyspace(name, &[IndexDef::new("token", true)])
+            .await
+            .unwrap();
+    }
+    let ks = names[0].as_str();
+    c.put(ks, tuple!["kept"], b"x".as_slice()).await.unwrap();
+    // The commit timestamp's clock and this one are the same machine's.
+    let now_ms = || {
+        let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        d.unwrap().as_millis() as u64
+    };
+    let sent = now_ms();
+    c.put_with_ttl(ks, tuple!["session"], b"x".as_slice(), TTL)
+        .await
+        .unwrap();
+    let keyed = |keyspace: &str, token: &str| WriteOp::Put {
+        keyspace: keyspace.into(),
+        pk: tuple![token],
+        value: vec![],
+        keys: Some(vec![IndexKey::new("token", tuple![token])]),
+        cond: Some(Condition::NotExists),
+        ttl_ms: Some(TTL.as_millis() as u64),
+    };
+    let across = Txn {
+        conditions: vec![],
+        ops: vec![keyed(ks, "t"), keyed(&names[1], "t")],
+    };
+    assert!(matches!(
+        c.txn(&across).await.unwrap(),
+        TxnOutcome::Committed(_)
+    ));
+    let acked = now_ms();
+    let r = c.get(ks, &tuple!["session"]).await.unwrap().unwrap();
+    let expiry = r.expires_at_ms.expect("it expires");
+    let ttl = TTL.as_millis() as u64;
+    assert!((sent + ttl..=acked + ttl).contains(&expiry));
+    let kept = c.get(ks, &tuple!["kept"]).await.unwrap().unwrap();
+    assert_eq!(kept.expires_at_ms, None);
+    // A consumer that holds all four hears of each deletion.
+    let mut sub = c
+        .subscribe(
+            &[ks, &names[1]],
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            SubscribeFrom::Beginning,
+        )
+        .await
+        .unwrap();
+    let mut live = std::collections::BTreeSet::new();
+    let mut deleted = 0;
+    while deleted < 3 {
+        let e = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("the deletions arrive")
+            .unwrap();
+        if let Event::Change {
+            keyspace,
+            pk,
+            record,
+            ..
+        } = e
+        {
+            match record {
+                Some(_) => assert!(live.insert((keyspace, pk))),
+                None => {
+                    assert!(now_ms() >= sent + ttl, "{pk} was deleted early");
+                    assert!(live.remove(&(keyspace, pk)), "deleted once");
+                    deleted += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        live.into_iter().collect::<Vec<_>>(),
+        [(ks.to_string(), tuple!["kept"])]
+    );
+    for k in [ks, &names[1]] {
+        assert_eq!(c.get(k, &tuple!["t"]).await.unwrap(), None);
+        let by = c.get_by(k, "token", &tuple!["t"]).await.unwrap();
+        assert_eq!(by, None, "the unique key is free");
+        c.write(&keyed(k, "t")).await.unwrap();
+    }
+    // A counter over a window: later adds do not extend it.
+    let add = WriteOp::Add {
+        keyspace: ks.into(),
+        pk: tuple!["hits"],
+        delta: 1,
+        min: None,
+        max: Some(100),
+        cond: None,
+        ttl_ms: Some(60_000),
+    };
+    c.write(&add).await.unwrap();
+    let first = c.get(ks, &tuple!["hits"]).await.unwrap().unwrap();
+    c.write(&add).await.unwrap();
+    let second = c.get(ks, &tuple!["hits"]).await.unwrap().unwrap();
+    assert_eq!(decode_number(&second.value), Some(2));
+    assert_eq!(second.expires_at_ms, first.expires_at_ms);
+    let refused = c
+        .put_with_ttl(ks, tuple![0u64], b"x".as_slice(), Duration::ZERO)
+        .await;
+    assert!(matches!(refused, Err(Error::InvalidArgument(_))));
+}

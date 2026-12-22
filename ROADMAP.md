@@ -322,24 +322,10 @@ Still to do:
 
 ## Later, not scheduled
 
-- **Expiry (TTL).** Records that delete themselves a set time after
-  they were written, such as sessions, caches, idempotency keys and
-  short-lived tokens. The spec does not cover it yet, so it needs a spec
-  section first. Open questions:
-  - per record (an expiry set with each write), per keyspace (one
-    lifetime for all its records), or both;
-  - whose clock decides: expiry must follow the commit timestamp
-    (R-TXN-7), not a replica's own clock, so that every replica and
-    every snapshot agrees on whether a record is there;
-  - hiding versus removing: reads can skip expired records at once,
-    while removal happens later in bounded background work (R-LAT-3),
-    either through the log, as range deletes do (R-API-8), or in
-    compaction;
-  - what expiry means for secondary indexes, unique keys (does an
-    expired record still hold its key?), conditions, and change feeds
-    (whether an expiry appears as a deletion, R-CDC-1);
-  - limits: the longest and shortest expiry, and how much expired data
-    may wait before it is removed.
+- **Expiry (TTL).** Done, per record: a `put` or `add` can give a record
+  a time to live, after which the log deletes it (R-API-9, E-0209). Left,
+  if anyone needs them: a default time to live per keyspace, and a way to
+  extend a record's life without sending its value again.
 
 - **Bulk operations.** Batched gets and writes, bulk load through the
   log and range deletes in bounded steps are done (R-API-8, E-0157).

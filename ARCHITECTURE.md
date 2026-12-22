@@ -20,6 +20,8 @@
   replica that is fresh enough serves the last three, and clients can
   prefer replicas in their own zone. Scans hold their snapshot across
   pages. Bulk reads, writes, loads and range deletes exist (R-API-8).
+- Records can be given a time to live, after which the range's log
+  deletes them (R-API-9).
 - Change feeds can be followed over several keyspaces at once, from any
   replica. Deletions stay in the feed for `--cdc-retention` (a day by
   default, an hour while the disk is nearly full).
@@ -1192,6 +1194,9 @@ the server and by simulated time in the simulator.
   commits nothing but its timestamp, at most once a second. An idle
   range's resolved timestamp then trails the clock by a second or so on
   every replica.
+- **Due records** (R-API-9). With nothing in flight, the leader also
+  proposes an `Advance` at the first tick that finds a record due to
+  expire, since applying the entry deletes it (§3.11).
 - **On demand** (E-0154). For 10 s after the leader's server last served a
   session or bounded read as a strong one for lack of freshness
   (`RangeStatus::stale_reads_at`), the driver sets `Replica::want_fresh`,
@@ -1515,8 +1520,11 @@ flowchart LR
   an earlier expiry. It may be too low, never too high, so replicas whose
   bounds differ still delete the same records at the same entry. Scans
   start from it and so skip the tombstones of what expired before.
-- **Which entries.** Batches of writes, and `Advance`. Schema changes,
-  session registrations and a new leader's empty entry do not.
+- **Which entries.** Batches of writes, and `Advance`, which the leader of
+  a quiet range proposes when a record is due (§3.6). Schema changes,
+  session registrations and a new leader's empty entry delete nothing.
+- **Falling behind.** `zeta_range_expiry_lag_seconds` reports how long the
+  earliest due record has waited.
 - **Locks.** A record that a cross-range transaction holds locked is
   passed over and stays the first in the index.
 - **Cross-range transactions.** The prepare computes the expiry, from its
@@ -1649,7 +1657,7 @@ flowchart LR
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB, Galera), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 
 **Replication simulation** (`sim.rs`). Three replicas of one range.
@@ -1698,6 +1706,10 @@ flowchart LR
   ranges, reading from random replicas and resuming from saved places,
   matches an as-of read at every common watermark, with the funds of
   cross-range transfers adding up (R-VER-7, E-0142).
+- Expiry (R-API-9): a third of the puts have a time to live. Each such
+  expiry is one more possible operation in the key's history, not before
+  its time, and once clients stop none may remain. A separate test holds
+  an idle range's leader to deleting a due record within a few ticks.
 
 **The linearizability checker** reads only client-side records, so it can
 check real clusters too. Its search places known outcomes first and

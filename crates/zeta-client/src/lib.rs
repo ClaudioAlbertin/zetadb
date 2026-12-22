@@ -486,7 +486,34 @@ impl Client {
             cond: None,
             ttl_ms: None,
         };
-        match self.write(&op).await? {
+        self.written(&op).await
+    }
+
+    /// [`Client::put`] of a record that deletes itself once `ttl` has
+    /// passed, to the millisecond (R-API-9): not before, and normally
+    /// within a tenth of a second after. A later `put` without a time to
+    /// live makes it permanent.
+    pub async fn put_with_ttl(
+        &self,
+        keyspace: &str,
+        pk: Tuple,
+        value: impl Into<Vec<u8>>,
+        ttl: Duration,
+    ) -> Result<u64, Error> {
+        let op = WriteOp::Put {
+            keyspace: keyspace.into(),
+            pk,
+            value: value.into(),
+            keys: None,
+            cond: None,
+            ttl_ms: Some(ttl.as_millis().try_into().unwrap_or(u64::MAX)),
+        };
+        self.written(&op).await
+    }
+
+    /// The version `op` wrote.
+    async fn written(&self, op: &WriteOp) -> Result<u64, Error> {
+        match self.write(op).await? {
             WriteOutcome::Written { version } => Ok(version),
             _ => Err(unavailable("unexpected response type")),
         }

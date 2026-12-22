@@ -18,6 +18,8 @@
 //! - **Linearizability per key** (R-VER-3): what clients saw of each key,
 //!   plus a final read, has a valid order under a register model. Writes
 //!   whose outcome a client never learned may or may not have happened.
+//!   Some records expire (R-API-9), each at one point in that order and
+//!   not before its time.
 //! - **Convergence and isolation**: after faults stop, every replica of a
 //!   range holds the same values and applied index, whatever the other
 //!   ranges on its node did.
@@ -272,6 +274,9 @@ enum RegOp {
     Put(u64),
     Delete,
     Get,
+    /// The record a put of this value wrote expired (R-API-9): nobody's
+    /// request, and it need not happen, if the value was replaced first.
+    Expire(u64),
 }
 
 impl linearize::Model for Register {
@@ -283,6 +288,7 @@ impl linearize::Model for Register {
         match i {
             RegOp::Put(v) => Some(Some(*v)),
             RegOp::Delete => Some(None),
+            RegOp::Expire(v) => (*s == Some(*v)).then_some(None),
             RegOp::Get => match o {
                 Some(seen) if seen != s => None,
                 _ => Some(*s),
@@ -393,6 +399,8 @@ impl Consumer {
 
 struct Sim {
     rng: SimRng,
+    /// Draws the times to live of clients' puts (R-API-9).
+    ttl_rng: SimRng,
     seed: u64,
     now: u64,
     clock: Clock,
@@ -417,6 +425,8 @@ struct Sim {
     crashes: u64,
     /// Leadership transfers started to spread leaders (R-PART-3).
     transfers: u64,
+    /// Puts given a time to live.
+    expiring: u64,
     steps: BTreeMap<Token, CrossStep>,
     moves: Vec<Transfer>,
     recoveries: Vec<Option<zeta_core::coord::Recovery>>,
@@ -476,6 +486,9 @@ impl Sim {
             .collect();
         Sim {
             rng,
+            // Its own generator, so that seeds replay the rest unchanged.
+            ttl_rng: SimRng::new(seed ^ 0x7474_6c00),
+            expiring: 0,
             seed,
             now: 0,
             clock,
@@ -624,6 +637,7 @@ impl Sim {
                 op.output = Some(match op.input {
                     RegOp::Get => v,
                     RegOp::Put(_) | RegOp::Delete => None,
+                    RegOp::Expire(_) => unreachable!("not a request"),
                 });
             }
             Err(e) => {
@@ -685,6 +699,22 @@ impl Sim {
                 input: input.clone(),
                 output: None,
             });
+            // A third of the puts expire while the run lasts, at the
+            // earliest when the clock furthest ahead says so.
+            let ttl_ms = match input {
+                RegOp::Put(v) if self.ttl_rng.chance(1, 3) => {
+                    let ttl = self.ttl_rng.range(1, 1_500);
+                    list.push(Op {
+                        call: (now + ttl).saturating_sub(MAX_SKEW_MS).max(now),
+                        ret: None,
+                        input: RegOp::Expire(v),
+                        output: None,
+                    });
+                    self.expiring += 1;
+                    Some(ttl)
+                }
+                _ => None,
+            };
             self.clients[c].waiting = Some((t, node, now + 400, h, key));
             {
                 let Some(mut x) = self.store(node).and_then(|s| s.replica_mut(range)) else {
@@ -700,11 +730,12 @@ impl Sim {
                                 value: v.to_be_bytes().to_vec(),
                                 keys: None,
                                 cond: None,
-                                ttl_ms: None,
+                                ttl_ms,
                             }),
                             None,
                         ),
                     )])),
+                    RegOp::Expire(_) => unreachable!("not a request"),
                     RegOp::Delete => x.propose(Proposal::Write(vec![(
                         t,
                         Prepared::new(
@@ -1580,9 +1611,17 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
             let resolved = x.db().resolved_ts().unwrap();
             // The change feed matches the records, cross-range parts
             // and snapshots included (R-CDC-1).
-            if let Err(e) = x.db().check_changes() {
+            // The same for the index of expiries, and long after the last
+            // put, every record that was to expire has (R-API-9).
+            let expiries = x.db().check_expiries();
+            if let Err(e) = x.db().check_changes().and(expiries) {
                 panic!("{ctx}: range {r} on node {id}: {e}");
             }
+            assert_eq!(
+                x.db().next_expiry_ms(),
+                u64::MAX,
+                "{ctx}: range {r} on node {id} still holds a record that expires"
+            );
             assert!(
                 resolved >= recent,
                 "{ctx}: range {r} on node {id} resolved only up to {} ms, at {} ms",
@@ -1689,6 +1728,7 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
         }
     }
     sim.stats.insert("follower_snapshots_rechecked", rechecked);
+    sim.stats.insert("puts that expire", sim.expiring);
     let mut ops = 0;
     for ((r, k), h) in &sim.history {
         let kept: Vec<RegHistOp> = h
@@ -1710,6 +1750,73 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
         );
     }
     (installs, sim.crashes, ops, sim.transfers, sim.stats)
+}
+
+/// In an idle range, whose leader otherwise proposes about once a second,
+/// a record is there until its expiry and gone from every replica soon
+/// after.
+// spec: R-API-9, R-TXN-10
+#[test]
+fn a_record_expires_on_time_in_an_idle_range() {
+    const TTL_MS: u64 = 300;
+    for seed in seeds(8) {
+        let mut sim = Sim::new(seed);
+        sim.faults = false;
+        sim.fresh = false;
+        sim.create_schema();
+        for _ in 0..2_000 {
+            sim.step();
+        }
+        for round in 0..4 {
+            // At different points between the leader's own proposals.
+            for _ in 0..round * 230 {
+                sim.step();
+            }
+            let ctx = format!("seed {seed} round {round}");
+            let range = RANGES[1];
+            let leader = sim.leader(range).expect("a settled range has a leader");
+            let put = WriteOp::Put {
+                keyspace: KS.into(),
+                pk: tuple![0u64],
+                value: 7u64.to_be_bytes().to_vec(),
+                keys: None,
+                cond: None,
+                ttl_ms: Some(TTL_MS),
+            };
+            let op = Prepared::new(BatchOp::Write(put), None);
+            let store = sim.store(leader).unwrap();
+            let mut x = store.replica_mut(range).unwrap();
+            x.propose(Proposal::Write(vec![(1 << 40, op)]));
+            drop(x);
+            let holds = |sim: &mut Sim, id| {
+                let x = sim.store(id).unwrap().replica(range).unwrap();
+                x.db().get(KS, &tuple![0u64]).unwrap().is_some()
+            };
+            let start = sim.now;
+            while !holds(&mut sim, leader) {
+                sim.step();
+                assert!(sim.now < start + 100, "{ctx}: the put commits");
+            }
+            while holds(&mut sim, leader) {
+                sim.step();
+                assert!(sim.now < start + 2_000, "{ctx}: the record expires");
+            }
+            let took = sim.now - start;
+            // The leader's clock may jump to a node's that is ahead, before
+            // the put or after it (R-TXN-7). Then a tick, and a commit.
+            let bounds = TTL_MS - MAX_SKEW_MS..TTL_MS + MAX_SKEW_MS + 10 * TICK_MS;
+            assert!(
+                bounds.contains(&took),
+                "{ctx}: the record expired after {took} ms"
+            );
+            for _ in 0..100 {
+                sim.step();
+            }
+            for id in 1..=NODES {
+                assert!(!holds(&mut sim, id), "{ctx}: node {id} still has it");
+            }
+        }
+    }
 }
 
 /// A replica's applied index and commit timestamp.
@@ -1775,7 +1882,7 @@ fn check_transfers(sim: &mut Sim, ctx: &str) {
     *sim.stats.entry("recorded").or_default() += committed;
 }
 
-// spec: R-STOR-5, R-VER-2, R-VER-3, R-HA-1, R-TXN-6
+// spec: R-STOR-5, R-VER-2, R-VER-3, R-HA-1, R-TXN-6, R-API-9
 #[test]
 fn ranges_sharing_nodes_stay_consistent_under_faults() {
     let (mut installs, mut crashes, mut ops, mut transfers) = (0, 0, 0, 0);

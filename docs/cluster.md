@@ -180,6 +180,10 @@ Main metrics:
   resolved timestamp trails the clock, and so how stale a change feed or
   a follower read of it can be. Normally about a second; growing values
   mean the range cannot advance, for example because it has no leader.
+- `zeta_range_expiry_lag_seconds{range}`: how long the earliest record
+  past its expiry has been waiting to be deleted, 0 if none is. Normally
+  near zero. It grows when very many records expire at once, until the
+  range has deleted them, and while the range has no leader.
 - `zeta_range_cross_locks{range}`: keys each range holds locked for
   cross-range transactions not yet resolved. Normally near zero between
   bursts; a count that stays up for more than a few seconds means

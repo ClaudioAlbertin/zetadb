@@ -118,7 +118,7 @@ use zeta_core::{Component, Condition, Error, IndexDef, IndexKey, Record, ScanReq
 
 ### Records
 
-A record has four parts:
+A record has four parts, and may have an expiry:
 
 ```text
 keyspace "users"
@@ -140,8 +140,11 @@ keyspace "users"
   A record can have several keys in the same index, for example one per
   tag.
 
-A read returns a `Record` with these fields: `pk`, `value`, `version`
-and `keys`.
+- The expiry, if you gave the record a time to live, is when it deletes
+  itself (see [Records that expire](#records-that-expire)).
+
+A read returns a `Record` with these fields: `pk`, `value`, `version`,
+`keys` and `expires_at_ms`.
 
 ### Keys are tuples
 
@@ -224,6 +227,7 @@ db.write(&WriteOp::Put {
         IndexKey::new("by_status", tuple!["open", 1001u64]),
     ]),
     cond: None,
+    ttl_ms: None,
 })
 .await?;
 ```
@@ -346,6 +350,7 @@ db.write(&WriteOp::Put {
     value: br#"{"name":"Alice"}"#.to_vec(),
     keys: Some(vec![IndexKey::new("by_email", tuple!["alice@example.com"])]),
     cond: Some(Condition::NotExists),
+    ttl_ms: None,
 })
 .await?;
 
@@ -395,6 +400,7 @@ loop {
         value: renamed,
         keys: None, // keep the index keys
         cond: Some(Condition::VersionIs(user.version)),
+        ttl_ms: None,
     }).await;
     match r {
         Ok(_) => break,
@@ -433,6 +439,56 @@ Keep a number in a record of its own, for example
 `tuple![account, "balance"]`, beside the records that describe it.
 `WriteOp::Add` does the same inside `write`, `write_many` and
 transactions, where it can also carry a condition.
+
+### Records that expire
+
+Give a record a time to live and it deletes itself once that has passed.
+Sessions, locks, caches and idempotency keys need no cleanup job then.
+
+```rust
+db.put_with_ttl("sessions", tuple!["s-81f2"], session_json, Duration::from_secs(1800)).await?;
+
+let s = db.get("sessions", &tuple!["s-81f2"]).await?.unwrap();
+println!("until {:?} (ms since 1970)", s.expires_at_ms); // Some(..); None: never
+```
+
+`put_with_ttl` is the shorthand. In a `WriteOp::Put`, set `ttl_ms`, for
+example together with index keys, a condition, or in a transaction.
+
+- **It is a real deletion.** The record's index entries go with it, its
+  unique keys are free, a condition such as `NotExists` holds again, and
+  change feeds report a delete.
+- **Timing.** A record is never deleted early by the cluster's clock,
+  which is as exact as the nodes' clocks agree. It normally goes within
+  about a tenth of a second of its expiry; if a great many records expire
+  at the same moment, the last of them take longer. Until it is deleted,
+  reads return it. If a record must not be used past its time, compare
+  `expires_at_ms` with your clock.
+- **Every `put` sets the expiry anew.** To keep a session alive, put it
+  again with a time to live. A `put` without one makes the record
+  permanent. `AddKeys` and `RemoveKeys` leave the expiry alone.
+- **`Add` starts a window.** With `ttl_ms`, an `Add` that creates the
+  record sets its expiry, and later ones do not extend it. That is a
+  counter per time window, as for limiting requests:
+
+```rust
+// At most 100 requests a minute: fails with OutOfRange past that.
+db.write(&WriteOp::Add {
+    keyspace: "limits".into(),
+    pk: tuple!["user-7"],
+    delta: 1,
+    min: None,
+    max: Some(100),
+    cond: None,
+    ttl_ms: Some(60_000),
+})
+.await?;
+```
+
+- **Locks.** A `Put` with `NotExists` and a time to live is a lock that
+  frees itself if its holder dies. Count the time from before you sent
+  the write, stop work before it runs out, and delete the lock on
+  condition that its version is still yours.
 
 ## Reading
 
@@ -537,11 +593,11 @@ let order = Txn {
     }],
     ops: vec![
         WriteOp::Add { keyspace: "stock".into(), pk: tuple!["widget"],
-                       delta: -1, min: Some(0), max: None, cond: None },
+                       delta: -1, min: Some(0), max: None, cond: None, ttl_ms: None },
         WriteOp::Put { keyspace: "orders".into(), pk: tuple![1u64, 1001u64],
                        value: order_json,
                        keys: Some(vec![IndexKey::new("by_user", tuple![1u64])]),
-                       cond: Some(Condition::NotExists) },
+                       cond: Some(Condition::NotExists), ttl_ms: None },
     ],
 };
 match db.txn(&order).await? {
@@ -949,6 +1005,7 @@ nothing is ever truncated.
 | Index keys per record, all indexes together | 64 |
 | Keyspace and index names | 128 bytes |
 | Conditions plus operations in one transaction | 256 |
+| Time to live | 1 ms to 100 years |
 | Records per scan page | 1000, and at most 4 MiB |
 | Records per `get_many`, writes per `write_many` | 1000 |
 | Client connections per node (a client keeps one to each) | 4096 |
