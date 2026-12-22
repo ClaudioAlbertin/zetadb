@@ -111,24 +111,13 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .out b{color:var(--paper);font-weight:500}
 .snip{font:12.5px/1.6 var(--mono);color:#aeb4c2;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px 14px;white-space:pre;overflow-x:auto;margin:0}
 
-.kgrid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px}
-@media(max-width:760px){.kgrid{grid-template-columns:1fr}}
-.klist{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:13px/1.5 var(--mono)}
-.klist h5{font:500 11px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin-bottom:6px}
-.kr{display:flex;justify-content:space-between;gap:10px;padding:3px 8px 3px 22px;border-radius:5px;color:var(--dim);transition:all .25s;position:relative}
-.kr.hit{color:var(--paper);background:rgba(76,111,255,.16)}
-.kr em{font-style:normal;color:var(--dim)}
-.kr.hit em{color:var(--mute)}
-.kr .o{position:absolute;left:7px;top:4px;font:500 10px var(--mono);color:var(--acc)}
-.kside{display:flex;flex-direction:column;gap:12px}
-
-.code{display:flex;flex-direction:column;margin-top:20px;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--bg2)}
-.code .tabs{padding:14px 16px;border-bottom:1px solid var(--line)}
-.code .why{padding:18px 22px;color:var(--mute);font-size:15px;border-bottom:1px solid var(--line)}
-.code .why>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:6px 32px;align-items:baseline}
-.code .why h3{margin:0;color:var(--paper)}
-@media(max-width:760px){.code .why>div{grid-template-columns:1fr}}
-.code pre{font:13px/1.65 var(--mono);color:#aeb4c2;padding:20px 22px;overflow-x:auto;background:var(--bg);margin:0}
+.ex{margin-top:44px}
+.ex h3{font:500 12px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--acc);margin:0 0 4px}
+.ex .r{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.7fr);gap:10px 36px;align-items:start;padding:18px 0;border-top:1px solid var(--line)}
+@media(max-width:920px){.ex .r{grid-template-columns:1fr}}
+.ex .d{font-size:14.5px;color:var(--mute)}
+.ex .d b{display:block;color:var(--paper);font-weight:500;font-size:15.5px;margin-bottom:2px}
+.ex pre{font:12.5px/1.65 var(--mono);color:#aeb4c2;background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:12px 16px;overflow-x:auto;margin:0}
 [hidden]{display:none!important}
 
 .mt{font:12.5px/1.5 var(--mono);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-height:150px}
@@ -305,7 +294,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
         <li class="y"><b>Added:</b> scale-out across machines and data centers, with automatic failover.</li>
         <li class="n"><b>Left out:</b> SQL and the query planner, and the query that was fast yesterday and slow today.</li>
       </ul></div></div>
-    <div class="card from"><div class="fh"><span>Coming from a NoSQL store</span><b>DynamoDB, Redis, Cassandra</b></div><div class="fb"><h3>Keep the simplicity, gain correctness</h3>
+    <div class="card from"><div class="fh"><span>Coming from a NoSQL store</span><b>DynamoDB, Redis, Cassandra</b></div><div class="fb"><h3>Keep the simplicity, gain consistency</h3>
       <ul class="vs">
         <li class="y"><b>Kept:</b> a small API, horizontal scale, a predictable cost per request.</li>
         <li class="y"><b>Added:</b> exact indexes, strong reads by default, transactions across any keys.</li>
@@ -333,52 +322,27 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     <div><b>Index keys</b>Set by your code, updated atomically with the record.</div>
   </div>
 
-  <div class="lab" id="kd" style="margin-top:40px">
-    <h3>Every read is a lookup or a range</h3>
-    <div class="cap">Records that share a key prefix sit together. Order ids are UUIDv7, which sort by time.</div>
-    <div class="tabs" role="group" aria-label="Request"><button type="button" data-q="get" aria-pressed="true">one order</button><button type="button" data-q="prefix" aria-pressed="false">a customer's orders</button><button type="button" data-q="range" aria-pressed="false">their latest two</button><button type="button" data-q="index" aria-pressed="false">all open orders</button></div>
-    <div class="kgrid"><div class="klist" id="kl"></div><div class="kside"><pre class="snip" id="kc"></pre><div class="out" id="ko" aria-live="polite"></div></div></div>
+  <div class="ex">
+    <h3>Reading</h3>
+    <div class="r"><div class="d"><b>One order</b>By its primary key.</div><pre><code>db.Get(ctx, "orders", zeta.Key(customer, order))</code></pre></div>
+    <div class="r"><div class="d"><b>A customer's orders</b>Keys that share a prefix are stored together, so this is one contiguous read.</div><pre><code>db.Scan(ctx, "orders", zeta.Prefix(customer))</code></pre></div>
+    <div class="r"><div class="d"><b>Their latest two</b>Order ids are UUIDv7, which sort by time, so newest first is the same range read backwards.</div><pre><code>db.Scan(ctx, "orders", zeta.Prefix(customer),
+    zeta.Reverse(), zeta.Limit(2))</code></pre></div>
+    <div class="r"><div class="d"><b>Every open order</b>Through an index, across all customers. Indexes change in the same step as their record, so they are never behind.</div><pre><code>db.Scan(ctx, "orders", zeta.Prefix("open"),
+    zeta.ByIndex("by_status"))</code></pre></div>
   </div>
-
-  <div class="code" id="cx">
-    <div class="tabs" role="group" aria-label="Example"><button type="button" data-c="0" aria-pressed="true">write and read</button><button type="button" data-c="1" aria-pressed="false">compare-and-set</button><button type="button" data-c="2" aria-pressed="false">atomic add</button><button type="button" data-c="3" aria-pressed="false">transaction</button></div>
-    <div class="why">
-      <div data-c="0"><h3>Write once, find it two ways</h3><p>The record and its index entry change in one atomic step. The index is unique, so a second account with the same email is refused.</p></div>
-      <div data-c="1" hidden><h3>Safe updates, no locks</h3><p>Write only if the version hasn't moved. Concurrent edits can't overwrite each other, and nothing is locked while your code thinks.</p></div>
-      <div data-c="2" hidden><h3>Counters that don't fight</h3><p>Numbers change in place on the server, within bounds you set. No read first, so clients updating the same record never conflict.</p></div>
-      <div data-c="3" hidden><h3>All or nothing, nothing locked</h3><p>Several writes across any keys, in one round trip. The bounds do the checking, so a best-seller never makes checkouts queue, and a resend can't apply it twice.</p></div>
-    </div>
-<pre data-c="0"><code>db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("by_email"))
-
-err := db.Put(ctx, "users", zeta.Key(userID), ada,
+  <div class="ex">
+    <h3>Writing</h3>
+    <div class="r"><div class="d"><b>Write with an index</b>The record and its index entries change together. A unique index refuses a second account with the same email.</div><pre><code>db.Put(ctx, "users", zeta.Key(userID), ada,
     zeta.IndexKey("by_email", "ada@example.com"),
-    zeta.IfNotExists())
-
-user, err := db.Get(ctx, "users", zeta.Key(userID))
-same, err := db.GetBy(ctx, "users", "by_email", zeta.Key("ada@example.com"))</code></pre>
-<pre data-c="1" hidden><code>user, err := db.Get(ctx, "users", zeta.Key(userID))
-renamed := rename(user.Value)
-
-err = db.Put(ctx, "users", zeta.Key(userID), renamed,
-    zeta.IfVersion(user.Version))
-if errors.Is(err, zeta.ErrConditionFailed) {
-    // someone wrote first: read again and retry
-}</code></pre>
-<pre data-c="2" hidden><code>// Restock ten.
-db.Add(ctx, "stock", zeta.Key(itemID), 10)
-
-// Sell three, never going below zero.
-left, err := db.Add(ctx, "stock", zeta.Key(itemID), -3, zeta.Min(0))
-
-// errors.Is(err, zeta.ErrOutOfRange) if there weren't three left</code></pre>
-<pre data-c="3" hidden><code>committed, err := db.Txn(ctx,
+    zeta.IfNotExists())</code></pre></div>
+    <div class="r"><div class="d"><b>Update only if unchanged</b>Fails if someone wrote since you read, so concurrent edits never overwrite each other. Nothing is locked.</div><pre><code>db.Put(ctx, "users", zeta.Key(userID), renamed,
+    zeta.IfVersion(user.Version))</code></pre></div>
+    <div class="r"><div class="d"><b>Add in place</b>Counters change on the server, within bounds you set, so clients updating the same one never conflict.</div><pre><code>db.Add(ctx, "stock", zeta.Key(itemID), -3, zeta.Min(0))</code></pre></div>
+    <div class="r"><div class="d"><b>All or nothing</b>Several writes across any keys, in one round trip. If stock or credit would drop below zero, none of them apply.</div><pre><code>db.Txn(ctx,
     zeta.AddOp("stock", zeta.Key(itemID), -1, zeta.Min(0)),
     zeta.AddOp("credit", zeta.Key(userID), -price, zeta.Min(0)),
-    zeta.PutOp("orders", zeta.Key(userID, orderID), order, zeta.IfNotExists()),
-)
-if !committed {
-    // out of stock or credit: nothing was applied
-}</code></pre>
+    zeta.PutOp("orders", zeta.Key(userID, orderID), order))</code></pre></div>
   </div>
   <p class="note">Sketched with the Go client that comes next. Today's client is Rust; the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">client guide</a> covers its API.</p>
 
@@ -525,24 +489,6 @@ if !committed {
     return out+esc(src.slice(last))}
   $$('pre code').forEach(function(e){e.innerHTML=hl(e.textContent)});
 
-  /* keys and scans */
-  var P=[['(5b07…, 0193a2…)','open'],['(c41e…, 01939f…)','paid'],['(c41e…, 0193a7…)','open'],['(c41e…, 0193b1…)','paid'],['(c41e…, 0193c6…)','open'],['(e9a2…, 0193a9…)','paid'],['(e9a2…, 0193c0…)','open']];
-  var I=[['("open")','→ (5b07…, 0193a2…)'],['("open")','→ (c41e…, 0193a7…)'],['("open")','→ (c41e…, 0193c6…)'],['("open")','→ (e9a2…, 0193c0…)'],['("paid")','→ (c41e…, 01939f…)'],['("paid")','→ (c41e…, 0193b1…)'],['("paid")','→ (e9a2…, 0193a9…)']];
-  var Q={
-    get:{l:P,h:'orders · (customer, order)',hit:[3],c:'db.Get(ctx, "orders", zeta.Key(customer, order))',t:'<b>One record</b>, by its primary key.'},
-    prefix:{l:P,h:'orders · (customer, order)',hit:[1,2,3,4],c:'db.Scan(ctx, "orders", zeta.Prefix(customer))',t:'<b>Everything that starts with this customer.</b> One contiguous read, oldest first.'},
-    range:{l:P,h:'orders · (customer, order)',hit:[4,3],c:'db.Scan(ctx, "orders", zeta.Prefix(customer),\n    zeta.Reverse(), zeta.Limit(2))',t:'<b>The same range, backwards</b>, stopping after two. Newest first costs nothing extra.'},
-    index:{l:I,h:'index by_status · (status) → order',hit:[0,1,2,3],c:'db.Scan(ctx, "orders", zeta.Prefix("open"),\n    zeta.ByIndex("by_status"))',t:'<b>Through an index</b>, across all customers. It changes in the same step as each record, so it\'s never behind.'}};
-  var kb=$$('#kd [data-q]');
-  function kd(k){var q=Q[k],h='<h5>'+q.h+'</h5>';press(kb,'q',k);
-    q.l.forEach(function(r,i){var n=q.hit.indexOf(i);h+='<div class="kr'+(n>=0?' hit':'')+'">'+(n>=0&&k==='range'?'<span class="o">'+(n+1)+'</span>':'')+'<span>'+r[0]+'</span><em>'+r[1]+'</em></div>'});
-    $('#kl').innerHTML=h;$('#kc').innerHTML=hl(q.c);$('#ko').innerHTML=q.t}
-  kb.forEach(function(b){b.onclick=function(){kd(b.dataset.q)}});kd('get');
-
-  /* code tabs */
-  var cb=$$('#cx .tabs button');
-  cb.forEach(function(b){b.onclick=function(){press(cb,'c',b.dataset.c);$$('#cx [data-c]').forEach(function(e){if(e.tagName!=='BUTTON')e.hidden=e.dataset.c!==b.dataset.c})}});
-
   /* performance chart */
   var W=[['Transactions on hot records','several records each, some updated by many clients at once',18.3,2.0,8.5,387.6],['Read','one record by key',189.6,71.6,1.0,1.8],['Insert','with two indexes',33.6,24.1,5.6,23.5],['Update','one record',27.1,10.1,12.4,38.7],['Mixed','mostly reads',46.8,34.7,5.6,34.2],['Range scan','100 records by index',5.9,7.9,21.7,82.7]];
   var pb=$$('#pc [data-p]');
@@ -620,7 +566,7 @@ if !committed {
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.08});
-    $$('.card,.pf,.lab,.toy,.prin div,.eng div,.mini div,.code,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
+    $$('.card,.pf,.lab,.toy,.prin div,.eng div,.mini div,.ex .r,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
 </body>
