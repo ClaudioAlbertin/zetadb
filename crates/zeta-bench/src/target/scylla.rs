@@ -1,6 +1,7 @@
 //! ScyllaDB, through its own Rust driver, which sends each request to a
-//! replica's owning core. Every read and write is at consistency QUORUM;
-//! `--url` lists the nodes.
+//! replica's owning core. Reads and writes are at consistency QUORUM, and
+//! lightweight transactions' Paxos rounds at SERIAL; `--url` lists the
+//! nodes.
 //!
 //! A record is a row of `bench (tenant, id, ext, version, value)`,
 //! partitioned by tenant and clustered by id, the shape such stores are
@@ -31,7 +32,11 @@
 //! that value, and adds a marker row (saga id, step). A step whose outcome
 //! is unknown (a timeout) is settled by reading its marker at SERIAL, which
 //! first completes any Paxos round still open on the partition, so no step
-//! applies twice.
+//! applies twice. Once a saga's first step has applied, the rest is tried
+//! until it applies, for up to two minutes, and the run stops if it cannot:
+//! a saga is never left half done. The markers are never removed, as an
+//! application would after a while; they cost the hottest partitions
+//! some size, not reads, which take the first row.
 //!
 //! - W7: debit the payer (refused if it would overdraw), credit the payee,
 //!   then record the transfer: 2 LWTs, 2 reads before them and a write.
@@ -53,11 +58,12 @@
 //! still in progress (that takes a SERIAL read).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use scylla::client::PoolSize;
 use scylla::client::execution_profile::ExecutionProfile;
@@ -65,7 +71,6 @@ use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
 use scylla::response::PagingState;
 use scylla::response::query_result::QueryResult;
-use scylla::serialize::row::SerializeRow;
 use scylla::statement::batch::{Batch, BatchType};
 use scylla::statement::prepared::PreparedStatement;
 use scylla::statement::{Consistency, SerialConsistency};
@@ -201,9 +206,32 @@ impl Cells {
     }
 }
 
+/// How long a saga keeps trying to settle or finish a step. Past it,
+/// ScyllaDB has failed it for that long, and the run stops rather than
+/// leave a saga half done.
+const SETTLE: Duration = Duration::from_secs(120);
+
+/// Try `f` until it succeeds, pausing between tries, for up to [`SETTLE`].
+async fn persist<F: Future<Output = Result<(), String>>>(
+    what: impl Fn() -> String,
+    f: impl Fn() -> F,
+) {
+    let deadline = Instant::now() + SETTLE;
+    let mut pause = Duration::from_millis(10);
+    loop {
+        match f().await {
+            Ok(()) => return,
+            Err(e) => assert!(Instant::now() < deadline, "{}: {e}", what()),
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(1));
+    }
+}
+
 impl Scylla {
     /// Add `delta` to cell `id` as step `step` of saga `op`. False if that
-    /// would take it below zero, which changes nothing.
+    /// would take it below zero, which changes nothing. An error means the
+    /// step surely did not apply, so a saga may stop there.
     async fn change(
         &self,
         c: &Cells,
@@ -213,18 +241,7 @@ impl Scylla {
         step: i32,
     ) -> Result<bool, String> {
         let err = |e: &dyn std::fmt::Display| format!("{} {id}: {e}", c.table);
-        let mut unsure = false;
         for attempt in 1..=MAX_ATTEMPTS {
-            if unsure {
-                let r = self
-                    .s
-                    .execute_unpaged(&c.marked, (id, op, step))
-                    .await
-                    .map_err(|e| err(&e))?;
-                if r.into_rows_result().map_err(|e| err(&e))?.rows_num() > 0 {
-                    return Ok(true);
-                }
-            }
             let (v,): (Option<i64>,) = self
                 .s
                 .execute_unpaged(&c.get, (id,))
@@ -238,21 +255,18 @@ impl Scylla {
             if v + delta < 0 {
                 return Ok(false);
             }
-            match self
+            let r = self
                 .s
                 .batch(&c.step, ((v + delta, id, v), (id, op, step)))
-                .await
-            {
-                Ok(r) => {
-                    if applied(r).map_err(|e| err(&e))? {
-                        return Ok(true);
-                    }
-                    // Another saga changed it first: this one is surely
-                    // not applied, and neither was an earlier unsure try,
-                    // which its marker said.
-                    unsure = false;
-                }
-                Err(_) => unsure = true,
+                .await;
+            // Not applied means another saga changed the cell first; any
+            // error leaves the outcome open until the marker settles it.
+            let done = match r.map_err(|e| err(&e)).and_then(applied) {
+                Ok(applied) => applied,
+                Err(_) => self.settle(c, id, op, step).await,
+            };
+            if done {
+                return Ok(true);
             }
             if attempt < MAX_ATTEMPTS {
                 self.retries.fetch_add(1, Ordering::Relaxed);
@@ -261,20 +275,45 @@ impl Scylla {
         Err(err(&format!("lost {MAX_ATTEMPTS} races")))
     }
 
-    /// Run an idempotent write until it succeeds.
-    async fn write(
-        &self,
-        ps: &PreparedStatement,
-        values: impl SerializeRow + Clone,
-    ) -> Result<(), String> {
-        let mut last = String::new();
-        for _ in 0..MAX_ATTEMPTS {
-            match self.s.execute_unpaged(ps, values.clone()).await {
-                Ok(_) => return Ok(()),
-                Err(e) => last = e.to_string(),
+    /// Whether step `step` of saga `op` applied to cell `id`, by its marker,
+    /// read at SERIAL so that a Paxos round still open on the partition
+    /// completes first. Asks until it knows.
+    async fn settle(&self, c: &Cells, id: i64, op: i64, step: i32) -> bool {
+        let deadline = Instant::now() + SETTLE;
+        let mut pause = Duration::from_millis(10);
+        loop {
+            let r = self
+                .s
+                .execute_unpaged(&c.marked, (id, op, step))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.into_rows_result().map_err(|e| e.to_string()));
+            match r {
+                Ok(rows) => return rows.rows_num() > 0,
+                Err(e) => assert!(
+                    Instant::now() < deadline,
+                    "{} {id}: cannot settle step {step} of saga {op}: {e}",
+                    c.table
+                ),
             }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(1));
         }
-        Err(last)
+    }
+
+    /// A step that must apply once its saga has begun: a credit, or giving
+    /// back what an order took.
+    async fn finish(&self, c: &Cells, id: i64, delta: i64, op: i64, step: i32) {
+        assert!(delta > 0, "only adding is sure to apply");
+        persist(
+            || format!("{} {id}: step {step} of saga {op}", c.table),
+            || async {
+                let applied = self.change(c, id, delta, op, step).await?;
+                assert!(applied, "adding never takes a cell below zero");
+                Ok(())
+            },
+        )
+        .await;
     }
 
     /// Write `row(i)` with `ps` for every `i` below `n`, many at once.
@@ -331,10 +370,21 @@ impl Scylla {
         if !self.change(&self.accounts, debit as i64, -a, op, 0).await? {
             return Ok(()); // insufficient funds: a valid outcome
         }
-        let credited = self.change(&self.accounts, credit as i64, a, op, 1).await?;
-        assert!(credited, "a credit never goes below zero");
-        self.write(&self.transfer, (op, debit as i64, credit as i64, a))
-            .await
+        // Begun: from here the saga finishes.
+        self.finish(&self.accounts, credit as i64, a, op, 1).await;
+        let row = (op, debit as i64, credit as i64, a);
+        persist(
+            || format!("record transfer {id}"),
+            || async {
+                self.s
+                    .execute_unpaged(&self.transfer, row)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .await;
+        Ok(())
     }
 
     async fn order(&self, id: u64, customer: u64, lines: &[(u64, u64)]) -> Result<(), String> {
@@ -366,18 +416,20 @@ impl Scylla {
         if !self.change(&self.credit, customer, -total, op, 0).await? {
             return Ok(()); // declined: not enough credit
         }
+        // Begun: from here the saga finishes, placing the order or giving
+        // back what it took.
         for (n, &(item, qty)) in lines.iter().enumerate() {
-            if !self
+            let taken = self
                 .change(&self.stock, item as i64, -(qty as i64), op, 0)
-                .await?
-            {
-                // Declined: out of stock. Give back what was taken.
+                .await;
+            if taken != Ok(true) {
+                // Declined: out of stock, or lost every race for it.
                 for &(item, qty) in &lines[..n] {
-                    self.change(&self.stock, item as i64, qty as i64, op, 1)
-                        .await?;
+                    self.finish(&self.stock, item as i64, qty as i64, op, 1)
+                        .await;
                 }
-                self.change(&self.credit, customer, total, op, 1).await?;
-                return Ok(());
+                self.finish(&self.credit, customer, total, op, 1).await;
+                return taken.map(|_| ());
             }
         }
         let mut batch = Batch::new(BatchType::Unlogged);
@@ -393,14 +445,18 @@ impl Scylla {
                 total,
             ));
         }
-        let mut last = String::new();
-        for _ in 0..MAX_ATTEMPTS {
-            match self.s.batch(&batch, &values).await {
-                Ok(_) => return Ok(()),
-                Err(e) => last = e.to_string(),
-            }
-        }
-        Err(last)
+        persist(
+            || format!("write order {id}"),
+            || async {
+                self.s
+                    .batch(&batch, &values)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .await;
+        Ok(())
     }
 }
 

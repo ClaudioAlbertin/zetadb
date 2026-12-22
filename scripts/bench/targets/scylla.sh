@@ -23,13 +23,19 @@
 
 SCYLLA_IMG=scylladb/scylla:2026.1
 
-# MEM (2g, 7168m) in MiB.
-mem_mib() {
+# Three quarters of MEM (2g, 7168m, 1.5g) in MiB, for ScyllaDB's own
+# allocator.
+scylla_mem() {
   case $MEM in
-    *g | *G) echo $(( ${MEM%[gG]} * 1024 )) ;;
-    *m | *M) echo "${MEM%[mM]}" ;;
+    *g | *G) awk -v m="${MEM%[gG]}" 'BEGIN { printf "%d", m * 1024 * 3 / 4 }' ;;
+    *m | *M) awk -v m="${MEM%[mM]}" 'BEGIN { printf "%d", m * 3 / 4 }' ;;
     *) echo "MEM is in g or m, not $MEM" >&2; exit 2 ;;
   esac
+}
+
+# CPUS (2, 1.5) as whole cores for --smp: rounded up, at least 1.
+scylla_smp() {
+  awk -v c="$CPUS" 'BEGIN { n = int(c); if (n < c) n++; if (n < 1) n = 1; print n }'
 }
 
 # Nodes that report themselves up and normal: scylla_up NODE COUNT.
@@ -42,7 +48,7 @@ start_scylla() { # names...
   for n in "$@"; do
     i=$((i + 1))
     node "$n" -v "$(vol "$n-data")":/var/lib/scylla $SCYLLA_IMG \
-      --smp "${CPUS%.*}" --memory "$(( $(mem_mib) * 3 / 4 ))M" --overprovisioned 1 --developer-mode 1 \
+      --smp "$(scylla_smp)" --memory "$(scylla_mem)M" --overprovisioned 1 --developer-mode 1 \
       --seeds "$seed" --commitlog-sync batch
     # One at a time: a node joins once the ones before it are up.
     wait_for 300 "ScyllaDB node $n to join" scylla_up "$seed" "$i"
