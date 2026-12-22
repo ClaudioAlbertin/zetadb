@@ -250,8 +250,20 @@ pub(crate) async fn accept_connections(listener: TcpListener, ctx: Arc<Ctx>) {
     }
 }
 
+/// How long an accepted connection may be silent before the kernel asks
+/// whether the other end is still there, and how often it asks again. One
+/// that vanished without closing would otherwise count against the
+/// connection limit until this node restarts.
+const KEEPALIVE: Duration = Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
 async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
+    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(KEEPALIVE)
+            .with_interval(KEEPALIVE_INTERVAL),
+    );
     let Some(first) = read_frame(&mut stream, |t| node_frame_limit(t, false)).await else {
         return;
     };
@@ -273,6 +285,9 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
                 let e = Error::Overloaded {
                     retry_after_ms: None,
                 };
+                let op = metrics::op_index(req.op.as_ref());
+                ctx.metrics
+                    .record(op, Duration::ZERO, Some(wire::error_to_pb(&e).code));
                 wire::response_frame(&mut buf, req.id, error_response(&e));
                 let _ = stream.write_all(&buf).await;
                 return;

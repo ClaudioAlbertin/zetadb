@@ -328,6 +328,14 @@ fn node_config(id: u64, peers: &BTreeMap<u64, String>, data: &std::path::Path) -
     }
 }
 
+/// The addresses of a cluster of three, and the directory for their data.
+fn three_peers() -> (BTreeMap<u64, String>, std::path::PathBuf) {
+    let peers = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    (peers, temp_path())
+}
+
 async fn wait_for_leader(nodes: &BTreeMap<u64, Server>) -> u64 {
     wait_for_leader_of(nodes, 0).await
 }
@@ -3364,6 +3372,99 @@ async fn connections_past_the_limit_are_refused() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("a closed connection gave no room");
+}
+
+/// The connection limit is for clients: a node whose clients have used it
+/// up still takes what other nodes forward to it.
+// spec: R-LAT-2, R-WIRE-2
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_are_served_past_the_client_connection_limit() {
+    use zeta_proto::pb;
+    let (peers, data) = three_peers();
+    let starts = (1..=3)
+        .map(|id| {
+            let cfg = Config {
+                max_client_conns: 1,
+                ..node_config(id, &peers, &data)
+            };
+            (id, cfg)
+        })
+        .collect();
+    let nodes = start_nodes(starts).await;
+    let leader = wait_for_leader(&nodes).await;
+    let mut held = tokio::net::TcpStream::connect(nodes[&leader].addr)
+        .await
+        .unwrap();
+    let ask = || pb::request::Op::Topology(pb::TopologyRequest::default());
+    raw_call_on(&mut held, None, ask()).await;
+    let follower = nodes.keys().find(|id| **id != leader).unwrap();
+    let mut s = tokio::net::TcpStream::connect(nodes[follower].addr)
+        .await
+        .unwrap();
+    for _ in 0..500 {
+        let create = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
+            name: "k".into(),
+            ..Default::default()
+        });
+        let r = raw_call_on(&mut s, None, create).await;
+        let Some(pb::response::Result::Error(e)) = r.result else {
+            return;
+        };
+        // Until this node hears from the leader, it has nowhere to forward
+        // to.
+        let e = zeta_proto::error_from_pb(e);
+        assert!(matches!(e, Error::NotLeader { .. }), "{e:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the request was never forwarded");
+}
+
+/// A batch sent to a node that cannot lead any of it is redirected as a
+/// single write is, so that the client asks another node instead of the
+/// same one until its deadline.
+// spec: R-API-5, R-API-8
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_is_redirected_as_one_write_is() {
+    use zeta_proto::pb;
+    let (peers, data) = three_peers();
+    let starts = (1..=3)
+        .map(|id| (id, node_config(id, &peers, &data)))
+        .collect();
+    let mut nodes = start_nodes(starts).await;
+    let leader = wait_for_leader(&nodes).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    // Cut off, the leader steps down and knows no other.
+    for id in 1..=3 {
+        if id != leader {
+            nodes.remove(&id).unwrap().kill();
+        }
+    }
+    let mut s = tokio::net::TcpStream::connect(nodes[&leader].addr)
+        .await
+        .unwrap();
+    let write = |i: u64| pb::Request {
+        op: Some(zeta_proto::write_op_to_pb(&WriteOp::Delete {
+            keyspace: "k".into(),
+            pk: tuple![i],
+            cond: None,
+        })),
+        ..Default::default()
+    };
+    for _ in 0..200 {
+        let batch = pb::request::Op::WriteMany(pb::WriteManyRequest {
+            ops: vec![write(1), write(2)],
+        });
+        let r = raw_call_flags(&mut s, None, batch, true).await;
+        if let Some(pb::response::Result::Error(e)) = r.result
+            && matches!(zeta_proto::error_from_pb(e), Error::NotLeader { .. })
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the batch was never redirected");
 }
 
 /// Transactions across ranges slow down with storage as other writes do:

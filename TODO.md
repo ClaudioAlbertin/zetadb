@@ -686,6 +686,14 @@ How to use it:
   leadership lost and regained between two calls, which could leave reads
   unanswered.
 
+- T-098 · 2026-12-22 · Overload, two small gaps left by E-0208. A
+  cross-range transaction whose prepare is refused by pacing until the
+  deadline ends as `Unavailable`, although that part certainly did not
+  run, and its other parts keep their locks meanwhile (`coord::refuses`
+  leaves `Overloaded` out; E-0199 chose to retry). And a connection that
+  never sends a whole first frame is under no limit or timeout
+  (`handle_conn`).
+
 - T-097 · 2026-12-22 · Tests: a cluster helper for e2e.rs, its tests in
   files by topic within one test target, and the simulators' shared code in
   one place, drawing random numbers in the same order so that the

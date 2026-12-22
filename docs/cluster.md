@@ -74,6 +74,7 @@ Other flags:
 | `--log-dir DIR` | Keep the replication log on a separate volume, so the storage engine's background writes do not slow the log's fsyncs. The log directory and the data directory belong together; move or delete them together. Both carry the same random store id, and a node refuses a pair that does not match. |
 | `--admin ADDR` or `--admin off` | Where the admin endpoint listens, instead of the client port plus 1000. The chart's probes need it, so keep it on under Kubernetes. |
 | `--cache-mb N` | Block cache size. |
+| `--peer-service SVC --cluster-size N [--pod-name NAME]` | Instead of `--id` and `--peers`, for a StatefulSet: the node's id and its peers' addresses follow from the pod's name (by default `HOSTNAME`) and the headless service. The chart sets these. |
 | `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in process memory, and each node writes and fsyncs it as soon as it can, at most about 1280 log writes behind (`zeta_log_unsynced_jobs`); from 512 behind, new writes are slowed (`zeta_paced_writes_total`). Writes are much faster. A graceful stop (SIGTERM, as in a rolling restart) writes everything to disk first, waiting up to 5 seconds, and records that in a `CLEAN` file in the data directory; it loses nothing unless the disk fails to answer in time, when the next start is treated as unclean. Acknowledged writes can be lost when a majority fails at once and at least one of those nodes stops uncleanly (a crash, an OOM kill, `kill -9`, a power loss): with three nodes, one node crashing while another is down or cut off. After an unclean stop, a node takes no part in elections until it has caught up from the leader, and reports not ready meanwhile; if no leader comes for ten election timeouts it votes again, so that a cluster most of whose nodes crashed can recover, accepting the loss. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
 
 A node learns its zone from the environment variable `ZETA_ZONE`, or
@@ -208,7 +209,8 @@ slowing down.
 
 When a node is overloaded it refuses work with `Overloaded` rather than
 queueing it without bound: past 16,384 client requests in hand at once,
-or when its write queue or pacing is full. A rising rate of that error in
+when its write queue or pacing is full, or, for a new client connection,
+past 4096 of them. Connections from other nodes do not count. A rising rate of that error in
 `zeta_request_errors_total` means the cluster needs more capacity.
 
 ## Routine operations

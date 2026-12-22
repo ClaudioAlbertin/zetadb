@@ -228,6 +228,11 @@ pub(crate) async fn run(
         Op::Txn(t) => call.txn(t, origin).await,
         Op::WriteMany(w) => {
             let results = write_many(ctx, w.ops, no_forward, deadline).await?;
+            // This node leads none of it, so none of it ran: say so once,
+            // as for a single write, and the client looks elsewhere.
+            if let Some(e) = all_redirected(&results) {
+                return Err(e);
+            }
             let ts = results.iter().map(|r| r.ts).max().unwrap_or(0);
             let results = pb::WriteManyResponse { results };
             Ok(response(ts, pb::response::Result::WriteMany(results)))
@@ -668,6 +673,19 @@ async fn write_many_inner(
         .into_iter()
         .map(|r| r.expect("every write answered"))
         .collect())
+}
+
+/// The `NotLeader` that every write of a batch was answered with, if they
+/// all were and name the same leader.
+fn all_redirected(results: &[pb::Response]) -> Option<Error> {
+    let error = |r: &pb::Response| match &r.result {
+        Some(pb::response::Result::Error(e)) => Some(wire::error_from_pb(e.clone())),
+        _ => None,
+    };
+    let first = error(results.first()?)?;
+    let same = matches!(first, Error::NotLeader { .. })
+        && results.iter().all(|r| error(r).as_ref() == Some(&first));
+    same.then_some(first)
 }
 
 /// The cluster's nodes as this node knows them (R-REPL-4b): those of the

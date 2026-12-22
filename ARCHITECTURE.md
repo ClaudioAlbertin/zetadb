@@ -210,7 +210,7 @@ Arrows point from a crate to what it depends on.
 
 | Crate | Responsibility | Depends on |
 |---|---|---|
-| `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
+| `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix (`statvfs`; Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
@@ -977,7 +977,8 @@ limit.
   the log's lag behind its fsyncs), and the write waits on its own
   request task. It may wait at most half the time left before its
   deadline; otherwise it is answered `Overloaded` at once and reserves
-  nothing.
+  nothing. Of a cross-range transaction only the prepares are paced, and
+  its coordinator tries one refused this way again until the deadline.
 - Past the soft limit (24 level-0 runs, the frozen-memtable limit, or a
   log 512 batches ahead of its fsyncs, half the writer's queue,
   E-0188; the highest lag over the last 100-200 ms, so
@@ -1562,6 +1563,7 @@ refuses or delays work instead of running out of memory.
 |---|---|---|
 | Frame size | 8 MiB (between nodes: 32 MiB, an append of 4 MiB plus one entry, or a snapshot chunk) | connection closed |
 | Requests in flight per connection | 1024 | server stops reading the socket (TCP backpressure) |
+| Client connections per node; those of other nodes do not count | 4096 | `Overloaded` to the first request, without a hint, and the connection is closed |
 | Client requests in flight per node, on any path (lease reads included) | 16384 (`input_queue`) | `Overloaded`, immediately, without a hint |
 | Replica input queue | 16384 | `Overloaded`, immediately; Raft messages are dropped |
 | Writes per proposal | 1024 ops or 4 MiB | the rest go in the next proposal |

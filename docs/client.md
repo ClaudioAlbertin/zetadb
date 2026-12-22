@@ -837,8 +837,9 @@ this state", which is why events carry state and not diffs.
 ### Errors and expiry
 
 - `next()` waits out overload by itself, for up to the client's timeout.
-  After `Overloaded`, `Unavailable` or `DeadlineExceeded`, call it again:
-  the subscription is still where it was.
+  After `Overloaded`, `Unavailable`, `DeadlineExceeded` or
+  `SnapshotExpired`, call it again: the subscription is still where it
+  was.
 - Other errors are permanent: a keyspace that does not exist or keeps
   no change feed (`InvalidArgument`), or a cursor taken for other
   keyspaces.
@@ -879,8 +880,9 @@ let written = db.load(rows.into_iter().map(|r| WriteOp::Put { /* ... */ })).awai
 let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
 ```
 
-- `write_many` returns `Ok` with one `Result` per write; the outer
-  error is for the call as a whole (a deadline, a batch over 1000).
+- `write_many` returns `Ok` with one `Result` per write, each with the
+  meaning it has for a single write. The outer error is for a call that
+  sent nothing (a keyspace that does not exist, a batch over 1000).
   Each write in a batch is applied at most once, like a single write,
   even when the client sends the batch again.
 - `load` stops at the first write that fails and returns its error. The
@@ -919,7 +921,7 @@ a few groups:
 | `KeyspaceNotFound`, `IndexNotFound` | No keyspace or index of that name. | Create it, or fix the name. |
 | `InvalidArgument`, `LimitExceeded(name)` | A malformed request, or one over a [limit](#limits), named in the error. | Fix the request. |
 | `AlreadyExists` | A keyspace or index of that name exists with another definition. | Fix the schema. |
-| `Overloaded { retry_after_ms }` | The node is shedding load; the request did not run. A node with too many requests in hand gives no `retry_after_ms`; pacing does. | Back off, for `retry_after_ms` if given, and retry. |
+| `Overloaded { retry_after_ms }` | The node is shedding load; the request did not run. A node with too many requests in hand, or too many client connections, gives no `retry_after_ms`; pacing does. | Back off, for `retry_after_ms` if given, and retry. |
 | `DeadlineExceeded` | The deadline passed. For a write, it was not applied. | Retry, perhaps with a longer deadline. |
 | `Unavailable` | The cluster could not be reached in time. For a write, it may or may not have been applied. | See [unknown outcomes](#retries-sessions-and-unknown-outcomes): read to find out, or retry with a condition. |
 | `Conflict` | A cross-range transaction gave way to another one and did nothing. Rare. | Retry; it is safe. |
@@ -930,9 +932,9 @@ a few groups:
 The first four are answers, not failures: the database did what you
 asked and said no. Failovers, redirects, expired sessions and lost
 answers within the deadline are handled by the client and never reach
-your code. Overload does reach it: the client retries an overloaded
-request only when it is a write that may already have run, to learn
-its outcome.
+your code. Overload does reach it: the client sends an overloaded
+request again only when it is a write that may already have run, to
+learn its outcome, one of a batch's writes, or a subscription's.
 
 ## Limits
 

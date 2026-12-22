@@ -153,6 +153,10 @@ impl Client {
                             if let Error::NotLeader { leader } = e {
                                 self.set_leader(range, leader);
                             }
+                            // Its answer if the batch fails before another.
+                            if w.maybe_executed {
+                                out[w.op.0] = Some(Err(unanswered()));
+                            }
                             again.push(w);
                             continue;
                         }

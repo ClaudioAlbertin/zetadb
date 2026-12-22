@@ -272,7 +272,7 @@ impl Server {
             gates,
             leaders: leaders.clone(),
             quorum_debt: Arc::new((0..threads).map(|_| Default::default()).collect()),
-            forwarder: forward::Forwarder::default(),
+            forwarder: forward::Forwarder::new(cfg.ranges),
             metrics: metrics::Metrics::default(),
             gauges: Arc::new(metrics::Gauges::new(threads as usize)),
             status: Arc::new(ranges.iter().map(|_| Default::default()).collect()),

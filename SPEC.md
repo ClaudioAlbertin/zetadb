@@ -751,8 +751,9 @@ Latency targets, measured at the server and excluding the client's network hop:
   deadline is rejected at once with `Overloaded`, unexecuted (R-LAT-2,
   R-API-5), and a rejected write does not delay later ones. A transaction
   across ranges is paced as each range prepares its part, before the part
-  locks anything there; the steps that end it, which release locks, never
-  wait. The hard
+  locks anything there; a part rejected this way is tried again while the
+  deadline allows (R-TXN-6). The steps that end it, which release locks,
+  never wait. The hard
   limits remain only as a backstop. The pacing is deterministic: it
   depends only on the debts, times and write sizes it is given (E-0071).
 

@@ -6596,3 +6596,29 @@ Also fixed, without a test: the meta range's leader answered that a
 keyspace does not exist when it had failed to make sure of it. It takes a
 stale read of an unknown keyspace just as the leader loses its quorum,
 and two attempts at a test did not hit it.
+
+## E-0208 · 2026-12-22 · Discovery · What the fixes of E-0207 broke, found by review
+
+A fresh reviewer read the changes of E-0207 against the spec and found
+that two of the fixes had opened new faults, and one was half done:
+
+- **The connection limit refused other nodes.** Peer connections open
+  with a hello, but the connections that forward requests opened with the
+  request, just as a client's do. A leader whose clients had used up the
+  limit would have refused forwarded requests and the steps of
+  transactions across ranges. A forwarding connection now says hello
+  first. This changes what nodes send each other, not the wire format.
+- **A batch could stay with a node that had lost its leadership.** With
+  `NotLeader` given for each write, the client no longer saw the answer
+  that makes it try another node. A batch of which every write is
+  redirected to the same place did not run at all, so the node now says
+  so once for the whole batch, as before E-0207; a partly run batch still
+  gets an answer for each write.
+- **A failed resend threw away a batch's answers**, so writes that had
+  been applied were reported as `Overloaded` or `DeadlineExceeded`. Each
+  write now keeps the answer it has.
+- **Clients that vanished kept their place under the limit** until the
+  node restarted. Accepted connections now use TCP keepalive.
+
+The lesson: a limit or an error that treats two kinds of caller
+differently needs a test for each kind. E-0207 tested only the refusals.

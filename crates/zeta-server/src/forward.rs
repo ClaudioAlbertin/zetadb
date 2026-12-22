@@ -16,7 +16,10 @@ use prost::Message;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use zeta_core::Error;
+use zeta_proto::ipb::{self, node_frame::Body};
 use zeta_proto::{self as wire, MAX_FRAME_BODY, pb};
+
+use crate::net::node_frame;
 
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
 
@@ -48,7 +51,7 @@ impl Conn {
         Arc::ptr_eq(&self.pending, &other.pending)
     }
 
-    async fn open(addr: &str) -> Result<Conn, Error> {
+    async fn open(addr: &str, ranges: u32) -> Result<Conn, Error> {
         // A connect timeout, and on Linux a dead-peer timeout (E-0111).
         let stream = crate::net::dial_peer(addr)
             .await
@@ -58,6 +61,12 @@ impl Conn {
         let (frames, mut rx) = mpsc::channel::<BytesMut>(QUEUE);
         let writer = tokio::spawn(async move {
             let mut buf = BytesMut::with_capacity(64 << 10);
+            // As a peer: a connection that opens with a request counts as
+            // a client's, and may be refused (R-LAT-2).
+            wire::encode_frame(
+                &mut buf,
+                &node_frame(Body::Hello(ipb::PeerHello { ranges })),
+            );
             while let Some(f) = rx.recv().await {
                 buf.extend_from_slice(&f);
                 while buf.len() < (256 << 10) {
@@ -114,12 +123,20 @@ impl Conn {
 }
 
 /// The node's forwarding connections, one per peer address.
-#[derive(Default)]
 pub struct Forwarder {
+    /// This node's range count, which a hello names.
+    ranges: u32,
     conns: Mutex<HashMap<String, Conn>>,
 }
 
 impl Forwarder {
+    pub fn new(ranges: u32) -> Forwarder {
+        Forwarder {
+            ranges,
+            conns: Mutex::default(),
+        }
+    }
+
     async fn conn(&self, addr: &str) -> Result<Conn, Error> {
         if let Some(c) = self
             .conns
@@ -130,7 +147,7 @@ impl Forwarder {
         {
             return Ok(c.clone());
         }
-        let c = Conn::open(addr).await?;
+        let c = Conn::open(addr, self.ranges).await?;
         let mut conns = self.conns.lock().expect("forward lock");
         // Another request may have connected meanwhile: keep one.
         Ok(match conns.get(addr) {
@@ -266,7 +283,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(10)).await;
             drop(s);
         });
-        let f = Forwarder::default();
+        let f = Forwarder::new(1);
         let deadline = Instant::now() + Duration::from_millis(100);
         let r = f.forward(&addr, get(), deadline).await;
         assert!(matches!(r, Err(Error::Unavailable(_))), "{r:?}");
@@ -284,9 +301,15 @@ mod tests {
             let (s, _) = l.accept().await.unwrap();
             let (rd, mut wr) = s.into_split();
             let mut rd = BufReader::new(rd);
-            let body = crate::net::read_frame(&mut rd, |_| MAX_FRAME_BODY)
-                .await
-                .unwrap();
+            // Its hello, which tells it from a client, then the request.
+            let mut next = async || {
+                crate::net::read_frame(&mut rd, |_| MAX_FRAME_BODY)
+                    .await
+                    .unwrap()
+            };
+            let hello = crate::net::decode_node_frame(next().await);
+            assert!(matches!(hello, Some(Body::Hello(h)) if h.ranges == 1));
+            let body = next().await;
             let Some(pb::frame::Body::Request(req)) = pb::Frame::decode(body).unwrap().body else {
                 panic!("not a request");
             };
@@ -304,7 +327,7 @@ mod tests {
             wr.write_all(&out).await.unwrap();
             tokio::time::sleep(Duration::from_secs(1)).await;
         });
-        let f = Forwarder::default();
+        let f = Forwarder::new(1);
         let deadline = Instant::now() + Duration::from_millis(500);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let r = f.forward(&addr, get(), deadline).await.unwrap();

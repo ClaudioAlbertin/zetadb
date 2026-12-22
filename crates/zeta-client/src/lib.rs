@@ -349,8 +349,7 @@ impl Client {
     /// The writes of each range go in one request. At most
     /// [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS).
     ///
-    /// An error in place of the list, such as a missed deadline, says
-    /// nothing about the single writes: some may have been applied.
+    /// An error in place of the list means that none of them was sent.
     pub async fn write_many(
         &self,
         ops: &[WriteOp],
@@ -369,9 +368,15 @@ impl Client {
         let mut out: Vec<Option<Result<WriteOutcome, Error>>> = Vec::new();
         out.resize_with(ops.len(), || None);
         for (range, ops) in by_range {
-            self.write_many_in(range, &ops, &mut out, deadline).await?;
+            if let Err(e) = self.write_many_in(range, &ops, &mut out, deadline).await {
+                // The writes answered before it keep their answers.
+                for (i, _) in &ops {
+                    out[*i].get_or_insert_with(|| Err(e.clone()));
+                }
+            }
         }
-        // Invariant: `write_many_in` answers every operation it was given.
+        // Invariant: `write_many_in` answers every operation it was given,
+        // or fails.
         Ok(out
             .into_iter()
             .map(|r| r.expect("every write answered"))
@@ -704,6 +709,54 @@ mod tests {
         assert!(matches!(out[1], Err(Error::Unavailable(_))), "{out:?}");
         assert!(out[2].is_ok(), "{out:?}");
         assert!(out[3].is_ok(), "{out:?}");
+    }
+
+    /// A batch that is refused as a whole when part of it is sent again
+    /// keeps the answers it already has.
+    // spec: R-API-6, R-API-8
+    #[tokio::test]
+    async fn a_batch_keeps_the_answers_it_has() {
+        let busy = || {
+            pb::response::Result::Error(wire::error_to_pb(&Error::Overloaded {
+                retry_after_ms: None,
+            }))
+        };
+        let lost = || {
+            pb::response::Result::Error(wire::error_to_pb(&Error::Unavailable("no answer".into())))
+        };
+        let mut first = true;
+        let addr = fake_server(move |_| {
+            if !std::mem::take(&mut first) {
+                return busy();
+            }
+            let written =
+                pb::response::Result::Write(wire::write_outcome_to_pb(WriteOutcome::Written {
+                    version: 1,
+                }));
+            pb::response::Result::WriteMany(pb::WriteManyResponse {
+                results: [written, busy(), lost()]
+                    .map(|r| pb::Response {
+                        result: Some(r),
+                        ..Default::default()
+                    })
+                    .into(),
+            })
+        })
+        .await;
+        let c = Client::connect(addr).await.unwrap();
+        let ops: Vec<WriteOp> = (0..3u64)
+            .map(|i| WriteOp::Delete {
+                keyspace: "k".into(),
+                pk: tuple![i],
+                cond: None,
+            })
+            .collect();
+        let out = c.write_many(&ops).await.unwrap();
+        assert!(out[0].is_ok(), "{out:?}");
+        // Refused both times: it did not run.
+        assert!(matches!(out[1], Err(Error::Overloaded { .. })), "{out:?}");
+        // It may have run the first time.
+        assert!(matches!(out[2], Err(Error::Unavailable(_))), "{out:?}");
     }
 
     /// A subscription whose servers stay busy says so once the client's
