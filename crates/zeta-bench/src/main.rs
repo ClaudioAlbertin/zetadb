@@ -54,6 +54,7 @@ fn main() {
         "postgres" => rt.block_on(bench::<target::postgres::Postgres>(&cfg)),
         "mariadb" => rt.block_on(bench::<target::mariadb::MariaDb>(&cfg)),
         "redis" => rt.block_on(bench::<target::redis::Redis>(&cfg)),
+        "scylla" => rt.block_on(bench::<target::scylla::Scylla>(&cfg)),
         "sqlite" => rt.block_on(bench::<target::sqlite::Sqlite>(&cfg)),
         "tikv" => rt.block_on(bench::<target::tikv::Tikv>(&cfg)),
         #[cfg(feature = "fdb")]

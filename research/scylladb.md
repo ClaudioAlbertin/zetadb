@@ -88,6 +88,8 @@ All vendor-published, no hardware details on the summary page:
 - Source: https://www.scylladb.com/product/benchmarks/ (all ScyllaDB-run, no consistency/durability settings listed; not independently verified). **Not comparable with Zeta**: unknown RF, CL, commitlog sync mode, hardware.
 - Independent numbers: none found in this pass.
 
+**Done (2026-12-22, E-0206):** `scripts/bench/targets/scylla.sh` and `crates/zeta-bench/src/target/scylla.rs`, with the settings below, W7 and W8 as client-side sagas of single-partition LWTs.
+
 **How Zeta could benchmark it.** Docker image `scylladb/scylla` on Linux, e.g. three containers or three processes with `--smp 2 --memory 1G --overprovisioned 1` (or `--developer-mode 1` only for tests; developer mode turns off I/O checks), RF 3, `NetworkTopologyStrategy` with tablets on or off. **Fair settings for an RPO 0 comparison: `commitlog_sync: batch` (with a small `commitlog_sync_batch_window_in_ms`), write CL QUORUM, read CL QUORUM (or LOCAL_QUORUM), tables with `compression = {}` and no caching beyond the row cache configured to match Zeta's block cache.** Load generators: `scylla-bench` (Go) or `cassandra-stress`. Rust client: the `scylla` crate (scylladb/scylla-rust-driver, version 1.x, Apache-2.0/MIT, async on tokio, built-in shard and tablet awareness, builds with stable Rust). For LWT, test `INSERT ... IF NOT EXISTS`. Alternator (DynamoDB API) is also available in the same image.
 
 ## 8. What Zeta should take (ranked)

@@ -6531,3 +6531,35 @@ the cost of one extra read and one length lookup at a file's end, rather
 than reading the length on every span. The test now also scans the last
 200 keys; without the fix that costs 181 blob reads, with it at most 60
 across 2,000 seeds.
+
+## E-0206 · 2026-12-22 · Decision · How ScyllaDB is compared
+
+ScyllaDB joins the comparison targets (research/scylladb.md), as one node
+and as three with replication factor 3, reads and writes at QUORUM. Its
+commit log is synced before each acknowledgement (`commitlog_sync:
+batch`); with its default, a sync every 10 s, an acknowledged write is
+not durable anywhere, and the numbers would not be comparable.
+
+It is the one target with no transactions across partitions, so how each
+workload maps onto it decides what is measured:
+
+- W2 and W3 run first with lightweight transactions (Paxos on one
+  partition), the only way ScyllaDB refuses a duplicate insert or bumps a
+  version it read, which every other target does. They run again with
+  plain writes, where the last write wins, since that is how ScyllaDB is
+  mostly used; the results carry the suffix `-plain`.
+- W7 and W8 run as sagas in the client, the way applications build them
+  on such stores: each step is one LWT on one partition that sets a
+  number from the value it read and records a marker for the step, so an
+  unknown outcome is settled by reading the marker at SERIAL and no step
+  applies twice. A short order gives back what it took. The database
+  never holds a transfer all or nothing: other clients can see half of
+  one, and a client that dies leaves half of one for a sweeper the
+  benchmark does not have, since it never kills its client. The checks
+  after each run still require the money and the shop to add up.
+
+Considered and not taken: leaving W7 and W8 out, which would hide the
+cost of the pattern an application needs on ScyllaDB; its experimental
+Raft tables (2026.2), which still have no transactions across partitions.
+Nodes run with `--developer-mode`, since iotune is not run first; its I/O
+scheduler then has no per-disk limits.

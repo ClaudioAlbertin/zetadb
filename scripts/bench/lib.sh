@@ -30,7 +30,7 @@ OUT="bench-results/$(date +%Y%m%d-%H%M%S).jsonl"
 # nothing else.
 TAG=zeta-bench
 # The targets whose transfers are all or nothing, which run W7 and W7z.
-LEDGER_TARGETS="zeta postgres mariadb"
+LEDGER_TARGETS="zeta postgres mariadb scylla"
 # W8's other ways of placing an order, each run again after the default.
 order_styles() {
   case $1 in

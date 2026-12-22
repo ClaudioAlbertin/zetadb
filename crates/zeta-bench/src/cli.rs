@@ -16,6 +16,7 @@ TARGETS (and what --url is for each, with its default):
     postgres   a libpq connection string               host=127.0.0.1 user=postgres password=postgres dbname=postgres
     mariadb    a mysql:// URL                          mysql://root:mariadb@127.0.0.1:3306/zeta
     redis      a redis:// URL                          redis://127.0.0.1:6379
+    scylla     comma-separated node addresses          127.0.0.1:9042
     sqlite     a database file, run in process         bench.sqlite
     tikv       a PD address                            127.0.0.1:2379
     fdb        a cluster file (needs --features fdb)   /etc/foundationdb/fdb.cluster
@@ -55,6 +56,11 @@ OPTIONS:
                         serializable (postgres): no locks, SERIALIZABLE,
                         retried when it fails; advisory (postgres): an
                         advisory lock per customer and item instead
+    --write-style S     scylla: how inserts and updates are made.
+                        lwt (default): lightweight transactions, so an
+                        insert refuses a duplicate and an update bumps the
+                        version it read; plain: ordinary writes, the last
+                        one winning
 ";
 
 /// W8's ways of placing an order, and the targets that have each.
@@ -99,10 +105,12 @@ pub struct Config {
     pub keyspaces: u64,
     /// `--order-style`, if given.
     pub order_style: Option<String>,
+    /// `--write-style`, if given.
+    pub write_style: Option<String>,
 }
 
 /// The targets, and the default `--url` of each.
-const TARGETS: [(&str, &str); 7] = [
+const TARGETS: [(&str, &str); 8] = [
     ("zeta", "127.0.0.1:7400"),
     (
         "postgres",
@@ -110,6 +118,7 @@ const TARGETS: [(&str, &str); 7] = [
     ),
     ("mariadb", "mysql://root:mariadb@127.0.0.1:3306/zeta"),
     ("redis", "redis://127.0.0.1:6379"),
+    ("scylla", "127.0.0.1:9042"),
     ("sqlite", "bench.sqlite"),
     ("tikv", "127.0.0.1:2379"),
     ("fdb", "/etc/foundationdb/fdb.cluster"),
@@ -139,6 +148,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         label: String::new(),
         keyspaces: 1,
         order_style: None,
+        write_style: None,
     };
     let (mut rate, mut slo) = (None, None);
     let mut it = args.iter();
@@ -177,6 +187,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
             "--label" => c.label = v()?.to_string(),
             "--keyspaces" => c.keyspaces = number(a, v()?)?,
             "--order-style" => c.order_style = Some(v()?.to_string()),
+            "--write-style" => c.write_style = Some(v()?.to_string()),
             _ => return Err(format!("unknown argument {a}")),
         }
     }
@@ -212,6 +223,14 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
                 return Err(format!("{} has no --order-style {style}", c.target));
             }
             Some(_) => {}
+        }
+    }
+    if let Some(style) = &c.write_style {
+        if c.target != "scylla" {
+            return Err("--write-style applies to scylla only".into());
+        }
+        if style != "lwt" && style != "plain" {
+            return Err(format!("unknown --write-style {style}"));
         }
     }
     Ok(c)
@@ -270,6 +289,9 @@ mod tests {
         assert!(parse(&args("--target postgres --keyspaces 4")).is_err());
         assert!(parse(&args("--target mariadb --order-style serializable")).is_err());
         assert!(parse(&args("--target zeta --order-style lock")).is_err());
+        assert!(parse(&args("--target zeta --write-style plain")).is_err());
+        assert!(parse(&args("--target scylla --write-style fast")).is_err());
+        assert!(parse(&args("--target scylla --write-style plain")).is_ok());
         assert!(parse(&args("--target postgres --order-style advisory")).is_ok());
         assert!(parse(&args("--target zeta --connections 0")).is_err());
         assert!(parse(&args("--target zeta --inflight 0")).is_err());

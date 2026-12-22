@@ -52,8 +52,8 @@
 # Each database container may use all but 1 GB of its server's memory and
 # all its CPUs.
 #
-# Targets: zeta1, zeta1r, postgres and redis on one database server; zeta3,
-# zeta3r, zeta3mem and pgsync on three. The others build images or run containers outside the per-node helpers and
+# Targets: zeta1, zeta1r, postgres, redis and scylla1 on one database server; zeta3,
+# zeta3r, zeta3mem, pgsync and scylla3 on three. The others build images or run containers outside the per-node helpers and
 # would need work to place them on the right server.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -66,8 +66,8 @@ DO_SIZE=${DO_SIZE:-s-4vcpu-8gb}
 DO_CLIENT_SIZE=${DO_CLIENT_SIZE:-s-4vcpu-8gb}
 # DigitalOcean's Docker image: Ubuntu 24.04 with Docker installed.
 IMAGE=docker-20-04
-SINGLE_TARGETS="zeta1 zeta1r postgres redis"
-MULTI_TARGETS="zeta3 zeta3r zeta3mem pgsync"
+SINGLE_TARGETS="zeta1 zeta1r postgres redis scylla1"
+MULTI_TARGETS="zeta3 zeta3r zeta3mem pgsync scylla3"
 # Without debug information (scripts/build-linux.sh): the same code,
 # a fifth of the upload.
 BIN_AMD64="$PWD/target/linux-amd64/stripped"

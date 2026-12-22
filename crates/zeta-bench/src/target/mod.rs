@@ -15,6 +15,7 @@ pub mod fdb;
 pub mod mariadb;
 pub mod postgres;
 pub mod redis;
+pub mod scylla;
 pub mod sqlite;
 pub mod tikv;
 pub mod zeta;

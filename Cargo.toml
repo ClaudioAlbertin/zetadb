@@ -35,6 +35,7 @@ tikv-jemallocator = "0.8"
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "script"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 tikv-client = { version = "0.4", default-features = false }
+scylla = "1.10"
 # Needs libfdb_c at link time, so zeta-bench makes it optional (feature "fdb").
 # The API version must match the server image used by scripts/bench/targets/fdb.sh.
 foundationdb = { version = "0.12", default-features = false, features = ["embedded-fdb-include", "fdb-7_4"] }
