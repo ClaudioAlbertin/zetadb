@@ -115,8 +115,7 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .ex .rows{position:relative;overflow:hidden;transition:max-height .5s ease}
 .ex.fold .rows::after{content:"";position:absolute;left:0;right:0;bottom:0;height:var(--fade,34px);background:linear-gradient(rgba(13,15,20,0),var(--bg) 90%);pointer-events:none}
 .ex .tog{position:relative;z-index:1;display:flex;align-items:center;gap:12px;margin-top:-16px}
-.ex .tog::before,.ex .tog::after{content:"";flex:1;height:1px;background:var(--line)}
-.ex .tog::before{flex:0 0 0}
+.ex .tog::after{content:"";flex:1;height:1px;background:var(--line)}
 .ex:not(.fold) .tog{margin-top:6px}
 .ex .more{width:32px;height:32px;padding:0;border-radius:50%;border:1px solid var(--line);background:var(--bg2);color:var(--acc2);display:grid;place-items:center;cursor:pointer;transition:border-color .2s,color .2s}
 .ex .more:hover{border-color:var(--acc);color:var(--paper)}
