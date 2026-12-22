@@ -375,11 +375,13 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   </div>
 
   <div class="ex">
-    <h3>Setting up</h3>
+    <h3>Setting up<button type="button" class="more" aria-expanded="false" aria-label="The whole keyspace example" title="The whole keyspace example"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
+    <div class="rows">
     <div class="r"><div class="d"><b>Create a keyspace</b>A keyspace is a named set of values, like a table without columns: your code decides what a value holds. Creating one names its indexes and whether it keeps a change feed, and that is all the schema there is.</div><pre><code>db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("by_email"))
 
 db.CreateKeyspace(ctx, "orders", zeta.Index("by_status"),
     zeta.ChangeFeed())</code></pre></div>
+    </div>
   </div>
   <div class="ex">
     <h3>Reading<button type="button" class="more" aria-expanded="false" aria-label="More ways to read" title="More ways to read"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
