@@ -21,8 +21,15 @@ How to use it:
   still to do: MariaDB, MyRocks, Galera, SQLite, TiKV, FoundationDB and
   TigerBeetle do not run remotely yet (they build images, copy files or
   start containers outside the per-node helpers); fsync latency and CPU
-  steal are not yet measured and recorded with each remote run; nothing
-  has run on real droplets yet.
+  steal are not yet measured and recorded with each remote run.
+  The first session (2026-12-22, Basic droplets in fra1) found: fsync
+  about 5.3 ms per 4 KiB write; ping between droplets averaging 3.6 ms
+  with spikes to 37 ms, so p99 never got under 10 ms for either system
+  at any rate, and the slo:10 searches found no capacities; CPU never
+  above 40%, because 64 connections at these latencies cannot load the
+  servers (remote runs need CONNECTIONS in the hundreds). Try a steadier
+  network (dedicated-CPU droplets, or another provider) and check ping
+  jitter before trusting tail latencies.
 - T-088 · 2026-12-21 · `--ack memory` (E-0185, E-0187, E-0189), still to do:
   - A forgetful node's fallback can lose writes when the node holding
     them is merely down (E-0189). A safe wait needs the newest members
