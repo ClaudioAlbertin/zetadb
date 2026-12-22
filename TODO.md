@@ -455,7 +455,8 @@ How to use it:
   `ctx.removed`, which `/readyz` reports, before it writes the `REMOVED`
   file, so the test can kill the node between the two. Writing the file
   first, as the other path does, would close it. Membership code, so
-  left for the owner.
+  left for the owner. Seen a third time on 2026-12-22, in the quick tier
+  beside a release build.
 - T-074 · 2026-12-21 · Measure the log write path (B1-B3 in that
   proposal) on an NVMe drive with power-loss protection. This host's VM
   flushes in about 1 ms whatever the method, so it can compare only the
@@ -504,10 +505,11 @@ How to use it:
   markers of decided transactions after a while (`CrossOp::Forget` exists,
   nothing proposes it yet, so markers grow without bound); multi-range
   strong reads (R-TXN-9); accept cross-range steps
-  (`CrossRequest`) only from peers, as today any client can send one; a
-  part whose prepare fails with an error (not a failed condition, e.g. a
-  missing keyspace) ends as `Conflict` after retries until the deadline,
-  where the client should get that error.
+  (`CrossRequest`) only from peers, as today any client can send one
+  (a hello alone would not tell them apart, since anything can send
+  one; this waits for authentication). Done: a part refused with an
+  error no retry changes (a missing keyspace, say) now fails the
+  transaction with that error.
 - T-058 · 2026-12-18 · **Is multi-range worth it?** Once cross-range
   transactions work, build or configure a variant with one Raft group for
   the whole keyspace and none of their machinery (no ranges, intents,
