@@ -602,7 +602,7 @@ for ev := range sub.Events() {
         +'<div class="x'+(r<1?' lo':'')+'">'+(r<1?r.toFixed(2):r.toFixed(1))+'×<small>'+(lat?'shorter':(r<1?'Postgres ahead':'faster'))+'</small></div></div>'});
     $('#pcr').innerHTML=h}
   /* every system: throughput against p99, with the Pareto frontier */
-  var S={'Transactions on hot records':[['Zeta',18.3,8.5],['Postgres',2.0,388],['MariaDB',5.2,47],['Redis',5.9,18],['SQLite',1.0,1660],['TiKV',0.3,2630]],
+  var S={'Transactions on hot records':[['Zeta',18.3,8.5],['Postgres',2.0,388],['Postgres',1.9,136,'advisory locks'],['Postgres',0.6,759,'serializable'],['MariaDB',5.2,47],['Redis',5.9,18],['SQLite',1.0,1660],['TiKV',0.3,2630]],
     'Read':[['Zeta',189.6,1.0],['Postgres',71.6,1.8],['MariaDB',73.9,1.7],['Redis',185.9,0.5],['SQLite',110.9,4.1],['TiKV',42.8,9.8]],
     'Insert':[['Zeta',33.6,5.6],['Postgres',24.1,23.5],['MariaDB',21.1,19],['Redis',8.2,17],['SQLite',1.1,1664],['TiKV',3.8,30]],
     'Update':[['Zeta',27.1,12.4],['Postgres',10.1,38.7],['MariaDB',13.8,16],['Redis',10.2,15],['SQLite',1.2,1737],['TiKV',4.3,30]],
@@ -632,7 +632,7 @@ for ev := range sub.Events() {
     var dots=pts.map(function(q){return [X(q[1]),Y(q[2])]}),boxes=[];
     function ov(a,b){return Math.max(0,Math.min(a[2],b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[3],b[3])-Math.max(a[1],b[1]))}
     function hit(b){var o=0;boxes.forEach(function(x){o+=ov(b,x)});dots.forEach(function(d){o+=ov(b,[d[0]-6,d[1]-6,d[0]+6,d[1]+6])});for(var n=1;n<cs.length;n++)o+=ov(b,[Math.min(cs[n-1][0],cs[n][0])-2,Math.min(cs[n-1][1],cs[n][1])-2,Math.max(cs[n-1][0],cs[n][0])+2,Math.max(cs[n-1][1],cs[n][1])+2]);if(b[0]<L-4)o+=1e4*(L-4-b[0]);if(b[2]>VW-2)o+=1e4*(b[2]-VW+2);return o}
-    pts.slice().sort(function(a,b){return a[0]==='Zeta'?-1:b[0]==='Zeta'?1:0}).forEach(function(q){var z=q[0]==='Zeta',nt=NOTE[q[0]]?(nar?'all in RAM':NOTE[q[0]]):'',x=X(q[1]),y=Y(q[2]),w=q[0].length*(z?7.4:6.8)+(nt?nt.length*5.9+6:0),c=[[x+11,y-7,'start'],[x-11-w,y-7,'end'],[x-w/2,y+9,'middle'],[x-w/2,y-23,'middle']],k;
+    pts.slice().sort(function(a,b){return a[0]==='Zeta'?-1:b[0]==='Zeta'?1:0}).forEach(function(q){var z=q[0]==='Zeta',nt=q[3]||(NOTE[q[0]]?(nar?'all in RAM':NOTE[q[0]]):''),x=X(q[1]),y=Y(q[2]),w=q[0].length*(z?7.4:6.8)+(nt?nt.length*5.9+6:0),c=[[x+11,y-7,'start'],[x-11-w,y-7,'end'],[x-w/2,y+9,'middle'],[x-w/2,y-23,'middle']],k;
       var best=1e18;c.forEach(function(cc,n){var o=hit([cc[0],cc[1],cc[0]+w,cc[1]+14]);if(o<best-.5){best=o;k=n}});
       var bx=c[k][0],tx=c[k][2]==='start'?bx:c[k][2]==='end'?bx+w:bx+w/2;boxes.push([bx,c[k][1],bx+w,c[k][1]+14]);
       h+='<g class="pt'+(z?' z':'')+'"><circle cx="'+x+'" cy="'+y+'" r="'+(z?7:5)+'" fill="'+(z?'#4C6FFF':'#7d8396')+'"/><text x="'+tx+'" y="'+(c[k][1]+11)+'" text-anchor="'+c[k][2]+'">'+q[0]+(nt?'<tspan class="nt" dx="6">'+nt+'</tspan>':'')+'</text></g>'});
