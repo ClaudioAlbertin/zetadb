@@ -686,24 +686,10 @@ How to use it:
   leadership lost and regained between two calls, which could leave reads
   unanswered.
 
-- T-097 · 2026-12-22 · Refactoring after the first week's changes, with no
-  change in behaviour, each step its own commit:
-  1. Comments on the wrong item (`BALANCE_AFTER_ELECTIONS`, `conf`,
-     `CDC_RETENTION_MS`, the client's `nodes` and `HeldSeq`, `apart` in
-     sim.rs), stale ones (zeta-replica's crate doc), and dead code
-     (`Server::leader_id`, `log_op_to_pb`, `WriteView::discard`,
-     `Lsm::merging`).
-  3. Split its `run` (467 lines) into a function per kind of request, with
-     one path that reserves, paces and submits a write; then `start`.
-  4. zeta-core: split `db.rs` into snapshot, write, read and operation
-     modules; one function for the end of a commit, now written out in
-     eight places; one path for the read variants.
-  5. zeta-replica: named types for the lease, pending reads and snapshot
-     transfer, and `handle_ready_with` in named steps, in the same order.
-  6. Tests: a cluster helper for e2e.rs, its tests in files by topic
-     within one test target, and the simulators' shared code in one
-     place, drawing random numbers in the same order so that the
-     regression seeds still reproduce.
+- T-097 · 2026-12-22 · Tests: a cluster helper for e2e.rs, its tests in
+  files by topic within one test target, and the simulators' shared code in
+  one place, drawing random numbers in the same order so that the
+  regression seeds still reproduce.
 
 - T-093 · 2026-12-22 · **Needs the owner (gated): two ways an
   `--ack memory` node never ends its recovery** (R-STOR-3, E-0203). Both
