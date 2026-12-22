@@ -673,6 +673,29 @@ How to use it:
 
 ## Issues
 
+- T-092 · 2026-12-22 · **Needs the owner (gated): a replica answers
+  NotLeader for a write that may still commit** (R-API-5, E-0201). Found
+  by the extended tier: `replicated_group_is_consistent_under_faults`,
+  seed 726684429000278 (not `--ack memory`). `drop_lost`
+  (`crates/zeta-replica/src/replica.rs`, from 0873f34) fails a pending
+  proposal with `not_leader()` when this node's log no longer reaches
+  its index or holds another term's entry there; the replaced-pending
+  branch of `propose_data` does the same. Neither proves the entry
+  cannot commit: in the seed, node 2's (1375, 17) was overwritten in
+  memory by node 1's (1375, 18) and failed NotLeader, node 2 crashed
+  before that reached disk, came back with (1375, 17), won term 19 with
+  the lagging node 3's vote, and committed it. A client that retried
+  after NotLeader would apply the write twice. A 5-node group can do the
+  same without a crash. Proposed fix: answer `unknown_outcome()` in both
+  places, as snapshot install already does for the indexes it covers;
+  0873f34's purpose (no stalled resolved timestamp) is kept. Tried in a
+  diagnosis worktree: the seed passes, and the default `sim` and
+  `ranges_sim` seeds (including seed 89) still pass; tiers not run.
+  Cost: a client without a session hears Unavailable rather than a safe
+  retry in this rare case. A finer alternative keeps such proposals
+  pending without blocking `advance_if_idle`, settling them when an
+  entry commits at their index. Then add the seed to `REGRESSIONS`.
+
 - T-091 · 2026-12-22 · **Needs the owner (gated).** The extended tier
   found `replicated_group_is_consistent_under_faults` failing at seed
   390946348000081 (`--ack memory`, two voters after a removal): a node

@@ -6450,3 +6450,18 @@ the node still lacks committed entries; seed 157 had found the same gap
 with the holder already down at the give-up. The fix belongs in the
 simulation's invariants and is left to the owner (T-091), with a
 possible consensus question in two-voter groups.
+
+## E-0201 · 2026-12-22 · Discovery · Another term's entry in one's own log does not mean a proposal lost
+
+Affects: R-API-5, R-HA-1.
+
+The extended tier's fuzzing found a replication simulation seed
+(726684429000278) in which a write answered `NotLeader`, a promise that
+it did not run, was later committed. The replica failed a pending
+proposal as lost once its own log held another term's entry at the
+proposal's index (`drop_lost`, E-0146). In Raft that describes only
+this node's log: the proposer had the old entry on disk, crashed before
+the overwrite reached disk, and was elected again by a node further
+behind, committing the old entry. Only a committed entry of another term
+at that index proves a proposal lost. The fix is a replication change
+and is left to the owner (T-092): answer an unknown outcome instead.
