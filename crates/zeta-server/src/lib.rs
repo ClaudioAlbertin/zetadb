@@ -15,9 +15,12 @@
 //!   holding a Raft message or one of Zeta's own (snapshot chunks, storage
 //!   debt). Each peer has one outgoing connection with a bounded
 //!   queue; when it is full, messages are dropped (Raft tolerates loss).
-//! - Every queue is bounded. Client requests are admitted into the input
-//!   queue only up to a count and a byte budget, and are otherwise rejected
-//!   with `Overloaded` immediately (R-LAT-2). Raft messages have reserved
+//! - Every queue is bounded. A node works on at most `input_queue` client
+//!   requests at once, whatever path serves them (a lease read never
+//!   reaches the input queue), and refuses the next with `Overloaded`
+//!   immediately; requests are admitted into the input queue only up to
+//!   a count and a byte budget, and are otherwise refused the same way
+//!   (R-LAT-2). Raft messages have reserved
 //!   room, so client overload cannot starve heartbeats and cause elections.
 //!   Writes are paced first to what storage absorbs (R-LAT-4): a write
 //!   waits on its own task, never on the replica thread. Each request
@@ -40,7 +43,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as smpsc;
 use std::time::{Duration, Instant};
 
@@ -83,6 +86,26 @@ const RAFT_HEADROOM: usize = 4096;
 const MAX_QUEUED_BYTES: usize = 256 << 20;
 /// Charge for a request whose size is not tracked.
 const SMALL_REQUEST: usize = 64;
+
+/// A client request counted against the node's limit (`Ctx::requests`),
+/// released when the request ends, even by a panic.
+struct Working(Arc<Ctx>);
+
+impl Working {
+    fn take(ctx: &Arc<Ctx>) -> Option<Working> {
+        if ctx.requests.fetch_add(1, Ordering::AcqRel) >= ctx.cfg.input_queue {
+            ctx.requests.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Working(ctx.clone()))
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.0.requests.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Admission control for client requests into the input queue.
 #[derive(Default)]
@@ -168,7 +191,8 @@ pub struct Config {
     /// fsyncs (E-0094). Must stay with its data directory.
     pub log_dir: Option<PathBuf>,
     pub db: DbOptions,
-    /// Capacity of the replica thread's input queue.
+    /// Capacity of the replica thread's input queue, and the most client
+    /// requests a node works on at once, on any path (R-LAT-2).
     pub input_queue: usize,
     /// Most write operations, and bytes, proposed in one log entry.
     pub max_batch: usize,
@@ -383,6 +407,8 @@ impl Input {
 struct Ctx {
     /// Each range's state, by range id.
     dbs: Vec<Arc<Db>>,
+    /// Client requests being worked on, at most `input_queue` (R-LAT-2).
+    requests: AtomicUsize,
     /// Change feed pages being read (R-CDC-6).
     feed_reads: AtomicU64,
     input: Router,
@@ -907,6 +933,7 @@ impl Server {
                 .map_err(unavailable)?;
         }
         let ctx = Arc::new(Ctx {
+            requests: AtomicUsize::new(0),
             feed_reads: AtomicU64::new(0),
             hlc: hlc.clone(),
             dbs,
@@ -2771,9 +2798,31 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
         let Ok(permit) = inflight.clone().acquire_owned().await else {
             break;
         };
+        // Past the node's limit, refuse at once rather than queue behind
+        // the requests already in hand (R-LAT-2). The connection's own
+        // limit only stops it reading; across many connections, requests
+        // would otherwise wait without bound, as latency.
+        let Some(working) = Working::take(&ctx) else {
+            let op = metrics::op_index(req.op.as_ref());
+            let e = wire::error_to_pb(&Error::Overloaded {
+                retry_after_ms: None,
+            });
+            ctx.metrics.record(op, Duration::ZERO, Some(e.code));
+            let resp = pb::Response {
+                id: 0,
+                result: Some(pb::response::Result::Error(e)),
+                ..Default::default()
+            };
+            if resp_tx.send((req.id, resp)).await.is_err() {
+                break;
+            }
+            drop(permit);
+            continue;
+        };
         let ctx = ctx.clone();
         let resp_tx = resp_tx.clone();
         tokio::spawn(async move {
+            let _working = working;
             let start = Instant::now();
             let mut op = metrics::INVALID;
             let id = req.id;

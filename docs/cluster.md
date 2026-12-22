@@ -191,7 +191,8 @@ a node that writes faster than its log is read drops lines rather than
 slowing down.
 
 When a node is overloaded it refuses work with `Overloaded` rather than
-queueing it without bound. A rising rate of that error in
+queueing it without bound: past 16,384 client requests in hand at once,
+or when its write queue or pacing is full. A rising rate of that error in
 `zeta_request_errors_total` means the cluster needs more capacity.
 
 ## Routine operations

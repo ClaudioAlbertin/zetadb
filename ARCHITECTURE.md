@@ -119,7 +119,7 @@ the snapshot is fresh enough (§3.4).
 | Part | What it does |
 |---|---|
 | network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. |
-| input queue | A bounded queue (16384) per replica thread for writes, schema changes and Raft messages from peers. |
+| input queue | A bounded queue (16384) per replica thread for writes, schema changes and Raft messages from peers. The same number bounds the client requests a node works on at once, on any path (§ limits). |
 | replica threads | One per core, and no more than there are ranges. Each batches its ranges' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). |
 | log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs. With `--ack memory`, jobs count as written once queued. |
 | storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). |
@@ -1527,6 +1527,7 @@ refuses or delays work instead of running out of memory.
 |---|---|---|
 | Frame size | 8 MiB (between nodes: 32 MiB, an append of 4 MiB plus one entry, or a snapshot chunk) | connection closed |
 | Requests in flight per connection | 1024 | server stops reading the socket (TCP backpressure) |
+| Client requests in flight per node, on any path (lease reads included) | 16384 (`input_queue`) | `Overloaded`, immediately, without a hint |
 | Replica input queue | 16384 | `Overloaded`, immediately; Raft messages are dropped |
 | Writes per proposal | 1024 ops or 4 MiB | the rest go in the next proposal |
 | Log-writer queue | 1024 jobs, at most 256 per fsync | the replica thread blocks |

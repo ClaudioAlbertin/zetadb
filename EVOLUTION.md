@@ -6327,3 +6327,29 @@ did not run remotely (T-090). The load generator loses
 `--maria-engine`, and the MariaDB target creates its tables in the
 default engine. What research/myrocks.md says about RocksDB under a SQL
 server still informs Zeta's storage engine.
+
+## E-0196 · 2026-12-22 · Discovery · Lease reads queued without bound under overload
+
+Affects: R-LAT-2.
+
+The first remote run with 1024 requests in flight on each of 64
+connections (E-0194) sent 65,536 point reads at one leader. Zeta served
+74k reads/s with no errors and a median latency near a second: by
+Little's law every one of those requests was waiting, and none was
+refused. Strong reads under a lease run on the request's own task and
+never reach the replica thread's input queue, where admission control
+lived, so the only bound was 1024 per connection, and connections are
+not limited. R-LAT-2 asks for a fast `Overloaded` instead.
+
+A node now counts the client requests it is working on, whatever path
+serves them, and refuses the next one past `input_queue` (16384) with
+`Overloaded` at once, without a hint, as a full queue does. The bound
+reuses the input queue's capacity rather than adding a setting. Requests
+forwarded between nodes and cross-range steps count too, so a node never
+waits for a slot on another: it is refused instead, which cannot
+deadlock.
+
+16384 requests at tonight's rate is still about 0.2 s of work in hand, so
+the bound stops unbounded queueing without making the tail short. A
+bound derived from throughput and the deadline would shed earlier; that
+waits for a measurement.

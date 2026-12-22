@@ -3253,3 +3253,51 @@ async fn malformed_frames_close_the_connection() {
     // The server still serves.
     c.create_keyspace("k", &[]).await.unwrap();
 }
+
+/// A node refuses client requests past its limit at once, whatever path
+/// would serve them: here strong reads under a lease, which never reach
+/// the replica thread's queue and once queued without bound as latency.
+// spec: R-LAT-2
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_past_the_node_limit_are_refused_at_once() {
+    let server = Server::start(Config {
+        input_queue: 4,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..2000 {
+        let c = c.clone();
+        tasks.push(tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            (c.get("k", &tuple![1u64]).await, t0.elapsed())
+        }));
+    }
+    let (mut served, mut refused) = (0, 0);
+    for t in tasks {
+        match t.await.unwrap() {
+            (Ok(Some(r)), _) => {
+                assert_eq!(r.value, b"v");
+                served += 1;
+            }
+            (Err(Error::Overloaded { retry_after_ms }), took) => {
+                // A full queue gives no hint.
+                assert_eq!(retry_after_ms, None);
+                assert!(took < Duration::from_secs(2), "refused after {took:?}");
+                refused += 1;
+            }
+            (other, _) => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(served > 0, "nothing served");
+    assert!(refused > 0, "nothing refused past a limit of 4");
+    // Every refused and served request gave its place back: one at a
+    // time, the node serves again.
+    for _ in 0..20 {
+        assert!(c.get("k", &tuple![1u64]).await.unwrap().is_some());
+    }
+}

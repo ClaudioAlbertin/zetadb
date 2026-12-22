@@ -917,7 +917,7 @@ a few groups:
 | `KeyspaceNotFound`, `IndexNotFound` | No keyspace or index of that name. | Create it, or fix the name. |
 | `InvalidArgument`, `LimitExceeded(name)` | A malformed request, or one over a [limit](#limits), named in the error. | Fix the request. |
 | `AlreadyExists` | A keyspace or index of that name exists with another definition. | Fix the schema. |
-| `Overloaded { retry_after_ms }` | The node is shedding load; the request did not run. | Back off, for `retry_after_ms` if given, and retry. |
+| `Overloaded { retry_after_ms }` | The node is shedding load; the request did not run. A node with too many requests in hand gives no `retry_after_ms`; pacing does. | Back off, for `retry_after_ms` if given, and retry. |
 | `DeadlineExceeded` | The deadline passed. For a write, it was not applied. | Retry, perhaps with a longer deadline. |
 | `Unavailable` | The cluster could not be reached in time. For a write, it may or may not have been applied. | See [unknown outcomes](#retries-sessions-and-unknown-outcomes): read to find out, or retry with a condition. |
 | `Conflict` | A cross-range transaction gave way to another one and did nothing. Rare. | Retry; it is safe. |
