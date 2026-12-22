@@ -6433,3 +6433,20 @@ from 1 ms to 50 ms (or the server's hint), while its deadline allows;
 only then does it count as unknown. The same burst now starts no
 recovery. `zeta_cross_recoveries_total` counts the recoveries a node
 starts, to show this in production.
+
+## E-0200 · 2026-12-22 · Discovery · A recovery that timed out still lacks what it forgot
+
+Affects: R-STOR-3, R-VER-2.
+
+The extended tier's fuzzing found a replication simulation seed
+(390946348000081, `--ack memory`) in which a node applied a different
+entry at an index already applied elsewhere. The simulator had failed a
+majority, which `--ack memory` does not promise to survive (E-0189): a
+leader that stopped uncleanly forgot its last entries, and its recovery
+ended by timeout without relearning them, so the only other holder of
+those entries was then crashed. The simulator's gates treat a node as
+safe once `recovering()` is false, and a timeout makes it false while
+the node still lacks committed entries; seed 157 had found the same gap
+with the holder already down at the give-up. The fix belongs in the
+simulation's invariants and is left to the owner (T-091), with a
+possible consensus question in two-voter groups.

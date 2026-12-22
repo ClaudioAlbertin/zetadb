@@ -673,6 +673,34 @@ How to use it:
 
 ## Issues
 
+- T-091 · 2026-12-22 · **Needs the owner (gated).** The extended tier
+  found `replicated_group_is_consistent_under_faults` failing at seed
+  390946348000081 (`--ack memory`, two voters after a removal): a node
+  applied a different entry at index 983 (E-0200). Diagnosis: the
+  simulator let both holders of committed entries fail. Node 2's
+  recovery after an unclean stop ended by its timeout
+  (`RECOVERY_TICKS`) without relearning what it forgot; the gates
+  (`recovering_besides`, `may_forget` in `crash()`, the wipe gate) test
+  only `recovering()`, which the timeout clears, so the sim then crashed
+  node 1, the only other holder. The removed node 3, which never applied
+  its removal, won an election with node 2's vote and committed at 983.
+  Seed 157 was the same gap, with the holder down before the give-up.
+  Proposed fix (simulation invariants, so gated): a read-only
+  `lacking()` on the replica, set on a forgetful open and cleared only
+  when a leader's appends confirm its log or it is elected, used by
+  those gates, and no partitions or stalls of a lacking node. Checked
+  in a diagnosis worktree: the seed passes with it, and 480 nearby
+  seeds show no agreement failure either way. Then add the seed to
+  `REGRESSIONS`. Possible real bug, unconfirmed: in a two-voter group a
+  forgetful leader always ends recovery by the timeout and then votes
+  with a short log, so a removed node that has not applied its removal
+  might win with that vote after a single failure; a mitigation would be
+  refusing votes from candidates outside one's configuration after
+  giving up recovery (a consensus change). Separately, seed
+  390946348000669 failed once with "node 1 sees other members" (a
+  removal decided at 20137 had not finished when the run ended); not
+  investigated.
+
 - T-063 · 2026-12-18 · Open points from the review of commit timestamps
   and versions (E-0123, E-0124):
   - a history floor at a snapshot install, so reads below it are refused
