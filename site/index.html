@@ -112,6 +112,12 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .snip{font:12.5px/1.6 var(--mono);color:#aeb4c2;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px 14px;white-space:pre;overflow-x:auto;margin:0}
 
 .ex{margin-top:44px}
+.ex .rows{position:relative;overflow:hidden;transition:max-height .5s ease}
+.ex.fold .rows::after{content:"";position:absolute;left:0;right:0;bottom:0;height:90px;background:linear-gradient(rgba(13,15,20,0),var(--bg));pointer-events:none}
+.ex .more{display:inline-flex;align-items:center;gap:8px;margin-top:6px;font:500 13px var(--mono);color:var(--mute);background:none;border:1px solid var(--line);border-radius:8px;padding:7px 14px;cursor:pointer}
+.ex .more:hover{color:var(--paper);border-color:var(--paper)}
+.ex .more::after{content:"+";color:var(--acc)}
+.ex:not(.fold) .more::after{content:"–"}
 .ex h3{font:500 12px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--acc);margin:0 0 4px}
 .ex .r{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.7fr);gap:10px 36px;align-items:start;padding:18px 0;border-top:1px solid var(--line)}
 @media(max-width:920px){.ex .r{grid-template-columns:1fr}}
@@ -349,27 +355,33 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 
   <div class="ex">
     <h3>Reading</h3>
+    <div class="rows">
     <div class="r"><div class="d"><b>One order</b>By its primary key.</div><pre><code>db.Get(ctx, "orders", zeta.Key(customer, order))</code></pre></div>
     <div class="r"><div class="d"><b>A customer's orders</b>Keys that share a prefix are stored together, so this is one contiguous read.</div><pre><code>db.Scan(ctx, "orders", zeta.Prefix(customer))</code></pre></div>
     <div class="r"><div class="d"><b>Their latest two</b>Order ids are UUIDv7, which sort by time, so newest first is the same range read backwards.</div><pre><code>db.Scan(ctx, "orders", zeta.Prefix(customer),
     zeta.Reverse(), zeta.Limit(2))</code></pre></div>
     <div class="r"><div class="d"><b>Every open order</b>Through an index, across all customers. Indexes change in the same step as their record, so they are never behind.</div><pre><code>db.Scan(ctx, "orders", zeta.Prefix("open"),
     zeta.ByIndex("by_status"))</code></pre></div>
+    </div>
+    <button type="button" class="more" aria-expanded="false">More ways to read</button>
   </div>
   <div class="ex">
     <h3>Writing</h3>
+    <div class="rows">
     <div class="r"><div class="d"><b>Write with an index</b>The record and its index entries change together. A unique index refuses a second account with the same email.</div><pre><code>db.Put(ctx, "users", zeta.Key(userID), ada,
     zeta.IndexKey("by_email", "ada@example.com"),
     zeta.IfNotExists())</code></pre></div>
-    <div class="r"><div class="d"><b>Update only if unchanged</b>Fails if someone wrote since you read, so concurrent edits never overwrite each other. Nothing is locked.</div><pre><code>db.Put(ctx, "users", zeta.Key(userID), renamed,
-    zeta.IfVersion(user.Version))</code></pre></div>
-    <div class="r"><div class="d"><b>Add in place</b>Counters change on the server, within bounds you set, so clients updating the same one never conflict.</div><pre><code>db.Add(ctx, "stock", zeta.Key(itemID), -3, zeta.Min(0))</code></pre></div>
     <div class="r"><div class="d"><b>All or nothing</b>Several writes across any keys, in one round trip. Conditions guard it: here the cart must be unchanged since it was read, the order new, and stock and credit must not drop below zero. If any fails, nothing applies.</div><pre><code>db.Txn(ctx,
     zeta.Check("carts", zeta.Key(userID), zeta.IfVersion(cart.Version)),
     zeta.AddOp("stock", zeta.Key(itemID), -1, zeta.Min(0)),
     zeta.AddOp("credit", zeta.Key(userID), -price, zeta.Min(0)),
     zeta.PutOp("orders", zeta.Key(userID, orderID), order,
         zeta.IfNotExists()))</code></pre></div>
+    <div class="r"><div class="d"><b>Update only if unchanged</b>Fails if someone wrote since you read, so concurrent edits never overwrite each other. Nothing is locked.</div><pre><code>db.Put(ctx, "users", zeta.Key(userID), renamed,
+    zeta.IfVersion(user.Version))</code></pre></div>
+    <div class="r"><div class="d"><b>Add in place</b>Counters change on the server, within bounds you set, so clients updating the same one never conflict.</div><pre><code>db.Add(ctx, "stock", zeta.Key(itemID), -3, zeta.Min(0))</code></pre></div>
+    </div>
+    <button type="button" class="more" aria-expanded="false">More ways to write</button>
   </div>
   <p class="note">Sketched with the Go client that comes next. Today's client is Rust; the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">client guide</a> covers its API.</p>
 
@@ -530,6 +542,13 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     while((m=TOK.exec(src))){out+=esc(src.slice(last,m.index));var c=m[1]?'c':m[2]?'s':m[3]?'y':m[4]?'m':m[5]?'t':'n';out+='<span class="'+c+'">'+esc(m[0])+'</span>';last=TOK.lastIndex}
     return out+esc(src.slice(last))}
   $$('pre code').forEach(function(e){e.innerHTML=hl(e.textContent)});
+
+  /* folded example lists: two examples and a peek of the third */
+  $$('.ex').forEach(function(ex){var rows=$('.rows',ex),b=$('.more',ex),label=b.textContent;
+    function peek(){var r=$$('.r',rows);return r[2].offsetTop+r[2].offsetHeight*.55}
+    function set(open){ex.classList.toggle('fold',!open);b.setAttribute('aria-expanded',open);b.textContent=open?'Show less':label;rows.style.maxHeight=(open?rows.scrollHeight:peek())+'px'}
+    set(false);b.onclick=function(){var open=ex.classList.contains('fold');set(open);if(!open)ex.scrollIntoView({block:'nearest'})};
+    addEventListener('resize',function(){set(!ex.classList.contains('fold'))})});
 
   /* performance chart */
   var W=[['Transactions on hot records','several records each, some updated by many clients at once',18.3,2.0,8.5,387.6],['Read','one record by key',189.6,71.6,1.0,1.8],['Insert','with two indexes',33.6,24.1,5.6,23.5],['Update','one record',27.1,10.1,12.4,38.7],['Mixed','mostly reads',46.8,34.7,5.6,34.2],['Range scan','100 records by index',5.9,7.9,21.7,82.7]];
