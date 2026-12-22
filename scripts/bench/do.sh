@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# Benchmarks on DigitalOcean: three database servers and a load generator,
+# Benchmarks on DigitalOcean: database servers and a load generator,
 # created for a session and deleted after it. Droplets are billed per
 # second while they exist, running or not, so nothing is left behind.
 #
 #   scripts/bench/do.sh session [targets...]  up, run, down; down also
 #                                             when the run fails or is
-#                                             interrupted
-#   scripts/bench/do.sh up                    create the servers
+#                                             interrupted. Creates three
+#                                             database servers if a target
+#                                             needs them, else one; runs
+#                                             the three-node targets first,
+#                                             then deletes servers 2 and 3
+#                                             before the one-node targets
+#                                             (results in two files)
+#   scripts/bench/do.sh up [1|3]              create the servers: 1 or 3
+#                                             database servers (default 3)
 #   scripts/bench/do.sh run [targets...]      build for x86, copy the
 #                                             binaries over, run
 #                                             scripts/bench/run.sh there,
@@ -28,14 +35,15 @@
 # Settings:
 #   DO_REGION       default fra1
 #   DO_SIZE         the database servers, default s-4vcpu-8gb
-#   DO_CLIENT_SIZE  the load generator, default s-8vcpu-16gb: more CPU than
-#                   any database server, so that it is not the limit
+#   DO_CLIENT_SIZE  the load generator, default s-4vcpu-8gb; if it limits a
+#                   run (results report how late it sent requests), give
+#                   it more
 # and run.sh's settings (MODE, WORKLOADS, CONNECTIONS, ...), passed through.
 # Each database container may use all but 1 GB of its server's memory and
 # all its CPUs.
 #
-# Targets: zeta1, zeta3, zeta3r, zeta3mem, postgres, pgsync and redis. The
-# others build images or run containers outside the per-node helpers and
+# Targets: zeta1, postgres and redis on one database server; zeta3,
+# zeta3r, zeta3mem and pgsync on three. The others build images or run containers outside the per-node helpers and
 # would need work to place them on the right server.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -45,9 +53,10 @@ source scripts/bench/remote/ssh.sh
 TAG=zeta-bench
 DO_REGION=${DO_REGION:-fra1}
 DO_SIZE=${DO_SIZE:-s-4vcpu-8gb}
-DO_CLIENT_SIZE=${DO_CLIENT_SIZE:-s-8vcpu-16gb}
+DO_CLIENT_SIZE=${DO_CLIENT_SIZE:-s-4vcpu-8gb}
 IMAGE=ubuntu-24-04-x64
-REMOTE_TARGETS="zeta1 zeta3 zeta3r zeta3mem postgres pgsync redis"
+SINGLE_TARGETS="zeta1 postgres redis"
+MULTI_TARGETS="zeta3 zeta3r zeta3mem pgsync"
 BIN_AMD64="$PWD/target/linux-amd64/release"
 
 die() {
@@ -58,6 +67,14 @@ die() {
 need_doctl() {
   command -v doctl >/dev/null || die "doctl is not installed: brew install doctl"
   doctl account get >/dev/null 2>&1 || die "doctl is not authenticated: doctl auth init"
+}
+
+check_targets() {
+  local t
+  for t in "$@"; do
+    [[ " $SINGLE_TARGETS $MULTI_TARGETS " == *" $t "* ]] ||
+      die "$t does not run remotely yet; these do: $SINGLE_TARGETS $MULTI_TARGETS"
+  done
 }
 
 droplets() {
@@ -77,6 +94,8 @@ ssh_key() {
 }
 
 up() {
+  local n=${1:-3}
+  [[ $n == 1 || $n == 3 ]] || die "up takes 1 or 3 database servers, not $n"
   need_doctl
   [ -z "$(droplets)" ] || die "droplets tagged $TAG exist already; delete them with: $0 down"
   local fp init
@@ -90,21 +109,24 @@ up() {
     '  apt-get -o DPkg::Lock::Timeout=300 update -q &&' \
     '    apt-get -o DPkg::Lock::Timeout=300 install -y -q docker.io rsync && exit 0' \
     '  sleep 10' 'done' 'exit 1' >"$init"
-  echo "creating 3 x $DO_SIZE and 1 x $DO_CLIENT_SIZE in $DO_REGION; billed until: $0 down"
+  echo "creating $n x $DO_SIZE and 1 x $DO_CLIENT_SIZE in $DO_REGION; billed until: $0 down"
   # Without --wait each create returns as soon as DigitalOcean has the
   # droplets, so an interrupt leaves none that `down` cannot find by tag.
   local common=(--tag-name $TAG --region "$DO_REGION" --image "$IMAGE" --ssh-keys "$fp"
     --user-data-file "$init")
-  doctl compute droplet create zeta-bench-db1 zeta-bench-db2 zeta-bench-db3 --size "$DO_SIZE" \
-    "${common[@]}" >/dev/null
+  local i dbs=()
+  for i in $(seq 1 "$n"); do dbs+=("zeta-bench-db$i"); done
+  doctl compute droplet create "${dbs[@]}" --size "$DO_SIZE" "${common[@]}" >/dev/null
   doctl compute droplet create zeta-bench-client --size "$DO_CLIENT_SIZE" "${common[@]}" >/dev/null
   for _ in $(seq 1 60); do
-    [ "$(doctl compute droplet list --tag-name $TAG --format Status --no-header | grep -cx active)" = 4 ] && break
+    [ "$(doctl compute droplet list --tag-name $TAG --format Status --no-header | grep -cx active)" = $((n + 1)) ] &&
+      break
     sleep 5
   done
   doctl compute droplet list --tag-name $TAG --format Name,PublicIPv4,PrivateIPv4 --no-header |
     sed 's/^zeta-bench-//' >"$BENCH_REMOTE/hosts"
-  [ "$(wc -l <"$BENCH_REMOTE/hosts")" -eq 4 ] || die "expected 4 droplets, found: $(cat "$BENCH_REMOTE/hosts")"
+  [ "$(wc -l <"$BENCH_REMOTE/hosts")" -eq $((n + 1)) ] ||
+    die "expected $((n + 1)) droplets, found: $(cat "$BENCH_REMOTE/hosts")"
 
   local h
   for h in $(all_hosts); do
@@ -123,7 +145,8 @@ up() {
   cpriv=$(host_ip client private)
   remote "$client" docker swarm init --advertise-addr "$cpriv" --listen-addr "$cpriv:2377" >/dev/null
   token=$(remote "$client" docker swarm join-token -q worker)
-  for r in db1 db2 db3; do
+  for i in $(seq 1 "$n"); do
+    r=db$i
     remote "$(host_ip $r)" docker swarm join --token "$token" --advertise-addr "$(host_ip $r private)" \
       --listen-addr "$(host_ip $r private):2377" "$cpriv:2377" >/dev/null
   done
@@ -135,9 +158,10 @@ up() {
 run() {
   [ -s "$BENCH_REMOTE/hosts" ] || die "no servers; create them with: $0 up"
   [ $# -gt 0 ] || set -- zeta3 pgsync
+  check_targets "$@"
   local t
   for t in "$@"; do
-    [[ " $REMOTE_TARGETS " == *" $t "* ]] || die "$t does not run remotely yet; these do: $REMOTE_TARGETS"
+    [[ " $SINGLE_TARGETS " == *" $t "* || -n "$(host_ip db3)" ]] || die "$t needs three database servers: $0 up 3"
   done
   [ "${BUILD:-1}" = 0 ] || PLATFORM=linux/amd64 scripts/build-linux.sh
   local h
@@ -157,6 +181,22 @@ run() {
   rsync -a -e "ssh ${SSH_OPTS[*]}" --include='*.jsonl' --exclude='*' \
     "root@$client:$PWD/bench-results/" bench-results/ || true
   return $rc
+}
+
+# Delete database servers 2 and 3, once only one-node targets are left.
+shrink() {
+  local r h gone=()
+  for r in db2 db3; do
+    h=$(host_ip $r)
+    [ -n "$h" ] || continue
+    ssh "${SSH_OPTS[@]}" -O exit "root@$h" 2>/dev/null || true
+    gone+=("zeta-bench-$r")
+  done
+  [ ${#gone[@]} -gt 0 ] || return 0
+  doctl compute droplet delete "${gone[@]}" --force
+  awk '$1 != "db2" && $1 != "db3"' "$BENCH_REMOTE/hosts" >"$BENCH_REMOTE/hosts.new"
+  mv "$BENCH_REMOTE/hosts.new" "$BENCH_REMOTE/hosts"
+  echo "deleted ${gone[*]}; the one-node targets need only db1"
 }
 
 down() {
@@ -190,12 +230,27 @@ print("%d droplets, together $%.4f an hour" % (len(ds), sum(d["size"]["price_hou
 }
 
 session() {
+  [ $# -gt 0 ] || set -- zeta3 pgsync
+  check_targets "$@"
   need_doctl
   # Never delete droplets this session did not create.
   [ -z "$(droplets)" ] || die "droplets tagged $TAG exist already; delete them with: $0 down"
+  local t multi=() single=()
+  for t in "$@"; do
+    if [[ " $SINGLE_TARGETS " == *" $t "* ]]; then single+=("$t"); else multi+=("$t"); fi
+  done
   trap down EXIT
-  up
-  run "$@"
+  if [ ${#multi[@]} -eq 0 ]; then
+    up 1
+    run "${single[@]}"
+    return
+  fi
+  up 3
+  run "${multi[@]}"
+  if [ ${#single[@]} -gt 0 ]; then
+    shrink
+    BUILD=0 run "${single[@]}"
+  fi
 }
 
 cmd=${1:-}

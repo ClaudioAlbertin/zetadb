@@ -6248,3 +6248,9 @@ names, so the target scripts stayed as they are. The API token stays in
 doctl's own configuration and the SSH key in ~/.ssh, outside the
 repository. DigitalOcean has no Arm droplets, so the binaries are built
 for x86 (`PLATFORM=linux/amd64 scripts/build-linux.sh`).
+
+Later the same day the owner set the load generator to the database
+servers' size (4 vCPUs) rather than a larger one, and asked that idle
+servers not be paid for: a session creates three database servers only
+if a target needs them, runs the three-node targets first, and deletes
+servers 2 and 3 before the one-node targets.

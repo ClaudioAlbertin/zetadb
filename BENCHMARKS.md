@@ -46,8 +46,8 @@ connections among the clients.
   A section says which it used.
 - **Remote runs** (from 2026-12-22, `scripts/bench/do.sh`): each database
   node on its own DigitalOcean droplet (default 4 shared vCPUs, 8 GB,
-  local SSD) and the load generator on a larger one, created for a
-  session and deleted after it. Containers there may use the whole server
+  local SSD) and the load generator on another of the same size, created
+  for a session and deleted after it. Containers there may use the whole server
   but 1 GB, so remote numbers are not comparable with local ones, and the
   overlay network between servers adds latency of its own. A section says
   where it ran.
