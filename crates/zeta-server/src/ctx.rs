@@ -1,0 +1,262 @@
+//! What every request and background task of a node shares.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+
+use tokio::sync::{Semaphore, mpsc};
+use zeta_core::hlc::Hlc;
+use zeta_core::lsm::pace::{Debt, Pacer};
+use zeta_core::{Db, layout};
+use zeta_proto::ipb;
+use zeta_replica::ReadGate;
+use zeta_replica::membership::slot_of;
+
+use crate::config::Config;
+use crate::datadir::Recovery;
+use crate::net::{PeerMsg, spawn_peer};
+use crate::queue::{Admission, Router};
+use crate::{forward, logwriter, metrics};
+
+pub(crate) struct Ctx {
+    /// Each range's state, by range id.
+    pub(crate) dbs: Vec<Arc<Db>>,
+    /// Client requests being worked on, at most `input_queue` (R-LAT-2).
+    pub(crate) requests: AtomicUsize,
+    /// Client connections that may still be opened.
+    pub(crate) client_conns: Arc<Semaphore>,
+    /// Recoveries of cross-range transactions this node started: by a
+    /// coordinator whose step's outcome was unknown or that gave way to
+    /// another transaction, or for a lock whose holder seemed gone
+    /// (R-TXN-6).
+    pub(crate) cross_recoveries: AtomicU64,
+    /// Change feed pages being read (R-CDC-6).
+    pub(crate) feed_reads: AtomicU64,
+    pub(crate) input: Router,
+    pub(crate) admission: Arc<Admission>,
+    /// Each range's lease, for strong reads served on the request's task
+    /// (E-0104).
+    pub(crate) gates: Vec<Arc<ReadGate>>,
+    /// Paces writes to what storage absorbs (R-LAT-4), from `epoch`.
+    pub(crate) pacer: std::sync::Mutex<Pacer>,
+    pub(crate) epoch: Instant,
+    /// Each range's leader as this node knows it, so that only the
+    /// leader paces.
+    pub(crate) leaders: Arc<Vec<AtomicU64>>,
+    /// The storage debt of the followers commits wait for: the worst over
+    /// the ranges this node leads, one slot per replica thread. The pacer
+    /// takes the worst slot, as there is one engine and one pacer.
+    pub(crate) quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
+    /// Connections to peers for requests this node forwards.
+    pub(crate) forwarder: forward::Forwarder,
+    /// Request metrics for the admin endpoint (R-OBS-1).
+    pub(crate) metrics: metrics::Metrics,
+    pub(crate) gauges: Arc<metrics::Gauges>,
+    /// Each range's replication state, as its replica thread last
+    /// published it (R-OBS-3).
+    pub(crate) status: Arc<Vec<metrics::RangeStatus>>,
+    /// Set once the node has caught up since it started (R-K8S-5).
+    pub(crate) caught_up: AtomicBool,
+    /// This node learned from the meta range's leader that it was
+    /// removed (R-REPL-4b).
+    pub(crate) removed: AtomicBool,
+    /// The change feed retention its leaders propose with, shortened while
+    /// the data volume is nearly full (R-CDC-5).
+    pub(crate) cdc_retention: Arc<AtomicU64>,
+    /// When the server started.
+    pub(crate) started: Instant,
+    /// This node's replica id ([`slot_of`]).
+    pub(crate) id: u64,
+    /// The node's clock (R-TXN-7).
+    pub(crate) hlc: Arc<Hlc>,
+    /// The newest replica id each slot announced while joining (E-0114):
+    /// what the leaders move their ranges' members towards.
+    pub(crate) members: Members,
+    /// Latched once the cluster has formed ([`Ctx::formed`]).
+    pub(crate) formed: AtomicBool,
+    /// The log writer, for how far the disk lags (R-STOR-3).
+    pub(crate) log: Arc<logwriter::ThreadWriter>,
+    /// `Ack::Memory`: how many ranges are still recovering from an
+    /// unclean stop; such a node is not ready (E-0189).
+    pub(crate) recovery: Option<Arc<Recovery>>,
+    /// Range 0's voters when the node started: the slots it founded the
+    /// cluster with, if it did.
+    pub(crate) founders: Vec<u64>,
+    pub(crate) book: Arc<PeerBook>,
+    pub(crate) cfg: Config,
+}
+
+/// Each slot's newest joining replica, as its probes announced it, and
+/// when; at most one entry per slot.
+pub(crate) type Members = Arc<std::sync::Mutex<BTreeMap<u64, (u64, Instant)>>>;
+
+/// Peers this node learned of after it started: nodes added to a grown
+/// cluster, which announce their addresses (E-0114). The peers this node
+/// started with are not here. One entry per slot, at most
+/// [`MAX_LEARNED_PEERS`]; a slot that announces another address is
+/// reconnected there.
+#[derive(Default)]
+pub(crate) struct PeerBook {
+    /// Bumped on each addition: replica threads copy the book only when
+    /// it changed.
+    pub(crate) generation: AtomicU64,
+    peers: std::sync::Mutex<BTreeMap<u64, (String, mpsc::Sender<PeerMsg>)>>,
+}
+
+impl PeerBook {
+    /// Connect to a slot's address, unless it is known already. Runs on
+    /// the server's runtime.
+    fn learn(&self, slot: u64, addr: &str, ranges: u32, hlc: &Arc<Hlc>) {
+        // Invariant: no code panics while holding this lock.
+        let mut peers = self.peers.lock().expect("peer book lock poisoned");
+        match peers.get(&slot) {
+            Some((a, _)) if a == addr => return,
+            None if peers.len() >= MAX_LEARNED_PEERS => return,
+            _ => {}
+        }
+        tracing::info!(slot, addr = %addr, "learned a peer's address");
+        peers.insert(
+            slot,
+            (
+                addr.to_string(),
+                spawn_peer(addr.to_string(), ranges, hlc.clone()),
+            ),
+        );
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn addr(&self, slot: u64) -> Option<String> {
+        // Invariant: no code panics while holding this lock.
+        let peers = self.peers.lock().expect("peer book lock poisoned");
+        peers.get(&slot).map(|(a, _)| a.clone())
+    }
+
+    pub(crate) fn snapshot(&self) -> BTreeMap<u64, (String, mpsc::Sender<PeerMsg>)> {
+        // Invariant: no code panics while holding this lock.
+        self.peers.lock().expect("peer book lock poisoned").clone()
+    }
+}
+
+impl Ctx {
+    /// `Ack::Memory`: whether a range is still recovering from an unclean
+    /// stop.
+    pub(crate) fn recovering(&self) -> bool {
+        self.recovery.as_ref().is_some_and(|r| r.any())
+    }
+
+    /// `Ack::Memory`: how many ranges are still recovering; 0 otherwise.
+    pub(crate) fn recovering_ranges(&self) -> u64 {
+        self.recovery
+            .as_ref()
+            .map_or(0, |r| r.recovering.load(Ordering::Acquire))
+    }
+
+    /// The range holding keyspace `name`, as this node's replica of the
+    /// meta range's directory says (R-PART-6).
+    pub(crate) fn locate(&self, name: &str) -> Option<u32> {
+        self.dbs[layout::META_RANGE as usize]
+            .directory()
+            .locate(name)
+            .ok()
+    }
+
+    /// Whether keyspace `name` is in the directory, but its range's
+    /// replica here does not hold that definition yet.
+    pub(crate) fn installing(&self, name: &str) -> bool {
+        let dir = self.dbs[layout::META_RANGE as usize].directory();
+        let Ok(def) = dir.keyspaces.get(name) else {
+            return false;
+        };
+        let Some(db) = self.dbs.get(layout::range_of(def.id) as usize) else {
+            return false;
+        };
+        db.catalog().by_name.get(name) != Some(def)
+    }
+    /// Nanoseconds since `epoch`, the clock of the read gates and the
+    /// admin endpoint.
+    pub(crate) fn started_ns(&self) -> u64 {
+        Instant::now().duration_since(self.epoch).as_nanos() as u64
+    }
+
+    /// Whether the cluster this node belongs to has formed: it joined one,
+    /// or some range is past the term it was created in, so a quorum of
+    /// founders ran and some replica may have voted. A node with empty
+    /// data that founded it now could be one that voted and forgot it, so
+    /// it must join instead (E-0114). Latched, and set at start from the
+    /// node's data, so a node that has just restarted never answers that
+    /// the cluster is still forming.
+    fn formed(&self) -> bool {
+        if self.formed.load(Ordering::Relaxed) {
+            return true;
+        }
+        let formed = self
+            .status
+            .iter()
+            .any(|s| s.term.load(Ordering::Relaxed) > zeta_replica::log::INIT_TERM);
+        if formed {
+            self.formed.store(true, Ordering::Relaxed);
+        }
+        formed
+    }
+
+    /// A slot's address: from the configuration, or as it announced it.
+    pub(crate) fn peer_addr(&self, slot: u64) -> Option<String> {
+        match self.cfg.peers.get(&slot) {
+            Some(a) => Some(a.clone()),
+            None => self.book.addr(slot),
+        }
+    }
+
+    /// Answer a peer's probe, noting a joining replica's id, and its
+    /// address if this node did not start with it.
+    pub(crate) fn probe_reply(&self, p: &ipb::PeerProbe) -> ipb::PeerProbeReply {
+        // Only a replica that joined announces itself, never one of
+        // incarnation 0, which only founding creates.
+        if p.joining
+            && p.slot != 0
+            && p.slot == slot_of(p.slot)
+            && slot_of(p.id) == p.slot
+            && p.id != p.slot
+            && p.ranges == self.cfg.ranges
+        {
+            if p.slot != self.cfg.id && !p.addr.is_empty() && !self.cfg.peers.contains_key(&p.slot)
+            {
+                self.book.learn(p.slot, &p.addr, self.cfg.ranges, &self.hlc);
+            }
+            // Invariant: no code panics while holding this lock.
+            self.members
+                .lock()
+                .expect("members lock poisoned")
+                .insert(p.slot, (p.id, Instant::now()));
+        }
+        let state = if self.formed() {
+            ipb::peer_probe_reply::State::Formed
+        } else {
+            ipb::peer_probe_reply::State::Founding
+        };
+        let meta = layout::META_RANGE as usize;
+        let removed = self.leaders[meta].load(Ordering::Relaxed) == self.id
+            && self.dbs[meta]
+                .nodes()
+                .get(&p.slot)
+                .is_some_and(|n| n.removed);
+        ipb::PeerProbeReply {
+            state: state as i32,
+            id: self.id,
+            voters: self.founders.clone(),
+            removed,
+        }
+    }
+
+    /// Whether this node's replica is a voter in every range, and the only
+    /// member of its slot: it has replaced whatever replica it succeeds.
+    pub(crate) fn settled(&self) -> bool {
+        self.status
+            .iter()
+            .all(|s| s.member.load(Ordering::Relaxed) == 1)
+    }
+}
+
+/// At most this many peers learned after the start (E-0114).
+const MAX_LEARNED_PEERS: usize = 256;

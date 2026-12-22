@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-use crate::Ctx;
+use crate::ctx::Ctx;
 use zeta_core::layout;
 
 /// Connections served at once; more are closed at once.
@@ -280,7 +280,7 @@ fn metrics(ctx: &Ctx) -> String {
         g.paced.load(Ordering::Relaxed),
         crate::metrics::format_seconds(g.paced_ns.load(Ordering::Relaxed) / 1000),
         ctx.log.unsynced(),
-        workers = crate::STORAGE_WORKERS,
+        workers = crate::driver::STORAGE_WORKERS,
     );
     let wall_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -458,7 +458,7 @@ How to use it:
   their stored bytes.
 - T-079 · 2026-12-21 · Race, seen twice in the quick tier under load:
   `nodes_are_removed_evacuated_and_admitted` failed with "node 4 started
-  on data marked removed". The removal probe (`zeta-server` lib.rs,
+  on data marked removed". The removal probe (`zeta-server` tasks.rs,
   the loop that asks peers whether this node was removed) sets
   `ctx.removed`, which `/readyz` reports, before it writes the `REMOVED`
   file, so the test can kill the node between the two. Writing the file
@@ -693,10 +693,6 @@ How to use it:
      sim.rs), stale ones (zeta-replica's crate doc), and dead code
      (`Server::leader_id`, `log_op_to_pb`, `WriteView::discard`,
      `Lsm::merging`).
-  2. Split zeta-server's `lib.rs` (4,600 lines) into modules by moving
-     code only: config, admission, server, driver, membership, data
-     directory, joining, networking, reads, requests, cross-range
-     transactions, background tasks.
   3. Split its `run` (467 lines) into a function per kind of request, with
      one path that reserves, paces and submits a write; then `start`.
   4. zeta-core: split `db.rs` into snapshot, write, read and operation

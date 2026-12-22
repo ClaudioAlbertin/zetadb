@@ -1,0 +1,384 @@
+//! The replica threads' input queues, and what a request goes through to
+//! enter one: admission (R-LAT-2) and, for writes, pacing (R-LAT-4).
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc as smpsc};
+use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot;
+use zeta_core::{BatchOp, CrossOp, Error, IndexDef};
+use zeta_proto::{ipb, pb};
+use zeta_replica::raft::prelude::Message as RaftMessage;
+use zeta_replica::{Prepared, Reply};
+
+use crate::ctx::Ctx;
+
+/// Room in the input queue that only Raft messages can use.
+pub(crate) const RAFT_HEADROOM: usize = 4096;
+
+/// Most bytes of client requests waiting in the input queue.
+const MAX_QUEUED_BYTES: usize = 256 << 20;
+
+/// Charge for a request whose size is not tracked.
+const SMALL_REQUEST: usize = 64;
+
+/// A client request counted against the node's limit (`Ctx::requests`),
+/// released when the request ends, even by a panic.
+pub(crate) struct Working(Arc<Ctx>);
+
+impl Working {
+    pub(crate) fn take(ctx: &Arc<Ctx>) -> Option<Working> {
+        if ctx.requests.fetch_add(1, Ordering::AcqRel) >= ctx.cfg.input_queue {
+            ctx.requests.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Working(ctx.clone()))
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.0.requests.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Admission control for client requests into the input queue.
+#[derive(Default)]
+pub(crate) struct Admission {
+    pub(crate) count: std::sync::atomic::AtomicUsize,
+    pub(crate) bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl Admission {
+    fn admit(&self, max_count: usize, bytes: usize) -> bool {
+        let c = self.count.fetch_add(1, Ordering::AcqRel);
+        let b = self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        if c >= max_count || b + bytes > MAX_QUEUED_BYTES {
+            self.release(bytes);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn release(&self, bytes: usize) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+        self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    /// Hold `bytes` of the budget for a write still waiting in the pacer,
+    /// whose body counts against memory before it is queued (T-023).
+    fn reserve(&self, bytes: usize) -> bool {
+        let b = self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        if b + bytes > MAX_QUEUED_BYTES {
+            self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    /// Queue a write whose bytes are reserved: take a place in the queue.
+    fn admit_reserved(&self, max_count: usize) -> bool {
+        if self.count.fetch_add(1, Ordering::AcqRel) >= max_count {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+}
+
+/// Bytes a write holds of the admission budget while it waits in the
+/// pacer; given back on drop unless the write was queued.
+struct Reserved<'a> {
+    admission: &'a Admission,
+    bytes: usize,
+}
+
+impl<'a> Reserved<'a> {
+    fn new(admission: &'a Admission, bytes: usize) -> Result<Reserved<'a>, Error> {
+        if admission.reserve(bytes) {
+            Ok(Reserved { admission, bytes })
+        } else {
+            Err(Error::Overloaded {
+                retry_after_ms: None,
+            })
+        }
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.admission.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// Where a request's result goes.
+pub(crate) type ReplyTx = oneshot::Sender<Result<Reply, Error>>;
+
+/// Input for the replica thread. Everything but the node-wide ones names
+/// its range.
+pub(crate) enum Input {
+    Raft(u32, RaftMessage),
+    Peer(u32, ipb::PeerMessage),
+    /// A write or a transaction, encoded for the log already by the task
+    /// that received it.
+    Write {
+        range: u32,
+        op: Prepared,
+        bytes: usize,
+        deadline: Instant,
+        reply: ReplyTx,
+    },
+    CreateKeyspace(u32, String, Vec<IndexDef>, bool, ReplyTx),
+    CreateIndex(u32, String, IndexDef, ReplyTx),
+    /// Register a client session (R-API-6).
+    RegisterSession(u32, u128, ReplyTx),
+    /// Change the meta range's table of nodes (R-REPL-4b).
+    Nodes(u32, pb::NodesRequest, ReplyTx),
+    Read(u32, oneshot::Sender<Result<(), Error>>),
+    /// Hand off leadership (R-HA-4), then stop; acknowledged when done.
+    Shutdown(smpsc::Sender<()>),
+    /// Stop at once, as in a crash.
+    Kill,
+    /// Log writes became durable.
+    Persisted,
+}
+
+/// The replica threads' input queues; range `r` is driven by thread
+/// `r % len` (R-PERF-4).
+#[derive(Clone)]
+pub(crate) struct Router(pub(crate) Vec<smpsc::SyncSender<Input>>);
+
+impl Router {
+    // The channel's own error, which hands the input back; boxing it
+    // would allocate on every refused send.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn try_send(&self, i: Input) -> Result<(), smpsc::TrySendError<Input>> {
+        let n = self.0.len() as u32;
+        match i.range() {
+            Some(r) => self.0[(r % n) as usize].try_send(i),
+            None => {
+                // Node-wide inputs go to every thread.
+                for tx in &self.0[1..] {
+                    let copy = match &i {
+                        Input::Shutdown(ack) => Input::Shutdown(ack.clone()),
+                        Input::Kill => Input::Kill,
+                        _ => Input::Persisted,
+                    };
+                    let _ = tx.try_send(copy);
+                }
+                self.0[0].try_send(i)
+            }
+        }
+    }
+
+    // The channel's own error, which hands the input back; boxing it
+    // would allocate on every refused send.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn send(&self, i: Input) -> Result<(), smpsc::SendError<Input>> {
+        // Only node-wide inputs are sent blocking (stop and kill).
+        for tx in &self.0[1..] {
+            let copy = match &i {
+                Input::Shutdown(ack) => Input::Shutdown(ack.clone()),
+                _ => Input::Kill,
+            };
+            let _ = tx.send(copy);
+        }
+        self.0[0].send(i)
+    }
+}
+
+impl Input {
+    fn range(&self) -> Option<u32> {
+        match self {
+            Input::Raft(r, _) | Input::Peer(r, _) => Some(*r),
+            Input::Write { range, .. } => Some(*range),
+            Input::CreateKeyspace(r, ..)
+            | Input::CreateIndex(r, ..)
+            | Input::RegisterSession(r, ..)
+            | Input::Nodes(r, ..)
+            | Input::Read(r, _) => Some(*r),
+            Input::Shutdown(_) | Input::Kill | Input::Persisted => None,
+        }
+    }
+
+    /// What a client request was charged on admission; None for the rest.
+    pub(crate) fn admitted_bytes(&self) -> Option<usize> {
+        match self {
+            Input::Write { bytes, .. } => Some(*bytes),
+            Input::CreateKeyspace(..)
+            | Input::CreateIndex(..)
+            | Input::RegisterSession(..)
+            | Input::Nodes(..)
+            | Input::Read(..) => Some(SMALL_REQUEST),
+            Input::Raft(..)
+            | Input::Peer(..)
+            | Input::Shutdown(_)
+            | Input::Kill
+            | Input::Persisted => None,
+        }
+    }
+}
+
+/// Wait until storage can take a write of `bytes` (R-LAT-4). A write may
+/// wait at most half the time left before its deadline, leaving the other
+/// half for its commit; one that would have to wait longer is rejected at
+/// once with `Overloaded`, unexecuted, and takes no share of the rate.
+/// Only the leader paces: a follower forwards nothing and answers
+/// `NotLeader` without delay.
+async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<(), Error> {
+    if ctx.leaders[range as usize].load(Ordering::Relaxed) != ctx.id {
+        return Ok(());
+    }
+    // A commit waits for a quorum, so writes go no faster than the slower
+    // of this node's storage and the quorum's (T-022). The ranges share
+    // the node's engine, and so one pacer, fed one debt for the node.
+    let mut debt = ctx.dbs[range as usize].storage_debt();
+    let (lag, max) = zeta_replica::log::LogWriter::lag(&*ctx.log);
+    debt.log_unsynced = lag as usize;
+    debt.max_log_unsynced = max as usize;
+    // Invariant: no code panics while holding this lock.
+    for slot in ctx.quorum_debt.iter() {
+        if let Some(q) = *slot.lock().expect("debt lock poisoned")
+            && q.pressure() > debt.pressure()
+        {
+            debt = q;
+        }
+    }
+    let now = Instant::now();
+    let left = deadline.saturating_duration_since(now).as_nanos() as u64;
+    let (wait, backlog) = {
+        let since = now.duration_since(ctx.epoch).as_nanos() as u64;
+        // Invariant: no code panics while holding this lock.
+        let mut pacer = ctx.pacer.lock().expect("pacer lock poisoned");
+        let wait = pacer.admit(since, bytes as u64, debt, left / 2);
+        (wait, pacer.backlog(since))
+    };
+    match wait {
+        // The hint: when the writes admitted so far will have gone.
+        None => Err(Error::Overloaded {
+            retry_after_ms: Some(backlog.div_ceil(1_000_000).clamp(1, u32::MAX as u64) as u32),
+        }),
+        Some(0) => Ok(()),
+        Some(w) => {
+            ctx.gauges.paced.fetch_add(1, Ordering::Relaxed);
+            ctx.gauges.paced_ns.fetch_add(w, Ordering::Relaxed);
+            tokio::time::sleep_until((now + Duration::from_nanos(w)).into()).await;
+            Ok(())
+        }
+    }
+}
+
+/// Whether a write waits its turn in the pacer (R-LAT-4). Of a
+/// transaction across ranges only the prepare does, which carries its
+/// data and holds no lock in this range yet: the steps after it release
+/// locks, so holding them back would only make others wait longer.
+fn is_paced(op: &BatchOp) -> bool {
+    match op {
+        BatchOp::Write(_) | BatchOp::Txn(_) => true,
+        BatchOp::Cross(c) => matches!(c, CrossOp::Prepare { .. }),
+    }
+}
+
+/// Queue a write of `bytes` for the replica of `range`, once storage can
+/// take it. Its bytes count against the node's budget while it waits.
+pub(crate) async fn submit_write(
+    ctx: &Ctx,
+    range: u32,
+    op: BatchOp,
+    origin: Option<zeta_core::Origin>,
+    bytes: usize,
+    deadline: Instant,
+    reply: ReplyTx,
+) -> Result<(), Error> {
+    let held = Reserved::new(&ctx.admission, bytes)?;
+    if is_paced(&op) {
+        pace(ctx, range, bytes, deadline).await?;
+    }
+    // Encoded here, on this task, not on the replica thread.
+    let op = Prepared::new(op, origin);
+    let write = Input::Write {
+        range,
+        op,
+        bytes,
+        deadline,
+        reply,
+    };
+    submit_reserved(ctx, write, held)
+}
+
+/// Queue a client request for the replica thread, if admission allows.
+pub(crate) fn submit(ctx: &Ctx, i: Input) -> Result<(), Error> {
+    let bytes = i
+        .admitted_bytes()
+        .expect("only client requests are submitted");
+    if !ctx.admission.admit(ctx.cfg.input_queue, bytes) {
+        return Err(Error::Overloaded {
+            retry_after_ms: None,
+        });
+    }
+    send_admitted(ctx, i, bytes)
+}
+
+/// Queue a paced write whose bytes `r` holds already.
+fn submit_reserved(ctx: &Ctx, i: Input, r: Reserved<'_>) -> Result<(), Error> {
+    debug_assert_eq!(i.admitted_bytes(), Some(r.bytes));
+    if !ctx.admission.admit_reserved(ctx.cfg.input_queue) {
+        return Err(Error::Overloaded {
+            retry_after_ms: None,
+        });
+    }
+    // Queued or not, `send_admitted` owns the bytes now.
+    std::mem::forget(r);
+    let bytes = i
+        .admitted_bytes()
+        .expect("only client requests are submitted");
+    send_admitted(ctx, i, bytes)
+}
+
+/// Send an admitted request to the replica thread, which releases its
+/// admission once it takes it; released here if it cannot be sent.
+fn send_admitted(ctx: &Ctx, i: Input, bytes: usize) -> Result<(), Error> {
+    ctx.input.try_send(i).map_err(|e| {
+        ctx.admission.release(bytes);
+        match e {
+            // Cannot happen while admission holds (Raft has its own room),
+            // but overload is the honest answer if it does.
+            smpsc::TrySendError::Full(_) => Error::Overloaded {
+                retry_after_ms: None,
+            },
+            // The node is stopping: nothing was executed, so retrying
+            // elsewhere is safe.
+            smpsc::TrySendError::Disconnected(_) => Error::NotLeader { leader: None },
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes waiting in the pacer hold their bytes of the budget but no
+    /// place in the queue; the bytes come back whether the write is queued
+    /// and then taken, or given up.
+    // spec: R-LAT-2, R-LAT-4
+    #[test]
+    fn paced_writes_count_against_the_queued_bytes() {
+        let a = Admission {
+            count: Default::default(),
+            bytes: Default::default(),
+        };
+        let half = MAX_QUEUED_BYTES / 2;
+        let one = Reserved::new(&a, half).unwrap();
+        let two = Reserved::new(&a, half).unwrap();
+        assert!(Reserved::new(&a, 1).is_err(), "the budget is full");
+        assert!(!a.admit(10, 1), "nor can a read get in");
+        assert_eq!(a.count.load(Ordering::Relaxed), 0, "no queue places held");
+        drop(one);
+        // The other is queued, and the replica thread takes it.
+        assert!(a.admit_reserved(10));
+        std::mem::forget(two);
+        a.release(half);
+        assert_eq!(a.bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(a.count.load(Ordering::Relaxed), 0);
+    }
+}

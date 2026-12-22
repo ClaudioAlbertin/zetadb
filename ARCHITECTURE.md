@@ -218,7 +218,23 @@ Arrows point from a crate to what it depends on.
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone (R-REPL-4b, R-HA-5), through any node. Shipped in the server image. | zeta-client, tokio |
 | `zeta-bench` | Load generator for W1–W8 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, SQLite, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, at a fixed rate, or as a search for rated capacity within a p99 target (R-PERF-5, E-0160); `zeta-bench report` turns results into tables. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, rusqlite, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
 
-The rest of `zeta-server`:
+Inside `zeta-server`, a request passes through these files in order:
+
+| File | Holds |
+|---|---|
+| `net.rs` | frames, a connection's task, the links to the other nodes |
+| `request.rs` | a client request, from its frame to its response |
+| `forward.rs` | requests sent on to the range's leader |
+| `read.rs` | read modes, and the permission a strong read needs |
+| `cross.rs` | transactions across ranges: coordination, lock waits, recovery |
+| `queue.rs` | the replica threads' input queues, admission and write pacing |
+| `driver.rs` | a replica thread: proposing, ticking, routing results, members |
+| `logwriter.rs` | the log-writer thread |
+
+And around that path: `lib.rs` starts and stops a node, `config.rs` holds
+its settings, `ctx.rs` what its tasks share, `datadir.rs` the checks on its
+directories, `join.rs` how it founds or joins a cluster, and `tasks.rs`
+its periodic work. The rest:
 
 - **Admin endpoint** (`admin.rs`, R-WIRE-3): health, readiness, Prometheus
   metrics and a status page, on a port of its own.

@@ -1,0 +1,793 @@
+//! A replica thread: it owns the replicas of some of the node's ranges,
+//! takes inputs from its queue, and routes what the replicas put out.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc as smpsc};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{mpsc, oneshot};
+use zeta_core::lsm::Lsm;
+use zeta_core::lsm::pace::Debt;
+use zeta_core::{Db, Error, NodeChange};
+use zeta_proto::pb;
+use zeta_replica::membership::{must_hand_off, plan_member_change, slot_of};
+use zeta_replica::raft::prelude::Message as RaftMessage;
+use zeta_replica::store::Store;
+use zeta_replica::{Prepared, Proposal, Reply, Token};
+
+use crate::config::Config;
+use crate::cross::now_ms;
+use crate::ctx::{Members, PeerBook};
+use crate::datadir::{REMOVED_FILE, Recovery, write_file};
+use crate::join::ANNOUNCE_TTL;
+use crate::net::PeerMsg;
+use crate::queue::{Admission, Input, ReplyTx};
+use crate::read::FRESH_WANTED_FOR_MS;
+use crate::request::INSTALL_RETRY;
+use crate::{fatal, metrics, once_per_second};
+
+/// Owns the node's ranges; runs on its own thread.
+pub(crate) struct Driver {
+    /// With `Ack::Memory`: told as each replica recovers from a start that
+    /// did not follow a clean stop.
+    pub(crate) recovery: Option<Arc<Recovery>>,
+    pub(crate) leaders: Arc<Vec<AtomicU64>>,
+    /// Each range's replication state, published for the admin endpoint.
+    pub(crate) status: Arc<Vec<metrics::RangeStatus>>,
+    pub(crate) gauges: Arc<metrics::Gauges>,
+    pub(crate) quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
+    /// This thread's number, its slot in `quorum_debt`.
+    pub(crate) thread: usize,
+    /// A wake-up from the log writer is queued.
+    pub(crate) wake_queued: Arc<AtomicBool>,
+    pub(crate) admission: Arc<Admission>,
+    /// When the next tick period ends.
+    pub(crate) next_tick: Instant,
+    pub(crate) store: Store,
+    /// Connections and addresses by slot ([`slot_of`]): every replica of a
+    /// slot is reached at its address.
+    pub(crate) peers: BTreeMap<u64, mpsc::Sender<PeerMsg>>,
+    pub(crate) addrs: BTreeMap<u64, String>,
+    /// This node's replica id.
+    pub(crate) id: u64,
+    pub(crate) members: Members,
+    /// Peers learned after the start, and the book's generation last
+    /// copied into `peers` and `addrs`.
+    pub(crate) book: Arc<PeerBook>,
+    pub(crate) book_seen: u64,
+    pub(crate) next_reconcile: Instant,
+    /// When this node, leading a range, last heard from each member
+    /// (R-REPL-4b). Raft's own flag of it is cleared every election
+    /// timeout, so on its own it flickers.
+    pub(crate) heard: HashMap<u64, Instant>,
+    /// The change feed retention this node's leaders write into their
+    /// entries, in milliseconds; 0 for the default (R-CDC-5).
+    pub(crate) cdc_retention: Arc<AtomicU64>,
+    /// Whether this thread marked the data directory as removed.
+    pub(crate) marked_removed: bool,
+    /// This node's replica of the meta range, whose directory the ranges
+    /// this thread leads install from (R-PART-6).
+    pub(crate) meta: Arc<Db>,
+    /// Each range's last install proposed: after how many installs, and
+    /// when.
+    pub(crate) installs: HashMap<u32, (u64, Instant)>,
+    pub(crate) single: bool,
+    pub(crate) cfg: Config,
+    pub(crate) waiting: HashMap<Token, Waiter>,
+    pub(crate) next_token: Token,
+    /// Each range's writes waiting to be proposed together, and their
+    /// bytes.
+    pub(crate) batches: Vec<(Batch, usize)>,
+    /// Whether this thread maintains the store (freezes and checkpoints),
+    /// and when next: it locks every range, so not on every pass. One
+    /// thread does, thread 0.
+    pub(crate) maintains: bool,
+    pub(crate) maintain_every: Duration,
+    pub(crate) next_maintain: Instant,
+    /// The clock of the read gates.
+    pub(crate) epoch: Instant,
+}
+
+/// Writes proposed together in one log entry.
+pub(crate) type Batch = Vec<(Token, Prepared)>;
+
+pub(crate) enum Waiter {
+    Write(ReplyTx),
+    Read(oneshot::Sender<Result<(), Error>>),
+}
+
+/// Threads running the storage engine's background work: two can flush
+/// while the third compacts (E-0059).
+pub(crate) const STORAGE_WORKERS: usize = 3;
+
+/// Runs the storage engine's background work (flushes, merges) until
+/// `stop`, off the replica thread so it never delays apply (E-0042).
+fn storage_loop(engine: &Lsm, stop: &AtomicBool, gauges: &metrics::Gauges) {
+    while !stop.load(Ordering::Relaxed) {
+        let began = Instant::now();
+        match engine.background_work() {
+            Ok(true) => {
+                let ns = began.elapsed().as_nanos() as u64;
+                gauges.storage_busy_ns.fetch_add(ns, Ordering::Relaxed);
+            }
+            Ok(false) => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => {
+                tracing::error!(error = %e, "storage background work failed");
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+impl Driver {
+    pub(crate) fn run(self, rx: smpsc::Receiver<Input>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        // Several workers, so a flush never waits behind a long compaction
+        // (E-0054, E-0059).
+        let storage: Vec<_> = (0..STORAGE_WORKERS)
+            .map(|i| {
+                let engine = self.store.engine().clone();
+                let stop = stop.clone();
+                let gauges = self.gauges.clone();
+                std::thread::Builder::new()
+                    .name(format!("zeta-storage-{i}"))
+                    .spawn(move || {
+                        let run =
+                            std::panic::AssertUnwindSafe(|| storage_loop(&engine, &stop, &gauges));
+                        if std::panic::catch_unwind(run).is_err() {
+                            // A failed assertion in the storage engine is
+                            // fatal to the node (R-IMPL-3); the message is
+                            // printed.
+                            std::process::abort();
+                        }
+                    })
+            })
+            .collect();
+        self.run_loop(rx);
+        stop.store(true, Ordering::Relaxed);
+        for worker in storage {
+            match worker {
+                Ok(h) => {
+                    let _ = h.join();
+                }
+                Err(e) => tracing::error!(error = %e, "could not start a storage thread"),
+            }
+        }
+    }
+
+    pub(crate) fn run_loop(mut self, rx: smpsc::Receiver<Input>) {
+        if self.single {
+            for (_, mut x) in self.store.replicas_mut() {
+                x.campaign();
+            }
+            self.ready();
+        }
+        let mut shutdown: Option<(smpsc::Sender<()>, Instant)> = None;
+        loop {
+            let wait = self.next_tick.saturating_duration_since(Instant::now());
+            let got = rx.recv_timeout(wait);
+            // Account for all the time that passed (including any stall in
+            // the last round) before the replica sees any input: the lease
+            // depends on it (E-0036).
+            self.catch_up_clock();
+            match got {
+                Ok(Input::Kill) => return,
+                Ok(i) => {
+                    if let Some(ack) = self.input(i) {
+                        shutdown = Some((ack, Instant::now() + Duration::from_secs(3)));
+                    }
+                    // Drain whatever else is waiting, so it shares one
+                    // proposal and one fsync.
+                    let mut drained = 1;
+                    while let Ok(i) = rx.try_recv() {
+                        if matches!(i, Input::Kill) {
+                            return;
+                        }
+                        drained += 1;
+                        if let Some(ack) = self.input(i) {
+                            shutdown = Some((ack, Instant::now() + Duration::from_secs(3)));
+                        }
+                    }
+                    self.gauges.queue_depth[self.thread].store(drained, Ordering::Relaxed);
+                }
+                Err(smpsc::RecvTimeoutError::Timeout) => {
+                    self.gauges.queue_depth[self.thread].store(0, Ordering::Relaxed);
+                }
+                Err(smpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            self.flush_batches();
+            self.catch_up_clock();
+            if shutdown.is_some() {
+                self.hand_off();
+            } else {
+                // Spread range leaders over the nodes (R-PART-3).
+                self.store.balance();
+                self.reconcile();
+                self.install_catalogs();
+            }
+            self.ready();
+            if let Some((ack, until)) = &shutdown
+                && (self.single || !self.leads_any() || Instant::now() >= *until)
+            {
+                let _ = ack.send(());
+                return;
+            }
+        }
+    }
+
+    /// Once a tick: publish whether this node's replica of each range has
+    /// settled, and in each range this node leads, move the members one
+    /// change towards the replicas the slots announced (R-REPL-4).
+    fn reconcile(&mut self) {
+        let now = Instant::now();
+        if now < self.next_reconcile {
+            return;
+        }
+        self.next_reconcile = now + self.cfg.tick;
+        let generation = self.book.generation.load(Ordering::Acquire);
+        if generation != self.book_seen {
+            self.book_seen = generation;
+            for (slot, (addr, tx)) in self.book.snapshot() {
+                self.addrs.entry(slot).or_insert(addr);
+                self.peers.entry(slot).or_insert(tx);
+            }
+        }
+        // Invariant: no code panics while holding this lock.
+        let announced: BTreeMap<u64, u64> = self
+            .members
+            .lock()
+            .expect("members lock poisoned")
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) < ANNOUNCE_TTL)
+            .map(|(slot, (id, _))| (*slot, *id))
+            .collect();
+        let me = self.id;
+        let removed = self.meta.removed_nodes();
+        let retention = self.cdc_retention.load(Ordering::Relaxed);
+        if !self.marked_removed && removed.contains(&self.cfg.id) {
+            match write_file(&self.cfg.data, REMOVED_FILE, "removed from the cluster\n") {
+                Ok(()) => {
+                    self.marked_removed = true;
+                    tracing::warn!("this node was removed from the cluster");
+                }
+                Err(e) => {
+                    static MARK_FAILED: AtomicU64 = AtomicU64::new(0);
+                    if once_per_second(&MARK_FAILED) {
+                        tracing::error!(error = %e, "cannot mark the data as removed");
+                    }
+                }
+            }
+        }
+        let window = self.live_window();
+        // Older entries count for nothing: dropping them keeps the map to
+        // the members heard from lately.
+        self.heard.retain(|_, t| now.duration_since(*t) < window);
+        for (range, mut x) in self.store.replicas_mut() {
+            x.set_cdc_retention(retention);
+            let (voters, learners) = x.conf();
+            let settled = voters.contains(&me)
+                && !voters
+                    .iter()
+                    .chain(&learners)
+                    .any(|&v| v != me && slot_of(v) == slot_of(me));
+            let s = &self.status[range as usize];
+            {
+                // Invariant: no code panics while holding this lock.
+                let mut m = s.members.lock().expect("members lock poisoned");
+                if m.0 != voters || m.1 != learners {
+                    *m = (voters.clone(), learners.clone());
+                }
+            }
+            s.member.store(u64::from(settled), Ordering::Relaxed);
+            if !x.is_leader() || self.single {
+                // Only a leader knows whom it hears from.
+                // Invariant: no code panics while holding this lock.
+                let mut live = s.live.lock().expect("live lock poisoned");
+                if !live.is_empty() {
+                    live.clear();
+                }
+                continue;
+            }
+            {
+                for &v in voters.iter().chain(&learners) {
+                    if v == me || x.matched(v).is_some() {
+                        self.heard.insert(v, now);
+                    }
+                }
+                let heard = &self.heard;
+                let live: Vec<u64> = voters
+                    .iter()
+                    .chain(&learners)
+                    .copied()
+                    .filter(|v| {
+                        heard
+                            .get(v)
+                            .is_some_and(|t| now.duration_since(*t) < window)
+                    })
+                    .collect();
+                // Invariant: no code panics while holding this lock.
+                *s.live.lock().expect("live lock poisoned") = live;
+            }
+            // How much of the log a member holds, if it is live: heard from
+            // within the window, not only since raft-rs last cleared its
+            // flag (R-REPL-4b).
+            let heard = &self.heard;
+            let matched = |id: u64| {
+                heard
+                    .get(&id)
+                    .filter(|t| now.duration_since(**t) < window)
+                    .and_then(|_| x.progress(id))
+            };
+            // A leader on a removed node hands its leadership on first: it
+            // never removes itself.
+            if must_hand_off(me, &removed) {
+                if !x.transferring()
+                    && let Some(to) = voters
+                        .iter()
+                        .copied()
+                        .filter(|&v| {
+                            v != me && !removed.contains(&slot_of(v)) && matched(v).is_some()
+                        })
+                        .max_by_key(|&v| matched(v))
+                {
+                    x.transfer_leader(to);
+                    tracing::info!(range, to, "handing leadership away from a removed node");
+                }
+                continue;
+            }
+            let last = x.last_index();
+            let addrs = &self.addrs;
+            if let Some(c) = plan_member_change(
+                &voters,
+                &learners,
+                &announced,
+                &removed,
+                me,
+                |slot| addrs.contains_key(&slot),
+                matched,
+                last,
+            ) && x.propose_conf_change(c)
+            {
+                tracing::info!(range, change = ?c, "proposed a membership change");
+            }
+        }
+    }
+
+    /// In each range this node leads, install what the meta range's
+    /// directory holds for it and its catalog lacks (R-PART-6). One
+    /// install in flight per range: another follows once it applied, or
+    /// after [`INSTALL_RETRY`] if it was lost.
+    fn install_catalogs(&mut self) {
+        let dir = self.meta.directory();
+        let now = Instant::now();
+        for (range, mut x) in self.store.replicas_mut() {
+            if !x.is_leader() || dir.version <= x.db().catalog_version() {
+                continue;
+            }
+            let after = x.db().catalog_installs();
+            if self
+                .installs
+                .get(&range)
+                .is_some_and(|(a, at)| *a == after && now.duration_since(*at) < INSTALL_RETRY)
+            {
+                continue;
+            }
+            match x.db().catalog_behind(&dir) {
+                Ok(Some(i)) => {
+                    if x.propose_install(&i) {
+                        self.installs.insert(range, (after, now));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(range, error = %e, "cannot compare a range's catalog"),
+            }
+        }
+    }
+
+    /// Tell the replica about every tick period that has ended.
+    fn catch_up_clock(&mut self) {
+        let now = Instant::now();
+        if now < self.next_tick {
+            return;
+        }
+        let tick = self.cfg.tick;
+        let periods = 1 + ((now - self.next_tick).as_nanos() / tick.as_nanos()) as u64;
+        for (_, mut x) in self.store.replicas_mut() {
+            x.tick_elapsed(periods);
+            if x.take_recovered()
+                && let Some(b) = &self.recovery
+            {
+                b.recovered();
+            }
+        }
+        self.next_tick += tick * periods as u32;
+    }
+
+    /// Handle one input. Returns the acknowledgement channel on shutdown.
+    fn input(&mut self, i: Input) -> Option<smpsc::Sender<()>> {
+        if let Some(bytes) = i.admitted_bytes() {
+            self.admission.release(bytes);
+        }
+        match i {
+            // For a replica of this slot that no longer exists: its data
+            // was lost, and this node replaced it (E-0114).
+            Input::Raft(_, m) if m.to != self.id => {}
+            Input::Raft(range, m) => {
+                use zeta_replica::raft::prelude::MessageType;
+                // Appends carry the leader's commit index (heartbeats the
+                // part of it this node holds): readiness waits until this
+                // node has applied it (R-K8S-5).
+                // A snapshot's index is committed too.
+                let t = m.get_msg_type();
+                let commit = match t {
+                    MessageType::MsgAppend | MessageType::MsgHeartbeat => Some(m.commit),
+                    MessageType::MsgSnapshot => Some(m.get_snapshot().get_metadata().index),
+                    _ => None,
+                };
+                if let Some(commit) = commit {
+                    let s = &self.status[range as usize];
+                    s.leader_commit.fetch_max(commit, Ordering::Relaxed);
+                    if s.contact_since.load(Ordering::Relaxed) == 0 {
+                        let now = Instant::now().duration_since(self.epoch).as_nanos() as u64;
+                        s.contact_since.store(now.max(1), Ordering::Relaxed);
+                    }
+                }
+                if let Some(mut x) = self.store.replica_mut(range) {
+                    x.step(m);
+                }
+            }
+            Input::Peer(range, m) => {
+                if let Some(mut x) = self.store.replica_mut(range) {
+                    x.step_peer(m);
+                }
+            }
+            Input::Write {
+                range,
+                op,
+                bytes,
+                deadline,
+                reply,
+            } => {
+                if deadline <= Instant::now() {
+                    let _ = reply.send(Err(Error::DeadlineExceeded));
+                    return None;
+                }
+                self.batch(range, op, bytes, reply);
+            }
+            Input::CreateKeyspace(range, name, idx, changes, reply) => {
+                let t = self.token(Waiter::Write(reply));
+                let ranges = self.cfg.ranges;
+                self.propose(
+                    range,
+                    Proposal::CreateKeyspace(t, name, idx, changes, ranges),
+                );
+            }
+            Input::CreateIndex(range, ks, idx, reply) => {
+                let t = self.token(Waiter::Write(reply));
+                self.propose(range, Proposal::CreateIndex(t, ks, idx));
+            }
+            Input::RegisterSession(range, id, reply) => {
+                let t = self.token(Waiter::Write(reply));
+                self.propose(range, Proposal::RegisterSession(t, id));
+            }
+            Input::Nodes(range, req, reply) => match self.node_change(range, req) {
+                Ok(c) => {
+                    let t = self.token(Waiter::Write(reply));
+                    self.propose(range, Proposal::Nodes(t, c));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
+            Input::Read(range, reply) => {
+                // Draining a long queue takes time: the lease check must see
+                // the current time.
+                self.catch_up_clock();
+                let t = self.token(Waiter::Read(reply));
+                self.replica(range).read(t);
+            }
+            Input::Kill => unreachable!("handled by the loop"),
+            // Handled by the ready that follows every input.
+            Input::Persisted => self.wake_queued.store(false, Ordering::Release),
+            Input::Shutdown(ack) => {
+                self.hand_off();
+                return Some(ack);
+            }
+        }
+        None
+    }
+
+    /// Hand each range this node leads to its most caught-up live
+    /// follower; Raft completes a transfer once the follower has
+    /// everything. Called on every pass while stopping, so a transfer Raft
+    /// dropped (it gives up after an election timeout) is tried again.
+    fn hand_off(&mut self) {
+        if self.single {
+            return;
+        }
+        for (_, mut x) in self.store.replicas_mut() {
+            if x.is_leader()
+                && !x.transferring()
+                && let Some(to) = x.transfer_target()
+            {
+                x.transfer_leader(to);
+            }
+        }
+    }
+
+    /// The change a node request asks of the table of nodes, checked
+    /// against it and, for a removal, against the meta range's voters as
+    /// this leader sees them (R-REPL-4b): the nodes left must hold a live
+    /// majority. A follower checks nothing: its proposal fails anyway.
+    fn node_change(&mut self, range: u32, req: pb::NodesRequest) -> Result<NodeChange, Error> {
+        use pb::nodes_request::Action;
+        if req.slots.len() > zeta_core::db::MAX_NODE_CHANGE {
+            return Err(Error::LimitExceeded("nodes in a request"));
+        }
+        let me = self.id;
+        let table = self.meta.nodes();
+        let now = Instant::now();
+        let window = self.live_window();
+        let heard = self.heard.clone();
+        let x = self.replica(range);
+        let action = req.action();
+        let remove = match action {
+            Action::List => {
+                return Err(Error::InvalidArgument("listing changes nothing".into()));
+            }
+            Action::Zone => {
+                return match req.slots.as_slice() {
+                    [slot] if !req.zone.is_empty() => Ok(NodeChange::Zone(*slot, req.zone)),
+                    _ => Err(Error::InvalidArgument(
+                        "a zone report names one node and its zone".into(),
+                    )),
+                };
+            }
+            Action::Admit => {
+                if req.slots.is_empty() {
+                    return Err(Error::InvalidArgument("name the nodes to admit".into()));
+                }
+                if let Some(s) = req
+                    .slots
+                    .iter()
+                    .find(|s| !table.get(s).is_some_and(|n| n.removed))
+                {
+                    return Err(Error::InvalidArgument(format!("node {s} is not removed")));
+                }
+                return Ok(NodeChange::Admit(req.slots));
+            }
+            Action::Remove => req.slots,
+            Action::Evacuate => {
+                let slots: Vec<u64> = table
+                    .iter()
+                    .filter(|(_, n)| n.zone == req.zone && !n.removed)
+                    .map(|(&s, _)| s)
+                    .collect();
+                if req.zone.is_empty() || slots.is_empty() {
+                    return Err(Error::InvalidArgument(format!(
+                        "no node that is not removed reported zone {:?}",
+                        req.zone
+                    )));
+                }
+                slots
+            }
+        };
+        if remove.is_empty() {
+            return Err(Error::InvalidArgument("name the nodes to remove".into()));
+        }
+        if !x.is_leader() {
+            return Ok(NodeChange::Remove(remove));
+        }
+        let (voters, learners) = x.conf();
+        if let Some(s) = remove.iter().find(|&&s| {
+            !voters.iter().chain(&learners).any(|&v| slot_of(v) == s) && !table.contains_key(&s)
+        }) {
+            return Err(Error::InvalidArgument(format!("there is no node {s}")));
+        }
+        let gone = |v: u64| {
+            let s = slot_of(v);
+            remove.contains(&s) || table.get(&s).is_some_and(|n| n.removed)
+        };
+        let left = voters.iter().filter(|&&v| !gone(v)).count();
+        let live = voters
+            .iter()
+            .filter(|&&v| {
+                !gone(v)
+                    && (v == me
+                        || heard
+                            .get(&v)
+                            .is_some_and(|t| now.duration_since(*t) < window))
+            })
+            .count();
+        if left == 0 {
+            return Err(Error::InvalidArgument(
+                "that would remove every node of the cluster".into(),
+            ));
+        }
+        if live * 2 <= left {
+            return Err(Error::InvalidArgument(format!(
+                "that would leave {live} live of {left} nodes, not a majority"
+            )));
+        }
+        Ok(NodeChange::Remove(remove))
+    }
+
+    /// How recently a member must have been heard from to count as live:
+    /// two election timeouts.
+    fn live_window(&self) -> Duration {
+        self.cfg.tick * 2 * self.cfg.tuning.election_ticks as u32
+    }
+
+    fn token(&mut self, w: Waiter) -> Token {
+        let t = self.next_token;
+        self.next_token += 1;
+        self.waiting.insert(t, w);
+        t
+    }
+
+    /// Propose something that is not a batched write in `range`, after
+    /// the range's writes queued before it.
+    fn propose(&mut self, range: u32, p: Proposal) {
+        self.flush_batch(range);
+        self.replica(range).propose(p);
+    }
+
+    /// A range of a client request: `request_range` bounds it by the
+    /// node's range count.
+    fn replica(&mut self, range: u32) -> zeta_replica::store::Guard<'_> {
+        // Invariant: every request's range is below the count, and the
+        // store opened them all.
+        self.store
+            .replica_mut(range)
+            .expect("requests name ranges the store holds")
+    }
+
+    /// Queue a write or a transaction for the range's next entry, which
+    /// the pass proposes once it has drained its inputs (group commit).
+    fn batch(&mut self, range: u32, op: Prepared, bytes: usize, reply: ReplyTx) {
+        let (batch, batch_bytes) = &self.batches[range as usize];
+        if batch.len() >= self.cfg.max_batch || batch_bytes + bytes > self.cfg.max_batch_bytes {
+            self.flush_batch(range);
+        }
+        let t = self.token(Waiter::Write(reply));
+        let (batch, batch_bytes) = &mut self.batches[range as usize];
+        batch.push((t, op));
+        *batch_bytes += bytes;
+    }
+
+    fn flush_batch(&mut self, range: u32) {
+        let (batch, bytes) = &mut self.batches[range as usize];
+        if !batch.is_empty() {
+            *bytes = 0;
+            let p = Proposal::Write(std::mem::take(batch));
+            self.replica(range).propose(p);
+        }
+    }
+
+    fn flush_batches(&mut self) {
+        for r in 0..self.batches.len() as u32 {
+            self.flush_batch(r);
+        }
+    }
+
+    fn leads_any(&self) -> bool {
+        self.store
+            .ranges()
+            .any(|r| self.store.replica(r).is_some_and(|x| x.is_leader()))
+    }
+
+    fn ready(&mut self) {
+        let Driver {
+            store,
+            peers,
+            addrs,
+            waiting,
+            leaders,
+            status,
+            quorum_debt,
+            thread,
+            maintains,
+            maintain_every,
+            next_maintain,
+            next_tick,
+            epoch,
+            cfg,
+            ..
+        } = self;
+        let mut debt: Option<Debt> = None;
+        for (range, mut x) in store.replicas_mut() {
+            let mut send = |msgs: Vec<RaftMessage>| {
+                for m in msgs {
+                    if let Some(tx) = peers.get(&slot_of(m.to)) {
+                        let _ = tx.try_send(PeerMsg::Raft(range, m));
+                    }
+                }
+            };
+            // Each entry's replies leave as soon as it is applied. A
+            // `NotLeader` among them gets the leader known before this
+            // call; the ones after it, below, the leader known after.
+            let hint = addrs.get(&slot_of(x.leader_id())).cloned();
+            let mut reply = |t: Token, _: u64, r: Result<Reply, Error>| {
+                if let Some(Waiter::Write(tx)) = waiting.remove(&t) {
+                    let _ = tx.send(r.map_err(|e| with_hint(e, &hint)));
+                }
+            };
+            if let Err(e) = x.handle_ready_with(Some(&mut send), Some(&mut reply)) {
+                // Invariant: a replica whose storage failed must not continue
+                // (it may have lost data it acknowledged to its peers).
+                fatal(&e);
+                std::process::abort();
+            }
+            // The status first, then the leader with Release: a reader
+            // that sees the leader sees a status at least this new.
+            let s = &status[range as usize];
+            s.term.store(x.term(), Ordering::Relaxed);
+            s.commit.store(x.committed(), Ordering::Relaxed);
+            s.applied.store(x.applied(), Ordering::Relaxed);
+            s.last_index.store(x.last_index(), Ordering::Relaxed);
+            s.lease.store(x.lease_ticks_left(), Ordering::Relaxed);
+            leaders[range as usize].store(x.leader_id(), Ordering::Release);
+            let stale = s.stale_reads_at.load(Ordering::Relaxed);
+            x.want_fresh(stale != 0 && now_ms().saturating_sub(stale) < FRESH_WANTED_FOR_MS);
+            x.publish_read_gate(zeta_replica::lease_until(
+                x.lease_ticks_left(),
+                next_tick.saturating_duration_since(*epoch).as_nanos() as u64,
+                cfg.tick.as_nanos() as u64,
+            ));
+            if let Some(q) = x.quorum_debt()
+                && debt.is_none_or(|d| q.pressure() > d.pressure())
+            {
+                debt = Some(q);
+            }
+            let hint = addrs.get(&slot_of(x.leader_id())).cloned();
+            let fix = |e: Error| with_hint(e, &hint);
+            let out = x.take_output();
+            for m in out.messages {
+                if let Some(tx) = peers.get(&slot_of(m.to)) {
+                    let _ = tx.try_send(PeerMsg::Raft(range, m));
+                }
+            }
+            for m in out.peer_messages {
+                if let Some(tx) = peers.get(&slot_of(m.to)) {
+                    let _ = tx.try_send(PeerMsg::Peer(range, m));
+                }
+            }
+            for (t, _, r) in out.replies {
+                if let Some(Waiter::Write(tx)) = waiting.remove(&t) {
+                    let _ = tx.send(r.map_err(fix));
+                }
+            }
+            for (t, r) in out.reads {
+                if let Some(Waiter::Read(tx)) = waiting.remove(&t) {
+                    let _ = tx.send(r.map_err(fix));
+                }
+            }
+        }
+        // Invariant: no code panics while holding this lock.
+        *quorum_debt[*thread].lock().expect("debt lock poisoned") = debt;
+        let now = Instant::now();
+        let due = *maintains
+            && (now >= *next_maintain
+                || store.engine().active_bytes() >= store.engine().memtable_bytes());
+        if !due {
+            return;
+        }
+        *next_maintain = now + *maintain_every;
+        if let Err(e) = store.maintain() {
+            // Invariant: as above, a failed log or engine is fatal.
+            fatal(&e);
+            std::process::abort();
+        }
+    }
+}
+
+/// Name the leader in a `NotLeader` error that names none, if it is known.
+fn with_hint(e: Error, hint: &Option<String>) -> Error {
+    match e {
+        Error::NotLeader { leader: None } => Error::NotLeader {
+            leader: hint.clone(),
+        },
+        e => e,
+    }
+}
