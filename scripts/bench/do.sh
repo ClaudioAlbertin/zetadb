@@ -19,6 +19,9 @@
 #                                             scripts/bench/run.sh there,
 #                                             copy the results back
 #                                             (default: zeta3 pgsync)
+#   scripts/bench/do.sh shrink                delete database servers 2 and
+#                                             3, keeping 1 and the load
+#                                             generator
 #   scripts/bench/do.sh down                  delete every droplet tagged
 #                                             zeta-bench
 #   scripts/bench/do.sh status                list them, with what they cost
@@ -252,6 +255,9 @@ session() {
   need_doctl
   # Never delete droplets this session did not create.
   [ -z "$(droplets)" ] || die "droplets tagged $TAG exist already; delete them with: $0 down"
+  # Build before any droplet exists: an emulated x86 build takes a while.
+  [ "${BUILD:-1}" = 0 ] || PLATFORM=linux/amd64 scripts/build-linux.sh
+  export BUILD=0
   local t multi=() single=()
   for t in "$@"; do
     if [[ " $SINGLE_TARGETS " == *" $t "* ]]; then single+=("$t"); else multi+=("$t"); fi
@@ -266,13 +272,13 @@ session() {
   run "${multi[@]}"
   if [ ${#single[@]} -gt 0 ]; then
     shrink
-    BUILD=0 run "${single[@]}"
+    run "${single[@]}"
   fi
 }
 
 cmd=${1:-}
 shift || true
 case $cmd in
-  up | run | down | status | session) "$cmd" "$@" ;;
+  up | run | shrink | down | status | session) "$cmd" "$@" ;;
   *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2 ;;
 esac
