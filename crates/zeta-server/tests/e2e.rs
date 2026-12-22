@@ -754,15 +754,18 @@ async fn more_writes_in_flight_than_the_window() {
 }
 
 /// A client whose session was evicted registers a new one by itself and
-/// its write goes through, since the refused attempt never ran.
-// spec: R-API-6
+/// its write goes through, since the refused attempt never ran; a batch of
+/// writes too.
+// spec: R-API-6, R-API-8
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_recovers_from_an_evicted_session() {
     use zeta_proto::{self as wire, pb};
     let (server, c) = start().await;
     c.create_keyspace("k", &[]).await.unwrap();
     c.put("k", tuple![0u64], [0]).await.unwrap();
-    // Register enough other sessions to evict the client's.
+    let batches = Client::connect(server.addr).await.unwrap();
+    batches.put("k", tuple![0u64], [0]).await.unwrap();
+    // Register enough other sessions to evict both clients'.
     let mut tasks = Vec::new();
     let per = zeta_core::limits::MAX_SESSIONS as u128 / 64;
     for t in 0..64u128 {
@@ -787,6 +790,19 @@ async fn a_client_recovers_from_an_evicted_session() {
     }
     c.put("k", tuple![1u64], [1]).await.unwrap();
     assert_eq!(c.get("k", &tuple![1u64]).await.unwrap().unwrap().value, [1]);
+    let ops: Vec<WriteOp> = (2..5u64)
+        .map(|i| WriteOp::Put {
+            keyspace: "k".into(),
+            pk: tuple![i],
+            value: vec![i as u8],
+            keys: None,
+            cond: None,
+        })
+        .collect();
+    for r in batches.write_many(&ops).await.unwrap() {
+        assert!(r.is_ok(), "{r:?}");
+    }
+    assert!(c.get("k", &tuple![4u64]).await.unwrap().is_some());
 }
 
 /// Balances as numbers: a deposit creates the account, then transfers are

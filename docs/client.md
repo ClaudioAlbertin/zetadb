@@ -836,9 +836,9 @@ this state", which is why events carry state and not diffs.
 
 ### Errors and expiry
 
-- `next()` waits out overload by itself. After `Unavailable` or
-  `DeadlineExceeded`, call it again: the subscription is still where it
-  was.
+- `next()` waits out overload by itself, for up to the client's timeout.
+  After `Overloaded`, `Unavailable` or `DeadlineExceeded`, call it again:
+  the subscription is still where it was.
 - Other errors are permanent: a keyspace that does not exist or keeps
   no change feed (`InvalidArgument`), or a cursor taken for other
   keyspaces.
@@ -949,3 +949,4 @@ nothing is ever truncated.
 | Conditions plus operations in one transaction | 256 |
 | Records per scan page | 1000, and at most 4 MiB |
 | Records per `get_many`, writes per `write_many` | 1000 |
+| Client connections per node (a client keeps one to each) | 4096 |

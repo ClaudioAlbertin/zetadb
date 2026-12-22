@@ -168,6 +168,16 @@ impl Session {
     }
 }
 
+/// A write of a [`Client::write_many`] that has no answer yet.
+struct BatchedWrite<'a> {
+    /// The write, and its place in the caller's list.
+    op: &'a (usize, pb::request::Op),
+    session: u128,
+    request: pb::Request,
+    /// Whether an earlier send may have applied it.
+    maybe_executed: bool,
+}
+
 /// Batches of a [`Client::load`] in flight at once.
 const LOAD_IN_FLIGHT: usize = 4;
 
@@ -229,6 +239,20 @@ struct CallError {
     /// connection is healthy.
     answered: bool,
     err: Error,
+}
+
+/// The error of a write that may have been applied, once its deadline is
+/// past.
+fn unanswered() -> Error {
+    unavailable("no answer within the deadline; the write may or may not have been applied")
+}
+
+/// The error of a write that may have been applied, and can no longer be
+/// asked about.
+fn expired_unanswered() -> Error {
+    unavailable(
+        "the session expired before an answer came; the write may or may not have been applied",
+    )
 }
 
 fn unavailable(e: impl std::fmt::Display) -> Error {
@@ -677,11 +701,7 @@ impl Client {
                 Err(Error::SessionExpired) => {
                     self.expire(range, session);
                     if maybe_executed {
-                        return Err(Error::Unavailable(
-                            "the session expired before an answer came; the write may or \
-                             may not have been applied"
-                                .into(),
-                        ));
+                        return Err(expired_unanswered());
                     }
                     // Never executed: send it again in a new session.
                 }
@@ -701,6 +721,8 @@ impl Client {
     /// Send `ops`, all of range `range`, as batches in its session: each
     /// batch takes as many sequence numbers as are free, at least one, so
     /// concurrent batches never wait on each other's (R-API-6, R-API-8).
+    /// Each write is retried, and fails, as one sent alone would be
+    /// ([`Client::call_in_session`]).
     async fn write_many_in(
         &self,
         range: u32,
@@ -708,11 +730,9 @@ impl Client {
         out: &mut [Option<Result<WriteOutcome, Error>>],
         deadline: Instant,
     ) -> Result<(), Error> {
-        let mut rest = ops;
+        let mut rest: Vec<&(usize, pb::request::Op)> = ops.iter().collect();
         while !rest.is_empty() {
-            let mut held = Vec::with_capacity(rest.len());
-            let first = self.take_seq(range, deadline).await?;
-            held.push(first);
+            let mut held = vec![self.take_seq(range, deadline).await?];
             while held.len() < rest.len()
                 && let Some(s) = self.try_take_seq(range)
             {
@@ -727,59 +747,90 @@ impl Client {
                     seq,
                 })
                 .collect();
-            let (now, later) = rest.split_at(held.len());
-            let items: Vec<pb::Request> = now
-                .iter()
-                .zip(&held)
-                .map(|((_, op), &(session, seq))| pb::Request {
-                    origin: Some(wire::origin_to_pb(Origin { session, seq })),
-                    op: Some(op.clone()),
-                    ..Default::default()
+            let later = rest.split_off(held.len());
+            let mut batch: Vec<BatchedWrite> = rest
+                .into_iter()
+                .zip(held)
+                .map(|(op, (session, seq))| BatchedWrite {
+                    op,
+                    session,
+                    request: pb::Request {
+                        origin: Some(wire::origin_to_pb(Origin { session, seq })),
+                        op: Some(op.1.clone()),
+                        ..Default::default()
+                    },
+                    maybe_executed: false,
                 })
                 .collect();
-            // Items the server was too busy for go again, with the same
+            rest = later;
+            // Writes without an answer yet go again, with the same
             // origins, after a growing pause (R-LAT-4).
-            let mut todo: Vec<usize> = (0..now.len()).collect();
             let mut pause = Duration::from_millis(5);
-            while !todo.is_empty() {
+            while !batch.is_empty() {
                 let op = pb::request::Op::WriteMany(pb::WriteManyRequest {
-                    ops: todo.iter().map(|&j| items[j].clone()).collect(),
+                    ops: batch.iter().map(|w| w.request.clone()).collect(),
                 });
-                let (r, _) = self.send(op, range, None, deadline, &mut false).await?;
-                let pb::response::Result::WriteMany(w) = r else {
+                let mut maybe_executed = false;
+                let (r, _) = self
+                    .send(op, range, None, deadline, &mut maybe_executed)
+                    .await?;
+                let pb::response::Result::WriteMany(answer) = r else {
                     return Err(unavailable("unexpected response type"));
                 };
-                if w.results.len() != todo.len() {
+                if answer.results.len() != batch.len() {
                     return Err(unavailable("a batch answered with the wrong count"));
                 }
                 let late = Instant::now() + pause >= deadline;
-                let mut busy = Vec::new();
-                for (&j, r) in todo.iter().zip(w.results) {
-                    let i = now[j].0;
-                    out[i] = Some(match r.result {
-                        Some(pb::response::Result::Write(w)) => wire::write_outcome_from_pb(w),
-                        Some(pb::response::Result::Error(e)) => {
-                            let e = wire::error_from_pb(e);
-                            match e {
-                                Error::Overloaded { .. } if !late => {
-                                    busy.push(j);
-                                    continue;
-                                }
-                                Error::SessionExpired => self.expire(range, first.0),
-                                _ => {}
-                            }
-                            Err(e)
+                let mut again = Vec::new();
+                for (mut w, r) in batch.into_iter().zip(answer.results) {
+                    w.maybe_executed |= maybe_executed;
+                    let e = match r.result {
+                        Some(pb::response::Result::Write(o)) => {
+                            out[w.op.0] = Some(wire::write_outcome_from_pb(o));
+                            continue;
                         }
-                        _ => Err(unavailable("unexpected response type")),
-                    });
+                        Some(pb::response::Result::Error(e)) => wire::error_from_pb(e),
+                        _ => return Err(unavailable("unexpected response type")),
+                    };
+                    out[w.op.0] = Some(Err(match e {
+                        Error::SessionExpired => {
+                            self.expire(range, w.session);
+                            if !w.maybe_executed {
+                                rest.push(w.op);
+                                continue;
+                            }
+                            expired_unanswered()
+                        }
+                        Error::Overloaded { .. }
+                        | Error::NotLeader { .. }
+                        | Error::Unavailable(_)
+                            if !late =>
+                        {
+                            w.maybe_executed |= matches!(e, Error::Unavailable(_));
+                            if let Error::NotLeader { leader } = e {
+                                self.set_leader(range, leader);
+                            }
+                            again.push(w);
+                            continue;
+                        }
+                        // This attempt never ran, but an earlier one may have.
+                        Error::Overloaded { .. }
+                        | Error::NotLeader { .. }
+                        | Error::DeadlineExceeded
+                            if w.maybe_executed =>
+                        {
+                            unanswered()
+                        }
+                        Error::NotLeader { .. } => Error::DeadlineExceeded,
+                        e => e,
+                    }));
                 }
-                todo = busy;
-                if !todo.is_empty() {
+                batch = again;
+                if !batch.is_empty() {
                     tokio::time::sleep(pause).await;
                     pause = (pause * 2).min(Duration::from_millis(200));
                 }
             }
-            rest = later;
         }
         Ok(())
     }
@@ -957,10 +1008,7 @@ impl Client {
         let mut hint: Option<String> = to;
         let gave_up = |maybe_executed: bool| {
             if maybe_executed && !read {
-                Error::Unavailable(
-                    "no answer within the deadline; the write may or may not have been applied"
-                        .into(),
-                )
+                unanswered()
             } else {
                 Error::DeadlineExceeded
             }
@@ -1211,6 +1259,9 @@ impl Client {
     /// [`Client::txn`] for that. Each is executed at most once (R-API-6).
     /// The writes of each range go in one request. At most
     /// [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS).
+    ///
+    /// An error in place of the list, such as a missed deadline, says
+    /// nothing about the single writes: some may have been applied.
     pub async fn write_many(
         &self,
         ops: &[WriteOp],
@@ -1681,7 +1732,8 @@ impl Subscription {
         };
     }
 
-    /// One page of keyspace `i`, retried while the servers are busy.
+    /// One page of keyspace `i`, retried while the servers are busy, for
+    /// as long as the client lets a request take.
     async fn page(&self, i: usize, upto: Option<u64>) -> Result<ChangesPage, Error> {
         let req = ChangesRequest {
             keyspace: self.feeds[i].keyspace.clone(),
@@ -1691,16 +1743,21 @@ impl Subscription {
             limit: FEED_PAGE,
             upto,
         };
+        let deadline = Instant::now() + self.client.timeout;
         loop {
-            match self.client.changes(&req).await {
+            let r = self.client.changes(&req).await;
+            let wait = match &r {
                 // The history moved on as the round continued: again.
-                Err(Error::SnapshotExpired) => tokio::time::sleep(RETRY_PAUSE).await,
-                Err(Error::Overloaded { retry_after_ms }) => {
-                    let wait = retry_after_ms.map(|ms| Duration::from_millis(u64::from(ms)));
-                    tokio::time::sleep(wait.unwrap_or(RETRY_PAUSE).min(MAX_RETRY_WAIT)).await;
-                }
-                r => return r,
+                Err(Error::SnapshotExpired) => RETRY_PAUSE,
+                Err(Error::Overloaded { retry_after_ms }) => retry_after_ms
+                    .map_or(RETRY_PAUSE, |ms| Duration::from_millis(ms.into()))
+                    .min(MAX_RETRY_WAIT),
+                _ => return r,
+            };
+            if Instant::now() + wait >= deadline {
+                return r;
             }
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -1814,5 +1871,143 @@ mod tests {
             bad[6] = tag;
             assert!(decode_subscription(&bad, &names).is_err());
         }
+    }
+
+    /// A server of one range that answers every other request with what
+    /// `answer` returns.
+    async fn fake_server(
+        mut answer: impl FnMut(pb::request::Op) -> pb::response::Result + Send + 'static,
+    ) -> std::net::SocketAddr {
+        use pb::request::Op;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // One connection at a time: the client keeps one per node.
+            while let Ok((mut s, _)) = listener.accept().await {
+                loop {
+                    let mut prefix = wire::FramePrefix::default();
+                    let len = loop {
+                        let Ok(b) = s.read_u8().await else { break 0 };
+                        if let Some(n) = prefix.push(b).unwrap() {
+                            break n;
+                        }
+                    };
+                    if len == 0 {
+                        break;
+                    }
+                    let mut body = vec![0u8; len as usize];
+                    s.read_exact(&mut body).await.unwrap();
+                    let frame = pb::Frame::decode(&body[..]).unwrap();
+                    let Some(pb::frame::Body::Request(req)) = frame.body else {
+                        panic!("not a request: {frame:?}");
+                    };
+                    let result = match req.op.unwrap() {
+                        Op::Topology(t) => pb::response::Result::Topology(pb::TopologyResponse {
+                            ranges: 1,
+                            leaders: vec![addr.to_string()],
+                            placements: t
+                                .keyspaces
+                                .into_iter()
+                                .map(|keyspace| pb::Placement {
+                                    keyspace,
+                                    range: Some(0),
+                                })
+                                .collect(),
+                        }),
+                        Op::RegisterSession(_) => pb::response::Result::Ok(pb::Empty {}),
+                        op => answer(op),
+                    };
+                    let mut buf = BytesMut::new();
+                    let resp = pb::Response {
+                        result: Some(result),
+                        ..Default::default()
+                    };
+                    wire::response_frame(&mut buf, req.id, resp);
+                    s.write_all(&buf).await.unwrap();
+                }
+            }
+        });
+        addr
+    }
+
+    /// Each write of a batch ends as one sent alone would: one refused
+    /// before it ran goes again, in a new session once the old one has
+    /// expired; one that may have run when the session expired has an
+    /// unknown outcome, and is never reported as if it had not run.
+    // spec: R-API-5, R-API-6, R-API-8
+    #[tokio::test]
+    async fn a_batched_write_ends_as_a_single_one_would() {
+        let refused = |e: Error| pb::response::Result::Error(wire::error_to_pb(&e));
+        let written = |version| {
+            pb::response::Result::Write(wire::write_outcome_to_pb(WriteOutcome::Written {
+                version,
+            }))
+        };
+        let mut calls = 0;
+        let addr = fake_server(move |op| {
+            let pb::request::Op::WriteMany(w) = op else {
+                panic!("unexpected {op:?}");
+            };
+            calls += 1;
+            let results = match (calls, w.ops.len()) {
+                (1, 4) => vec![
+                    written(1),
+                    refused(Error::Unavailable("no answer".into())),
+                    refused(Error::NotLeader { leader: None }),
+                    refused(Error::SessionExpired),
+                ],
+                (2, 2) => vec![
+                    refused(Error::SessionExpired),
+                    refused(Error::SessionExpired),
+                ],
+                (3, 2) => vec![written(2), written(3)],
+                other => panic!("unexpected batch {other:?}"),
+            };
+            pb::response::Result::WriteMany(pb::WriteManyResponse {
+                results: results
+                    .into_iter()
+                    .map(|r| pb::Response {
+                        result: Some(r),
+                        ..Default::default()
+                    })
+                    .collect(),
+            })
+        })
+        .await;
+        let c = Client::connect(addr).await.unwrap();
+        let ops: Vec<WriteOp> = (0..4u64)
+            .map(|i| WriteOp::Delete {
+                keyspace: "k".into(),
+                pk: tuple![i],
+                cond: None,
+            })
+            .collect();
+        let out = c.write_many(&ops).await.unwrap();
+        assert!(out[0].is_ok(), "{out:?}");
+        assert!(matches!(out[1], Err(Error::Unavailable(_))), "{out:?}");
+        assert!(out[2].is_ok(), "{out:?}");
+        assert!(out[3].is_ok(), "{out:?}");
+    }
+
+    /// A subscription whose servers stay busy says so once the client's
+    /// timeout is past, rather than waiting on them for ever.
+    // spec: R-LAT-2, R-CDC-1
+    #[tokio::test]
+    async fn a_subscription_gives_up_on_busy_servers() {
+        let addr = fake_server(|_| {
+            pb::response::Result::Error(wire::error_to_pb(&Error::Overloaded {
+                retry_after_ms: None,
+            }))
+        })
+        .await;
+        let c = Client::connect(addr).await.unwrap();
+        let c = c.with_timeout(Duration::from_millis(200));
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let mut sub = c
+            .subscribe(&["k"], all.0, all.1, SubscribeFrom::Beginning)
+            .await
+            .unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(10), sub.next()).await;
+        assert!(matches!(r, Ok(Err(Error::Overloaded { .. }))), "{r:?}");
     }
 }
