@@ -10,8 +10,17 @@
 //! version its catalog matches; a range behind it installs what changed
 //! ([`Db::catalog_behind`]).
 
-use super::*;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+use crate::catalog::{Catalog, KeyspaceDef};
+use crate::error::{Error, Result};
+use crate::layout;
+use crate::limits::MAX_INDEXES_PER_KEYSPACE;
+use crate::lsm::Lsm;
+use crate::types::IndexDef;
+
+use super::{Db, WriterState, meta_u64_in, record_applied, validate_name};
 
 /// In the meta range: the directory's version, raised by every change.
 const DIRECTORY_VERSION: &str = "directory_version";

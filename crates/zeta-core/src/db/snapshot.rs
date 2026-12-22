@@ -1,0 +1,484 @@
+//! Snapshots of a range (R-REPL-5): sending one in chunks, and receiving
+//! one into runs of its own until it is installed.
+
+use std::ops::Bound;
+use std::sync::Arc;
+
+use crate::error::{Error, Result};
+use crate::layout;
+use crate::lsm::ReadView;
+
+use super::meta::{load_catalog_version, load_directory};
+use super::nodes::load_nodes;
+use super::{APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, WriterState, load_state};
+
+impl Db {
+    /// Scan this range's keys in `view` after `after`, in order, with each
+    /// version's commit timestamp.
+    pub(super) fn scan_span(
+        &self,
+        view: &ReadView,
+        after: Option<&[u8]>,
+        f: impl FnMut(&[u8], u64, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let (lo, hi) = self.span();
+        // `after` may come from a peer: never below the range.
+        let lo = match after {
+            Some(a) if a >= lo.as_slice() => Bound::Excluded(a),
+            _ => Bound::Included(lo.as_slice()),
+        };
+        let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        view.scan_ts(lo, hi, false, f)
+    }
+
+    /// Pin the state as of the last applied index for a snapshot that
+    /// followers fetch in chunks ([`Db::snapshot_chunk`]), and return that
+    /// index. A pinned state at `min_index` or later is reused, so a
+    /// follower part way through fetching it can go on. One state is
+    /// pinned at a time; it keeps the runs and memtables it reads alive
+    /// until [`Db::unpin_snapshot`].
+    pub fn pin_snapshot(&self, min_index: u64) -> Result<u64> {
+        let mut pinned = self.pinned.lock().expect("pinned lock poisoned");
+        if let Some((index, _)) = pinned.as_ref()
+            && *index >= min_index
+        {
+            return Ok(*index);
+        }
+        let view = self.store.read();
+        let index = view_applied(self.sys, &view)?;
+        *pinned = Some((index, view));
+        Ok(index)
+    }
+
+    /// Release the pinned snapshot state, if any.
+    pub fn unpin_snapshot(&self) {
+        *self.pinned.lock().expect("pinned lock poisoned") = None;
+    }
+
+    /// The index of the pinned snapshot state, if any.
+    pub fn pinned_snapshot(&self) -> Option<u64> {
+        self.pinned
+            .lock()
+            .expect("pinned lock poisoned")
+            .as_ref()
+            .map(|(i, _)| *i)
+    }
+
+    /// The next chunk of the snapshot pinned at `index`: the entries after
+    /// key `after` (from the start if `None`), at least one and about
+    /// `max_bytes` in all. `None` if that state is no longer pinned.
+    pub fn snapshot_chunk(
+        &self,
+        index: u64,
+        after: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> Result<Option<SnapshotChunk>> {
+        let view = {
+            let pinned = self.pinned.lock().expect("pinned lock poisoned");
+            match pinned.as_ref() {
+                Some((i, v)) if *i == index => v.clone(),
+                _ => return Ok(None),
+            }
+        };
+        let mut data = Vec::new();
+        let mut last: Option<Vec<u8>> = None;
+        let mut done = true;
+        self.scan_span(&view, after, |k, ts, v| {
+            if !data.is_empty() && data.len() >= max_bytes {
+                done = false;
+                return Ok(false);
+            }
+            push_pair(&mut data, k, ts, v);
+            last = Some(k.to_vec());
+            Ok(true)
+        })?;
+        Ok(Some(SnapshotChunk { data, last, done }))
+    }
+
+    /// Start receiving a snapshot taken at log index `index` (term `term`).
+    /// Its entries go straight into new runs as they arrive, so memory
+    /// stays bounded and installing it is one cheap commit.
+    pub fn begin_snapshot_stage(&self, index: u64, term: u64) -> SnapshotStage {
+        // The installed state records where it came from; these replace the
+        // sender's own values.
+        let mut overrides = vec![
+            (
+                layout::meta_key(self.sys, APPLIED_INDEX),
+                index.to_be_bytes().to_vec(),
+            ),
+            (
+                layout::meta_key(self.sys, SNAPSHOT),
+                [index.to_be_bytes(), term.to_be_bytes()].concat(),
+            ),
+            // Filled in with the snapshot's commit timestamp once read.
+            (layout::meta_key(self.sys, HISTORY_FLOOR), Vec::new()),
+        ];
+        overrides.sort();
+        SnapshotStage {
+            index,
+            // A shared engine keeps the other ranges' keys: the snapshot
+            // replaces only this range's, deleting those it no longer has.
+            sink: if self.shared {
+                self.store.range_sink()
+            } else {
+                self.store.run_sink()
+            },
+            ts: self.commit_ts(),
+            commit_ts: 0,
+            old: self.shared.then(|| self.store.read()),
+            begun: self.shared.then(|| self.write_mark()),
+            overrides,
+            bytes: 0,
+            done: false,
+        }
+    }
+
+    /// Add a snapshot entry, committed at `ts`, to the stage's sink. With a
+    /// shared engine, it first deletes this range's old keys between the
+    /// previous entry and `key`, or up to the end of the range if `key` is
+    /// `None`.
+    ///
+    /// Every key keeps its commit timestamp (E-0125): a replica's history
+    /// is a prefix of the sender's, so it is at least that of any version
+    /// the replica holds, and below every later write, a resolve's at its
+    /// transaction's timestamp included. A deletion takes the timestamp of
+    /// the version it hides, which is below any later write too.
+    fn stage_put(
+        &self,
+        stage: &mut SnapshotStage,
+        key: Option<&[u8]>,
+        ts: u64,
+        v: &[u8],
+    ) -> Result<()> {
+        if let Some(old) = &stage.old {
+            let (lo, hi) = self.span();
+            let from = stage.sink.last().map(<[u8]>::to_vec);
+            let lo = from
+                .as_deref()
+                .map_or(Bound::Included(lo.as_slice()), Bound::Excluded);
+            let hi = match key {
+                Some(k) => Bound::Excluded(k),
+                None => hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            };
+            let sink = &mut stage.sink;
+            old.scan_ts(lo, hi, false, |ok, ots, _| {
+                self.store.sink_delete(sink, ok, ots)?;
+                Ok(true)
+            })?;
+        }
+        match key {
+            Some(k) => self.store.sink_put(&mut stage.sink, k, ts, v),
+            None => Ok(()),
+        }
+    }
+
+    /// Append the next chunk of a snapshot to `stage`; `last` says the
+    /// snapshot ends with it. Malformed entries, or keys not strictly after
+    /// those already received, are refused as corruption before anything
+    /// is written.
+    pub fn append_snapshot_chunk(
+        &self,
+        stage: &mut SnapshotStage,
+        data: &[u8],
+        last: bool,
+    ) -> Result<()> {
+        if stage.done {
+            return Err(Error::InvalidArgument("the snapshot is complete".into()));
+        }
+        let mut prev: Option<&[u8]> = stage.after();
+        let (lo, hi) = self.span();
+        for_each_pair(data, |k, _, _| {
+            if prev.is_some_and(|p| p >= k) {
+                return Err(Error::Corruption("snapshot entries out of order".into()));
+            }
+            if k < lo.as_slice() || hi.as_ref().is_some_and(|h| k >= h.as_slice()) {
+                return Err(Error::Corruption("snapshot entry outside the range".into()));
+            }
+            prev = Some(k);
+            Ok(())
+        })?;
+        // Once checked, a write failure leaves the stage unusable: the
+        // caller drops it and starts over.
+        // The overrides are this replica's own: at its last commit
+        // timestamp, or the sender's for the key if later, which is at
+        // least that of the version they replace and at most the next
+        // commit's.
+        let own = stage.ts;
+        let commit_key = layout::meta_key(self.sys, COMMIT_TS);
+        for_each_pair(data, |k, ts, v| {
+            if k == commit_key.as_slice() {
+                stage.commit_ts = u64::from_be_bytes(
+                    v.try_into()
+                        .map_err(|_| Error::Corruption("bad snapshot commit_ts".into()))?,
+                );
+            }
+            while stage
+                .overrides
+                .first()
+                .is_some_and(|(ok, _)| ok.as_slice() < k)
+            {
+                let (ok, ov) = stage.take_override();
+                self.stage_put(stage, Some(&ok), own, &ov)?;
+            }
+            if stage
+                .overrides
+                .first()
+                .is_some_and(|(ok, _)| ok.as_slice() == k)
+            {
+                let (ok, ov) = stage.take_override();
+                self.stage_put(stage, Some(&ok), ts.max(own), &ov)
+            } else {
+                self.stage_put(stage, Some(k), ts, v)
+            }
+        })?;
+        if last {
+            while !stage.overrides.is_empty() {
+                let (ok, ov) = stage.take_override();
+                self.stage_put(stage, Some(&ok), own, &ov)?;
+            }
+            self.stage_put(stage, None, 0, &[])?;
+        }
+        stage.bytes += data.len() as u64;
+        stage.done = last;
+        Ok(())
+    }
+
+    /// What changes whenever this range writes: its applied index, last
+    /// version, session clock and catalog.
+    fn write_mark(&self) -> (u64, u64, u64, u64) {
+        let w = self.lock_writer();
+        self.mark_of(&w)
+    }
+
+    fn mark_of(&self, w: &WriterState) -> (u64, u64, u64, u64) {
+        (
+            w.applied,
+            w.last_version,
+            w.sessions.clock,
+            w.catalog_changes,
+        )
+    }
+
+    /// Whether a fully received `stage` can be installed now: always with
+    /// an engine of its own; with a shared one, once no memtable holds keys
+    /// of the range. An error if the range wrote since the stage began, as
+    /// it then never can be.
+    pub fn can_install(&self, stage: &SnapshotStage) -> Result<bool> {
+        if !self.shared {
+            return Ok(true);
+        }
+        let w = self.lock_writer();
+        if stage.begun != Some(self.mark_of(&w)) {
+            return Err(Error::InvalidArgument(
+                "the range wrote while its snapshot arrived".into(),
+            ));
+        }
+        let (lo, hi) = self.span();
+        Ok(!self.store.span_in_memtables(&lo, hi.as_deref()))
+    }
+
+    /// Replace the database with a fully received snapshot, durably. With
+    /// a shared engine only this range's keys are replaced, and only if the
+    /// range wrote nothing since the stage began (the deletions of its old
+    /// keys were worked out from its state then): otherwise this fails. If
+    /// a memtable still holds keys of the range, nothing is installed and
+    /// the stage comes back: flush the engine, then try again.
+    pub fn install_snapshot_stage(&self, stage: SnapshotStage) -> Result<Option<SnapshotStage>> {
+        if !stage.done {
+            return Err(Error::InvalidArgument("the snapshot is incomplete".into()));
+        }
+        let index = stage.index;
+        let mut w = self.lock_writer();
+        if self.shared {
+            if stage.begun != Some(self.mark_of(&w)) {
+                return Err(Error::InvalidArgument(
+                    "the range wrote while its snapshot arrived".into(),
+                ));
+            }
+            let (lo, hi) = self.span();
+            // Holding the writer lock: nothing writes in the span meanwhile.
+            if self.store.span_in_memtables(&lo, hi.as_deref()) {
+                return Ok(Some(stage));
+            }
+            // The snapshot may hold any number of locks.
+            self.locks.before(u64::MAX);
+            self.store.install_range(&lo, hi.as_deref(), stage.sink)?;
+        } else {
+            self.locks.before(u64::MAX);
+            self.store.install_sink(index, stage.sink)?;
+        }
+        let (catalog, state) = load_state(self.sys, &self.store)?;
+        assert_eq!(state.applied, index, "snapshot install records its index");
+        *self.catalog.write().expect("catalog lock poisoned") = Arc::new(catalog);
+        *self.directory.write().expect("directory lock poisoned") =
+            Arc::new(load_directory(self.sys, &self.store)?);
+        *self.nodes.write().expect("nodes lock poisoned") =
+            Arc::new(load_nodes(self.sys, &self.store)?);
+        let (version, installs) = load_catalog_version(self.sys, &self.store)?;
+        self.catalog_version
+            .store(version, std::sync::atomic::Ordering::Release);
+        self.catalog_installs
+            .store(installs, std::sync::atomic::Ordering::Release);
+        self.locks.after(state.locks);
+        *w = state;
+        Ok(None)
+    }
+
+    /// The whole database as of the last applied index, in one piece: the
+    /// index and the data. For tests and tools; replicas send snapshots in
+    /// chunks.
+    pub fn export_snapshot(&self) -> Result<(u64, Vec<u8>)> {
+        let view = self.store.read();
+        let applied = view_applied(self.sys, &view)?;
+        let mut out = vec![SNAPSHOT_FORMAT];
+        self.scan_span(&view, None, |k, ts, v| {
+            push_pair(&mut out, k, ts, v);
+            Ok(true)
+        })?;
+        Ok((applied, out))
+    }
+
+    /// Replace the whole database with an [`Db::export_snapshot`] taken at
+    /// log index `index` (term `term`), durably.
+    pub fn import_snapshot(&self, data: &[u8], index: u64, term: u64) -> Result<()> {
+        if data.first() != Some(&SNAPSHOT_FORMAT) {
+            return Err(Error::Corruption("malformed snapshot".into()));
+        }
+        let mut stage = self.begin_snapshot_stage(index, term);
+        self.append_snapshot_chunk(&mut stage, &data[1..], true)?;
+        match self.install_snapshot_stage(stage)? {
+            None => Ok(()),
+            Some(_) => Err(Error::InvalidArgument(
+                "a memtable holds keys of the range; flush it first".into(),
+            )),
+        }
+    }
+
+    /// The (index, term) of the last snapshot imported, if any.
+    pub fn last_snapshot(&self) -> Result<Option<(u64, u64)>> {
+        let view = self.store.read();
+        Ok(match view.get(&layout::meta_key(self.sys, SNAPSHOT))? {
+            Some(b) if b.len() == 16 => Some((
+                u64::from_be_bytes(b[..8].try_into().expect("8 bytes")),
+                u64::from_be_bytes(b[8..].try_into().expect("8 bytes")),
+            )),
+            Some(_) => return Err(Error::Corruption("bad snapshot meta".into())),
+            None => None,
+        })
+    }
+}
+
+/// Format 2 gives each entry its commit timestamp (E-0125).
+const SNAPSHOT_FORMAT: u8 = 2;
+
+const SNAPSHOT: &str = "snapshot";
+
+/// Part of a snapshot ([`Db::snapshot_chunk`]): entries in key order,
+/// encoded as `u32` length and key, then `u32` length and value, the last
+/// key, and whether the snapshot ends here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotChunk {
+    pub data: Vec<u8>,
+    pub last: Option<Vec<u8>>,
+    pub done: bool,
+}
+
+/// A snapshot being received ([`Db::begin_snapshot_stage`]): chunks are
+/// checked and written into new runs until the last one. Dropped before
+/// it is installed, it removes what it wrote.
+pub struct SnapshotStage {
+    index: u64,
+    sink: crate::lsm::RunSink,
+    /// With a shared engine, this range's state when the stage began: its
+    /// keys that the snapshot lacks are deleted.
+    old: Option<ReadView>,
+    /// With a shared engine, the range's write mark when the stage began.
+    begun: Option<(u64, u64, u64, u64)>,
+    /// Meta entries the installed state takes from the snapshot's own index
+    /// and term, in key order, not yet written.
+    overrides: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The range's last commit timestamp when the stage began.
+    ts: u64,
+    /// The snapshot's commit timestamp, once its entry was read.
+    commit_ts: u64,
+    bytes: u64,
+    done: bool,
+}
+
+impl SnapshotStage {
+    /// The next override to write; the history floor's value is the
+    /// snapshot's commit timestamp, read by now if the snapshot has one.
+    fn take_override(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let (k, mut v) = self.overrides.remove(0);
+        if v.is_empty() {
+            v = self.commit_ts.to_be_bytes().to_vec();
+        }
+        (k, v)
+    }
+
+    /// The log index the snapshot was taken at.
+    pub fn index(&self) -> u64 {
+        self.index
+    }
+
+    /// The last key received: the next chunk starts after it. (An override
+    /// written in its place has the same key; deletions of old keys are
+    /// only ever written before a received key, until the last chunk.)
+    pub fn after(&self) -> Option<&[u8]> {
+        self.sink.last()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Bytes of entries received so far.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+fn push_pair(out: &mut Vec<u8>, k: &[u8], ts: u64, v: &[u8]) {
+    out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+    out.extend_from_slice(k);
+    out.extend_from_slice(&ts.to_le_bytes());
+    out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+    out.extend_from_slice(v);
+}
+
+/// Call `f` on each (key, commit timestamp, value) of snapshot data,
+/// refusing malformed data.
+fn for_each_pair<'a>(
+    mut data: &'a [u8],
+    mut f: impl FnMut(&'a [u8], u64, &'a [u8]) -> Result<()>,
+) -> Result<()> {
+    fn bad() -> Error {
+        Error::Corruption("malformed snapshot".into())
+    }
+    fn take<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
+        let (l, r) = data.split_at_checked(4).ok_or_else(bad)?;
+        let l = u32::from_le_bytes(l.try_into().map_err(|_| bad())?) as usize;
+        let (v, r) = r.split_at_checked(l).ok_or_else(bad)?;
+        *data = r;
+        Ok(v)
+    }
+    while !data.is_empty() {
+        let k = take(&mut data)?;
+        let (ts, r) = data.split_first_chunk::<8>().ok_or_else(bad)?;
+        data = r;
+        let v = take(&mut data)?;
+        f(k, u64::from_le_bytes(*ts), v)?;
+    }
+    Ok(())
+}
+
+/// The applied index a read view holds.
+fn view_applied(sys: u32, view: &ReadView) -> Result<u64> {
+    Ok(match view.get(&layout::meta_key(sys, APPLIED_INDEX))? {
+        Some(b) => u64::from_be_bytes(
+            b.try_into()
+                .map_err(|_| Error::Corruption("bad applied_index".into()))?,
+        ),
+        None => 0,
+    })
+}

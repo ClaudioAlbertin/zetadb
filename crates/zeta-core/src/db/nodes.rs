@@ -4,8 +4,14 @@
 //! of their ranges and never to add one back; an evacuation (R-HA-5)
 //! finds a zone's nodes in it, including nodes that are down.
 
-use super::*;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::error::{Error, Result};
+use crate::layout;
+use crate::lsm::Lsm;
+
+use super::{Db, record_applied};
 
 /// What the cluster knows of one node.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

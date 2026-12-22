@@ -1,0 +1,532 @@
+//! Reads: from the latest state, where they meet the locks of cross-range
+//! transactions (R-TXN-6), and at a timestamp, where they do not (R-STOR-4).
+
+use std::ops::Bound;
+
+use crate::catalog::{IndexMeta, KeyspaceDef};
+use crate::error::{Error, Result};
+use crate::layout;
+use crate::layout::{PREFIX_LEN, PRIMARY_INDEX, SEP};
+use crate::limits::{MAX_KEY_BYTES, MAX_SCAN_BYTES, MAX_SCAN_LIMIT};
+use crate::lsm::ReadView;
+use crate::record::StoredRecord;
+use crate::tuple::Tuple;
+use crate::types::{IndexKey, Record, ScanItem, ScanPage, ScanRequest};
+
+use super::ops::encode_key;
+use super::{
+    COMMIT_TS, Db, HISTORY_FLOOR, PIN_IDLE_MS, PIN_MARGIN_MS, PIN_MAX_MS, as_ref, meta_u64_in,
+};
+
+impl Db {
+    /// `Locked` if a cross-range transaction holds the lock on storage key
+    /// `key` (R-TXN-6), read in `view`.
+    fn check_lock(&self, view: &ReadView, key: &[u8]) -> Result<()> {
+        match view.get(&layout::lock_key(self.sys, key))? {
+            None => Ok(()),
+            Some(l) => {
+                let (anchor, id, age) = crate::cross::decode_lock(&l)?;
+                Err(Error::Locked { anchor, id, age })
+            }
+        }
+    }
+
+    /// The record at `pk_enc`, or `Locked` (R-TXN-6) if `locks`.
+    fn read_unlocked(
+        &self,
+        view: &ReadView,
+        locks: bool,
+        ks: &KeyspaceDef,
+        pk_enc: &[u8],
+    ) -> Result<Option<Record>> {
+        if locks {
+            self.check_lock(view, &layout::record_key(ks.id, pk_enc))?;
+        }
+        read_record(view, ks, pk_enc)
+    }
+
+    /// `Locked` if a cross-range transaction holds any key of keyspace
+    /// `ks` (R-TXN-6): a scan waits for all of them.
+    fn check_keyspace_locks(&self, view: &ReadView, ks: u32) -> Result<()> {
+        let lo = layout::lock_key(self.sys, &ks.to_be_bytes());
+        let hi = layout::lock_key(self.sys, &(ks + 1).to_be_bytes());
+        let mut found = None;
+        view.scan(Bound::Included(&lo), Bound::Excluded(&hi), false, |_, v| {
+            found = Some(crate::cross::decode_lock(v)?);
+            Ok(false)
+        })?;
+        match found {
+            None => Ok(()),
+            Some((anchor, id, age)) => Err(Error::Locked { anchor, id, age }),
+        }
+    }
+
+    pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
+        let (view, locks) = self.locks.read(&self.store);
+        self.get_in(&view, locks, keyspace, pk)
+    }
+
+    /// Exact lookup on a unique index.
+    pub fn get_by(&self, keyspace: &str, index: &str, key: &Tuple) -> Result<Option<Record>> {
+        let (view, locks) = self.locks.read(&self.store);
+        self.get_by_in(&view, locks, keyspace, index, key)
+    }
+
+    /// The commit timestamp of the latest state applied, read without
+    /// waiting for the writer.
+    pub fn applied_ts(&self) -> Result<u64> {
+        self.commit_ts_in(&self.store.read())
+    }
+
+    /// Keep the history of snapshot `ts` for a scan that reads at it, for
+    /// [`PIN_IDLE_MS`] from `now` (a timestamp), and never more than
+    /// [`PIN_MAX_MS`] past `ts` (R-CONS-2, E-0152). Every range sharing
+    /// this engine keeps it. False if it cannot: the snapshot is too old
+    /// already, or too many are pinned; the scan then has only the plain
+    /// history window.
+    pub fn hold_snapshot(&self, ts: u64, now: u64) -> bool {
+        let until = now
+            .saturating_add(crate::hlc::from_millis(PIN_IDLE_MS))
+            .min(ts.saturating_add(crate::hlc::from_millis(PIN_MAX_MS)));
+        until > now
+            && self
+                .store
+                .pin(ts, until, crate::hlc::from_millis(PIN_MARGIN_MS))
+    }
+
+    /// The snapshot timestamp a scan cursor reads at (R-CONS-2).
+    pub fn scan_cursor_ts(cursor: &[u8]) -> Result<u64> {
+        Ok(split_cursor(cursor)?.0)
+    }
+
+    /// [`Db::get`], with the commit timestamp of the state read
+    /// (R-CONS-4).
+    pub fn get_ts(&self, keyspace: &str, pk: &Tuple) -> Result<(Option<Record>, u64)> {
+        let (view, locks) = self.locks.read(&self.store);
+        let r = self.get_in(&view, locks, keyspace, pk)?;
+        Ok((r, self.commit_ts_in(&view)?))
+    }
+
+    /// Many records of one keyspace, all from one state, with its commit
+    /// timestamp (R-API-8). Stops after the record that brings the values
+    /// read to `max_bytes`, so the result may be shorter than `pks`; it
+    /// always has at least one record.
+    pub fn get_many_ts(
+        &self,
+        keyspace: &str,
+        pks: &[Tuple],
+        max_bytes: usize,
+    ) -> Result<(Vec<Option<Record>>, u64)> {
+        let (view, locks) = self.locks.read(&self.store);
+        let r = get_many_in(pks, max_bytes, |pk| self.get_in(&view, locks, keyspace, pk))?;
+        Ok((r, self.commit_ts_in(&view)?))
+    }
+
+    /// [`Db::get_by`], with the commit timestamp of the state read
+    /// (R-CONS-4).
+    pub fn get_by_ts(
+        &self,
+        keyspace: &str,
+        index: &str,
+        key: &Tuple,
+    ) -> Result<(Option<Record>, u64)> {
+        let (view, locks) = self.locks.read(&self.store);
+        let r = self.get_by_in(&view, locks, keyspace, index, key)?;
+        Ok((r, self.commit_ts_in(&view)?))
+    }
+
+    /// A page of a scan. Every page reads the state of the first one
+    /// (R-CONS-2): its cursor carries that state's commit timestamp, and
+    /// the next page reads at it ([`Db::at`]).
+    pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
+        match req.cursor.as_deref() {
+            None => {
+                let (view, locks) = self.locks.read(&self.store);
+                let ts = self.commit_ts_in(&view)?;
+                self.scan_in(&view, locks, ts, None, req)
+            }
+            Some(c) => {
+                let (ts, key) = split_cursor(c)?;
+                let at = self.at(ts)?;
+                self.scan_in(&at.view, false, ts, Some(key), req)
+            }
+        }
+    }
+
+    /// The range's state at commit timestamp `ts`, to read from (R-STOR-4,
+    /// R-CONS-3). `NotResolved` if a change may still commit at or below
+    /// `ts`, and `SnapshotExpired` if `ts` is below the history this
+    /// replica keeps. Its reads never meet locks: whatever commits later
+    /// commits above `ts`.
+    ///
+    /// The catalog is the current one: a keyspace or index created after
+    /// `ts` reads as empty there.
+    pub fn at(&self, ts: u64) -> Result<At<'_>> {
+        let now = self.store.read();
+        let (resolved, holder) = self.resolved_in(&now)?;
+        if ts > resolved {
+            // Below the last commit, only an unresolved part stands in the
+            // way: wait for its transaction, as for a lock.
+            if let Some(intent) = holder
+                && ts <= self.commit_ts_in(&now)?
+                && let Some((anchor, id, age)) =
+                    crate::cross::intent_holder(&now, self.sys, &intent)?
+            {
+                return Err(Error::Locked { anchor, id, age });
+            }
+            return Err(Error::NotResolved { resolved });
+        }
+        if ts < self.floor_in(&now)? {
+            return Err(Error::SnapshotExpired);
+        }
+        Ok(At {
+            db: self,
+            view: now.at(ts),
+            ts,
+        })
+    }
+
+    /// The range's resolved timestamp (R-TXN-10): no change will ever
+    /// commit at or below it.
+    pub fn resolved_ts(&self) -> Result<u64> {
+        Ok(self.resolved_in(&self.store.read())?.0)
+    }
+
+    /// Cross-range transactions with a part prepared here that began
+    /// before `older_than` (in the coordinator's milliseconds, a lock's
+    /// `age`), as (anchor, id): ones whose coordinator has most likely
+    /// given up, for recovery (R-TXN-6). Visits at most `visit` intents
+    /// from just after transaction `after`; the second value is where the
+    /// next call resumes, `None` once it reached the end.
+    pub fn stale_transactions(
+        &self,
+        older_than: u64,
+        after: Option<u128>,
+        visit: usize,
+    ) -> Result<StaleTransactions> {
+        let view = self.store.read();
+        let (lo, hi) = layout::prefix_range(&layout::prefix(self.sys, layout::INTENT_INDEX));
+        let lo = match after {
+            Some(id) => Bound::Excluded(layout::xtxn_key(self.sys, layout::INTENT_INDEX, id)),
+            None => lo,
+        };
+        let (mut stale, mut seen, mut last) = (Vec::new(), 0, None);
+        view.scan(as_ref(&lo), as_ref(&hi), false, |k, v| {
+            if seen == visit {
+                return Ok(false);
+            }
+            seen += 1;
+            let id = k
+                .len()
+                .checked_sub(16)
+                .and_then(|at| k[at..].try_into().ok())
+                .map(u128::from_be_bytes)
+                .ok_or_else(|| Error::Corruption("intent key".into()))?;
+            last = Some(id);
+            if let Some((anchor, holder, age)) = crate::cross::intent_holder(&view, self.sys, v)?
+                && age < older_than
+            {
+                stale.push((anchor, holder));
+            }
+            Ok(true)
+        })?;
+        let next = if seen == visit { last } else { None };
+        Ok((stale, next))
+    }
+
+    /// The oldest timestamp this replica can read the range at (R-STOR-4).
+    pub fn history_floor(&self) -> Result<u64> {
+        self.floor_in(&self.store.read())
+    }
+
+    /// The last commit timestamp in `view`, or just below the lowest
+    /// prepare timestamp of an unresolved part: its resolve commits at or
+    /// above that. With the stored intent of that part, if one sets it.
+    pub(super) fn resolved_in(&self, view: &ReadView) -> Result<(u64, Option<Vec<u8>>)> {
+        let mut resolved = self.commit_ts_in(view)?;
+        let mut holder = None;
+        let (lo, hi) = layout::prefix_range(&layout::prefix(self.sys, layout::INTENT_INDEX));
+        view.scan(as_ref(&lo), as_ref(&hi), false, |_, v| {
+            let below = crate::cross::intent_ts(v)?.saturating_sub(1);
+            if below < resolved {
+                resolved = below;
+                holder = Some(v.to_vec());
+            }
+            Ok(true)
+        })?;
+        Ok((resolved, holder))
+    }
+
+    fn commit_ts_in(&self, view: &ReadView) -> Result<u64> {
+        meta_u64_in(view, self.sys, COMMIT_TS)
+    }
+
+    /// The oldest timestamp the range reads exactly at in `view`, taken
+    /// just before. A flush or compaction drops a version only for a newer
+    /// one of the same key at or below its horizon, so a read at `ts` is
+    /// exact unless the range committed in (`ts`, horizon]: from the
+    /// horizon on, or from the range's last commit if earlier (an idle or
+    /// lagging range on an engine others move on). Never below the last
+    /// installed snapshot's commit timestamp, under which the range holds
+    /// newest versions only.
+    fn floor_in(&self, view: &ReadView) -> Result<u64> {
+        // The horizon after taking the view: a flush or compaction whose
+        // runs are in it raised the horizon before installing them.
+        let kept = self.store.horizon().min(self.commit_ts_in(view)?);
+        Ok(kept.max(meta_u64_in(view, self.sys, HISTORY_FLOOR)?))
+    }
+
+    pub(super) fn get_in(
+        &self,
+        view: &ReadView,
+        locks: bool,
+        keyspace: &str,
+        pk: &Tuple,
+    ) -> Result<Option<Record>> {
+        let cat = self.catalog();
+        let ks = cat.get(keyspace)?;
+        let pk_enc = encode_key(pk)?;
+        self.read_unlocked(view, locks, ks, &pk_enc)
+    }
+
+    fn get_by_in(
+        &self,
+        view: &ReadView,
+        locks: bool,
+        keyspace: &str,
+        index: &str,
+        key: &Tuple,
+    ) -> Result<Option<Record>> {
+        let cat = self.catalog();
+        let ks = cat.get(keyspace)?;
+        let idx = ks.index(index)?;
+        if !idx.unique {
+            return Err(Error::InvalidArgument(format!(
+                "get_by needs a unique index; {index} is not unique"
+            )));
+        }
+        let key_enc = key.encode();
+        if key_enc.len() > MAX_KEY_BYTES {
+            return Err(Error::LimitExceeded("key size"));
+        }
+        let entry = layout::unique_entry_key(ks.id, idx.id, &key_enc);
+        if locks {
+            self.check_lock(view, &entry)?;
+        }
+        match view.get(&entry)? {
+            None => Ok(None),
+            Some(pk_enc) => match self.read_unlocked(view, locks, ks, &pk_enc)? {
+                Some(r) => Ok(Some(r)),
+                None => Err(Error::Corruption(format!(
+                    "index {index} points to a missing record"
+                ))),
+            },
+        }
+    }
+
+    /// A page of `req` read in `view`, the state at commit timestamp `ts`,
+    /// after `cursor` (a storage key) if set; `req.cursor` is not read.
+    pub(super) fn scan_in(
+        &self,
+        view: &ReadView,
+        locks: bool,
+        ts: u64,
+        cursor: Option<&[u8]>,
+        req: &ScanRequest,
+    ) -> Result<ScanPage> {
+        let cat = self.catalog();
+        let ks = cat.get(&req.keyspace)?;
+        let idx: Option<&IndexMeta> = req.index.as_deref().map(|i| ks.index(i)).transpose()?;
+        if req.limit == 0 {
+            return Err(Error::InvalidArgument(
+                "scan limit must be at least 1".into(),
+            ));
+        }
+        if req.limit > MAX_SCAN_LIMIT {
+            return Err(Error::LimitExceeded("scan limit"));
+        }
+        let index_id = idx.map_or(PRIMARY_INDEX, |i| i.id);
+        let (mut lo, mut hi) = layout::storage_bounds(ks.id, index_id, &req.start, &req.end);
+        if let Some(c) = cursor {
+            if !c.starts_with(&layout::prefix(ks.id, index_id)) {
+                return Err(Error::InvalidArgument(
+                    "cursor does not belong to this scan".into(),
+                ));
+            }
+            if req.reverse {
+                hi = Bound::Excluded(c.to_vec());
+            } else {
+                lo = Bound::Excluded(c.to_vec());
+            }
+        }
+        if locks {
+            self.check_keyspace_locks(view, ks.id)?;
+        }
+        let mut items = Vec::new();
+        let mut bytes = 0usize;
+        let mut last_key: Option<Vec<u8>> = None;
+        let limit = req.limit as usize;
+        view.scan(as_ref(&lo), as_ref(&hi), req.reverse, |k, v| {
+            let rest = &k[PREFIX_LEN..];
+            let item = match idx {
+                None => {
+                    let pk_enc = &rest[..rest.len() - 1];
+                    let pk = Tuple::decode(pk_enc)?;
+                    ScanItem {
+                        key: pk.clone(),
+                        record: to_record(ks, pk, StoredRecord::decode(v)?)?,
+                    }
+                }
+                Some(i) => {
+                    let (ikey, used) = Tuple::decode_prefix(rest)?;
+                    if rest.get(used) != Some(&SEP) {
+                        return Err(Error::Corruption("malformed index entry".into()));
+                    }
+                    let pk_enc = if i.unique { v } else { &rest[used + 1..] };
+                    let record = read_record(view, ks, pk_enc)?.ok_or_else(|| {
+                        Error::Corruption(format!("index {} points to a missing record", i.name))
+                    })?;
+                    ScanItem { key: ikey, record }
+                }
+            };
+            bytes += item.record.value.len();
+            items.push(item);
+            last_key = Some(k.to_vec());
+            Ok(items.len() < limit && bytes < MAX_SCAN_BYTES)
+        })?;
+        let full = items.len() >= limit || bytes >= MAX_SCAN_BYTES;
+        Ok(ScanPage {
+            items,
+            ts,
+            cursor: if full {
+                last_key.map(|k| [&ts.to_be_bytes()[..], &k].concat())
+            } else {
+                None
+            },
+        })
+    }
+}
+
+/// What [`Db::stale_transactions`] found: (anchor, id) of each abandoned
+/// transaction, and the id to resume after.
+pub type StaleTransactions = (Vec<(u32, u128)>, Option<u128>);
+
+/// Read `pks` in order with `get` until the values read reach
+/// `max_bytes` (R-API-8).
+fn get_many_in(
+    pks: &[Tuple],
+    max_bytes: usize,
+    mut get: impl FnMut(&Tuple) -> Result<Option<Record>>,
+) -> Result<Vec<Option<Record>>> {
+    if pks.len() > crate::limits::MAX_BATCH_OPS {
+        return Err(Error::LimitExceeded("batch size"));
+    }
+    let mut out = Vec::with_capacity(pks.len());
+    let mut bytes = 0;
+    for pk in pks {
+        if bytes >= max_bytes {
+            break;
+        }
+        let r = get(pk)?;
+        bytes += r.as_ref().map_or(0, |r| r.value.len());
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// The range's state at one commit timestamp ([`Db::at`]).
+pub struct At<'a> {
+    db: &'a Db,
+    pub(crate) view: ReadView,
+    ts: u64,
+}
+
+impl At<'_> {
+    /// The commit timestamp read at.
+    pub fn ts(&self) -> u64 {
+        self.ts
+    }
+
+    pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
+        self.db.get_in(&self.view, false, keyspace, pk)
+    }
+
+    /// [`Db::get_many_ts`] at this timestamp.
+    pub fn get_many(
+        &self,
+        keyspace: &str,
+        pks: &[Tuple],
+        max_bytes: usize,
+    ) -> Result<Vec<Option<Record>>> {
+        get_many_in(pks, max_bytes, |pk| self.get(keyspace, pk))
+    }
+
+    /// Exact lookup on a unique index.
+    pub fn get_by(&self, keyspace: &str, index: &str, key: &Tuple) -> Result<Option<Record>> {
+        self.db.get_by_in(&self.view, false, keyspace, index, key)
+    }
+
+    /// A page of a scan at this timestamp; a cursor must come from a
+    /// page at the same one.
+    pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
+        let key = match req.cursor.as_deref() {
+            None => None,
+            Some(c) => match split_cursor(c)? {
+                (ts, key) if ts == self.ts => Some(key),
+                _ => {
+                    return Err(Error::InvalidArgument(
+                        "cursor from a scan at another timestamp".into(),
+                    ));
+                }
+            },
+        };
+        self.db.scan_in(&self.view, false, self.ts, key, req)
+    }
+}
+
+/// A scan cursor: the commit timestamp its scan reads at, then the last
+/// storage key it returned.
+fn split_cursor(c: &[u8]) -> Result<(u64, &[u8])> {
+    match c.split_first_chunk::<8>() {
+        Some((ts, key)) => Ok((u64::from_be_bytes(*ts), key)),
+        None => Err(Error::InvalidArgument("malformed scan cursor".into())),
+    }
+}
+
+pub(crate) fn read_record(
+    view: &ReadView,
+    ks: &KeyspaceDef,
+    pk_enc: &[u8],
+) -> Result<Option<Record>> {
+    // Decoded in place, so the stored bytes are copied once, not twice.
+    let stored = view.get_with(&layout::record_key(ks.id, pk_enc), |b| {
+        b.map(StoredRecord::decode).transpose()
+    })??;
+    match stored {
+        None => Ok(None),
+        Some(s) => Ok(Some(to_record(ks, Tuple::decode(pk_enc)?, s)?)),
+    }
+}
+
+fn to_record(ks: &KeyspaceDef, pk: Tuple, s: StoredRecord) -> Result<Record> {
+    let mut keys = Vec::with_capacity(s.keys.len());
+    for (id, k) in &s.keys {
+        keys.push((ks.index_by_id(*id)?.name.clone(), k));
+    }
+    keys.sort();
+    let keys = keys
+        .into_iter()
+        .map(|(index, k)| {
+            Ok(IndexKey {
+                index,
+                key: Tuple::decode(k)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Record {
+        pk,
+        value: s.value,
+        version: s.version,
+        keys,
+    })
+}

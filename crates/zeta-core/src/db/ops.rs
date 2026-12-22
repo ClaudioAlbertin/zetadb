@@ -1,0 +1,305 @@
+//! What one operation does to records, their versions and their index
+//! entries.
+
+use crate::catalog::{Catalog, KeyspaceDef};
+use crate::error::{Error, Result};
+use crate::layout;
+use crate::limits::{MAX_KEY_BYTES, MAX_KEYS_PER_RECORD, MAX_VALUE_BYTES};
+use crate::lsm::WriteView;
+use crate::record::StoredRecord;
+use crate::tuple::Tuple;
+use crate::types::{
+    IndexKey, Target, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome, apply_add,
+    check_add, encode_number,
+};
+
+use super::changes::{ChangeAt, note_change, unnote_change};
+
+/// A well-formed transaction within one write. Storage errors are `Err`;
+/// everything else is an outcome, and an aborted one leaves writes in `w`
+/// for the caller to discard.
+/// `feed`: as for [`apply`].
+pub(crate) fn txn_in(
+    w: &mut WriteView,
+    cat: &Catalog,
+    txn: &Txn,
+    version: &mut u64,
+    feed: Option<u64>,
+) -> Result<TxnOutcome> {
+    let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
+    let mut failed = Vec::new();
+    for (i, c) in txn.conditions.iter().enumerate() {
+        match condition_version(w, cat, c) {
+            Ok(current_version) => {
+                if !c.cond.holds(current_version) {
+                    failed.push((
+                        TxnPart::Condition(i),
+                        Error::ConditionFailed { current_version },
+                    ));
+                }
+            }
+            Err(e) if fatal(&e) => return Err(e),
+            Err(e) => failed.push((TxnPart::Condition(i), e)),
+        }
+    }
+    if !failed.is_empty() {
+        return Ok(TxnOutcome::Aborted(failed));
+    }
+    let mut outcomes = Vec::with_capacity(txn.ops.len());
+    for (i, op) in txn.ops.iter().enumerate() {
+        match apply(w, cat, op, version, feed) {
+            Ok(o) => outcomes.push(o),
+            Err(e) if fatal(&e) => return Err(e),
+            Err(e) => return Ok(TxnOutcome::Aborted(vec![(TxnPart::Op(i), e)])),
+        }
+    }
+    Ok(TxnOutcome::Committed(outcomes))
+}
+
+/// The current version of the record a transaction condition names.
+fn condition_version(w: &WriteView, cat: &Catalog, c: &TxnCondition) -> Result<Option<u64>> {
+    let ks = cat.get(&c.keyspace)?;
+    let pk_enc = match &c.target {
+        Target::Pk(pk) => encode_key(pk)?,
+        Target::Unique { index, key } => {
+            let idx = ks.index(index)?;
+            if !idx.unique {
+                return Err(Error::InvalidArgument(format!(
+                    "a condition by index needs a unique index; {index} is not unique"
+                )));
+            }
+            let key_enc = key.encode();
+            if key_enc.len() > MAX_KEY_BYTES {
+                return Err(Error::LimitExceeded("key size"));
+            }
+            match w.get(&layout::unique_entry_key(ks.id, idx.id, &key_enc))? {
+                None => return Ok(None),
+                Some(pk) => pk,
+            }
+        }
+    };
+    match w.get(&layout::record_key(ks.id, &pk_enc))? {
+        Some(b) => Ok(Some(StoredRecord::decode(&b)?.version)),
+        None if matches!(c.target, Target::Unique { .. }) => Err(Error::Corruption(
+            "a unique index entry points to a missing record".into(),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Validate and encode a primary or secondary key.
+pub(super) fn encode_key(t: &Tuple) -> Result<Vec<u8>> {
+    if t.is_empty() {
+        return Err(Error::InvalidArgument(
+            "keys need at least one component".into(),
+        ));
+    }
+    let enc = t.encode();
+    if enc.len() > MAX_KEY_BYTES {
+        return Err(Error::LimitExceeded("key size"));
+    }
+    Ok(enc)
+}
+
+type KeySet = Vec<(u16, Vec<u8>)>;
+
+/// Validate keys and convert them into a sorted, duplicate-free key set.
+fn resolve_keys(ks: &KeyspaceDef, keys: &[IndexKey]) -> Result<KeySet> {
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        let idx = ks.index(&k.index)?;
+        out.push((idx.id, encode_key(&k.key)?));
+    }
+    out.sort();
+    out.dedup();
+    if out.len() > MAX_KEYS_PER_RECORD {
+        return Err(Error::LimitExceeded("keys per record"));
+    }
+    Ok(out)
+}
+
+/// Apply one op inside a write transaction. All validation happens before
+/// the first mutation, so a failed op leaves no trace. `feed` is the
+/// commit timestamp to record the change at in the keyspace's change feed
+/// (R-CDC-1); `None` in a cross-range prepare, whose resolve records it.
+pub(super) fn apply(
+    w: &mut WriteView,
+    cat: &Catalog,
+    op: &WriteOp,
+    version: &mut u64,
+    feed: Option<u64>,
+) -> Result<WriteOutcome> {
+    let ks = cat.get(op.keyspace())?;
+    let (pk, cond) = match op {
+        WriteOp::Put { pk, cond, .. }
+        | WriteOp::AddKeys { pk, cond, .. }
+        | WriteOp::RemoveKeys { pk, cond, .. }
+        | WriteOp::Delete { pk, cond, .. }
+        | WriteOp::Add { pk, cond, .. } => (pk, cond),
+    };
+    let pk_enc = encode_key(pk)?;
+    // Stateless validation.
+    let request_keys = match op {
+        WriteOp::Put { value, keys, .. } => {
+            if value.len() > MAX_VALUE_BYTES {
+                return Err(Error::LimitExceeded("value size"));
+            }
+            keys.as_ref().map(|k| resolve_keys(ks, k)).transpose()?
+        }
+        WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => {
+            Some(resolve_keys(ks, keys)?)
+        }
+        WriteOp::Add { min, max, .. } => {
+            check_add(*min, *max)?;
+            None
+        }
+        WriteOp::Delete { .. } => None,
+    };
+    // Stateful checks.
+    let rkey = layout::record_key(ks.id, &pk_enc);
+    let (current, current_ts) = w.get_ts_with(&rkey, |b| match b {
+        Some((t, b)) => StoredRecord::decode(b).map(|r| (Some(r), Some(t))),
+        None => Ok((None, None)),
+    })??;
+    let current_version = current.as_ref().map(|r| r.version);
+    // The change feed entry to move, and where to (R-CDC-1): the record's
+    // latest state is at its version's commit timestamp, or this commit's
+    // if this commit wrote it.
+    let feed = feed.filter(|_| ks.changes).map(|ts| ChangeAt {
+        ts,
+        prev: current_ts.map(|t| t.unwrap_or(ts)),
+    });
+    if let Some(c) = cond
+        && !c.holds(current_version)
+    {
+        return Err(Error::ConditionFailed { current_version });
+    }
+    let old_keys: KeySet = current.as_ref().map(|r| r.keys.clone()).unwrap_or_default();
+    let (new_keys, value) = match op {
+        WriteOp::Put { value, .. } => (
+            request_keys.unwrap_or_else(|| old_keys.clone()),
+            value.clone(),
+        ),
+        WriteOp::Add {
+            delta, min, max, ..
+        } => {
+            let sum = apply_add(current.as_ref().map(|r| &r.value[..]), *delta, *min, *max)?;
+            if let Some(c) = &feed {
+                note_change(w, ks.id, &pk_enc, c, true)?;
+            }
+            *version += 1;
+            w.insert(
+                &rkey,
+                &StoredRecord {
+                    version: *version,
+                    keys: old_keys,
+                    value: encode_number(sum).to_vec(),
+                }
+                .encode(),
+            )?;
+            return Ok(WriteOutcome::Added {
+                version: *version,
+                value: sum,
+            });
+        }
+        WriteOp::AddKeys { .. } | WriteOp::RemoveKeys { .. } => {
+            let cur = current.ok_or(Error::NotFound)?;
+            let req = request_keys.expect("validated above");
+            let mut merged: KeySet = if matches!(op, WriteOp::AddKeys { .. }) {
+                old_keys.iter().chain(req.iter()).cloned().collect()
+            } else {
+                old_keys
+                    .iter()
+                    .filter(|k| !req.contains(k))
+                    .cloned()
+                    .collect()
+            };
+            merged.sort();
+            merged.dedup();
+            if merged.len() > MAX_KEYS_PER_RECORD {
+                return Err(Error::LimitExceeded("keys per record"));
+            }
+            (merged, cur.value)
+        }
+        WriteOp::Delete { .. } => {
+            if current.is_none() {
+                return Ok(WriteOutcome::Deleted { existed: false });
+            }
+            update_index_entries(w, ks, &pk_enc, &old_keys, &Vec::new())?;
+            if let Some(c) = &feed {
+                if current_ts == Some(None) && w.base().get(&rkey)?.is_none() {
+                    // Created by this commit and gone again: nothing
+                    // changed, so the feed stays as the commit found it.
+                    unnote_change(w, ks.id, &pk_enc, c.ts)?;
+                } else {
+                    note_change(w, ks.id, &pk_enc, c, false)?;
+                }
+            }
+            w.remove(&rkey)?;
+            return Ok(WriteOutcome::Deleted { existed: true });
+        }
+    };
+    update_index_entries(w, ks, &pk_enc, &old_keys, &new_keys)?;
+    if let Some(c) = &feed {
+        note_change(w, ks.id, &pk_enc, c, true)?;
+    }
+    *version += 1;
+    w.insert(
+        &rkey,
+        &StoredRecord {
+            version: *version,
+            keys: new_keys,
+            value,
+        }
+        .encode(),
+    )?;
+    Ok(WriteOutcome::Written { version: *version })
+}
+
+/// Move the record's index entries from `old` to `new`. Checks unique
+/// constraints before mutating anything.
+fn update_index_entries(
+    w: &mut WriteView,
+    ks: &KeyspaceDef,
+    pk_enc: &[u8],
+    old: &KeySet,
+    new: &KeySet,
+) -> Result<()> {
+    let added: Vec<_> = new.iter().filter(|k| !old.contains(k)).collect();
+    let removed: Vec<_> = old.iter().filter(|k| !new.contains(k)).collect();
+    for (id, key) in &added {
+        let idx = ks.index_by_id(*id)?;
+        if idx.unique
+            && let Some(owner) = w.get(&layout::unique_entry_key(ks.id, *id, key))?
+            && owner != pk_enc
+        {
+            return Err(Error::UniqueViolation {
+                index: idx.name.clone(),
+            });
+        }
+    }
+    for (id, key) in removed {
+        let unique = ks.index_by_id(*id)?.unique;
+        let k = if unique {
+            layout::unique_entry_key(ks.id, *id, key)
+        } else {
+            layout::nonunique_entry_key(ks.id, *id, key, pk_enc)
+        };
+        w.remove(&k)?;
+    }
+    for (id, key) in added {
+        if ks.index_by_id(*id)?.unique {
+            w.insert(&layout::unique_entry_key(ks.id, *id, key), pk_enc)?;
+        } else {
+            w.insert(&layout::nonunique_entry_key(ks.id, *id, key, pk_enc), &[])?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn locked_error(l: crate::types::CrossOutcome) -> Error {
+    match l {
+        crate::types::CrossOutcome::Locked { anchor, id, age } => Error::Locked { anchor, id, age },
+        other => unreachable!("first_lock returns Locked, not {other:?}"),
+    }
+}
