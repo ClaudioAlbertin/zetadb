@@ -121,7 +121,7 @@ the snapshot is fresh enough (§3.4).
 
 | Part | What it does |
 |---|---|
-| network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. |
+| network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. A node serves at most 4096 client connections. |
 | input queue | A bounded queue (16384) per replica thread for writes, schema changes and Raft messages from peers. The same number bounds the client requests a node works on at once, on any path (§ limits). |
 | replica threads | One per core, and no more than there are ranges. Each batches its ranges' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). |
 | log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs. With `--ack memory`, jobs count as written once queued. |

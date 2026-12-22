@@ -198,6 +198,9 @@ pub struct Config {
     pub max_batch: usize,
     pub max_batch_bytes: usize,
     pub max_inflight_per_conn: usize,
+    /// Client connections served at once (R-LAT-2); peers' do not count.
+    /// Not a setting operators see; tests shrink it.
+    pub max_client_conns: usize,
     /// Deadline for requests that do not set one.
     pub default_timeout: Duration,
     /// Raft tick. Elections take 10 to 20 ticks.
@@ -244,6 +247,7 @@ impl Default for Config {
             max_batch: 1024,
             max_batch_bytes: 4 << 20,
             max_inflight_per_conn: 1024,
+            max_client_conns: 4096,
             default_timeout: Duration::from_secs(5),
             tick: Duration::from_millis(100),
             tuning: Tuning::default(),
@@ -293,6 +297,9 @@ pub fn stateful_set_peers(
     Ok((u64::from(ordinal) + 1, peers))
 }
 
+/// Where a request's result goes.
+type ReplyTx = oneshot::Sender<Result<Reply, Error>>;
+
 /// Input for the replica thread. Everything but the node-wide ones names
 /// its range.
 enum Input {
@@ -305,20 +312,14 @@ enum Input {
         op: Prepared,
         bytes: usize,
         deadline: Instant,
-        reply: oneshot::Sender<Result<Reply, Error>>,
+        reply: ReplyTx,
     },
-    CreateKeyspace(
-        u32,
-        String,
-        Vec<IndexDef>,
-        bool,
-        oneshot::Sender<Result<Reply, Error>>,
-    ),
-    CreateIndex(u32, String, IndexDef, oneshot::Sender<Result<Reply, Error>>),
+    CreateKeyspace(u32, String, Vec<IndexDef>, bool, ReplyTx),
+    CreateIndex(u32, String, IndexDef, ReplyTx),
     /// Register a client session (R-API-6).
-    RegisterSession(u32, u128, oneshot::Sender<Result<Reply, Error>>),
+    RegisterSession(u32, u128, ReplyTx),
     /// Change the meta range's table of nodes (R-REPL-4b).
-    Nodes(u32, pb::NodesRequest, oneshot::Sender<Result<Reply, Error>>),
+    Nodes(u32, pb::NodesRequest, ReplyTx),
     Read(u32, oneshot::Sender<Result<(), Error>>),
     /// Hand off leadership (R-HA-4), then stop; acknowledged when done.
     Shutdown(smpsc::Sender<()>),
@@ -409,6 +410,8 @@ struct Ctx {
     dbs: Vec<Arc<Db>>,
     /// Client requests being worked on, at most `input_queue` (R-LAT-2).
     requests: AtomicUsize,
+    /// Client connections that may still be opened.
+    client_conns: Arc<Semaphore>,
     /// Recoveries of cross-range transactions this node started: by a
     /// coordinator whose step's outcome was unknown or that gave way to
     /// another transaction, or for a lock whose holder seemed gone
@@ -947,6 +950,7 @@ impl Server {
         }
         let ctx = Arc::new(Ctx {
             requests: AtomicUsize::new(0),
+            client_conns: Arc::new(Semaphore::new(cfg.max_client_conns)),
             cross_recoveries: AtomicU64::new(0),
             feed_reads: AtomicU64::new(0),
             hlc: hlc.clone(),
@@ -1085,45 +1089,36 @@ impl Server {
             .await
             .unwrap_or(false);
         }
+        if !stopped {
+            tracing::warn!("the replica threads did not stop in time");
+        }
         if let Some(c) = &self.clean_stop
             && stopped
         {
             c.finish().await;
         }
-        self.accept.abort();
-        if let Some(a) = &self.admin {
-            a.abort();
+        self.stop_tasks();
+    }
+
+    /// Stop the listeners, with their connections, and the background tasks.
+    fn stop_tasks(&self) {
+        let optional = [
+            &self.admin,
+            &self.announce,
+            &self.zone_report,
+            &self.removal_check,
+        ];
+        for task in [&self.accept, &self.disk_budget, &self.stale_sweep]
+            .into_iter()
+            .chain(optional.into_iter().flatten())
+        {
+            task.abort();
         }
-        if let Some(a) = &self.announce {
-            a.abort();
-        }
-        if let Some(a) = &self.zone_report {
-            a.abort();
-        }
-        if let Some(a) = &self.removal_check {
-            a.abort();
-        }
-        self.disk_budget.abort();
-        self.stale_sweep.abort();
     }
 
     /// Stop abruptly, as in a crash: no hand-off.
     pub fn kill(self) {
-        self.accept.abort();
-        if let Some(a) = &self.admin {
-            a.abort();
-        }
-        if let Some(a) = &self.announce {
-            a.abort();
-        }
-        if let Some(a) = &self.zone_report {
-            a.abort();
-        }
-        if let Some(a) = &self.removal_check {
-            a.abort();
-        }
-        self.disk_budget.abort();
-        self.stale_sweep.abort();
+        self.stop_tasks();
         let _ = self.input.send(Input::Kill);
     }
 }
@@ -1194,7 +1189,7 @@ struct Driver {
 type Batch = Vec<(Token, Prepared)>;
 
 enum Waiter {
-    Write(oneshot::Sender<Result<Reply, Error>>),
+    Write(ReplyTx),
     Read(oneshot::Sender<Result<(), Error>>),
 }
 
@@ -1746,13 +1741,7 @@ impl Driver {
 
     /// Queue a write or a transaction for the range's next entry, which
     /// the pass proposes once it has drained its inputs (group commit).
-    fn batch(
-        &mut self,
-        range: u32,
-        op: Prepared,
-        bytes: usize,
-        reply: oneshot::Sender<Result<Reply, Error>>,
-    ) {
+    fn batch(&mut self, range: u32, op: Prepared, bytes: usize, reply: ReplyTx) {
         let (batch, batch_bytes) = &self.batches[range as usize];
         if batch.len() >= self.cfg.max_batch || batch_bytes + bytes > self.cfg.max_batch_bytes {
             self.flush_batch(range);
@@ -1927,14 +1916,17 @@ fn check_log_dir(cfg: &Config) -> Result<(), Error> {
     }
     let refuse = |why: String| {
         Err(Error::InvalidArgument(format!(
-            "{why}; the data directory {} and the log directory {} must be used together              (a node that never held data may start over with both empty)",
+            "{why}; the data directory {} and the log directory {} must be used \
+             together (a node that never held data may start over with both empty)",
             cfg.data.display(),
             log_dir.display()
         )))
     };
     if holds(&cfg.data, "raft-") {
-        return refuse("the data directory holds log segments (raft-*.log): move them to the                        log directory"
-            .into());
+        return refuse(
+            "the data directory holds log segments (raft-*.log): move them to the log directory"
+                .into(),
+        );
     }
     match (holds(&cfg.data, "state-"), holds(log_dir, "raft-")) {
         (true, false) => refuse("the data directory has state but the log directory no log".into()),
@@ -2701,6 +2693,13 @@ fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
     wire::encode_frame(buf, &node_frame(Body::Replica(m)));
 }
 
+fn error_response(e: &Error) -> pb::Response {
+    pb::Response {
+        result: Some(pb::response::Result::Error(wire::error_to_pb(e))),
+        ..Default::default()
+    }
+}
+
 async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
     let Some(first) = read_frame(&mut stream, |t| node_frame_limit(t, false)).await else {
@@ -2714,6 +2713,23 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
         let _ = send_probe_reply(&mut stream, ctx.probe_reply(ask)).await;
         return;
     }
+    // A connection that opens with a request is a client's. Peers are never
+    // refused: the cluster needs them.
+    let _client = match &first.0 {
+        Body::Request(req) => match ctx.client_conns.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                let mut buf = BytesMut::new();
+                let e = Error::Overloaded {
+                    retry_after_ms: None,
+                };
+                wire::response_frame(&mut buf, req.id, error_response(&e));
+                let _ = stream.write_all(&buf).await;
+                return;
+            }
+        },
+        _ => None,
+    };
     let mut first = Some(first);
     let (rd, mut wr) = stream.into_split();
     let mut rd = BufReader::with_capacity(256 << 10, rd);
@@ -2837,14 +2853,9 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
             let start = Instant::now();
             let mut op = metrics::INVALID;
             let id = req.id;
-            let resp = match execute(&ctx, req, raw, &mut op).await {
-                Ok(r) => r,
-                Err(e) => pb::Response {
-                    id: 0,
-                    result: Some(pb::response::Result::Error(wire::error_to_pb(&e))),
-                    ..Default::default()
-                },
-            };
+            let resp = execute(&ctx, req, raw, &mut op)
+                .await
+                .unwrap_or_else(|e| error_response(&e));
             let code = match &resp.result {
                 Some(pb::response::Result::Error(e)) => Some(e.code),
                 _ => None,
@@ -2905,6 +2916,44 @@ async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<
             Ok(())
         }
     }
+}
+
+/// Whether a write waits its turn in the pacer (R-LAT-4). Of a
+/// transaction across ranges only the prepare does, which carries its
+/// data and holds no lock in this range yet: the steps after it release
+/// locks, so holding them back would only make others wait longer.
+fn is_paced(op: &BatchOp) -> bool {
+    match op {
+        BatchOp::Write(_) | BatchOp::Txn(_) => true,
+        BatchOp::Cross(c) => matches!(c, CrossOp::Prepare { .. }),
+    }
+}
+
+/// Queue a write of `bytes` for the replica of `range`, once storage can
+/// take it. Its bytes count against the node's budget while it waits.
+async fn submit_write(
+    ctx: &Ctx,
+    range: u32,
+    op: BatchOp,
+    origin: Option<zeta_core::Origin>,
+    bytes: usize,
+    deadline: Instant,
+    reply: ReplyTx,
+) -> Result<(), Error> {
+    let held = Reserved::new(&ctx.admission, bytes)?;
+    if is_paced(&op) {
+        pace(ctx, range, bytes, deadline).await?;
+    }
+    // Encoded here, on this task, not on the replica thread.
+    let op = Prepared::new(op, origin);
+    let write = Input::Write {
+        range,
+        op,
+        bytes,
+        deadline,
+        reply,
+    };
+    submit_reserved(ctx, write, held)
 }
 
 /// Queue a client request for the replica thread, if admission allows.
@@ -3217,12 +3266,15 @@ async fn run_waiting(
                 // committed before answering so (R-PART-6); elsewhere, the
                 // request reached this node without asking to be
                 // forwarded, and the answer stands.
+                // A node that cannot check says why, not that the keyspace
+                // does not exist.
                 confirmed = true;
                 let meta = layout::META_RANGE;
-                if ctx.leaders[meta as usize].load(Ordering::Relaxed) != ctx.id
-                    || read_permit(ctx, meta, deadline).await.is_err()
-                    || ctx.locate(&k).is_none()
-                {
+                let leads = ctx.leaders[meta as usize].load(Ordering::Relaxed) == ctx.id;
+                if leads {
+                    read_permit(ctx, meta, deadline).await?;
+                }
+                if !leads || ctx.locate(&k).is_none() {
                     return Err(Error::KeyspaceNotFound(k));
                 }
             }
@@ -3789,58 +3841,19 @@ async fn run(
                     result: Some(R::Txn(wire::txn_outcome_to_pb(o))),
                 });
             }
-            let held = Reserved::new(&ctx.admission, bytes)?;
-            pace(ctx, range, bytes, deadline).await?;
-            // Encoded here, on this task, not on the replica thread.
-            let op = Prepared::new(BatchOp::Txn(txn), origin);
-            submit_reserved(
-                ctx,
-                Input::Write {
-                    range,
-                    op,
-                    bytes,
-                    deadline,
-                    reply: tx,
-                },
-                held,
-            )?;
+            submit_write(ctx, range, BatchOp::Txn(txn), origin, bytes, deadline, tx).await?;
         }
         Op::Cross(c) => {
             let bytes = c.encoded_len() + 64;
             let (_, op) = wire::cross_from_pb(c)?;
-            let held = Reserved::new(&ctx.admission, bytes)?;
-            let op = Prepared::new(BatchOp::Cross(op), None);
-            submit_reserved(
-                ctx,
-                Input::Write {
-                    range,
-                    op,
-                    bytes,
-                    deadline,
-                    reply: tx,
-                },
-                held,
-            )?;
+            submit_write(ctx, range, BatchOp::Cross(op), None, bytes, deadline, tx).await?;
         }
         write => {
             // What the write carries (value, keys, names), plus a fixed
             // cost per write.
             let bytes = write.encoded_len() + 64;
             let op = wire::write_op_from_pb(write)?;
-            let held = Reserved::new(&ctx.admission, bytes)?;
-            pace(ctx, range, bytes, deadline).await?;
-            let op = Prepared::new(BatchOp::Write(op), origin);
-            submit_reserved(
-                ctx,
-                Input::Write {
-                    range,
-                    op,
-                    bytes,
-                    deadline,
-                    reply: tx,
-                },
-                held,
-            )?;
+            submit_write(ctx, range, BatchOp::Write(op), origin, bytes, deadline, tx).await?;
         }
     }
     // A write: wait for its result, but not past the deadline. Once it was
@@ -3932,16 +3945,7 @@ async fn write_many_inner(
     let mut out: Vec<Option<pb::Response>> = vec![None; n];
     while let Some(r) = set.join_next().await {
         let (i, r) = r.map_err(|e| Error::Unavailable(format!("a batched write failed: {e}")))?;
-        // Leadership moved: the whole batch goes to the new leader, where
-        // the writes already applied are answered from their sessions.
-        if let Err(e @ Error::NotLeader { .. }) = r {
-            return Err(e);
-        }
-        out[i] = Some(r.unwrap_or_else(|e| pb::Response {
-            id: 0,
-            ts: 0,
-            result: Some(pb::response::Result::Error(wire::error_to_pb(&e))),
-        }));
+        out[i] = Some(r.unwrap_or_else(|e| error_response(&e)));
     }
     // Invariant: every task above sent its index once.
     Ok(out
@@ -4155,21 +4159,11 @@ async fn cross_at(
     }
     // Led here, or no leader known: run it here (answered `NotLeader`
     // if this node does not lead the range).
-    let bytes = 256;
-    let held = Reserved::new(&ctx.admission, bytes)?;
+    let bytes = wire::cross_to_pb(op, range).encoded_len() + 64;
     let (tx, rx) = oneshot::channel();
-    submit_reserved(
-        ctx,
-        Input::Write {
-            range,
-            // A copy: one refused as overloaded is tried again.
-            op: Prepared::new(BatchOp::Cross(op.clone()), None),
-            bytes,
-            deadline,
-            reply: tx,
-        },
-        held,
-    )?;
+    // A copy: one refused as overloaded is tried again.
+    let op = BatchOp::Cross(op.clone());
+    submit_write(ctx, range, op, None, bytes, deadline, tx).await?;
     match tokio::time::timeout_at(deadline.into(), rx).await {
         Ok(Ok(r)) => match r? {
             Reply::Cross(o) => Ok(o),

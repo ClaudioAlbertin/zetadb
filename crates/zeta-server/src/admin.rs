@@ -244,9 +244,9 @@ fn metrics(ctx: &Ctx) -> String {
     ctx.metrics.render(&mut out);
     let _ = writeln!(
         out,
-        "# HELP zeta_admitted_requests Requests admitted and not yet answered by the replica threads.\n\
+        "# HELP zeta_admitted_requests Requests queued for the replica threads.\n\
          # TYPE zeta_admitted_requests gauge\nzeta_admitted_requests {}\n\
-         # HELP zeta_admitted_bytes Bytes of those requests.\n\
+         # HELP zeta_admitted_bytes Bytes of those requests, and of writes waiting to be paced.\n\
          # TYPE zeta_admitted_bytes gauge\nzeta_admitted_bytes {}",
         ctx.admission.count.load(Ordering::Relaxed),
         ctx.admission.bytes.load(Ordering::Relaxed),

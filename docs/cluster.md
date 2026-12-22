@@ -154,8 +154,9 @@ Main metrics:
 - `zeta_range_*{range}`: each range's replication progress on this
   node.
 - `zeta_ready`: the same as `/readyz`.
-- `zeta_admitted_requests` and `zeta_admitted_bytes`: work admitted and
-  in progress.
+- `zeta_admitted_requests` and `zeta_admitted_bytes`: requests
+  queued for the replica threads, and their bytes with those of writes
+  waiting to be paced.
 - `zeta_storage_*`: memtable, level sizes and compaction debt (with
   `--ack memory`, also how far the log is ahead of its fsyncs, which
   `zeta_log_unsynced_jobs` shows on its own). When

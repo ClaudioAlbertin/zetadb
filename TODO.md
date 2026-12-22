@@ -679,34 +679,12 @@ How to use it:
 
 ## Issues
 
-- T-096 · 2026-12-22 · Bugs found in a review of the whole code, by
-  reading; none reproduced by a test yet:
-  - **Transactions across ranges are never paced** (R-LAT-4), nor is
-    their size charged to the admission budget (R-LAT-2): in the server's
-    `run`, `coordinate` is called before the `Reserved` and `pace` that a
-    transaction in one range goes through, and `cross_at` charges a flat
-    256 bytes per step run on this node, whatever it carries.
-  - **A batched write can report the wrong outcome.** The client's
-    `write_many_in` hands back a raw `SessionExpired`, where a single
-    write registers a new session and goes again, or answers
-    `Unavailable` if it may have run (R-API-5, R-API-6). Noting
-    `maybe_executed` is not enough: a batch answered `NotLeader` may have
-    run in part, since each of its writes is proposed on its own.
-  - **A keyspace can be reported missing when the node could not check.**
-    `run_waiting` turns every failure of `read_permit` on the meta range,
-    a timeout or an overload included, into `KeyspaceNotFound`.
-  - **Client connections are not limited** (the admin port's are, at 64);
-    each holds a 256 KiB read buffer and two tasks.
-  - `Subscription::page` in the client retries `SnapshotExpired` and
-    `Overloaded` with no deadline.
-  - Small: two errors of `check_log_dir` contain long runs of spaces; the
-    help of `zeta_admitted_requests` says "not yet answered", but a
-    request is released once a replica thread takes it; `Server::stop`
-    logs nothing when the replica threads miss its 5 s deadline.
-  - Unconfirmed, in consensus code (gated): `confirmed` and
-    `leader_commit` are not reset when a vote request, rather than an
-    append or heartbeat, brings the new term; `check_role` misses
-    leadership lost and regained between two calls.
+- T-096 · 2026-12-22 · **Needs the owner (gated)**: two possible faults in
+  consensus code, found by reading and not reproduced: `confirmed` and
+  `leader_commit` are not reset when a vote request, rather than an
+  append or heartbeat, brings the new term; `check_role` misses
+  leadership lost and regained between two calls, which could leave reads
+  unanswered.
 
 - T-097 · 2026-12-22 · Refactoring after the first week's changes, with no
   change in behaviour, each step its own commit:

@@ -3324,6 +3324,101 @@ async fn requests_past_the_node_limit_are_refused_at_once() {
     }
 }
 
+/// Past its limit of client connections, a node answers a new one's first
+/// request `Overloaded` and closes it; a connection that ends makes room.
+// spec: R-LAT-2
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_past_the_limit_are_refused() {
+    use zeta_proto::pb;
+    let server = Server::start(Config {
+        max_client_conns: 2,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let ask = || pb::request::Op::Topology(pb::TopologyRequest::default());
+    let connect = || tokio::net::TcpStream::connect(server.addr);
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let mut s = connect().await.unwrap();
+        let r = raw_call_on(&mut s, None, ask()).await;
+        assert!(matches!(r.result, Some(pb::response::Result::Topology(_))));
+        open.push(s);
+    }
+    let mut s = connect().await.unwrap();
+    let r = raw_call_on(&mut s, None, ask()).await;
+    let Some(pb::response::Result::Error(e)) = r.result else {
+        panic!("served past the limit: {r:?}");
+    };
+    let e = zeta_proto::error_from_pb(e);
+    assert!(matches!(e, Error::Overloaded { .. }), "{e:?}");
+    // Those within the limit are still served.
+    raw_call_on(&mut open[0], None, ask()).await;
+    drop(open.pop());
+    for _ in 0..500 {
+        let mut s = connect().await.unwrap();
+        let r = raw_call_on(&mut s, None, ask()).await;
+        if matches!(r.result, Some(pb::response::Result::Topology(_))) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("a closed connection gave no room");
+}
+
+/// Transactions across ranges slow down with storage as other writes do:
+/// with memtables that fill faster than they are flushed, some wait.
+// spec: R-LAT-4, R-TXN-6
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_range_transactions_are_paced() {
+    let names = three_keyspaces_in_three_ranges(4);
+    let server = Server::start(Config {
+        ranges: 4,
+        db: DbOptions {
+            memtable_bytes: 16 << 10,
+            max_frozen: 1,
+            ..DbOptions::default()
+        },
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let admin = server.admin_addr.unwrap();
+    // No other write runs, so any that was paced is one of these.
+    for round in 0..100u64 {
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..32u64 {
+            let c = c.clone();
+            let put = |ks: &String| WriteOp::Put {
+                keyspace: ks.clone(),
+                pk: tuple![round, i],
+                value: vec![1; 8 << 10],
+                keys: None,
+                cond: None,
+            };
+            let t = Txn {
+                conditions: vec![],
+                ops: vec![put(&names[0]), put(&names[1])],
+            };
+            tasks.spawn(async move { c.txn(&t).await });
+        }
+        while let Some(r) = tasks.join_next().await {
+            let r = r.unwrap();
+            assert!(matches!(r, Ok(TxnOutcome::Committed(_))), "{r:?}");
+        }
+        let (_, m) = admin_get(admin, "/metrics").await;
+        if metric(&m, "zeta_paced_writes_total") > 0 {
+            return;
+        }
+    }
+    panic!("no transaction was ever paced");
+}
+
 /// Cross-range transactions abandoned with a part prepared (a coordinator
 /// that gave up while overloaded never resolved them) are recovered by
 /// the range's leader in the background, without waiting for a request to

@@ -6563,3 +6563,36 @@ cost of the pattern an application needs on ScyllaDB; its experimental
 Raft tables (2026.2), which still have no transactions across partitions.
 Nodes run with `--developer-mode`, since iotune is not run first; its I/O
 scheduler then has no per-disk limits.
+
+## E-0207 · 2026-12-22 · Discovery · Overload and unknown outcomes, where the paths had split
+
+A review of the whole code found four faults with one cause: a request
+that can take several paths through the code was protected on one of them
+and not on the others.
+
+- **Transactions across ranges were never paced** (R-LAT-4), and a step
+  run on its own node counted as 256 bytes whatever it carried. Every
+  write now goes through one function, `submit_write`, which reserves its
+  bytes, paces it and queues it. Of a transaction's steps only the
+  prepare is paced: it carries the data, and holds no lock in its range
+  until it runs. A resolve releases locks, so holding it back would make
+  other transactions wait without sparing storage anything. The cost is
+  that a paced prepare can keep the locks of its siblings in other
+  ranges for longer; the alternative, pacing at the coordinator, would go
+  by the storage of a node that may lead none of the ranges.
+- **A batched write could be reported as never run when it may have
+  been.** `write_many` handed back `SessionExpired` as it came. It now
+  treats each write as one sent alone. The server no longer answers
+  `NotLeader` for a whole batch of which a part ran: each write has its
+  own answer.
+- **Client connections had no limit.** A node now serves at most 4096.
+  The limit is a constant, not a setting. It applies once a connection's
+  first frame shows it to be a client's, because peers share the port and
+  must never be locked out.
+- **A subscription waited for ever on busy servers**, and now gives up
+  after the client's timeout.
+
+Also fixed, without a test: the meta range's leader answered that a
+keyspace does not exist when it had failed to make sure of it. It takes a
+stale read of an unknown keyspace just as the leader loses its quorum,
+and two attempts at a test did not hit it.

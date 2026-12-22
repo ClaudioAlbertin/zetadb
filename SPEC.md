@@ -716,6 +716,9 @@ Latency targets, measured at the server and excluding the client's network hop:
   queue is bounded. The hint, `retry_after_ms`, is given when the server
   knows the wait: a write refused by pacing (R-LAT-4) is told when the
   writes admitted before it will have gone. A full queue gives no hint.
+  A node also limits its client connections: past the limit, a new one's
+  first request is answered `Overloaded` and the connection closed.
+  Connections between nodes are never refused.
 
 ### 4.2 Eliminated latency hazards [DECIDED in principle]
 
@@ -746,7 +749,10 @@ Latency targets, measured at the server and excluding the client's network hop:
   shrinks, rather than letting the debt reach the hard limit where writes
   stop. A write that cannot be admitted in time to commit before its
   deadline is rejected at once with `Overloaded`, unexecuted (R-LAT-2,
-  R-API-5), and a rejected write does not delay later ones. The hard
+  R-API-5), and a rejected write does not delay later ones. A transaction
+  across ranges is paced as each range prepares its part, before the part
+  locks anything there; the steps that end it, which release locks, never
+  wait. The hard
   limits remain only as a backstop. The pacing is deterministic: it
   depends only on the debts, times and write sizes it is given (E-0071).
 
