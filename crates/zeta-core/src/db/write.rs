@@ -179,8 +179,7 @@ impl Db {
             self.locks.before(batch.locks);
             Ok(results)
         })?;
-        guard.last_version = batch.n.version;
-        guard.next_expiry_ms = batch.n.next_expiry_ms;
+        guard.count(&batch.n);
         guard.sessions.clock = batch.clock;
         guard.locks = batch.locks;
         self.locks.after(batch.locks);
@@ -208,7 +207,7 @@ impl Db {
             self.purge_markers(w, &cat, prev, ts)?;
             record_applied(self.sys, w, at, ts)
         })?;
-        guard.next_expiry_ms = n.next_expiry_ms;
+        guard.count(&n);
         self.committed(&mut guard, at, ts);
         Ok(())
     }

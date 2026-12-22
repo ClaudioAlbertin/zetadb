@@ -251,6 +251,7 @@ fn resolve(
         for k in &i.locks {
             w.remove(&layout::lock_key(sys, k))?;
         }
+        crate::db::released(w, &i.locks, n)?;
         // Invariant: the count covers every lock laid.
         *locks = locks
             .checked_sub(i.locks.len() as u64)

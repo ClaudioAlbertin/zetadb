@@ -6665,3 +6665,26 @@ Records can be given a time to live (R-API-9). The choices, all
 has eight bytes more; one without stays in format 1 and costs nothing.
 The range's system keyspace gains index 13. On the wire, `PutRequest` and
 `AddRequest` gain `ttl_ms`, and `Record` gains `expires_at_ms`.
+
+## E-0210 · 2026-12-22 · Discovery · A locked record must not hold up expiry
+
+The review of E-0209 found that a record due to expire, but held locked by
+a cross-range transaction, was counted like any other. A transaction may
+lock 256 records, and one left by a vanished coordinator holds them for
+ten seconds or more. That many due records filled the budget of every
+entry, so nothing else in the range expired. Each entry read them all
+again, and an idle leader proposed an entry at every tick for records that
+could not go.
+
+A locked record is now passed over for good, and the bound on the next
+expiry moves past it. Releasing the lock lowers the bound again. The
+budget counts only records deleted. It has to: a replica that restarted
+begins at the index's first entry and meets locked records that the others
+have passed, and with a shared budget the two would delete different
+records. For the same reason a limit on the number passed over is not
+possible, but each is looked at once, and there are only as many as there
+are locks.
+
+The 4 MiB limit also counted only values. It now counts whole records:
+1000 records with 64 keys of 1 KiB each would otherwise have been one
+entry's work.

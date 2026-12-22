@@ -20,9 +20,11 @@ use super::changes::{ChangeAt, note_change, unnote_change};
 pub(crate) struct Counters {
     /// The last version assigned.
     pub version: u64,
-    /// No record of the range expires before this (R-API-9); some may
-    /// expire later than it says.
+    /// No record of the range expires before this (R-API-9), except ones
+    /// held locked past their expiry; some may expire later than it says.
     pub next_expiry_ms: u64,
+    /// Whether there may be such locked records before it.
+    pub expiry_passed_locked: bool,
 }
 
 /// A well-formed transaction within one write. Storage errors are `Err`;

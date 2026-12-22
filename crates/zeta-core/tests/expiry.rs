@@ -279,6 +279,82 @@ fn an_entry_deletes_a_bounded_number_of_bytes() {
     assert_eq!(l.live(), 0);
 }
 
+/// Keys count towards those bytes: deleting a record deletes its index
+/// entries.
+// spec: R-API-9, R-LAT-3
+#[test]
+fn keys_count_towards_the_bytes_an_entry_deletes() {
+    let mut l = Log::new();
+    for pk in 0..100u64 {
+        let mut op = put(pk, Some(100));
+        if let WriteOp::Put { keys, .. } = &mut op {
+            let long = "k".repeat(900);
+            let key = |i| IndexKey::new("uniq", tuple![pk, i, long.as_str()]);
+            *keys = Some((0..64u64).map(key).collect());
+        }
+        l.write(0, op).unwrap();
+    }
+    l.advance(1_000);
+    assert!((20..40).contains(&l.live()), "{} are left", l.live());
+    l.advance(1_001);
+    assert_eq!(l.live(), 0);
+}
+
+/// Records that a transaction holds locked past their expiry, however many
+/// and large, do not keep others from expiring, nor have the range look at
+/// them again until they are released.
+// spec: R-API-9, R-TXN-6, R-LAT-3
+#[test]
+fn locked_records_do_not_hold_up_the_others() {
+    let mut l = Log::new();
+    let locked = 0..200u64;
+    for pk in locked.clone() {
+        let mut op = put(pk, Some(100));
+        if let WriteOp::Put { value, .. } = &mut op
+            && pk < 8
+        {
+            *value = vec![0; zeta_core::limits::MAX_VALUE_BYTES];
+        }
+        l.write(0, op).unwrap();
+    }
+    for pk in 1_000..1_010 {
+        l.write(0, put(pk, Some(100))).unwrap();
+    }
+    let exists = |pk| TxnCondition {
+        keyspace: "a".into(),
+        target: Target::Pk(tuple![pk]),
+        cond: Condition::Exists,
+    };
+    let prepare = CrossOp::Prepare {
+        id: 9,
+        anchor: 0,
+        age: 1,
+        part: Txn {
+            conditions: locked.map(exists).collect(),
+            ops: vec![],
+        },
+        participants: vec![0, 1],
+    };
+    let r = l.cross(50, prepare);
+    assert!(matches!(r, CrossOutcome::Prepared { .. }), "{r:?}");
+    l.write(200, put(5_000, None)).unwrap();
+    assert_eq!(l.get(1_009), None);
+    // Nothing left to propose an entry for.
+    assert_eq!(l.db.next_expiry_ms(), u64::MAX);
+    let resolve = CrossOp::Resolve {
+        id: 9,
+        commit: false,
+        at: 0,
+        ts: 0,
+    };
+    l.cross(300, resolve);
+    assert_eq!(l.db.next_expiry_ms(), START_MS + 100);
+    for ms in 301..304 {
+        l.advance(ms);
+    }
+    assert_eq!(l.live(), 1);
+}
+
 /// A replica that restarts, or gets its state by snapshot, goes on
 /// expiring the same records as the others.
 // spec: R-API-9, R-VER-5

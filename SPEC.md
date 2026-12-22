@@ -415,10 +415,12 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     records, plus one for each operation it carries, so that expiry keeps
     up with any rate of writes; one that carries nothing but a timestamp
     deletes at most 1000 *(tbd)*. Either stops once it has read 4 MiB
-    *(tbd)* of them. Records due beyond that stay until later entries.
+    *(tbd)* of them, keys included. Records due beyond that stay until
+    later entries.
   - **Locked records.** A record locked by a cross-range transaction
     (R-TXN-6), or whose unique keys are, is left until an entry after the
-    lock is released.
+    lock is released. Until then it counts towards no limit, holds up no
+    other record, and has no entry proposed for it.
 
 ### 3.2 Consistency [PROPOSED]
 

@@ -461,7 +461,8 @@ example together with index keys, a condition, or in a transaction.
 - **Timing.** A record is never deleted early by the cluster's clock,
   which is as exact as the nodes' clocks agree. It normally goes within
   about a tenth of a second of its expiry; if a great many records expire
-  at the same moment, the last of them take longer. Until it is deleted,
+  at the same moment, the last of them take longer, and a record that a
+  transaction is using goes when that is over. Until it is deleted,
   reads return it. If a record must not be used past its time, compare
   `expires_at_ms` with your clock.
 - **Every `put` sets the expiry anew.** To keep a session alive, put it

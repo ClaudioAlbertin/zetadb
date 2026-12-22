@@ -1196,7 +1196,8 @@ the server and by simulated time in the simulator.
   every replica.
 - **Due records** (R-API-9). With nothing in flight, the leader also
   proposes an `Advance` at the first tick that finds a record due to
-  expire, since applying the entry deletes it (§3.11).
+  expire, since applying the entry deletes it (§3.11), and again at each
+  tick while more are due than one entry may delete.
 - **On demand** (E-0154). For 10 s after the leader's server last served a
   session or bounded read as a strong one for lack of freshness
   (`RangeStatus::stale_reads_at`), the driver sets `Replica::want_fresh`,
@@ -1526,7 +1527,11 @@ flowchart LR
 - **Falling behind.** `zeta_range_expiry_lag_seconds` reports how long the
   earliest due record has waited.
 - **Locks.** A record that a cross-range transaction holds locked is
-  passed over and stays the first in the index.
+  passed over, and the bound moves past it. When a resolve releases it,
+  `released` lowers the bound to its expiry again (E-0210). Neither limit
+  counts such records, because replicas can differ in which ones they
+  come across: one that restarted meanwhile starts from the index's first
+  entry.
 - **Cross-range transactions.** The prepare computes the expiry, from its
   own timestamp. The intent keeps the part's writes to the index of
   expiries with the others, and the resolve applies them.
@@ -1620,7 +1625,7 @@ refuses or delays work instead of running out of memory.
 | Scan page | 1000 records or 4 MiB | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page, an hour at most | a scan not held has the 30 s history window |
 | Change feed pages read at once | 4 per node; a page visits at most 1000 entries (the client asks for 256) | `Overloaded`, retried by the client after 5 ms |
-| Expiry (R-API-9) | 64 records per entry plus one per operation in it, 1000 for an entry with none; 4 MiB of values read | the rest wait for the next entries |
+| Expiry (R-API-9) | 64 records per entry plus one per operation in it, 1000 for an entry with none; 4 MiB of records read, keys included | the rest wait for the next entries |
 | Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed disk budget | free space checked every 10 s | under 10% free, retention at most an hour |
@@ -1656,7 +1661,7 @@ flowchart LR
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
-| Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked |
+| Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB, Galera), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 
@@ -1708,7 +1713,9 @@ flowchart LR
   cross-range transfers adding up (R-VER-7, E-0142).
 - Expiry (R-API-9): a third of the puts have a time to live. Each such
   expiry is one more possible operation in the key's history, not before
-  its time, and once clients stop none may remain. A separate test holds
+  its time, and once clients stop none may remain. Half the cross-range
+  transfers also write one of a few records that expire, so that some are
+  due while locked. A separate test holds
   an idle range's leader to deleting a due record within a few ticks.
 
 **The linearizability checker** reads only client-side records, so it can

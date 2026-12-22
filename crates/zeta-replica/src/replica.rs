@@ -1384,8 +1384,8 @@ impl Replica {
             cdc_retention_ms: self.cdc_retention_ms,
         }
         .encode_to_vec();
-        // Dropped (for instance during a leadership transfer): the next
-        // tick may try again after a second.
+        // Dropped (for instance during a leadership transfer): a later
+        // tick tries again, as for any other.
         let _ = self.node.propose(vec![], data);
     }
 

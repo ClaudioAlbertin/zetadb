@@ -4330,7 +4330,8 @@ async fn reads_in_every_mode_recover_a_locked_cross_range_transaction() {
 #[tokio::test(flavor = "multi_thread")]
 async fn records_expire() {
     use zeta_client::{Event, SubscribeFrom};
-    const TTL: Duration = Duration::from_millis(600);
+    // Long enough for a slow machine to read the records back in.
+    const TTL: Duration = Duration::from_millis(2_000);
     let server = Server::start(Config {
         ranges: 4,
         ..single_node_config()

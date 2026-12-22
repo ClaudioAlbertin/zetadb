@@ -32,6 +32,7 @@ mod read;
 mod snapshot;
 mod write;
 pub(crate) use changes::{ChangeAt, note_change};
+pub(crate) use expiry::released;
 pub use meta::{CatalogInstall, Directory};
 use meta::{load_catalog_version, load_directory, validate_keyspace};
 pub use nodes::{MAX_NODE_CHANGE, MAX_ZONE_BYTES, NodeChange, NodeInfo};
@@ -144,8 +145,9 @@ struct WriterState {
     sessions: Sessions,
     /// The last version assigned.
     last_version: u64,
-    /// No record expires before this (R-API-9).
+    /// As in [`Counters`] (R-API-9).
     next_expiry_ms: u64,
+    expiry_passed_locked: bool,
     /// The last replicated log index applied (0 outside replication).
     applied: u64,
     /// Keys locked by cross-range transactions (R-TXN-6).
@@ -170,7 +172,15 @@ impl WriterState {
         Counters {
             version: self.last_version,
             next_expiry_ms: self.next_expiry_ms,
+            expiry_passed_locked: self.expiry_passed_locked,
         }
+    }
+
+    /// Keep what a commit has counted.
+    fn count(&mut self, n: &Counters) {
+        self.last_version = n.version;
+        self.next_expiry_ms = n.next_expiry_ms;
+        self.expiry_passed_locked = n.expiry_passed_locked;
     }
 }
 
@@ -320,6 +330,7 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
             sessions,
             last_version: meta_u64(LAST_VERSION)?,
             next_expiry_ms: expiry::first_expiry(&view, sys)?,
+            expiry_passed_locked: false,
             applied: meta_u64(APPLIED_INDEX)?,
             locks,
             commit_ts: meta_u64(COMMIT_TS)?,

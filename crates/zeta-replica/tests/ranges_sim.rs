@@ -65,6 +65,10 @@ const FUNDS: i64 = 100;
 const TRANSFERS: usize = 5;
 /// A transfer's record, in its anchor's keyspace: this plus its id.
 const LOG_PK: u64 = 1 << 32;
+/// Where the records that transfers write to expire begin, and how many
+/// there are: few, so that transfers lock ones that are due (R-API-9).
+const LEASE_PK: u64 = 1 << 33;
+const LEASES: usize = 8;
 /// How long a cross-range step waits for its reply.
 const STEP_MS: u64 = 300;
 
@@ -1284,7 +1288,7 @@ impl Sim {
             cond: None,
             ttl_ms: None,
         };
-        let txn = Txn {
+        let mut txn = Txn {
             conditions: Vec::new(),
             ops: vec![
                 add(moves[0]),
@@ -1299,6 +1303,16 @@ impl Sim {
                 },
             ],
         };
+        if self.ttl_rng.chance(1, 2) {
+            txn.ops.push(WriteOp::Put {
+                keyspace: acct_ks(to),
+                pk: tuple![LEASE_PK + self.ttl_rng.below(LEASES) as u64],
+                value: Vec::new(),
+                keys: None,
+                cond: None,
+                ttl_ms: Some(self.ttl_rng.range(1, 1_500)),
+            });
+        }
         let parts = zeta_core::coord::split(&txn, |ks| ks[1..].parse().unwrap());
         let a = zeta_core::coord::Attempt::new(parts, id, self.now);
         for p in a.prepares() {
