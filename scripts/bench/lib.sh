@@ -97,6 +97,7 @@ node() {
 
 # Remove nodes and their data volumes (NAME-data).
 stop() {
+  local n
   for n in "$@"; do
     docker rm -f "$n" >/dev/null 2>&1 || true
     docker volume rm -f "$n-data" >/dev/null 2>&1 || true

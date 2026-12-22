@@ -4,9 +4,9 @@
 # zeta3    three nodes, one Raft group: a write is acknowledged once two of
 #          the three have it fsynced.
 # zeta3r   (on request) three nodes with the records over 12 keyspaces, run
-#          twice: as one range, then as RANGES ranges (default 6) whose
-#          leaders spread over the nodes (R-PART-5). Only the range count
-#          differs. W7 and W8 keyspaces may lie in different ranges, so
+#          once per range count in RANGES (default "1 6"); the leaders of
+#          several ranges spread over the nodes (R-PART-5). Only the range
+#          count differs. W7 and W8 keyspaces may lie in different ranges, so
 #          their transactions may span ranges.
 # zeta1r   (on request) the same on one node, whose replica threads drive
 #          the ranges in parallel, one per core at most.
@@ -21,7 +21,7 @@
 ZETA3="zeta-n1:7400,zeta-n2:7400,zeta-n3:7400"
 
 start_zeta() { # nodes, extra server flags...
-  local n=$1 peers=""
+  local n=$1 i peers=""
   shift
   for i in $(seq 1 "$n"); do peers="$peers${peers:+,}$i=zeta-n$i:7400"; done
   for i in $(seq 1 "$n"); do
@@ -58,7 +58,8 @@ run_ranged() { # nodes
   local n=$1 i r url nodes=()
   for i in $(seq 1 "$n"); do nodes+=("zeta-n$i"); done
   url=$(printf '%s:7400,' "${nodes[@]}")
-  for r in 1 "${RANGES:-6}"; do
+  for r in ${RANGES:-1 6}; do
+    [[ $r =~ ^[1-9][0-9]*$ ]] || { echo "RANGES holds range counts, not $r" >&2; exit 2; }
     echo "== Zeta, $n node(s), 12 keyspaces, $r range(s)"
     start_zeta "$n" --ranges "$r"
     run_bench zeta "zeta-${n}node-${r}ranges" --url "${url%,}" --keyspaces 12
