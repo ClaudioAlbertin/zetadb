@@ -3193,3 +3193,63 @@ async fn a_clean_stop_with_ack_memory_is_recorded_once() {
         "once recovered, a graceful stop records itself"
     );
 }
+
+/// Whether the server closes `s` within two seconds after `bytes` are
+/// written to it, without answering.
+async fn closes_after(s: &mut tokio::net::TcpStream, bytes: &[u8]) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // The server may close before reading all of it.
+    let _ = s.write_all(bytes).await;
+    let mut buf = [0u8; 64];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+fn node_frame(body: zeta_proto::ipb::node_frame::Body) -> bytes::BytesMut {
+    let mut out = bytes::BytesMut::new();
+    zeta_proto::encode_frame(&mut out, &zeta_proto::ipb::NodeFrame { body: Some(body) });
+    out
+}
+
+/// A connection that breaks the framing, or sends what its state does not
+/// allow, is closed without an answer; the server goes on serving others.
+// spec: R-WIRE-1
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_frames_close_the_connection() {
+    use zeta_proto::ipb::{self, node_frame::Body};
+    let (server, c) = start().await;
+    let connect = || async { tokio::net::TcpStream::connect(server.addr).await.unwrap() };
+    // A request longer than the limit, refused from its length.
+    let mut too_long = vec![zeta_proto::FRAME_TAG];
+    let mut n = (zeta_proto::MAX_FRAME_BODY + 1) as u64;
+    while n >= 0x80 {
+        too_long.push((n as u8) | 0x80);
+        n >>= 7;
+    }
+    too_long.extend([n as u8, 0x0A]);
+    assert!(closes_after(&mut connect().await, &too_long).await);
+    // A length longer than a u64 varint.
+    let mut overlong = vec![zeta_proto::FRAME_TAG];
+    overlong.extend([0x80; 10]);
+    overlong.push(0);
+    assert!(closes_after(&mut connect().await, &overlong).await);
+    // Not a frame's tag.
+    assert!(closes_after(&mut connect().await, &[0x0B, 1, 0]).await);
+    // A frame that does not decode: a request field holding a bad varint.
+    let garbage = [zeta_proto::FRAME_TAG, 4, 0x0A, 2, 0x08, 0xff];
+    assert!(closes_after(&mut connect().await, &garbage).await);
+    // A replica message before any hello.
+    let replica = node_frame(Body::Replica(ipb::ReplicaMessage {
+        range: 0,
+        hlc: 1,
+        kind: Some(ipb::replica_message::Kind::Raft(bytes::Bytes::new())),
+    }));
+    assert!(closes_after(&mut connect().await, &replica).await);
+    // A hello with another range count.
+    let hello = node_frame(Body::Hello(ipb::PeerHello { ranges: 9999 }));
+    assert!(closes_after(&mut connect().await, &hello).await);
+    // The server still serves.
+    c.create_keyspace("k", &[]).await.unwrap();
+}

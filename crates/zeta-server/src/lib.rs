@@ -2305,7 +2305,7 @@ async fn probe_peer(addr: &str, ask: &ipb::PeerProbe) -> Option<ipb::PeerProbeRe
         let mut buf = BytesMut::new();
         wire::encode_frame(&mut buf, &node_frame(Body::Probe(ask.clone())));
         s.write_all(&buf).await.ok()?;
-        let body = read_frame(&mut s, MAX_PROBE_FRAME).await?;
+        let body = read_frame(&mut s, |_| MAX_PROBE_FRAME).await?;
         match decode_node_frame(body)? {
             Body::ProbeReply(r) => Some(r),
             _ => None,
@@ -2323,7 +2323,7 @@ async fn answer_probe(
     mut stream: TcpStream,
     reply: impl FnOnce(&ipb::PeerProbe) -> ipb::PeerProbeReply,
 ) {
-    let read = read_frame(&mut stream, MAX_PROBE_FRAME);
+    let read = read_frame(&mut stream, |_| MAX_PROBE_FRAME);
     let Ok(Some(body)) = tokio::time::timeout(Duration::from_secs(2), read).await else {
         return;
     };
@@ -2338,7 +2338,7 @@ async fn send_probe_reply(stream: &mut TcpStream, reply: ipb::PeerProbeReply) ->
     stream.write_all(&buf).await.ok()
 }
 
-/// The largest probe or probe reply accepted.
+/// The largest hello, probe or probe reply accepted.
 const MAX_PROBE_FRAME: usize = 1024;
 
 fn node_frame(body: Body) -> ipb::NodeFrame {
@@ -2351,12 +2351,14 @@ fn decode_node_frame(body: Bytes) -> Option<Body> {
     <ipb::NodeFrame as prost::Message>::decode(body).ok()?.body
 }
 
-/// Read the next frame on a connection (R-WIRE-1): its encoded `Frame`,
-/// of at most `limit` bytes. `None` once the connection ends, or if it
+/// Read the next frame on a connection (R-WIRE-1): its encoded `Frame`.
+/// `limit` gives the largest accepted for the frame's first byte, the tag
+/// of the field its `oneof` holds, so each kind of frame has its own limit
+/// before its body is read. `None` once the connection ends, or if it
 /// breaks the protocol.
 pub(crate) async fn read_frame(
     rd: &mut (impl tokio::io::AsyncRead + Unpin),
-    limit: usize,
+    limit: impl Fn(u8) -> usize,
 ) -> Option<Bytes> {
     let mut prefix = wire::FramePrefix::default();
     let len = loop {
@@ -2364,15 +2366,34 @@ pub(crate) async fn read_frame(
             break n;
         }
     };
-    if len > limit as u64 {
+    if len == 0 {
+        // An empty frame holds nothing, which the caller refuses.
+        return Some(Bytes::new());
+    }
+    let tag = rd.read_u8().await.ok()?;
+    if len > limit(tag) as u64 {
         return None;
     }
     // Grow the buffer as bytes arrive, rather than trusting the length
     // for the allocation.
     let mut body = Vec::with_capacity((len as usize).min(1 << 20));
-    match rd.take(len).read_to_end(&mut body).await {
-        Ok(n) if n as u64 == len => Some(Bytes::from(body)),
+    body.push(tag);
+    match rd.take(len - 1).read_to_end(&mut body).await {
+        Ok(n) if n as u64 == len - 1 => Some(Bytes::from(body)),
         _ => None,
+    }
+}
+
+/// The largest frame a node accepts by its first byte (the `NodeFrame`
+/// field tag): requests up to `MAX_FRAME_BODY`, replica messages up to
+/// `MAX_PEER_FRAME` and only after a hello, hellos and probes up to
+/// `MAX_PROBE_FRAME`, anything else not at all.
+fn node_frame_limit(tag: u8, hello_ok: bool) -> usize {
+    match tag {
+        0x0A => MAX_FRAME_BODY,
+        0x1A if hello_ok => MAX_PEER_FRAME,
+        0x22 | 0x2A | 0x32 => MAX_PROBE_FRAME,
+        _ => 0,
     }
 }
 
@@ -2644,7 +2665,7 @@ fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
 
 async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
-    let Some(first) = read_frame(&mut stream, MAX_FRAME_BODY).await else {
+    let Some(first) = read_frame(&mut stream, |t| node_frame_limit(t, false)).await else {
         return;
     };
     let Some(first) = decode_node_frame(first.clone()).map(|b| (b, first)) else {
@@ -2684,13 +2705,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
         let (frame, raw) = match first.take() {
             Some(f) => f,
             None => {
-                // Only a peer that said hello sends replica frames, which
-                // may be larger than a client's.
-                let limit = if hello_ok {
-                    MAX_PEER_FRAME
-                } else {
-                    MAX_FRAME_BODY
-                };
+                let limit = |t| node_frame_limit(t, hello_ok);
                 let Some(raw) = read_frame(&mut rd, limit).await else {
                     break;
                 };
@@ -2702,7 +2717,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
             }
         };
         let req = match frame {
-            Body::Request(req) if raw.len() <= MAX_FRAME_BODY => req,
+            Body::Request(req) => req,
             Body::Hello(hello) => {
                 if hello.ranges != ctx.cfg.ranges {
                     // A configuration error, which no retry repairs: refuse

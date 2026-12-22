@@ -92,8 +92,9 @@ impl FramePrefix {
                 Err(bad("frame tag"))
             };
         }
-        // A u64 varint has at most ten bytes.
-        if n > 10 {
+        // A u64 varint has at most ten bytes, the tenth holding only the
+        // top bit, as prost requires.
+        if n > 10 || (n == 10 && b > 1) {
             return Err(bad("frame length"));
         }
         self.len |= u64::from(b & 0x7f) << (7 * (n - 1));
@@ -1370,5 +1371,32 @@ mod tests {
         };
         assert!(pb::Frame::decode(&out[at + 1..at + 1 + len]).is_ok());
         assert!(FramePrefix::default().push(0x0B).is_err());
+    }
+
+    /// A length longer than a u64 varint is refused, as prost refuses it.
+    // spec: R-WIRE-1
+    #[test]
+    fn an_overlong_frame_length_is_refused() {
+        let push_all = |bytes: &[u8]| {
+            let mut p = FramePrefix::default();
+            let mut last = Ok(None);
+            for &b in bytes {
+                last = p.push(b);
+                if !matches!(last, Ok(None)) {
+                    break;
+                }
+            }
+            last
+        };
+        let mut max = vec![FRAME_TAG];
+        max.extend([0xff; 9]);
+        max.push(0x01);
+        assert_eq!(push_all(&max).unwrap(), Some(u64::MAX));
+        let mut over = max.clone();
+        *over.last_mut().unwrap() = 0x02;
+        assert!(push_all(&over).is_err());
+        let mut long = vec![FRAME_TAG];
+        long.extend([0x80; 10]);
+        assert!(push_all(&long).is_err());
     }
 }

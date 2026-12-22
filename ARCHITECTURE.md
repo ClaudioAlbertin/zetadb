@@ -1471,8 +1471,10 @@ varint length and one `Frame` (E-0192):
  +------+----------------+------------------------------------------+
 ```
 
-The reader checks the length against the limit (8 MiB for clients, 32 MiB
-on a peer connection after its hello) before reading the body. Requests
+The reader checks the length against a limit chosen by the frame's first
+byte, the tag of its `oneof` field (`node_frame_limit`): 8 MiB for a
+request, 32 MiB for a replica message and only after the hello, 1 KiB for
+a hello or probe. It does so before reading the rest of the body. Requests
 carry their own `id` (`fixed64`), which the response echoes; they are
 multiplexed and may complete out of order. Nodes decode every frame as
 `ipb::NodeFrame`, a superset of the public `pb::Frame`:

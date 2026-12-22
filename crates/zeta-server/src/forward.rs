@@ -79,7 +79,7 @@ impl Conn {
         let reader = tokio::spawn(async move {
             let mut rd = BufReader::with_capacity(64 << 10, rd);
             loop {
-                let Some(body) = crate::read_frame(&mut rd, MAX_FRAME_BODY).await else {
+                let Some(body) = crate::read_frame(&mut rd, |_| MAX_FRAME_BODY).await else {
                     break;
                 };
                 let Ok(pb::Frame {
@@ -284,7 +284,9 @@ mod tests {
             let (s, _) = l.accept().await.unwrap();
             let (rd, mut wr) = s.into_split();
             let mut rd = BufReader::new(rd);
-            let body = crate::read_frame(&mut rd, MAX_FRAME_BODY).await.unwrap();
+            let body = crate::read_frame(&mut rd, |_| MAX_FRAME_BODY)
+                .await
+                .unwrap();
             let Some(pb::frame::Body::Request(req)) = pb::Frame::decode(body).unwrap().body else {
                 panic!("not a request");
             };

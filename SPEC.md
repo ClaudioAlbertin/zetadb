@@ -506,9 +506,13 @@ keeps the guarantee of R-CONS-1.
     one `Frame`, whose `oneof` holds a request or a response. Nothing is
     encoded by hand. A request carries its own `id`, which its response
     echoes; frames are multiplexed and pipelined over one connection, and
-    responses may arrive out of order. A frame longer than 8 MiB is
-    refused from its length, before its body is read, by closing the
-    connection; so is a frame that does not decode.
+    responses may arrive out of order. A frame is refused from its
+    length and its first byte (the tag of the field its `oneof` holds),
+    before the rest of its body is read, by closing the connection: a
+    request over 8 MiB, a replica message over 32 MiB or before the
+    hello, a hello or probe over 1 KiB. So is a frame that does not
+    decode. A `Frame` has one field, so a conforming encoder writes that
+    field's tag first.
 
     ```text
     0x0A | varint length | Frame { request | response }

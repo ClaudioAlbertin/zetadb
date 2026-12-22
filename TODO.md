@@ -529,6 +529,10 @@ How to use it:
   the owner wants the whole API reachable through gRPC or HTTP, and the
   `zeta` command to grow beyond node management (reads, writes, scans,
   schema) once it does.
+- T-089 · 2026-12-22 · When the gRPC gateway (T-069, R-WIRE-5) is built,
+  decide what `Request.id` and `Request.no_forward` mean there (E-0192).
+  Most likely the gateway ignores `id`, since gRPC matches answers to
+  calls itself, and decides `no_forward` on its own.
 
 - T-003 · 2026-12-17 · Scans at 5 M keys: 2.3-3.9 k ops/s against
   RocksDB's 5.2 k, point reads close. Profile; likely the block cache
