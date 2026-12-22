@@ -6294,7 +6294,7 @@ nothing got slower.
 Affects: E-0190, R-PERF-5.
 
 E-0190 left one request out per connection, so the connections were the
-only concurrency. The first remote session (T-089) showed the cost: with
+only concurrency. The first remote session (T-090) showed the cost: with
 5 ms fsyncs and a jittery network, 64 connections with one request each
 kept the servers under 40% CPU, so no run reached a capacity. The owner
 asked for runs with 64 connections and no practical limit on requests in
@@ -6323,7 +6323,7 @@ Reverses part of E-0159.
 The owner removed MyRocks from the benchmark targets; MariaDB is
 compared with InnoDB only, and Galera stays on request. MyRocks had been
 set up but never measured: its image build was untested (T-072) and it
-did not run remotely (T-089). The load generator loses
+did not run remotely (T-090). The load generator loses
 `--maria-engine`, and the MariaDB target creates its tables in the
 default engine. What research/myrocks.md says about RocksDB under a SQL
 server still informs Zeta's storage engine.
