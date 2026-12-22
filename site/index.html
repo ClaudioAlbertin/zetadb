@@ -154,7 +154,7 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .sc{display:block;width:100%;height:auto}
 .sc .ax{stroke:#2c3240}.sc .gl{stroke:#1b1f29}
 .sc text{font:12px Inter,system-ui,sans-serif;fill:#6b7183}
-.sc .pt text{fill:#9AA0AE}.sc .pt.z text{fill:#F3F1EC;font-weight:600}
+.sc .pt text{fill:#9AA0AE}.sc .pt .nt{fill:#5d6375;font-size:11px}.sc .pt.z text{fill:#F3F1EC;font-weight:600}
 .sc .fr{fill:none;stroke:#4C6FFF;stroke-width:1.5;stroke-dasharray:5 4;opacity:.7}
 .sc .dom{fill:rgba(76,111,255,.04)}
 .wk{display:flex;gap:4px;margin:0 0 6px -10px;overflow-x:auto;scrollbar-width:none}
@@ -607,6 +607,7 @@ for ev := range sub.Events() {
     'Mixed':[['Zeta',46.8,5.6],['Postgres',34.7,34.2],['MariaDB',35.3,38],['Redis',6.5,24],['SQLite',0.9,30],['TiKV',11.1,42]],
     'Transfer':[['Zeta',28.4,5.2],['Postgres',15.2,36.3],['MariaDB',18.2,24]],
     'Range scan':[['Zeta',5.9,21.7],['Postgres',7.9,82.7],['MariaDB',6.7,84],['Redis',2.2,52],['SQLite',6.3,123],['TiKV',2.5,72]]};
+  var NOTE={'Redis':'all data in RAM'};
   var wcur='Transactions on hot records';
   function scatter(){
     var sl0=$('#pcr .wk')?$('#pcr .wk').scrollLeft:0,pts=S[wcur],VW=Math.max(300,Math.min(900,$('#pcr').clientWidth)),nar=VW<600,VH=nar?320:360,L=nar?70:84,R=12,T=12,B=46,lg=Math.log10;
@@ -623,15 +624,16 @@ for ev := range sub.Events() {
     h+='<text x="14" y="'+((T+VH-B)/2)+'" text-anchor="middle" transform="rotate(-90 14 '+((T+VH-B)/2)+')">'+(nar?'p99, lower →':'p99 latency, lower →')+'</text>';
     /* frontier: points no other point beats on both */
     var fr=pts.filter(function(a){return !pts.some(function(b){return b!==a&&b[1]>=a[1]&&b[2]<=a[2]})}).sort(function(a,b){return a[1]-b[1]});
-    var d='M'+L+' '+Y(fr[0][2]);fr.forEach(function(f,i){d+=' L'+X(f[1])+' '+Y(f[2]);if(i<fr.length-1)d+=' L'+X(f[1])+' '+Y(fr[i+1][2])});d+=' L'+X(fr[fr.length-1][1])+' '+(VH-B);
+    var cs=[[L,Y(fr[0][2])]];fr.forEach(function(f,i){cs.push([X(f[1]),Y(f[2])]);if(i<fr.length-1)cs.push([X(f[1]),Y(fr[i+1][2])])});cs.push([X(fr[fr.length-1][1]),VH-B]);var d='M'+cs.map(function(c){return c[0]+' '+c[1]}).join(' L');
     h+='<path class="dom" d="'+d+' L'+L+' '+(VH-B)+' Z"/><path class="fr" d="'+d+'"/>';
     /* labels: try right, left, below, above; skip spots that hit a dot or a label */
     var dots=pts.map(function(q){return [X(q[1]),Y(q[2])]}),boxes=[];
-    function hit(b){return boxes.some(function(o){return b[0]<o[2]&&b[2]>o[0]&&b[1]<o[3]&&b[3]>o[1]})||dots.some(function(d){return d[0]>b[0]-6&&d[0]<b[2]+6&&d[1]>b[1]-6&&d[1]<b[3]+6})}
-    pts.slice().sort(function(a,b){return a[0]==='Zeta'?-1:b[0]==='Zeta'?1:0}).forEach(function(q){var z=q[0]==='Zeta',x=X(q[1]),y=Y(q[2]),w=q[0].length*(z?7.4:6.8),c=[[x+11,y-7,'start'],[x-11-w,y-7,'end'],[x-w/2,y+9,'middle'],[x-w/2,y-23,'middle']],k;
-      for(k=0;k<c.length;k++){var b=[c[k][0],c[k][1],c[k][0]+w,c[k][1]+14];if(b[0]>=L-4&&b[2]<=VW-2&&!hit(b))break}if(k===c.length)k=0;
+    function ov(a,b){return Math.max(0,Math.min(a[2],b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[3],b[3])-Math.max(a[1],b[1]))}
+    function hit(b){var o=0;boxes.forEach(function(x){o+=ov(b,x)});dots.forEach(function(d){o+=ov(b,[d[0]-6,d[1]-6,d[0]+6,d[1]+6])});for(var n=1;n<cs.length;n++)o+=ov(b,[Math.min(cs[n-1][0],cs[n][0])-2,Math.min(cs[n-1][1],cs[n][1])-2,Math.max(cs[n-1][0],cs[n][0])+2,Math.max(cs[n-1][1],cs[n][1])+2]);if(b[0]<L-4)o+=1e4*(L-4-b[0]);if(b[2]>VW-2)o+=1e4*(b[2]-VW+2);return o}
+    pts.slice().sort(function(a,b){return a[0]==='Zeta'?-1:b[0]==='Zeta'?1:0}).forEach(function(q){var z=q[0]==='Zeta',nt=NOTE[q[0]]?(nar?'all in RAM':NOTE[q[0]]):'',x=X(q[1]),y=Y(q[2]),w=q[0].length*(z?7.4:6.8)+(nt?nt.length*5.9+6:0),c=[[x+11,y-7,'start'],[x-11-w,y-7,'end'],[x-w/2,y+9,'middle'],[x-w/2,y-23,'middle']],k;
+      var best=1e18;c.forEach(function(cc,n){var o=hit([cc[0],cc[1],cc[0]+w,cc[1]+14]);if(o<best-.5){best=o;k=n}});
       var bx=c[k][0],tx=c[k][2]==='start'?bx:c[k][2]==='end'?bx+w:bx+w/2;boxes.push([bx,c[k][1],bx+w,c[k][1]+14]);
-      h+='<g class="pt'+(z?' z':'')+'"><circle cx="'+x+'" cy="'+y+'" r="'+(z?7:5)+'" fill="'+(z?'#4C6FFF':'#7d8396')+'"/><text x="'+tx+'" y="'+(c[k][1]+11)+'" text-anchor="'+c[k][2]+'">'+q[0]+'</text></g>'});
+      h+='<g class="pt'+(z?' z':'')+'"><circle cx="'+x+'" cy="'+y+'" r="'+(z?7:5)+'" fill="'+(z?'#4C6FFF':'#7d8396')+'"/><text x="'+tx+'" y="'+(c[k][1]+11)+'" text-anchor="'+c[k][2]+'">'+q[0]+(nt?'<tspan class="nt" dx="6">'+nt+'</tspan>':'')+'</text></g>'});
     $('#pcr').innerHTML=h+'</svg>';
     $$('#pcr .wk button').forEach(function(b){b.onclick=function(){wcur=b.textContent;scatter()}});$('#pcr .wk').scrollLeft=sl0}
   var lg0=$('#pclg').innerHTML;
