@@ -26,6 +26,16 @@ pub fn seeds(n: u64) -> Vec<u64> {
     }
 }
 
+/// As [`seeds`], plus `found`: seeds the extended tier's fuzzing once
+/// failed on, kept in the fixed set (R-VER-2).
+pub fn seeds_with(n: u64, found: &[u64]) -> Vec<u64> {
+    let mut s = seeds(n);
+    if std::env::var("ZETA_SEED").is_err() {
+        s.extend_from_slice(found);
+    }
+    s
+}
+
 /// Where the seeds start: `ZETA_SEED_BASE`, 0 by default. The extended
 /// tier sets it to run seeds no other run has (SPEC §10.1, R-VER-2).
 pub fn seed_base() -> u64 {

@@ -56,7 +56,6 @@ struct Consumer {
     last: BTreeMap<Tuple, u64>,
     /// Timestamp below which the feed delivers nothing more.
     floor: u64,
-    watermarks: u64,
 }
 
 /// The records of keyspace "a" within the bounds, in the model.
@@ -90,11 +89,14 @@ fn state_at(history: &[(u64, Model)], ts: u64) -> &Model {
 /// prefix, reading pages of random sizes between writes. At every
 /// watermark a consumer's state equals the database's at that timestamp;
 /// each record's changes arrive in commit order, after the consumer's
-/// start and at or below the watermark.
+/// start and at or below the watermark. Once the writes stop, every
+/// consumer catches up to a watermark.
 // spec: R-CDC-1, R-CDC-2, R-CDC-3, R-CDC-4
 #[test]
 fn a_consumer_holds_the_database_state_at_each_watermark() {
-    for seed in seeds(20) {
+    // Each with a consumer that restarted too late to reach a watermark
+    // before the writes ended.
+    for seed in seeds_with(20, &[43_869_195_000_174, 920_723_295_000_013]) {
         let mut rng = SimRng::new(seed);
         let ctx = format!("seed {seed}");
         let vfs = Arc::new(SimVfs::new());
@@ -153,7 +155,6 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                     end,
                     last: BTreeMap::new(),
                     floor,
-                    watermarks: 0,
                 });
             }
             ms += rng.range(0, 300);
@@ -263,18 +264,61 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                             want.keys().collect::<Vec<_>>()
                         );
                         c.floor = w;
-                        c.watermarks += 1;
                         break;
                     }
                 }
             }
         }
         eprintln!("{ctx}: {expiries} cursors expired");
-        for c in &consumers {
-            assert!(
-                c.watermarks > 0 || c.floor > 0,
-                "{ctx}: a consumer reached no watermark"
-            );
+        // With the writes over, every consumer catches up: it reaches a
+        // watermark within a bounded number of pages, holding the
+        // database's state there. One that started or restarted late may
+        // not have reached one during the run.
+        for c in &mut consumers {
+            let mut pages = 0;
+            loop {
+                pages += 1;
+                assert!(pages <= 10_000, "{ctx}: a consumer never caught up");
+                let page = match db.changes(&ChangesRequest {
+                    keyspace: "a".into(),
+                    start: c.start.clone(),
+                    end: c.end.clone(),
+                    from: c.from.clone(),
+                    limit: 100,
+                    upto: None,
+                }) {
+                    Err(Error::CursorExpired) => {
+                        assert!(expiries_possible, "{ctx}: expired within the retention");
+                        c.state.clear();
+                        c.last.clear();
+                        c.from = ChangesFrom::Beginning;
+                        c.floor = 0;
+                        continue;
+                    }
+                    r => r.unwrap(),
+                };
+                for ch in &page.changes {
+                    assert!(
+                        ch.ts > c.floor,
+                        "{ctx}: change at {} not after {}",
+                        ch.ts,
+                        c.floor
+                    );
+                    if let Some(l) = c.last.insert(ch.pk.clone(), ch.ts) {
+                        assert!(ch.ts > l, "{ctx}: {:?} out of commit order", ch.pk);
+                    }
+                    match &ch.record {
+                        Some(r) => c.state.insert(ch.pk.clone(), r.clone()),
+                        None => c.state.remove(&ch.pk),
+                    };
+                }
+                c.from = ChangesFrom::Cursor(page.cursor);
+                if let Some(w) = page.watermark {
+                    let want = records(state_at(&history, w), &c.start, &c.end);
+                    assert!(c.state == want, "{ctx}: caught up at watermark {w}");
+                    break;
+                }
+            }
         }
     }
 }
