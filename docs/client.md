@@ -882,7 +882,7 @@ let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
 
 - `write_many` returns `Ok` with one `Result` per write, each with the
   meaning it has for a single write. The outer error is for a call that
-  sent nothing (a keyspace that does not exist, a batch over 1000).
+  sent no write (a batch over 1000, no node to ask where a keyspace is).
   Each write in a batch is applied at most once, like a single write,
   even when the client sends the batch again.
 - `load` stops at the first write that fails and returns its error. The
