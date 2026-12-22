@@ -505,7 +505,8 @@ How to use it:
   merged outcomes, or each intent its positions in the transaction).
 - T-060 · 2026-12-18 · Cross-range transactions, still to do: forget
   markers of decided transactions after a while (`CrossOp::Forget` exists,
-  nothing proposes it yet, so markers grow without bound); multi-range
+  nothing proposes it yet, so markers grow without bound; the design
+  waits on the owner: proposals/forget-markers.md); multi-range
   strong reads (R-TXN-9); accept cross-range steps
   (`CrossRequest`) only from peers, as today any client can send one
   (a hello alone would not tell them apart, since anything can send
