@@ -171,10 +171,16 @@ How to use it:
     wait until it steps down, within an election timeout (`check_quorum`),
     and only then redirects it. Shorter only with a leadership check while
     waiting; not worth it unless measured;
-  - end-to-end gaps: a `session` read after a cross-range transaction,
-    a lock met on a follower or the leader, the leader's fallback on
-    `SnapshotExpired`, scan pages in a mode across nodes, whether a
-    `bounded` read keeps its bound, and a lagging follower.
+  - end-to-end gaps: ~~a `session` read after a cross-range
+    transaction~~, ~~a lock met on a follower or the leader~~ (in every
+    mode, for a transaction decided at its anchor and not yet applied in
+    another range), ~~scan pages in a mode across nodes~~ (`session` and
+    `bounded`), ~~whether a `bounded` read keeps its bound~~ (its data;
+    the timestamp a leader reports when it serves the read as a strong
+    one is its last commit's, however old), all in `e2e.rs`. Left: the
+    leader's fallback on `SnapshotExpired`, and a lagging follower; the
+    lock tests do not cover a coordinator that dies between steps with
+    the anchor undecided.
 - T-065 · 2026-12-19 · Measure what the change feed index costs writes,
   properly. The single run after E-0133 compared builds twenty commits
   apart, one run each, on a host whose write numbers move by up to 40%,

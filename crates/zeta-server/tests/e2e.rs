@@ -3488,3 +3488,501 @@ async fn cross_range_steps_refused_as_overloaded_are_retried() {
     let (_, m) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
     assert!(m.contains("\nzeta_cross_recoveries_total 0\n"), "{m}");
 }
+
+/// `raw_read`, sent again while the node asked has no leader to name: a
+/// leader change under load is a redirect to retry (R-WIRE-2).
+async fn read_retrying(
+    addr: std::net::SocketAddr,
+    mode: zeta_proto::pb::read_mode::Mode,
+    op: zeta_proto::pb::request::Op,
+    no_forward: bool,
+) -> zeta_proto::pb::Response {
+    use zeta_proto::pb;
+    for _ in 0..200 {
+        let r = raw_read(addr, mode, op.clone(), no_forward).await;
+        match &r.result {
+            Some(pb::response::Result::Error(e)) if e.code == pb::ErrorCode::NotLeader as i32 => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            _ => return r,
+        }
+    }
+    panic!("no leader for 4 s");
+}
+
+/// Three nodes with four ranges, the three keyspaces `ks0..ks2` in three
+/// of them, and a cluster client.
+async fn read_cluster() -> (
+    BTreeMap<u64, Server>,
+    BTreeMap<u64, String>,
+    Vec<String>,
+    Client,
+) {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let nodes = start_nodes(
+        (1..=3)
+            .map(|id| {
+                let cfg = Config {
+                    ranges: 4,
+                    ..node_config(id, &peers, &data)
+                };
+                (id, cfg)
+            })
+            .collect(),
+    )
+    .await;
+    // Every node knows every range's leader, so a redirect names one.
+    // The preferred leaders are settled by then (R-PART-5).
+    for _ in 0..1500 {
+        let leaders = range_leaders(&nodes, 4).await;
+        if (0..4).all(|r| {
+            nodes
+                .values()
+                .all(|s| s.leader_of(r) == leaders[r as usize])
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let names = three_keyspaces_in_three_ranges(4);
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    (nodes, peers, names, c)
+}
+
+/// The value of a `get` response, or the error it came as.
+fn got_value(r: &zeta_proto::pb::Response) -> Option<Vec<u8>> {
+    use zeta_proto::pb;
+    match &r.result {
+        Some(pb::response::Result::Get(g)) => g.record.as_ref().map(|r| r.value.to_vec()),
+        other => panic!("not a read: {other:?}"),
+    }
+}
+
+fn get_op(ks: &str, pk: u64) -> zeta_proto::pb::request::Op {
+    use zeta_proto::{self as wire, pb};
+    pb::request::Op::Get(pb::GetRequest {
+        keyspace: ks.into(),
+        pk: Some(wire::tuple_to_pb(&tuple![pk])),
+    })
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// A `session` read, from any replica, sees every write the session made,
+/// including a transaction across two ranges: both of its writes, whichever
+/// node serves each.
+// spec: R-CONS-4, R-CONS-6, R-TXN-6
+#[tokio::test(flavor = "multi_thread")]
+async fn session_reads_see_a_cross_range_transaction() {
+    use zeta_client::ReadMode;
+    use zeta_proto::pb;
+    let (nodes, peers, names, c) = read_cluster().await;
+    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
+    let session = c.with_read_mode(ReadMode::Session);
+    let put = |ks: &str, i: u64| WriteOp::Put {
+        keyspace: ks.into(),
+        pk: tuple![1u64],
+        value: i.to_be_bytes().to_vec(),
+        keys: None,
+        cond: None,
+    };
+    let mut last = 0;
+    for i in 1..=40u64 {
+        let t = zeta_core::Txn {
+            conditions: vec![],
+            ops: vec![put(&names[0], i), put(&names[1], i)],
+        };
+        assert!(matches!(
+            c.txn(&t).await.unwrap(),
+            zeta_core::TxnOutcome::Committed(_)
+        ));
+        let ts = c.session_ts();
+        assert!(ts > last, "a transaction's timestamp is reported");
+        last = ts;
+        let want = Some(i.to_be_bytes().to_vec());
+        for ks in &names[..2] {
+            let r = session.get(ks, &tuple![1u64]).await.unwrap();
+            assert_eq!(r.map(|r| r.value), want, "{ks}, client, write {i}");
+        }
+        for id in 1..=3 {
+            for ks in &names[..2] {
+                let r = read_retrying(
+                    addr(id),
+                    pb::read_mode::Mode::Session(ts),
+                    get_op(ks, 1),
+                    false,
+                )
+                .await;
+                assert_eq!(got_value(&r), want, "{ks}, node {id}, write {i}");
+                assert!(r.ts >= ts || r.ts == 0, "served at {} below {ts}", r.ts);
+            }
+        }
+    }
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// A `bounded` read never returns data older than its bound: a write
+/// acknowledged longer ago than the bound is in what every replica serves.
+/// (The timestamp reported is not checked: a leader serving the read as a
+/// strong one reports its last commit's, however old, with current data.)
+// spec: R-CONS-4, R-CONS-5
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bounded_read_keeps_its_bound() {
+    use zeta_proto::pb;
+    const BOUND_MS: u32 = 300;
+    // The clocks are one machine's; this allows for scheduling.
+    const SLACK: Duration = Duration::from_millis(100);
+    let (nodes, peers, names, c) = read_cluster().await;
+    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
+    c.put(&names[0], tuple![1u64], 0u64.to_be_bytes().to_vec())
+        .await
+        .unwrap();
+    let first = std::time::Instant::now();
+    // The first write is older than the bound by the time of the first read.
+    tokio::time::sleep(Duration::from_millis(BOUND_MS as u64) + SLACK).await;
+    let acked = Arc::new(std::sync::Mutex::new(vec![(0u64, first)]));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (c, acked, stop, ks) = (c.clone(), acked.clone(), stop.clone(), names[0].clone());
+        tokio::spawn(async move {
+            let mut i = 1u64;
+            while !stop.load(Ordering::Relaxed) {
+                c.put(&ks, tuple![1u64], i.to_be_bytes().to_vec())
+                    .await
+                    .unwrap();
+                acked.lock().unwrap().push((i, std::time::Instant::now()));
+                i += 1;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            i
+        })
+    };
+    let mut reads = 0;
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        for id in 1..=3 {
+            let call = std::time::Instant::now();
+            let r = read_retrying(
+                addr(id),
+                pb::read_mode::Mode::BoundedMs(BOUND_MS),
+                get_op(&names[0], 1),
+                false,
+            )
+            .await;
+            let v = got_value(&r).expect("the key was written before the reads");
+            let v = u64::from_be_bytes(v.try_into().unwrap());
+            // Every write acknowledged before the call, more than the
+            // bound before it, is visible.
+            let due = acked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, at)| {
+                    call.duration_since(*at) > Duration::from_millis(BOUND_MS as u64) + SLACK
+                })
+                .map(|(i, _)| *i)
+                .max();
+            if let Some(due) = due {
+                assert!(
+                    v >= due,
+                    "node {id} served write {v}, but {due} is older than the bound"
+                );
+            }
+            reads += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let written = writer.await.unwrap();
+    assert!(
+        reads > 30 && written > 30,
+        "{reads} reads, {written} writes"
+    );
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// A scan paged through different nodes in a `session` or `bounded` read
+/// is one snapshot, whole: every page at the first page's timestamp, no
+/// row from another write, and a session's scans never go back in time.
+// spec: R-CONS-2, R-CONS-4, R-CONS-6
+#[tokio::test(flavor = "multi_thread")]
+async fn scan_pages_across_nodes_are_one_snapshot() {
+    use zeta_proto::{self as wire, pb};
+    const ROWS: u64 = 12;
+    let (nodes, peers, names, c) = read_cluster().await;
+    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
+    let write_all = |g: u64| {
+        let ops = (0..ROWS)
+            .map(|pk| WriteOp::Put {
+                keyspace: names[0].clone(),
+                pk: tuple![pk],
+                value: g.to_be_bytes().to_vec(),
+                keys: None,
+                cond: None,
+            })
+            .collect();
+        zeta_core::Txn {
+            conditions: vec![],
+            ops,
+        }
+    };
+    c.txn(&write_all(0)).await.unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (c, stop, names) = (c.clone(), stop.clone(), names.clone());
+        tokio::spawn(async move {
+            let mut g = 1u64;
+            while !stop.load(Ordering::Relaxed) {
+                let ops = (0..ROWS)
+                    .map(|pk| WriteOp::Put {
+                        keyspace: names[0].clone(),
+                        pk: tuple![pk],
+                        value: g.to_be_bytes().to_vec(),
+                        keys: None,
+                        cond: None,
+                    })
+                    .collect();
+                let t = zeta_core::Txn {
+                    conditions: vec![],
+                    ops,
+                };
+                assert!(matches!(
+                    c.txn(&t).await.unwrap(),
+                    zeta_core::TxnOutcome::Committed(_)
+                ));
+                g += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            g
+        })
+    };
+    let scan_page = |id: u64, mode: pb::read_mode::Mode, cursor: Vec<u8>| {
+        let ks = names[0].clone();
+        async move {
+            let op = pb::request::Op::Scan(pb::ScanRequest {
+                keyspace: ks,
+                index: String::new(),
+                start: Some(wire::bound_to_pb(&std::ops::Bound::Unbounded)),
+                end: Some(wire::bound_to_pb(&std::ops::Bound::Unbounded)),
+                reverse: false,
+                limit: 3,
+                cursor: cursor.into(),
+            });
+            let r = read_retrying(addr(id), mode, op, false).await;
+            let Some(pb::response::Result::Scan(s)) = r.result else {
+                panic!("{:?}", r.result)
+            };
+            (r.ts, s)
+        }
+    };
+    for mode_name in ["session", "bounded"] {
+        let (mut session_ts, mut last_gen) = (c.session_ts(), 0u64);
+        for round in 0..40u64 {
+            let first_mode = if mode_name == "session" {
+                pb::read_mode::Mode::Session(session_ts)
+            } else {
+                pb::read_mode::Mode::BoundedMs(200)
+            };
+            let wall = now_ms();
+            let mut cursor = Vec::new();
+            let (mut snapshot, mut generation, mut rows) = (None, None, 0u64);
+            for page in 0.. {
+                let id = 1 + (round + page) % 3;
+                // The cursor names the snapshot, whatever the mode.
+                let (ts, s) = scan_page(id, first_mode, cursor.clone()).await;
+                match snapshot {
+                    None => snapshot = Some(ts),
+                    Some(t) => assert_eq!(ts, t, "{mode_name}: page {page} from another snapshot"),
+                }
+                for item in s.items {
+                    let item = wire::scan_item_from_pb(item).unwrap();
+                    let g = u64::from_be_bytes(item.record.value.clone().try_into().unwrap());
+                    assert_eq!(
+                        *generation.get_or_insert(g),
+                        g,
+                        "{mode_name}: a torn page set"
+                    );
+                    rows += 1;
+                }
+                if s.cursor.is_empty() {
+                    break;
+                }
+                cursor = s.cursor.to_vec();
+            }
+            assert_eq!(rows, ROWS, "{mode_name}");
+            let (ts, generation) = (snapshot.unwrap(), generation.unwrap());
+            if mode_name == "session" {
+                assert!(ts >= session_ts, "the session went back in time");
+            } else {
+                assert!(hlc::millis(ts) + 300 >= wall, "older than the bound");
+            }
+            assert!(
+                generation >= last_gen,
+                "{mode_name}: generation {generation} after {last_gen}"
+            );
+            session_ts = session_ts.max(ts);
+            last_gen = generation;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(writer.await.unwrap() > 20);
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// A read in any mode, at the leader or a follower, that meets the lock of
+/// a cross-range transaction whose outcome is decided but not yet applied
+/// in its range waits for it or recovers it: it sees the transaction in
+/// both ranges, never half of it, and never fails.
+// spec: R-TXN-6, R-CONS-4, R-CONS-5
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_in_every_mode_recover_a_locked_cross_range_transaction() {
+    use zeta_core::{CrossOp, CrossOutcome, Txn};
+    use zeta_proto::{self as wire, pb};
+    let (nodes, peers, names, _c) = read_cluster().await;
+    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
+    let (anchor, held) = (
+        placed(addr(1), &names[0]).await,
+        placed(addr(1), &names[1]).await,
+    );
+    assert_ne!(anchor, held);
+    let value = |pk: u64| (pk * 3).to_be_bytes().to_vec();
+    let step = |op: CrossOp, range: u32| async move {
+        let r = raw_call_retrying(
+            addr(1),
+            None,
+            pb::request::Op::Cross(wire::cross_to_pb(&op, range)),
+        )
+        .await;
+        let Some(pb::response::Result::Cross(c)) = r.result else {
+            panic!("{r:?}")
+        };
+        wire::cross_outcome_from_pb(c).unwrap()
+    };
+    let mut pk = 0;
+    // Each case locks a fresh key in `held`, with the outcome committed at
+    // the anchor alone, and reads it in one mode at one node.
+    for mode in ["strong", "session", "bounded", "as_of"] {
+        for node in 1..=3u64 {
+            pk += 1;
+            let id = (1u128 << 100) + pk as u128;
+            let part = |ks: &String| Txn {
+                conditions: vec![],
+                ops: vec![WriteOp::Put {
+                    keyspace: ks.clone(),
+                    pk: tuple![pk],
+                    value: value(pk),
+                    keys: None,
+                    cond: None,
+                }],
+            };
+            let age = now_ms();
+            let CrossOutcome::Prepared { ts: ts_held, .. } = step(
+                CrossOp::Prepare {
+                    id,
+                    anchor,
+                    age,
+                    part: part(&names[1]),
+                    participants: vec![],
+                },
+                held,
+            )
+            .await
+            else {
+                panic!("prepare at the held range")
+            };
+            let CrossOutcome::Prepared { ts: ts_anchor, .. } = step(
+                CrossOp::Prepare {
+                    id,
+                    anchor,
+                    age,
+                    part: part(&names[0]),
+                    participants: vec![anchor, held],
+                },
+                anchor,
+            )
+            .await
+            else {
+                panic!("prepare at the anchor")
+            };
+            let commit_ts = ts_held.max(ts_anchor);
+            step(
+                CrossOp::Resolve {
+                    id,
+                    commit: true,
+                    at: now_ms(),
+                    ts: commit_ts,
+                },
+                anchor,
+            )
+            .await;
+            // Past a bounded read's bound, so it must include the commit.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for ks in &names[..2] {
+                let op = get_op(ks, pk);
+                let r = match mode {
+                    "strong" => {
+                        // A follower redirects a strong read (R-WIRE-2).
+                        let mut to = addr(node);
+                        let mut r = raw_call(to, None, op.clone()).await;
+                        for _ in 0..100 {
+                            let Some(pb::response::Result::Error(e)) = &r.result else {
+                                break;
+                            };
+                            if e.code != pb::ErrorCode::NotLeader as i32 {
+                                break;
+                            }
+                            to = e.message.parse().unwrap_or(to);
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            r = raw_call(to, None, op.clone()).await;
+                        }
+                        r
+                    }
+                    "session" => {
+                        read_retrying(
+                            addr(node),
+                            pb::read_mode::Mode::Session(commit_ts),
+                            op,
+                            false,
+                        )
+                        .await
+                    }
+                    "bounded" => {
+                        read_retrying(addr(node), pb::read_mode::Mode::BoundedMs(50), op, false)
+                            .await
+                    }
+                    _ => {
+                        read_retrying(addr(node), pb::read_mode::Mode::AsOf(commit_ts), op, false)
+                            .await
+                    }
+                };
+                assert_eq!(
+                    got_value(&r),
+                    Some(value(pk)),
+                    "{mode} read of {ks} at node {node}"
+                );
+            }
+        }
+    }
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
