@@ -195,17 +195,42 @@ details .in{padding:0 22px 22px}
 .also.a4 div{font-size:14px}
 /* reliability */
 .toy{border:1px solid var(--line);border-radius:14px;background:var(--bg2);padding:24px}
-.toy svg{width:100%;height:auto;display:block;max-height:250px}
-.toy .nd{cursor:pointer}.toy .nd rect{transition:all .25s}
-.toy .nd.dead rect{stroke:var(--bad);fill:rgba(255,122,122,.07)}
-.toy .nd.dead text{fill:var(--dim)}
-.toy .st{margin-top:12px;padding:14px 16px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:14.5px;color:var(--mute);min-height:92px}
-.toy .st b{color:var(--paper);font-weight:500}.toy .st .ok{color:var(--ok)}.toy .st .no{color:var(--bad)}
-.toy .hint{font:400 12px var(--mono);color:var(--dim);margin-bottom:8px}
+.toy svg{width:100%;height:auto;display:block}
+.toy .hint{font:400 12px var(--mono);color:var(--dim);grid-column:1/-1}
+.rel{margin-top:40px}
+#rep{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:12px 36px;align-items:center;padding:26px 28px}
+#rep .steps{margin:0}
+@media(max-width:860px){#rep{grid-template-columns:1fr}}
+.rel .list{columns:2;column-gap:44px;margin-top:28px}
+.rel .list li{break-inside:avoid}
+@media(max-width:760px){.rel .list{columns:1}}
+.site .box{fill:#0D0F14;stroke:#3a4152;stroke-width:1.5;transition:all .4s}
+.site.lead .box{stroke:var(--acc);fill:rgba(76,111,255,.08)}
+.site.down .box{stroke:var(--bad);fill:rgba(255,122,122,.06)}
+.site .nm{fill:var(--paper);transition:fill .4s}.site.down .nm{fill:var(--dim)}
+.site .ro{fill:var(--dim);transition:fill .4s}.site.lead .ro{fill:var(--acc)}.site.down .ro{fill:var(--bad)}
+.site .sl{fill:none;stroke:#2c3240;stroke-dasharray:3 3;transition:all .3s}
+.site .sl.on{fill:rgba(76,111,255,.22);stroke:var(--acc);stroke-dasharray:none}
+.site .sn{fill:var(--paper);opacity:0;transition:opacity .3s}.site .sn.on{opacity:1}
+.site.down .sl.on{fill:rgba(154,160,174,.12);stroke:#5a6070}
+.steps{list-style:none;padding:0;margin:14px 0 0;counter-reset:st}
+.steps li{counter-increment:st;position:relative;padding:5px 0 5px 30px;font-size:14px;color:var(--dim);transition:color .3s}
+.steps li::before{content:counter(st);position:absolute;left:0;top:6px;width:20px;height:20px;border-radius:50%;border:1px solid var(--line);font:500 11px/18px var(--mono);text-align:center;transition:all .3s}
+.steps li.on{color:var(--paper)}
+.steps li.on::before{border-color:var(--acc);background:var(--acc);color:var(--paper)}
+.steps li.done{color:var(--mute)}
 
 /* engineering */
-.prin{display:grid;grid-template-columns:repeat(3,1fr);gap:22px 16px;margin-top:36px}
-@media(max-width:860px){.prin{grid-template-columns:1fr 1fr}}
+.prin{display:grid;grid-template-columns:repeat(6,1fr);gap:22px 16px;margin-top:36px}
+.prin>div{grid-column:span 2}
+.prin>div:nth-child(4),.prin>div:nth-child(5){grid-column:span 3}
+.prin>.dst{grid-column:1/-1;margin-top:8px;padding:24px 26px;border:1px solid rgba(76,111,255,.45);border-radius:12px;background:linear-gradient(rgba(76,111,255,.09),rgba(76,111,255,.02))}
+.dst b{font-size:19px}
+.dst p{font-size:15px;color:var(--mute);max-width:52em;margin-top:8px}
+.dst ul{list-style:none;padding:0;display:grid;grid-template-columns:repeat(3,1fr);gap:14px 24px;margin-top:18px}
+.dst li{font-size:14px;color:var(--mute);padding-top:10px;border-top:1px solid rgba(76,111,255,.3)}
+.dst li b{display:block;font-size:14.5px;font-weight:500;color:var(--paper);margin-bottom:2px}
+@media(max-width:860px){.prin{grid-template-columns:1fr 1fr}.prin>div,.prin>div:nth-child(4),.prin>div:nth-child(5){grid-column:span 1}.dst ul{grid-template-columns:1fr}}
 @media(max-width:560px){.prin{grid-template-columns:1fr}}
 .prin div{padding-top:16px;border-top:1px solid var(--line)}
 .prin b{display:block;font:600 16px var(--sans);margin-bottom:4px}
@@ -274,7 +299,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 </svg></div>
   <h1>Predictably fast. <em>Hard to break.</em></h1>
   <p class="lede">Zeta is a distributed key-value database built for high throughput and low, steady latency. Every write is on disk in several data centers before it's confirmed, and nothing one client does can stall the rest.</p>
-  <div class="cta"><a class="btn p" href="#model">See how it works</a><a class="btn" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>View on GitHub</a></div>
+  <div class="cta"><a class="btn p" href="#model">See how it works</a><a class="btn" href="#performance">See the numbers</a><a class="btn" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>View on GitHub</a></div>
   <div class="mini">
     <div><b>Fast, and stays fast</b><span>High throughput, a flat tail. No query, client or maintenance job can drag the rest down.</span></div>
     <div><b>Nothing lost</b><span>Synchronous replication across zones or regions, with automatic failover.</span></div>
@@ -339,10 +364,12 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     <div class="r"><div class="d"><b>Update only if unchanged</b>Fails if someone wrote since you read, so concurrent edits never overwrite each other. Nothing is locked.</div><pre><code>db.Put(ctx, "users", zeta.Key(userID), renamed,
     zeta.IfVersion(user.Version))</code></pre></div>
     <div class="r"><div class="d"><b>Add in place</b>Counters change on the server, within bounds you set, so clients updating the same one never conflict.</div><pre><code>db.Add(ctx, "stock", zeta.Key(itemID), -3, zeta.Min(0))</code></pre></div>
-    <div class="r"><div class="d"><b>All or nothing</b>Several writes across any keys, in one round trip. If stock or credit would drop below zero, none of them apply.</div><pre><code>db.Txn(ctx,
+    <div class="r"><div class="d"><b>All or nothing</b>Several writes across any keys, in one round trip. Conditions guard it: here the cart must be unchanged since it was read, the order new, and stock and credit must not drop below zero. If any fails, nothing applies.</div><pre><code>db.Txn(ctx,
+    zeta.Check("carts", zeta.Key(userID), zeta.IfVersion(cart.Version)),
     zeta.AddOp("stock", zeta.Key(itemID), -1, zeta.Min(0)),
     zeta.AddOp("credit", zeta.Key(userID), -price, zeta.Min(0)),
-    zeta.PutOp("orders", zeta.Key(userID, orderID), order))</code></pre></div>
+    zeta.PutOp("orders", zeta.Key(userID, orderID), order,
+        zeta.IfNotExists()))</code></pre></div>
   </div>
   <p class="note">Sketched with the Go client that comes next. Today's client is Rust; the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">client guide</a> covers its API.</p>
 
@@ -412,35 +439,50 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   <div class="eyebrow">Reliability</div>
   <h2>Lose a data center. Lose nothing.</h2>
   <p class="sub">Replication is synchronous: a write is confirmed only once a majority of copies, each in its own zone or region, have it on disk. Systems that confirm first and copy later can lose the latest writes when they fail over. Zeta can't.</p>
-  <div class="split">
-    <div class="toy">
-      <div class="hint">Three nodes, each in its own zone or region. Send a write or a read, click nodes to crash them, then try again.</div>
-      <svg viewBox="0 0 560 230" role="group" aria-label="Three nodes in three sites">
-        <g stroke="#3a4152" stroke-width="2" stroke-dasharray="2 4"><line x1="140" y1="95" x2="420" y2="95"/><line x1="140" y1="95" x2="280" y2="170"/><line x1="420" y1="95" x2="280" y2="170"/></g>
-        <g id="nodes" font-family="JetBrains Mono, monospace" font-size="13" text-anchor="middle"></g>
+  <div class="rel">
+    <div class="toy" id="rep">
+      <div class="hint">Three copies, each in its own zone or region.</div>
+      <svg viewBox="0 0 560 262" role="img" aria-label="Animation: a write is confirmed once two of three sites have it on disk; the leader's site then fails, another takes over with the write intact, and the failed site catches up when it returns." font-family="JetBrains Mono, monospace" text-anchor="middle">
+        <g stroke="#2c3240" stroke-width="1.5" stroke-dasharray="2 4" fill="none"><path d="M280 54V122M280 122H100V140M280 122H460V140M280 122V140"/></g>
+        <rect x="190" y="8" width="180" height="46" rx="10" fill="#12151c" stroke="#3a4152" stroke-width="1.5"/>
+        <text x="280" y="28" fill="#F3F1EC" font-size="15">your app</text>
+        <text id="appst" x="280" y="46" fill="#6b7183" font-size="12.5"></text>
+        <g id="sites"></g>
       </svg>
-      <div class="st" id="st" aria-live="polite"></div>
-      <div class="act" style="margin-top:12px"><button id="wr" type="button">send a write</button><button id="rd" type="button">send a read</button><button id="reset" type="button">reset</button></div>
+      <ol class="steps" id="rsteps">
+        <li>Your app sends a write to the leader, in site A.</li>
+        <li>Site B has it on disk too: a majority. Only now is it confirmed.</li>
+        <li>Site C catches up.</li>
+        <li>Site A goes offline.</li>
+        <li>Site B takes over with every confirmed write, and writes carry on.</li>
+        <li>Site A comes back and catches up.</li>
+      </ol>
     </div>
     <ul class="list">
       <li><b>Automatic failover.</b> A new leader takes over within seconds. Nobody gets paged.</li>
       <li><b>No stale reads.</b> A new leader waits out the old one's lease before it answers.</li>
       <li><b>Corruption is never served.</b> Everything on disk is checksummed, and a bad copy is repaired from a good one.</li>
-      <li><b>Tested by breaking it.</b> Whole clusters run in a simulator that crashes machines, cuts networks and skews clocks at random. Any failure replays exactly.</li>
+      <li><b>Tested by breaking it.</b> Whole clusters run in a simulator that crashes machines, cuts networks and skews clocks at random. <a href="#engineering" style="color:var(--paper)">More below</a>.</li>
     </ul>
   </div>
 </div></section>
 
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
-  <h2>A few rules, applied everywhere.</h2>
+  <h2>The principles behind it.</h2>
   <div class="prin">
     <div><b>Keep it simple</b><span>Fewer moving parts: fewer stalls, fewer bugs, less to tune.</span></div>
     <div><b>Predictable over peak</b><span>A steady p99.9 beats a faster average.</span></div>
     <div><b>Bounded everything</b><span>Every queue and retry has a limit. Overload is refused, never absorbed.</span></div>
     <div><b>Explicit over magic</b><span>Clients name the key, the consistency and the transaction. The server never guesses.</span></div>
-    <div><b>Fast from the start</b><span>Layout, copies, allocations, round trips and disk syncs are designed for speed up front.</span></div>
-    <div><b>Testable by construction</b><span>Time, disk, network and randomness are injected, so the real code runs in a simulator.</span></div>
+    <div><b>Built for performance</b><span>Layout, copies, allocations, round trips and disk syncs are designed for speed up front.</span></div>
+    <div class="dst"><b>Testable by construction: deterministic simulation</b>
+      <p>Time, disk, network and randomness all reach the code through interfaces. So the real database, not a model of it, runs a whole cluster inside one process, on simulated time. A single seed drives every random choice: the same seed always produces the same run, step for step. A rare failure in a distributed system becomes a bug that replays exactly, every time, until it's fixed.</p>
+      <ul>
+        <li><b>It breaks everything</b>Crashes in the middle of a write, half-written disk blocks, failed I/O, lost, duplicated and delayed messages, network splits, drifting clocks.</li>
+        <li><b>It checks everything</b>After every run: no confirmed write lost, no stale read, every copy identical, and every result matching a simple reference model.</li>
+        <li><b>Again and again</b>Every change runs many seeds, and longer runs thousands: far more combinations of failures than a test cluster would meet. Every seed that ever found a bug runs every time.</li>
+      </ul></div>
   </div>
 
   <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
@@ -502,44 +544,45 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     $('#pcr').innerHTML=h}
   pb.forEach(function(b){b.onclick=function(){pc(b.dataset.p)}});pc('ops');
 
-  /* crash toy */
-  var zones=[{n:'site A',x:140,y:95},{n:'site B',x:420,y:95},{n:'site C',x:280,y:170}],pos=[[140,95],[420,95],[280,170]];
-  var dead=[false,false,false],g=$('#nodes'),st=$('#st'),els=[],NS='http://www.w3.org/2000/svg',svg=$('.toy svg'),busy=false,wb=$('#wr'),rb=$('#rd');
-  zones.forEach(function(z,i){
-    var e=document.createElementNS(NS,'g');e.setAttribute('class','nd');e.setAttribute('tabindex','0');e.setAttribute('role','button');
-    e.innerHTML='<rect x="'+(z.x-62)+'" y="'+(z.y-30)+'" width="124" height="60" rx="10" fill="#0D0F14" stroke="#4C6FFF" stroke-width="1.5"/><text x="'+z.x+'" y="'+(z.y-4)+'" fill="#F3F1EC">node '+(i+1)+'</text><text x="'+z.x+'" y="'+(z.y+16)+'" fill="#6b7183" font-size="11">'+z.n+'</text>';
-    function tg(){if(busy)return;dead[i]=!dead[i];draw()}
-    e.addEventListener('click',tg);e.addEventListener('keydown',function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();tg()}});
-    g.appendChild(e);els.push(e)});
-  function alive(){var a=[];dead.forEach(function(d,i){if(!d)a.push(i)});return a}
-  function draw(){var up=alive().length,m;
-    els.forEach(function(e,i){e.classList.toggle('dead',dead[i]);e.setAttribute('aria-label','node '+(i+1)+(dead[i]?', crashed':', running'))});
-    if(up===3)m='<b class="ok">All three running.</b> A write is confirmed once two sites have it on disk.';
-    else if(up===2)m='<b class="ok">One site down.</b> Still a majority, so reads and writes carry on, and every confirmed write is still there.';
-    else if(up===1)m='<b class="ok">Two sites down.</b> Reads and writes pause until another returns. Nothing confirmed is lost, and no stale answer is given.';
-    else m='<b class="no">All stopped.</b> On restart, every confirmed write is recovered.';
-    st.innerHTML=m}
-  function mk(c){var d=document.createElementNS(NS,'circle');d.setAttribute('r','6');d.setAttribute('fill',c);svg.appendChild(d);return d}
-  function tw(d,a,b,done){if(RM){done&&done();return}var s=performance.now();(function f(n){var k=Math.min(1,(n-s)/450);d.setAttribute('cx',a[0]+(b[0]-a[0])*k);d.setAttribute('cy',a[1]+(b[1]-a[1])*k);if(k<1)requestAnimationFrame(f);else done&&done()})(s)}
-  function lock(on){busy=on;wb.disabled=on;rb.disabled=on}
-  function fin(){setTimeout(function(){$$('circle',svg).forEach(function(c){c.remove()});lock(false)},900)}
-  wb.onclick=function(){if(busy)return;var al=alive();
-    if(!al.length){st.innerHTML='<b class="no">All stopped.</b> Nothing can take the write. Reset to try again.';return}
-    lock(true);var ld=al[0],others=al.slice(1);st.innerHTML='Write sent to the leader, node '+(ld+1)+'…';
-    tw(mk('#4C6FFF'),[280,10],pos[ld],function(){
-      if(al.length<2){st.innerHTML='<b class="no">Waiting.</b> Only one site has the write, so it isn\'t confirmed yet.';fin();return}
-      var left=others.length;others.forEach(function(o){tw(mk('#9AA0AE'),pos[ld],pos[o],function(){if(--left===0){
-        st.innerHTML='<b class="ok">Confirmed.</b> '+(others.length+1)+' sites have it on disk. Losing any one of them now loses nothing.';
-        tw(mk('#6fd3a0'),pos[ld],[280,10],fin)}})})})};
-  rb.onclick=function(){if(busy)return;var al=alive();
-    if(!al.length){st.innerHTML='<b class="no">All stopped.</b> Nothing can answer. Reset to try again.';return}
-    lock(true);var ld=al[0];st.innerHTML='Read sent to the leader, node '+(ld+1)+'…';
-    tw(mk('#F3F1EC'),[280,10],pos[ld],function(){
-      if(al.length<2){st.innerHTML='<b class="no">Waiting.</b> Node '+(ld+1)+' can\'t prove it\'s current on its own, so it doesn\'t answer.';fin();return}
-      st.innerHTML='<b class="ok">Answered.</b> The leader holds a lease, so it answers alone, with every confirmed write.';
-      tw(mk('#6fd3a0'),pos[ld],[280,10],fin)})};
-  $('#reset').onclick=function(){if(busy)return;dead=[false,false,false];draw()};
-  draw();
+  /* replication animation */
+  (function(){
+    var NS='http://www.w3.org/2000/svg',CX=[100,280,460],svg=$('#rep svg'),G=$('#sites'),st=$$('#rsteps li'),sites=[];
+    ['A','B','C'].forEach(function(n,i){var c=CX[i],g=document.createElementNS(NS,'g');g.setAttribute('class','site');
+      g.innerHTML='<rect class="box" x="'+(c-78)+'" y="140" width="156" height="116" rx="10"/><text class="nm" x="'+c+'" y="165" font-size="15">site '+n+'</text><text class="ro" x="'+c+'" y="184" font-size="12.5"></text>'
+        +[0,1].map(function(k){var x=c-50+k*54;return '<rect class="sl" x="'+x+'" y="196" width="46" height="30" rx="5"/><text class="sn" x="'+(x+23)+'" y="216" font-size="13">#'+(k+1)+'</text>'}).join('')
+        +'<text x="'+c+'" y="245" font-size="12" fill="#6b7183">on disk</text>';
+      G.appendChild(g);sites.push(g)});
+    function role(i,t,c){sites[i].setAttribute('class','site'+(c?' '+c:''));$('.ro',sites[i]).textContent=t}
+    function fill(i,k){$$('.sl',sites[i])[k-1].classList.add('on');$$('.sn',sites[i])[k-1].classList.add('on')}
+    function app(t,ok){var e=$('#appst');e.textContent=t;e.setAttribute('fill',ok?'#6fd3a0':'#6b7183')}
+    function step(n){st.forEach(function(l,i){l.className=i===n?'on':i<n?'done':''})}
+    function sleep(ms){return new Promise(function(r){setTimeout(r,ms)})}
+    function up(i){return [[280,54],[280,122],[CX[i],122],[CX[i],140]]}
+    function down(i){return up(i).reverse()}
+    function across(i,j){return [[CX[i],140],[CX[i],122],[CX[j],122],[CX[j],140]]}
+    function dot(pts,col,ms){ms=ms||800;return new Promise(function(done){
+      if(RM){done();return}
+      var d=document.createElementNS(NS,'circle');d.setAttribute('r','6');d.setAttribute('fill',col);svg.appendChild(d);
+      var L=[0];for(var k=1;k<pts.length;k++)L.push(L[k-1]+Math.hypot(pts[k][0]-pts[k-1][0],pts[k][1]-pts[k-1][1]));
+      var T=L[L.length-1],t0=performance.now();
+      (function f(n){var u=Math.min(1,(n-t0)/ms),e=u<.5?2*u*u:1-2*(1-u)*(1-u),q=e*T,k=1;while(k<L.length-1&&L[k]<q)k++;
+        var a=pts[k-1],b=pts[k],r=(q-L[k-1])/((L[k]-L[k-1])||1);d.setAttribute('cx',a[0]+(b[0]-a[0])*r);d.setAttribute('cy',a[1]+(b[1]-a[1])*r);
+        if(u<1)requestAnimationFrame(f);else{svg.removeChild(d);done()}})(t0)})}
+    var W='#4C6FFF',C='#9AA0AE',OK='#6fd3a0';
+    async function run(){for(;;){
+      [0,1,2].forEach(function(i){role(i,i?'follower':'leader',i?'':'lead');$$('.on',sites[i]).forEach(function(e){e.classList.remove('on')})});
+      app('',0);step(-1);await sleep(1000);
+      step(0);app('sending write #1…',0);await dot(up(0),W);fill(0,1);await sleep(400);
+      step(1);var late=dot(across(0,2),C,1700);await dot(across(0,1),C);fill(1,1);await dot(down(0),OK,600);app('write #1 confirmed ✓',1);
+      await sleep(300);step(2);await late;fill(2,1);await sleep(1800);
+      step(3);role(0,'offline','down');await sleep(2000);
+      step(4);role(1,'new leader','lead');await sleep(900);app('sending write #2…',0);
+      await dot(up(1),W);fill(1,2);await dot(across(1,2),C);fill(2,2);await dot(down(1),OK,600);app('write #2 confirmed ✓',1);await sleep(1800);
+      step(5);role(0,'follower','');await sleep(500);await dot(across(1,0),C,1100);fill(0,2);await sleep(3500)}}
+    var started=false;
+    if(!('IntersectionObserver' in window)){run()}
+    else new IntersectionObserver(function(es,o){if(es[0].isIntersecting&&!started){started=true;o.disconnect();run()}},{threshold:.3}).observe(svg);
+  })();
 
   /* latency trace */
   var cv=$('#tlc'),cx=cv.getContext('2d'),run=false,t0=performance.now(),WIN=16,PER=5.5,lab=['unindexed query','stalled client','maintenance'];
