@@ -370,8 +370,9 @@ impl Run {
         let file = b.file.as_ref().expect("checked by blob_ref");
         if let BlobRead::Scan { reverse } = read {
             // The values this file holds for the scan's next keys lie
-            // beside this one. Near the start or end of the file, the value
-            // alone.
+            // beside this one. Near the end of the file, the span stops
+            // at its end: reading the value alone there would read each
+            // of the file's last values on its own.
             let span = SCAN_SPAN.max(len);
             let from = if reverse {
                 (off + len).saturating_sub(span)
@@ -379,13 +380,12 @@ impl Run {
                 off
             };
             let mut r = vec![0u8; span as usize];
-            let from = if file.read(from, &mut r).is_ok() {
-                from
-            } else {
-                r.truncate(len as usize);
-                file.read(off, &mut r).map_err(se)?;
-                off
-            };
+            if file.read(from, &mut r).is_err() {
+                let end = file.len().map_err(se)?;
+                let to = end.min(from + span).max(off + len);
+                r.truncate((to - from) as usize);
+                file.read(from, &mut r).map_err(se)?;
+            }
             let block = Arc::new(Block {
                 data: r,
                 offsets: Vec::new(),

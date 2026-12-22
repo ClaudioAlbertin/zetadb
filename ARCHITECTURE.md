@@ -881,7 +881,8 @@ flowchart TD
 - Readers resolve pointers in one way, whatever the cache holds (E-0175).
   A value the block cache holds, keyed by its blob file and offset, is
   served from it. Otherwise a point read reads the value alone, and a
-  scan reads an 8 KiB span from the value on, in its direction, uncached.
+  scan reads an 8 KiB span from the value on, in its direction, uncached;
+  near the end of the file the span stops there.
 - A value is cached only on its second miss (a doorkeeper of recent
   misses, as in TinyLFU), and values may take at most an eighth of each
   cache shard, so values read once never evict the run blocks every read

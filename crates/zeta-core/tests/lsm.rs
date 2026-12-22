@@ -1610,6 +1610,27 @@ fn scans_read_each_blob_file_once() {
             per_scan <= 50.0,
             "seed {seed}: {per_scan} blob reads per scan"
         );
+        // The last keys' values lie at the end of every flush file: a span
+        // stops at the file's end rather than reading each value alone.
+        reads.store(0, Ordering::Relaxed);
+        let mut n = 0;
+        lsm.read()
+            .scan(
+                Bound::Included(&b"k03800"[..]),
+                Bound::Unbounded,
+                false,
+                |_, _| {
+                    n += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert_eq!(n, 200, "seed {seed}");
+        let tail = reads.load(Ordering::Relaxed);
+        assert!(
+            tail <= 60,
+            "seed {seed}: {tail} blob reads for the last 200 keys"
+        );
         assert_eq!(full(&lsm.read()), model, "seed {seed}");
         drop(lsm);
         let lsm = Lsm::open(vfs.clone(), "state", opts).unwrap();

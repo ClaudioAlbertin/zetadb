@@ -6515,3 +6515,19 @@ publishes more locks before the commit that lays them and fewer only
 after the commit that releases them, and a snapshot install counts as
 possibly locked while it runs. A unit test takes a view between prepare
 and resolve and fails with the old check.
+
+## E-0205 · 2026-12-22 · Discovery · A scan read the last values of each blob file one at a time
+
+The extended tier failed `scans_read_each_blob_file_once` at one seed
+with 53 blob reads per scan against a bound of 50 (2,000 nearby seeds
+peak at 47). The scans that cost most started near the end of the
+keyspace and read about one value per blob read. A scan reads an 8 KiB
+span from a value on (E-0172), and when the span ran past the end of the
+file the read failed and it fell back to the value alone. Every flush
+file holds values for keys across the whole keyspace, so a scan over the
+last keys read each file's last 8 KiB a value at a time. Only the
+fallback changes: a span that fails is clamped to the file's length, at
+the cost of one extra read and one length lookup at a file's end, rather
+than reading the length on every span. The test now also scans the last
+200 keys; without the fix that costs 181 blob reads, with it at most 60
+across 2,000 seeds.
