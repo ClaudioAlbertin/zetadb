@@ -702,7 +702,9 @@ How to use it:
     already stepped down by check-quorum: node 1 never timed out, never
     voted, and node 2 could never be elected. A partition could do the
     same in production. Seed 144329477000221 failed the same way ("node 2
-    did not catch up", 1533 of 1535), not yet checked against the fix.
+    did not catch up", 1533 of 1535), and so did seed 360715122000217
+    ("node 1 did not catch up"); both pass with the patch in
+    `worktree-agent-a546443314cc7aebe`.
     Proposed fix: reset the count on a current-term
     append or heartbeat (in `screen_forgetful`), count up on every other
     tick.
@@ -745,7 +747,9 @@ How to use it:
   it still catches a removed replica re-added as a learner (mutation
   check); diff in `worktree-agent-acdf936fde84eaca3`. It narrows what
   the check looks at, so it waits for the owner. Then add both seeds to
-  `REGRESSIONS`.
+  `REGRESSIONS`. Four later seeds fail the same check and pass with the
+  better fix: 181713989000011, 918307257000007, 950816715000175 and
+  434915667000247 (all `--ack disk`).
 
 - T-092 · 2026-12-22 · **Needs the owner (gated): a replica answers
   NotLeader for a write that may still commit** (R-API-5, E-0201). Found
@@ -802,6 +806,11 @@ How to use it:
   other seeds (`worktree-agent-a546443314cc7aebe`). It restarts a still
   lacking node forgetful, whereas the server writes `CLEAN` once a
   recovery ends by timeout; decide which the sim should copy.
+  Two later seeds of the extended tier, 698855314000261 and
+  364098671000221 (both `--ack memory`), also had a node apply a
+  different entry, at 1439 and 1787. Both pass with the same worktree
+  patch; not traced further, so that they are the same gap is likely but
+  unconfirmed.
 
 - T-063 · 2026-12-18 · Open points from the review of commit timestamps
   and versions (E-0123, E-0124):
