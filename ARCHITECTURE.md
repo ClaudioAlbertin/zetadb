@@ -1670,7 +1670,9 @@ multiplies the seed count (the full tier uses 20).
 - Remote benchmarks: `scripts/bench/do.sh session [targets]` creates
   DigitalOcean droplets for the database nodes (three if a target needs
   them, else one) and one for the load generator, runs
-  `scripts/bench/run.sh` across them and deletes them. The three-node
+  `scripts/bench/run.sh` across them and deletes them. The droplets sit
+  in a VPC of their own behind a firewall that admits only SSH from
+  outside; both are kept between sessions, at no cost. The three-node
   targets run first; servers 2 and 3 are deleted before the one-node
   targets. The
   servers form a Docker swarm whose overlay network carries the

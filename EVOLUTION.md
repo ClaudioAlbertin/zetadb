@@ -6254,3 +6254,12 @@ servers' size (4 vCPUs) rather than a larger one, and asked that idle
 servers not be paid for: a session creates three database servers only
 if a target needs them, runs the three-node targets first, and deletes
 servers 2 and 3 before the one-node targets.
+
+The first version left the droplets in the region's default VPC, shared
+with any other droplet in the account, and with Docker's swarm ports and
+its unencrypted overlay network open to the internet. Each region now
+gets a VPC of its own, and a cloud firewall on the zeta-bench tag admits
+SSH from anywhere (key only) and any traffic between the servers, and
+nothing else. Both are created on first use and kept, since they cost
+nothing without droplets; the token needs vpc and firewall scopes for
+them.
