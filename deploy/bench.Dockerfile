@@ -11,7 +11,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release -p zeta-bench && cp target/release/zeta-bench /zeta-bench
 
-FROM debian:bookworm-slim
+# Distroless, as the server's image (deploy/Dockerfile).
+FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /zeta-bench /usr/local/bin/zeta-bench
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/zeta-bench"]

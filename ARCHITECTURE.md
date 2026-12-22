@@ -1653,7 +1653,8 @@ multiplies the seed count (the full tier uses 20).
 - A cluster: add `--id N --peers 1=host1:7400,2=host2:7400,3=host3:7400` to
   each node.
 - Kubernetes: the image is `deploy/Dockerfile` (`docker build -f
-  deploy/Dockerfile -t zeta:dev .`), the chart `deploy/helm/zeta`. The
+  deploy/Dockerfile -t zeta:dev .`), distroless (glibc and libgcc, no
+  shell), the chart `deploy/helm/zeta`. The
   chart has one StatefulSet in parallel pod management, a headless Service
   that publishes pods before they are ready (for peers), a client Service,
   and a PodDisruptionBudget of one. Each pod derives its id and peers from

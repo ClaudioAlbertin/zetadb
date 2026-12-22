@@ -6268,3 +6268,23 @@ The dedicated VPC was dropped again the same day: the account runs no
 other droplets for it to separate the servers from, so the region's
 default VPC serves. The firewall stays, since without it the swarm ports
 and the overlay network are open to the internet.
+
+## E-0193 · 2026-12-22 · Decision · Distroless container images
+
+Affects: R-K8S-1.
+
+Zeta's binaries need only glibc, libm, libgcc_s and the dynamic loader
+from the system; every Rust library, jemalloc included, is linked in.
+The images ended on `debian:bookworm-slim`, carrying a shell, a package
+manager and tools nothing uses, and the security advisories against
+them. They now end on `gcr.io/distroless/cc-debian12:nonroot`, which has
+glibc, libgcc, CA certificates and time zones from Debian 12 (the build
+stage's glibc) and the same non-root user, 65532. The server image went
+from 130 MB to 105 MB, most of it the binaries. `kubectl exec ... zeta`
+still works, since `zeta` is a binary of its own; a shell needs
+`kubectl debug`.
+
+A static build against musl on `scratch` was set aside: it changes the
+build, musl's DNS resolver differs from glibc's in ways Kubernetes name
+lookups would need checking for, and it would need a benchmark to show
+nothing got slower.

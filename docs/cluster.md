@@ -227,7 +227,9 @@ data. To bring one back, run `zeta nodes admit SLOT`, then start it with
 an empty data directory; it joins as a new replica. On Kubernetes, the
 chart still refuses to lower `replicas`, so pods of removed nodes keep
 running, unready, until that is solved (T-068). `zeta` is in the image:
-`kubectl exec zeta-0 -- zeta nodes`.
+`kubectl exec zeta-0 -- zeta nodes`. The image has no shell; for one,
+attach a debug container: `kubectl debug -it zeta-0 --image=busybox
+--target=zeta`.
 
 **A lost zone.** The cluster keeps running on the other zones while
 they hold a majority, and the zone's nodes catch up when it returns. If
