@@ -1,6 +1,4 @@
-//! MariaDB, through mysql_async, with the tables in the storage engine
-//! `--maria-engine` names: InnoDB (a B-tree, the default) or RocksDB
-//! (MyRocks, an LSM tree).
+//! MariaDB, through mysql_async, with the tables in InnoDB.
 //!
 //! The Postgres target's schema in MariaDB's types. A W7 transfer is an
 //! interactive transaction: one UPDATE moves the amount between both
@@ -22,8 +20,8 @@
 //! own: joined, the lock would cover the item rows too, and every order
 //! for a hot item would queue on its price.
 //! A deadlock is tried again. Neither workload uses a stored procedure:
-//! applications keep this logic in their own code. No foreign keys: MyRocks has
-//! none, and the other targets neither.
+//! applications keep this logic in their own code. No foreign keys, as
+//! on the other targets.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -67,56 +65,24 @@ fn pool(cfg: &Config, conns: usize) -> Pool {
 impl Target for MariaDb {
     const LEDGER: bool = true;
 
-    /// The tables, in the engine named.
+    /// The tables.
     async fn setup(cfg: &Config) {
         let mut c = pool(cfg, 1).get_conn().await.expect("connect to mariadb");
-        let engine = &cfg.maria_engine;
-        // MyRocks is a plugin; the server may not have loaded it.
-        if engine.eq_ignore_ascii_case("rocksdb")
-            && c.query_first::<String, _>(
-                "SELECT engine FROM information_schema.engines WHERE engine = 'ROCKSDB'",
-            )
-            .await
-            .expect("list engines")
-            .is_none()
-        {
-            c.query_drop("INSTALL SONAME 'ha_rocksdb'")
-                .await
-                .expect("install MyRocks");
-        }
         let statements = [
-            "DROP TABLE IF EXISTS bench, accounts, transfers".to_string(),
-            "DROP TABLE IF EXISTS item, stock, customer, orders, order_line".to_string(),
-            format!("CREATE TABLE item (id BIGINT PRIMARY KEY, price BIGINT NOT NULL) ENGINE={engine}"),
-            format!(
-                "CREATE TABLE stock (item BIGINT PRIMARY KEY, qty BIGINT NOT NULL CHECK (qty >= 0)) ENGINE={engine}"
-            ),
-            format!(
-                "CREATE TABLE customer (id BIGINT PRIMARY KEY, credit BIGINT NOT NULL CHECK (credit >= 0))
-                     ENGINE={engine}"
-            ),
-            format!(
-                "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT NOT NULL, total BIGINT NOT NULL)
-                     ENGINE={engine}"
-            ),
-            format!(
-                "CREATE TABLE order_line (order_id BIGINT NOT NULL, item BIGINT NOT NULL, qty BIGINT NOT NULL,
-                     price BIGINT NOT NULL, PRIMARY KEY (order_id, item)) ENGINE={engine}"
-            ),
-            // ext is binary: MyRocks indexes only binary collations by default.
-            format!(
-                "CREATE TABLE bench (id BIGINT PRIMARY KEY, tenant BIGINT NOT NULL,
-                     ext VARBINARY(32) NOT NULL UNIQUE, version BIGINT NOT NULL, value MEDIUMBLOB NOT NULL,
-                     INDEX bench_tenant (tenant, id)) ENGINE={engine}"
-            ),
-            format!(
-                "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL CHECK (balance >= 0))
-                     ENGINE={engine}"
-            ),
-            format!(
-                "CREATE TABLE transfers (id BIGINT PRIMARY KEY, debit BIGINT NOT NULL, credit BIGINT NOT NULL,
-                     amount BIGINT NOT NULL) ENGINE={engine}"
-            ),
+            "DROP TABLE IF EXISTS bench, accounts, transfers",
+            "DROP TABLE IF EXISTS item, stock, customer, orders, order_line",
+            "CREATE TABLE item (id BIGINT PRIMARY KEY, price BIGINT NOT NULL)",
+            "CREATE TABLE stock (item BIGINT PRIMARY KEY, qty BIGINT NOT NULL CHECK (qty >= 0))",
+            "CREATE TABLE customer (id BIGINT PRIMARY KEY, credit BIGINT NOT NULL CHECK (credit >= 0))",
+            "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT NOT NULL, total BIGINT NOT NULL)",
+            "CREATE TABLE order_line (order_id BIGINT NOT NULL, item BIGINT NOT NULL, qty BIGINT NOT NULL,
+                 price BIGINT NOT NULL, PRIMARY KEY (order_id, item))",
+            "CREATE TABLE bench (id BIGINT PRIMARY KEY, tenant BIGINT NOT NULL,
+                 ext VARBINARY(32) NOT NULL UNIQUE, version BIGINT NOT NULL, value MEDIUMBLOB NOT NULL,
+                 INDEX bench_tenant (tenant, id))",
+            "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL CHECK (balance >= 0))",
+            "CREATE TABLE transfers (id BIGINT PRIMARY KEY, debit BIGINT NOT NULL, credit BIGINT NOT NULL,
+                 amount BIGINT NOT NULL)",
         ];
         for s in statements {
             c.query_drop(s).await.expect("create the schema");

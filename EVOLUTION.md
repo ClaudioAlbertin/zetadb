@@ -6315,3 +6315,15 @@ per request out, so a large K costs no memory.
 
 zeta3r now runs W7 and W8 too, since cross-range transactions exist,
 and zeta1r runs the same comparison on one node.
+
+## E-0195 · 2026-12-22 · Reversal · MyRocks leaves the benchmarks
+
+Reverses part of E-0159.
+
+The owner removed MyRocks from the benchmark targets; MariaDB is
+compared with InnoDB only, and Galera stays on request. MyRocks had been
+set up but never measured: its image build was untested (T-072) and it
+did not run remotely (T-089). The load generator loses
+`--maria-engine`, and the MariaDB target creates its tables in the
+default engine. What research/myrocks.md says about RocksDB under a SQL
+server still informs Zeta's storage engine.

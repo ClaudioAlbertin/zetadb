@@ -49,7 +49,6 @@ OPTIONS:
     --out FILE          append one JSON object per result to FILE
     --label TEXT        a name for this setup in the results
     --keyspaces N       zeta: spread the records over N keyspaces (default 1)
-    --maria-engine E    mariadb: InnoDB (default) or RocksDB (MyRocks)
     --order-style S     postgres, mariadb: how W8 places an order.
                         lock (default): an interactive transaction that
                         locks the rows it changes (SELECT ... FOR UPDATE);
@@ -98,7 +97,6 @@ pub struct Config {
     pub out: Option<String>,
     pub label: String,
     pub keyspaces: u64,
-    pub maria_engine: String,
     /// `--order-style`, if given.
     pub order_style: Option<String>,
 }
@@ -140,7 +138,6 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         out: None,
         label: String::new(),
         keyspaces: 1,
-        maria_engine: "InnoDB".into(),
         order_style: None,
     };
     let (mut rate, mut slo) = (None, None);
@@ -179,7 +176,6 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
             "--out" => c.out = Some(v()?.to_string()),
             "--label" => c.label = v()?.to_string(),
             "--keyspaces" => c.keyspaces = number(a, v()?)?,
-            "--maria-engine" => c.maria_engine = v()?.to_string(),
             "--order-style" => c.order_style = Some(v()?.to_string()),
             _ => return Err(format!("unknown argument {a}")),
         }
@@ -208,9 +204,6 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
     }
     if c.keyspaces > 1 && c.target != "zeta" {
         return Err("--keyspaces applies to zeta only".into());
-    }
-    if !["innodb", "rocksdb"].contains(&c.maria_engine.to_ascii_lowercase().as_str()) {
-        return Err("--maria-engine is InnoDB or RocksDB".into());
     }
     if let Some(style) = &c.order_style {
         match ORDER_STYLES.iter().find(|(s, _)| s == style) {
@@ -275,7 +268,6 @@ mod tests {
     #[test]
     fn refuses_options_that_do_not_apply() {
         assert!(parse(&args("--target postgres --keyspaces 4")).is_err());
-        assert!(parse(&args("--target mariadb --maria-engine Aria")).is_err());
         assert!(parse(&args("--target mariadb --order-style serializable")).is_err());
         assert!(parse(&args("--target zeta --order-style lock")).is_err());
         assert!(parse(&args("--target postgres --order-style advisory")).is_ok());

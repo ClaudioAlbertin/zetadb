@@ -32,8 +32,8 @@ on each connection (default 1).
     fsynced. This is the only mode it has; there is no setting to weaken it.
     One `fdbserver` process, `single` redundancy (one process holds no
     replica), `ssd` storage engine, 1 GiB of page cache.
-  - MariaDB (from 2026-12-21): InnoDB's redo log or MyRocks's write-ahead
-    log flushed on every commit. Galera (on request) acknowledges once
+  - MariaDB (from 2026-12-21): InnoDB's redo log flushed on every commit
+    (MyRocks was set up beside it until E-0195, and never measured). Galera (on request) acknowledges once
     every node has a commit but only one has it on disk, a weaker promise
     ([research/mariadb.md](research/mariadb.md)).
 - **How load is offered.** Sections before 2026-12-21 use a closed loop:

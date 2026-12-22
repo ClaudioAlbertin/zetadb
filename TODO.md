@@ -18,7 +18,7 @@ How to use it:
 ## Now
 
 - T-089 · 2026-12-22 · Remote benchmarks (`scripts/bench/do.sh`, E-0192),
-  still to do: MariaDB, MyRocks, Galera, SQLite, TiKV, FoundationDB and
+  still to do: MariaDB, Galera, SQLite, TiKV, FoundationDB and
   TigerBeetle do not run remotely yet (they build images, copy files or
   start containers outside the per-node helpers); fsync latency and CPU
   steal are not yet measured and recorded with each remote run.
@@ -66,7 +66,7 @@ How to use it:
   are compared again.
 - T-072 · 2026-12-21 · Benchmarks at a rate (R-PERF-5, E-0159, E-0160),
   written while builds were paused and not yet run in Docker: run the
-  new scripts once per target (the MyRocks image build, the Galera
+  new scripts once per target (the Galera
   cluster's state transfer and MariaDB's sequence engine are untested);
   check that the closed loop reproduces the last headline numbers before
   trusting the refactor; check the durability defaults research/mariadb.md
@@ -75,8 +75,7 @@ How to use it:
   target's rated capacity and rewrite BENCHMARKS.md's headline around it.
   W8 (E-0161) has no results yet: run it on every target, then write the
   proposal on logic Zeta's transactions cannot express (server-side
-  scripts against richer operations or R-TXN-5), citing them. Its
-  MyRocks behaviour is unverified.
+  scripts against richer operations or R-TXN-5), citing them.
   The TiKV target drops an optimistic transaction that failed part way
   without rolling it back, which the client library turns into a panic;
   W8 rolls back, W2 and W3 do not yet.
@@ -92,9 +91,7 @@ How to use it:
   Compare by R-PERF-1's two counts in one run: find both rated
   capacities, then run Zeta and Postgres at 80% of the lower (E-0162).
   Smaller gaps: one p99 per window cannot show R-LAT-1's "at all times"
-  (per-second percentiles would); MariaDB opens W7's accounts in one
-  transaction, which MyRocks's row-lock limit may refuse past about a
-  million records [unverified].
+  (per-second percentiles would).
 - T-071 · 2026-12-21 · Bulk operations (R-API-8, E-0157), left out of
   the first cut: no test resends a batch after an unknown outcome to
   show each write applies once; no simulator runs batches or range
