@@ -79,7 +79,7 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 
 .vs{list-style:none;padding:0;margin-top:14px}
 .vs li{font-size:15px;color:var(--mute);padding:5px 0 5px 24px;position:relative}
-.vs li::before{position:absolute;left:0;font:500 14px var(--mono)}
+.vs li::before{position:absolute;left:2px;top:5px;font:600 15px/1.65 var(--sans)}
 .vs li.y::before{content:"+";color:var(--ok)}
 .vs li.n::before{content:"−";color:var(--dim)}
 .vs li b{color:var(--paper);font-weight:500}
@@ -309,7 +309,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   <div class="mini">
     <div><b>Fast, and stays fast</b><span>High throughput, a flat tail. No query, client or maintenance job can drag the rest down.</span></div>
     <div><b>Nothing lost</b><span>Synchronous replication across zones or regions, with automatic failover.</span></div>
-    <div><b>Scales out</b><span>Every node you add brings more reads, writes and storage.</span></div>
+    <div><b>Scales out</b><span>Every node serves reads and writes, so each one you add brings more of both, and more storage.</span></div>
     <div><b>Easy to run</b><span>One binary, close to zero configuration, and a Helm chart for Kubernetes.</span></div>
   </div>
 </div></header>
@@ -322,14 +322,14 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     <div class="card from"><div class="fh"><span>Coming from a SQL database</span><b>Postgres, MySQL</b></div><div class="fb"><h3>Keep the guarantees, drop the guesswork</h3>
       <ul class="vs">
         <li class="y"><b>Kept:</b> transactions, unique constraints, secondary indexes, reads that are never stale.</li>
-        <li class="y"><b>Added:</b> scale-out across machines and data centers, with automatic failover.</li>
-        <li class="n"><b>Left out:</b> SQL and the query planner, and the query that was fast yesterday and slow today.</li>
+        <li class="y"><b>Added:</b> no single primary: every node serves reads and writes. Copies across data centers, with automatic failover.</li>
+        <li class="n"><b>Left out:</b> SQL, the query planner and interactive transactions: the usual reasons a query that was fast yesterday is slow today.</li>
       </ul></div></div>
-    <div class="card from"><div class="fh"><span>Coming from a NoSQL store</span><b>DynamoDB, Redis, Cassandra</b></div><div class="fb"><h3>Keep the simplicity, gain consistency</h3>
+    <div class="card from"><div class="fh"><span>Coming from a NoSQL store</span><b>DynamoDB, Cassandra, ScyllaDB</b></div><div class="fb"><h3>Keep the simplicity, gain strong consistency</h3>
       <ul class="vs">
         <li class="y"><b>Kept:</b> a small API, horizontal scale, a predictable cost per request.</li>
-        <li class="y"><b>Added:</b> exact indexes, strong reads by default, transactions across any keys.</li>
-        <li class="n"><b>Left out:</b> eventual consistency.</li>
+        <li class="y"><b>Added:</b> secondary indexes that are never behind their records, and transactions across any keys.</li>
+        <li class="n"><b>Left out:</b> eventual consistency. By default every read sees every write confirmed before it.</li>
       </ul></div></div>
   </div>
 </div></section>
@@ -414,7 +414,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     <div><b>No query planner</b>Nothing to compute per request, no plan to flip.</div>
     <div><b>One write to disk</b>The replication log is the write-ahead log, and writes share each disk sync.</div>
     <div><b>Reads without a round trip</b>The leader answers strong reads from its lease.</div>
-    <div><b>Every core, every copy</b>Relaxed reads spread over all replicas.</div>
+    <div><b>Every node at work</b>Each node leads its share of the data and takes its writes. Relaxed reads spread over every copy.</div>
   </div>
 
   <details><summary>Every database we compare against</summary><div class="in">
