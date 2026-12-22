@@ -709,7 +709,9 @@ How to use it:
     forgetful and then received old messages from node 2, which had
     already stepped down by check-quorum: node 1 never timed out, never
     voted, and node 2 could never be elected. A partition could do the
-    same in production. Proposed fix: reset the count on a current-term
+    same in production. Seed 144329477000221 failed the same way ("node 2
+    did not catch up", 1533 of 1535), not yet checked against the fix.
+    Proposed fix: reset the count on a current-term
     append or heartbeat (in `screen_forgetful`), count up on every other
     tick.
   Both fixes were tried in diagnosis worktrees (branches
