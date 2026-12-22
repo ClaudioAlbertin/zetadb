@@ -113,7 +113,7 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 
 .ex{margin-top:44px}
 .ex .rows{position:relative;overflow:hidden;transition:max-height .5s ease}
-.ex.fold .rows::after{content:"";position:absolute;left:0;right:0;bottom:0;height:90px;background:linear-gradient(rgba(13,15,20,0),var(--bg));pointer-events:none}
+.ex.fold .rows::after{content:"";position:absolute;left:0;right:0;bottom:0;height:56px;background:linear-gradient(rgba(13,15,20,0),var(--bg));pointer-events:none}
 .ex .more{display:inline-flex;align-items:center;gap:8px;margin-top:6px;font:500 13.5px var(--sans);color:var(--mute);background:none;border:1px solid var(--line);border-radius:8px;padding:7px 14px;cursor:pointer}
 .ex .more:hover{color:var(--paper);border-color:var(--paper)}
 .ex .more::after{content:"+";color:var(--acc)}
@@ -543,9 +543,9 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     return out+esc(src.slice(last))}
   $$('pre code').forEach(function(e){e.innerHTML=hl(e.textContent)});
 
-  /* folded example lists: two examples and a peek of the third */
+  /* folded example lists: one example and a peek of the next */
   $$('.ex').forEach(function(ex){var rows=$('.rows',ex),b=$('.more',ex),label=b.textContent;
-    function peek(){var r=$$('.r',rows);return r[2].offsetTop+r[2].offsetHeight*.55}
+    function peek(){var r=$$('.r',rows);return r[1].offsetTop+Math.min(r[1].offsetHeight*.5,64)}
     function set(open){ex.classList.toggle('fold',!open);b.setAttribute('aria-expanded',open);b.textContent=open?'Show less':label;rows.style.maxHeight=(open?rows.scrollHeight:peek())+'px'}
     set(false);b.onclick=function(){var open=ex.classList.contains('fold');set(open);if(!open)ex.scrollIntoView({block:'nearest'})};
     addEventListener('resize',function(){set(!ex.classList.contains('fold'))})});
