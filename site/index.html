@@ -113,9 +113,10 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 
 .ex{margin-top:44px}
 .ex .rows{position:relative;overflow:hidden;transition:max-height .5s ease}
-.ex.fold .rows::after{content:"";position:absolute;left:0;right:0;bottom:0;height:40px;background:linear-gradient(rgba(13,15,20,.2),var(--bg));pointer-events:none}
-.ex .more{display:inline-flex;align-items:center;gap:8px;margin-top:6px;font:500 13.5px var(--sans);color:var(--mute);background:none;border:1px solid var(--line);border-radius:8px;padding:7px 14px;cursor:pointer}
-.ex .more:hover{color:var(--paper);border-color:var(--paper)}
+.ex.fold .rows::after{content:"";position:absolute;left:0;right:0;bottom:0;height:34px;background:linear-gradient(rgba(13,15,20,0),var(--bg) 90%);pointer-events:none}
+.ex .more{position:relative;z-index:1;display:inline-flex;align-items:center;gap:6px;margin-top:-20px;font:500 13.5px var(--sans);color:var(--acc2);background:none;border:0;padding:2px 0;cursor:pointer}
+.ex:not(.fold) .more{margin-top:6px}
+.ex .more:hover{color:var(--paper)}
 .ex .more::after{content:"+";color:var(--acc)}
 .ex:not(.fold) .more::after{content:"–"}
 .ex h3{font:500 12px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--acc);margin:0 0 4px}
@@ -560,7 +561,7 @@ for ev := range sub.Events() {
 
   /* folded example lists: one example and a peek of the next */
   $$('.ex').forEach(function(ex){var rows=$('.rows',ex),b=$('.more',ex);if(!rows||!b)return;var label=b.textContent;
-    function peek(){var r=$$('.r',rows);return r.length>1?r[1].offsetTop+4:Math.min(r[0].offsetHeight*.45,84)}
+    function peek(){var r=$$('.r',rows);return r.length>1?r[0].offsetHeight-Math.min(r[0].offsetHeight*.28,30):Math.min(r[0].offsetHeight*.45,84)}
     function set(open){ex.classList.toggle('fold',!open);b.setAttribute('aria-expanded',open);b.textContent=open?'Show less':label;rows.style.maxHeight=(open?rows.scrollHeight:peek())+'px'}
     set(false);b.onclick=function(){var open=ex.classList.contains('fold');set(open);if(!open)ex.scrollIntoView({block:'nearest'})};
     addEventListener('resize',function(){set(!ex.classList.contains('fold'))})});
