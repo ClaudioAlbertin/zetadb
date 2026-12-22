@@ -163,8 +163,7 @@ pub enum Proposal {
     /// client session if sent in one (R-API-6). Each succeeds or fails on
     /// its own; a transaction is all or nothing (R-TXN-1, R-TXN-3).
     Write(Vec<(Token, Prepared)>),
-    /// A keyspace: its name, indexes, and whether it keeps a change feed.
-    /// In the meta range: name, indexes, whether it keeps a change feed,
+    /// A keyspace, in the meta range: name, indexes, whether it keeps a change feed,
     /// and the cluster's range count to place it in (R-PART-6).
     CreateKeyspace(Token, String, Vec<IndexDef>, bool, u32),
     CreateIndex(Token, String, IndexDef),
@@ -244,11 +243,11 @@ pub struct Output {
     pub peer_messages: Vec<ipb::PeerMessage>,
 }
 
-/// What a Raft snapshot message carries: only a marker. The state itself is
-/// fetched from the sender in chunks ([`Replica::step_peer`]).
 /// Election timeouts a leader holds a range before it hands the range to
 /// its preferred leader ([`Replica::balance`]).
 const BALANCE_AFTER_ELECTIONS: u64 = 3;
+/// What a Raft snapshot message carries: only a marker. The state itself is
+/// fetched from the sender in chunks ([`Replica::step_peer`]).
 const STREAMED_SNAPSHOT: &[u8] = b"zeta-streamed-snapshot-1";
 
 /// A snapshot's data: the marker, then the index of the configuration
@@ -1418,8 +1417,6 @@ impl Replica {
         true
     }
 
-    /// Whether a leadership transfer is in progress. Raft drops one that
-    /// has not completed within an election timeout.
     /// The group's voters and learners, each sorted.
     pub fn conf(&self) -> (Vec<u64>, Vec<u64>) {
         let c = self.node.raft.prs().conf();
@@ -1501,6 +1498,8 @@ impl Replica {
         self.node.propose_conf_change(Vec::new(), cc).is_ok()
     }
 
+    /// Whether a leadership transfer is in progress. Raft drops one that
+    /// has not completed within an election timeout.
     pub fn transferring(&self) -> bool {
         self.node.raft.lead_transferee.is_some()
     }
@@ -2271,14 +2270,9 @@ impl Replica {
         let t = &self.tuning;
         let log_bytes = self.node.store().entry_bytes();
         // A follower fetching a snapshot needs the entries after it once it
-        // has installed it; the leader keeps them, up to twice the usual
-        // log size (E-0077).
+        // has installed it: the leader keeps them.
         let pin = self.pin_in_use().filter(|_| self.is_leader());
-        let max_log = if pin.is_some() {
-            t.max_log_bytes.saturating_mul(2)
-        } else {
-            t.max_log_bytes
-        };
+        let max_log = self.max_log();
         // A range of a shared log compacts only once its log has grown:
         // each compaction syncs the shared log, and thousands of ranges
         // compacting after every flush would each cost an fsync.

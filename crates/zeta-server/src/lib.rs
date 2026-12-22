@@ -1060,11 +1060,6 @@ impl Server {
         self.id
     }
 
-    /// The id of range 0's leader as this node knows it, 0 if none.
-    pub fn leader_id(&self) -> u64 {
-        self.leader_of(0)
-    }
-
     /// The id of a range's leader as this node knows it, 0 if none.
     pub fn leader_of(&self, range: u32) -> u64 {
         self.leaders
@@ -2209,9 +2204,7 @@ impl Recovery {
     fn any(&self) -> bool {
         self.recovering.load(Ordering::Acquire) > 0
     }
-}
 
-impl Recovery {
     fn recovered(&self) {
         let _ = self
             .recovering

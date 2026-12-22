@@ -665,11 +665,6 @@ impl Lsm {
         });
     }
 
-    /// Runs that merges in progress are rewriting.
-    pub fn merging(&self) -> usize {
-        self.claimed.lock().expect("claim lock poisoned").runs.len()
-    }
-
     /// Replaced versions not yet freed: a reader still holds them, or
     /// background work has not run since none does.
     pub fn retired(&self) -> usize {
@@ -2088,12 +2083,6 @@ impl WriteView {
     /// The state this write started from, without its own writes.
     pub fn base(&self) -> &ReadView {
         &self.base
-    }
-
-    /// Forget every write made so far in this view. What they copied stays
-    /// in the chunk, counted by the next commit, as for an aborted write.
-    pub fn discard(&mut self) {
-        self.writes.clear();
     }
 }
 

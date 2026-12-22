@@ -297,7 +297,6 @@ impl Db {
     }
 }
 
-/// The first key after every key that starts with `p`.
 /// How long delete markers are kept (R-CDC-5).
 pub const CDC_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 /// Feed entries a range visits in one purge, which runs about once a
@@ -414,6 +413,7 @@ pub(crate) fn purge_markers(
     Ok(())
 }
 
+/// The first key after every key that starts with `p`.
 fn prefix_end(p: &[u8]) -> Vec<u8> {
     match layout::prefix_range(p).1 {
         Bound::Excluded(e) => e,

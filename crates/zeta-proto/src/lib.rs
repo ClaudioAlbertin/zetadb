@@ -450,11 +450,6 @@ pub fn write_op_from_pb(op: pb::request::Op) -> Result<WriteOp, Error> {
     })
 }
 
-/// A write operation as stored in the replicated log.
-pub fn log_op_to_pb(op: &WriteOp) -> ipb::WriteOp {
-    log_op_from_origin_to_pb(op, None)
-}
-
 /// A write or a transaction sent, perhaps in a client session, as stored
 /// in the log.
 pub fn batch_op_to_pb(op: &BatchOp, origin: Option<Origin>) -> ipb::WriteOp {

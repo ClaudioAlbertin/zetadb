@@ -244,7 +244,6 @@ impl zeta_replica::log::LogWriter for QueueWriter {
     }
 }
 
-/// Every third seed writes the log inline (as tests and tools do); the rest
 /// With the log on a disk of its own, each kind of file stays on its disk.
 fn apart(seed: u64, vfs: &SimVfs, log_vfs: &SimVfs) {
     use zeta_core::vfs::Vfs;
@@ -259,6 +258,7 @@ fn apart(seed: u64, vfs: &SimVfs, log_vfs: &SimVfs) {
     );
 }
 
+/// Every third seed writes the log inline (as tests and tools do); the rest
 /// complete log writes in the background.
 /// `forgetful`: it stopped uncleanly since it last ran.
 fn open_replica(

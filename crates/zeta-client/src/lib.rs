@@ -168,10 +168,10 @@ impl Session {
     }
 }
 
-/// A sequence number in flight, released when dropped.
 /// Batches of a [`Client::load`] in flight at once.
 const LOAD_IN_FLIGHT: usize = 4;
 
+/// A sequence number in flight, released when dropped.
 struct HeldSeq<'a> {
     shared: &'a Shared,
     range: u32,
@@ -1082,15 +1082,13 @@ impl Client {
         .map(|_| ())
     }
 
-    /// The cluster's nodes, as the meta range's leader knows them
-    /// (R-REPL-4b).
     /// Send reads in every mode but `Strong` to the live nodes in `zone`,
     /// the zone this client runs in, rather than to any node: they are
     /// nearest (R-CONS-3). A replica there that is not fresh enough still
     /// sends the read on to the leader. The nodes are listed once, now:
     /// call again to see nodes that joined or left since. With no live
     /// node in `zone`, or an empty one, reads go to any node. Returns how
-    /// many nodes are near.
+    /// many nodes are near. It applies to every clone of this client.
     pub async fn prefer_zone(&self, zone: &str) -> Result<usize, Error> {
         let near: Vec<String> = if zone.is_empty() {
             Vec::new()
@@ -1107,6 +1105,8 @@ impl Client {
         Ok(n)
     }
 
+    /// The cluster's nodes, as the meta range's leader knows them
+    /// (R-REPL-4b).
     pub async fn nodes(&self) -> Result<Vec<Node>, Error> {
         self.nodes_call(pb::nodes_request::Action::List, vec![], "")
             .await
