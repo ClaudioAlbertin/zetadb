@@ -3619,7 +3619,6 @@ fn now_ms() -> u64 {
 /// node serves each. (A node's timestamp is not checked: a leader serving
 /// the read as strong reports its last commit's.)
 // spec: R-CONS-4, R-CONS-6, R-TXN-6
-#[ignore = "T-066: about 1 run in 20 under CPU load, a session read at the timestamp a cross-range transaction reported returns the value before it, and the next read has it"]
 #[tokio::test(flavor = "multi_thread")]
 async fn session_reads_see_a_cross_range_transaction() {
     use zeta_client::ReadMode;

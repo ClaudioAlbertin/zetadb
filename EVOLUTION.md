@@ -6496,3 +6496,22 @@ recovery fixes change consensus code and wait for the owner. One lesson:
 `--ack memory`'s recovery adds states that fixed seeds had not reached,
 so a new replication mode should get a fuzzing run before it is
 considered done.
+
+## E-0204 · 2026-12-22 · Discovery · A read checked for locks after its view, not with it
+
+Affects: R-CONS-1, R-CONS-6, R-TXN-6.
+
+A new end-to-end test found a `session` read, right after a cross-range
+transaction was acknowledged, returning the value from before it, about
+once in 20 runs under CPU load. Reads skip the lock table when the range
+holds no locks, and they read that count when checking a key, after
+taking their view. A resolve could commit between the two: the view still
+held the lock and the old value, the count already said none, and the
+read returned the old value without waiting. Since the coordinator
+acknowledges once every part has prepared, a strong read on the leader
+can meet exactly this. The count is now read around taking the view, with
+a counter of changes so that one made meanwhile is noticed; the writer
+publishes more locks before the commit that lays them and fewer only
+after the commit that releases them, and a snapshot install counts as
+possibly locked while it runs. A unit test takes a view between prepare
+and resolve and fails with the old check.

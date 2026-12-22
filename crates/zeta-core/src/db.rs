@@ -61,8 +61,70 @@ pub struct Db {
     /// Held for the duration of every write.
     writer: Mutex<WriterState>,
     /// How many keys cross-range transactions hold locked (R-TXN-6), for
-    /// readers: with none, reads skip the lock table.
-    locks: std::sync::atomic::AtomicU64,
+    /// readers: a view taken with none skips the lock table.
+    locks: LockCount,
+}
+
+/// How many keys cross-range transactions hold locked, for readers to skip
+/// the lock table when there are none.
+///
+/// A reader holds its view while the range commits on, so the count is
+/// read around taking the view, not when checking a key: a commit that
+/// releases the last lock must not let a view taken before it skip the
+/// lock it still holds (T-066). The writer publishes more locks before the
+/// commit that lays them, fewer only after the commit that releases them,
+/// and counts each change, so that a reader notices one made while it
+/// took its view.
+struct LockCount {
+    n: std::sync::atomic::AtomicU64,
+    changes: std::sync::atomic::AtomicU64,
+}
+
+impl LockCount {
+    fn new(n: u64) -> LockCount {
+        LockCount {
+            n: std::sync::atomic::AtomicU64::new(n),
+            changes: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn set(&self, n: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.n.store(n, SeqCst);
+        self.changes.fetch_add(1, SeqCst);
+    }
+
+    /// Before a commit that leaves `n` locks, under the writer lock.
+    fn before(&self, n: u64) {
+        if n > self.n.load(std::sync::atomic::Ordering::SeqCst) {
+            self.set(n);
+        }
+    }
+
+    /// After a commit (or none) that left `n` locks, under the writer
+    /// lock.
+    fn after(&self, n: u64) {
+        if n != self.n.load(std::sync::atomic::Ordering::SeqCst) {
+            self.set(n);
+        }
+    }
+
+    /// A view of `store`, and whether it may hold locks: false only if
+    /// none were held from before it was taken until after.
+    fn read(&self, store: &Lsm) -> (ReadView, bool) {
+        self.around(|| store.read())
+    }
+
+    /// `take`'s result, and whether locks may have been held at any time
+    /// while it ran.
+    fn around<V>(&self, take: impl FnOnce() -> V) -> (V, bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let changes = self.changes.load(SeqCst);
+        let none = self.n.load(SeqCst) == 0;
+        let view = take();
+        let locks = !none || self.changes.load(SeqCst) != changes;
+        (view, locks)
+    }
 }
 
 struct WriterState {
@@ -147,7 +209,7 @@ impl Db {
             cdc_retention: std::sync::atomic::AtomicU64::new(0),
             catalog_version: std::sync::atomic::AtomicU64::new(catalog_version),
             catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),
-            locks: std::sync::atomic::AtomicU64::new(state.locks),
+            locks: LockCount::new(state.locks),
             writer: Mutex::new(state),
         })
     }
@@ -179,7 +241,7 @@ impl Db {
             cdc_retention: std::sync::atomic::AtomicU64::new(0),
             catalog_version: std::sync::atomic::AtomicU64::new(catalog_version),
             catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),
-            locks: std::sync::atomic::AtomicU64::new(state.locks),
+            locks: LockCount::new(state.locks),
             writer: Mutex::new(state),
         })
     }
@@ -527,8 +589,11 @@ impl Db {
             if self.store.span_in_memtables(&lo, hi.as_deref()) {
                 return Ok(Some(stage));
             }
+            // The snapshot may hold any number of locks.
+            self.locks.before(u64::MAX);
             self.store.install_range(&lo, hi.as_deref(), stage.sink)?;
         } else {
+            self.locks.before(u64::MAX);
             self.store.install_sink(index, stage.sink)?;
         }
         let (catalog, state) = load_state(self.sys, &self.store)?;
@@ -543,8 +608,7 @@ impl Db {
             .store(version, std::sync::atomic::Ordering::Release);
         self.catalog_installs
             .store(installs, std::sync::atomic::Ordering::Release);
-        self.locks
-            .store(state.locks, std::sync::atomic::Ordering::Release);
+        self.locks.after(state.locks);
         *w = state;
         Ok(None)
     }
@@ -1252,15 +1316,14 @@ impl Db {
             }
             self.purge_markers(w, &cat, prev, ts)?;
             record_applied(self.sys, w, at, ts)?;
+            // Last before the commit, which is all that follows.
+            self.locks.before(locks);
             Ok(results)
         })?;
         guard.last_version = version;
         guard.sessions.clock = clock;
-        if guard.locks != locks {
-            guard.locks = locks;
-            self.locks
-                .store(locks, std::sync::atomic::Ordering::Release);
-        }
+        guard.locks = locks;
+        self.locks.after(locks);
         for (id, at) in touched {
             guard.sessions.touch(id, at);
         }
@@ -1404,9 +1467,6 @@ impl Db {
     /// `Locked` if a cross-range transaction holds the lock on storage key
     /// `key` (R-TXN-6), read in `view`.
     fn check_lock(&self, view: &crate::lsm::ReadView, key: &[u8]) -> Result<()> {
-        if self.locks.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return Ok(());
-        }
         match view.get(&layout::lock_key(self.sys, key))? {
             None => Ok(()),
             Some(l) => {
@@ -1433,9 +1493,6 @@ impl Db {
     /// `Locked` if a cross-range transaction holds any key of keyspace
     /// `ks` (R-TXN-6): a scan waits for all of them.
     fn check_keyspace_locks(&self, view: &crate::lsm::ReadView, ks: u32) -> Result<()> {
-        if self.locks.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return Ok(());
-        }
         let lo = layout::lock_key(self.sys, &ks.to_be_bytes());
         let hi = layout::lock_key(self.sys, &(ks + 1).to_be_bytes());
         let mut found = None;
@@ -1452,12 +1509,14 @@ impl Db {
     // ---- reads ------------------------------------------------------------
 
     pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
-        self.get_in(&self.store.read(), true, keyspace, pk)
+        let (view, locks) = self.locks.read(&self.store);
+        self.get_in(&view, locks, keyspace, pk)
     }
 
     /// Exact lookup on a unique index.
     pub fn get_by(&self, keyspace: &str, index: &str, key: &Tuple) -> Result<Option<Record>> {
-        self.get_by_in(&self.store.read(), true, keyspace, index, key)
+        let (view, locks) = self.locks.read(&self.store);
+        self.get_by_in(&view, locks, keyspace, index, key)
     }
 
     /// The commit timestamp of the latest state applied, read without
@@ -1490,8 +1549,8 @@ impl Db {
     /// [`Db::get`], with the commit timestamp of the state read
     /// (R-CONS-4).
     pub fn get_ts(&self, keyspace: &str, pk: &Tuple) -> Result<(Option<Record>, u64)> {
-        let view = self.store.read();
-        let r = self.get_in(&view, true, keyspace, pk)?;
+        let (view, locks) = self.locks.read(&self.store);
+        let r = self.get_in(&view, locks, keyspace, pk)?;
         Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
     }
 
@@ -1505,8 +1564,8 @@ impl Db {
         pks: &[Tuple],
         max_bytes: usize,
     ) -> Result<(Vec<Option<Record>>, u64)> {
-        let view = self.store.read();
-        let r = get_many_in(pks, max_bytes, |pk| self.get_in(&view, true, keyspace, pk))?;
+        let (view, locks) = self.locks.read(&self.store);
+        let r = get_many_in(pks, max_bytes, |pk| self.get_in(&view, locks, keyspace, pk))?;
         Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
     }
 
@@ -1518,8 +1577,8 @@ impl Db {
         index: &str,
         key: &Tuple,
     ) -> Result<(Option<Record>, u64)> {
-        let view = self.store.read();
-        let r = self.get_by_in(&view, true, keyspace, index, key)?;
+        let (view, locks) = self.locks.read(&self.store);
+        let r = self.get_by_in(&view, locks, keyspace, index, key)?;
         Ok((r, meta_u64_in(&view, self.sys, COMMIT_TS)?))
     }
 
@@ -1529,9 +1588,9 @@ impl Db {
     pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
         match req.cursor.as_deref() {
             None => {
-                let view = self.store.read();
+                let (view, locks) = self.locks.read(&self.store);
                 let ts = meta_u64_in(&view, self.sys, COMMIT_TS)?;
-                self.scan_in(&view, true, ts, None, req)
+                self.scan_in(&view, locks, ts, None, req)
             }
             Some(c) => {
                 let (ts, key) = split_cursor(c)?;
@@ -2411,5 +2470,97 @@ fn locked_error(l: crate::types::CrossOutcome) -> Error {
     match l {
         crate::types::CrossOutcome::Locked { anchor, id, age } => Error::Locked { anchor, id, age },
         other => unreachable!("first_lock returns Locked, not {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader holds its view while the range commits on: a view taken
+    /// while a cross-range part holds a key still meets the lock after the
+    /// part resolves and the range holds no lock any more, instead of
+    /// reading the value from before the transaction (T-066).
+    // spec: R-CONS-1, R-TXN-6
+    #[test]
+    fn a_view_from_before_a_resolve_still_meets_its_lock() {
+        let db = Db::open(
+            Arc::new(crate::vfs::SimVfs::new()),
+            "state",
+            DbOptions::default(),
+        )
+        .unwrap();
+        db.create_keyspace("k", &[]).unwrap();
+        let pk = crate::tuple![1u64];
+        let put = |v: u8| WriteOp::Put {
+            keyspace: "k".into(),
+            pk: pk.clone(),
+            value: vec![v],
+            keys: None,
+            cond: None,
+        };
+        let base = db.applied_index();
+        let apply = |i: u64, op: BatchOp| {
+            db.stamp_next(i * 100);
+            db.apply_batch_from_at(&[op], &[], Some(base + i)).unwrap();
+        };
+        let (_, locks) = db.locks.read(&db.store);
+        assert!(!locks, "none held: reads skip the lock table");
+        apply(1, BatchOp::Write(put(1)));
+        let part = Txn {
+            conditions: Vec::new(),
+            ops: vec![put(2)],
+        };
+        let prepare = CrossOp::Prepare {
+            id: 5,
+            anchor: 1,
+            age: 1,
+            part,
+            participants: Vec::new(),
+        };
+        apply(2, BatchOp::Cross(prepare));
+        let (before, locks) = db.locks.read(&db.store);
+        let resolve = CrossOp::Resolve {
+            id: 5,
+            commit: true,
+            at: 0,
+            ts: 200,
+        };
+        apply(3, BatchOp::Cross(resolve));
+        assert_eq!(db.lock_count(), 0);
+        assert!(locks, "taken while a part held a key");
+        assert!(matches!(
+            db.get_in(&before, locks, "k", &pk),
+            Err(Error::Locked { id: 5, .. })
+        ));
+        assert!(matches!(
+            db.scan_in(
+                &before,
+                locks,
+                200,
+                None,
+                &ScanRequest::prefix("k", None, crate::tuple![], 10)
+            ),
+            Err(Error::Locked { id: 5, .. })
+        ));
+        // A view taken after has the part's write, and skips the lock table.
+        let (after, locks) = db.locks.read(&db.store);
+        assert!(!locks);
+        let got = db.get_in(&after, locks, "k", &pk).unwrap().unwrap();
+        assert_eq!(got.value, vec![2]);
+    }
+
+    /// A lock laid while a reader takes its view counts, though the count
+    /// was 0 when the reader looked, and again once it is released (E-0204).
+    // spec: R-TXN-6
+    #[test]
+    fn a_lock_laid_while_a_view_is_taken_counts() {
+        let count = LockCount::new(0);
+        let ((), locks) = count.around(|| count.before(1));
+        assert!(locks, "raised while the view was taken");
+        let ((), locks) = count.around(|| count.after(0));
+        assert!(locks, "released while the view was taken");
+        let ((), locks) = count.around(|| ());
+        assert!(!locks, "none held, none laid");
     }
 }
