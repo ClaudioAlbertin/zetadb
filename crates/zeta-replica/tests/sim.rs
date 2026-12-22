@@ -81,9 +81,7 @@ fn seeds(n: u64) -> Vec<u64> {
 /// tier sets it to run seeds no other run has (SPEC §10.1, R-VER-2).
 fn seed_base() -> u64 {
     std::env::var("ZETA_SEED_BASE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+        .map_or(0, |s| s.parse().expect("ZETA_SEED_BASE is a seed number"))
 }
 
 /// Seeds that once found a bug, run at every scale (R-VER-6). 61: a

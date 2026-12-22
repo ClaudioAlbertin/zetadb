@@ -34,7 +34,7 @@ while ((SECONDS < end)); do
   round=$((round + 1))
   # Far above the fixed sets (0 to a few tens of thousands), and apart
   # from other rounds and runs.
-  base=$(((((RANDOM << 30) | (RANDOM << 15) | RANDOM) + 1) * 1000000))
+  base=$(((((RANDOM << 15) | RANDOM) + 1) * 1000000))
   out="$dir/round-$base.out"
   t0=$SECONDS
   if ZETA_SEED_BASE=$base tests >"$out" 2>&1; then
