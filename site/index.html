@@ -436,7 +436,7 @@ for ev := range sub.Events() {
   <h2>Up to nine times the throughput of Postgres, at a fraction of the latency.</h2>
   <p class="sub">p99 latency is 1.8 to 45 times lower on every workload. Same hardware, 2 CPUs and 2 GiB each, and both confirm a write only once it's on disk.</p>
   <div class="perf" id="pc">
-    <div class="top"><div class="tabs" role="group" aria-label="Measure"><button type="button" data-p="ops" aria-pressed="true">Throughput</button><button type="button" data-p="p99" aria-pressed="false">p99 latency</button><button type="button" data-p="both" aria-pressed="false">All systems</button></div></div>
+    <div class="top"><div class="tabs" role="group" aria-label="Measure"><button type="button" data-p="ops" aria-pressed="true">Throughput</button><button type="button" data-p="p99" aria-pressed="false">p99 latency</button><button type="button" data-p="both" aria-pressed="false">Plot</button></div></div>
     <div class="lg" id="pclg"><span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i>Postgres 17</span></div>
     <div id="pcr"></div>
   </div>
@@ -600,24 +600,27 @@ for ev := range sub.Events() {
         +'<div class="x'+(r<1?' lo':'')+'">'+(r<1?r.toFixed(2):r.toFixed(1))+'×<small>'+(lat?'shorter':(r<1?'Postgres ahead':'faster'))+'</small></div></div>'});
     $('#pcr').innerHTML=h}
   /* every system: throughput against p99, with the Pareto frontier */
-  var S={'Transactions on hot records':[['Zeta',18.3,8.5],['Postgres',2.0,388],['MariaDB',5.2,47],['MyRocks',1.9,387],['Redis',5.9,18],['SQLite',1.0,1660],['TiKV',0.3,2630]],
-    'Read':[['Zeta',189.6,1.0],['Postgres',71.6,1.8],['MariaDB',73.9,1.7],['MyRocks',58.1,56],['Redis',185.9,0.5],['SQLite',110.9,4.1],['TiKV',42.8,9.8]],
-    'Insert':[['Zeta',33.6,5.6],['Postgres',24.1,23.5],['MariaDB',21.1,19],['MyRocks',11.5,19],['Redis',8.2,17],['SQLite',1.1,1664],['TiKV',3.8,30]],
-    'Update':[['Zeta',27.1,12.4],['Postgres',10.1,38.7],['MariaDB',13.8,16],['MyRocks',12.8,14],['Redis',10.2,15],['SQLite',1.2,1737],['TiKV',4.3,30]],
-    'Mixed':[['Zeta',46.8,5.6],['Postgres',34.7,34.2],['MariaDB',35.3,38],['MyRocks',23.9,61],['Redis',6.5,24],['SQLite',0.9,30],['TiKV',11.1,42]],
-    'Transfer':[['Zeta',28.4,5.2],['Postgres',15.2,36.3],['MariaDB',18.2,24],['MyRocks',14.7,22]],
-    'Range scan':[['Zeta',5.9,21.7],['Postgres',7.9,82.7],['MariaDB',6.7,84],['MyRocks',2.1,108],['Redis',2.2,52],['SQLite',6.3,123],['TiKV',2.5,72]]};
+  var S={'Transactions on hot records':[['Zeta',18.3,8.5],['Postgres',2.0,388],['MariaDB',5.2,47],['Redis',5.9,18],['SQLite',1.0,1660],['TiKV',0.3,2630]],
+    'Read':[['Zeta',189.6,1.0],['Postgres',71.6,1.8],['MariaDB',73.9,1.7],['Redis',185.9,0.5],['SQLite',110.9,4.1],['TiKV',42.8,9.8]],
+    'Insert':[['Zeta',33.6,5.6],['Postgres',24.1,23.5],['MariaDB',21.1,19],['Redis',8.2,17],['SQLite',1.1,1664],['TiKV',3.8,30]],
+    'Update':[['Zeta',27.1,12.4],['Postgres',10.1,38.7],['MariaDB',13.8,16],['Redis',10.2,15],['SQLite',1.2,1737],['TiKV',4.3,30]],
+    'Mixed':[['Zeta',46.8,5.6],['Postgres',34.7,34.2],['MariaDB',35.3,38],['Redis',6.5,24],['SQLite',0.9,30],['TiKV',11.1,42]],
+    'Transfer':[['Zeta',28.4,5.2],['Postgres',15.2,36.3],['MariaDB',18.2,24]],
+    'Range scan':[['Zeta',5.9,21.7],['Postgres',7.9,82.7],['MariaDB',6.7,84],['Redis',2.2,52],['SQLite',6.3,123],['TiKV',2.5,72]]};
   var wcur='Transactions on hot records';
   function scatter(){
-    var sl0=$('#pcr .wk')?$('#pcr .wk').scrollLeft:0,pts=S[wcur],VW=Math.max(300,Math.min(900,$('#pcr').clientWidth)),nar=VW<600,VH=nar?340:420,L=nar?70:84,R=12,T=34,B=46,lg=Math.log10;
-    var X=function(v){return L+(lg(v)-lg(.2))/(lg(400)-lg(.2))*(VW-L-R)},Y=function(v){return T+(lg(v)-lg(.3))/(lg(5000)-lg(.3))*(VH-T-B)};
+    var sl0=$('#pcr .wk')?$('#pcr .wk').scrollLeft:0,pts=S[wcur],VW=Math.max(300,Math.min(900,$('#pcr').clientWidth)),nar=VW<600,VH=nar?320:360,L=nar?70:84,R=12,T=12,B=46,lg=Math.log10;
+    /* fit both log axes to this workload's points, at least one decade each */
+    function span(vs,p0,p1){var a=lg(Math.min.apply(0,vs))-p0,b=lg(Math.max.apply(0,vs))+p1;if(b-a<1){var m=(a+b)/2;a=m-.5;b=m+.5}return [a,b]}
+    function ticks(r,max){function at(ms){var t=[],d;for(d=Math.floor(r[0])-1;d<=Math.ceil(r[1]);d++)ms.forEach(function(m){var v=+(m*Math.pow(10,d)).toPrecision(2);if(lg(v)>=r[0]&&lg(v)<=r[1])t.push(v)});return t}var t=at([1,3]);if(t.length<3)t=at([1,2,5]);return t.length>max?t.filter(function(v){return Math.abs(lg(v)%1)<1e-9}):t}
+    var xr=span(pts.map(function(q){return q[1]}),.1,nar?.3:.28),yr=span(pts.map(function(q){return q[2]}),.2,.12);
+    var X=function(v){return L+(lg(v)-xr[0])/(xr[1]-xr[0])*(VW-L-R)},Y=function(v){return T+(lg(v)-yr[0])/(yr[1]-yr[0])*(VH-T-B)};
     var h='<div class="wk" role="tablist" aria-label="Workload">'+Object.keys(S).map(function(k){return '<button type="button" role="tab" aria-selected="'+(k===wcur)+'">'+k+'</button>'}).join('')+'</div>';
     h+='<svg class="sc" viewBox="0 0 '+VW+' '+VH+'" role="img" aria-label="Throughput against p99 latency for every system, '+wcur+'">';
-    (nar?[1,10,100]:[.3,1,3,10,30,100,300]).forEach(function(v){h+='<line class="gl" x1="'+X(v)+'" x2="'+X(v)+'" y1="'+T+'" y2="'+(VH-B)+'"/><text x="'+X(v)+'" y="'+(VH-B+18)+'" text-anchor="middle">'+v+'k</text>'});
-    [1,10,100,1000].forEach(function(v){h+='<line class="gl" x1="'+L+'" x2="'+(VW-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'"/><text x="'+(L-10)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+(v<1000?v+' ms':(nar?'1 s':'1,000 ms'))+'</text>'});
+    ticks(xr,nar?4:8).forEach(function(v){h+='<line class="gl" x1="'+X(v)+'" x2="'+X(v)+'" y1="'+T+'" y2="'+(VH-B)+'"/><text x="'+X(v)+'" y="'+(VH-B+18)+'" text-anchor="middle">'+v+'k</text>'});
+    ticks(yr,nar?4:6).forEach(function(v){h+='<line class="gl" x1="'+L+'" x2="'+(VW-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'"/><text x="'+(L-10)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+(v<1000?v+' ms':(nar?v/1000+' s':v.toLocaleString('en')+' ms'))+'</text>'});
     h+='<text x="'+((L+VW-R)/2)+'" y="'+(VH-6)+'" text-anchor="middle">'+(nar?'throughput, higher →':'throughput, operations per second, higher →')+'</text>';
     h+='<text x="14" y="'+((T+VH-B)/2)+'" text-anchor="middle" transform="rotate(-90 14 '+((T+VH-B)/2)+')">'+(nar?'p99, lower →':'p99 latency, lower →')+'</text>';
-    h+='<text x="'+(VW-R-8)+'" y="'+(T-14)+'" text-anchor="end" style="fill:#4C6FFF">better ↗</text>';
     /* frontier: points no other point beats on both */
     var fr=pts.filter(function(a){return !pts.some(function(b){return b!==a&&b[1]>=a[1]&&b[2]<=a[2]})}).sort(function(a,b){return a[1]-b[1]});
     var d='M'+L+' '+Y(fr[0][2]);fr.forEach(function(f,i){d+=' L'+X(f[1])+' '+Y(f[2]);if(i<fr.length-1)d+=' L'+X(f[1])+' '+Y(fr[i+1][2])});d+=' L'+X(fr[fr.length-1][1])+' '+(VH-B);
@@ -632,7 +635,7 @@ for ev := range sub.Events() {
     $('#pcr').innerHTML=h+'</svg>';
     $$('#pcr .wk button').forEach(function(b){b.onclick=function(){wcur=b.textContent;scatter()}});$('#pcr .wk').scrollLeft=sl0}
   var lg0=$('#pclg').innerHTML;
-  function view(m){if(m==='both'){press(pb,'p',m);$('#pclg').innerHTML='<span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i>others, one node each</span><span style="color:#4C6FFF">- - frontier</span>';scatter()}else{$('#pclg').innerHTML=lg0;pc(m)}}
+  function view(m){if(m==='both'){press(pb,'p',m);$('#pclg').innerHTML='<span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i>others, one node each</span>';scatter()}else{$('#pclg').innerHTML=lg0;pc(m)}}
   pb.forEach(function(b){b.onclick=function(){view(b.dataset.p)}});pc('ops');
   addEventListener('resize',function(){if($('#pcr .sc'))scatter()});
 
