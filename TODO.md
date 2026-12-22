@@ -679,6 +679,58 @@ How to use it:
 
 ## Issues
 
+- T-096 · 2026-12-22 · Bugs found in a review of the whole code, by
+  reading; none reproduced by a test yet:
+  - **Transactions across ranges are never paced** (R-LAT-4), nor is
+    their size charged to the admission budget (R-LAT-2): in the server's
+    `run`, `coordinate` is called before the `Reserved` and `pace` that a
+    transaction in one range goes through, and `cross_at` charges a flat
+    256 bytes per step run on this node, whatever it carries.
+  - **A batched write can report the wrong outcome.** The client's
+    `write_many_in` hands back a raw `SessionExpired`, where a single
+    write registers a new session and goes again, or answers
+    `Unavailable` if it may have run (R-API-5, R-API-6). Noting
+    `maybe_executed` is not enough: a batch answered `NotLeader` may have
+    run in part, since each of its writes is proposed on its own.
+  - **A keyspace can be reported missing when the node could not check.**
+    `run_waiting` turns every failure of `read_permit` on the meta range,
+    a timeout or an overload included, into `KeyspaceNotFound`.
+  - **Client connections are not limited** (the admin port's are, at 64);
+    each holds a 256 KiB read buffer and two tasks.
+  - `Subscription::page` in the client retries `SnapshotExpired` and
+    `Overloaded` with no deadline.
+  - Small: two errors of `check_log_dir` contain long runs of spaces; the
+    help of `zeta_admitted_requests` says "not yet answered", but a
+    request is released once a replica thread takes it; `Server::stop`
+    logs nothing when the replica threads miss its 5 s deadline.
+  - Unconfirmed, in consensus code (gated): `confirmed` and
+    `leader_commit` are not reset when a vote request, rather than an
+    append or heartbeat, brings the new term; `check_role` misses
+    leadership lost and regained between two calls.
+
+- T-097 · 2026-12-22 · Refactoring after the first week's changes, with no
+  change in behaviour, each step its own commit:
+  1. Comments on the wrong item (`BALANCE_AFTER_ELECTIONS`, `conf`,
+     `CDC_RETENTION_MS`, the client's `nodes` and `HeldSeq`, `apart` in
+     sim.rs), stale ones (zeta-replica's crate doc), and dead code
+     (`Server::leader_id`, `log_op_to_pb`, `WriteView::discard`,
+     `Lsm::merging`).
+  2. Split zeta-server's `lib.rs` (4,600 lines) into modules by moving
+     code only: config, admission, server, driver, membership, data
+     directory, joining, networking, reads, requests, cross-range
+     transactions, background tasks.
+  3. Split its `run` (467 lines) into a function per kind of request, with
+     one path that reserves, paces and submits a write; then `start`.
+  4. zeta-core: split `db.rs` into snapshot, write, read and operation
+     modules; one function for the end of a commit, now written out in
+     eight places; one path for the read variants.
+  5. zeta-replica: named types for the lease, pending reads and snapshot
+     transfer, and `handle_ready_with` in named steps, in the same order.
+  6. Tests: a cluster helper for e2e.rs, its tests in files by topic
+     within one test target, and the simulators' shared code in one
+     place, drawing random numbers in the same order so that the
+     regression seeds still reproduce.
+
 - T-093 · 2026-12-22 · **Needs the owner (gated): two ways an
   `--ack memory` node never ends its recovery** (R-STOR-3, E-0203). Both
   found by the extended tier, both stalls rather than lost writes, and a
