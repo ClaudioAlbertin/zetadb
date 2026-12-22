@@ -6465,3 +6465,15 @@ the overwrite reached disk, and was elected again by a node further
 behind, committing the old entry. Only a committed entry of another term
 at that index proves a proposal lost. The fix is a replication change
 and is left to the owner (T-092): answer an unknown outcome instead.
+
+## E-0202 · 2026-12-22 · Discovery · The simulator delivered a removal only while faults ran
+
+Affects: R-VER-2.
+
+Two fuzzed seeds (390946348000669, 849743830000141) failed the final
+membership check of the replication simulation: a removal decided a few
+milliseconds before the faults stopped never reached the leader, because
+nodes learned of a decided removal only inside the fault injection loop,
+which stops when the run heals. The cluster itself was fine; the sim
+never asked it to finish. At the heal every node now learns of every
+decided removal, and both seeds are regressions.

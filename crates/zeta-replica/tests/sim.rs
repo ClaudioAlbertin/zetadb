@@ -90,8 +90,10 @@ fn seed_base() -> u64 {
 /// 157: with `Ack::Memory`, a forgetful node gave up recovering while the
 /// one node that still held its committed entries was down, and was
 /// elected without them: a majority failure the simulation must not
-/// inject (E-0189).
-const REGRESSIONS: &[u64] = &[61, 157];
+/// inject (E-0189). 390946348000669 and 849743830000141: a removal decided
+/// just before the faults stopped never reached the leader, since nodes
+/// learned of it only while faults ran (E-0202).
+const REGRESSIONS: &[u64] = &[61, 157, 390_946_348_000_669, 849_743_830_000_141];
 
 fn tuning() -> Tuning {
     Tuning {
@@ -1150,7 +1152,8 @@ impl Sim {
             if self.removed_out {
                 assert!(
                     !has,
-                    "a removed node's replica came back: {voters:?} {learners:?}"
+                    "{}: a removed node's replica came back: {voters:?} {learners:?}",
+                    self.ctx()
                 );
             } else if !has {
                 self.removed_out = true;
@@ -2086,9 +2089,16 @@ fn run(seed: u64, ms: u64) -> Stats {
     while sim.now < end {
         sim.step();
     }
-    // Heal everything and let the group converge.
+    // Heal everything and let the group converge. A removal decided late
+    // reaches every node now: nodes learn of it in `inject_faults`, which
+    // no longer runs.
     sim.faults = false;
     sim.isolated = None;
+    if sim.removed_any() {
+        for r in &mut sim.removed {
+            r.insert(REMOVED);
+        }
+    }
     for n in &mut sim.nodes {
         n.restart_at = 0;
         n.stalled_until = n.stalled_until.min(sim.now + 1);
