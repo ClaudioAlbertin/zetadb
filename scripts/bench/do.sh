@@ -164,8 +164,17 @@ up() {
       remote "$h" true 2>/dev/null && break
       sleep 5
     done
-    remote "$h" cloud-init status --wait >/dev/null || die "setting up $h failed"
+    # Exit 2 is "done, with warnings", which an image's own setup may
+    # cause; the checks below say whether what we need is there.
+    local rc=0
+    remote "$h" cloud-init status --wait >/dev/null || rc=$?
+    if [[ $rc != 0 && $rc != 2 ]]; then
+      remote "$h" sh -c 'cloud-init status --long; tail -20 /var/log/cloud-init-output.log' >&2 || true
+      die "setting up $h failed"
+    fi
     remote "$h" docker version >/dev/null || die "docker is missing on $h"
+    remote "$h" rsync --version >/dev/null || die "rsync is missing on $h"
+    remote "$h" sh -c '! ufw status 2>/dev/null | grep -q "Status: active"' || die "ufw is still on on $h"
   done
 
   # One swarm, over the private network, for the overlay network the
