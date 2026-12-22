@@ -318,6 +318,12 @@ fn metrics(ctx: &Ctx) -> String {
          # TYPE zeta_cross_recoveries_total counter\nzeta_cross_recoveries_total {}",
         ctx.cross_recoveries.load(Ordering::Relaxed)
     );
+    let _ = writeln!(
+        out,
+        "# HELP zeta_recovering_ranges With --ack memory, this node's ranges still recovering from an unclean stop; the node is not ready until it is 0 (R-STOR-3, E-0189).\n\
+         # TYPE zeta_recovering_ranges gauge\nzeta_recovering_ranges {}",
+        ctx.recovering_ranges()
+    );
     let ranges: [RangeGauge; 5] = [
         ("term", "The range's Raft term.", |s| {
             s.term.load(Ordering::Relaxed)

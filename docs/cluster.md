@@ -192,6 +192,10 @@ Main metrics:
 - `zeta_log_unsynced_jobs`: with `--ack memory`, log writes this node
   has acknowledged but not yet fsynced, which an unclean stop could take
   from it. Always 0 with `--ack disk`.
+- `zeta_recovering_ranges`: with `--ack memory`, how many of this node's
+  ranges are still recovering after an unclean stop; the node is not
+  ready until it is 0. One that stays above 0 means a range cannot reach
+  its leader. Always 0 with `--ack disk`.
 
 ### Logs
 

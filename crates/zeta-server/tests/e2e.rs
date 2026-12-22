@@ -3154,6 +3154,7 @@ async fn a_range_delete_step_ending_on_a_prefix_misses_nothing() {
 async fn a_clean_stop_with_ack_memory_is_recorded_once() {
     let cfg = Config {
         ack: zeta_server::Ack::Memory { forgetful: false },
+        admin: Some("127.0.0.1:0".parse().unwrap()),
         ..single_node_config()
     };
     let clean = cfg.data.join("CLEAN");
@@ -3187,6 +3188,11 @@ async fn a_clean_stop_with_ack_memory_is_recorded_once() {
     }
     // Recovery ends on a tick (10 ms here) once each range has a leader.
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, m) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
+    assert!(
+        m.lines().any(|l| l == "zeta_recovering_ranges 0"),
+        "the metric shows the recovery over:\n{m}"
+    );
     server.stop().await;
     assert!(
         clean.exists(),

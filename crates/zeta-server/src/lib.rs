@@ -560,6 +560,13 @@ impl Ctx {
         self.recovery.as_ref().is_some_and(|r| r.any())
     }
 
+    /// `Ack::Memory`: how many ranges are still recovering; 0 otherwise.
+    fn recovering_ranges(&self) -> u64 {
+        self.recovery
+            .as_ref()
+            .map_or(0, |r| r.recovering.load(Ordering::Acquire))
+    }
+
     /// The range holding keyspace `name`, as this node's replica of the
     /// meta range's directory says (R-PART-6).
     fn locate(&self, name: &str) -> Option<u32> {

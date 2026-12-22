@@ -49,7 +49,6 @@ How to use it:
     nodes end to end.
   - A node switched from `--ack memory` to `--ack disk` after an unclean
     stop skips recovery: `disk` never looks for `CLEAN`.
-  - No metric shows that a node is recovering; only `/readyz` says so.
   - Let a keyspace choose its mode instead of the node-wide
     `--ack` setting (Q-26).
   - Measure it on the SSD against `--ack disk`, with network delay between
