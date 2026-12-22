@@ -1519,10 +1519,11 @@ flowchart LR
 ```
 
 - **The bound.** Each range keeps in memory a time before which none of
-  its records expires (`next_expiry_ms`), read from the index when the
-  range opens or installs a snapshot, and lowered by each write that sets
-  an earlier expiry. It may be too low, never too high, so replicas whose
-  bounds differ still delete the same records at the same entry. Scans
+  its records expires, locked ones aside (`next_expiry_ms`). It is read
+  from the index when the range opens or installs a snapshot, and lowered
+  by each write that sets an earlier expiry. It may be too low, never too
+  high, so replicas whose bounds differ still delete the same records at
+  the same entry. Scans
   start from it and so skip the tombstones of what expired before.
 - **Which entries.** Batches of writes, and `Advance`, which the leader of
   a quiet range proposes when a record is due (§3.6). Schema changes,
@@ -1531,7 +1532,8 @@ flowchart LR
   earliest due record has waited.
 - **Locks.** A record that a cross-range transaction holds locked is
   passed over, and the bound moves past it. When a resolve releases it,
-  `released` lowers the bound to its expiry again (E-0210). Neither limit
+  `released` lowers the bound to its expiry again (E-0210). Passing over
+  one costs a lookup of its lock and reads no record. Neither limit
   counts such records, because replicas can differ in which ones they
   come across: one that restarted meanwhile starts from the index's first
   entry.

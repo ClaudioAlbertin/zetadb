@@ -6688,3 +6688,17 @@ are locks.
 The 4 MiB limit also counted only values. It now counts whole records:
 1000 records with 64 keys of 1 KiB each would otherwise have been one
 entry's work.
+
+## E-0211 · 2026-12-22 · Correction · What passing over a locked record costs
+
+E-0210 says each locked record is looked at once. In fact a release
+lowers the bound to the released record's expiry, and the next entry comes
+across every record still locked after it again. What is passed over is
+therefore bounded only by the number of locks, for each release. Each now
+costs one lookup of its lock: the lock is checked before the record is
+read, so its size no longer matters.
+
+Only the record's own lock is checked. A transaction that locks a unique
+key which belongs to a record has read that record, and so holds it locked
+too, and nothing can give a locked unique key to another record. The
+randomized tests check this.

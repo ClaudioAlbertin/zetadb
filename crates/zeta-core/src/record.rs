@@ -37,15 +37,25 @@ impl StoredRecord {
         v
     }
 
-    pub fn decode(b: &[u8]) -> Result<StoredRecord> {
-        let mut r = Reader { b, pos: 0 };
+    /// A stored record's version and expiry, which come first.
+    fn decode_head(r: &mut Reader) -> Result<(u64, Option<u64>)> {
         let expires = match r.u8()? {
             1 => false,
             2 => true,
             _ => return Err(Error::Corruption("unknown record format".into())),
         };
         let version = r.u64()?;
-        let expires_at_ms = expires.then(|| r.u64()).transpose()?;
+        Ok((version, expires.then(|| r.u64()).transpose()?))
+    }
+
+    /// Only the record's expiry, without copying the rest.
+    pub fn decode_expiry(b: &[u8]) -> Result<Option<u64>> {
+        Ok(Self::decode_head(&mut Reader { b, pos: 0 })?.1)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<StoredRecord> {
+        let mut r = Reader { b, pos: 0 };
+        let (version, expires_at_ms) = Self::decode_head(&mut r)?;
         let n = r.u16()?;
         let mut keys = Vec::with_capacity(n as usize);
         for _ in 0..n {
@@ -113,6 +123,7 @@ mod tests {
                 expires_at_ms: Some(258),
             }
         );
+        assert_eq!(StoredRecord::decode_expiry(bytes), Ok(Some(258)));
         assert_eq!(r.encode(), bytes);
         assert!(StoredRecord::decode(&bytes[..14]).is_err(), "cut short");
     }

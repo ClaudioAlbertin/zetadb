@@ -78,6 +78,10 @@ pub(super) fn expire(
             return Ok(false);
         }
         let rkey = layout::record_key(ks, pk_enc);
+        if locks && is_locked(view, sys, &rkey)? {
+            n.expiry_passed_locked = true;
+            return Ok(true);
+        }
         let (len, at, current) = view
             .get_ts_with(&rkey, |b| {
                 b.map(|(at, b)| (b.len(), at, StoredRecord::decode(b)))
@@ -88,12 +92,8 @@ pub(super) fn expire(
             let what = "an entry of another time than its record's";
             return Err(bad(what, ks, pk_enc));
         }
-        if locks && is_locked(view, sys, ks, &rkey, &current)? {
-            n.expiry_passed_locked = true;
-        } else {
-            read += len;
-            due.push((ks, pk_enc.to_vec(), at, current));
-        }
+        read += len;
+        due.push((ks, pk_enc.to_vec(), at, current));
         Ok(true)
     })?;
     n.next_expiry_ms = next;
@@ -107,46 +107,26 @@ pub(super) fn expire(
     Ok(())
 }
 
-/// Whether a cross-range transaction holds the record, or a unique key it
-/// has, locked (R-TXN-6).
-fn is_locked(view: &ReadView, sys: u32, ks: u32, rkey: &[u8], r: &StoredRecord) -> Result<bool> {
-    let held = |k: &[u8]| Ok(view.get(&layout::lock_key(sys, k))?.is_some());
-    if held(rkey)? {
-        return Ok(true);
-    }
-    for (index, key) in &r.keys {
-        if held(&layout::unique_entry_key(ks, *index, key))? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// Whether a cross-range transaction holds the storage key locked
+/// (R-TXN-6). One that locks a unique key of a record has always read the
+/// record, and so holds that locked too ([`Db::check_expiries`] checks it).
+fn is_locked(view: &ReadView, sys: u32, key: &[u8]) -> Result<bool> {
+    Ok(view.get(&layout::lock_key(sys, key))?.is_some())
 }
 
 /// A cross-range transaction has let go of the storage keys `keys`: the
-/// next commit looks again at the records among them, and those whose
-/// unique keys are, that [`expire`] may have passed over.
+/// next commit looks again at the records among them that [`expire`] may
+/// have passed over.
 pub(crate) fn released(w: &WriteView, keys: &[Vec<u8>], n: &mut Counters) -> Result<()> {
     if !n.expiry_passed_locked {
         return Ok(());
     }
     for k in keys {
-        let owner;
-        let rkey = if layout::parse_record_key(k).is_some() {
-            k
-        } else {
-            // A unique index entry holds its record's key, a non-unique
-            // one nothing.
-            let Some(pk_enc) = w.get(k)?.filter(|pk| !pk.is_empty()) else {
-                continue;
-            };
-            let ks = u32::from_be_bytes(k[..4].try_into().expect("a user's key has a keyspace"));
-            owner = layout::record_key(ks, &pk_enc);
-            &owner
-        };
-        let r = w
-            .get_with(rkey, |b| b.map(StoredRecord::decode))?
-            .transpose()?;
-        if let Some(t) = r.and_then(|r| r.expires_at_ms) {
+        if layout::parse_record_key(k).is_none() {
+            continue;
+        }
+        let t = w.get_with(k, |b| b.map(StoredRecord::decode_expiry))?;
+        if let Some(t) = t.transpose()?.flatten() {
             n.next_expiry_ms = n.next_expiry_ms.min(t);
         }
     }
@@ -194,8 +174,9 @@ impl Db {
 
     /// Check the index of expiries against the records, reading the whole
     /// range (for tests and the simulator): each record that expires has
-    /// its one entry, there are no others, and those before
-    /// [`Db::next_expiry_ms`] are locked (R-API-9).
+    /// its one entry, there are no others, those before
+    /// [`Db::next_expiry_ms`] are locked, and none has a unique key locked
+    /// without being so itself (R-API-9).
     pub fn check_expiries(&self) -> Result<()> {
         let guard = self.lock_writer();
         let view = self.store.read();
@@ -212,17 +193,20 @@ impl Db {
         let mut entries = std::collections::BTreeSet::new();
         scan_expiries(&view, self.sys, 0, |t, ks, pk_enc| {
             entries.insert((t, ks, pk_enc.to_vec()));
-            if t < guard.next_expiry_ms {
-                let rkey = layout::record_key(ks, pk_enc);
-                let r = view.get_with(&rkey, |b| b.map(StoredRecord::decode))?;
-                let locked = match r.transpose()? {
-                    Some(r) => is_locked(&view, self.sys, ks, &rkey, &r)?,
-                    None => false,
-                };
-                if !(locked && guard.expiry_passed_locked) {
+            let rkey = layout::record_key(ks, pk_enc);
+            let locked = is_locked(&view, self.sys, &rkey)?;
+            if t < guard.next_expiry_ms && !(locked && guard.expiry_passed_locked) {
+                return Err(bad(format!(
+                    "{ks}/{pk_enc:02x?} expires at {t}, before the bound {}",
+                    guard.next_expiry_ms
+                )));
+            }
+            let r = view.get_with(&rkey, |b| b.map(StoredRecord::decode))?;
+            for (index, key) in r.transpose()?.into_iter().flat_map(|r| r.keys) {
+                let unique = layout::unique_entry_key(ks, index, &key);
+                if !locked && is_locked(&view, self.sys, &unique)? {
                     return Err(bad(format!(
-                        "{ks}/{pk_enc:02x?} expires at {t}, before the bound {}",
-                        guard.next_expiry_ms
+                        "{ks}/{pk_enc:02x?} is not locked, but a unique key of it is"
                     )));
                 }
             }

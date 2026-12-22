@@ -355,6 +355,76 @@ fn locked_records_do_not_hold_up_the_others() {
     assert_eq!(l.live(), 1);
 }
 
+/// Replicas delete the same records at the same entry even when one has
+/// restarted, and so comes across locked records the other has passed,
+/// while more are due than an entry may delete.
+// spec: R-API-9, R-TXN-6, R-EXEC-3
+#[test]
+fn a_restart_while_records_are_locked_changes_nothing() {
+    let run = |restarts: bool| {
+        let vfs = SimVfs::new();
+        let open = || Db::open(Arc::new(vfs.clone()), "state", DbOptions::default()).unwrap();
+        let mut l = Log { db: open(), at: 0 };
+        setup(&l.db, &mut Model::new());
+        // Every other one of 400 records is locked, by two transactions.
+        for pk in 0..400 {
+            l.write(0, put(pk, Some(100 + pk))).unwrap();
+        }
+        for id in 0..2u64 {
+            let exists = |i| TxnCondition {
+                keyspace: "a".into(),
+                target: Target::Pk(tuple![i * 4 + id * 2]),
+                cond: Condition::Exists,
+            };
+            let prepare = CrossOp::Prepare {
+                id: u128::from(id) + 1,
+                anchor: 0,
+                age: 1,
+                part: Txn {
+                    conditions: (0..100u64).map(exists).collect(),
+                    ops: vec![],
+                },
+                participants: vec![0, 1],
+            };
+            let r = l.cross(50, prepare);
+            assert!(matches!(r, CrossOutcome::Prepared { .. }), "{r:?}");
+        }
+        let mut left = Vec::new();
+        for step in 0..9u64 {
+            if restarts {
+                l.db.checkpoint().unwrap();
+                while l.db.background_work().unwrap() {}
+                drop(l.db);
+                l.db = open();
+            }
+            match step {
+                2 | 4 => {
+                    let resolve = CrossOp::Resolve {
+                        id: u128::from(step / 2),
+                        commit: false,
+                        at: 0,
+                        ts: 0,
+                    };
+                    l.cross(1_000 + step, resolve);
+                }
+                _ => drop(l.write(1_000 + step, put(9_999, None)).unwrap()),
+            }
+            let there = |pk: &u64| match l.db.get("a", &tuple![*pk]) {
+                Ok(r) => r.is_some(),
+                Err(Error::Locked { .. }) => true,
+                Err(e) => panic!("{e}"),
+            };
+            left.push((0..400).filter(there).collect::<Vec<u64>>());
+        }
+        left
+    };
+    let left = run(false);
+    let counts: Vec<_> = left.iter().map(Vec::len).collect();
+    assert_eq!(counts[..2], [335, 270], "the budget, locks aside");
+    assert_eq!(counts.last(), Some(&0));
+    assert_eq!(left, run(true));
+}
+
 /// A replica that restarts, or gets its state by snapshot, goes on
 /// expiring the same records as the others.
 // spec: R-API-9, R-VER-5

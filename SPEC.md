@@ -418,9 +418,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     *(tbd)* of them, keys included. Records due beyond that stay until
     later entries.
   - **Locked records.** A record locked by a cross-range transaction
-    (R-TXN-6), or whose unique keys are, is left until an entry after the
-    lock is released. Until then it counts towards no limit, holds up no
-    other record, and has no entry proposed for it.
+    (R-TXN-6) is left until an entry after the lock is released. Until
+    then it counts towards no limit and holds up no other record, and the
+    leader does not go on proposing entries for it.
 
 ### 3.2 Consistency [PROPOSED]
 
