@@ -509,9 +509,8 @@ How to use it:
   strong reads (R-TXN-9); accept cross-range steps
   (`CrossRequest`) only from peers, as today any client can send one
   (a hello alone would not tell them apart, since anything can send
-  one; this waits for authentication). A recovery or prepare step refused
-  with `Overloaded` is taken as "may have run" (`send_cross`), though it
-  did not run: under load, recoveries give up instead of retrying. Done: a part refused with an
+  one; this waits for authentication). Done: a step refused with
+  `Overloaded` is tried again (E-0199); a part refused with an
   error no retry changes (a missing keyspace, say) now fails the
   transaction with that error.
 - T-058 · 2026-12-18 · **Is multi-range worth it?** Once cross-range

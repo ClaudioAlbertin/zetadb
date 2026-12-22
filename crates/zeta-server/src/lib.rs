@@ -409,6 +409,11 @@ struct Ctx {
     dbs: Vec<Arc<Db>>,
     /// Client requests being worked on, at most `input_queue` (R-LAT-2).
     requests: AtomicUsize,
+    /// Recoveries of cross-range transactions this node started: by a
+    /// coordinator whose step's outcome was unknown or that gave way to
+    /// another transaction, or for a lock whose holder seemed gone
+    /// (R-TXN-6).
+    cross_recoveries: AtomicU64,
     /// Change feed pages being read (R-CDC-6).
     feed_reads: AtomicU64,
     input: Router,
@@ -935,6 +940,7 @@ impl Server {
         }
         let ctx = Arc::new(Ctx {
             requests: AtomicUsize::new(0),
+            cross_recoveries: AtomicU64::new(0),
             feed_reads: AtomicU64::new(0),
             hlc: hlc.clone(),
             dbs,
@@ -4042,13 +4048,45 @@ async fn send_cross(
     op: CrossOp,
     deadline: Instant,
 ) -> (u32, Result<CrossOutcome, Error>) {
-    (range, cross_at(&ctx, range, op, deadline).await)
+    (range, cross_retrying(&ctx, range, op, deadline).await)
+}
+
+/// The longest pause between two tries of a step refused as overloaded.
+const MAX_OVERLOAD_PAUSE: Duration = Duration::from_millis(50);
+
+/// Run a step, trying again while it is refused as overloaded and the
+/// deadline allows. A refusal means it did not run (R-LAT-2), so it is
+/// not an unknown outcome: taken as one, a prepare would be recovered
+/// and its attempt aborted, and a recovery would give up, leaving the
+/// locks it came to clear (E-0199).
+async fn cross_retrying(
+    ctx: &Ctx,
+    range: u32,
+    op: CrossOp,
+    deadline: Instant,
+) -> Result<CrossOutcome, Error> {
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match cross_at(ctx, range, &op, deadline).await {
+            Err(Error::Overloaded { retry_after_ms }) => {
+                let wait = retry_after_ms
+                    .map_or(pause, |ms| Duration::from_millis(ms.into()))
+                    .min(MAX_OVERLOAD_PAUSE);
+                if Instant::now() + wait >= deadline {
+                    return Err(Error::Overloaded { retry_after_ms });
+                }
+                tokio::time::sleep(wait).await;
+                pause = (pause * 2).min(MAX_OVERLOAD_PAUSE);
+            }
+            r => return r,
+        }
+    }
 }
 
 async fn cross_at(
     ctx: &Ctx,
     range: u32,
-    op: CrossOp,
+    op: &CrossOp,
     deadline: Instant,
 ) -> Result<CrossOutcome, Error> {
     use pb::response::Result as R;
@@ -4084,7 +4122,7 @@ async fn cross_at(
                     .max(1) as u32,
                 origin: None,
                 read: None,
-                op: Some(pb::request::Op::Cross(wire::cross_to_pb(&op, range))),
+                op: Some(pb::request::Op::Cross(wire::cross_to_pb(op, range))),
             };
             let r = match ctx.forwarder.forward(&tries[i], req, deadline).await {
                 Ok(pb::Response {
@@ -4124,7 +4162,8 @@ async fn cross_at(
         ctx,
         Input::Write {
             range,
-            op: Prepared::new(BatchOp::Cross(op), None),
+            // A copy: one refused as overloaded is tried again.
+            op: Prepared::new(BatchOp::Cross(op.clone()), None),
             bytes,
             deadline,
             reply: tx,
@@ -4254,6 +4293,7 @@ async fn decide(
                 // Asked again after an error: back off, as the range may
                 // be electing a leader.
                 let r = a.recover_for(range, now_ms());
+                ctx.cross_recoveries.fetch_add(1, Ordering::Relaxed);
                 spawn_step(set, ctx, Step::Recover, r, recover_pause, deadline);
                 recover_pause = (recover_pause * 2).clamp(Duration::from_millis(1), RECOVER_AFTER);
             }
@@ -4339,6 +4379,7 @@ fn spawn_recovery(ctx: &Arc<Ctx>, holder: (u32, u128), met: u32) -> bool {
         }
         r.push(holder.1);
     }
+    ctx.cross_recoveries.fetch_add(1, Ordering::Relaxed);
     let ctx = ctx.clone();
     tokio::spawn(async move {
         // Released however the recovery ends, a panic included.

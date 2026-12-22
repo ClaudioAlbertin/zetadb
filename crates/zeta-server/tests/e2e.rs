@@ -3399,3 +3399,86 @@ async fn abandoned_cross_range_transactions_are_recovered() {
         t0.elapsed()
     );
 }
+
+/// A step of a cross-range transaction refused as overloaded did not run:
+/// the coordinator tries it again rather than taking its outcome for
+/// unknown, so a burst on a node with a tiny queue commits every
+/// transaction and leaves no locks behind for the background sweep.
+// spec: R-TXN-6, R-LAT-2
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_range_steps_refused_as_overloaded_are_retried() {
+    let names = three_keyspaces_in_three_ranges(4);
+    let server = Server::start(Config {
+        ranges: 4,
+        input_queue: 4,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Arc::new(Client::connect(server.addr).await.unwrap());
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..64u64 {
+        let (c, a, b) = (c.clone(), names[0].clone(), names[1].clone());
+        tasks.spawn(async move {
+            let put = |ks: String| WriteOp::Put {
+                keyspace: ks,
+                pk: tuple![i],
+                value: vec![1],
+                keys: None,
+                cond: None,
+            };
+            let t = zeta_core::Txn {
+                conditions: vec![],
+                ops: vec![put(a), put(b)],
+            };
+            // The node refuses requests past its tiny limit before they
+            // run (R-LAT-2): those are safe to send again.
+            loop {
+                match c.txn(&t).await {
+                    Err(zeta_core::Error::Overloaded { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    r => return r,
+                }
+            }
+        });
+    }
+    while let Some(r) = tasks.join_next().await {
+        let r = r.unwrap();
+        assert!(
+            matches!(r, Ok(zeta_core::TxnOutcome::Committed(_))),
+            "{r:?}"
+        );
+    }
+    // Resolves finish in the background: give them a moment, far less
+    // than the sweep's 10 s.
+    let t0 = std::time::Instant::now();
+    loop {
+        let (_, m) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
+        let held: u64 = m
+            .lines()
+            .filter_map(|l| l.strip_prefix("zeta_range_cross_locks{"))
+            .map(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+            .sum();
+        if held == 0 {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "{held} locks left behind"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for i in 0..64u64 {
+        for ks in &names[..2] {
+            assert!(c.get(ks, &tuple![i]).await.unwrap().is_some(), "{ks} {i}");
+        }
+    }
+    // Nothing was taken for an unknown outcome, so nothing recovered.
+    let (_, m) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
+    assert!(m.contains("\nzeta_cross_recoveries_total 0\n"), "{m}");
+}

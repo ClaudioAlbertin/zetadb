@@ -312,6 +312,12 @@ fn metrics(ctx: &Ctx) -> String {
             db.lock_count()
         );
     }
+    let _ = writeln!(
+        out,
+        "# HELP zeta_cross_recoveries_total Recoveries of cross-range transactions this node started: for a step whose outcome was unknown, a transaction one gave way to, or a lock whose holder seemed gone (R-TXN-6).\n\
+         # TYPE zeta_cross_recoveries_total counter\nzeta_cross_recoveries_total {}",
+        ctx.cross_recoveries.load(Ordering::Relaxed)
+    );
     let ranges: [RangeGauge; 5] = [
         ("term", "The range's Raft term.", |s| {
             s.term.load(Ordering::Relaxed)

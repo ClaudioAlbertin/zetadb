@@ -1071,7 +1071,9 @@ The system tolerates, with no data loss:
   - [PROPOSED] **Recovery.** Whoever needs the outcome of a `STAGING`
     record whose coordinator is gone asks every participant. One that has
     not prepared records a refusal through its log, so a late prepare
-    fails. All prepared: committed; otherwise aborted. A coordinator
+    fails. All prepared: committed; otherwise aborted. A step refused as
+    overloaded did not run (R-LAT-2) and is tried again while its
+    deadline allows, not taken for an unknown outcome. A coordinator
     stops trying 8 s after the transaction began, whatever the client's
     deadline (`DeadlineExceeded`, outcome unknown, R-API-5), so one that
     began over 10 s ago is taken for abandoned: the leader of each range

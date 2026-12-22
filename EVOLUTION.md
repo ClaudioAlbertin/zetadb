@@ -6412,3 +6412,24 @@ duration), so that each step starts from a target that has caught up.
 A plain pause was chosen over probing until latency recovers: it is
 simple, bounded, and a debt that outlasts a full step's length is
 itself worth seeing as a lower capacity.
+
+## E-0199 · 2026-12-22 · Discovery · A cross-range step refused as overloaded did not run
+
+Affects: R-TXN-6, R-LAT-2.
+
+A coordinator took any error from a step as an unknown outcome,
+`Overloaded` included. But a request refused as overloaded never ran
+(R-LAT-2): the node, its admission queue, the forwarder's queue or
+raft-rs turned it away before it reached the log. Taken as unknown, a
+refused prepare made the coordinator recover the range and abort the
+attempt, and a refused recovery step made the recovery give up, leaving
+the locks it came to clear (E-0197). Under load, the load itself
+multiplied: in a test with 64 transactions on a node with a queue of 4,
+the refusals started 15 to 22 recoveries, each with its own aborted
+attempt and retry.
+
+A step refused as overloaded is now tried again, after a pause doubling
+from 1 ms to 50 ms (or the server's hint), while its deadline allows;
+only then does it count as unknown. The same burst now starts no
+recovery. `zeta_cross_recoveries_total` counts the recoveries a node
+starts, to show this in production.

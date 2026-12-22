@@ -183,6 +183,12 @@ Main metrics:
   bursts; a count that stays up for more than a few seconds means
   transactions whose coordinator vanished, which the node recovers in
   the background.
+- `zeta_cross_recoveries_total`: recoveries of cross-range transactions
+  this node started: after a step whose outcome it could not learn, for
+  a transaction one gave way to, or for a lock whose holder seemed gone.
+  A steady rise means either contention between cross-range
+  transactions on the same keys, or coordinators losing touch with
+  ranges (nodes failing, a network dropping messages).
 - `zeta_log_unsynced_jobs`: with `--ack memory`, log writes this node
   has acknowledged but not yet fsynced, which an unclean stop could take
   from it. Always 0 with `--ack disk`.

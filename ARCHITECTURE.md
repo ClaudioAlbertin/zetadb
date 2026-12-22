@@ -1249,7 +1249,10 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   each replica holds.
 - **Routing steps.** Steps travel as `CrossRequest`s: run on the node if
   it leads the range, forwarded otherwise, trying every node when none
-  names a leader.
+  names a leader. A step refused as `Overloaded` did not run, and is
+  tried again after a pause doubling from 1 ms to 50 ms while its
+  deadline allows; any other error leaves its outcome unknown.
+  `zeta_cross_recoveries_total` counts the recoveries a node starts.
 - **Aborts.** An attempt aborts only once a part refused for good. A part
   whose reply is lost, or that gave way (wait-die), is recovered by the
   attempt itself. An aborted attempt retries with a new id and the same
