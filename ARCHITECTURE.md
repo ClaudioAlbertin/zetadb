@@ -1663,8 +1663,8 @@ multiplies the seed count (the full tier uses 20).
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in
   Docker).
 - Benchmarks: `scripts/bench/run.sh [targets...]`, with `MODE`
-  (`closed`, `rate:N` or `slo:MS`), `DURATION`, `RECORDS`, `CONNECTIONS`
-  (each with one request out at a time), `VALUE_SIZES` (run one after
+  (`closed`, `rate:N` or `slo:MS`), `DURATION`, `RECORDS`, `CONNECTIONS`,
+  `INFLIGHT` (requests out on each connection, default 1), `VALUE_SIZES` (run one after
   another; `RECORDS` follows to keep the data near 200 MiB) and
   `WORKLOADS` in the environment; each database's setup is a file in
   `scripts/bench/targets/`.

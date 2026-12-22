@@ -6,7 +6,10 @@
 # zeta3r   (on request) three nodes with the records over 12 keyspaces, run
 #          twice: as one range, then as RANGES ranges (default 6) whose
 #          leaders spread over the nodes (R-PART-5). Only the range count
-#          differs. No W7: its keyspaces may lie in different ranges.
+#          differs. W7 and W8 keyspaces may lie in different ranges, so
+#          their transactions may span ranges.
+# zeta1r   (on request) the same on one node, whose replica threads drive
+#          the ranges in parallel, one per core at most.
 #
 # zeta3mem (on request) three nodes with `--ack memory` (E-0185,
 #          E-0187): a write is acknowledged once two of the three have it
@@ -51,13 +54,17 @@ run_zeta3mem() {
   stop zeta-n1 zeta-n2 zeta-n3
 }
 
-run_zeta3r() {
-  local r ranged
-  ranged=$(echo "$WORKLOADS" | tr ',' '\n' | grep -v '^w7z*$' | paste -sd, - || true)
+run_ranged() { # nodes
+  local n=$1 i r url nodes=()
+  for i in $(seq 1 "$n"); do nodes+=("zeta-n$i"); done
+  url=$(printf '%s:7400,' "${nodes[@]}")
   for r in 1 "${RANGES:-6}"; do
-    echo "== Zeta, 3 nodes, 12 keyspaces, $r range(s)"
-    start_zeta 3 --ranges "$r"
-    WORKLOADS=$ranged run_bench zeta "zeta-3node-${r}ranges" --url "$ZETA3" --keyspaces 12
-    stop zeta-n1 zeta-n2 zeta-n3
+    echo "== Zeta, $n node(s), 12 keyspaces, $r range(s)"
+    start_zeta "$n" --ranges "$r"
+    run_bench zeta "zeta-${n}node-${r}ranges" --url "${url%,}" --keyspaces 12
+    stop "${nodes[@]}"
   done
 }
+
+run_zeta1r() { run_ranged 1; }
+run_zeta3r() { run_ranged 3; }

@@ -12,7 +12,8 @@ replaced: `scripts/bench-stage2.sh D R C T1,T2` is now
 E-0190 had clients and requests in flight per client (`CONCURRENCY`,
 `INFLIGHT`); with one in flight, which nearly all used, clients equal
 connections, except that Zeta, Redis, TiKV and FoundationDB shared 8
-connections among the clients.
+connections among the clients. Since E-0194, `INFLIGHT` is requests out
+on each connection (default 1).
 
 ## Setup
 

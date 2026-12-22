@@ -12,6 +12,7 @@ DURATION=${DURATION:-20}
 WARMUP=${WARMUP:-5}
 RECORDS=${RECORDS:-200000}
 CONNECTIONS=${CONNECTIONS:-64}
+INFLIGHT=${INFLIGHT:-1}
 # The standard value sizes are 128, 1024 and 16384 bytes (SPEC §4.1).
 VALUE_SIZES=${VALUE_SIZES:-${VALUE_SIZE:-1024}}
 VALUE_SIZE=1024
@@ -153,7 +154,7 @@ client() {
     -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out -v "$(vol zeta-sqlite-data)":/sqlite \
     -v "${FDB_DIR:-$PWD/bench-results}":/fdb -e LD_LIBRARY_PATH=/bin/zeta $IMG \
     /bin/zeta/zeta-bench --target "$target" --label "$label" --records "$RECORDS" --value-size "$VALUE_SIZE" \
-    --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" \
+    --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" --inflight "$INFLIGHT" \
     --workload "$w" ${mode[@]+"${mode[@]}"} --out "/out/$(basename "$OUT")" "$@"
 }
 

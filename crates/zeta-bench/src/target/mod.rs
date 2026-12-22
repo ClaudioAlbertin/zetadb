@@ -29,7 +29,8 @@ pub trait Target: Send + Sync + Sized + 'static {
     fn setup(cfg: &Config) -> impl Future<Output = ()> + Send;
 
     /// Open `cfg.connections` connections. A request for client `i` goes
-    /// on connection `i`, which has at most one request out at a time.
+    /// on connection `i`, which has up to `cfg.inflight` requests out at
+    /// a time.
     fn open(cfg: &Config) -> impl Future<Output = Self> + Send;
 
     /// Run `op` for client `client`. `value` is the value an insert or

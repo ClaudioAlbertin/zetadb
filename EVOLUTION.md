@@ -6288,3 +6288,30 @@ A static build against musl on `scratch` was set aside: it changes the
 build, musl's DNS resolver differs from glibc's in ways Kubernetes name
 lookups would need checking for, and it would need a benchmark to show
 nothing got slower.
+
+## E-0194 · 2026-12-22 · Decision · Requests in flight per connection, back as an option
+
+Affects: E-0190, R-PERF-5.
+
+E-0190 left one request out per connection, so the connections were the
+only concurrency. The first remote session (T-089) showed the cost: with
+5 ms fsyncs and a jittery network, 64 connections with one request each
+kept the servers under 40% CPU, so no run reached a capacity. The owner
+asked for runs with 64 connections and no practical limit on requests in
+flight. `--inflight K` (`INFLIGHT`, default 1) is now the requests each
+connection keeps out; connections × K is the most out at once. Each
+target uses a connection the way its own client library does: Zeta,
+Redis, TiKV and FoundationDB multiplex the requests; Postgres pipelines
+single statements, while an interactive transaction (W7, W8) has its
+connection to itself, waiting for what is on it and holding back what
+comes after; MariaDB and SQLite run one at a time. A large K therefore
+favours the targets whose protocol multiplexes, which is the point of
+measuring it, and runs with K above 1 say so in their results
+(`inflight`).
+
+Unlike before E-0190, K means the same thing on every target, and
+the load generator keeps one latency tally per connection rather than
+per request out, so a large K costs no memory.
+
+zeta3r now runs W7 and W8 too, since cross-range transactions exist,
+and zeta1r runs the same comparison on one node.

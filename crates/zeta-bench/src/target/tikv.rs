@@ -32,8 +32,8 @@ impl Target for Tikv {
     async fn setup(_: &Config) {}
 
     async fn open(cfg: &Config) -> Self {
-        // The client multiplexes; one per connection keeps one request on
-        // each, as for the other targets.
+        // The client multiplexes; one per connection keeps a connection's
+        // requests on it, as for the other targets.
         let mut clients = Vec::new();
         for _ in 0..cfg.connections {
             clients.push(Arc::new(

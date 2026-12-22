@@ -7,8 +7,8 @@
 //! overdraft, then the transfer is recorded and committed, 4 round trips.
 //! A write is acknowledged once committed, durable on the
 //! nodes `synchronous_commit` and the standbys' settings require (the
-//! benchmark scripts set those up). Postgres needs a connection per
-//! concurrent request, and each connection has one request out at a time.
+//! benchmark scripts set those up). With `--inflight` above 1, single
+//! statements pipeline on their connection.
 //!
 //! W8 keeps the shop in `item`, `stock`, `customer`, `orders` and
 //! `order_line`, and places an order the way `--order-style` says:
@@ -27,11 +27,13 @@
 //! No style uses a stored procedure: applications keep this logic in
 //! their own code.
 //!
-//! An interactive transaction has its connection to itself: a connection
-//! runs one request at a time.
+//! An interactive transaction has its connection to itself: it waits for
+//! the statements and transactions already on it, and those behind it
+//! wait for it to end, as on a pool.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tokio::sync::RwLock;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, NoTls, Statement};
 
@@ -50,6 +52,8 @@ pub struct Postgres {
 struct Conn {
     c: Client,
     s: Statements,
+    /// Single statements share it; a transaction holds it alone.
+    turn: RwLock<()>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -183,7 +187,11 @@ impl Target for Postgres {
                 )
                 .await,
             };
-            conns.push(Conn { c, s });
+            conns.push(Conn {
+                c,
+                s,
+                turn: RwLock::new(()),
+            });
         }
         let style = match cfg.order_style.as_deref() {
             None | Some("lock") => Style::Lock,
@@ -202,6 +210,11 @@ impl Target for Postgres {
     async fn run(&self, client: usize, op: &Op, value: Vec<u8>) -> Result<(), String> {
         let conn = &self.conns[client % self.conns.len()];
         let (c, s) = (&conn.c, &conn.s);
+        // The request's hold on its connection, released when it ends.
+        let (_shared, _alone) = match op {
+            Op::Order { .. } | Op::Transfer { .. } => (None, Some(conn.turn.write().await)),
+            _ => (Some(conn.turn.read().await), None),
+        };
         if let Op::Order {
             id,
             customer,
@@ -257,6 +270,8 @@ impl Target for Postgres {
         .map_err(|e| explain(&e))
     }
 
+    // Loading and checking use connection 0 without its turn: they run
+    // before and after the measured runs, never beside them.
     async fn open_accounts(&self, records: u64) {
         let c = &self.conns[0].c;
         c.execute(

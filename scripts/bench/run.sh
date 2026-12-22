@@ -9,7 +9,7 @@
 # Usage: scripts/bench/run.sh [TARGET...]
 #   With no targets, the default set:
 #     zeta1 zeta3 postgres pgsync mariadb myrocks redis sqlite tikv fdb
-#   On request only: zeta3r zeta3mem galera3 tigerbeetle. `all` runs every target.
+#   On request only: zeta1r zeta3r zeta3mem galera3 tigerbeetle. `all` runs every target.
 #
 # Settings, as environment variables:
 #   MODE         closed (default): peak throughput, clients waiting for
@@ -20,9 +20,9 @@
 #                  within MS ms, and the latency at 80% of it (R-LAT-1).
 #                  A search takes up to 12 runs per workload, so pick a
 #                  few targets and workloads, and a short DURATION.
-#                In the rate modes CONNECTIONS caps the requests out at
-#                once; raise it to push a target past its capacity and
-#                see whether it refuses quickly (R-LAT-2).
+#                In the rate modes CONNECTIONS x INFLIGHT caps the
+#                requests out at once; raise it to push a target past its
+#                capacity and see whether it refuses quickly (R-LAT-2).
 #   WORKLOADS    default w1,w2,w3,w4,w5,w7,w8; W7 and W7z run only on the
 #                targets that can apply a transfer all or nothing. W8
 #                runs on Postgres and MariaDB once per way of placing an
@@ -34,8 +34,10 @@
 #                from 1024 only W1-W5 run, unless WORKLOADS says otherwise.
 #   RECORDS      default 200000 at 1 KiB, and as many as keep the data
 #                near 200 MiB at other sizes
-#   CONNECTIONS  connections to the target, each with one request out at
-#                a time, as from an application's pool (default 64)
+#   CONNECTIONS  connections to the target (default 64)
+#   INFLIGHT     requests each connection keeps out at once (default 1, as
+#                from an application's pool; zeta-bench --help says how
+#                each target handles more)
 #   BUILD=0      skip building, use target/linux/release as it is
 #   ZETA_ARGS    extra zeta-server flags, for experiments
 #   PG_DEFAULTS=1, RANGES, MARIA_VERSION, FDB_VERSION, TB_VERSION,
@@ -58,7 +60,7 @@ for f in "$HERE"/targets/*.sh; do
 done
 
 DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb myrocks redis sqlite tikv fdb"
-ALL_TARGETS="$DEFAULT_TARGETS zeta3r zeta3mem galera3 tigerbeetle"
+ALL_TARGETS="$DEFAULT_TARGETS zeta1r zeta3r zeta3mem galera3 tigerbeetle"
 if [ $# -eq 0 ]; then
   read -ra targets <<< "$DEFAULT_TARGETS"
 elif [ "$*" = all ]; then
