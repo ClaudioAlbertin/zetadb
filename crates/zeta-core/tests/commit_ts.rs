@@ -11,6 +11,7 @@ fn put(pk: u64) -> BatchOp {
         value: vec![1],
         keys: None,
         cond: None,
+        ttl_ms: None,
     })
 }
 
@@ -44,6 +45,7 @@ fn commit_timestamps_follow_stamps_and_always_increase() {
             value: vec![],
             keys: None,
             cond: None,
+            ttl_ms: None,
         }],
         None,
     )

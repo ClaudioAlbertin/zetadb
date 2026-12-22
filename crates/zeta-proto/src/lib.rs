@@ -325,6 +325,7 @@ pub fn record_to_pb(r: Record) -> pb::Record {
         value: Bytes::from(r.value),
         version: r.version,
         keys: keys_to_pb(&r.keys),
+        expires_at_ms: r.expires_at_ms,
     }
 }
 
@@ -334,6 +335,7 @@ pub fn record_from_pb(r: pb::Record) -> Result<Record, Error> {
         value: r.value.to_vec(),
         version: r.version,
         keys: keys_from_pb(r.keys)?,
+        expires_at_ms: r.expires_at_ms,
     })
 }
 
@@ -353,6 +355,7 @@ pub fn write_op_to_pb(op: &WriteOp) -> pb::request::Op {
             value,
             keys,
             cond,
+            ttl_ms,
         } => Op::Put(pb::PutRequest {
             keyspace: keyspace.clone(),
             pk: Some(tuple_to_pb(pk)),
@@ -360,6 +363,7 @@ pub fn write_op_to_pb(op: &WriteOp) -> pb::request::Op {
             replace_keys: keys.is_some(),
             keys: keys.as_deref().map(keys_to_pb).unwrap_or_default(),
             cond: cond_to_pb(cond),
+            ttl_ms: *ttl_ms,
         }),
         WriteOp::AddKeys {
             keyspace,
@@ -395,6 +399,7 @@ pub fn write_op_to_pb(op: &WriteOp) -> pb::request::Op {
             min,
             max,
             cond,
+            ttl_ms,
         } => Op::Add(pb::AddRequest {
             keyspace: keyspace.clone(),
             pk: Some(tuple_to_pb(pk)),
@@ -402,6 +407,7 @@ pub fn write_op_to_pb(op: &WriteOp) -> pb::request::Op {
             min: *min,
             max: *max,
             cond: cond_to_pb(cond),
+            ttl_ms: *ttl_ms,
         }),
     }
 }
@@ -420,6 +426,7 @@ pub fn write_op_from_pb(op: pb::request::Op) -> Result<WriteOp, Error> {
                 None
             },
             cond: cond_from_pb(p.cond)?,
+            ttl_ms: p.ttl_ms,
         },
         Op::AddKeys(a) => WriteOp::AddKeys {
             keyspace: a.keyspace,
@@ -445,6 +452,7 @@ pub fn write_op_from_pb(op: pb::request::Op) -> Result<WriteOp, Error> {
             min: a.min,
             max: a.max,
             cond: cond_from_pb(a.cond)?,
+            ttl_ms: a.ttl_ms,
         },
         _ => return Err(bad("not a write operation")),
     })
@@ -1104,7 +1112,22 @@ mod tests {
         assert_eq!(tuple_from_pb(Some(tuple_to_pb(&t))).unwrap(), t);
     }
 
-    // spec: R-TXN-1, R-TXN-8
+    // spec: R-DATA-2, R-API-9
+    #[test]
+    fn record_roundtrip() {
+        for expires_at_ms in [None, Some(1_766_000_000_000)] {
+            let r = Record {
+                pk: tuple![1u64, "a"],
+                value: vec![1, 2],
+                version: 7,
+                keys: vec![IndexKey::new("t", tuple![3u64])],
+                expires_at_ms,
+            };
+            assert_eq!(record_from_pb(record_to_pb(r.clone())).unwrap(), r);
+        }
+    }
+
+    // spec: R-TXN-1, R-TXN-8, R-API-9
     #[test]
     fn txn_roundtrip() {
         let txn = Txn {
@@ -1130,6 +1153,7 @@ mod tests {
                     value: vec![1, 2],
                     keys: Some(vec![IndexKey::new("u", tuple!["y"])]),
                     cond: Some(Condition::Exists),
+                    ttl_ms: Some(60_000),
                 },
                 WriteOp::Put {
                     keyspace: "a".into(),
@@ -1137,6 +1161,7 @@ mod tests {
                     value: vec![],
                     keys: None,
                     cond: None,
+                    ttl_ms: None,
                 },
                 WriteOp::AddKeys {
                     keyspace: "a".into(),
@@ -1151,6 +1176,7 @@ mod tests {
                     min: Some(0),
                     max: None,
                     cond: Some(Condition::Exists),
+                    ttl_ms: Some(60_000),
                 },
                 WriteOp::Add {
                     keyspace: "a".into(),
@@ -1159,6 +1185,7 @@ mod tests {
                     min: None,
                     max: Some(i64::MAX),
                     cond: None,
+                    ttl_ms: None,
                 },
                 WriteOp::RemoveKeys {
                     keyspace: "a".into(),

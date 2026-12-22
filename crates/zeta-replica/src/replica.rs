@@ -2499,6 +2499,7 @@ mod tests {
             value: vec![v],
             keys: None,
             cond: None,
+            ttl_ms: None,
         };
         let txn = Txn {
             conditions: vec![],

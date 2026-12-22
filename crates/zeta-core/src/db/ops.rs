@@ -10,21 +10,32 @@ use crate::record::StoredRecord;
 use crate::tuple::Tuple;
 use crate::types::{
     IndexKey, Target, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome, apply_add,
-    check_add, encode_number,
+    check_add, check_ttl, encode_number,
 };
 
 use super::changes::{ChangeAt, note_change, unnote_change};
 
+/// What a commit counts as it writes.
+#[derive(Clone, Copy)]
+pub(crate) struct Counters {
+    /// The last version assigned.
+    pub version: u64,
+    /// No record of the range expires before this (R-API-9); some may
+    /// expire later than it says.
+    pub next_expiry_ms: u64,
+}
+
 /// A well-formed transaction within one write. Storage errors are `Err`;
 /// everything else is an outcome, and an aborted one leaves writes in `w`
 /// for the caller to discard.
-/// `feed`: as for [`apply`].
+/// `ts` and `feed`: as for [`apply`].
 pub(crate) fn txn_in(
     w: &mut WriteView,
     cat: &Catalog,
     txn: &Txn,
-    version: &mut u64,
-    feed: Option<u64>,
+    n: &mut Counters,
+    ts: u64,
+    feed: bool,
 ) -> Result<TxnOutcome> {
     let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
     let mut failed = Vec::new();
@@ -47,7 +58,7 @@ pub(crate) fn txn_in(
     }
     let mut outcomes = Vec::with_capacity(txn.ops.len());
     for (i, op) in txn.ops.iter().enumerate() {
-        match apply(w, cat, op, version, feed) {
+        match apply(w, cat, op, n, ts, feed) {
             Ok(o) => outcomes.push(o),
             Err(e) if fatal(&e) => return Err(e),
             Err(e) => return Ok(TxnOutcome::Aborted(vec![(TxnPart::Op(i), e)])),
@@ -119,15 +130,17 @@ fn resolve_keys(ks: &KeyspaceDef, keys: &[IndexKey]) -> Result<KeySet> {
 }
 
 /// Apply one op inside a write transaction. All validation happens before
-/// the first mutation, so a failed op leaves no trace. `feed` is the
-/// commit timestamp to record the change at in the keyspace's change feed
-/// (R-CDC-1); `None` in a cross-range prepare, whose resolve records it.
+/// the first mutation, so a failed op leaves no trace. `ts` is the
+/// timestamp of the log entry. `feed`: whether to record the change at it
+/// in the keyspace's change feed (R-CDC-1); not in a cross-range prepare,
+/// whose resolve records it at the transaction's own.
 pub(super) fn apply(
     w: &mut WriteView,
     cat: &Catalog,
     op: &WriteOp,
-    version: &mut u64,
-    feed: Option<u64>,
+    n: &mut Counters,
+    ts: u64,
+    feed: bool,
 ) -> Result<WriteOutcome> {
     let ks = cat.get(op.keyspace())?;
     let (pk, cond) = match op {
@@ -155,6 +168,9 @@ pub(super) fn apply(
         }
         WriteOp::Delete { .. } => None,
     };
+    if let WriteOp::Put { ttl_ms, .. } | WriteOp::Add { ttl_ms, .. } = op {
+        check_ttl(*ttl_ms)?;
+    }
     // Stateful checks.
     let rkey = layout::record_key(ks.id, &pk_enc);
     let (current, current_ts) = w.get_ts_with(&rkey, |b| match b {
@@ -165,7 +181,7 @@ pub(super) fn apply(
     // The change feed entry to move, and where to (R-CDC-1): the record's
     // latest state is at its version's commit timestamp, or this commit's
     // if this commit wrote it.
-    let feed = feed.filter(|_| ks.changes).map(|ts| ChangeAt {
+    let feed = (feed && ks.changes).then(|| ChangeAt {
         ts,
         prev: current_ts.map(|t| t.unwrap_or(ts)),
     });
@@ -175,30 +191,45 @@ pub(super) fn apply(
         return Err(Error::ConditionFailed { current_version });
     }
     let old_keys: KeySet = current.as_ref().map(|r| r.keys.clone()).unwrap_or_default();
-    let (new_keys, value) = match op {
-        WriteOp::Put { value, .. } => (
+    let old_expiry = current.as_ref().and_then(|r| r.expires_at_ms);
+    let expiry = |ttl_ms: &Option<u64>| ttl_ms.map(|t| crate::hlc::millis(ts) + t);
+    let (new_keys, value, new_expiry) = match op {
+        WriteOp::Put { value, ttl_ms, .. } => (
             request_keys.unwrap_or_else(|| old_keys.clone()),
             value.clone(),
+            expiry(ttl_ms),
         ),
         WriteOp::Add {
-            delta, min, max, ..
+            delta,
+            min,
+            max,
+            ttl_ms,
+            ..
         } => {
             let sum = apply_add(current.as_ref().map(|r| &r.value[..]), *delta, *min, *max)?;
+            // Only a counter's first add starts its window.
+            let new_expiry = if current.is_some() {
+                old_expiry
+            } else {
+                expiry(ttl_ms)
+            };
             if let Some(c) = &feed {
                 note_change(w, ks.id, &pk_enc, c, true)?;
             }
-            *version += 1;
+            move_expiry(w, ks.id, &pk_enc, old_expiry, new_expiry, n)?;
+            n.version += 1;
             w.insert(
                 &rkey,
                 &StoredRecord {
-                    version: *version,
+                    version: n.version,
                     keys: old_keys,
                     value: encode_number(sum).to_vec(),
+                    expires_at_ms: new_expiry,
                 }
                 .encode(),
             )?;
             return Ok(WriteOutcome::Added {
-                version: *version,
+                version: n.version,
                 value: sum,
             });
         }
@@ -219,23 +250,14 @@ pub(super) fn apply(
             if merged.len() > MAX_KEYS_PER_RECORD {
                 return Err(Error::LimitExceeded("keys per record"));
             }
-            (merged, cur.value)
+            (merged, cur.value, old_expiry)
         }
         WriteOp::Delete { .. } => {
-            if current.is_none() {
+            let (Some(current), Some(current_ts)) = (current, current_ts) else {
                 return Ok(WriteOutcome::Deleted { existed: false });
-            }
-            update_index_entries(w, ks, &pk_enc, &old_keys, &Vec::new())?;
-            if let Some(c) = &feed {
-                if current_ts == Some(None) && w.base().get(&rkey)?.is_none() {
-                    // Created by this commit and gone again: nothing
-                    // changed, so the feed stays as the commit found it.
-                    unnote_change(w, ks.id, &pk_enc, c.ts)?;
-                } else {
-                    note_change(w, ks.id, &pk_enc, c, false)?;
-                }
-            }
-            w.remove(&rkey)?;
+            };
+            let feed = feed.map(|c| c.ts);
+            delete_record(w, ks, &pk_enc, &current, current_ts, feed, n)?;
             return Ok(WriteOutcome::Deleted { existed: true });
         }
     };
@@ -243,17 +265,69 @@ pub(super) fn apply(
     if let Some(c) = &feed {
         note_change(w, ks.id, &pk_enc, c, true)?;
     }
-    *version += 1;
+    move_expiry(w, ks.id, &pk_enc, old_expiry, new_expiry, n)?;
+    n.version += 1;
     w.insert(
         &rkey,
         &StoredRecord {
-            version: *version,
+            version: n.version,
             keys: new_keys,
             value,
+            expires_at_ms: new_expiry,
         }
         .encode(),
     )?;
-    Ok(WriteOutcome::Written { version: *version })
+    Ok(WriteOutcome::Written { version: n.version })
+}
+
+/// Delete a record, `current`, with its index entries. `current_ts` is the
+/// commit timestamp of its version, `None` if this commit wrote it;
+/// `feed` the timestamp to record the deletion at in the change feed.
+pub(super) fn delete_record(
+    w: &mut WriteView,
+    ks: &KeyspaceDef,
+    pk_enc: &[u8],
+    current: &StoredRecord,
+    current_ts: Option<u64>,
+    feed: Option<u64>,
+    n: &mut Counters,
+) -> Result<()> {
+    let rkey = layout::record_key(ks.id, pk_enc);
+    update_index_entries(w, ks, pk_enc, &current.keys, &Vec::new())?;
+    move_expiry(w, ks.id, pk_enc, current.expires_at_ms, None, n)?;
+    if let Some(ts) = feed {
+        if current_ts.is_none() && w.base().get(&rkey)?.is_none() {
+            // Created by this commit and gone again: nothing changed, so
+            // the feed stays as the commit found it.
+            unnote_change(w, ks.id, pk_enc, ts)?;
+        } else {
+            let prev = Some(current_ts.unwrap_or(ts));
+            note_change(w, ks.id, pk_enc, &ChangeAt { ts, prev }, false)?;
+        }
+    }
+    w.remove(&rkey)
+}
+
+/// Move the record's entry in the index of expiries (R-API-9).
+fn move_expiry(
+    w: &mut WriteView,
+    ks: u32,
+    pk_enc: &[u8],
+    old: Option<u64>,
+    new: Option<u64>,
+    n: &mut Counters,
+) -> Result<()> {
+    if old == new {
+        return Ok(());
+    }
+    if let Some(t) = old {
+        w.remove(&layout::expiry_key(ks, t, pk_enc))?;
+    }
+    if let Some(t) = new {
+        w.insert(&layout::expiry_key(ks, t, pk_enc), &[])?;
+        n.next_expiry_ms = n.next_expiry_ms.min(t);
+    }
+    Ok(())
 }
 
 /// Move the record's index entries from `old` to `new`. Checks unique

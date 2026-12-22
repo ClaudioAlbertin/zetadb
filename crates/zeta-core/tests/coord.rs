@@ -127,7 +127,7 @@ impl World {
             for p in &self.txns[t].parts {
                 let base = bases[&p.range];
                 let r = &mut self.ranges[p.range as usize];
-                let got = r.model.apply_txn_after(base, &p.txn);
+                let got = r.model.apply_txn_after(base, 0, &p.txn);
                 assert!(matches!(got, Ok(TxnOutcome::Committed(_))));
             }
             self.stat("committed");
@@ -474,6 +474,7 @@ fn two_puts(rng: &mut SimRng) -> Txn {
             value: value(rng),
             keys: None,
             cond: None,
+            ttl_ms: None,
         })
         .collect();
     Txn {
@@ -499,6 +500,7 @@ fn a_refused_part_fails_the_transaction_with_its_error() {
                 value: b"v".to_vec(),
                 keys: None,
                 cond: None,
+                ttl_ms: None,
             })
             .collect(),
     };

@@ -700,6 +700,7 @@ impl Sim {
                                 value: v.to_be_bytes().to_vec(),
                                 keys: None,
                                 cond: None,
+                                ttl_ms: None,
                             }),
                             None,
                         ),
@@ -1250,6 +1251,7 @@ impl Sim {
             min: Some(0),
             max: None,
             cond: None,
+            ttl_ms: None,
         };
         let txn = Txn {
             conditions: Vec::new(),
@@ -1262,6 +1264,7 @@ impl Sim {
                     value: Vec::new(),
                     keys: None,
                     cond: None,
+                    ttl_ms: None,
                 },
             ],
         };
@@ -1477,6 +1480,7 @@ impl Sim {
                                         value: encode_number(FUNDS).to_vec(),
                                         keys: None,
                                         cond: None,
+                                        ttl_ms: None,
                                     }]
                                 })
                                 .collect();

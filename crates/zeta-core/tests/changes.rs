@@ -91,13 +91,14 @@ fn state_at(history: &[(u64, Model)], ts: u64) -> &Model {
 /// each record's changes arrive in commit order, after the consumer's
 /// start and at or below the watermark. Once the writes stop, every
 /// consumer catches up to a watermark.
-// spec: R-CDC-1, R-CDC-2, R-CDC-3, R-CDC-4
+// spec: R-CDC-1, R-CDC-2, R-CDC-3, R-CDC-4, R-API-9
 #[test]
 fn a_consumer_holds_the_database_state_at_each_watermark() {
     // Each with a consumer that restarted too late to reach a watermark
     // before the writes ended.
     for seed in seeds_with(20, &[43_869_195_000_174, 920_723_295_000_013]) {
         let mut rng = SimRng::new(seed);
+        let mut exp = Expiring::new(seed);
         let ctx = format!("seed {seed}");
         let vfs = Arc::new(SimVfs::new());
         let opts = DbOptions {
@@ -172,12 +173,16 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
             at += 1;
             db.stamp_next(hlc::from_millis(ms));
             if rng.chance(1, 4) {
-                let t = txn(&mut rng);
+                let t = exp.txn(txn(&mut rng));
                 let a = db.write_txn_at(&t, Some(at)).unwrap();
+                model.begin_entry(db.commit_ts());
                 assert!(same_txn(&a, &model.apply_txn(&t)), "{ctx}");
             } else {
-                let ops: Vec<WriteOp> = (0..rng.range(1, 4)).map(|_| write_op(&mut rng)).collect();
-                for (g, op) in db.write_batch_at(&ops, Some(at)).unwrap().iter().zip(&ops) {
+                let ops = (0..rng.range(1, 4)).map(|_| write_op(&mut rng)).collect();
+                let ops = exp.ops(ops);
+                let got = db.write_batch_at(&ops, Some(at)).unwrap();
+                model.begin_entry(db.commit_ts());
+                for (g, op) in got.iter().zip(&ops) {
                     assert!(same(g, &model.apply(op)), "{ctx}");
                 }
             }
@@ -364,6 +369,7 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
             value: vec![1],
             keys: None,
             cond: None,
+            ttl_ms: None,
         }])
         .unwrap();
     }
@@ -471,6 +477,7 @@ fn a_record_created_and_deleted_in_one_commit_is_no_change() {
         value: b"v".to_vec(),
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     let del = WriteOp::Delete {
         keyspace: "a".into(),
@@ -537,6 +544,7 @@ fn a_part_that_creates_and_deletes_a_record_is_no_change() {
         value: b"v".to_vec(),
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     let del = WriteOp::Delete {
         keyspace: "a".into(),
@@ -621,6 +629,7 @@ fn a_round_outlives_the_history_window() {
                 value: vec![1],
                 keys: None,
                 cond: None,
+                ttl_ms: None,
             }
         } else {
             WriteOp::Delete {
@@ -714,6 +723,7 @@ fn old_deletions_are_purged_and_old_cursors_expire() {
         value: b"v".to_vec(),
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     let del = |i: i64| WriteOp::Delete {
         keyspace: "a".into(),
@@ -833,6 +843,7 @@ fn the_retention_comes_with_each_commit() {
         value: b"v".to_vec(),
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     commit(put(1), 1_000, 0);
     commit(

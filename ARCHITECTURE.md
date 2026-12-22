@@ -210,7 +210,7 @@ Arrows point from a crate to what it depends on.
 
 | Crate | Responsibility | Depends on |
 |---|---|---|
-| `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
+| `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix (`statvfs`; Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
@@ -282,7 +282,7 @@ indexes and system data are all keys in it. `ks_id` is the keyspace's id;
 
 | Entry | Key | Value |
 |---|---|---|
-| Record | `ks_id(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte (1), version, key set, value |
+| Record | `ks_id(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte (1), version, key set, value. A record that expires has format byte 2 and its expiry after the version |
 | Unique index entry | `ks_id · idx_id(u16) · enc(key) · 0x02` | `enc(pk)` |
 | Non-unique index entry | `ks_id · idx_id · enc(key) · 0x02 · enc(pk)` | empty |
 | Catalog | `sys · 0u16 · name` | `KeyspaceDef`: format byte (2), id, name, indexes, change feed flag (format 1 had none: off). Outside the meta range, written only by `InstallCatalog` |
@@ -295,6 +295,7 @@ indexes and system data are all keys in it. `ks_id` is the keyspace's id;
 | Marker purge (R-CDC-5) | `sys · 10u16 · ks(u32)` | `E` (u64 BE), then the pk of the last entry visited at `E`, if any |
 | Directory (R-PART-6) | `sys0 · 11u16 · name`, range 0 only | `KeyspaceDef`, as in the catalog; its id names the keyspace's range |
 | Table of nodes (R-REPL-4b) | `sys0 · 12u16 · slot(u64 BE)`, range 0 only | removed flag (one byte), then the zone it reported (§3.6) |
+| Expiry (R-API-9, §3.11) | `sys · 13u16 · expiry ms(u64 BE) · ks(u32) · enc(pk)` | empty |
 
 Three details make this work:
 
@@ -488,7 +489,8 @@ The numbered points below give the details.
    effects. Every replica applies them deterministically, in log order,
    and computes the same results (versions, condition failures).
 4. **Apply.** `Db::apply_batch_from_at(index)` validates each op first,
-   then mutates, as in stage 1. The applied index is written in the same
+   then mutates, as in stage 1. Before the ops, it deletes the records
+   that are due to expire (§3.11). The applied index is written in the same
    engine commit as the data. Each entry's results go back as soon as that
    entry is applied, not after the whole pass (E-0093).
 5. **Asynchronous log writes** (E-0048). The replica thread hands each
@@ -1491,6 +1493,38 @@ the retention, then purged.
   `CursorExpired`, as read in the round's own view. So a round still in
   the history window reads the markers as they were.
 
+### 3.11 Expiry (R-API-9)
+
+A record can have an expiry (`StoredRecord::expires_at_ms`). It is not
+hidden from reads when that passes: it is deleted by the next log entry
+whose commit timestamp has reached it, and nothing else in the system
+knows about expiry (E-0209).
+
+```mermaid
+flowchart LR
+  E["entry committed at T"] --> B{"is the range's next<br/>expiry at or before T?"}
+  B -->|"no: nothing read"| O["apply the entry's operations"]
+  B -->|"yes"| S["scan the index of expiries<br/>from the bound to T,<br/>up to the budget"]
+  S --> D["delete each record as a delete would:<br/>index entries, change feed"]
+  D --> O
+```
+
+- **The bound.** Each range keeps in memory a time before which none of
+  its records expires (`next_expiry_ms`), read from the index when the
+  range opens or installs a snapshot, and lowered by each write that sets
+  an earlier expiry. It may be too low, never too high, so replicas whose
+  bounds differ still delete the same records at the same entry. Scans
+  start from it and so skip the tombstones of what expired before.
+- **Which entries.** Batches of writes, and `Advance`. Schema changes,
+  session registrations and a new leader's empty entry do not.
+- **Locks.** A record that a cross-range transaction holds locked is
+  passed over and stays the first in the index.
+- **Cross-range transactions.** The prepare computes the expiry, from its
+  own timestamp. The intent keeps the part's writes to the index of
+  expiries with the others, and the resolve applies them.
+- `Db::check_expiries` checks the index against the records; the
+  simulators and the randomized tests call it.
+
 ## 4. Wire protocol
 
 Clients and nodes talk over one framed protocol on one port. The schema is
@@ -1578,6 +1612,7 @@ refuses or delays work instead of running out of memory.
 | Scan page | 1000 records or 4 MiB | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page, an hour at most | a scan not held has the 30 s history window |
 | Change feed pages read at once | 4 per node; a page visits at most 1000 entries (the client asks for 256) | `Overloaded`, retried by the client after 5 ms |
+| Expiry (R-API-9) | 64 records per entry plus one per operation in it, 1000 for an entry with none; 4 MiB of values read | the rest wait for the next entries |
 | Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed disk budget | free space checked every 10 s | under 10% free, retention at most an hour |
@@ -1607,13 +1642,13 @@ flowchart LR
 |---|---|---|
 | Encoding properties | `tuple.rs` unit tests | encoding order = structural order; round-trips |
 | LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, and crashes, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
-| Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging |
+| Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging and records that expire |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
-| Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges |
+| Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB, Galera), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 

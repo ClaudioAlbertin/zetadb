@@ -13,6 +13,9 @@ pub const MAX_BATCH_OPS: usize = 1000;
 /// Conditions plus operations in one transaction (R-TXN-1, SPEC §2.3).
 pub const MAX_TXN_PARTS: usize = 256;
 
+/// The longest time to live of a record, 100 years (R-API-9, SPEC §2.3).
+pub const MAX_TTL_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1000;
+
 /// Client sessions remembered at once (R-API-6, SPEC §2.3).
 pub const MAX_SESSIONS: usize = 16_384;
 /// Replies remembered per session, and so requests a client may have in
@@ -31,6 +34,7 @@ pub const LIMIT_NAMES: &[&str] = &[
     "snapshot size",
     "changes per add",
     "batch size",
+    "time to live",
 ];
 
 /// The static name of a limit given as text, so errors that crossed the

@@ -484,6 +484,7 @@ impl Client {
             value: value.into(),
             keys: None,
             cond: None,
+            ttl_ms: None,
         };
         match self.write(&op).await? {
             WriteOutcome::Written { version } => Ok(version),
@@ -510,6 +511,7 @@ impl Client {
             min,
             max,
             cond: None,
+            ttl_ms: None,
         };
         match self.write(&op).await? {
             WriteOutcome::Added { version, value } => Ok((version, value)),

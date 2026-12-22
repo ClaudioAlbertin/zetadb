@@ -135,6 +135,7 @@ pub fn write_op(rng: &mut SimRng) -> WriteOp {
                 min,
                 max,
                 cond,
+                ttl_ms: None,
             }
         }
         0..=3 => WriteOp::Put {
@@ -143,6 +144,7 @@ pub fn write_op(rng: &mut SimRng) -> WriteOp {
             value: value(rng),
             keys: rng.chance(2, 3).then(|| index_keys(rng)),
             cond,
+            ttl_ms: None,
         },
         4..=5 => WriteOp::AddKeys {
             keyspace,
@@ -157,6 +159,54 @@ pub fn write_op(rng: &mut SimRng) -> WriteOp {
             cond,
         },
         _ => WriteOp::Delete { keyspace, pk, cond },
+    }
+}
+
+/// Gives writes a time to live (R-API-9), and the time that passes between
+/// them. It draws from a generator of its own, so that a seed found before
+/// records could expire still runs the same operations.
+pub struct Expiring {
+    rng: SimRng,
+    ms: u64,
+}
+
+impl Expiring {
+    pub fn new(seed: u64) -> Expiring {
+        Expiring {
+            rng: SimRng::new(seed ^ 0x7474_6c00),
+            ms: 1_000_000,
+        }
+    }
+
+    /// The stamp of the next log entry, a little after the last one's.
+    pub fn stamp(&mut self) -> u64 {
+        self.ms += self.rng.range(0, 100);
+        zeta_core::hlc::from_millis(self.ms)
+    }
+
+    /// `op`, one time in three with a time to live: mostly one that ends
+    /// during the test, rarely one that is refused (R-DATA-8).
+    pub fn op(&mut self, mut op: WriteOp) -> WriteOp {
+        if let WriteOp::Put { ttl_ms, .. } | WriteOp::Add { ttl_ms, .. } = &mut op
+            && self.rng.chance(1, 3)
+        {
+            *ttl_ms = Some(match self.rng.below(60) {
+                0 => 0,
+                1 => zeta_core::limits::MAX_TTL_MS,
+                2 => zeta_core::limits::MAX_TTL_MS + 1,
+                _ => self.rng.range(1, 2_000),
+            });
+        }
+        op
+    }
+
+    pub fn ops(&mut self, ops: Vec<WriteOp>) -> Vec<WriteOp> {
+        ops.into_iter().map(|op| self.op(op)).collect()
+    }
+
+    pub fn txn(&mut self, mut t: Txn) -> Txn {
+        t.ops = self.ops(t.ops);
+        t
     }
 }
 
@@ -300,7 +350,7 @@ pub fn state_diff(db: &Db, model: &Model) -> Option<String> {
             model.last_version()
         ));
     }
-    if let Err(e) = db.check_changes() {
+    if let Err(e) = db.check_changes().and_then(|()| db.check_expiries()) {
         return Some(e.to_string());
     }
     records_diff(|r| db.scan(r), model)

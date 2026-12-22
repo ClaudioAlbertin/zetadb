@@ -55,6 +55,7 @@ async fn basic_operations() {
         value: b"alice".to_vec(),
         keys: Some(keys.clone()),
         cond: Some(Condition::NotExists),
+        ttl_ms: None,
     };
     let v1 = match c.write(&op).await.unwrap() {
         WriteOutcome::Written { version } => version,
@@ -98,6 +99,7 @@ async fn basic_operations() {
         value: vec![],
         keys: Some(vec![IndexKey::new("by_email", tuple!["a@x"])]),
         cond: None,
+        ttl_ms: None,
     };
     assert!(matches!(
         c.write(&dup).await,
@@ -470,6 +472,7 @@ async fn transactions_are_all_or_nothing() {
         value: balance.to_be_bytes().to_vec(),
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     let when = |pk: u64, version: u64| TxnCondition {
         keyspace: "accounts".into(),
@@ -532,6 +535,7 @@ async fn malformed_transactions_are_refused() {
         value: vec![1],
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     let exists = |pk: u64| TxnCondition {
         keyspace: "k".into(),
@@ -643,6 +647,7 @@ async fn a_retried_write_is_applied_once() {
             value: vec![v],
             keys: None,
             cond: None,
+            ttl_ms: None,
         })
     };
     let unregistered = raw_call(server.addr, Some(Origin { session, seq: 0 }), put(1)).await;
@@ -716,6 +721,7 @@ async fn writes_in_flight_survive_a_leader_crash_exactly_once() {
                     value: vec![1],
                     keys: None,
                     cond: Some(Condition::NotExists),
+                    ttl_ms: None,
                 };
                 c.write(&op).await.map_err(|e| format!("{t}/{i}: {e}"))?;
             }
@@ -805,6 +811,7 @@ async fn a_client_recovers_from_an_evicted_session() {
             value: vec![i as u8],
             keys: None,
             cond: None,
+            ttl_ms: None,
         })
         .collect();
     for r in batches.write_many(&ops).await.unwrap() {
@@ -855,6 +862,7 @@ async fn transfers_with_atomic_add() {
                 min: Some(0),
                 max: None,
                 cond: None,
+                ttl_ms: None,
             },
             WriteOp::Add {
                 keyspace: "accounts".into(),
@@ -863,6 +871,7 @@ async fn transfers_with_atomic_add() {
                 min: None,
                 max: None,
                 cond: None,
+                ttl_ms: None,
             },
         ],
     };
@@ -1131,6 +1140,7 @@ async fn real_cluster_history(ranges: u32, threads: u32, keyspaces: &[&str]) {
                         value: v.to_be_bytes().to_vec(),
                         keys: None,
                         cond: None,
+                        ttl_ms: None,
                     };
                     let ok = c.write(&op).await.is_ok();
                     h.push((
@@ -1234,6 +1244,7 @@ async fn transactions_span_ranges_and_ranges_are_fixed() {
         value: vec![v],
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     let one = zeta_core::Txn {
         conditions: vec![],
@@ -1424,6 +1435,7 @@ async fn any_node_forwards_to_the_range_leader() {
                 value: v.clone(),
                 keys: None,
                 cond: None,
+                ttl_ms: None,
             });
             let r = raw_call_retrying(addr(id), None, put).await;
             assert!(
@@ -1645,6 +1657,7 @@ async fn transfers_across_ranges_keep_the_total_through_a_crash() {
                     min: Some(0),
                     max: None,
                     cond: None,
+                    ttl_ms: None,
                 };
                 let t = Txn {
                     conditions: vec![],
@@ -1742,6 +1755,7 @@ async fn a_forwarded_retry_is_applied_once() {
             value: vec![v],
             keys: None,
             cond: None,
+            ttl_ms: None,
         })
     };
     let o = Some(Origin { session, seq: 7 });
@@ -2309,6 +2323,7 @@ async fn reads_in_every_mode() {
         value: vec![1],
         keys: None,
         cond: None,
+        ttl_ms: None,
     });
     let r = raw_read(addr(leader), pb::read_mode::Mode::AsOf(t), put, false).await;
     let Some(pb::response::Result::Error(e)) = r.result else {
@@ -2371,6 +2386,7 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
                     min: Some(0),
                     max: None,
                     cond: None,
+                    ttl_ms: None,
                 };
                 let t = Txn {
                     conditions: vec![],
@@ -2563,6 +2579,7 @@ async fn the_meta_range_places_keyspaces_and_their_ranges_install_them() {
             value: vec![9],
             keys: Some(vec![IndexKey::new("by_x", tuple![5u64])]),
             cond: None,
+            ttl_ms: None,
         })
         .await
         .unwrap();
@@ -3021,6 +3038,7 @@ async fn batched_writes_load_and_range_deletes() {
         value: vec![v],
         keys: None,
         cond,
+        ttl_ms: None,
     };
     // Mixed keyspaces; the third fails its condition and nothing else.
     let ops = vec![
@@ -3034,6 +3052,7 @@ async fn batched_writes_load_and_range_deletes() {
             min: None,
             max: None,
             cond: None,
+            ttl_ms: None,
         },
     ];
     let r = c.write_many(&ops).await.unwrap();
@@ -3057,6 +3076,7 @@ async fn batched_writes_load_and_range_deletes() {
             value: i.to_be_bytes().to_vec(),
             keys: Some(vec![IndexKey::new("email", tuple![format!("u{i}")])]),
             cond: None,
+            ttl_ms: None,
         }))
         .await
         .unwrap();
@@ -3140,6 +3160,7 @@ async fn a_range_delete_step_ending_on_a_prefix_misses_nothing() {
         value: vec![1],
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     // 999 keys, then (1): the first step ends exactly there; then (1, j)
     // and (2) after it.
@@ -3501,6 +3522,7 @@ async fn cross_range_transactions_are_paced() {
                 value: vec![1; 8 << 10],
                 keys: None,
                 cond: None,
+                ttl_ms: None,
             };
             let t = Txn {
                 conditions: vec![],
@@ -3564,6 +3586,7 @@ async fn abandoned_cross_range_transactions_are_recovered() {
                 value: vec![9],
                 keys: None,
                 cond: None,
+                ttl_ms: None,
             }],
         };
         let op = CrossOp::Prepare {
@@ -3648,6 +3671,7 @@ async fn cross_range_steps_refused_as_overloaded_are_retried() {
                 value: vec![1],
                 keys: None,
                 cond: None,
+                ttl_ms: None,
             };
             let t = zeta_core::Txn {
                 conditions: vec![],
@@ -3844,6 +3868,7 @@ async fn session_reads_see_a_cross_range_transaction() {
         value: i.to_be_bytes().to_vec(),
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     let mut last = 0;
     for i in 1..=40u64 {
@@ -4014,6 +4039,7 @@ async fn scan_pages_across_nodes_are_one_snapshot() {
                 value: g.to_be_bytes().to_vec(),
                 keys: None,
                 cond: None,
+                ttl_ms: None,
             })
             .collect();
         zeta_core::Txn {
@@ -4035,6 +4061,7 @@ async fn scan_pages_across_nodes_are_one_snapshot() {
                         value: g.to_be_bytes().to_vec(),
                         keys: None,
                         cond: None,
+                        ttl_ms: None,
                     })
                     .collect();
                 let t = zeta_core::Txn {
@@ -4193,6 +4220,7 @@ async fn reads_in_every_mode_recover_a_locked_cross_range_transaction() {
                     value: value(pk),
                     keys: None,
                     cond: None,
+                    ttl_ms: None,
                 }],
             };
             let age = now_ms();

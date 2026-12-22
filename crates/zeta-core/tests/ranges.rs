@@ -388,6 +388,7 @@ fn the_meta_range_places_keyspaces_and_ranges_install_them() {
         value: vec![1],
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     assert!(same(
         &other

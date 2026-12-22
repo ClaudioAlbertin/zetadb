@@ -144,7 +144,8 @@ conflict, the goal order in §1.2 settles it.
     (e.g. one per tag);
   - a **version**: a 64-bit number assigned by the server, which increases
     strictly with every change to the record, whether to its value or its
-    keys.
+    keys;
+  - optionally an **expiry**: when the record deletes itself (R-API-9).
 - **R-DATA-3** Values are opaque, so the **client supplies the secondary keys**.
   The server stores each record's key set next to the record. Deleting a record
   therefore removes all of its index entries without the client listing them.
@@ -198,8 +199,8 @@ conflict, the goal order in §1.2 settles it.
 
 - **R-DATA-11** [PROPOSED] **Versions.** Every successful `put`, `add_keys`
   and `remove_keys` assigns the record a new version from **one counter per
-  database**, so versions also order writes across records. Deletes and failed
-  operations do not consume a version. (From stage 3, the commit timestamp
+  database**, so versions also order writes across records. Deletes, expiries
+  and failed operations do not consume a version. (From stage 3, the commit timestamp
   takes this role; see R-TXN-7.)
 
 There is no need to declare which keys are exact and which are range. Every
@@ -224,6 +225,7 @@ possible (§4.3).
 | Max scan page size | 1000 records or 4 MiB, whichever comes first *(tbd)* |
 | Max client sessions (R-API-6), per range | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
+| Time to live of a record (R-API-9) | 1 ms to 100 years *(tbd)* |
 
 - **R-DATA-8** Requests over any limit are rejected with an error, never
   truncated.
@@ -240,12 +242,12 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 
 | Op | Semantics |
 |---|---|
-| `put(ks, pk, value, keys?, cond?)` | Insert or replace the value. If `keys` is given, it replaces the record's whole key set; otherwise the key set is unchanged. |
+| `put(ks, pk, value, keys?, cond?, ttl?)` | Insert or replace the value. If `keys` is given, it replaces the record's whole key set; otherwise the key set is unchanged. With `ttl`, the record expires that long after (R-API-9); without, it never does. |
 | `add_keys(ks, pk, keys, cond?)` | Add secondary keys to an existing record. |
 | `remove_keys(ks, pk, keys, cond?)` | Remove secondary keys from a record. |
 | `delete(ks, pk, cond?)` | Removes the record and all its index entries. |
-| `add(ks, pk, delta, min?, max?, cond?)` | Add a signed amount to a record whose value is a 64-bit integer, within bounds (R-API-7). |
-| `get(ks, pk)` | Returns `{value, version, keys}` or not-found. |
+| `add(ks, pk, delta, min?, max?, cond?, ttl?)` | Add a signed amount to a record whose value is a 64-bit integer, within bounds (R-API-7). If it creates the record, `ttl` sets its expiry (R-API-9). |
+| `get(ks, pk)` | Returns `{value, version, keys, expiry?}` or not-found. |
 | `get_by(ks, index, key)` | Exact lookup on a unique index. |
 | `scan(ks, index_or_primary, range, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
 | `txn(conds[], ops[])` | Atomic multi-record transaction (§3.3). |
@@ -376,6 +378,46 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     nor the whole is atomic: a record written into the bounds behind the
     steps survives, and a reader may see part of the deletion. The client
     runs the steps one after another until none remain.
+- **R-API-9** [PROPOSED] **Expiry** (E-0209). A record can be given a time
+  to live, after which it is deleted without a request, for sessions,
+  locks, caches, idempotency keys and counters over a window.
+  - **Setting it.** `put` and `add` take an optional time to live in
+    milliseconds. The record's expiry is the wall-clock part of the
+    timestamp of the log entry that executes the write, plus the time to
+    live: its commit timestamp, or in a cross-range transaction the
+    timestamp at which the record's range prepared (R-TXN-10). A time to
+    live of zero is an invalid argument, one over the limit (§2.3) is
+    refused.
+  - **Changing it.** `put` replaces the expiry along with the value:
+    without a time to live, the record never expires. `add` sets one only
+    if it creates the record, so a counter's window starts with its first
+    `add` and later ones do not extend it. `add_keys` and `remove_keys`
+    leave it as it is. Reads return it, as milliseconds since the Unix
+    epoch.
+  - **An expiry is a deletion.** Each log entry that carries writes, or
+    nothing but a timestamp, first deletes the range's records whose
+    expiry is at or before the wall-clock part of its commit timestamp,
+    the earliest first. Such a deletion is a `delete` in every way: the
+    record's index entries go with it, its unique keys are free, and
+    change feeds report a `delete` at that commit timestamp (R-CDC-2).
+    Every replica makes the same deletions at the same place in the log,
+    so every read, condition and snapshot agrees on whether the record is
+    there, and none needs to look at a clock.
+  - **When.** A record is never deleted before its expiry by the clock of
+    the range's leader, and stays readable until it is deleted. The leader
+    of a range where a record is due, with nothing else in flight,
+    proposes an entry for it, checking at least every 100 ms *(tbd)*. A
+    client that must not use a record past its expiry compares the expiry
+    it read. A client that holds a lock this way counts the time to live
+    from before it sent the write.
+  - **Bounded** (R-LAT-3). An entry deletes at most 64 *(tbd)* expired
+    records, plus one for each operation it carries, so that expiry keeps
+    up with any rate of writes; one that carries nothing but a timestamp
+    deletes at most 1000 *(tbd)*. Either stops once it has read 4 MiB
+    *(tbd)* of them. Records due beyond that stay until later entries.
+  - **Locked records.** A record locked by a cross-range transaction
+    (R-TXN-6), or whose unique keys are, is left until an entry after the
+    lock is released.
 
 ### 3.2 Consistency [PROPOSED]
 
@@ -1175,7 +1217,7 @@ The system tolerates, with no data loss:
     `session` or `bounded` read as a strong one because the range was
     not resolved far enough, it does so once the lag passes 200 ms, so
     followers can serve such reads; ranges nobody reads that way stay at
-    a second.
+    a second. It also does so when a record is due to expire (R-API-9).
 - **R-REPL-1** The transaction layer and the replication layer are separated
   by a narrow interface. Leaderless consensus (Accord/EPaxos) was rejected for
   now (E-0017) but can be revisited behind that interface.

@@ -194,6 +194,9 @@ pub enum WriteOp {
         value: Vec<u8>,
         keys: Option<Vec<IndexKey>>,
         cond: Option<Condition>,
+        /// Delete the record this many milliseconds from now (R-API-9);
+        /// `None`: never.
+        ttl_ms: Option<u64>,
     },
     /// Add secondary keys to an existing record (R-DATA-9).
     AddKeys {
@@ -224,6 +227,9 @@ pub enum WriteOp {
         min: Option<i64>,
         max: Option<i64>,
         cond: Option<Condition>,
+        /// If this creates the record, delete it this many milliseconds
+        /// from now (R-API-9).
+        ttl_ms: Option<u64>,
     },
 }
 
@@ -236,6 +242,15 @@ pub fn encode_number(n: i64) -> [u8; 8] {
 /// The number a value holds, or `None` if it is not exactly eight bytes.
 pub fn decode_number(value: &[u8]) -> Option<i64> {
     value.try_into().ok().map(i64::from_le_bytes)
+}
+
+/// A time to live within the limits (R-API-9).
+pub fn check_ttl(ttl_ms: Option<u64>) -> crate::error::Result<()> {
+    match ttl_ms {
+        Some(0) => Err(Error::InvalidArgument("a time to live of zero".into())),
+        Some(t) if t > crate::limits::MAX_TTL_MS => Err(Error::LimitExceeded("time to live")),
+        _ => Ok(()),
+    }
 }
 
 /// Check an `add`'s bounds without the record: `min` must not exceed `max`.
@@ -300,6 +315,9 @@ pub struct Record {
     pub value: Vec<u8>,
     pub version: u64,
     pub keys: Vec<IndexKey>,
+    /// When the record is deleted, in milliseconds since the Unix epoch
+    /// (R-API-9); `None`: never.
+    pub expires_at_ms: Option<u64>,
 }
 
 /// An ordered range over the primary key or a secondary index (R-DATA-6).

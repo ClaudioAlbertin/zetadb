@@ -11,7 +11,7 @@ use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 
-// spec: R-VER-1, R-API-1, R-API-2, R-API-7, R-DATA-2..10, R-DATA-6, R-TXN-1, R-TXN-4, R-TXN-8
+// spec: R-VER-1, R-API-1, R-API-2, R-API-7, R-API-9, R-DATA-2..10, R-DATA-6, R-TXN-1, R-TXN-4, R-TXN-8
 #[test]
 fn engine_matches_model() {
     for seed in seeds(200) {
@@ -21,6 +21,7 @@ fn engine_matches_model() {
 
 fn run(seed: u64, steps: usize) {
     let mut rng = SimRng::new(seed);
+    let mut exp = Expiring::new(seed);
     let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
     let mut model = Model::new();
     setup(&db, &mut model);
@@ -38,8 +39,11 @@ fn run(seed: u64, steps: usize) {
                 assert!(same(&a, &b), "{ctx}: create_index {a:?} vs {b:?}");
             }
             1..=9 => {
-                let ops: Vec<WriteOp> = (0..rng.range(1, 6)).map(|_| write_op(&mut rng)).collect();
+                let ops = (0..rng.range(1, 6)).map(|_| write_op(&mut rng)).collect();
+                let ops = exp.ops(ops);
+                db.stamp_next(exp.stamp());
                 let got = db.write_batch(&ops).unwrap();
+                model.begin_entry(db.commit_ts());
                 for (op, g) in ops.iter().zip(&got) {
                     let want = model.apply(op);
                     assert!(
@@ -67,8 +71,11 @@ fn run(seed: u64, steps: usize) {
                 );
             }
             20..=22 => {
-                let t = txn(&mut rng);
+                let t = exp.txn(txn(&mut rng));
+                db.stamp_next(exp.stamp());
                 let a = db.write_txn(&t);
+                // A malformed one is an entry too.
+                model.begin_entry(db.commit_ts());
                 let b = model.apply_txn(&t);
                 assert!(
                     same_txn(&a, &b),
@@ -126,6 +133,7 @@ fn reopen_preserves_everything() {
         value: vec![],
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     assert!(same(&db.write(op.clone()), &model.apply(&op)));
 }
@@ -153,6 +161,7 @@ fn run_sessions(seed: u64, steps: usize) {
     use std::collections::BTreeMap;
     use zeta_core::limits::SESSION_WINDOW;
     let mut rng = SimRng::new(seed);
+    let mut exp = Expiring::new(seed);
     let mut vfs = SimVfs::new();
     let mut db = Db::open(Arc::new(vfs.clone()), "state", DbOptions::default()).unwrap();
     let mut model = Model::new();
@@ -220,11 +229,13 @@ fn run_sessions(seed: u64, steps: usize) {
                     .map(|o| match o.and_then(|o| sent.get(&(o.session, o.seq))) {
                         Some(Sent::Write(op)) => BatchOp::Write(op.clone()),
                         Some(Sent::Txn(t)) => BatchOp::Txn(t.clone()),
-                        None if rng.chance(1, 3) => BatchOp::Txn(txn(&mut rng)),
-                        None => BatchOp::Write(write_op(&mut rng)),
+                        None if rng.chance(1, 3) => BatchOp::Txn(exp.txn(txn(&mut rng))),
+                        None => BatchOp::Write(exp.op(write_op(&mut rng))),
                     })
                     .collect();
+                db.stamp_next(exp.stamp());
                 let got = db.apply_batch_from_at(&ops, &origins, None).unwrap();
+                model.begin_entry(db.commit_ts());
                 for ((op, g), &origin) in ops.iter().zip(&got).zip(&origins) {
                     match (op, g) {
                         (BatchOp::Write(op), BatchResult::Write(g)) => {
@@ -256,10 +267,12 @@ fn run_sessions(seed: u64, steps: usize) {
             7..=9 => {
                 let t = match sent.get(&(session, seq)) {
                     Some(Sent::Txn(t)) => t.clone(),
-                    _ => txn(&mut rng),
+                    _ => exp.txn(txn(&mut rng)),
                 };
                 sent.entry((session, seq)).or_insert(Sent::Txn(t.clone()));
+                db.stamp_next(exp.stamp());
                 let a = db.write_txn_from_at(&t, origin, None).unwrap();
+                model.begin_entry(db.commit_ts());
                 let b = model.apply_txn_from(origin, &t);
                 assert!(
                     same_txn(&a, &b),
@@ -307,6 +320,7 @@ fn sessions_are_bounded_and_evicted_least_recently_used() {
         value: vec![1],
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     // Session 1 writes, then every other session is used after it, so
     // session 1 becomes the least recently used, with replies to forget.
@@ -395,6 +409,7 @@ fn sessions_with_any_id_survive_a_reopen_and_a_snapshot() {
                         value: vec![1],
                         keys: None,
                         cond: None,
+                        ttl_ms: None,
                     }],
                     &[o],
                     None,

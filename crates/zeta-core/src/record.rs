@@ -1,7 +1,9 @@
 //! The stored form of a record (value of a primary-key entry).
 //!
 //! Layout: format byte (1) · version u64 · key count u16 · per key
-//! (index id u16 · length u16 · encoded key) · value bytes.
+//! (index id u16 · length u16 · encoded key) · value bytes. A record that
+//! expires (R-API-9) has format byte 2, and its expiry u64 after the
+//! version.
 
 use crate::catalog::Reader;
 use crate::error::{Error, Result};
@@ -12,14 +14,19 @@ pub struct StoredRecord {
     /// (index id, encoded key), sorted and unique.
     pub keys: Vec<(u16, Vec<u8>)>,
     pub value: Vec<u8>,
+    /// Milliseconds since the Unix epoch.
+    pub expires_at_ms: Option<u64>,
 }
 
 impl StoredRecord {
     pub fn encode(&self) -> Vec<u8> {
         let klen: usize = self.keys.iter().map(|(_, k)| 4 + k.len()).sum();
-        let mut v = Vec::with_capacity(11 + klen + self.value.len());
-        v.push(1);
+        let mut v = Vec::with_capacity(19 + klen + self.value.len());
+        v.push(if self.expires_at_ms.is_some() { 2 } else { 1 });
         v.extend_from_slice(&self.version.to_be_bytes());
+        if let Some(t) = self.expires_at_ms {
+            v.extend_from_slice(&t.to_be_bytes());
+        }
         v.extend_from_slice(&(self.keys.len() as u16).to_be_bytes());
         for (idx, k) in &self.keys {
             v.extend_from_slice(&idx.to_be_bytes());
@@ -32,10 +39,13 @@ impl StoredRecord {
 
     pub fn decode(b: &[u8]) -> Result<StoredRecord> {
         let mut r = Reader { b, pos: 0 };
-        if r.u8()? != 1 {
-            return Err(Error::Corruption("unknown record format".into()));
-        }
+        let expires = match r.u8()? {
+            1 => false,
+            2 => true,
+            _ => return Err(Error::Corruption("unknown record format".into())),
+        };
         let version = r.u64()?;
+        let expires_at_ms = expires.then(|| r.u64()).transpose()?;
         let n = r.u16()?;
         let mut keys = Vec::with_capacity(n as usize);
         for _ in 0..n {
@@ -48,6 +58,7 @@ impl StoredRecord {
             version,
             keys,
             value,
+            expires_at_ms,
         })
     }
 }
@@ -74,10 +85,35 @@ mod tests {
                 version: 42,
                 keys: vec![(3, b"ab".to_vec())],
                 value: b"hi".to_vec(),
+                expires_at_ms: None,
             }
         );
         assert_eq!(r.encode(), bytes);
-        assert!(StoredRecord::decode(&[2]).is_err(), "unknown format");
+        assert!(StoredRecord::decode(&[3]).is_err(), "unknown format");
+        assert!(StoredRecord::decode(&bytes[..14]).is_err(), "cut short");
+    }
+
+    // spec: R-STOR-2, R-API-9
+    #[test]
+    fn records_that_expire_round_trip_in_format_2() {
+        let bytes: &[u8] = &[
+            2, // format
+            0, 0, 0, 0, 0, 0, 0, 42, // version
+            0, 0, 0, 0, 0, 0, 1, 2, // expiry
+            0, 0, // no keys
+            b'h', b'i', // value
+        ];
+        let r = StoredRecord::decode(bytes).unwrap();
+        assert_eq!(
+            r,
+            StoredRecord {
+                version: 42,
+                keys: vec![],
+                value: b"hi".to_vec(),
+                expires_at_ms: Some(258),
+            }
+        );
+        assert_eq!(r.encode(), bytes);
         assert!(StoredRecord::decode(&bytes[..14]).is_err(), "cut short");
     }
 }

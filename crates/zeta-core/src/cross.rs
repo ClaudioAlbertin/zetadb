@@ -5,7 +5,8 @@
 //! Prepare runs the range's part of the transaction on a savepoint to see
 //! what it reads and writes, then rolls it back and locks every one of
 //! those keys: an entry in the lock index, keyed by the locked storage key.
-//! The intent keeps the writes themselves, as storage keys and values, so
+//! The intent keeps the writes themselves, as storage keys and values
+//! (those of the index of expiries included, R-API-9), so
 //! a commit applies exactly what the prepare saw: nothing can change the
 //! locked keys in between. A marker remembers each decided transaction, so
 //! that a prepare arriving late cannot lock anything again.
@@ -13,6 +14,7 @@
 use std::collections::BTreeSet;
 
 use crate::catalog::Catalog;
+use crate::db::Counters;
 use crate::error::{Error, Result};
 use crate::layout::{self, DONE_INDEX, INTENT_INDEX};
 use crate::lsm::WriteView;
@@ -20,7 +22,7 @@ use crate::session::{self, Remembered};
 use crate::types::{CrossOp, CrossOutcome, Txn, TxnOutcome, WriteOutcome};
 
 /// Apply one step of a cross-range transaction, in a log entry committed
-/// at `ts`. `version` is the range's last assigned version; a prepare
+/// at `ts`. `n` counts on from the range's last assigned version; a prepare
 /// reserves the versions of its part. `locks` counts the locks the range
 /// holds.
 pub(crate) fn apply(
@@ -29,7 +31,7 @@ pub(crate) fn apply(
     cat: &Catalog,
     op: &CrossOp,
     ts: u64,
-    version: &mut u64,
+    n: &mut Counters,
     locks: &mut u64,
 ) -> Result<CrossOutcome> {
     match op {
@@ -47,7 +49,7 @@ pub(crate) fn apply(
                 part,
                 participants,
             };
-            prepare(w, sys, cat, &p, ts, version, locks)
+            prepare(w, sys, cat, &p, ts, n, locks)
         }
         CrossOp::Resolve {
             id,
@@ -62,6 +64,7 @@ pub(crate) fn apply(
             *id,
             (*commit).then_some(*commit_ts),
             *at,
+            n,
             locks,
         ),
         CrossOp::Recover { id, at } => recover(w, sys, *id, *at),
@@ -88,7 +91,7 @@ fn prepare(
     cat: &Catalog,
     p: &Prepare,
     ts: u64,
-    version: &mut u64,
+    n: &mut Counters,
     locks: &mut u64,
 ) -> Result<CrossOutcome> {
     if let Some(m) = w.get_untracked(&layout::xtxn_key(sys, DONE_INDEX, p.id))? {
@@ -103,17 +106,17 @@ fn prepare(
         });
     }
     crate::model::check_txn(p.part)?;
-    let before = *version;
+    let before = n.version;
     w.track_reads();
     let sp = w.savepoint();
     // The part's writes reach the change feed at its resolve.
-    let r = crate::db::txn_in(w, cat, p.part, version, None);
+    let r = crate::db::txn_in(w, cat, p.part, n, ts, false);
     let reads = w.take_reads();
     let outcomes = match r {
         Ok(TxnOutcome::Committed(o)) => o,
         Ok(TxnOutcome::Aborted(f)) => {
             w.rollback(sp);
-            *version = before;
+            n.version = before;
             // A failure read from a key another transaction holds may
             // change once that one resolves: give way to it, as single-range
             // writes do, rather than refuse for good on a stale read.
@@ -133,7 +136,7 @@ fn prepare(
         }
         Err(e) => {
             w.rollback(sp);
-            *version = before;
+            n.version = before;
             return Err(e);
         }
     };
@@ -145,7 +148,7 @@ fn prepare(
         .filter(|k| is_user(sys, k))
         .collect();
     if let Some(l) = first_lock(w, sys, keys.iter().map(Vec::as_slice), Some(p.id))? {
-        *version = before;
+        n.version = before;
         return Ok(l);
     }
     let lock = encode_lock(p.anchor, p.id, p.age);
@@ -159,7 +162,7 @@ fn prepare(
         locks: keys.into_iter().collect(),
         writes: writes
             .into_iter()
-            .filter(|(k, _)| is_user(sys, k))
+            .filter(|(k, _)| is_user(sys, k) || layout::parse_expiry_key(sys, k).is_some())
             .map(|(k, v)| (k.to_vec(), v.map(|v| v.to_vec())))
             .collect(),
         outcomes: outcomes.clone(),
@@ -183,6 +186,7 @@ fn resolve(
     id: u128,
     commit: Option<u64>,
     at: u64,
+    n: &mut Counters,
     locks: &mut u64,
 ) -> Result<CrossOutcome> {
     let done = layout::xtxn_key(sys, DONE_INDEX, id);
@@ -230,7 +234,14 @@ fn resolve(
                     }
                 }
                 match v {
-                    Some(v) => w.insert(k, v)?,
+                    Some(v) => {
+                        // The record is in the index of expiries from here
+                        // on (R-API-9).
+                        if let Some((t, ..)) = layout::parse_expiry_key(sys, k) {
+                            n.next_expiry_ms = n.next_expiry_ms.min(t);
+                        }
+                        w.insert(k, v)?
+                    }
                     None => w.remove(k)?,
                 }
             }

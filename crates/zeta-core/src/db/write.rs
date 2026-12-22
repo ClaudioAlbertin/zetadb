@@ -13,7 +13,8 @@ use crate::types::{
 };
 use crate::{layout, session};
 
-use super::ops::{apply, locked_error, txn_in};
+use super::expiry::{EXPIRE_WHEN_IDLE, budget, expire};
+use super::ops::{Counters, apply, locked_error, txn_in};
 use super::{Db, LAST_VERSION, SESSION_CLOCK, record_applied};
 
 impl Db {
@@ -125,13 +126,17 @@ impl Db {
             sys: self.sys,
             cat: &cat,
             ts,
-            version: guard.last_version,
+            n: guard.counters(),
             locks: guard.locks,
             clock: guard.sessions.clock,
             touched: Vec::new(),
         };
         self.store.make_room()?;
         let results = self.commit(ts, |w| {
+            if !ops.is_empty() {
+                let locks = batch.locks > 0;
+                expire(w, self.sys, &cat, ts, budget(ops), locks, &mut batch.n)?;
+            }
             let mut results = Vec::with_capacity(ops.len());
             for (i, op) in ops.iter().enumerate() {
                 let origin = origins.get(i).copied().flatten();
@@ -156,10 +161,10 @@ impl Db {
                     }),
                 });
             }
-            if batch.version != guard.last_version {
+            if batch.n.version != guard.last_version {
                 w.insert(
                     &layout::meta_key(self.sys, LAST_VERSION),
-                    &batch.version.to_be_bytes(),
+                    &batch.n.version.to_be_bytes(),
                 )?;
             }
             if batch.clock != guard.sessions.clock {
@@ -174,7 +179,8 @@ impl Db {
             self.locks.before(batch.locks);
             Ok(results)
         })?;
-        guard.last_version = batch.version;
+        guard.last_version = batch.n.version;
+        guard.next_expiry_ms = batch.n.next_expiry_ms;
         guard.sessions.clock = batch.clock;
         guard.locks = batch.locks;
         self.locks.after(batch.locks);
@@ -185,19 +191,24 @@ impl Db {
         Ok(results)
     }
 
-    /// Apply an entry that changes nothing but the commit timestamp, as the
+    /// Apply an entry that carries nothing but a commit timestamp, as the
     /// command at log index `at`: an idle range's leader proposes one so
-    /// that the range's resolved timestamp keeps up (R-TXN-10).
+    /// that the range's resolved timestamp keeps up (R-TXN-10), or when a
+    /// record is due to expire (R-API-9).
     pub fn advance_at(&self, at: Option<u64>) -> Result<()> {
         let mut guard = self.lock_writer();
         let ts = guard.next_ts();
         let prev = guard.commit_ts;
         let cat = self.catalog();
         self.store.make_room()?;
+        let mut n = guard.counters();
+        let locks = guard.locks > 0;
         self.commit(ts, |w| {
+            expire(w, self.sys, &cat, ts, EXPIRE_WHEN_IDLE, locks, &mut n)?;
             self.purge_markers(w, &cat, prev, ts)?;
             record_applied(self.sys, w, at, ts)
         })?;
+        guard.next_expiry_ms = n.next_expiry_ms;
         self.committed(&mut guard, at, ts);
         Ok(())
     }
@@ -275,8 +286,8 @@ struct Batch<'a> {
     cat: &'a Catalog,
     /// The commit's timestamp.
     ts: u64,
-    /// The last version assigned.
-    version: u64,
+    /// Versions assigned, and when the next record expires.
+    n: Counters,
     /// Keys locked by cross-range transactions (R-TXN-6).
     locks: u64,
     /// The session clock.
@@ -337,10 +348,10 @@ impl Batch<'_> {
     ) -> Result<Result<WriteOutcome>> {
         let r = if self.locks > 0 {
             self.unless_locked(w, Result::is_ok, |b, w| {
-                apply(w, b.cat, op, &mut b.version, Some(b.ts))
+                apply(w, b.cat, op, &mut b.n, b.ts, true)
             })?
         } else {
-            storage_error_out(apply(w, self.cat, op, &mut self.version, Some(self.ts)))?
+            storage_error_out(apply(w, self.cat, op, &mut self.n, self.ts, true))?
         };
         if origin.is_some() {
             self.remember(w, origin, Remembered::Write(r.clone()))?;
@@ -358,12 +369,12 @@ impl Batch<'_> {
         let r = match crate::model::check_txn(txn) {
             Err(e) => Err(e),
             Ok(()) if self.locks > 0 => self.unless_locked(w, committed, |b, w| {
-                txn_in(w, b.cat, txn, &mut b.version, Some(b.ts))
+                txn_in(w, b.cat, txn, &mut b.n, b.ts, true)
             })?,
             Ok(()) => {
-                let before = self.version;
+                let before = self.n.version;
                 let sp = w.savepoint();
-                let r = Ok(txn_in(w, self.cat, txn, &mut self.version, Some(self.ts))?);
+                let r = Ok(txn_in(w, self.cat, txn, &mut self.n, self.ts, true)?);
                 self.keep_if(w, sp, before, committed(&r));
                 r
             }
@@ -381,7 +392,7 @@ impl Batch<'_> {
             self.cat,
             op,
             self.ts,
-            &mut self.version,
+            &mut self.n,
             &mut self.locks,
         ))
     }
@@ -395,7 +406,7 @@ impl Batch<'_> {
         keep: impl Fn(&Result<T>) -> bool,
         f: impl FnOnce(&mut Self, &mut WriteView) -> Result<T>,
     ) -> Result<Result<T>> {
-        let before = self.version;
+        let before = self.n.version;
         w.track_reads();
         let sp = w.savepoint();
         let r = f(self, w);
@@ -428,7 +439,7 @@ impl Batch<'_> {
             w.release(sp);
         } else {
             w.rollback(sp);
-            self.version = before;
+            self.n.version = before;
         }
     }
 }

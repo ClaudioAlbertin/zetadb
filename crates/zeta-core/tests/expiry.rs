@@ -1,0 +1,364 @@
+//! Records that expire (SPEC R-API-9): when, in what order and how many at
+//! a time, and what a cross-range transaction does to it. The randomized
+//! tests (`model_based`, `crash`, `changes`, `cross`) cover expiry together
+//! with everything else.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use zeta_core::model::Model;
+use zeta_core::vfs::SimVfs;
+use zeta_core::*;
+
+const START_MS: u64 = 1_000_000;
+
+/// A database whose log entries are stamped by hand.
+struct Log {
+    db: Db,
+    at: u64,
+}
+
+impl Log {
+    fn new() -> Log {
+        let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+        setup(&db, &mut Model::new());
+        Log { db, at: 0 }
+    }
+
+    /// Apply `ops` in one entry stamped `ms` after the start.
+    fn entry(&mut self, ms: u64, ops: &[BatchOp]) -> Vec<BatchResult> {
+        self.at += 1;
+        self.db.stamp_next(hlc::from_millis(START_MS + ms));
+        let r = self
+            .db
+            .apply_batch_from_at(ops, &[], Some(self.at))
+            .unwrap();
+        self.db.check_expiries().unwrap();
+        self.db.check_changes().unwrap();
+        r
+    }
+
+    fn write(&mut self, ms: u64, op: WriteOp) -> Result<WriteOutcome> {
+        match self.entry(ms, &[BatchOp::Write(op)]).pop() {
+            Some(BatchResult::Write(r)) => r,
+            other => panic!("a write gave {other:?}"),
+        }
+    }
+
+    fn cross(&mut self, ms: u64, op: CrossOp) -> CrossOutcome {
+        match self.entry(ms, &[BatchOp::Cross(op)]).pop() {
+            Some(BatchResult::Cross(r)) => r.unwrap(),
+            other => panic!("a cross-range step gave {other:?}"),
+        }
+    }
+
+    /// An entry that carries nothing but a timestamp.
+    fn advance(&mut self, ms: u64) {
+        self.at += 1;
+        self.db.stamp_next(hlc::from_millis(START_MS + ms));
+        self.db.advance_at(Some(self.at)).unwrap();
+        self.db.check_expiries().unwrap();
+        self.db.check_changes().unwrap();
+    }
+
+    fn get(&self, pk: u64) -> Option<Record> {
+        self.db.get("a", &tuple![pk]).unwrap()
+    }
+
+    /// The record's expiry, relative to the start.
+    fn expiry(&self, pk: u64) -> Option<u64> {
+        let r = self.get(pk).expect("the record is there");
+        r.expires_at_ms.map(|t| t - START_MS)
+    }
+
+    fn live(&self) -> usize {
+        let req = ScanRequest::prefix("a", None, tuple![], 1000);
+        scan_paged(&self.db, &req).unwrap().len()
+    }
+}
+
+fn put(pk: u64, ttl_ms: Option<u64>) -> WriteOp {
+    WriteOp::Put {
+        keyspace: "a".into(),
+        pk: tuple![pk],
+        value: encode_number(1).to_vec(),
+        keys: None,
+        cond: None,
+        ttl_ms,
+    }
+}
+
+fn add(pk: u64, ttl_ms: Option<u64>) -> WriteOp {
+    WriteOp::Add {
+        keyspace: "a".into(),
+        pk: tuple![pk],
+        delta: 1,
+        min: None,
+        max: None,
+        cond: None,
+        ttl_ms,
+    }
+}
+
+fn unique(pk: u64) -> Vec<IndexKey> {
+    vec![IndexKey::new("uniq", tuple![pk])]
+}
+
+/// A record is there until the first entry at its expiry, and gone from
+/// it on, with its index entries. A read at an earlier timestamp still
+/// finds it.
+// spec: R-API-9, R-CONS-3
+#[test]
+fn a_record_is_gone_from_its_expiry_on() {
+    let mut l = Log::new();
+    l.write(0, put(1, Some(100))).unwrap();
+    let keys = WriteOp::AddKeys {
+        keyspace: "a".into(),
+        pk: tuple![1u64],
+        keys: unique(7),
+        cond: None,
+    };
+    l.write(1, keys).unwrap();
+    assert_eq!(l.expiry(1), Some(100), "keys leave the expiry as it is");
+    l.advance(99);
+    assert!(l.get(1).is_some(), "not before its expiry");
+    let before = l.db.commit_ts();
+    l.advance(100);
+    assert!(l.get(1).is_none());
+    assert!(l.db.get_by("a", "uniq", &tuple![7u64]).unwrap().is_none());
+    assert_eq!(l.db.next_expiry_ms(), u64::MAX);
+    let then = l.db.at(before).unwrap();
+    assert!(then.get("a", &tuple![1u64]).unwrap().is_some());
+}
+
+/// The entry that finds a record due deletes it before anything it
+/// carries runs: its key and its unique key are free, and conditions take
+/// it for absent.
+// spec: R-API-9, R-API-1
+#[test]
+fn an_entry_deletes_what_is_due_before_its_own_writes() {
+    let mut l = Log::new();
+    let lock = |ttl| WriteOp::Put {
+        keyspace: "a".into(),
+        pk: tuple![1u64],
+        value: vec![],
+        keys: Some(unique(7)),
+        cond: Some(Condition::NotExists),
+        ttl_ms: Some(ttl),
+    };
+    l.write(0, lock(50)).unwrap();
+    assert!(matches!(
+        l.write(49, lock(50)),
+        Err(Error::ConditionFailed { .. })
+    ));
+    l.write(50, lock(50)).unwrap();
+    assert_eq!(l.expiry(1), Some(100));
+    let other = WriteOp::Put {
+        keyspace: "a".into(),
+        pk: tuple![2u64],
+        value: vec![],
+        keys: Some(unique(7)),
+        cond: None,
+        ttl_ms: None,
+    };
+    assert!(matches!(
+        l.write(99, other.clone()),
+        Err(Error::UniqueViolation { .. })
+    ));
+    l.write(100, other).unwrap();
+    assert!(l.get(1).is_none());
+}
+
+/// A put replaces the expiry, or takes it away; an add sets one only when
+/// it creates the record.
+// spec: R-API-9, R-API-7
+#[test]
+fn a_put_replaces_the_expiry_and_an_add_keeps_it() {
+    let mut l = Log::new();
+    l.write(0, put(1, Some(100))).unwrap();
+    l.write(10, put(1, Some(200))).unwrap();
+    assert_eq!(l.expiry(1), Some(210));
+    l.write(20, add(1, Some(5))).unwrap();
+    assert_eq!(l.expiry(1), Some(210), "an add keeps what is there");
+    l.write(30, put(1, None)).unwrap();
+    assert_eq!(l.expiry(1), None);
+    l.write(40, add(1, Some(5))).unwrap();
+    assert_eq!(l.expiry(1), None, "none is something to keep, too");
+    // A counter over a window of 60 ms.
+    l.write(50, add(2, Some(60))).unwrap();
+    l.write(60, add(2, Some(60))).unwrap();
+    assert_eq!(l.expiry(2), Some(110));
+    let again = l.write(110, add(2, Some(60))).unwrap();
+    assert!(matches!(again, WriteOutcome::Added { value: 1, .. }));
+    assert_eq!(l.expiry(2), Some(170), "a new window");
+    l.advance(1_000_000);
+    assert!(l.get(1).is_some() && l.get(2).is_none());
+}
+
+// spec: R-API-9, R-DATA-8
+#[test]
+fn a_time_to_live_out_of_bounds_is_refused() {
+    let mut l = Log::new();
+    let max = zeta_core::limits::MAX_TTL_MS;
+    for op in [put as fn(u64, Option<u64>) -> WriteOp, add] {
+        assert!(matches!(
+            l.write(0, op(1, Some(0))),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            l.write(0, op(1, Some(max + 1))),
+            Err(Error::LimitExceeded("time to live"))
+        );
+        assert!(l.get(1).is_none());
+    }
+    l.write(0, put(1, Some(max))).unwrap();
+    assert_eq!(l.expiry(1), Some(max));
+}
+
+/// Of more records due at once than an entry may delete, it deletes the
+/// earliest, and later entries the rest: 64 and one per operation, or
+/// 1000 when the entry carries nothing.
+// spec: R-API-9, R-LAT-3
+#[test]
+fn an_entry_deletes_a_bounded_number_the_earliest_first() {
+    let mut l = Log::new();
+    for i in 0..5u64 {
+        // Later keys expire earlier.
+        let ops: Vec<_> = (0..500)
+            .map(|k| BatchOp::Write(put(i * 500 + k, Some(5_000 - (i * 500 + k)))))
+            .collect();
+        l.entry(0, &ops);
+    }
+    assert_eq!(l.live(), 2_500);
+    let gone = |pk: u64| WriteOp::Delete {
+        keyspace: "a".into(),
+        pk: tuple![pk],
+        cond: None,
+    };
+    let miss = BatchOp::Write(gone(1 << 40));
+    l.entry(10_000, std::slice::from_ref(&miss));
+    assert_eq!(l.live(), 2_500 - 65);
+    assert!(l.get(2_499).is_none() && l.get(2_435).is_none() && l.get(2_434).is_some());
+    l.entry(10_001, &vec![miss.clone(); 200]);
+    assert_eq!(l.live(), 2_500 - 65 - 264);
+    let txn = Txn {
+        conditions: Vec::new(),
+        ops: vec![gone(1 << 40); 36],
+    };
+    l.entry(10_002, &[BatchOp::Txn(txn)]);
+    assert_eq!(l.live(), 2_500 - 65 - 264 - 100);
+    l.advance(10_003);
+    assert_eq!(l.live(), 2_500 - 65 - 264 - 100 - 1_000);
+    assert!(l.db.next_expiry_ms() < START_MS + 10_003, "more are due");
+    l.advance(10_004);
+    l.advance(10_005);
+    assert_eq!(l.live(), 0);
+    assert_eq!(l.db.next_expiry_ms(), u64::MAX);
+}
+
+/// An entry stops once it has read 4 MiB of expired records, however few
+/// they are.
+// spec: R-API-9, R-LAT-3
+#[test]
+fn an_entry_deletes_a_bounded_number_of_bytes() {
+    let mut l = Log::new();
+    for pk in 0..10 {
+        let mut op = put(pk, Some(100 + pk));
+        if let WriteOp::Put { value, .. } = &mut op {
+            *value = vec![0; zeta_core::limits::MAX_VALUE_BYTES];
+        }
+        l.write(0, op).unwrap();
+    }
+    l.advance(1_000);
+    assert_eq!(l.live(), 6);
+    assert_eq!(l.db.next_expiry_ms(), START_MS + 104);
+    l.advance(1_001);
+    l.advance(1_002);
+    assert_eq!(l.live(), 0);
+}
+
+/// A replica that restarts, or gets its state by snapshot, goes on
+/// expiring the same records as the others.
+// spec: R-API-9, R-VER-5
+#[test]
+fn expiry_goes_on_after_a_restart_and_a_snapshot() {
+    let vfs = SimVfs::new();
+    let open = |vfs: &SimVfs| Db::open(Arc::new(vfs.clone()), "state", DbOptions::default());
+    let mut l = Log {
+        db: open(&vfs).unwrap(),
+        at: 0,
+    };
+    setup(&l.db, &mut Model::new());
+    l.write(0, put(1, Some(100))).unwrap();
+    l.write(0, put(2, Some(200))).unwrap();
+    l.write(0, put(3, None)).unwrap();
+    l.db.checkpoint().unwrap();
+    while l.db.background_work().unwrap() {}
+    drop(l.db);
+    l.db = open(&vfs).unwrap();
+    assert_eq!(l.db.next_expiry_ms(), START_MS + 100);
+    l.advance(100);
+    assert_eq!(l.live(), 2);
+    let (at, data) = l.db.export_snapshot().unwrap();
+    l.db = open(&SimVfs::new()).unwrap();
+    l.db.import_snapshot(&data, at, 1).unwrap();
+    assert_eq!(l.db.next_expiry_ms(), START_MS + 200);
+    l.advance(200);
+    assert_eq!(l.live(), 1);
+}
+
+/// A record a cross-range transaction holds locked stays past its expiry
+/// until the transaction is over; others due with it go. One the
+/// transaction writes expires counting from its prepare.
+// spec: R-API-9, R-TXN-6, R-TXN-10
+#[test]
+fn a_locked_record_expires_once_it_is_released() {
+    for commit in [false, true] {
+        let mut l = Log::new();
+        l.write(0, put(1, Some(100))).unwrap();
+        l.write(0, put(2, Some(100))).unwrap();
+        // Holds record 1 by a condition, and writes record 3.
+        let part = Txn {
+            conditions: vec![TxnCondition {
+                keyspace: "a".into(),
+                target: Target::Pk(tuple![1u64]),
+                cond: Condition::Exists,
+            }],
+            ops: vec![put(3, Some(300))],
+        };
+        let prepare = CrossOp::Prepare {
+            id: 9,
+            anchor: 0,
+            age: 1,
+            part,
+            participants: vec![0, 1],
+        };
+        let CrossOutcome::Prepared { ts, .. } = l.cross(50, prepare) else {
+            panic!("the part prepares");
+        };
+        l.advance(100);
+        assert!(l.get(2).is_none(), "its neighbour is not locked");
+        assert!(matches!(
+            l.db.get("a", &tuple![1u64]),
+            Err(Error::Locked { .. })
+        ));
+        let resolve = CrossOp::Resolve {
+            id: 9,
+            commit,
+            at: 0,
+            ts: if commit { ts + 7 } else { 0 },
+        };
+        l.cross(120, resolve);
+        assert!(l.get(1).is_some(), "locked when the entry began");
+        l.advance(121);
+        assert!(l.get(1).is_none());
+        if commit {
+            assert_eq!(l.expiry(3), Some(350));
+            l.advance(350);
+        }
+        assert_eq!(l.live(), 0);
+        assert_eq!(l.db.next_expiry_ms(), u64::MAX);
+    }
+}

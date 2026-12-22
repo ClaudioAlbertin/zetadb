@@ -16,7 +16,7 @@ use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 
-// spec: R-VER-5, R-STOR-3
+// spec: R-VER-5, R-STOR-3, R-API-9
 #[test]
 fn recovers_to_the_applied_index_and_replays() {
     let mut total = Stats::default();
@@ -56,10 +56,12 @@ fn open(vfs: &SimVfs, ctx: &str) -> Db {
 fn run(seed: u64, rounds: u64) -> Stats {
     let mut stats = Stats::default();
     let mut rng = SimRng::new(seed);
+    let mut exp = Expiring::new(seed);
     let mut vfs = SimVfs::new();
     let mut db = open(&vfs, "start");
-    // The "log": each index's batch, and the model after applying it.
-    let mut log: BTreeMap<u64, Vec<WriteOp>> = BTreeMap::new();
+    // The "log": each index's stamp and batch, and the model after
+    // applying it.
+    let mut log: BTreeMap<u64, (u64, Vec<WriteOp>)> = BTreeMap::new();
     let mut after: BTreeMap<u64, Model> = BTreeMap::from([(0, Model::new())]);
     let mut model = Model::new();
     // Index 1 creates the schema.
@@ -73,13 +75,17 @@ fn run(seed: u64, rounds: u64) -> Stats {
     after.insert(1, model.clone());
     for index in 2..rounds {
         let ctx = format!("seed {seed} index {index}");
-        let ops: Vec<WriteOp> = (0..rng.range(1, 8)).map(|_| write_op(&mut rng)).collect();
-        let want: Vec<_> = ops.iter().map(|op| model.apply(op)).collect();
+        let ops = (0..rng.range(1, 8)).map(|_| write_op(&mut rng)).collect();
+        let ops = exp.ops(ops);
+        let stamp = exp.stamp();
+        db.stamp_next(stamp);
         let got = db.write_batch_at(&ops, Some(index)).unwrap();
+        model.begin_entry(db.commit_ts());
+        let want: Vec<_> = ops.iter().map(|op| model.apply(op)).collect();
         for ((op, g), w) in ops.iter().zip(&got).zip(&want) {
             assert!(same(g, w), "{ctx}: {op:?}\n engine: {g:?}\n model:  {w:?}");
         }
-        log.insert(index, ops);
+        log.insert(index, (stamp, ops));
         after.insert(index, model.clone());
         if rng.chance(1, 10) {
             db.checkpoint().unwrap();
@@ -126,9 +132,11 @@ fn run(seed: u64, rounds: u64) -> Stats {
             if applied == 0 {
                 create_schema(&db, &mut model);
             }
-            for (i, ops) in log.range(applied + 1..).take_while(|(i, _)| **i <= index) {
-                let want: Vec<_> = ops.iter().map(|op| model.apply(op)).collect();
+            for (i, (stamp, ops)) in log.range(applied + 1..).take_while(|(i, _)| **i <= index) {
+                db.stamp_next(*stamp);
                 let got = db.write_batch_at(ops, Some(*i)).unwrap();
+                model.begin_entry(db.commit_ts());
+                let want: Vec<_> = ops.iter().map(|op| model.apply(op)).collect();
                 for (g, w) in got.iter().zip(&want) {
                     assert!(
                         same(g, w),

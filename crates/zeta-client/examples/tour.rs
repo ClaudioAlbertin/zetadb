@@ -45,6 +45,7 @@ async fn main() -> Result<(), Error> {
             keys: Some(vec![IndexKey::new("by_email", tuple!["alice@example.com"])]),
             // Only if new: a second run finds it there.
             cond: Some(Condition::NotExists),
+            ttl_ms: None,
         })
         .await;
     match out {
@@ -74,6 +75,7 @@ async fn main() -> Result<(), Error> {
                 value: renamed,
                 keys: None, // leave the index keys as they are
                 cond: Some(Condition::VersionIs(user.version)),
+                ttl_ms: None,
             })
             .await;
         match r {
@@ -108,6 +110,7 @@ async fn main() -> Result<(), Error> {
                 min: Some(0),
                 max: None,
                 cond: None,
+                ttl_ms: None,
             },
             WriteOp::Put {
                 keyspace: "orders".into(),
@@ -115,6 +118,7 @@ async fn main() -> Result<(), Error> {
                 value: br#"{"item":"widget"}"#.to_vec(),
                 keys: Some(vec![IndexKey::new("by_user", tuple![1u64])]),
                 cond: Some(Condition::NotExists),
+                ttl_ms: None,
             },
         ],
     };

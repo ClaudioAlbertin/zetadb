@@ -1599,6 +1599,7 @@ impl Sim {
                             min: Some(0),
                             max: None,
                             cond: None,
+                            ttl_ms: None,
                         },
                         WriteOp::Add {
                             keyspace: KS.into(),
@@ -1607,6 +1608,7 @@ impl Sim {
                             min: None,
                             max: None,
                             cond: None,
+                            ttl_ms: None,
                         },
                     ],
                 });
@@ -1622,6 +1624,7 @@ impl Sim {
                             min: None,
                             max: None,
                             cond: None,
+                            ttl_ms: None,
                         }
                     } else if rng.chance(1, 5) {
                         WriteOp::Delete {
@@ -1644,6 +1647,7 @@ impl Sim {
                                 }]
                             }),
                             cond: rng.chance(1, 4).then_some(Condition::Exists),
+                            ttl_ms: None,
                         }
                     }
                 })
@@ -1677,6 +1681,7 @@ impl Sim {
                 min: bounded.then_some(0),
                 max: bounded.then_some(20),
                 cond,
+                ttl_ms: None,
             }
         } else if rng.chance(1, 5) {
             WriteOp::Delete {
@@ -1696,6 +1701,7 @@ impl Sim {
                     }]
                 }),
                 cond,
+                ttl_ms: None,
             }
         })
     }
@@ -2397,6 +2403,7 @@ fn isolated_leader_never_serves_stale_reads() {
                                 value: vec![1],
                                 keys: None,
                                 cond: None,
+                                ttl_ms: None,
                             }),
                             None,
                         ),
@@ -2534,6 +2541,7 @@ fn crash_after_a_write(cut_leader: bool) {
                             value: vec![1],
                             keys: None,
                             cond: None,
+                            ttl_ms: None,
                         }),
                         None,
                     ),

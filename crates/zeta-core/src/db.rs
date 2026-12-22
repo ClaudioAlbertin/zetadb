@@ -24,6 +24,7 @@ use crate::vfs::Vfs;
 use crate::{layout, session};
 
 mod changes;
+mod expiry;
 mod meta;
 mod nodes;
 mod ops;
@@ -35,7 +36,7 @@ pub use meta::{CatalogInstall, Directory};
 use meta::{load_catalog_version, load_directory, validate_keyspace};
 pub use nodes::{MAX_NODE_CHANGE, MAX_ZONE_BYTES, NodeChange, NodeInfo};
 use nodes::{Nodes, load_nodes};
-pub(crate) use ops::txn_in;
+pub(crate) use ops::{Counters, txn_in};
 pub(crate) use read::read_record;
 pub use read::{At, StaleTransactions};
 pub use snapshot::{SnapshotChunk, SnapshotStage};
@@ -143,6 +144,8 @@ struct WriterState {
     sessions: Sessions,
     /// The last version assigned.
     last_version: u64,
+    /// No record expires before this (R-API-9).
+    next_expiry_ms: u64,
     /// The last replicated log index applied (0 outside replication).
     applied: u64,
     /// Keys locked by cross-range transactions (R-TXN-6).
@@ -160,6 +163,14 @@ impl WriterState {
     fn next_ts(&self) -> u64 {
         // Saturating: a timestamp never wraps to below the last one.
         self.stamp.max(self.commit_ts.saturating_add(1))
+    }
+
+    /// What the next commit counts on from.
+    fn counters(&self) -> Counters {
+        Counters {
+            version: self.last_version,
+            next_expiry_ms: self.next_expiry_ms,
+        }
     }
 }
 
@@ -308,6 +319,7 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
             catalog_changes: 0,
             sessions,
             last_version: meta_u64(LAST_VERSION)?,
+            next_expiry_ms: expiry::first_expiry(&view, sys)?,
             applied: meta_u64(APPLIED_INDEX)?,
             locks,
             commit_ts: meta_u64(COMMIT_TS)?,
@@ -569,6 +581,7 @@ mod tests {
             value: vec![v],
             keys: None,
             cond: None,
+            ttl_ms: None,
         };
         let base = db.applied_index();
         let apply = |i: u64, op: BatchOp| {

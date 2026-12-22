@@ -11,6 +11,7 @@
 //! | Non-unique index entry | `prefix(ks, i) · enc(key) · SEP · enc(pk)` | empty |
 //! | Change feed entry | `prefix(sys, 8) · ks · commit_ts · enc(pk)` | kind: live or deleted |
 //! | Delete marker | `prefix(sys, 9) · ks · enc(pk)` | commit_ts |
+//! | Expiry | `prefix(sys, 13) · expires_at_ms · ks · enc(pk)` | empty |
 //!
 //! `SEP` (0x02) is below every tuple tag, so an entry for tuple `t` sorts
 //! before entries for tuples that extend `t`, and exact lookups never match
@@ -88,6 +89,10 @@ pub const DIRECTORY_INDEX: u16 = 11;
 /// The cluster's nodes (R-REPL-4b): in range [`META_RANGE`]'s system
 /// keyspace, each node's slot → whether it was removed, and its zone.
 pub const NODES_INDEX: u16 = 12;
+/// When records expire (R-API-9), in a range's system keyspace: one entry
+/// per record that does, `expires_at_ms · ks · enc(pk)`, so the earliest
+/// come first.
+pub const EXPIRY_INDEX: u16 = 13;
 /// The range that holds the directory and the catalog of every keyspace
 /// (R-PART-6). It holds data too.
 pub const META_RANGE: u32 = 0;
@@ -149,6 +154,31 @@ pub fn change_prefix(ks: u32) -> Vec<u8> {
     let mut k = prefix(system_ks(range_of(ks)), CHANGES_INDEX);
     k.extend_from_slice(&ks.to_be_bytes());
     k
+}
+
+/// A record's entry in its range's index of expiries (R-API-9).
+pub fn expiry_key(ks: u32, expires_at_ms: u64, pk_enc: &[u8]) -> Vec<u8> {
+    let mut k = expiry_from(system_ks(range_of(ks)), expires_at_ms);
+    k.extend_from_slice(&ks.to_be_bytes());
+    k.extend_from_slice(pk_enc);
+    k
+}
+
+/// Where the entries of range `sys` that expire at `expires_at_ms` or
+/// later start in its index of expiries.
+pub fn expiry_from(sys: u32, expires_at_ms: u64) -> Vec<u8> {
+    let mut k = prefix(sys, EXPIRY_INDEX);
+    k.extend_from_slice(&expires_at_ms.to_be_bytes());
+    k
+}
+
+/// The expiry, keyspace and encoded primary key an entry of range `sys`'s
+/// index of expiries names, or `None` for any other key.
+pub fn parse_expiry_key(sys: u32, key: &[u8]) -> Option<(u64, u32, &[u8])> {
+    let r = key.strip_prefix(&prefix(sys, EXPIRY_INDEX)[..])?;
+    let expires_at_ms = u64::from_be_bytes(r.get(..8)?.try_into().ok()?);
+    let ks = u32::from_be_bytes(r.get(8..12)?.try_into().ok()?);
+    Some((expires_at_ms, ks, &r[12..]))
 }
 
 /// Keyspace `name`'s entry in the meta range's directory.

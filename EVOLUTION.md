@@ -6622,3 +6622,46 @@ that two of the fixes had opened new faults, and one was half done:
 
 The lesson: a limit or an error that treats two kinds of caller
 differently needs a test for each kind. E-0207 tested only the refusals.
+
+## E-0209 · 2026-12-22 · Decision · A record's expiry is a deletion made by the log
+
+Records can be given a time to live (R-API-9). The choices, all
+[PROPOSED]:
+
+- **Expiry deletes; reads do not hide.** The alternative was for every
+  read to skip records past their expiry, and to remove them later. It is
+  exact to the millisecond, but then each read needs a time to compare
+  with: strong reads, snapshots, followers, scans, unique index lookups,
+  conditions, change feeds and cross-range prepares would each have to
+  pick one, and any two that picked differently would disagree on whether
+  a record exists. Instead each log entry starts by deleting what is due
+  at its own commit timestamp. The rest of the system sees an ordinary
+  deletion and did not change. The price is that a record outlives its
+  expiry a little: by at most a tick (100 ms) and a commit in a quiet
+  range, by less in a busy one, and by longer when very many records fall
+  due at once. etcd's leases and DynamoDB's TTL make the same trade.
+- **The entry's timestamp decides**, not a replica's clock, so replicas
+  and replays agree. In a cross-range transaction the expiry counts from
+  the prepare: the commit timestamp is not known when the writes are
+  computed, and is later only by the rest of the protocol. A client using
+  a record as a lock must count from before it sent the write anyway.
+- **An index of expiries**, ordered by time, in each range's system
+  keyspace. Finding what is due costs one short scan, and only when
+  something is due: the range keeps a lower bound on its earliest expiry
+  in memory. The scan starts at that bound and not at the index's start,
+  because the start fills with the tombstones of expired entries.
+- **The budget grows with the entry.** A fixed number of deletions per
+  entry would fall behind for ever if each entry created more records than
+  that, so an entry may delete one record per operation beyond the fixed
+  number.
+- **Per record only.** A default per keyspace can be added later without
+  changing this. The client can apply one today.
+- **`add` sets an expiry only when it creates the record.** That makes a
+  counter over a fixed window, the common case for limiting rates, one
+  request. Extending the window with each `add` would never let a busy
+  counter expire.
+
+**Format.** A record with an expiry is stored in record format 2, which
+has eight bytes more; one without stays in format 1 and costs nothing.
+The range's system keyspace gains index 13. On the wire, `PutRequest` and
+`AddRequest` gain `ttl_ms`, and `Record` gains `expires_at_ms`.

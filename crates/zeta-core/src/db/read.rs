@@ -528,5 +528,6 @@ fn to_record(ks: &KeyspaceDef, pk: Tuple, s: StoredRecord) -> Result<Record> {
         value: s.value,
         version: s.version,
         keys,
+        expires_at_ms: s.expires_at_ms,
     })
 }

@@ -122,6 +122,7 @@ impl Target for Zeta {
                         IndexKey::new("by_ext", tuple![format!("ext-{id}")]),
                     ]),
                     cond: Some(Condition::NotExists),
+                    ttl_ms: None,
                 })
                 .await
                 .map(|_| ()),
@@ -174,6 +175,7 @@ impl Target for Zeta {
                             value: encode_number(OPENING_BALANCE as i64).to_vec(),
                             keys: None,
                             cond: Some(Condition::NotExists),
+                            ttl_ms: None,
                         })
                         .collect();
                     let txn = Txn {
@@ -215,6 +217,7 @@ impl Target for Zeta {
             value,
             keys: None,
             cond: Some(Condition::NotExists),
+            ttl_ms: None,
         };
         let int = |n: u64| encode_number(n as i64).to_vec();
         let ops = (0..ITEMS)
@@ -300,6 +303,7 @@ async fn order(c: &Client, id: u64, customer: u64, lines: &[(u64, u64)]) -> Resu
             min: Some(0),
             max: None,
             cond: None,
+            ttl_ms: None,
         });
         ops.push(WriteOp::Put {
             keyspace: LINES.into(),
@@ -307,6 +311,7 @@ async fn order(c: &Client, id: u64, customer: u64, lines: &[(u64, u64)]) -> Resu
             value: kv::nums(&[qty, unit]),
             keys: None,
             cond: Some(Condition::NotExists),
+            ttl_ms: None,
         });
     }
     ops.push(WriteOp::Add {
@@ -316,6 +321,7 @@ async fn order(c: &Client, id: u64, customer: u64, lines: &[(u64, u64)]) -> Resu
         min: Some(0),
         max: None,
         cond: None,
+        ttl_ms: None,
     });
     ops.push(WriteOp::Put {
         keyspace: ORDERS.into(),
@@ -323,6 +329,7 @@ async fn order(c: &Client, id: u64, customer: u64, lines: &[(u64, u64)]) -> Resu
         value: kv::nums(&[customer, total]),
         keys: None,
         cond: Some(Condition::NotExists),
+        ttl_ms: None,
     });
     let txn = Txn {
         conditions: vec![],
@@ -360,6 +367,7 @@ async fn transfer(c: &Client, id: u64, debit: u64, credit: u64, amount: u64) -> 
         min,
         max: None,
         cond: None,
+        ttl_ms: None,
     };
     let record: Vec<u8> = [debit, credit, amount]
         .iter()
@@ -376,6 +384,7 @@ async fn transfer(c: &Client, id: u64, debit: u64, credit: u64, amount: u64) -> 
                 value: record,
                 keys: None,
                 cond: Some(Condition::NotExists),
+                ttl_ms: None,
             },
         ],
     };

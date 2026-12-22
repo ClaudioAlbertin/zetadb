@@ -18,6 +18,8 @@ use crate::types::*;
 pub struct Model {
     keyspaces: BTreeMap<String, Keyspace>,
     version: u64,
+    /// The wall-clock part of the current log entry's timestamp.
+    now_ms: u64,
     /// Client sessions (R-API-6) and the clock that orders their use.
     sessions: BTreeMap<u128, Session>,
     session_clock: u64,
@@ -41,6 +43,7 @@ struct Rec {
     value: Vec<u8>,
     version: u64,
     keys: BTreeSet<IndexKey>,
+    expires_at_ms: Option<u64>,
 }
 
 /// R-API-7, written out independently of the engine's version: the value
@@ -136,6 +139,7 @@ impl Keyspace {
             value: r.value.clone(),
             version: r.version,
             keys: r.keys.iter().cloned().collect(),
+            expires_at_ms: r.expires_at_ms,
         }
     }
 }
@@ -147,11 +151,14 @@ impl Model {
 
     /// Apply `txn` with versions after `base`, as a cross-range transaction
     /// does that reserved them when it prepared (R-TXN-6). The next version
-    /// assigned stays where it was.
-    pub fn apply_txn_after(&mut self, base: u64, txn: &Txn) -> Result<TxnOutcome> {
+    /// assigned stays where it was. Its records' time to live counts from
+    /// `ts`, when it prepared (R-API-9).
+    pub fn apply_txn_after(&mut self, base: u64, ts: u64, txn: &Txn) -> Result<TxnOutcome> {
         let now = self.version;
         self.version = base;
+        let now_ms = std::mem::replace(&mut self.now_ms, crate::hlc::millis(ts));
         let r = self.apply_txn(txn);
+        self.now_ms = now_ms;
         assert!(
             self.version <= now,
             "the reserved versions came before {now}"
@@ -163,6 +170,24 @@ impl Model {
     /// Skip `n` versions, as a prepare reserves them (R-TXN-6).
     pub fn reserve_versions(&mut self, n: u64) {
         self.version += n;
+    }
+
+    /// Start a log entry committed at `ts`: records written in it expire
+    /// that much later, and those due by then are gone (R-API-9). The
+    /// model deletes them all at once, where the engine has a budget.
+    pub fn begin_entry(&mut self, ts: u64) {
+        self.begin_entry_except(ts, |_, _| false);
+    }
+
+    /// [`Model::begin_entry`] while cross-range transactions hold locks:
+    /// the records that `locked` picks, by keyspace and primary key, stay.
+    pub fn begin_entry_except(&mut self, ts: u64, locked: impl Fn(&str, &Tuple) -> bool) {
+        self.now_ms = crate::hlc::millis(ts);
+        for (name, ks) in &mut self.keyspaces {
+            ks.records.retain(|pk, r| {
+                r.expires_at_ms.is_none_or(|t| t > self.now_ms) || locked(name, pk)
+            });
+        }
     }
 
     pub fn last_version(&self) -> u64 {
@@ -343,6 +368,14 @@ impl Model {
             }
             WriteOp::Delete { .. } => None,
         };
+        if let WriteOp::Put { ttl_ms, .. } | WriteOp::Add { ttl_ms, .. } = op {
+            match ttl_ms {
+                Some(0) => return Err(Error::InvalidArgument("ttl".into())),
+                Some(t) if *t > MAX_TTL_MS => return Err(Error::LimitExceeded("time to live")),
+                _ => {}
+            }
+        }
+        let expiry = |ttl_ms: &Option<u64>| ttl_ms.map(|t| self.now_ms + t);
         let current = ks.records.get(pk);
         let current_version = current.map(|r| r.version);
         if let Some(c) = cond
@@ -351,10 +384,19 @@ impl Model {
             return Err(Error::ConditionFailed { current_version });
         }
         let old_keys = current.map(|r| r.keys.clone()).unwrap_or_default();
-        let (new_keys, value) = match op {
+        let kept = current.and_then(|r| r.expires_at_ms);
+        let (new_keys, value, expires_at_ms) = match op {
             WriteOp::Add {
-                delta, min, max, ..
+                delta,
+                min,
+                max,
+                ttl_ms,
+                ..
             } => {
+                let expires_at_ms = match current {
+                    Some(_) => kept,
+                    None => expiry(ttl_ms),
+                };
                 let sum = model_add(current.map(|r| &r.value[..]), *delta, *min, *max)?;
                 self.version += 1;
                 let version = self.version;
@@ -365,6 +407,7 @@ impl Model {
                         value: sum.to_le_bytes().to_vec(),
                         version,
                         keys: old_keys,
+                        expires_at_ms,
                     },
                 );
                 return Ok(WriteOutcome::Added {
@@ -372,9 +415,11 @@ impl Model {
                     value: sum,
                 });
             }
-            WriteOp::Put { value, .. } => {
-                (req_keys.unwrap_or_else(|| old_keys.clone()), value.clone())
-            }
+            WriteOp::Put { value, ttl_ms, .. } => (
+                req_keys.unwrap_or_else(|| old_keys.clone()),
+                value.clone(),
+                expiry(ttl_ms),
+            ),
             WriteOp::AddKeys { .. } => {
                 let cur = current.ok_or(Error::NotFound)?;
                 let merged: BTreeSet<_> = old_keys
@@ -384,7 +429,7 @@ impl Model {
                 if merged.len() > MAX_KEYS_PER_RECORD {
                     return Err(Error::LimitExceeded("keys per record"));
                 }
-                (merged, cur.value.clone())
+                (merged, cur.value.clone(), kept)
             }
             WriteOp::RemoveKeys { .. } => {
                 let cur = current.ok_or(Error::NotFound)?;
@@ -394,6 +439,7 @@ impl Model {
                         .cloned()
                         .collect(),
                     cur.value.clone(),
+                    kept,
                 )
             }
             WriteOp::Delete { .. } => {
@@ -425,6 +471,7 @@ impl Model {
                 value,
                 version,
                 keys: new_keys,
+                expires_at_ms,
             },
         );
         Ok(WriteOutcome::Written { version })

@@ -20,6 +20,9 @@ struct Range {
     pace: u64,
 }
 
+/// A pace of ten milliseconds per log entry.
+const TEN_MS: u64 = 10 << hlc::LOGICAL_BITS;
+
 impl Range {
     fn new(pace: u64) -> Range {
         let vfs = SimVfs::new();
@@ -34,15 +37,33 @@ impl Range {
         }
     }
 
-    fn cross(&mut self, op: CrossOp) -> Result<CrossOutcome> {
+    /// Apply `op` as the next log entry. The model expires what is due,
+    /// but for the records locked when the entry starts (R-API-9).
+    fn entry(&mut self, op: BatchOp) -> BatchResult {
         self.at += 1;
-        self.db.stamp_next(self.at * self.pace);
-        let r = self
-            .db
-            .apply_batch_from_at(&[BatchOp::Cross(op)], &[], Some(self.at))
-            .unwrap();
-        match r.into_iter().next() {
-            Some(BatchResult::Cross(r)) => r,
+        let stamp = self.at * self.pace;
+        let mut ts = stamp.max(self.db.commit_ts() + 1);
+        if let BatchOp::Cross(CrossOp::Resolve {
+            commit: true,
+            ts: t,
+            ..
+        }) = &op
+        {
+            ts = ts.max(*t);
+        }
+        let db = &self.db;
+        self.model.begin_entry_except(ts, |ks, pk| {
+            matches!(db.get(ks, pk), Err(Error::Locked { .. }))
+        });
+        db.stamp_next(stamp);
+        let r = db.apply_batch_from_at(&[op], &[], Some(self.at)).unwrap();
+        assert_eq!(db.commit_ts(), ts);
+        r.into_iter().next().expect("one op's result")
+    }
+
+    fn cross(&mut self, op: CrossOp) -> Result<CrossOutcome> {
+        match self.entry(BatchOp::Cross(op)) {
+            BatchResult::Cross(r) => r,
             other => panic!("a cross-range op gave {other:?}"),
         }
     }
@@ -50,9 +71,9 @@ impl Range {
 
 /// A part that usually commits: unconditional puts, now and then any
 /// transaction.
-fn part(rng: &mut SimRng) -> Txn {
+fn part(rng: &mut SimRng, exp: &mut Expiring) -> Txn {
     if rng.chance(1, 4) {
-        return txn(rng);
+        return exp.txn(txn(rng));
     }
     let ops = (0..rng.range(1, 4))
         .map(|_| WriteOp::Put {
@@ -61,12 +82,13 @@ fn part(rng: &mut SimRng) -> Txn {
             value: value(rng),
             keys: None,
             cond: None,
+            ttl_ms: None,
         })
         .collect();
-    Txn {
+    exp.txn(Txn {
         conditions: Vec::new(),
         ops,
-    }
+    })
 }
 
 /// One cross-range transaction in flight.
@@ -135,7 +157,7 @@ fn decide(ranges: &mut [Range; 2], f: &mut Flight, commit: bool) {
     if commit {
         for (i, r) in ranges.iter_mut().enumerate() {
             let base = f.prepared[i].expect("committed parts prepared");
-            let want = r.model.apply_txn_after(base, &f.parts[i]);
+            let want = r.model.apply_txn_after(base, f.ts[i], &f.parts[i]);
             assert!(matches!(want, Ok(TxnOutcome::Committed(_))));
         }
     }
@@ -192,13 +214,17 @@ fn recover(ranges: &mut [Range; 2], f: &mut Flight) {
     }
 }
 
-// spec: R-TXN-6, R-TXN-2
+// spec: R-TXN-6, R-TXN-2, R-API-9
 #[test]
 fn cross_range_transactions_match_the_model() {
     for seed in seeds(40) {
         let mut rng = SimRng::new(seed);
+        let mut exp = Expiring::new(seed);
         // The second range's clock runs ahead of the first's.
-        let mut ranges = [Range::new(1), Range::new(1 + rng.range(1, 4))];
+        let mut ranges = [
+            Range::new(TEN_MS),
+            Range::new((1 + rng.range(1, 4)) * TEN_MS),
+        ];
         let mut flights: Vec<Flight> = Vec::new();
         let mut next_id = 1u128;
         for _ in 0..400 {
@@ -206,7 +232,7 @@ fn cross_range_transactions_match_the_model() {
                 0..=2 if flights.len() < 4 => {
                     flights.push(Flight {
                         id: next_id,
-                        parts: [part(&mut rng), part(&mut rng)],
+                        parts: [part(&mut rng, &mut exp), part(&mut rng, &mut exp)],
                         prepared: [None, None],
                         ts: [0, 0],
                         decided: None,
@@ -238,21 +264,23 @@ fn cross_range_transactions_match_the_model() {
                 }
                 _ => {
                     let r = &mut ranges[rng.below(2)];
-                    r.at += 1;
                     if rng.chance(1, 3) {
-                        let t = txn(&mut rng);
-                        match r.db.write_txn_at(&t, Some(r.at)).unwrap() {
-                            Err(Error::Locked { .. }) => {}
-                            got => assert!(same_txn(&got, &r.model.apply_txn(&t))),
+                        let t = exp.txn(txn(&mut rng));
+                        match r.entry(BatchOp::Txn(t.clone())) {
+                            BatchResult::Txn(Err(Error::Locked { .. })) => {}
+                            BatchResult::Txn(got) => {
+                                assert!(same_txn(&got, &r.model.apply_txn(&t)))
+                            }
+                            other => panic!("a transaction gave {other:?}"),
                         }
                     } else if rng.chance(1, 2) {
-                        let op = write_op(&mut rng);
-                        let got =
-                            r.db.write_batch_at(std::slice::from_ref(&op), Some(r.at))
-                                .unwrap();
-                        match &got[0] {
-                            Err(Error::Locked { .. }) => {}
-                            got => assert!(same(got, &r.model.apply(&op))),
+                        let op = exp.op(write_op(&mut rng));
+                        match r.entry(BatchOp::Write(op.clone())) {
+                            BatchResult::Write(Err(Error::Locked { .. })) => {}
+                            BatchResult::Write(got) => {
+                                assert!(same(&got, &r.model.apply(&op)))
+                            }
+                            other => panic!("a write gave {other:?}"),
                         }
                     } else {
                         let (ks, pk) = (keyspace(&mut rng), pk(&mut rng));
@@ -300,6 +328,7 @@ fn a_refused_part_stays_refused() {
         value: vec![1],
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     let part = Txn {
         conditions: vec![TxnCondition {
@@ -356,6 +385,7 @@ fn a_part_resolved_after_a_snapshot_survives_compaction() {
         value: vec![v],
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     let apply = |db: &Db, index: u64, stamp: u64, op: BatchOp| {
         db.stamp_next(stamp);
@@ -421,6 +451,7 @@ fn a_part_reading_a_locked_key_gives_way() {
         value: vec![1],
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     // An older transaction creates the record: prepared, not resolved.
     let creates = CrossOp::Prepare {
@@ -489,6 +520,7 @@ fn an_unresolved_part_holds_back_the_resolved_timestamp() {
         value: vec![1],
         keys: None,
         cond: None,
+        ttl_ms: None,
     };
     let apply = |index: u64, stamp: u64, op: BatchOp| {
         db.stamp_next(stamp);
@@ -563,6 +595,7 @@ fn stale_transactions_are_found_a_slice_at_a_time() {
                     value: vec![1],
                     keys: None,
                     cond: None,
+                    ttl_ms: None,
                 }],
             },
             participants: vec![],
