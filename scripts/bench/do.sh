@@ -184,11 +184,19 @@ run() {
     [[ " $SINGLE_TARGETS " == *" $t "* || -n "$(host_ip db3)" ]] || die "$t needs three database servers: $0 up 3"
   done
   [ "${BUILD:-1}" = 0 ] || PLATFORM=linux/amd64 scripts/build-linux.sh
-  local h
+  # Each server gets only what it runs, compressed: the binaries carry
+  # debug information and the upload is the slow part.
+  local h files
   for h in $(all_hosts); do
     remote "$h" mkdir -p "$BIN_AMD64" "$PWD/bench-results"
-    rsync -a --delete -e "ssh ${SSH_OPTS[*]}" "$BIN_AMD64/" "root@$h:$BIN_AMD64/"
+    if [ "$h" = "$(host_ip client)" ]; then
+      files=("$BIN_AMD64"/zeta-bench "$BIN_AMD64"/libfdb_c.so)
+    else
+      files=("$BIN_AMD64"/zeta-server)
+    fi
+    rsync -az -e "ssh ${SSH_OPTS[*]}" "${files[@]}" "root@$h:$BIN_AMD64/" &
   done
+  wait
   local db client cpus mem ccpus rc=0
   db=$(host_ip db1)
   client=$(host_ip client)
