@@ -1667,6 +1667,14 @@ multiplies the seed count (the full tier uses 20).
   another; `RECORDS` follows to keep the data near 200 MiB) and
   `WORKLOADS` in the environment; each database's setup is a file in
   `scripts/bench/targets/`.
+- Remote benchmarks: `scripts/bench/do.sh session [targets]` creates three
+  DigitalOcean droplets for the database nodes and one for the load
+  generator, runs `scripts/bench/run.sh` across them and deletes them. The
+  servers form a Docker swarm whose overlay network carries the
+  containers' traffic; `scripts/bench/remote/docker.sh` sends each Docker
+  command to the server holding the container it names, so the target
+  scripts run unchanged. Only Zeta, Postgres and Redis run remotely so
+  far.
 - Storage engine against other engines, in process: `bench/engines`
   (its own crate, outside the workspace; engines `zeta`, `fjall`,
   `rocksdb`, `rocksdb-blob`, `rocksdb-universal`, `bftree`, and

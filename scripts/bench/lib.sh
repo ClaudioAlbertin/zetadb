@@ -15,12 +15,14 @@ CONNECTIONS=${CONNECTIONS:-64}
 # The standard value sizes are 128, 1024 and 16384 bytes (SPEC §4.1).
 VALUE_SIZES=${VALUE_SIZES:-${VALUE_SIZE:-1024}}
 VALUE_SIZE=1024
-# Every database node gets the same limits; the load generator gets 4 CPUs.
-CPUS=2
-MEM=2g
+# Every database node gets the same limits; the load generator gets
+# CLIENT_CPUS. Remote runs (scripts/bench/do.sh) size them to the servers.
+CPUS=${CPUS:-2}
+MEM=${MEM:-2g}
+CLIENT_CPUS=${CLIENT_CPUS:-4}
 NET=zeta-bench
 IMG=debian:bookworm-slim
-BIN="$PWD/target/linux/release"
+BIN=${BIN:-"$PWD/target/linux/release"}
 OUT="bench-results/$(date +%Y%m%d-%H%M%S).jsonl"
 # Everything the benchmark creates carries this Docker label, so cleanup
 # finds all of it, including what an interrupted run left behind, and
@@ -147,7 +149,7 @@ client() {
   esac
   # Named, so that cleanup also stops a load generator an interrupted run
   # left behind, which would otherwise write into the next run's servers.
-  docker run --rm --name zeta-client --label "$TAG" --network $NET --cpus 4 \
+  docker run --rm --name zeta-client --label "$TAG" --network $NET --cpus "$CLIENT_CPUS" \
     -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out -v "$(vol zeta-sqlite-data)":/sqlite \
     -v "${FDB_DIR:-$PWD/bench-results}":/fdb -e LD_LIBRARY_PATH=/bin/zeta $IMG \
     /bin/zeta/zeta-bench --target "$target" --label "$label" --records "$RECORDS" --value-size "$VALUE_SIZE" \
@@ -162,3 +164,10 @@ summary() {
     -e LD_LIBRARY_PATH=/bin/zeta $IMG /bin/zeta/zeta-bench report "/out/$(basename "$OUT")"
   echo "results: $OUT"
 }
+
+# On remote servers, Docker commands go to the server that holds the
+# container they name (scripts/bench/do.sh).
+if [ -n "${BENCH_REMOTE:-}" ]; then
+  # shellcheck source=remote/docker.sh
+  source "$(dirname "${BASH_SOURCE[0]}")/remote/docker.sh"
+fi

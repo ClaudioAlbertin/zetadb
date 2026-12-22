@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build Linux release binaries of zeta-server and zeta-bench inside Docker.
-# Output: target/linux/release/{zeta-server,zeta-bench,libfdb_c.so}
+# Output: target/linux/release/{zeta-server,zeta-bench,libfdb_c.so}, for
+# Docker's own platform. PLATFORM=linux/amd64 builds for x86 servers
+# instead, into target/linux-amd64 (emulated on an Arm Mac, so slower).
 #
 # zeta-bench's FoundationDB target links FoundationDB's C client library. We
 # take it from the official server image of the version we benchmark, so
@@ -12,20 +14,23 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 FDB_VERSION=${FDB_VERSION:-7.4.11}
 TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+PLATFORM=${PLATFORM:-}
+OUT=target/linux${PLATFORM:+-${PLATFORM#linux/}}
+PLAT=(${PLATFORM:+--platform "$PLATFORM"})
 
-mkdir -p target/linux/release
-if [[ ! -f target/linux/release/libfdb_c.so || "$(cat target/linux/release/libfdb_c.version 2>/dev/null)" != "$FDB_VERSION" ]]; then
-  cid=$(docker create "foundationdb/foundationdb:${FDB_VERSION}")
-  docker cp "$cid:/usr/lib/libfdb_c.so" target/linux/release/libfdb_c.so
+mkdir -p "$OUT/release"
+if [[ ! -f $OUT/release/libfdb_c.so || "$(cat "$OUT/release/libfdb_c.version" 2>/dev/null)" != "$FDB_VERSION" ]]; then
+  cid=$(docker create ${PLAT[@]+"${PLAT[@]}"} "foundationdb/foundationdb:${FDB_VERSION}")
+  docker cp "$cid:/usr/lib/libfdb_c.so" "$OUT/release/libfdb_c.so"
   docker rm "$cid" >/dev/null
-  echo "$FDB_VERSION" > target/linux/release/libfdb_c.version
+  echo "$FDB_VERSION" > "$OUT/release/libfdb_c.version"
 fi
 
-docker run --rm \
+docker run --rm ${PLAT[@]+"${PLAT[@]}"} \
   -v "$PWD":/src -w /src \
   -v zeta-cargo-registry:/usr/local/cargo/registry \
-  -e CARGO_TARGET_DIR=/src/target/linux \
-  -e FDB_CLIENT_LIB_PATH=/src/target/linux/release \
+  -e CARGO_TARGET_DIR="/src/$OUT" \
+  -e FDB_CLIENT_LIB_PATH="/src/$OUT/release" \
   "rust:${TOOLCHAIN}-bookworm" \
   bash -c "command -v protoc >/dev/null || (apt-get update -qq && apt-get install -y -qq protobuf-compiler >/dev/null); \
            ldconfig -p | grep -q libclang || apt-get install -y -qq libclang-dev >/dev/null; \

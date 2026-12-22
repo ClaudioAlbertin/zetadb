@@ -6217,3 +6217,34 @@ Proto were not benchmarked. Protobuf was kept for the gRPC gateway
 negligible next to a network hop. If decoding ever shows in a profile,
 R-WIRE-1 already allows a borrowing protobuf decoder that reads the same
 bytes.
+
+## E-0192 · 2026-12-22 · Decision · Multi-node benchmarks on DigitalOcean droplets, created per session
+
+Affects: R-PERF-1, R-PERF-5, E-0190.
+
+Local benchmarks run every node on one machine: the replicas' fsyncs share
+one SSD, the network has almost no latency, and SSD wear limits how long
+and how often they run. The owner wants multi-node runs on separate
+servers that cost nothing between sessions, on an average node rather
+than a large one, since the comparisons are relative.
+
+Hetzner Cloud was cheapest (CPX32, 4 shared vCPUs and 8 GB, €0.0489/h),
+but bills per started hour, its cheapest line was out of stock, and
+sessions are meant to last about an hour, so a session that ran a minute
+over would pay double. DigitalOcean bills per second with a 60-second
+minimum (since January 2026); its Basic droplet with 4 shared vCPUs, 8 GB
+and a local SSD is $0.0714/h, about half of AWS's c7g.xlarge with network
+storage. Fly.io also bills per second, but its shared CPUs throttle under
+sustained load and its machines are not plain servers, so the scripts
+would need rewriting around them. Prices are from the providers' pages
+on 2026-12-21 and 2026-12-22.
+
+`scripts/bench/do.sh` creates three database droplets and a larger load
+generator, runs the existing benchmark across them and deletes them,
+also when interrupted. The droplets form a Docker swarm so that
+containers reach each other by name over its overlay network, and a
+wrapper sends each Docker command to the server holding the container it
+names, so the target scripts stayed as they are. The API token stays in
+doctl's own configuration and the SSH key in ~/.ssh, outside the
+repository. DigitalOcean has no Arm droplets, so the binaries are built
+for x86 (`PLATFORM=linux/amd64 scripts/build-linux.sh`).

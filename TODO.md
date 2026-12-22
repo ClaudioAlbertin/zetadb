@@ -17,6 +17,12 @@ How to use it:
 
 ## Now
 
+- T-089 · 2026-12-22 · Remote benchmarks (`scripts/bench/do.sh`, E-0192),
+  still to do: MariaDB, MyRocks, Galera, SQLite, TiKV, FoundationDB and
+  TigerBeetle do not run remotely yet (they build images, copy files or
+  start containers outside the per-node helpers); fsync latency and CPU
+  steal are not yet measured and recorded with each remote run; nothing
+  has run on real droplets yet.
 - T-088 · 2026-12-21 · `--ack memory` (E-0185, E-0187, E-0189), still to do:
   - A forgetful node's fallback can lose writes when the node holding
     them is merely down (E-0189). A safe wait needs the newest members

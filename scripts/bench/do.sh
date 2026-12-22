@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# Benchmarks on DigitalOcean: three database servers and a load generator,
+# created for a session and deleted after it. Droplets are billed per
+# second while they exist, running or not, so nothing is left behind.
+#
+#   scripts/bench/do.sh session [targets...]  up, run, down; down also
+#                                             when the run fails or is
+#                                             interrupted
+#   scripts/bench/do.sh up                    create the servers
+#   scripts/bench/do.sh run [targets...]      build for x86, copy the
+#                                             binaries over, run
+#                                             scripts/bench/run.sh there,
+#                                             copy the results back
+#                                             (default: zeta3 pgsync)
+#   scripts/bench/do.sh down                  delete every droplet tagged
+#                                             zeta-bench
+#   scripts/bench/do.sh status                list them, with what they cost
+#                                             an hour
+#
+# Needs doctl, authenticated once with `doctl auth init`: the API token
+# stays in doctl's own configuration, outside the repository. The token
+# needs only these custom scopes: account:read, droplet:create,
+# droplet:read, droplet:delete, ssh_key:create, ssh_key:read, tag:create
+# and tag:read. `up` creates
+# an SSH key for these servers only (~/.ssh/zeta-bench) and registers it
+# with DigitalOcean if it is not there yet.
+#
+# Settings:
+#   DO_REGION       default fra1
+#   DO_SIZE         the database servers, default s-4vcpu-8gb
+#   DO_CLIENT_SIZE  the load generator, default s-8vcpu-16gb: more CPU than
+#                   any database server, so that it is not the limit
+# and run.sh's settings (MODE, WORKLOADS, CONNECTIONS, ...), passed through.
+# Each database container may use all but 1 GB of its server's memory and
+# all its CPUs.
+#
+# Targets: zeta1, zeta3, zeta3r, zeta3mem, postgres, pgsync and redis. The
+# others build images or run containers outside the per-node helpers and
+# would need work to place them on the right server.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+# shellcheck source=remote/ssh.sh
+source scripts/bench/remote/ssh.sh
+
+TAG=zeta-bench
+DO_REGION=${DO_REGION:-fra1}
+DO_SIZE=${DO_SIZE:-s-4vcpu-8gb}
+DO_CLIENT_SIZE=${DO_CLIENT_SIZE:-s-8vcpu-16gb}
+IMAGE=ubuntu-24-04-x64
+REMOTE_TARGETS="zeta1 zeta3 zeta3r zeta3mem postgres pgsync redis"
+BIN_AMD64="$PWD/target/linux-amd64/release"
+
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
+need_doctl() {
+  command -v doctl >/dev/null || die "doctl is not installed: brew install doctl"
+  doctl account get >/dev/null 2>&1 || die "doctl is not authenticated: doctl auth init"
+}
+
+droplets() {
+  doctl compute droplet list --tag-name $TAG --format ID --no-header
+}
+
+# The SSH key's fingerprint, as DigitalOcean shows it; creates and
+# registers the key the first time.
+ssh_key() {
+  [ -f "$BENCH_KEY" ] || ssh-keygen -q -t ed25519 -N '' -C zeta-bench -f "$BENCH_KEY"
+  local fp
+  fp=$(ssh-keygen -E md5 -lf "$BENCH_KEY.pub" | awk '{ sub(/^MD5:/, "", $2); print $2 }')
+  if ! doctl compute ssh-key list --format FingerPrint --no-header | grep -qx "$fp"; then
+    doctl compute ssh-key import zeta-bench --public-key-file "$BENCH_KEY.pub" >/dev/null
+  fi
+  echo "$fp"
+}
+
+up() {
+  need_doctl
+  [ -z "$(droplets)" ] || die "droplets tagged $TAG exist already; delete them with: $0 down"
+  local fp init
+  fp=$(ssh_key)
+  mkdir -p "$BENCH_REMOTE"
+  rm -f "$BENCH_REMOTE/hosts" "$BENCH_REMOTE/known_hosts"
+  init="$BENCH_REMOTE/cloud-init.sh"
+  # A fresh droplet's own apt jobs may hold the lock for a while.
+  printf '%s\n' '#!/bin/sh' 'export DEBIAN_FRONTEND=noninteractive' \
+    'for i in $(seq 1 30); do' \
+    '  apt-get -o DPkg::Lock::Timeout=300 update -q &&' \
+    '    apt-get -o DPkg::Lock::Timeout=300 install -y -q docker.io rsync && exit 0' \
+    '  sleep 10' 'done' 'exit 1' >"$init"
+  echo "creating 3 x $DO_SIZE and 1 x $DO_CLIENT_SIZE in $DO_REGION; billed until: $0 down"
+  # Without --wait each create returns as soon as DigitalOcean has the
+  # droplets, so an interrupt leaves none that `down` cannot find by tag.
+  local common=(--tag-name $TAG --region "$DO_REGION" --image "$IMAGE" --ssh-keys "$fp"
+    --user-data-file "$init")
+  doctl compute droplet create zeta-bench-db1 zeta-bench-db2 zeta-bench-db3 --size "$DO_SIZE" \
+    "${common[@]}" >/dev/null
+  doctl compute droplet create zeta-bench-client --size "$DO_CLIENT_SIZE" "${common[@]}" >/dev/null
+  for _ in $(seq 1 60); do
+    [ "$(doctl compute droplet list --tag-name $TAG --format Status --no-header | grep -cx active)" = 4 ] && break
+    sleep 5
+  done
+  doctl compute droplet list --tag-name $TAG --format Name,PublicIPv4,PrivateIPv4 --no-header |
+    sed 's/^zeta-bench-//' >"$BENCH_REMOTE/hosts"
+  [ "$(wc -l <"$BENCH_REMOTE/hosts")" -eq 4 ] || die "expected 4 droplets, found: $(cat "$BENCH_REMOTE/hosts")"
+
+  local h
+  for h in $(all_hosts); do
+    for _ in $(seq 1 60); do
+      remote "$h" true 2>/dev/null && break
+      sleep 5
+    done
+    remote "$h" cloud-init status --wait >/dev/null || die "setting up $h failed"
+    remote "$h" docker version >/dev/null || die "docker is missing on $h"
+  done
+
+  # One swarm, over the private network, for the overlay network the
+  # containers share.
+  local client cpriv token
+  client=$(host_ip client)
+  cpriv=$(host_ip client private)
+  remote "$client" docker swarm init --advertise-addr "$cpriv" --listen-addr "$cpriv:2377" >/dev/null
+  token=$(remote "$client" docker swarm join-token -q worker)
+  for r in db1 db2 db3; do
+    remote "$(host_ip $r)" docker swarm join --token "$token" --advertise-addr "$(host_ip $r private)" \
+      --listen-addr "$(host_ip $r private):2377" "$cpriv:2377" >/dev/null
+  done
+  remote "$client" docker network create -d overlay --attachable zeta-bench >/dev/null
+  echo "up:"
+  cat "$BENCH_REMOTE/hosts"
+}
+
+run() {
+  [ -s "$BENCH_REMOTE/hosts" ] || die "no servers; create them with: $0 up"
+  [ $# -gt 0 ] || set -- zeta3 pgsync
+  local t
+  for t in "$@"; do
+    [[ " $REMOTE_TARGETS " == *" $t "* ]] || die "$t does not run remotely yet; these do: $REMOTE_TARGETS"
+  done
+  [ "${BUILD:-1}" = 0 ] || PLATFORM=linux/amd64 scripts/build-linux.sh
+  local h
+  for h in $(all_hosts); do
+    remote "$h" mkdir -p "$BIN_AMD64" "$PWD/bench-results"
+    rsync -a --delete -e "ssh ${SSH_OPTS[*]}" "$BIN_AMD64/" "root@$h:$BIN_AMD64/"
+  done
+  local db client cpus mem ccpus rc=0
+  db=$(host_ip db1)
+  client=$(host_ip client)
+  cpus=$(remote "$db" nproc)
+  mem=$(($(remote "$db" awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo) - 1024))m
+  ccpus=$(remote "$client" nproc)
+  BENCH_REMOTE=$BENCH_REMOTE BIN=$BIN_AMD64 CPUS=$cpus MEM=$mem CLIENT_CPUS=$ccpus BUILD=0 \
+    scripts/bench/run.sh "$@" || rc=$?
+  mkdir -p bench-results
+  rsync -a -e "ssh ${SSH_OPTS[*]}" --include='*.jsonl' --exclude='*' \
+    "root@$client:$PWD/bench-results/" bench-results/ || true
+  return $rc
+}
+
+down() {
+  need_doctl
+  # Close SSH's shared connections; a later server may get the same address.
+  if [ -s "$BENCH_REMOTE/hosts" ]; then
+    for h in $(all_hosts); do ssh "${SSH_OPTS[@]}" -O exit "root@$h" 2>/dev/null || true; done
+  fi
+  rm -f "$BENCH_REMOTE"/ssh-*
+  if [ -n "$(droplets)" ]; then
+    doctl compute droplet delete --tag-name $TAG --force
+  fi
+  for _ in $(seq 1 30); do
+    [ -z "$(droplets)" ] && break
+    sleep 2
+  done
+  [ -z "$(droplets)" ] || die "droplets tagged $TAG are still there: $0 status"
+  rm -f "$BENCH_REMOTE/hosts"
+  echo "down: no droplets tagged $TAG"
+}
+
+status() {
+  need_doctl
+  doctl compute droplet list --tag-name $TAG -o json | python3 -c '
+import json, sys
+ds = json.load(sys.stdin) or []
+for d in ds:
+    print(d["name"], d["size_slug"], d["region"]["slug"], d["status"], "since", d["created_at"],
+          "$%s/h" % d["size"]["price_hourly"])
+print("%d droplets, together $%.4f an hour" % (len(ds), sum(d["size"]["price_hourly"] for d in ds)))'
+}
+
+session() {
+  need_doctl
+  # Never delete droplets this session did not create.
+  [ -z "$(droplets)" ] || die "droplets tagged $TAG exist already; delete them with: $0 down"
+  trap down EXIT
+  up
+  run "$@"
+}
+
+cmd=${1:-}
+shift || true
+case $cmd in
+  up | run | down | status | session) "$cmd" "$@" ;;
+  *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2 ;;
+esac
