@@ -383,11 +383,23 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     </div>
     <button type="button" class="more" aria-expanded="false">More ways to write</button>
   </div>
+  <div class="ex">
+    <h3>Following changes</h3>
+    <div class="r"><div class="d"><b>Keep another system in step</b>Subscribe and get every record's current state, then every change after it. At each watermark your copy, a cache, a search index or another service, matches Zeta exactly, and its saved cursor resumes the feed where it stopped.</div><pre><code>sub := db.Subscribe(ctx, []string{"orders"}, zeta.FromBeginning())
+for ev := range sub.Events() {
+    switch ev.Kind {
+    case zeta.Change:
+        copy.Set(ev.Key, ev.Record) // nil once deleted
+    case zeta.Watermark:
+        copy.Save(ev.Cursor) // exact as of ev.Time
+    }
+}</code></pre></div>
+  </div>
   <p class="note">Sketched with the Go client that comes next. Today's client is Rust; the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">client guide</a> covers its API.</p>
 
   <div class="also a4">
     <div><b>Read modes</b>Strong by default. Relax a read to serve it from the nearest fresh-enough copy, or read as of a past moment.</div>
-    <div><b>Change feeds</b>Every change, in order, with watermarks at which your copy elsewhere matches exactly.</div>
+    <div><b>Bulk operations</b>Read or write up to a thousand records in one call, load any number, or delete everything under a key prefix.</div>
     <div><b>Safe retries</b>A resent write is recognised and applied once.</div>
     <div><b>Consistent scans</b>Every page of a long scan reads the same snapshot.</div>
   </div>
@@ -536,7 +548,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   function press(btns,attr,v){btns.forEach(function(b){b.setAttribute('aria-pressed',b.dataset[attr]===v)})}
 
   /* syntax highlighting */
-  var TOK=/(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*"|`[^`]*`)|\b(if|else|for|range|return|func|var|nil|true|false)\b|(\bzeta\.)|\b([A-Z][A-Za-z0-9]*)\b|(-?\b\d+\b)/g;
+  var TOK=/(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*"|`[^`]*`)|\b(if|else|for|range|switch|case|return|func|var|nil|true|false)\b|(\bzeta\.)|\b([A-Z][A-Za-z0-9]*)\b|(-?\b\d+\b)/g;
   function esc(t){return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
   function hl(src){var out='',last=0,m;TOK.lastIndex=0;
     while((m=TOK.exec(src))){out+=esc(src.slice(last,m.index));var c=m[1]?'c':m[2]?'s':m[3]?'y':m[4]?'m':m[5]?'t':'n';out+='<span class="'+c+'">'+esc(m[0])+'</span>';last=TOK.lastIndex}
@@ -544,7 +556,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   $$('pre code').forEach(function(e){e.innerHTML=hl(e.textContent)});
 
   /* folded example lists: one example and a peek of the next */
-  $$('.ex').forEach(function(ex){var rows=$('.rows',ex),b=$('.more',ex),label=b.textContent;
+  $$('.ex').forEach(function(ex){var rows=$('.rows',ex),b=$('.more',ex);if(!rows||!b)return;var label=b.textContent;
     function peek(){var r=$$('.r',rows);return r[1].offsetTop+Math.min(r[1].offsetHeight*.5,64)}
     function set(open){ex.classList.toggle('fold',!open);b.setAttribute('aria-expanded',open);b.textContent=open?'Show less':label;rows.style.maxHeight=(open?rows.scrollHeight:peek())+'px'}
     set(false);b.onclick=function(){var open=ex.classList.contains('fold');set(open);if(!open)ex.scrollIntoView({block:'nearest'})};
