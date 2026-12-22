@@ -619,7 +619,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     function line(f,c){cx.strokeStyle=c;cx.lineWidth=2;cx.beginPath();for(var x=0;x<=Wd;x+=2){var tt=T-(Wd-x)/Wd*WIN,y=H-10-(f(tt)/100)*(H-30);x?cx.lineTo(x,y):cx.moveTo(x,y)}cx.stroke()}
     line(typ,'#9AA0AE');line(zt,'#4C6FFF');
     cx.font='500 12px Inter, system-ui, sans-serif';cx.fillStyle='#ff7a7a';cx.textAlign='center';
-    for(var k=Math.floor((T-WIN)/PER)-1;k<=Math.floor(T/PER)+1;k++){var tp=k*PER+(((k%3)+3)%3===0?1.2:((k%3)+3)%3===1?1.4:.35),x=Wd-(T-tp)/WIN*Wd;cx.globalAlpha=Math.max(0,Math.min(1,(Wd-x-10)/30));cx.fillText(lab[((k%3)+3)%3],x,14)}cx.globalAlpha=1;
+    for(var k=Math.floor((T-WIN)/PER)-1;k<=Math.floor(T/PER)+1;k++){var tp=k*PER+(((k%3)+3)%3===0?1.2:((k%3)+3)%3===1?1.4:.35),x=Wd-(T-tp)/WIN*Wd;cx.globalAlpha=Math.max(0,Math.min(1,(Wd-x-10)/30));cx.fillText(lab[((k%3)+3)%3],x,26)}cx.globalAlpha=1;
     cx.fillStyle='#6b7183';cx.textAlign='left';cx.fillText('latency',6,H-4);cx.textAlign='right';cx.fillText('time →',Wd-6,H-4)}
   function loop(n){if(!run)return;tdraw(n);requestAnimationFrame(loop)}
   if(RM||!('IntersectionObserver' in window))tdraw(t0+9000);
