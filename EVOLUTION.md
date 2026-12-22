@@ -6477,3 +6477,22 @@ nodes learned of a decided removal only inside the fault injection loop,
 which stops when the run heals. The cluster itself was fine; the sim
 never asked it to finish. At the heal every node now learns of every
 decided removal, and both seeds are regressions.
+
+## E-0203 · 2026-12-22 · Discovery · Fuzzing `--ack memory` found recoveries that never end
+
+Affects: R-STOR-3, R-VER-2.
+
+The first extended-tier run after `--ack memory` (E-0189) failed in the
+replication simulation in 9 of its first 31 rounds, most on memory
+seeds. Diagnosed in worktrees, the failures fall into five causes: the
+fault gates trusting `recovering()` after a timeout (T-091, now with a
+second seed), two ways a forgetful node's recovery never ends (a
+snapshot install that never counts as confirmation, and a stale leader
+id that stops the timeout), both of which deadlock a two-voter group
+(T-093), a test that expects survival of a majority failure (T-094), a
+removed-node check that looked at a deposed leader (T-095), and a sim
+that delivered removals only while faults ran (E-0202, fixed). The
+recovery fixes change consensus code and wait for the owner. One lesson:
+`--ack memory`'s recovery adds states that fixed seeds had not reached,
+so a new replication mode should get a fuzzing run before it is
+considered done.

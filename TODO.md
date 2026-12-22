@@ -673,6 +673,62 @@ How to use it:
 
 ## Issues
 
+- T-093 · 2026-12-22 · **Needs the owner (gated): two ways an
+  `--ack memory` node never ends its recovery** (R-STOR-3, E-0203). Both
+  found by the extended tier, both stalls rather than lost writes, and a
+  recovering node refuses votes, so a two-voter group stops for good:
+  - A forgetful follower brought up to date by a snapshot stays
+    recovering. `confirmed` advances only on a matching append at or past
+    `committed` (`replica.rs`, the `confirmed` update near 1029), and
+    after the install the appends still in flight are below it, so an
+    idle leader's heartbeats never let `check_recovered` finish. Seeds
+    20933737001017 and 675167468000641 of
+    `a_forgetful_follower_neither_loses_a_write_nor_stalls`. Proposed
+    fix: on restoring a snapshot, `confirmed = max(confirmed, index)`
+    (raft-rs restores only a current leader's), and reset `leader_commit`
+    and `confirmed` on a snapshot of a higher term; the receive path that
+    needs no data (near 1114) could do the same.
+  - The recovery timeout counts leaderless ticks only while raft-rs's
+    `leader_id()` is 0, and raft-rs keeps a stale id. In seeds
+    628287694000249 and 966012551000113 of
+    `replicated_group_is_consistent_under_faults`, node 1 restarted
+    forgetful and then received old messages from node 2, which had
+    already stepped down by check-quorum: node 1 never timed out, never
+    voted, and node 2 could never be elected. A partition could do the
+    same in production. Proposed fix: reset the count on a current-term
+    append or heartbeat (in `screen_forgetful`), count up on every other
+    tick.
+  Both fixes were tried in diagnosis worktrees (branches
+  `worktree-agent-ab4d8d4c7db1f430c` and `worktree-agent-a546443314cc7aebe`,
+  uncommitted diffs): the seeds pass, as do 320 further `--ack memory`
+  seeds from each failing base and the default `sim` seeds. Then add the
+  seeds to `REGRESSIONS`.
+
+- T-094 · 2026-12-22 · **Needs the owner (a test expectation):
+  `a_forgetful_follower_neither_loses_a_write_nor_stalls` asserts more
+  than `--ack memory` promises.** Seed 673327989001193: with the leader
+  cut off, the forgetful follower's recovery ran out while the leader's
+  three campaigns each lost a message to the simulator's 1% loss, so it
+  voted for a node with a shorter log, which overwrote committed entry 8.
+  R-STOR-3 and E-0189 count a node cut off while another recovers as a
+  majority failure, so the loss is allowed, but the test assumes any cut
+  shorter than the fallback survives. Options: stop the run as "gave up
+  recovering" once the follower stops recovering with no leader (tried:
+  the seed passes, 960 seeds show one such stop and no failure); give
+  this test a lossless network; or a replica change that extends the
+  fallback when a longer log asks for a vote, which can deadlock two
+  forgetful nodes. Changing the expectation needs an EVOLUTION entry.
+
+- T-095 · 2026-12-22 · **Needs the owner (a simulation check): the
+  removed-node check can look at a deposed leader.** Seed
+  994287796000075 (`--ack disk`): the term-10 leader stepped down, so
+  the newest term among leaders was node 1's stale term 8, and the check
+  found node 1's old configuration. Proposed fix: compare with the
+  newest term any replica knows, so only a leader of that term is
+  checked (in the `worktree-agent-a546443314cc7aebe` diff). It narrows
+  what the check looks at, so it waits for the owner. Then add the seed
+  to `REGRESSIONS`.
+
 - T-092 · 2026-12-22 · **Needs the owner (gated): a replica answers
   NotLeader for a write that may still commit** (R-API-5, E-0201). Found
   by the extended tier: `replicated_group_is_consistent_under_faults`,
@@ -719,10 +775,15 @@ How to use it:
   with a short log, so a removed node that has not applied its removal
   might win with that vote after a single failure; a mitigation would be
   refusing votes from candidates outside one's configuration after
-  giving up recovery (a consensus change). Separately, seed
-  390946348000669 failed once with "node 1 sees other members" (a
-  removal decided at 20137 had not finished when the run ended); not
-  investigated.
+  giving up recovery (a consensus change). Seed 673327989000217 is the
+  same gap: the sim also isolated the lacking leader of a two-voter
+  group, and once the timeout cleared `recovering()`, crashed the only
+  other holder; the removed node, which had not applied its removal, won
+  with the lacking node's vote. A worktree patch with `lacking()` in the
+  gates, and no stalls or isolation of a lacking node, passes it and the
+  other seeds (`worktree-agent-a546443314cc7aebe`). It restarts a still
+  lacking node forgetful, whereas the server writes `CLEAN` once a
+  recovery ends by timeout; decide which the sim should copy.
 
 - T-063 · 2026-12-18 · Open points from the review of commit timestamps
   and versions (E-0123, E-0124):
