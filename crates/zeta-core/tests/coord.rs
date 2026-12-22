@@ -481,3 +481,52 @@ fn two_puts(rng: &mut SimRng) -> Txn {
         ops,
     }
 }
+
+/// A part refused with an error no retry changes (here, a keyspace that
+/// does not exist) fails the transaction with that error at once, rather
+/// than being recovered and retried until the deadline as `Conflict`. An
+/// error that leaves the outcome unknown is still recovered.
+// spec: R-TXN-6, R-API-5
+#[test]
+fn a_refused_part_fails_the_transaction_with_its_error() {
+    let txn = Txn {
+        conditions: Vec::new(),
+        ops: ["a", "nowhere"]
+            .iter()
+            .map(|ks| WriteOp::Put {
+                keyspace: ks.to_string(),
+                pk: tuple![1u64],
+                value: b"v".to_vec(),
+                keys: None,
+                cond: None,
+            })
+            .collect(),
+    };
+    let prepared = || {
+        Ok(CrossOutcome::Prepared {
+            outcomes: vec![WriteOutcome::Written { version: 1 }],
+            participants: Vec::new(),
+            ts: 1,
+        })
+    };
+
+    let mut a = Attempt::new(coord::split(&txn, range_of), 1, 1);
+    assert!(matches!(a.on_prepare(0, prepared()), Next::Wait));
+    let missing = Error::KeyspaceNotFound("nowhere".into());
+    match a.on_prepare(2, Err(missing.clone())) {
+        Next::Done { reply, retry } => {
+            assert_eq!(reply, Err(missing));
+            assert!(!retry);
+        }
+        other => panic!("expected the error, got {other:?}"),
+    }
+    // The abort still goes to both parts, to keep a late prepare out.
+    assert_eq!(a.resolves(2).len(), 2);
+
+    let mut a = Attempt::new(coord::split(&txn, range_of), 2, 1);
+    a.on_prepare(0, prepared());
+    assert!(matches!(
+        a.on_prepare(2, Err(Error::Unavailable("lost".into()))),
+        Next::Recover { range: 2, .. }
+    ));
+}

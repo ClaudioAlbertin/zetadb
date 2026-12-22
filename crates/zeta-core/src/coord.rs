@@ -117,10 +117,26 @@ enum State {
     /// timestamp (or the transaction's, if already committed).
     Prepared(Vec<WriteOutcome>, u64),
     Failed(Vec<(TxnPart, Error)>),
+    /// The range refused the part with an error no retry changes (a
+    /// missing keyspace, say): the transaction fails with it.
+    Refused(Error),
     /// Not prepared, and never will be: refused for good.
     Out,
     /// Not known to be prepared or refused: being recovered.
     Unsure,
+}
+
+/// Whether a prepare's error means the range ran it and refused it, so
+/// that it prepared nothing and no retry would change the answer. Any
+/// other error leaves the outcome unknown.
+fn refuses(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::KeyspaceNotFound(_)
+            | Error::IndexNotFound(_)
+            | Error::InvalidArgument(_)
+            | Error::LimitExceeded(_)
+    )
 }
 
 /// One attempt at a cross-range transaction.
@@ -264,6 +280,8 @@ impl Attempt {
             Ok(CrossOutcome::Decided {
                 committed: false, ..
             }) => State::Out,
+            // The range ran the prepare and refused it, preparing nothing.
+            Err(e) if refuses(&e) => State::Refused(e),
             // Anything else, an error included: it may have prepared.
             _ => {
                 self.state[i] = State::Unsure;
@@ -299,9 +317,19 @@ impl Attempt {
         {
             return Next::Wait;
         }
-        // Every part answered and one did not prepare: abort. Failed
-        // conditions win over failed operations, as in one range.
+        // Every part answered and one did not prepare: abort. An error
+        // wins, as in one range, where it ends the transaction before any
+        // outcome; then failed conditions over failed operations.
         self.decided = Some(false);
+        if let Some(e) = self.state.iter().find_map(|s| match s {
+            State::Refused(e) => Some(e.clone()),
+            _ => None,
+        }) {
+            return Next::Done {
+                reply: Err(e),
+                retry: false,
+            };
+        }
         let mut conds = Vec::new();
         let mut ops = Vec::new();
         for (p, s) in self.parts.iter().zip(&self.state) {
