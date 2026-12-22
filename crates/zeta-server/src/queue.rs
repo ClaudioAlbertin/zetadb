@@ -12,12 +12,17 @@ use zeta_replica::raft::prelude::Message as RaftMessage;
 use zeta_replica::{Prepared, Reply};
 
 use crate::ctx::Ctx;
+use crate::unknown_outcome;
 
 /// Room in the input queue that only Raft messages can use.
 pub(crate) const RAFT_HEADROOM: usize = 4096;
 
 /// Most bytes of client requests waiting in the input queue.
 const MAX_QUEUED_BYTES: usize = 256 << 20;
+
+/// What a write is charged against [`MAX_QUEUED_BYTES`] besides what it
+/// carries.
+pub(crate) const WRITE_COST: usize = 64;
 
 /// Charge for a request whose size is not tracked.
 const SMALL_REQUEST: usize = 64;
@@ -279,31 +284,56 @@ fn is_paced(op: &BatchOp) -> bool {
     }
 }
 
-/// Queue a write of `bytes` for the replica of `range`, once storage can
-/// take it. Its bytes count against the node's budget while it waits.
-pub(crate) async fn submit_write(
+/// Run a write of `bytes` on this node's replica of `range`, once storage
+/// can take it. Its bytes count against the node's budget while it waits.
+pub(crate) async fn write(
     ctx: &Ctx,
     range: u32,
     op: BatchOp,
     origin: Option<zeta_core::Origin>,
     bytes: usize,
     deadline: Instant,
-    reply: ReplyTx,
-) -> Result<(), Error> {
+) -> Result<Reply, Error> {
     let held = Reserved::new(&ctx.admission, bytes)?;
     if is_paced(&op) {
         pace(ctx, range, bytes, deadline).await?;
     }
-    // Encoded here, on this task, not on the replica thread.
-    let op = Prepared::new(op, origin);
+    let (reply, rx) = oneshot::channel();
     let write = Input::Write {
         range,
-        op,
+        // Encoded here, on this task, not on the replica thread.
+        op: Prepared::new(op, origin),
         bytes,
         deadline,
         reply,
     };
-    submit_reserved(ctx, write, held)
+    submit_reserved(ctx, write, held)?;
+    outcome(rx, deadline).await
+}
+
+/// Have the replica thread run anything else that changes the state.
+pub(crate) async fn ask(
+    ctx: &Ctx,
+    deadline: Instant,
+    input: impl FnOnce(ReplyTx) -> Input,
+) -> Result<Reply, Error> {
+    let (reply, rx) = oneshot::channel();
+    submit(ctx, input(reply))?;
+    outcome(rx, deadline).await
+}
+
+/// Wait for a queued write's result, but not past the deadline. Once it
+/// was queued it may be proposed and applied at any time, so giving up on
+/// it means its outcome is unknown (R-API-5): never `DeadlineExceeded`,
+/// which promises it was not executed.
+async fn outcome(
+    rx: oneshot::Receiver<Result<Reply, Error>>,
+    deadline: Instant,
+) -> Result<Reply, Error> {
+    match tokio::time::timeout_at(deadline.into(), rx).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) | Err(_) => Err(unknown_outcome()),
+    }
 }
 
 /// Queue a client request for the replica thread, if admission allows.

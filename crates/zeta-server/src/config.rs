@@ -6,8 +6,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use zeta_core::DbOptions;
+use zeta_core::{DbOptions, Error, layout};
+use zeta_proto::MAX_FRAME_BODY;
+use zeta_replica::membership::slot_of;
 use zeta_replica::{Ack, Tuning};
+
+use crate::net::MAX_PEER_FRAME;
 
 /// A node's settings.
 #[derive(Clone, Debug)]
@@ -66,6 +70,56 @@ pub struct Config {
     /// for the whole node. Provisional: the
     /// proposal makes it a keyspace's choice.
     pub ack: Ack,
+}
+
+impl Config {
+    /// Every founding slot: the peers', or this node's own when alone.
+    pub(crate) fn slots(&self) -> Vec<u64> {
+        if self.peers.is_empty() {
+            vec![self.id]
+        } else {
+            self.peers.keys().copied().collect()
+        }
+    }
+
+    /// Refuse settings a node cannot run with.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if self
+            .cdc_retention
+            .is_some_and(|r| r < Duration::from_secs(60))
+        {
+            return Err(Error::InvalidArgument(
+                "the change feed retention must be at least a minute".into(),
+            ));
+        }
+        // The largest frame this node sends must fit what its peers accept:
+        // an append of up to `max_msg_bytes` of entries plus one more entry
+        // (a batch, plus the request that overflowed it), or a snapshot
+        // chunk plus one record.
+        let append = self.tuning.max_msg_bytes as usize + self.max_batch_bytes + MAX_FRAME_BODY;
+        let chunk = self.tuning.snapshot_chunk_bytes + MAX_FRAME_BODY;
+        if append.max(chunk) + (1 << 20) > MAX_PEER_FRAME {
+            return Err(Error::InvalidArgument(format!(
+                "peer frames of up to {} bytes would exceed the {MAX_PEER_FRAME}-byte limit",
+                append.max(chunk)
+            )));
+        }
+        if self.ranges == 0 || self.ranges > layout::MAX_RANGES {
+            return Err(Error::InvalidArgument(format!(
+                "a cluster has 1 to {} ranges",
+                layout::MAX_RANGES
+            )));
+        }
+        let slots = self.slots();
+        if !slots.contains(&self.id) || slots.iter().any(|&s| s == 0 || s != slot_of(s)) {
+            return Err(Error::InvalidArgument(format!(
+                "node id {} is not among the peers (1 to {})",
+                self.id,
+                slot_of(u64::MAX)
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for Config {

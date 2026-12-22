@@ -7,15 +7,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use prost::Message;
-use tokio::sync::oneshot;
 use zeta_core::{BatchOp, CrossOp, CrossOutcome, Error, TxnOutcome, coord};
 use zeta_proto::{self as wire, pb};
 use zeta_replica::Reply;
 use zeta_replica::membership::slot_of;
 
 use crate::ctx::Ctx;
-use crate::queue::submit_write;
-use crate::unknown_outcome;
+use crate::queue::{WRITE_COST, write};
+use crate::{unavailable, unknown_outcome};
 
 /// How long a request waits on one transaction's locks before it
 /// recovers that transaction, whose coordinator may be gone. A recovery
@@ -235,14 +234,7 @@ async fn cross_at(
         // lead the range names the leader if it knows it. A node may not
         // know the leader of a range that has been quiet since it started.
         let own = slot_of(ctx.id);
-        let addr = |slot| {
-            ctx.cfg
-                .peers
-                .get(&slot)
-                .cloned()
-                .or_else(|| ctx.book.addr(slot))
-        };
-        let mut tries: Vec<String> = addr(slot_of(leader)).into_iter().collect();
+        let mut tries: Vec<String> = ctx.peer_addr(slot_of(leader)).into_iter().collect();
         for (slot, a) in &ctx.cfg.peers {
             if *slot != own && !tries.contains(a) {
                 tries.push(a.clone());
@@ -294,17 +286,12 @@ async fn cross_at(
     }
     // Led here, or no leader known: run it here (answered `NotLeader`
     // if this node does not lead the range).
-    let bytes = wire::cross_to_pb(op, range).encoded_len() + 64;
-    let (tx, rx) = oneshot::channel();
+    let bytes = wire::cross_to_pb(op, range).encoded_len() + WRITE_COST;
     // A copy: one refused as overloaded is tried again.
     let op = BatchOp::Cross(op.clone());
-    submit_write(ctx, range, op, None, bytes, deadline, tx).await?;
-    match tokio::time::timeout_at(deadline.into(), rx).await {
-        Ok(Ok(r)) => match r? {
-            Reply::Cross(o) => Ok(o),
-            other => Err(Error::Unavailable(format!("unexpected reply {other:?}"))),
-        },
-        _ => Err(unknown_outcome()),
+    match write(ctx, range, op, None, bytes, deadline).await? {
+        Reply::Cross(o) => Ok(o),
+        other => Err(unavailable(format!("unexpected reply {other:?}"))),
     }
 }
 

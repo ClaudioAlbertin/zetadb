@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use protobuf::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
 use zeta_core::Error;
 use zeta_core::hlc::Hlc;
@@ -224,7 +224,33 @@ pub(crate) fn error_response(e: &Error) -> pb::Response {
     }
 }
 
-pub(crate) async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
+static ACCEPT_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// Accept connections and serve each on a task of its own. They belong to
+/// this task: stopping it (a stop or a kill) closes them, as the end of the
+/// process would. Otherwise a stopped node's connections would keep
+/// answering for it.
+pub(crate) async fn accept_connections(listener: TcpListener, ctx: Arc<Ctx>) {
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            r = listener.accept() => match r {
+                Ok((stream, _)) => {
+                    conns.spawn(handle_conn(stream, ctx.clone()));
+                }
+                Err(e) => {
+                    if once_per_second(&ACCEPT_FAILED) {
+                        tracing::warn!(error = %e, "accepting a connection failed");
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+        }
+    }
+}
+
+async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
     let Some(first) = read_frame(&mut stream, |t| node_frame_limit(t, false)).await else {
         return;

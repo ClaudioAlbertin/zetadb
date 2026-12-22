@@ -14,6 +14,7 @@
 //! - `/status`: the node, its ranges and its storage, as plain text.
 
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -32,7 +33,26 @@ const MAX_HEAD: usize = 8 << 10;
 /// How long a connection may take to send its request and take the reply.
 const CONN_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) fn spawn(listener: TcpListener, ctx: Arc<Ctx>) -> tokio::task::JoinHandle<()> {
+/// Open the admin endpoint, and return its task and address. It is not on
+/// the data path: a node that cannot open it still serves, and says so (its
+/// readiness probe fails).
+pub(crate) async fn listen(
+    addr: SocketAddr,
+    ctx: Arc<Ctx>,
+) -> Option<(tokio::task::JoinHandle<()>, SocketAddr)> {
+    let bound = TcpListener::bind(addr)
+        .await
+        .and_then(|l| Ok((l.local_addr()?, l)));
+    match bound {
+        Ok((addr, l)) => Some((spawn(l, ctx), addr)),
+        Err(e) => {
+            tracing::error!(%addr, error = %e, "no admin endpoint: cannot listen");
+            None
+        }
+    }
+}
+
+fn spawn(listener: TcpListener, ctx: Arc<Ctx>) -> tokio::task::JoinHandle<()> {
     let permits = Arc::new(Semaphore::new(MAX_CONNS));
     tokio::spawn(async move {
         loop {

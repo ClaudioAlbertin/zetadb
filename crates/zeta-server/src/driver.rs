@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use zeta_core::lsm::Lsm;
 use zeta_core::lsm::pace::Debt;
-use zeta_core::{Db, Error, NodeChange};
+use zeta_core::{Db, Error, NodeChange, layout};
 use zeta_proto::pb;
 use zeta_replica::membership::{must_hand_off, plan_member_change, slot_of};
 use zeta_replica::raft::prelude::Message as RaftMessage;
@@ -18,81 +18,81 @@ use zeta_replica::{Prepared, Proposal, Reply, Token};
 
 use crate::config::Config;
 use crate::cross::now_ms;
-use crate::ctx::{Members, PeerBook};
+use crate::ctx::{Ctx, Members, PeerBook};
 use crate::datadir::{REMOVED_FILE, Recovery, write_file};
 use crate::join::ANNOUNCE_TTL;
 use crate::net::PeerMsg;
 use crate::queue::{Admission, Input, ReplyTx};
 use crate::read::FRESH_WANTED_FOR_MS;
 use crate::request::INSTALL_RETRY;
-use crate::{fatal, metrics, once_per_second};
+use crate::{fatal, metrics, once_per_second, unavailable};
 
 /// Owns the node's ranges; runs on its own thread.
-pub(crate) struct Driver {
+struct Driver {
     /// With `Ack::Memory`: told as each replica recovers from a start that
     /// did not follow a clean stop.
-    pub(crate) recovery: Option<Arc<Recovery>>,
-    pub(crate) leaders: Arc<Vec<AtomicU64>>,
+    recovery: Option<Arc<Recovery>>,
+    leaders: Arc<Vec<AtomicU64>>,
     /// Each range's replication state, published for the admin endpoint.
-    pub(crate) status: Arc<Vec<metrics::RangeStatus>>,
-    pub(crate) gauges: Arc<metrics::Gauges>,
-    pub(crate) quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
+    status: Arc<Vec<metrics::RangeStatus>>,
+    gauges: Arc<metrics::Gauges>,
+    quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
     /// This thread's number, its slot in `quorum_debt`.
-    pub(crate) thread: usize,
+    thread: usize,
     /// A wake-up from the log writer is queued.
-    pub(crate) wake_queued: Arc<AtomicBool>,
-    pub(crate) admission: Arc<Admission>,
+    wake_queued: Arc<AtomicBool>,
+    admission: Arc<Admission>,
     /// When the next tick period ends.
-    pub(crate) next_tick: Instant,
-    pub(crate) store: Store,
+    next_tick: Instant,
+    store: Store,
     /// Connections and addresses by slot ([`slot_of`]): every replica of a
     /// slot is reached at its address.
-    pub(crate) peers: BTreeMap<u64, mpsc::Sender<PeerMsg>>,
-    pub(crate) addrs: BTreeMap<u64, String>,
+    peers: BTreeMap<u64, mpsc::Sender<PeerMsg>>,
+    addrs: BTreeMap<u64, String>,
     /// This node's replica id.
-    pub(crate) id: u64,
-    pub(crate) members: Members,
+    id: u64,
+    members: Members,
     /// Peers learned after the start, and the book's generation last
     /// copied into `peers` and `addrs`.
-    pub(crate) book: Arc<PeerBook>,
-    pub(crate) book_seen: u64,
-    pub(crate) next_reconcile: Instant,
+    book: Arc<PeerBook>,
+    book_seen: u64,
+    next_reconcile: Instant,
     /// When this node, leading a range, last heard from each member
     /// (R-REPL-4b). Raft's own flag of it is cleared every election
     /// timeout, so on its own it flickers.
-    pub(crate) heard: HashMap<u64, Instant>,
+    heard: HashMap<u64, Instant>,
     /// The change feed retention this node's leaders write into their
     /// entries, in milliseconds; 0 for the default (R-CDC-5).
-    pub(crate) cdc_retention: Arc<AtomicU64>,
+    cdc_retention: Arc<AtomicU64>,
     /// Whether this thread marked the data directory as removed.
-    pub(crate) marked_removed: bool,
+    marked_removed: bool,
     /// This node's replica of the meta range, whose directory the ranges
     /// this thread leads install from (R-PART-6).
-    pub(crate) meta: Arc<Db>,
+    meta: Arc<Db>,
     /// Each range's last install proposed: after how many installs, and
     /// when.
-    pub(crate) installs: HashMap<u32, (u64, Instant)>,
-    pub(crate) single: bool,
-    pub(crate) cfg: Config,
-    pub(crate) waiting: HashMap<Token, Waiter>,
-    pub(crate) next_token: Token,
+    installs: HashMap<u32, (u64, Instant)>,
+    single: bool,
+    cfg: Config,
+    waiting: HashMap<Token, Waiter>,
+    next_token: Token,
     /// Each range's writes waiting to be proposed together, and their
     /// bytes.
-    pub(crate) batches: Vec<(Batch, usize)>,
+    batches: Vec<(Batch, usize)>,
     /// Whether this thread maintains the store (freezes and checkpoints),
     /// and when next: it locks every range, so not on every pass. One
     /// thread does, thread 0.
-    pub(crate) maintains: bool,
-    pub(crate) maintain_every: Duration,
-    pub(crate) next_maintain: Instant,
+    maintains: bool,
+    maintain_every: Duration,
+    next_maintain: Instant,
     /// The clock of the read gates.
-    pub(crate) epoch: Instant,
+    epoch: Instant,
 }
 
 /// Writes proposed together in one log entry.
-pub(crate) type Batch = Vec<(Token, Prepared)>;
+type Batch = Vec<(Token, Prepared)>;
 
-pub(crate) enum Waiter {
+enum Waiter {
     Write(ReplyTx),
     Read(oneshot::Sender<Result<(), Error>>),
 }
@@ -120,7 +120,90 @@ fn storage_loop(engine: &Lsm, stop: &AtomicBool, gauges: &metrics::Gauges) {
     }
 }
 
+/// Start the replica threads, one per queue in `inputs`, each with its
+/// share of the ranges. They keep nothing of `ctx` that would hold their
+/// own queues open: a queue whose server is gone must disconnect.
+pub(crate) fn spawn_threads(
+    ctx: &Ctx,
+    store: Store,
+    inputs: Vec<smpsc::Receiver<Input>>,
+    wake_queued: Vec<Arc<AtomicBool>>,
+    peers: &BTreeMap<u64, mpsc::Sender<PeerMsg>>,
+    single: bool,
+) -> Result<(), Error> {
+    let threads = inputs.len();
+    let stores = store.split(threads as u32);
+    for (i, ((store, input), wake)) in stores.into_iter().zip(inputs).zip(wake_queued).enumerate() {
+        let driver = Driver::new(ctx, store, wake, peers.clone(), single, (i, threads));
+        let rt = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name(format!("zeta-replica-{i}"))
+            .spawn(move || {
+                let _rt = rt.enter();
+                if i == 0 {
+                    driver.run(input);
+                } else {
+                    driver.run_loop(input);
+                }
+            })
+            .map_err(unavailable)?;
+    }
+    Ok(())
+}
+
 impl Driver {
+    /// Replica thread `thread` of `threads`, driving the ranges of `store`.
+    fn new(
+        ctx: &Ctx,
+        store: Store,
+        wake_queued: Arc<AtomicBool>,
+        peers: BTreeMap<u64, mpsc::Sender<PeerMsg>>,
+        single: bool,
+        (thread, threads): (usize, usize),
+    ) -> Driver {
+        let cfg = ctx.cfg.clone();
+        Driver {
+            recovery: ctx.recovery.clone(),
+            leaders: ctx.leaders.clone(),
+            status: ctx.status.clone(),
+            gauges: ctx.gauges.clone(),
+            quorum_debt: ctx.quorum_debt.clone(),
+            wake_queued,
+            admission: ctx.admission.clone(),
+            next_tick: Instant::now() + cfg.tick,
+            store,
+            peers,
+            addrs: cfg.peers.clone(),
+            id: ctx.id,
+            members: ctx.members.clone(),
+            book: ctx.book.clone(),
+            book_seen: 0,
+            next_reconcile: Instant::now(),
+            cdc_retention: ctx.cdc_retention.clone(),
+            heard: HashMap::new(),
+            marked_removed: false,
+            meta: ctx.dbs[layout::META_RANGE as usize].clone(),
+            installs: HashMap::new(),
+            single,
+            waiting: HashMap::new(),
+            next_token: 1,
+            batches: (0..cfg.ranges).map(|_| (Vec::new(), 0)).collect(),
+            thread,
+            maintains: thread == 0,
+            // Maintaining stops every thread, so with several it waits
+            // for the memtable to fill or 5 ms; alone it costs nothing
+            // more than it did, so it runs on every pass.
+            maintain_every: if threads == 1 {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(5)
+            },
+            next_maintain: Instant::now(),
+            epoch: ctx.epoch,
+            cfg,
+        }
+    }
+
     pub(crate) fn run(self, rx: smpsc::Receiver<Input>) {
         let stop = Arc::new(AtomicBool::new(false));
         // Several workers, so a flush never waits behind a long compaction
