@@ -741,9 +741,19 @@ How to use it:
   the newest term among leaders was node 1's stale term 8, and the check
   found node 1's old configuration. Proposed fix: compare with the
   newest term any replica knows, so only a leader of that term is
-  checked (in the `worktree-agent-a546443314cc7aebe` diff). It narrows
-  what the check looks at, so it waits for the owner. Then add the seed
-  to `REGRESSIONS`.
+  checked (in the `worktree-agent-a546443314cc7aebe` diff). A second
+  seed, 238094397000151 (`--ack disk`), shows that is not enough: the
+  check reads the configuration a replica has applied, and a newly
+  elected leader of the newest term (node 2, elected with the votes of
+  itself and the removed replica, a legitimate majority of the old
+  configuration) had the removal entry but could not apply it until an
+  entry of its own term committed. Better fix: once a leader without the
+  removed slot is seen, record its applied index, and from then on check
+  only leaders that have applied that far. Both seeds pass with it, and
+  it still catches a removed replica re-added as a learner (mutation
+  check); diff in `worktree-agent-acdf936fde84eaca3`. It narrows what
+  the check looks at, so it waits for the owner. Then add both seeds to
+  `REGRESSIONS`.
 
 - T-092 · 2026-12-22 · **Needs the owner (gated): a replica answers
   NotLeader for a write that may still commit** (R-API-5, E-0201). Found
