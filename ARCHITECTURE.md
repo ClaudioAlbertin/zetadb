@@ -7,8 +7,9 @@
 
 **Current state (2026-12-22): stages 3, 4 and 5 in progress.**
 
-- A cluster has 1 or 3 nodes and a fixed number of ranges. Each range is
-  its own Raft group; all ranges on a node share one log and one engine.
+- A cluster has one node or several, normally 3, and a fixed number of
+  ranges. Each range is its own Raft group; all ranges on a node share
+  one log and one engine.
   Range splits do not exist yet (see ROADMAP).
 - Transactions work within a range and across ranges. Every commit has
   an HLC timestamp, and the engine keeps versions (MVCC), so data can be
@@ -1309,7 +1310,9 @@ server remembers the reply to each recent request, so a retry gets the
 same answer.
 
 A write or transaction may carry an origin, `(session, seq)`. The server
-refuses an origin on anything else. Applying the request
+refuses an origin on anything else, and does not use that of a
+transaction across ranges, whose retry can therefore run twice (T-059).
+Applying the request
 (`Db::write_batch_from_at`, `Db::write_txn_from_at`) first admits it
 (`session::admit`):
 

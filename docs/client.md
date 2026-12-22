@@ -277,9 +277,9 @@ Behind the handle, the client:
 - sends each request to the node that leads the part of the cluster
   (the range) holding its keyspace, and follows the cluster through
   failovers by itself;
-- retries reads, and retries writes and transactions safely, so that a
-  retry after a lost answer is never applied twice (see
-  [Retries](#retries-sessions-and-unknown-outcomes)).
+- retries reads, and retries writes safely, so that a retry after a lost
+  answer is never applied twice, except for transactions across ranges
+  (see [Retries](#retries-sessions-and-unknown-outcomes)).
 
 Every call has a deadline, 5 seconds unless you choose another. The
 deadline covers the whole call, retries included:
@@ -780,7 +780,13 @@ sequenceDiagram
 ```
 
 So failovers, redirects and lost answers inside the deadline never
-reach your code, and each write takes effect exactly once. What can
+reach your code, and each write takes effect exactly once. Transactions
+across ranges (keyspaces that live in different ranges) are the
+exception for now: the server does not remember their answers, so one
+sent again after a lost answer can be applied twice. Give such a
+transaction a condition that fails the second time, for example a record
+it creates with `NotExists`; if that condition fails, read the record to
+see whether the first attempt went through. What can
 reach your code:
 
 - `DeadlineExceeded` on a write: the deadline passed and no attempt
@@ -949,7 +955,7 @@ let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
 - `delete_range(keyspace, start, end)` takes the bounds of a scan;
   `delete_prefix` is the prefix case. They delete in steps of up to
   1000 records, so other writes are not held up, and return how many
-  they deleted. Neither is atomic: a record written into the range
+  they deleted (too few if a step had to be tried again). Neither is atomic: a record written into the range
   while it runs may survive, and a reader may see part of the deletion.
 
 ## Managing nodes

@@ -94,7 +94,7 @@ helm install zeta deploy/helm/zeta --set image.tag=main
 ```
 
 The chart pulls the published image; `image.tag` defaults to the chart's
-version, which exists once that version is released. Set
+`appVersion`, which exists once that version is released. Set
 `image.repository` to use an image of your own.
 
 Clients connect to the Service `zeta.<namespace>.svc:7400` (in general
