@@ -69,7 +69,7 @@ use crate::net::{accept_connections, spawn_peer};
 use crate::queue::{Input, RAFT_HEADROOM, Router};
 use crate::tasks::{cdc_disk_budget, check_removed, report_zone};
 
-pub use config::{Config, parse_duration, stateful_set_peers};
+pub use config::{Config, parse_duration, parse_size, stateful_set_peers};
 pub use zeta_replica::membership::{SLOT_BITS, slot_of};
 pub use zeta_replica::{Ack, Tuning};
 

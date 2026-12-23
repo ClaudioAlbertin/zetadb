@@ -208,6 +208,12 @@ func unreached(ctx context.Context, deadline time.Time, err error) error {
 	return err
 }
 
+// refusedUnanswered is the error of a write that may have been applied, and
+// is over a limit of the node now asked about it (R-DATA-8).
+func refusedUnanswered(limit string) error {
+	return unknownOutcome("a retry was over the " + limit + " limit")
+}
+
 // expiredUnanswered is the error of a write that may have been applied,
 // and can no longer be asked about.
 func expiredUnanswered() error {

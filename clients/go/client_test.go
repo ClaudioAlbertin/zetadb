@@ -299,6 +299,36 @@ func TestRetryHintDoesNotOutlastTheDeadline(t *testing.T) {
 	}
 }
 
+// A node checks limits before it looks for a remembered reply, and may have a
+// lower one than the node that ran an earlier attempt: such a write has an
+// unknown outcome. One refused at first has not run.
+// spec: R-API-5, R-API-6, R-DATA-8
+func TestRetryOverALimitMayHaveBeenApplied(t *testing.T) {
+	calls := 0
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		calls++
+		r := refused(pb.ErrorCode_LIMIT_EXCEEDED)
+		if calls == 1 || calls == 5 {
+			r = refused(pb.ErrorCode_UNAVAILABLE)
+		}
+		if req.GetWriteMany() != nil {
+			return &pb.Response{Result: &pb.Response_WriteMany{WriteMany: &pb.WriteManyResponse{Results: []*pb.Response{r}}}}
+		}
+		return r
+	})
+	c, op := connect(t, addr), Delete{Keyspace: "k"}
+	for _, want := range []error{ErrUnknownOutcome, ErrLimitExceeded} {
+		if _, err := c.Write(t.Context(), op); !errors.Is(err, want) {
+			t.Error(err)
+		}
+	}
+	for _, want := range []error{ErrLimitExceeded, ErrUnknownOutcome} {
+		if out, err := c.WriteMany(t.Context(), []WriteOp{op}); err != nil || !errors.Is(out[0].Err, want) {
+			t.Error(out, err)
+		}
+	}
+}
+
 // Closing the client ends a read under way with ErrClosed.
 func TestCloseEndsReads(t *testing.T) {
 	asked := make(chan struct{}, 1)
@@ -479,7 +509,7 @@ func TestOversizedRequests(t *testing.T) {
 		return batch(results...)
 	})
 	c := connect(t, addr)
-	huge := Put{Keyspace: "k", PK: Tuple{1}, Value: make([]byte, 9<<20)}
+	huge := Put{Keyspace: "k", PK: Tuple{1}, Value: make([]byte, maxFrameBody)}
 	out, err := c.WriteMany(t.Context(), []WriteOp{Delete{Keyspace: "k"}, huge, Delete{Keyspace: "k"}})
 	if err != nil {
 		t.Fatal(err)

@@ -6867,7 +6867,39 @@ that large, found by asking what a higher value limit would break:
 All three now end at 4 MiB of records, keys included (`Record::size`, which
 estimates on the high side). A page then holds under 4 MiB plus one record.
 
-## E-0218 · 2026-12-23 · Decision · Client libraries live together, in `clients/`
+## E-0218 · 2026-12-23 · Decision · Limits can be settings; the value size is the first
+
+Zero configuration had been read as "no settings". The owner made it
+precise: nothing should need configuring, and what operators may
+reasonably want to change should be a setting, with a good default and a
+plain name. Principle 7 and R-K8S-4 now say so. This does not make every
+limit a flag; T-103 has the ones considered.
+
+**`--max-value-size`, 1 MiB by default.** What an application stores is not
+ours to know. Splitting values over a limit is work for every client, and a
+lower limit protects a cluster's latency from one careless writer.
+
+- **Checked on the request, not as the log is applied,** where the limit
+  was until now. Nodes with different settings, as in a rolling restart,
+  would apply the same entry differently and diverge. The state machine
+  keeps a fixed limit of 4 MiB.
+- **At most 4 MiB.** A write may expect a value as long as the one it
+  writes (E-0215), and a page may end with a value of any length. Requests
+  and responses may now be 10 MiB instead of 8 to fit both. More would hold
+  up everything behind it on a connection, and nobody has asked for it.
+- **A refused retry has an unknown outcome.** The check comes before the
+  session's remembered replies are looked up, so a write applied just
+  before a restart that lowers the limit could be reported as refused. A
+  review found it. The client now reports what it knows: an earlier
+  attempt may have been applied.
+- **A transaction with too long a value is a request error,** like one with
+  too many parts, instead of an aborted transaction naming the operation.
+  The check comes before the transaction runs.
+- **For the node, not a keyspace.** Simpler, and nothing yet needs both.
+
+**Wire format.** The frame limit alone; messages are unchanged.
+
+## E-0219 · 2026-12-23 · Decision · Client libraries live together, in `clients/`
 
 The Rust client moved from `crates/zeta-client` to `clients/rust`, to make
 room for clients in other languages beside it. The owner chose this over a
@@ -6879,7 +6911,7 @@ and every client in one commit, and each client is tested against the
 server it was built with. The crate keeps its name and stays in the
 workspace. Entries before this one name the old path.
 
-## E-0219 · 2026-12-23 · Decision · A Go client, kept in step with the Rust one
+## E-0220 · 2026-12-23 · Decision · A Go client, kept in step with the Rust one
 
 The owner asked for a Go client, and for it to be maintained like the Rust
 one. Affects R-WIRE-4, R-WIRE-6 (new), R-API-8, Q-15.
@@ -6925,7 +6957,7 @@ under way. In Go no time to live is written as zero, as in a `Put`. The call
 that takes one as an argument refuses zero, as `PutWithTTL` does: a time that
 was computed and ran out must not make a record permanent.
 
-## E-0220 · 2026-12-23 · Correction · The clients say what became of a write
+## E-0221 · 2026-12-23 · Correction · The clients say what became of a write
 
 A review of both client APIs by an agent that had seen neither found that
 their errors could mislead. Affects R-API-5, R-API-6, R-PART-5.

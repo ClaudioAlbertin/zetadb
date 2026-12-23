@@ -133,7 +133,8 @@ keyspace "users"
 
 - The primary key is unique within the keyspace and never changes. To
   "rename" a key, delete the record and write a new one.
-- The value is opaque bytes, up to 1 MiB.
+- The value is opaque bytes, up to 1 MiB unless the cluster is set to
+  allow more or less.
 - The version is assigned by the server and grows with every change to
   the record, whether to its value or to its index keys. A change of its
   time to live alone leaves it as it is. You never set it; you read it
@@ -852,8 +853,9 @@ keyspace whose range the client cannot find out. If its answer is lost,
 in a failover for example, you get `UnknownOutcome` at once. What can
 reach your code:
 
-- `UnknownOutcome` on a write: it was sent and no answer came, so it may
-  or may not have been applied.
+- `UnknownOutcome` on a write: it was sent and no answer came, or a
+  retry met a node with a lower limit on the value size, so it may or
+  may not have been applied.
 - Any other error on a single write or a transaction: it was not
   applied. With `DeadlineExceeded` and `Unavailable`, no attempt ran,
   and you can simply try again.
@@ -1028,7 +1030,8 @@ let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
   Each write in a batch is applied at most once, like a single write,
   even when the client sends the batch again. The writes run in no
   particular order, not even two of the same record. A batch may be of
-  any total size: the client splits it into several requests.
+  any total size: the client splits it into several requests, which
+  share the call's deadline.
 - `load` stops at the first write that fails and returns its error. The
   writes before it, and some after it, may have been applied. On
   success it returns how many it wrote. Loaded records go through the
@@ -1092,8 +1095,8 @@ nothing is ever truncated.
 | Limit | Value |
 |---|---|
 | Key size, primary or index, once encoded | 1 KiB |
-| Value size | 1 MiB |
-| One write, or one transaction with everything in it | 8 MiB (`request size`) |
+| Value size, written or compared | 1 MiB; the operator can set it, up to 4 MiB ([`--max-value-size`](cluster.md)) |
+| One write, or one transaction with everything in it | 10 MiB (`request size`) |
 | Indexes per keyspace | 32 |
 | Index keys per record, all indexes together | 64 |
 | Keyspace and index names | 128 bytes |

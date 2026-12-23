@@ -328,6 +328,10 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 				if w.maybeExecuted {
 					final = c.unanswered(ctx)
 				}
+			case ErrLimitExceeded:
+				if w.maybeExecuted {
+					final = refusedUnanswered(e.Message)
+				}
 			}
 			out[w.at] = &WriteResult{Err: final}
 		}

@@ -21,6 +21,9 @@ changes: true
 # How long change feeds keep deletions, e.g. 90m, 7d; unset means a day.
 # A consumer away longer reads the whole state again.
 cdcRetention: ""
+# The longest value a client may write, e.g. 512KiB, 2MiB; unset means
+# 1 MiB, and 4 MiB is the most.
+maxValueSize: ""
 
 image:
   # Published by CI (.github/workflows/image.yml).

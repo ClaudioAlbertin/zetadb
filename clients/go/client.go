@@ -533,19 +533,22 @@ func (c *Client) Load(ctx context.Context, ops iter.Seq[WriteOp]) (uint64, error
 	var total uint64
 	var failed error
 	more := true
+	var op WriteOp // Taken from ops, and in no batch yet.
 	inFlight := 0
 	defer cancel()
 	for {
 		for more && failed == nil && inFlight < loadInFlight {
 			var batch []WriteOp
-			for size := 0; len(batch) < MaxBatchOps && size < maxBatchBytes; {
-				op, ok := next()
-				if !ok {
-					more = false
-					break
+			for size := 0; len(batch) < MaxBatchOps; op = nil {
+				if op == nil {
+					if op, more = next(); !more {
+						break
+					}
 				}
-				if p, is := op.(Put); is {
-					size += len(p.Value)
+				// Without the keys, as WriteMany splits what is too large.
+				size += longestValue(op) + 128
+				if len(batch) > 0 && size > maxBatchBytes {
+					break // It begins the next batch.
 				}
 				batch = append(batch, op)
 			}

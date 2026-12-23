@@ -4397,8 +4397,8 @@ func (x *GetResponse) GetRecord() *Record {
 	return nil
 }
 
-// The records asked for, in order. Fewer than asked once the values
-// reach the frame budget: the client asks for the rest at this
+// The records asked for, in order. Fewer than asked once they
+// reach about 4 MiB, keys included: the client asks for the rest at this
 // response's timestamp.
 type GetManyResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`

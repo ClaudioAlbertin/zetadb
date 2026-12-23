@@ -58,6 +58,13 @@ fn main() {
                     });
                 cfg.cdc_retention = Some(d);
             }
+            "--max-value-size" => {
+                cfg.max_value_bytes = zeta_server::parse_size(&val())
+                    .filter(|n| (1..=zeta_core::limits::MAX_VALUE_BYTES).contains(n))
+                    .unwrap_or_else(|| {
+                        usage("bad --max-value-size: e.g. 512KiB, 2MiB; at most 4MiB")
+                    });
+            }
             "--changes" => {
                 cfg.changes = match val().as_str() {
                     "on" => true,
@@ -178,7 +185,7 @@ fn init_logs() -> tracing_appender::non_blocking::WorkerGuard {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--max-value-size SIZE] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
     );
     std::process::exit(2)
 }

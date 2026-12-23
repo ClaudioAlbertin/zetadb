@@ -3396,6 +3396,156 @@ async fn pages_of_large_records_fit_in_a_response() {
     assert_eq!(seen, 576);
 }
 
+/// The longest value is a setting: values up to it can be written and
+/// compared, alone, in batches and in transactions, and longer ones are
+/// refused. Lowering it leaves what was written readable.
+// spec: R-DATA-8, R-API-1, R-K8S-4
+#[tokio::test(flavor = "multi_thread")]
+async fn the_maximum_value_size_is_a_setting() {
+    use zeta_core::limits::{DEFAULT_MAX_VALUE_BYTES, MAX_VALUE_BYTES};
+    let put = |ks: &str, pk: u64, len: usize, cond: Option<usize>| WriteOp::Put {
+        keyspace: ks.into(),
+        pk: tuple![pk],
+        value: vec![7; len],
+        keys: None,
+        cond: cond.map(|len| Condition::ValueIs(vec![7; len])),
+        ttl_ms: None,
+    };
+    let txn = |ops| Txn {
+        conditions: vec![],
+        ops,
+    };
+    let refused = Error::LimitExceeded("value size");
+    // Values up to `max` go through on every path; longer ones on none.
+    let check = async |c: &Client, ks: &str, other: &str, max: usize| {
+        c.write(&put(ks, 1, max, None)).await.unwrap();
+        c.write(&put(ks, 1, max, Some(max))).await.unwrap();
+        for r in c
+            .write_many(&[put(ks, 2, max, None), put(ks, 3, max, None)])
+            .await
+            .unwrap()
+        {
+            r.unwrap();
+        }
+        for r in [
+            txn(vec![put(ks, 1, max, Some(max))]),
+            // Across ranges, where there are two.
+            txn(vec![put(ks, 4, max, None), put(other, 4, max, None)]),
+        ] {
+            let r = c.txn(&r).await.unwrap();
+            assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
+        }
+        let pks: Vec<Tuple> = (1..5u64).map(|i| tuple![i]).collect();
+        let all = c.get_many(ks, &pks).await.unwrap();
+        assert!(all.iter().flatten().all(|r| r.value.len() == max) && all.len() == 4);
+
+        for op in [put(ks, 1, max + 1, None), put(ks, 1, 1, Some(max + 1))] {
+            assert_eq!(c.write(&op).await, Err(refused.clone()));
+            let r = c.write_many(std::slice::from_ref(&op)).await.unwrap();
+            assert_eq!(r, [Err(refused.clone())]);
+            let one = c.txn(&txn(vec![op.clone()])).await;
+            assert_eq!(one, Err(refused.clone()));
+            let two = c.txn(&txn(vec![put(other, 1, 1, None), op])).await;
+            assert_eq!(two, Err(refused.clone()));
+        }
+        let r = c
+            .txn(&Txn {
+                conditions: vec![TxnCondition {
+                    keyspace: ks.into(),
+                    target: Target::Pk(tuple![1u64]),
+                    cond: Condition::ValueIs(vec![7; max + 1]),
+                }],
+                ops: vec![],
+            })
+            .await;
+        assert_eq!(r, Err(refused.clone()));
+    };
+
+    let (_server, c) = start().await;
+    c.create_keyspace("k", &[]).await.unwrap();
+    check(&c, "k", "k", DEFAULT_MAX_VALUE_BYTES).await;
+
+    // As high as it goes, over two ranges; then lower, on the same data.
+    let mut cfg = Config {
+        ranges: 2,
+        max_value_bytes: MAX_VALUE_BYTES,
+        ..single_node_config()
+    };
+    let server = Server::start(cfg.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("a", &[]).await.unwrap();
+    c.create_keyspace("b", &[]).await.unwrap();
+    check(&c, "a", "b", MAX_VALUE_BYTES).await;
+    server.stop().await;
+    cfg.max_value_bytes = 1 << 10;
+    let server = Server::start(cfg.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let r = c.get("a", &tuple![1u64]).await.unwrap().unwrap();
+    assert_eq!(r.value.len(), MAX_VALUE_BYTES);
+    check(&c, "a", "b", 1 << 10).await;
+    server.stop().await;
+
+    for bad in [0, MAX_VALUE_BYTES + 1] {
+        cfg.max_value_bytes = bad;
+        assert!(Server::start(cfg.clone()).await.is_err(), "{bad}");
+    }
+}
+
+/// A node with a lower limit holds what the others accepted, whether it
+/// comes as it is written or while catching up: only requests are checked.
+// spec: R-DATA-8, R-CONS-3
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
+    use zeta_core::limits::MAX_VALUE_BYTES;
+    use zeta_proto::{self as wire, pb};
+    let (peers, data) = three_peers();
+    let cfg = |id, max_value_bytes| Config {
+        max_value_bytes,
+        ..node_config(id, &peers, &data)
+    };
+    let starts = (1..=3).map(|id| (id, cfg(id, MAX_VALUE_BYTES))).collect();
+    let mut nodes = start_nodes(starts).await;
+    let leader = wait_for_leader(&nodes).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let put = |pk: u64, byte: u8, cond: Option<Condition>| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![pk],
+        value: vec![byte; MAX_VALUE_BYTES],
+        keys: None,
+        cond,
+        ttl_ms: None,
+    };
+    let low = leader % 3 + 1;
+    nodes.remove(&low).unwrap().stop().await;
+    c.write(&put(1, 1, None)).await.unwrap();
+    nodes.insert(low, start_again(|| cfg(low, 1 << 10)).await);
+    c.write(&put(2, 1, None)).await.unwrap();
+    // It must find that the condition holds, as the leader did.
+    let is = Condition::ValueIs(vec![1; MAX_VALUE_BYTES]);
+    c.write(&put(1, 2, Some(is))).await.unwrap();
+    let at = c.session_ts();
+    for (pk, byte) in [(1u64, 2u8), (2, 1)] {
+        let op = pb::request::Op::Get(pb::GetRequest {
+            keyspace: "k".into(),
+            pk: Some(wire::tuple_to_pb(&tuple![pk])),
+        });
+        let addr = peers[&low].parse().unwrap();
+        let mode = pb::read_mode::Mode::Session(at);
+        let r = read_retrying(addr, mode, op, true).await;
+        let Some(pb::response::Result::Get(r)) = r.result else {
+            panic!("{:?}", r.result);
+        };
+        let value = r.record.unwrap().value;
+        assert!(value.len() == MAX_VALUE_BYTES && value.iter().all(|b| *b == byte));
+    }
+    assert_eq!(nodes[&low].leader_of(0), leader, "a follower answered");
+    for (_, n) in nodes {
+        n.stop().await;
+    }
+}
+
 /// A connection that breaks the framing, or sends what its state does not
 /// allow, is closed without an answer; the server goes on serving others.
 // spec: R-WIRE-1
@@ -4653,7 +4803,7 @@ async fn a_write_can_depend_on_a_value() {
     assert_eq!(r, [Ok(WriteOutcome::Deleted { existed: true })]);
 
     // The longest value there can be, and one byte more.
-    let long = vec![7; zeta_core::limits::MAX_VALUE_BYTES];
+    let long = vec![7; zeta_core::limits::DEFAULT_MAX_VALUE_BYTES];
     c.write(&put(ks, &long, None)).await.unwrap();
     let r = c
         .write(&put(ks, b"open", Some(is(&[&long[..], b"7"].concat()))))
@@ -4913,7 +5063,7 @@ async fn later_pages_find_nothing_that_expired_before_the_first() {
     let ks = "pages";
     c.create_keyspace(ks, &[]).await.unwrap();
     // Together more than a response holds.
-    let large = vec![0u8; zeta_core::limits::MAX_VALUE_BYTES];
+    let large = vec![0u8; zeta_core::limits::DEFAULT_MAX_VALUE_BYTES];
     for pk in 0..6u64 {
         c.put(ks, tuple![pk], large.as_slice()).await.unwrap();
     }

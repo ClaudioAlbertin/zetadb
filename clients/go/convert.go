@@ -276,3 +276,23 @@ func recordFromPB(r *pb.Record) (*Record, error) {
 	}
 	return out, nil
 }
+
+// longestValue is the length of the longest value that op carries, to write
+// or to compare.
+func longestValue(op WriteOp) int {
+	switch op := op.(type) {
+	case Put:
+		return max(len(op.Value), len(op.Cond.value))
+	case AddKeys:
+		return len(op.Cond.value)
+	case RemoveKeys:
+		return len(op.Cond.value)
+	case Delete:
+		return len(op.Cond.value)
+	case Add:
+		return len(op.Cond.value)
+	case SetTTL:
+		return len(op.Cond.value)
+	}
+	return 0
+}

@@ -110,7 +110,9 @@ conflict, the goal order in §1.2 settles it.
    Overload is rejected quickly; it is never absorbed.
 6. **Explicit over magic.** Clients state their access path, consistency mode
    and transaction scope. The server does not guess.
-7. **Zero configuration.** Safe defaults; every knob must justify itself.
+7. **No configuration required.** Safe defaults, so that nothing has to be
+   set up. What an operator may well want to change is a setting, plainly
+   named; settings stay few, and every knob must justify itself.
 8. **Testable by construction.** Everything can run under deterministic
    simulation. Code that can't be tested deterministically isn't done.
 9. **Performance without compromise.** Speed is a core feature, never an
@@ -216,7 +218,8 @@ possible (§4.3).
 | Limit | Value |
 |---|---|
 | Max encoded key size (primary or index) | 1 KiB *(tbd)* |
-| Max value size | 1 MiB *(tbd)* |
+| Max value size | 1 MiB, a setting (R-K8S-4) up to 4 MiB *(tbd)* |
+| Max size of a request, such as a transaction with everything in it | 10 MiB *(tbd)* (R-WIRE-1) |
 | Max indexes per keyspace | 32 *(tbd)* |
 | Max keyspaces per range | 65,535 *(tbd)*: each range owns a block of keyspace ids (E-0081) |
 | Max range ids in a cluster | 65,536 *(tbd)*, for the same reason; provisional until splits (E-0081) |
@@ -228,7 +231,15 @@ possible (§4.3).
 | Time to live of a record (R-API-9) | 1 ms to 100 years *(tbd)* |
 
 - **R-DATA-8** Requests over any limit are rejected with an error, never
-  truncated.
+  truncated. A request over the size limit is the exception: a node closes
+  the connection (R-WIRE-1), so clients check it before they send.
+  - [PROPOSED] A limit that is a setting (E-0218) is checked by the node
+    that runs the request, before it reaches the log, never as the log is
+    applied: replicas must decide alike, and nodes differ in a setting
+    while it is being changed. Lowering one leaves what is stored as it is.
+    A retry may meet a lower limit than the attempt that was applied, and
+    is then refused although a reply is remembered (R-API-6): its client
+    reports an unknown outcome (R-API-5).
 
 ### ~~2.4 Changing indexes~~
 
@@ -297,7 +308,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   silently unless that is safe: because it belongs to a session (R-API-6),
   or because repeating it changes nothing, as with `create_keyspace` and
   `create_index` (R-API-4).
-  - [PROPOSED] **Told apart** (E-0220). A client library reports an
+  - [PROPOSED] **Told apart** (E-0221). A client library reports an
     unknown outcome with an error of its own. After any other error,
     `UNAVAILABLE` and `DEADLINE_EXCEEDED` included, a single write or a
     transaction was not applied. A call that makes many writes on its
@@ -590,8 +601,9 @@ keeps the guarantee of R-CONS-1.
   aborted transaction is a result, not a request error. A committed one
   returns the outcome of each operation. A transaction must not be empty,
   and its conditions plus operations count against one limit (§2.3); one
-  that breaks either rule is refused as a request error. A transaction of
-  conditions alone checks several records at once.
+  that breaks either rule, or holds a value over the size limit, is refused
+  as a request error. A transaction of conditions alone checks several
+  records at once.
 - **R-TXN-5** [OPEN, later] Optimistic interactive transactions, in the style
   of FoundationDB: read at a snapshot, buffer writes, and validate the read set
   at commit, with a bounded duration. They are not needed for v1.
@@ -611,8 +623,8 @@ keeps the guarantee of R-CONS-1.
     responses may arrive out of order. A frame is refused from its
     length and its first byte (the tag of the field its `oneof` holds),
     before the rest of its body is read, by closing the connection (so a
-    client refuses such a request itself, as `LIMIT_EXCEEDED`): a
-    request over 8 MiB, a replica message over 32 MiB or before the
+    client refuses such a request itself, as `LIMIT_EXCEEDED`): a request
+    or response over 10 MiB, a replica message over 32 MiB or before the
     hello, a hello or probe over 1 KiB. So is a frame that does not
     decode. A `Frame` has one field, so a conforming encoder writes that
     field's tag first.
@@ -667,7 +679,7 @@ keeps the guarantee of R-CONS-1.
     (Prometheus's text format, R-OBS-1) and `/status` (plain text,
     R-OBS-3). A node that cannot open it still serves data.
 - **R-WIRE-4** [OPEN] Which client languages, and in what order. Rust and Go
-  exist (E-0219); then likely TypeScript, Java and Python.
+  exist (E-0220); then likely TypeScript, Java and Python.
 - **R-WIRE-6** [PROPOSED] **Every client library is complete.** Each offers
   every operation of §3 meant for applications, with the same guarantees,
   retries and errors (R-API-5, R-API-6, R-CONS-3..6, R-CDC-1..4), in the form
@@ -1356,7 +1368,8 @@ The system tolerates, with no data loss:
     that an evacuation finds a zone's nodes even while they are down.
 - **R-K8S-4** The only required setting is the storage class and size. Every
   other setting has a safe default. Each new configuration knob needs a
-  justification in EVOLUTION.md.
+  justification in EVOLUTION.md. Limits that applications run into are
+  settings where raising or lowering them is safe and useful (E-0218).
 - **R-K8S-5** Readiness means "caught up and able to serve". Liveness MUST NOT
   restart a node because it is slow, which would turn a latency problem into an
   availability problem.
@@ -1522,7 +1535,7 @@ tier.
 | Q-18 | Cross-range consistency without special clocks | §6.3 | Decided: serializable with no stale reads, R-CONS-1, R-CONS-7, R-TXN-7 (E-0024) |
 | Q-13 | CDC cursors: stored by the client or server-side subscriptions | §3.5 | Decided: the client (R-CDC-7, E-0122) |
 | Q-14 | Optimistic interactive transactions | §3.3 | Open, later |
-| Q-15 | Client languages | §3.4 | Open; Rust and Go exist (E-0219) |
+| Q-15 | Client languages | §3.4 | Open; Rust and Go exist (E-0220) |
 | Q-16 | Co-located indexes | §6.2 | Open, after the W6 benchmarks |
 | Q-17 | Should CDC events include the previous value? | §3.5 | Proposed: no, the feed delivers latest states (R-CDC-2, E-0131) |
 | Q-19 | Backups and point-in-time recovery: required before anyone runs critical production data on Zeta | — | Open |

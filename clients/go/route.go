@@ -477,6 +477,13 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 			// A server that refused it for its deadline never ran this
 			// attempt, but an earlier one may have.
 			return nil, gaveUp()
+		case ErrLimitExceeded:
+			// As over a limit lower than the node had that may have run an
+			// earlier attempt (R-DATA-8).
+			if *maybeExecuted && !read {
+				return nil, refusedUnanswered(ce.err.Message)
+			}
+			return nil, ce.err
 		default:
 			return nil, ce.err
 		}

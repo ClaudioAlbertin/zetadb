@@ -17,7 +17,7 @@ import (
 
 const (
 	// maxFrameBody is the largest frame either side accepts.
-	maxFrameBody = 8 << 20
+	maxFrameBody = 10 << 20
 	// maxWriteSize is the largest write of a batch: a frame, less room for
 	// what goes around it.
 	maxWriteSize = maxFrameBody - 1024

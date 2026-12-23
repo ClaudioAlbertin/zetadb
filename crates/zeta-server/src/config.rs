@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use zeta_core::limits::{DEFAULT_MAX_VALUE_BYTES, MAX_VALUE_BYTES};
 use zeta_core::{DbOptions, Error, layout};
 use zeta_proto::MAX_FRAME_BODY;
 use zeta_replica::membership::slot_of;
@@ -65,6 +66,10 @@ pub struct Config {
     /// the default day. Each log entry carries its leader's value, so
     /// nodes may differ while it is being changed.
     pub cdc_retention: Option<Duration>,
+    /// The longest value a request may write or compare with (R-DATA-8), up
+    /// to [`MAX_VALUE_BYTES`]. The node that runs the request checks it, so
+    /// give every node the same.
+    pub max_value_bytes: usize,
     /// When a write counts as held by a replica (E-0185, E-0189): durable
     /// on disk (the default), or in process memory with `Ack::Memory`,
     /// for the whole node. Provisional: the
@@ -91,6 +96,12 @@ impl Config {
             return Err(Error::InvalidArgument(
                 "the change feed retention must be at least a minute".into(),
             ));
+        }
+        if !(1..=MAX_VALUE_BYTES).contains(&self.max_value_bytes) {
+            return Err(Error::InvalidArgument(format!(
+                "the maximum value size must be at most {} MiB, and not zero",
+                MAX_VALUE_BYTES >> 20
+            )));
         }
         // The largest frame this node sends must fit what its peers accept:
         // an append of up to `max_msg_bytes` of entries plus one more entry
@@ -145,6 +156,7 @@ impl Default for Config {
             changes: true,
             zone: None,
             cdc_retention: None,
+            max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
             ack: Ack::Disk,
         }
     }
@@ -206,6 +218,21 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     Some(Duration::from_secs(secs))
 }
 
+/// Parse a size such as `512KiB` or `2MiB`; `2Mi`, as Kubernetes writes
+/// it, is the same.
+pub fn parse_size(s: &str) -> Option<usize> {
+    let s = s.strip_suffix('B').unwrap_or(s);
+    let (n, unit) = match s.strip_suffix("Ki") {
+        Some(n) => (n, 1 << 10),
+        None => (s.strip_suffix("Mi")?, 1 << 20),
+    };
+    // `parse` alone would take a sign.
+    if !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse::<usize>().ok()?.checked_mul(unit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,13 +261,21 @@ mod tests {
     }
 
     #[test]
-    fn parses_durations() {
+    fn parses_durations_and_sizes() {
         assert_eq!(parse_duration("90m"), Some(Duration::from_secs(5400)));
         assert_eq!(parse_duration("24h"), Some(Duration::from_secs(86_400)));
         assert_eq!(parse_duration("7d"), Some(Duration::from_secs(604_800)));
         assert_eq!(parse_duration("30s"), Some(Duration::from_secs(30)));
         for bad in ["", "h", "10", "10x", "1.5h", "-1h"] {
             assert_eq!(parse_duration(bad), None, "{bad}");
+        }
+        assert_eq!(parse_size("512KiB"), Some(512 << 10));
+        assert_eq!(parse_size("2MiB"), Some(2 << 20));
+        assert_eq!(parse_size("2Mi"), Some(2 << 20));
+        for bad in [
+            "", "MiB", "10", "2MB", "2M", "1.5MiB", "-1MiB", "+1MiB", "1B",
+        ] {
+            assert_eq!(parse_size(bad), None, "{bad}");
         }
         assert_eq!(retention_ms(None), 0);
         assert_eq!(retention_ms(Some(Duration::from_secs(60))), 60_000);
