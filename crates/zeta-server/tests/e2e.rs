@@ -3264,6 +3264,55 @@ fn node_frame(body: zeta_proto::ipb::node_frame::Body) -> bytes::BytesMut {
     out
 }
 
+/// Bulk writes too large for one request go in several, each write with
+/// its own result; what cannot be split and is too large is refused, at
+/// once and without harm to other requests.
+// spec: R-API-8, R-DATA-8, R-WIRE-1
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_writes_of_any_total_size_go_through() {
+    let (_server, c) = start().await;
+    c.create_keyspace("k", &[]).await.unwrap();
+    let put = |pk: u64, len: usize| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![pk],
+        value: vec![7; len],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    // Twice the largest request, in small values and in large ones.
+    let n = c.load((0..1600).map(|i| put(i, 10 << 10))).await.unwrap();
+    assert_eq!(n, 1600);
+    let large: Vec<WriteOp> = (0..16).map(|i| put(i, 1 << 20)).collect();
+    for r in c.write_many(&large).await.unwrap() {
+        r.unwrap();
+    }
+    let r = c.get("k", &tuple![15u64]).await.unwrap().unwrap();
+    assert_eq!(r.value.len(), 1 << 20);
+    // A transaction is one request, and so is one write.
+    let too_large = Error::LimitExceeded("request size");
+    let txn = Txn {
+        conditions: vec![],
+        ops: large,
+    };
+    let start = std::time::Instant::now();
+    let other = c.clone();
+    let reads = tokio::spawn(async move {
+        for _ in 0..50 {
+            other.get("k", &tuple![100u64]).await.unwrap().unwrap();
+        }
+    });
+    assert_eq!(c.txn(&txn).await, Err(too_large.clone()));
+    let r = c
+        .write_many(&[put(1, 1), put(2, 11 << 20), put(3, 1)])
+        .await
+        .unwrap();
+    assert!(r[0].is_ok() && r[2].is_ok(), "{r:?}");
+    assert_eq!(r[1], Err(too_large));
+    reads.await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2), "without retries");
+}
+
 /// A connection that breaks the framing, or sends what its state does not
 /// allow, is closed without an answer; the server goes on serving others.
 // spec: R-WIRE-1

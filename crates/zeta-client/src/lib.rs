@@ -114,6 +114,9 @@ struct Shared {
     seq_freed: Notify,
 }
 
+/// About how much of a bulk write goes in one request: well below what a
+/// server accepts, and no more than one log entry takes.
+const BATCH_BYTES: usize = 4 << 20;
 /// Batches of a [`Client::load`] in flight at once.
 const LOAD_IN_FLIGHT: usize = 4;
 
@@ -383,9 +386,9 @@ impl Client {
             .collect())
     }
 
-    /// Load many writes: batches of
-    /// [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS), a few in flight
-    /// at once, through the log like any write (R-API-8). Stops at the
+    /// Load many writes: batches of up to
+    /// [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS) and a few
+    /// megabytes, some in flight at once, through the log like any write (R-API-8). Stops at the
     /// first write that fails, and returns its error; the writes before
     /// it, and some after, may have been applied. Returns how many were
     /// written.
@@ -395,10 +398,17 @@ impl Client {
         let mut written = 0u64;
         loop {
             while flight.len() < LOAD_IN_FLIGHT {
-                let batch: Vec<WriteOp> = ops
-                    .by_ref()
-                    .take(zeta_core::limits::MAX_BATCH_OPS)
-                    .collect();
+                let mut batch: Vec<WriteOp> = Vec::new();
+                let mut bytes = 0;
+                while batch.len() < zeta_core::limits::MAX_BATCH_OPS
+                    && bytes < BATCH_BYTES
+                    && let Some(op) = ops.next()
+                {
+                    if let WriteOp::Put { value, .. } = &op {
+                        bytes += value.len();
+                    }
+                    batch.push(op);
+                }
                 if batch.is_empty() {
                     break;
                 }

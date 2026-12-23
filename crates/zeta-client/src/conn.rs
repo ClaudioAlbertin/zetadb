@@ -54,8 +54,8 @@ pub(super) struct Conn {
 pub(super) struct CallError {
     /// Whether the request may have reached the server.
     pub(super) sent: bool,
-    /// Whether the server itself answered with the error, so the
-    /// connection is healthy.
+    /// Whether the connection is healthy: the server itself answered with
+    /// the error, or the request was refused before it was sent.
     pub(super) answered: bool,
     pub(super) err: Error,
 }
@@ -133,10 +133,6 @@ impl Conn {
             answered: false,
             err: unavailable(e),
         };
-        match self.pending.lock().expect("pending lock").as_mut() {
-            Some(m) => m.insert(id, tx),
-            None => return Err(not_sent("connection closed")),
-        };
         let req = pb::Request {
             timeout_ms: timeout.as_millis().clamp(1, u32::MAX as u128) as u32,
             origin: origin.map(wire::origin_to_pb),
@@ -147,6 +143,19 @@ impl Conn {
         let mut frame = BytesMut::new();
         // This client follows leaders itself: redirect it, never forward.
         wire::request_frame(&mut frame, id, true, req);
+        // The server would close the connection on it (R-WIRE-1), failing
+        // whatever else waits there.
+        if frame.len() > MAX_FRAME_BODY {
+            return Err(CallError {
+                sent: false,
+                answered: true,
+                err: Error::LimitExceeded("request size"),
+            });
+        }
+        match self.pending.lock().expect("pending lock").as_mut() {
+            Some(m) => m.insert(id, tx),
+            None => return Err(not_sent("connection closed")),
+        };
         if self.frames.send(frame).await.is_err() {
             return Err(not_sent("connection closed"));
         }

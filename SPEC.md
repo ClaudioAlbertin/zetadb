@@ -367,8 +367,10 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     operations (`put`, `add_keys`, `remove_keys`, `delete`, `add`,
     `set_ttl`), in any keyspaces. Each succeeds or fails on its own and has its own
     result, in the order of `ops`; the group is not atomic, which is what
-    `txn` is for, and its operations run in no particular order. Each is idempotent within the client's session
-    (R-API-6). The client sends one request per range.
+    `txn` is for, and its operations run in no particular order. Each is
+    idempotent within the client's session (R-API-6). The client sends one
+    request per range, or several where one would be too large
+    (R-WIRE-1).
   - **Bulk load** is `write_many` in large batches, several in flight at
     once, through the Raft log like any write. Replication, secondary
     indexes and change feeds (§3.5) treat loaded records like any others.

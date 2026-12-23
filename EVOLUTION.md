@@ -6836,3 +6836,18 @@ changes.
 
 A range condition, that a scan would still find the same records, is the
 gap that remains (T-102).
+
+## E-0216 · 2026-12-23 · Discovery · Large bulk writes never went through
+
+A node closes a connection that sends a request over the frame limit
+(R-WIRE-1), as it cannot answer what it has not read. The client did not
+know the limit. A `write_many` or bulk load of up to 1000 writes is over it
+from about 8 KiB a value, so it failed: each attempt lost the connection,
+with every other request on it, and was tried again until the deadline,
+which reported that the writes might have been applied. A review of
+`value == v`, which can double a request's size, found it.
+
+- **Bulk writes are split by size,** at about 4 MiB a request. That is
+  what one log entry takes, so larger requests would save nothing.
+- **What cannot be split is refused by the client,** before it is sent, as
+  over a limit named `request size`. Any client has to do this itself.

@@ -1005,7 +1005,8 @@ let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
   sent no write (a batch over 1000, no node to ask where a keyspace is).
   Each write in a batch is applied at most once, like a single write,
   even when the client sends the batch again. The writes run in no
-  particular order, not even two of the same record.
+  particular order, not even two of the same record. A batch may be of
+  any total size: the client splits it into several requests.
 - `load` stops at the first write that fails and returns its error. The
   writes before it, and some after it, may have been applied. On
   success it returns how many it wrote. Loaded records go through the
@@ -1013,8 +1014,9 @@ let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
 - `delete_range(keyspace, start, end)` takes the bounds of a scan;
   `delete_prefix` is the prefix case. They delete in steps of up to
   1000 records, so other writes are not held up, and return how many
-  they deleted (too few if a step had to be tried again). Neither is atomic: a record written into the range
-  while it runs may survive, and a reader may see part of the deletion.
+  they deleted (too few if a step had to be tried again). Neither is
+  atomic: a record written into the range while it runs may survive, and
+  a reader may see part of the deletion.
 
 ## Managing nodes
 
@@ -1066,6 +1068,7 @@ nothing is ever truncated.
 |---|---|
 | Key size, primary or index, once encoded | 1 KiB |
 | Value size | 1 MiB |
+| One write, or one transaction with everything in it | 8 MiB (`request size`) |
 | Indexes per keyspace | 32 |
 | Index keys per record, all indexes together | 64 |
 | Keyspace and index names | 128 bytes |
