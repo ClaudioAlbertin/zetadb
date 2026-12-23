@@ -117,6 +117,10 @@ pub(crate) async fn dial_peer(addr: &str) -> std::io::Result<TcpStream> {
     Ok(s)
 }
 
+/// The write buffer an outgoing peer connection keeps: enough for what a
+/// busy one gathers for a write, and for an append.
+const PEER_BUFFER: usize = 16 << 20;
+
 /// An outgoing connection to one peer, reconnecting as needed. Each
 /// connection starts with a hello naming this node's range count.
 pub(crate) fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Sender<PeerMsg> {
@@ -156,10 +160,10 @@ pub(crate) fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Send
                             }
                         }
                         if wr.write_all(&buf).await.is_err() {
-                            wire::clear_buffer(&mut buf);
+                            wire::clear_buffer(&mut buf, PEER_BUFFER);
                             break;
                         }
-                        wire::clear_buffer(&mut buf);
+                        wire::clear_buffer(&mut buf, PEER_BUFFER);
                         backoff = Duration::from_millis(20);
                     }
                     // The peer never writes on this connection, so a read
@@ -170,7 +174,7 @@ pub(crate) fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Send
                     // times out (E-0112): redial at once instead.
                     r = rd.read(&mut scratch) => {
                         if matches!(r, Ok(0) | Err(_)) {
-                            wire::clear_buffer(&mut buf);
+                            wire::clear_buffer(&mut buf, PEER_BUFFER);
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(Duration::from_secs(1));
                             break;
@@ -315,7 +319,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
             if wr.write_all(&buf).await.is_err() {
                 return;
             }
-            wire::clear_buffer(&mut buf);
+            wire::clear_buffer(&mut buf, 1 << 20);
         }
     });
     let inflight = Arc::new(Semaphore::new(ctx.cfg.max_inflight_per_conn));

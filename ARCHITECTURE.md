@@ -180,7 +180,8 @@ On the server side (`forward.rs`, R-WIRE-2):
 - `zeta_proto::request_range` maps each request to its range, for both
   server and client, given a lookup of keyspace ranges. Schema changes
   and unknown keyspaces go to the meta range.
-- A topology request returns the range count and known leaders. It may
+- A topology request returns the range count, the known leaders, which
+  ranges the node leads itself, and the largest request it takes. It may
   also name up to 64 keyspaces; the answer gives each one's range as the
   node's directory knows it.
 
@@ -1704,7 +1705,7 @@ refuses or delays work instead of running out of memory.
 | Resource | Bound | When exceeded |
 |---|---|---|
 | Value size | 1 MiB (`--max-value-size`, up to 1000 MiB), checked by the node that runs the request (`Call::check_value_size`), never as the log is applied | `LimitExceeded` |
-| Request from a client | 10 MiB, or twice the value size and 2 MiB (`max_request_bytes`). A client asks a node for it once per connection, before it sends more than 10 MiB (`Conn::takes`) | connection closed |
+| Request from a client | Twice the value size and 2 MiB, at least 10 MiB (`max_request_bytes`). A client asks a node for it before it sends more than 10 MiB, and remembers it with the connection; one too large for a node that does not lead the range goes on to the leader (`Conn::takes`) | connection closed |
 | Other frames | 2 GiB, the most a protobuf message can have; read into a buffer that grows as bytes arrive. An append is up to 4 MiB of entries plus one more, a snapshot chunk about 1 MiB plus one record | connection closed |
 | Requests in flight per connection | 1024 | server stops reading the socket (TCP backpressure) |
 | Client connections per node; those of other nodes do not count | 4096 | `Overloaded` to the first request, without a hint, and the connection is closed |
@@ -1726,7 +1727,7 @@ refuses or delays work instead of running out of memory.
 | Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed disk budget | free space checked every 10 s | under 10% free, retention at most an hour |
-| Bulk requests | 1000 keys per `get_many`, 1000 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `write_many` at about 4 MiB per request and refuses what cannot be split and is over the node's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
+| Bulk requests | 1000 keys per `get_many`, 1000 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `write_many` at about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |

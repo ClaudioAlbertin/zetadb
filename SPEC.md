@@ -233,7 +233,9 @@ possible (§4.3).
 - **R-DATA-8** Requests over any limit are rejected with an error, never
   truncated. A request over the size limit is the exception: a node closes
   the connection (R-WIRE-1), so clients check it before they send. Every
-  node takes 10 MiB, and tells its own limit with the topology.
+  node takes 10 MiB, and tells its own limit with the topology. Nodes may
+  differ in it, so a client takes only the leader's limit as final, and goes
+  on to the leader from another node.
   - [PROPOSED] A limit that is a setting (E-0218) is checked by the node
     that runs the request, before it reaches the log, never as the log is
     applied: replicas must decide alike, and nodes differ in a setting
@@ -1036,9 +1038,9 @@ The system tolerates, with no data loss:
     node that does not lead that range forwards the request there, or
     answers `NOT_LEADER` with that range's leader if the request asks
     not to be forwarded (R-WIRE-2). A client learns the count, the
-    leaders a node knows of, the ranges of the keyspaces it names, and the
-    largest request the node takes (§2.3), with a topology request, and
-    caches the ranges.
+    leaders a node knows of, the ranges the node leads itself, those of the
+    keyspaces it names, and the largest request the node takes (§2.3), with
+    a topology request, and caches the keyspaces' ranges.
   - **Transactions.** A transaction whose keyspaces lie in different
     ranges goes to its anchor's range, the range of its first condition or
     else of its first operation, and the node that receives it coordinates

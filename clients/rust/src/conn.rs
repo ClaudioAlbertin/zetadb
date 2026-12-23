@@ -54,9 +54,9 @@ pub(super) struct Conn {
     frames: mpsc::Sender<BytesMut>,
     pending: Pending,
     next_id: Arc<AtomicU64>,
-    /// The largest request the node takes, once asked. It is a setting, so
-    /// it changes only with a restart, which ends the connection.
-    max_request: Arc<tokio::sync::OnceCell<usize>>,
+    /// The largest request the node takes; 0 until asked. It is a setting,
+    /// so it changes only with a restart, which ends the connection.
+    max_request: Arc<AtomicU64>,
 }
 
 pub(super) struct CallError {
@@ -88,7 +88,7 @@ impl Conn {
                 if wr.write_all(&buf).await.is_err() {
                     return;
                 }
-                wire::clear_buffer(&mut buf);
+                wire::clear_buffer(&mut buf, 1 << 20);
             }
         });
         let p = pending.clone();
@@ -127,26 +127,53 @@ impl Conn {
         self.pending.lock().expect("pending lock").is_none() || self.frames.is_closed()
     }
 
-    /// Whether the node takes a request of `size` bytes. It would close the
-    /// connection on a larger one (R-WIRE-1), failing whatever else waits
-    /// there. Every node takes [`wire::DEFAULT_REQUEST_BYTES`]; for more,
-    /// it is asked once.
-    pub(super) async fn takes(&self, size: usize, timeout: Duration) -> Result<bool, CallError> {
-        if size <= wire::DEFAULT_REQUEST_BYTES {
-            return Ok(true);
+    /// Check that the node takes a request of `size` bytes. It would close
+    /// the connection on a larger one (R-WIRE-1), failing whatever else
+    /// waits there. Every node takes [`wire::DEFAULT_REQUEST_BYTES`]; for
+    /// more, it is asked. Its settings may differ from the other nodes', so
+    /// only the leader of the request's range refuses for good: another
+    /// node redirects to it, as it would have with a smaller request.
+    pub(super) async fn takes(
+        &self,
+        size: usize,
+        range: u32,
+        timeout: Duration,
+    ) -> Result<(), CallError> {
+        let size = size as u64;
+        if size <= wire::DEFAULT_REQUEST_BYTES as u64
+            || size <= self.max_request.load(Ordering::Relaxed)
+        {
+            return Ok(());
         }
-        let ask = || async {
-            let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
-            match self.call(op, None, None, timeout).await? {
-                (pb::response::Result::Topology(t), _) => Ok(t.max_request_bytes as usize),
-                _ => Err(CallError {
-                    sent: false,
-                    answered: true,
-                    err: unavailable("unexpected response to a topology request"),
-                }),
+        let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
+        let refused = |err| CallError {
+            sent: false,
+            answered: true,
+            err,
+        };
+        // Asking is not sending the request itself.
+        let answer = self.call(op, None, None, timeout).await;
+        let t = match answer.map_err(|e| CallError { sent: false, ..e })? {
+            (pb::response::Result::Topology(t), _) => t,
+            _ => {
+                let e = unavailable("unexpected response to a topology request");
+                return Err(refused(e));
             }
         };
-        Ok(size <= *self.max_request.get_or_try_init(ask).await?)
+        self.max_request
+            .store(t.max_request_bytes, Ordering::Relaxed);
+        if size <= t.max_request_bytes {
+            return Ok(());
+        }
+        let range = range as usize;
+        Err(refused(if t.leads.get(range) == Some(&true) {
+            Error::LimitExceeded("request size")
+        } else {
+            let leader = t.leaders.get(range).filter(|l| !l.is_empty());
+            Error::NotLeader {
+                leader: leader.cloned(),
+            }
+        }))
     }
 
     /// The response, and the timestamp it was served at.

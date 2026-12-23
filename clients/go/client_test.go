@@ -27,6 +27,13 @@ import (
 // three times it is asked for "late". It returns its address, and a count of the connections it accepted.
 func fakeServer(t *testing.T, answer func(*pb.Request) *pb.Response) (addr string, conns func() int) {
 	t.Helper()
+	return fakeNode(t, answer, func(*pb.TopologyResponse) bool { return true })
+}
+
+// fakeNode starts a fake server whose topology edit changes, or returns
+// false for no answer at all.
+func fakeNode(t *testing.T, answer func(*pb.Request) *pb.Response, edit func(*pb.TopologyResponse) bool) (addr string, conns func() int) {
+	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +62,7 @@ func fakeServer(t *testing.T, answer func(*pb.Request) *pb.Response) (addr strin
 					var resp *pb.Response
 					switch op := req.Op.(type) {
 					case *pb.Request_Topology:
-						top := &pb.TopologyResponse{Ranges: 2, Leaders: []string{addr, addr}}
+						top := &pb.TopologyResponse{Ranges: 2, Leaders: []string{addr, addr}, Leads: []bool{true, true}}
 						resp = &pb.Response{Result: &pb.Response_Topology{Topology: top}}
 						for _, k := range op.Topology.Keyspaces {
 							p := &pb.Placement{Keyspace: k, Range: new(uint32(0))}
@@ -70,6 +77,11 @@ func fakeServer(t *testing.T, answer func(*pb.Request) *pb.Response) (addr strin
 							}
 							mu.Unlock()
 						}
+						mu.Lock()
+						if !edit(top) {
+							resp = nil
+						}
+						mu.Unlock()
 					case *pb.Request_RegisterSession:
 						resp = &pb.Response{Result: &pb.Response_Ok{Ok: &pb.Empty{}}}
 					default:
@@ -520,6 +532,73 @@ func TestOversizedRequests(t *testing.T) {
 	if _, err := c.Txn(t.Context(), Txn{Ops: []WriteOp{huge}}); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatal(err)
 	}
+}
+
+// A node that does not lead the range may take less than its leader: a large
+// request goes on to the leader, once there is one, and only the leader
+// refuses it.
+// spec: R-DATA-8, R-WIRE-1
+func TestOnlyTheLeaderRefusesALargeRequest(t *testing.T) {
+	leader, _ := fakeNode(t, func(*pb.Request) *pb.Response { return wrote(1) },
+		func(top *pb.TopologyResponse) bool { top.MaxRequestBytes = 12 << 20; return true })
+	asked := 0
+	follower, _ := fakeNode(t, func(req *pb.Request) *pb.Response {
+		t.Error("sent to the follower")
+		return wrote(1)
+	}, func(top *pb.TopologyResponse) bool {
+		top.Leads = []bool{false, false}
+		top.Leaders = []string{"", ""}
+		// Known only after an election.
+		if asked++; asked > 3 {
+			top.Leaders = []string{leader, leader}
+		}
+		return true
+	})
+	c := connect(t, follower)
+	put := func(size int) error {
+		_, err := c.Write(t.Context(), Put{Keyspace: "k", PK: Tuple{1}, Value: make([]byte, size)})
+		return err
+	}
+	if err := put(11 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := put(13 << 20); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatal(err)
+	}
+}
+
+// A node that does not say what it takes holds a large request up for its
+// own deadline, not for that of another one that asked before.
+// spec: R-API-3, R-API-5
+func TestAskingForTheRequestLimitKeepsTheDeadline(t *testing.T) {
+	var silent atomic.Bool
+	addr, _ := fakeNode(t, func(*pb.Request) *pb.Response { return wrote(1) },
+		func(*pb.TopologyResponse) bool { return !silent.Load() })
+	c := connect(t, addr)
+	put := func(ctx context.Context, size int) error {
+		_, err := c.Write(ctx, Put{Keyspace: "k", PK: Tuple{1}, Value: make([]byte, size)})
+		return err
+	}
+	if err := put(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	silent.Store(true)
+	patient, stop := context.WithTimeout(t.Context(), time.Minute)
+	done := make(chan error)
+	go func() { done <- put(patient, 11<<20) }()
+	time.Sleep(100 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := put(ctx, 11<<20)
+	if errors.Is(err, ErrUnknownOutcome) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Error(err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Error("held up for", time.Since(start))
+	}
+	stop()
+	<-done
 }
 
 // A batch canceled while a write is tried again reports what may have run,

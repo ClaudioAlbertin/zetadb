@@ -672,7 +672,16 @@ mod tests {
     /// returns. Of its two ranges, 1 holds the keyspace "far", and 0 the
     /// others. It is busy the first three times it is asked for "late".
     async fn fake_server(
+        answer: impl FnMut(pb::request::Op) -> pb::response::Result + Send + 'static,
+    ) -> std::net::SocketAddr {
+        fake_node(answer, |_| true).await
+    }
+
+    /// A fake server whose topology `edit` changes, or returns false for no
+    /// answer at all.
+    async fn fake_node(
         mut answer: impl FnMut(pb::request::Op) -> pb::response::Result + Send + 'static,
+        mut edit: impl FnMut(&mut pb::TopologyResponse) -> bool + Send + 'static,
     ) -> std::net::SocketAddr {
         use pb::request::Op;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -704,19 +713,26 @@ mod tests {
                             let busy = Error::Unavailable("starting".into());
                             pb::response::Result::Error(wire::error_to_pb(&busy))
                         }
-                        Op::Topology(t) => pb::response::Result::Topology(pb::TopologyResponse {
-                            ranges: 2,
-                            leaders: vec![addr.to_string(); 2],
-                            max_request_bytes: 0,
-                            placements: t
-                                .keyspaces
-                                .into_iter()
-                                .map(|keyspace| pb::Placement {
-                                    range: Some(u32::from(keyspace == "far")),
-                                    keyspace,
-                                })
-                                .collect(),
-                        }),
+                        Op::Topology(t) => {
+                            let mut t = pb::TopologyResponse {
+                                ranges: 2,
+                                leaders: vec![addr.to_string(); 2],
+                                leads: vec![true; 2],
+                                max_request_bytes: 0,
+                                placements: t
+                                    .keyspaces
+                                    .into_iter()
+                                    .map(|keyspace| pb::Placement {
+                                        range: Some(u32::from(keyspace == "far")),
+                                        keyspace,
+                                    })
+                                    .collect(),
+                            };
+                            if !edit(&mut t) {
+                                continue;
+                            }
+                            pb::response::Result::Topology(t)
+                        }
                         Op::RegisterSession(_) => pb::response::Result::Ok(pb::Empty {}),
                         op => answer(op),
                     };
@@ -776,6 +792,86 @@ mod tests {
         assert_eq!(r[0], refused);
         let r = c.write_many(&op).await.unwrap();
         assert!(matches!(r[0], Err(Error::UnknownOutcome(_))), "{r:?}");
+    }
+
+    fn put(len: usize) -> WriteOp {
+        WriteOp::Put {
+            keyspace: "k".into(),
+            pk: Tuple(vec![]),
+            value: vec![1; len],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        }
+    }
+
+    fn written() -> pb::response::Result {
+        let o = WriteOutcome::Written { version: 1 };
+        pb::response::Result::Write(wire::write_outcome_to_pb(o))
+    }
+
+    /// A node that does not lead the range may take less than its leader:
+    /// a large request goes on to the leader, once there is one, and only
+    /// the leader refuses it.
+    // spec: R-DATA-8, R-WIRE-1
+    #[tokio::test]
+    async fn only_the_leader_refuses_a_large_request() {
+        const LARGE: usize = 11 << 20;
+        let leader = fake_node(
+            |_| written(),
+            |t| {
+                t.max_request_bytes = 12 << 20;
+                true
+            },
+        )
+        .await;
+        let mut asked = 0;
+        let follower = fake_node(
+            |op| panic!("sent to the follower: {op:?}"),
+            move |t| {
+                // Known only after an election.
+                asked += 1;
+                let known = if asked > 3 {
+                    leader.to_string()
+                } else {
+                    String::new()
+                };
+                t.leaders = vec![known; 2];
+                t.leads = vec![false; 2];
+                true
+            },
+        )
+        .await;
+        let c = Client::connect(follower).await.unwrap();
+        c.write(&put(LARGE)).await.unwrap();
+        let refused = c.write(&put(13 << 20)).await;
+        assert_eq!(refused, Err(Error::LimitExceeded("request size")));
+    }
+
+    /// A node that does not say what it takes holds a large request up for
+    /// its own deadline, not for that of another one that asked before.
+    // spec: R-API-3, R-API-5
+    #[tokio::test]
+    async fn asking_for_the_request_limit_keeps_the_deadline() {
+        let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = silent.clone();
+        let addr = fake_node(|_| written(), move |_| !s.load(Ordering::Relaxed)).await;
+        let c = Client::connect(addr).await.unwrap();
+        c.write(&put(1)).await.unwrap();
+        silent.store(true, Ordering::Relaxed);
+        let patient = c.clone().with_timeout(Duration::from_secs(60));
+        let patient = tokio::spawn(async move { patient.write(&put(11 << 20)).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = Instant::now();
+        let c = c.with_timeout(Duration::from_millis(300));
+        let r = c.write(&put(11 << 20)).await;
+        // Either says that it did not run.
+        assert!(
+            matches!(r, Err(Error::DeadlineExceeded | Error::Unavailable(_))),
+            "{r:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        patient.abort();
     }
 
     /// Each write of a batch ends as one sent alone would: one refused

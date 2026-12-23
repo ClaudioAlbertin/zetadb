@@ -176,7 +176,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 			"remove_keys delete get get_by scan txn register_session add topology changes nodes " +
 			"get_many write_many delete_range set_ttl cross",
 		"TopologyRequest":        "keyspaces",
-		"TopologyResponse":       "ranges leaders placements max_request_bytes",
+		"TopologyResponse":       "ranges leaders placements max_request_bytes leads",
 		"Placement":              "keyspace range",
 		"NodesRequest":           "action slots zone",
 		"NodesResponse":          "nodes",

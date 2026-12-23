@@ -400,7 +400,7 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 		retryAfterSend = true
 	}
 	// With room for what a request holds besides its operation.
-	size := proto.Size(req) + 128
+	size := uint64(proto.Size(req)) + 128
 	gaveUp := func() error {
 		if *maybeExecuted && !read {
 			return c.unanswered(ctx)
@@ -431,17 +431,14 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 			return nil, gaveUp()
 		}
 		var resp *pb.Response
-		fits, ce := cn.takes(ctx, size, left)
-		switch {
-		case ce != nil:
-			ce.sent = false // Asking the node failed; req itself was not sent.
-		case fits:
+		ce := cn.takes(ctx, size, rng, left)
+		if ce == nil {
+			// What asking left of it.
+			if left = time.Until(deadline); left <= 0 {
+				return nil, gaveUp()
+			}
 			attempt := &pb.Request{Origin: req.Origin, Read: req.Read, Op: req.Op}
-			resp, ce = cn.call(ctx, attempt, time.Until(deadline))
-		case *maybeExecuted && !read:
-			return nil, refusedUnanswered("request size")
-		default:
-			return nil, overLimit("request size")
+			resp, ce = cn.call(ctx, attempt, left)
 		}
 		if ce == nil {
 			s.noteTS(resp.GetTs())

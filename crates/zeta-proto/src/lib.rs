@@ -73,10 +73,10 @@ pub fn encode_frame(out: &mut BytesMut, frame: &impl Message) {
 }
 
 /// Empty a connection's write buffer for its next frames. One that a large
-/// frame made grow is given back, rather than kept for as long as the
-/// connection lasts.
-pub fn clear_buffer(buf: &mut BytesMut) {
-    if buf.capacity() > 1 << 20 {
+/// frame made grow past `keep` bytes is given back, rather than kept for as
+/// long as the connection lasts.
+pub fn clear_buffer(buf: &mut BytesMut, keep: usize) {
+    if buf.capacity() > keep {
         *buf = BytesMut::with_capacity(64 << 10);
     } else {
         buf.clear();
