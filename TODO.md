@@ -698,6 +698,13 @@ How to use it:
   `delete_range` that ran in part can answer `NotLeader` or `Overloaded`;
   trying again is safe, but the count returned is then too low.
 
+- T-099 · 2026-12-23 · Tests: the simulator does not run the server's check
+  of a strong read against the clock (`current_read`, R-API-9), so only
+  end-to-end tests on one node cover it. That a record stays gone when a
+  node with a slower clock takes over follows from commit timestamps never
+  going back, and no test tries it with the check in place. Moving the
+  check into `zeta-replica` would let the simulator run it.
+
 - T-097 · 2026-12-22 · Tests: a cluster helper for e2e.rs, its tests in
   files by topic within one test target, and the simulators' shared code in
   one place, drawing random numbers in the same order so that the

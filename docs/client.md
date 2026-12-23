@@ -464,9 +464,10 @@ example together with index keys, a condition, or in a transaction.
   one that is two seconds old can return a record that expired a second
   ago. A read under way when the record expires may still return it, and
   so may the later pages of a scan that began before.
-- **Cost.** Expiries cost reads nothing, with one exception: a strong read
-  that comes upon a record which expired in the last second or so, in a
-  keyspace nobody has written to since, takes as long as a write.
+- **Cost.** Expiries cost reads nothing that we could measure, with one
+  exception: a strong read that comes upon a record which expired since
+  the last write to its range, at most about a second ago, takes as long
+  as a write. So may the first page of a scan.
 - **The deletion follows.** The space is freed, and change feeds report a
   delete, some time later: normally within a second or so, longer if a
   great many records expire at once.
@@ -565,8 +566,9 @@ starts with 42", which is exactly what `ScanRequest::prefix` builds.
 A few details:
 
 - `limit` is the most records per page, from 1 to 1000. A page also
-  stops at 4 MiB or after many expired records, and may hold fewer
-  records than the limit, or none; only a missing `cursor` means the scan is done.
+  stops at 4 MiB or after 1000 expired records, and may hold fewer
+  records than the limit, or none; only a missing `cursor` means the scan
+  is done.
 - Scanning a non-unique index returns one item per index entry, in
   order of index key, then primary key. A record with several keys in
   the range appears once for each.
@@ -1023,6 +1025,6 @@ nothing is ever truncated.
 | Keyspace and index names | 128 bytes |
 | Conditions plus operations in one transaction | 256 |
 | Time to live | 1 ms to 100 years |
-| Records per scan page | 1000, and at most 4 MiB |
+| Records per scan page | 1000, and at most 4 MiB; fewer after 1000 expired records |
 | Records per `get_many`, writes per `write_many` | 1000 |
 | Client connections per node (a client keeps one to each) | 4096 |
