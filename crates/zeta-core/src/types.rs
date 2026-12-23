@@ -349,6 +349,15 @@ pub struct Record {
     pub expires_at_ms: Option<u64>,
 }
 
+impl Record {
+    /// About how many bytes it takes in a response, not less, for pages
+    /// to stay within a frame (R-WIRE-1).
+    pub(crate) fn size(&self) -> usize {
+        let key = |k: &IndexKey| 16 + k.index.len() + k.key.size();
+        64 + self.pk.size() + self.value.len() + self.keys.iter().map(key).sum::<usize>()
+    }
+}
+
 /// An ordered range over the primary key or a secondary index (R-DATA-6).
 ///
 /// Bounds are tuples, possibly shorter than the keys they bound, with prefix

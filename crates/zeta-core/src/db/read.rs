@@ -117,7 +117,7 @@ impl Db {
     }
 
     /// Many records of one keyspace, all from one state, with its commit
-    /// timestamp (R-API-8). Stops after the record that brings the values
+    /// timestamp (R-API-8). Stops after the record that brings what it
     /// read to `max_bytes`, so the result may be shorter than `pks`; it
     /// always has at least one record.
     pub fn get_many_ts(
@@ -302,7 +302,7 @@ impl Db {
         Ok(r.filter(|r| !expired(r.expires_at_ms, ts)))
     }
 
-    /// Read `pks` in order until the values read reach `max_bytes`
+    /// Read `pks` in order until the records read reach `max_bytes`
     /// (R-API-8).
     fn get_many_in(
         &self,
@@ -324,7 +324,7 @@ impl Db {
                 break;
             }
             let r = self.read_unlocked(view, locks, cat.get(keyspace)?, &encode_key(pk)?)?;
-            bytes += r.as_ref().map_or(0, |r| r.value.len());
+            bytes += r.as_ref().map_or(0, Record::size);
             out.push(r.filter(|r| !expired(r.expires_at_ms, ts)));
         }
         Ok(out)
@@ -436,7 +436,7 @@ impl Db {
                     ScanItem { key: ikey, record }
                 }
             };
-            bytes += item.record.value.len();
+            bytes += item.key.size() + item.record.size();
             if expired(item.record.expires_at_ms, ts) {
                 passed += 1;
             } else {

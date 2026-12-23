@@ -6851,3 +6851,18 @@ which reported that the writes might have been applied. A review of
   what one log entry takes, so larger requests would save nothing.
 - **What cannot be split is refused by the client,** before it is sent, as
   over a limit named `request size`. Any client has to do this itself.
+
+## E-0217 · 2026-12-23 · Discovery · Pages could be too large to send
+
+A client refuses a response over the frame limit of 8 MiB by closing the
+connection, and asks again, for the same page. Two kinds of page could get
+that large, found by asking what a higher value limit would break:
+
+- **Change feed pages** had no limit in bytes, only 256 entries. Records of
+  32 KiB and up could stop a subscription for good.
+- **Scans and `get_many`** counted only values towards their 4 MiB. A
+  record may have 64 index keys of 1 KiB, so a page of small values could
+  hold 64 MiB of keys.
+
+All three now end at 4 MiB of records, keys included (`Record::size`, which
+estimates on the high side). A page then holds under 4 MiB plus one record.

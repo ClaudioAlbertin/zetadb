@@ -216,6 +216,17 @@ impl Tuple {
         Tuple(components)
     }
 
+    /// About how many bytes it takes in a message, not less.
+    pub(crate) fn size(&self) -> usize {
+        let component = |c: &Component| match c {
+            Component::Bytes(b) => 16 + b.len(),
+            Component::String(s) => 16 + s.len(),
+            Component::Uuid(_) => 32,
+            _ => 16,
+        };
+        8 + self.0.iter().map(component).sum::<usize>()
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }

@@ -225,7 +225,8 @@ message ChangesRequest {
     fixed64 timestamp = 6;
     bytes cursor = 7;
   }
-  // Feed entries to visit at most (1 to 1000).
+  // Feed entries to visit at most (1 to 1000). A page also ends at about
+  // 4 MiB of records.
   uint32 limit = 8;
   // Where a round starting with this page ends; absent: the replica's
   // resolved timestamp.

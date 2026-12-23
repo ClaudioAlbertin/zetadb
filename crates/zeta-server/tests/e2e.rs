@@ -3313,6 +3313,89 @@ async fn bulk_writes_of_any_total_size_go_through() {
     assert!(start.elapsed() < Duration::from_secs(2), "without retries");
 }
 
+/// Pages of large records, or of small ones with large keys, stay within a
+/// response: scans, reads of many records and change feeds all get through
+/// them.
+// spec: R-DATA-6, R-API-8, R-CDC-1, R-WIRE-1
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_of_large_records_fit_in_a_response() {
+    use std::ops::Bound;
+    use zeta_client::{Event, SubscribeFrom};
+    let (_server, c) = start().await;
+    let by = |name: &str| IndexDef {
+        name: name.into(),
+        unique: false,
+    };
+    c.create_keyspace("k", &[by("tag")]).await.unwrap();
+    // 25 MiB of values, then 18 MiB of keys.
+    let put = |pk: u64, len: usize, keys: u64| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![pk],
+        value: vec![7; len],
+        keys: Some(
+            (0..keys)
+                .map(|n| IndexKey {
+                    index: "tag".into(),
+                    key: tuple![n, "t".repeat(900)],
+                })
+                .collect(),
+        ),
+        cond: None,
+        ttl_ms: None,
+    };
+    let ops = (0..256)
+        .map(|i| put(i, 100 << 10, 0))
+        .chain((256..576).map(|i| put(i, 1, 64)));
+    assert_eq!(c.load(ops).await.unwrap(), 576);
+    let timely = |f| tokio::time::timeout(Duration::from_secs(4), f);
+
+    let pks: Vec<Tuple> = (0..576u64).map(|i| tuple![i]).collect();
+    let many = timely(c.get_many("k", &pks)).await;
+    let many = many.expect("get_many ends").unwrap();
+    assert!(many.iter().all(|r| r.is_some()) && many.len() == 576);
+
+    let mut scan = ScanRequest {
+        keyspace: "k".into(),
+        index: None,
+        start: Bound::Unbounded,
+        end: Bound::Unbounded,
+        reverse: false,
+        limit: 1000,
+        cursor: None,
+    };
+    let mut seen = 0;
+    loop {
+        let page = tokio::time::timeout(Duration::from_secs(4), c.scan(&scan)).await;
+        let page = page.expect("a scan ends").unwrap();
+        seen += page.items.len();
+        scan.cursor = page.cursor;
+        if scan.cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, 576);
+
+    let mut sub = c
+        .subscribe(
+            &["k"],
+            Bound::Unbounded,
+            Bound::Unbounded,
+            SubscribeFrom::Beginning,
+        )
+        .await
+        .unwrap();
+    let mut seen = 0;
+    while let Event::Change { record, .. } =
+        tokio::time::timeout(Duration::from_secs(4), sub.next())
+            .await
+            .expect("a feed goes on")
+            .unwrap()
+    {
+        seen += u64::from(record.is_some());
+    }
+    assert_eq!(seen, 576);
+}
+
 /// A connection that breaks the framing, or sends what its state does not
 /// allow, is closed without an answer; the server goes on serving others.
 // spec: R-WIRE-1

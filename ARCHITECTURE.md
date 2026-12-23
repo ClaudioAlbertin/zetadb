@@ -666,7 +666,7 @@ Bulk requests reuse the ordinary paths:
 
 | Request | How it runs |
 |---|---|
-| `get_many` | Reads its keys from one snapshot, stopping at 4 MiB of values; the client continues at the same timestamp. |
+| `get_many` | Reads its keys from one snapshot, stopping at 4 MiB of records; the client continues at the same timestamp. |
 | `write_many` | Runs each item as a request of its own, all at once, so the replica batches them. Each item has its own origin and result. |
 | `delete_range` | One step, on the leader, scans up to 1000 keys and deletes them as a `write_many`. The answer says how many it deleted and where the next step starts. |
 
@@ -1637,7 +1637,7 @@ a varint takes 8 or 9 bytes.
 | `cross` | 23 | between nodes only: a step of a cross-range transaction |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of 1 to 1000 entries and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
 | `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone |
-| `get_many` | 26 | a keyspace and up to 1000 keys; the response holds fewer once values reach 4 MiB |
+| `get_many` | 26 | a keyspace and up to 1000 keys; the response holds fewer once the records reach 4 MiB |
 | `write_many` | 27 | up to 1000 single writes, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |
 | `set_ttl` | 29 | a write like `put`; `ttl_ms` unset means never (R-API-10) |
@@ -1675,14 +1675,14 @@ refuses or delays work instead of running out of memory.
 | Raft in flight | 256 appends, 256 MiB uncommitted | proposals rejected |
 | Log size | 1 GiB | leader compacts even if a follower then needs a snapshot |
 | Request deadline | client-set, default 5 s | `DeadlineExceeded`; expired writes are never applied |
-| Scan page | 1000 records, 4 MiB, or 1000 expired records passed over | page ends; cursor returned |
+| Scan page | 1000 records, 4 MiB of them (`Record::size`: values and keys), or 1000 expired records passed over | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page, an hour at most | a scan not held has the 30 s history window |
-| Change feed pages read at once | 4 per node; a page visits at most 1000 entries (the client asks for 256) | `Overloaded`, retried by the client after 5 ms |
+| Change feed pages read at once | 4 per node; a page visits at most 1000 entries (the client asks for 256) and ends at 4 MiB of records | `Overloaded`, retried by the client after 5 ms |
 | Deleting expired records (R-API-9) | 16 records per entry plus one per operation in it, 1000 for an entry with none; 4 MiB of records read, keys included | the rest wait for the next entries |
 | Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed disk budget | free space checked every 10 s | under 10% free, retention at most an hour |
-| Bulk requests | 1000 keys per `get_many`, 1000 writes per `write_many`, 1000 records per `delete_range` step; `get_many` values 4 MiB per response | `LimitExceeded`; a full `get_many` response is continued by the client at the same timestamp |
+| Bulk requests | 1000 keys per `get_many`, 1000 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; a full `get_many` response is continued by the client at the same timestamp |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |

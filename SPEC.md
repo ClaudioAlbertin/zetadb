@@ -222,7 +222,7 @@ possible (§4.3).
 | Max range ids in a cluster | 65,536 *(tbd)*, for the same reason; provisional until splits (E-0081) |
 | Max keys per record (all indexes together) | 64 *(tbd)* |
 | Max conditions plus operations per transaction | 256 *(tbd)* |
-| Max scan page size | 1000 records or 4 MiB, whichever comes first *(tbd)* |
+| Max page size of a scan, a `get_many` or a change feed | 1000 records or 4 MiB with their keys, whichever comes first *(tbd)* |
 | Max client sessions (R-API-6), per range | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
 | Time to live of a record (R-API-9) | 1 ms to 100 years *(tbd)* |
@@ -718,7 +718,7 @@ version.
   - (E-0140) Any replica serves a page of a feed from what it has
     resolved, and sends one it cannot to the leader as R-WIRE-2 does. A
     node reads a bounded number of pages at once and refuses others as
-    `OVERLOADED`.
+    `OVERLOADED`. A page is bounded in entries and in bytes (§2.3).
 - **R-CDC-7** [DECIDED] **Clients keep their cursors** (E-0122). The server
   stays stateless: it keeps no subscriptions and no consumer positions, and a
   consumer resumes by presenting the last cursor it processed. Durable named
