@@ -345,7 +345,8 @@ impl Model {
             | WriteOp::AddKeys { pk, cond, .. }
             | WriteOp::RemoveKeys { pk, cond, .. }
             | WriteOp::Delete { pk, cond, .. }
-            | WriteOp::Add { pk, cond, .. } => (pk, cond),
+            | WriteOp::Add { pk, cond, .. }
+            | WriteOp::SetTtl { pk, cond, .. } => (pk, cond),
         };
         check_key(pk)?;
         let req_keys = match op {
@@ -366,9 +367,12 @@ impl Model {
                 }
                 None
             }
-            WriteOp::Delete { .. } => None,
+            WriteOp::Delete { .. } | WriteOp::SetTtl { .. } => None,
         };
-        if let WriteOp::Put { ttl_ms, .. } | WriteOp::Add { ttl_ms, .. } = op {
+        if let WriteOp::Put { ttl_ms, .. }
+        | WriteOp::Add { ttl_ms, .. }
+        | WriteOp::SetTtl { ttl_ms, .. } = op
+        {
             match ttl_ms {
                 Some(0) => return Err(Error::InvalidArgument("ttl".into())),
                 Some(t) if *t > MAX_TTL_MS => return Err(Error::LimitExceeded("time to live")),
@@ -420,6 +424,14 @@ impl Model {
                 value.clone(),
                 expiry(ttl_ms),
             ),
+            WriteOp::SetTtl { ttl_ms, .. } => {
+                let mut rec = current.ok_or(Error::NotFound)?.clone();
+                rec.expires_at_ms = expiry(ttl_ms);
+                let version = rec.version;
+                let ks = self.keyspaces.get_mut(op.keyspace()).unwrap();
+                ks.records.insert(pk.clone(), rec);
+                return Ok(WriteOutcome::Written { version });
+            }
             WriteOp::AddKeys { .. } => {
                 let cur = current.ok_or(Error::NotFound)?;
                 let merged: BTreeSet<_> = old_keys

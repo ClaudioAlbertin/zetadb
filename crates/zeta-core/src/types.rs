@@ -234,6 +234,15 @@ pub enum WriteOp {
         /// from now (R-API-9).
         ttl_ms: Option<u64>,
     },
+    /// Set when an existing record expires, and change nothing else, its
+    /// version included (R-API-10).
+    SetTtl {
+        keyspace: String,
+        pk: Tuple,
+        /// Delete the record this many milliseconds from now; `None`: never.
+        ttl_ms: Option<u64>,
+        cond: Option<Condition>,
+    },
 }
 
 /// A number as `add` reads and writes it in a record's value (R-API-7):
@@ -295,14 +304,16 @@ impl WriteOp {
             | WriteOp::AddKeys { keyspace, .. }
             | WriteOp::RemoveKeys { keyspace, .. }
             | WriteOp::Delete { keyspace, .. }
-            | WriteOp::Add { keyspace, .. } => keyspace,
+            | WriteOp::Add { keyspace, .. }
+            | WriteOp::SetTtl { keyspace, .. } => keyspace,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOutcome {
-    /// The record was written and now has this version.
+    /// The record was written and now has this version, after a `SetTtl`
+    /// the one it had before.
     Written { version: u64 },
     /// A delete completed; `existed` says whether there was a record.
     Deleted { existed: bool },

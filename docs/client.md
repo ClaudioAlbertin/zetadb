@@ -43,7 +43,7 @@ rather than stopping cleanly, can lose the last writes. See `--ack` in [running 
 | Record | One entry in a keyspace: a primary key, a value, a version and a set of index keys. |
 | Primary key | A tuple such as `(tenant 42, order 1001)` that identifies the record. Records are kept sorted by it. |
 | Value | Bytes. Zeta never looks inside; use JSON, protobuf, bincode or anything else. |
-| Version | A number the server gives the record on every change. Use it to detect that someone else wrote in between. |
+| Version | A number the server gives the record on every change to its value or keys. Use it to detect that someone else wrote in between. |
 | Index | A second sorted order over a keyspace, such as users by email. Unique or not. |
 | Index key | A tuple the application attaches to a record to place it in an index. |
 | Condition | A check attached to a write: "only if new", "only if it exists", "only if the version is still 7". |
@@ -135,8 +135,9 @@ keyspace "users"
   "rename" a key, delete the record and write a new one.
 - The value is opaque bytes, up to 1 MiB.
 - The version is assigned by the server and grows with every change to
-  the record, whether to its value or to its index keys. You never set
-  it; you read it and hand it back in a condition.
+  the record, whether to its value or to its index keys. A change of its
+  time to live alone leaves it as it is. You never set it; you read it
+  and hand it back in a condition.
 - The index keys place the record in the keyspace's secondary indexes.
   A record can have several keys in the same index, for example one per
   tag.
@@ -340,9 +341,10 @@ write and returns a `WriteOutcome`:
 | `WriteOp::RemoveKeys` | Removes index keys from an existing record. | `Written { version }` |
 | `WriteOp::Delete` | Removes the record and all its index entries. Deleting a missing record succeeds. | `Deleted { existed }` |
 | `WriteOp::Add` | Adds to a value that holds a number (see [Atomic add](#atomic-add)). | `Added { version, value }` |
+| `WriteOp::SetTtl` | Changes when an existing record expires, and nothing else (see [Records that expire](#records-that-expire)). | `Written { version }`, the version it had |
 
-`AddKeys` and `RemoveKeys` fail with `NotFound` if the record does not
-exist.
+`AddKeys`, `RemoveKeys` and `SetTtl` fail with `NotFound` if the record
+does not exist.
 
 ```rust
 db.write(&WriteOp::Put {
@@ -472,9 +474,27 @@ example together with index keys, a condition, or in a transaction.
 - **The deletion follows.** The space is freed, and change feeds report a
   delete, some time later: normally within a second or so, longer if a
   great many records expire at once.
-- **Every `put` sets the expiry anew.** To keep a session alive, put it
-  again with a time to live. A `put` without one makes the record
-  permanent. `AddKeys` and `RemoveKeys` leave the expiry alone.
+- **Changing it.** `set_ttl` changes when a record expires without
+  sending its value again. The time counts from now, and may end sooner
+  than before:
+
+  ```rust
+  // Keep the session for another half hour.
+  db.set_ttl("sessions", tuple!["s-81f2"], Some(Duration::from_secs(1800))).await?;
+  // Keep it for good.
+  db.set_ttl("sessions", tuple!["s-81f2"], None).await?;
+  ```
+
+  A record that is missing or has expired is `NotFound`: nothing brings
+  it back. The version stays as it is, so extending a record's life fails
+  nobody's `VersionIs` condition, and such a condition does not notice it
+  either. `WriteOp::SetTtl` does the same with a condition, in
+  `write_many` or in a transaction. On disk the whole record is written
+  again, so extend a large record's life now and then rather than on
+  every use.
+- **Every `put` sets the expiry anew.** A `put` without a time to live
+  makes the record permanent. `AddKeys` and `RemoveKeys` leave the expiry
+  alone.
 - **`Add` starts a window.** With `ttl_ms`, an `Add` that creates the
   record sets its expiry, and later ones do not extend it. That is a
   counter per time window, as for limiting requests:
@@ -495,8 +515,9 @@ db.write(&WriteOp::Add {
 
 - **Locks.** A `Put` with `NotExists` and a time to live is a lock that
   frees itself if its holder dies. Count the time from before you sent
-  the write, stop work before it runs out, and delete the lock on
-  condition that its version is still yours.
+  the write, and stop work before it runs out. To keep the lock longer,
+  send a `SetTtl`, and to release it a `Delete`, each on condition that
+  its version is still yours.
 
 ## Reading
 
@@ -645,7 +666,7 @@ what to write. Instead, read first, then send the transaction with
 conditions saying that what you read has not changed, usually
 `VersionIs` on each record you based a decision on. If one has changed,
 the transaction aborts and you read again, as in the compare-and-set
-loop above. Nothing is locked while your application thinks.
+loop above. A version does not cover the record's time to live. Nothing is locked while your application thinks.
 
 A condition can also find its record by a unique index key instead of
 the primary key:
@@ -806,7 +827,7 @@ After an `Unavailable` write, your own retry is a new request, which
 the server cannot match to the old one. Make it safe with a condition:
 an insert with `NotExists` fails harmlessly if the first attempt
 landed, and an update with `VersionIs` does the same. Or read the
-record to find out. Be careful with `add` here, which is not naturally
+record to find out. A `set_ttl` can simply be sent again. Be careful with `add` here, which is not naturally
 repeatable: read the record, or put the add in a transaction with a
 condition that only the first attempt could satisfy.
 
@@ -875,6 +896,10 @@ The delete of an [expired record](#records-that-expire) arrives some time
 after its expiry. Until then your copy still holds the record. If that
 matters, leave out the records whose `expires_at_ms` is at or before the
 watermark's time in milliseconds, which is `ts >> 16`.
+
+A change of a record's time to live arrives as a `Change` with the
+version you already have and a new `expires_at_ms`. So do not skip a
+change because its version is not new.
 
 With `SubscribeFrom::Beginning`, the full current state arrives before
 the first watermark. Until it arrives, your copy is incomplete.
@@ -993,7 +1018,7 @@ a few groups:
 | `ConditionFailed { current_version }` | A condition did not hold. Nothing changed. | Application logic: read again and retry, or report a conflict. |
 | `UniqueViolation { index }` | The write would give a second record the same key in a unique index. Nothing changed. | Application logic, e.g. "email already taken". |
 | `OutOfRange { value }` | An `add` would leave its bounds. Carries the value before it. Nothing changed. | Application logic, e.g. "out of stock". |
-| `NotFound` | `AddKeys` or `RemoveKeys` on a record that does not exist. | Application logic. |
+| `NotFound` | `AddKeys`, `RemoveKeys` or `SetTtl` on a record that does not exist, or has expired. | Application logic. |
 | `KeyspaceNotFound`, `IndexNotFound` | No keyspace or index of that name. | Create it, or fix the name. |
 | `InvalidArgument`, `LimitExceeded(name)` | A malformed request, or one over a [limit](#limits), named in the error. | Fix the request. |
 | `AlreadyExists` | A keyspace or index of that name exists with another definition. | Fix the schema. |

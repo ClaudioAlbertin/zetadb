@@ -552,6 +552,7 @@ func TestBadRequestsAreRefused(t *testing.T) {
 	check(c.Write(ctx, nil))
 	check(c.Write(ctx, Put{Keyspace: "k", PK: Tuple{1}, TTL: -1}))
 	check(c.PutWithTTL(ctx, "k", Tuple{1}, nil, 0))
+	check(c.SetTTL(ctx, "k", Tuple{1}, 0))
 	check(c.Txn(ctx, Txn{}))
 	check(c.Txn(ctx, Txn{Conditions: []TxnCondition{{Keyspace: "k", PK: Tuple{1}}}}))
 	check(c.Txn(ctx, Txn{Conditions: []TxnCondition{{Keyspace: "k", Cond: Exists()}}}))

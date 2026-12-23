@@ -61,7 +61,8 @@ type IndexKey struct {
 type Record struct {
 	PK    Tuple
 	Value []byte
-	// Version changes with every change to the record: see [VersionIs].
+	// Version changes with the value and the index keys, but not with the
+	// expiry: see [VersionIs].
 	Version uint64
 	// Keys are its index keys, sorted by index name, then key.
 	Keys []IndexKey
@@ -117,8 +118,8 @@ func Included(t Tuple) Bound { return Bound{kind: boundIncluded, key: t} }
 // it, and as an end every key before t.
 func Excluded(t Tuple) Bound { return Bound{kind: boundExcluded, key: t} }
 
-// WriteOp is a single write: a [Put], [AddKeys], [RemoveKeys], [Delete] or
-// [Add]. Each is atomic, including its changes to indexes.
+// WriteOp is a single write: a [Put], [AddKeys], [RemoveKeys], [Delete],
+// [Add] or [SetTTL]. Each is atomic, including its changes to indexes.
 type WriteOp interface {
 	keyspace() string
 	encode(*encoder) writeRequest
@@ -180,9 +181,20 @@ type Add struct {
 	TTL time.Duration
 }
 
+// SetTTL changes when an existing record expires. Its value, index keys and
+// version stay as they are.
+type SetTTL struct {
+	Keyspace string
+	PK       Tuple
+	// TTL is how long from now until the record is gone, whenever it was to
+	// expire before. Zero: it never expires.
+	TTL  time.Duration
+	Cond Condition
+}
+
 // WriteOutcome is what a write did.
 type WriteOutcome struct {
-	// Version is the record's new version; 0 for a delete.
+	// Version is the record's version after it; 0 for a delete.
 	Version uint64
 	// Existed, for a delete: whether there was a record.
 	Existed bool

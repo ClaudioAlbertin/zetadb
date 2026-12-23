@@ -131,6 +131,7 @@ func (op AddKeys) keyspace() string    { return op.Keyspace }
 func (op RemoveKeys) keyspace() string { return op.Keyspace }
 func (op Delete) keyspace() string     { return op.Keyspace }
 func (op Add) keyspace() string        { return op.Keyspace }
+func (op SetTTL) keyspace() string     { return op.Keyspace }
 
 func (op Put) encode(e *encoder) writeRequest {
 	m := &pb.PutRequest{Keyspace: op.Keyspace, Pk: e.tuple(op.PK), Value: op.Value,
@@ -160,6 +161,11 @@ func (op Add) encode(e *encoder) writeRequest {
 	m := &pb.AddRequest{Keyspace: op.Keyspace, Pk: e.tuple(op.PK), Delta: op.Delta, Min: op.Min, Max: op.Max,
 		Cond: op.Cond.encode(), TtlMs: e.ttl(op.TTL)}
 	return writeRequest{&pb.Request{Op: &pb.Request_Add{Add: m}}, &pb.TxnOp{Op: &pb.TxnOp_Add{Add: m}}}
+}
+
+func (op SetTTL) encode(e *encoder) writeRequest {
+	m := &pb.SetTtlRequest{Keyspace: op.Keyspace, Pk: e.tuple(op.PK), TtlMs: e.ttl(op.TTL), Cond: op.Cond.encode()}
+	return writeRequest{&pb.Request{Op: &pb.Request_SetTtl{SetTtl: m}}, &pb.TxnOp{Op: &pb.TxnOp_SetTtl{SetTtl: m}}}
 }
 
 func (e *encoder) write(op WriteOp) writeRequest {

@@ -204,6 +204,7 @@ pub(crate) async fn run(
                 | Op::RemoveKeys(_)
                 | Op::Delete(_)
                 | Op::Add(_)
+                | Op::SetTtl(_)
                 | Op::Txn(_)
         )
     {
@@ -658,11 +659,18 @@ async fn write_many_inner(
     if ops.iter().any(|r| {
         !matches!(
             r.op,
-            Some(Op::Put(_) | Op::AddKeys(_) | Op::RemoveKeys(_) | Op::Delete(_) | Op::Add(_))
+            Some(
+                Op::Put(_)
+                    | Op::AddKeys(_)
+                    | Op::RemoveKeys(_)
+                    | Op::Delete(_)
+                    | Op::Add(_)
+                    | Op::SetTtl(_)
+            )
         ) || r.read.is_some()
     }) {
         return Err(Error::InvalidArgument(
-            "a batch holds only puts, add_keys, remove_keys, deletes and adds".into(),
+            "a batch holds only puts, add_keys, remove_keys, deletes, adds and set_ttls".into(),
         ));
     }
     let mut set = tokio::task::JoinSet::new();

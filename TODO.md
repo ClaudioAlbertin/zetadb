@@ -677,22 +677,11 @@ How to use it:
   `replace_all_sorted`, and installing only a range needs range
   tombstones (E-0045). Related to T-012. Measure a large snapshot first.
 
-- T-101 · 2026-12-23 · `set_ttl(ks, pk, ttl or none, cond?)`: give a record
-  a time to live, change it, or take it away. Today only a `put` does,
-  which sends the whole value again, and must read it first and retry on
-  conflict so as not to undo another client's write. The name is agreed.
-  Proposed: it can shorten a time to live as well as extend it; a missing
-  or expired record is `NOT_FOUND`; it works in transactions; and it
-  leaves the version alone, so that keeping a session alive fails nobody's
-  conditional write. A change feed must then report the new expiry under
-  a version it has reported before, which the docs have to say. The
-  engine still rewrites the whole record.
-
 - T-100 · 2026-12-23 · **Needs more thought before anything is built:
   distributed locks, and what they would need.** A lock is already
   possible: `put` with `not_exists` and a time to live, and a delete on
-  condition of its version. Missing are a fencing token, a cheap renewal,
-  and a client helper that does it all. Wanted: a lock released or expired
+  condition of its version. Missing are a fencing token and a client
+  helper that does it all. Wanted: a lock released or expired
   leaves nothing behind.
   - **Fencing token.** The version works only because of how versions are
     assigned today; R-DATA-2 promises no order once the record is deleted.
@@ -711,7 +700,7 @@ How to use it:
     that question. A new leader would not know who holds what, so it would
     have to grant nothing until every lock the old one gave has expired,
     and tokens would need another source.
-  - **Renewal.** By `set_ttl` (T-101).
+  - **Renewal.** By `set_ttl`, which is built (R-API-10).
   - **Waiting** for a lock: polling at first. Change feeds report an expiry
     late (R-CDC-3).
 

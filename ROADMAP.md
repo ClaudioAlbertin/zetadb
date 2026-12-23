@@ -178,8 +178,7 @@ Still to do:
 - split merges into bounded steps (today one merge can rewrite all data);
 - ~~shed writes at admission when storage falls behind, instead of
   stalling apply (R-LAT-2)~~: done, writes are paced at admission
-  (R-LAT-4, E-0071), provisionally; followers' debt is not yet seen
-  (TODO T-022);
+  by the storage debt of a quorum (R-LAT-4, E-0071, E-0079), provisionally;
 - make the simulator's directory sync per entry, to check POSIX ordering;
 - make the adopted format ready for stage 3 (E-0045): a per-entry
   timestamp for MVCC, range tombstones for range-scoped snapshot installs,
@@ -325,10 +324,9 @@ Still to do:
 
 - **Expiry (TTL).** Done, per record: a `put` or `add` can give a record
   a time to live, after which no read or condition finds it, and the log
-  deletes it in the background (R-API-9, E-0209, E-0213). Left,
-  if anyone needs them: a default time to live per keyspace, and a way to
-  change a record's time to live without sending its value again
-  (`set_ttl`, T-101).
+  deletes it in the background (R-API-9, E-0209, E-0213). `set_ttl`
+  changes it without sending the value again (R-API-10, E-0214). Left, if
+  anyone needs it: a default time to live per keyspace.
 
 - **Bulk operations.** Batched gets and writes, bulk load through the
   log and range deletes in bounded steps are done (R-API-8, E-0157).
@@ -385,6 +383,6 @@ Still to do:
   human-gated). What we learned from TigerBeetle stays in
   `research/tigerbeetle.md`.
 
-- **Go client.** Done, in `clients/go` (E-0215): everything the Rust client
+- **Go client.** Done, in `clients/go` (E-0216): everything the Rust client
   does, and kept in step with it (R-WIRE-6). Left: tagging releases, once
   Zeta has any.

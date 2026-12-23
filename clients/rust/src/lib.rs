@@ -499,7 +499,7 @@ impl Client {
 
     /// [`Client::put`] of a record that is gone once `ttl` has passed, to
     /// the millisecond (R-API-9). A later `put` without a time to live
-    /// makes it permanent.
+    /// makes it permanent. [`Client::set_ttl`] changes only the time to live.
     pub async fn put_with_ttl(
         &self,
         keyspace: &str,
@@ -513,12 +513,31 @@ impl Client {
             value: value.into(),
             keys: None,
             cond: None,
-            ttl_ms: Some(ttl.as_millis().try_into().unwrap_or(u64::MAX)),
+            ttl_ms: Some(ttl_ms(ttl)),
         };
         self.written(&op).await
     }
 
-    /// The version `op` wrote.
+    /// Let an existing record expire once `ttl` has passed from now, whenever
+    /// it was to expire before, or never if `None` (R-API-10). Its value,
+    /// keys and version stay. Returns the version; fails with `NotFound` if
+    /// the record is missing or has expired.
+    pub async fn set_ttl(
+        &self,
+        keyspace: &str,
+        pk: Tuple,
+        ttl: Option<Duration>,
+    ) -> Result<u64, Error> {
+        let op = WriteOp::SetTtl {
+            keyspace: keyspace.into(),
+            pk,
+            ttl_ms: ttl.map(ttl_ms),
+            cond: None,
+        };
+        self.written(&op).await
+    }
+
+    /// The version the record has after `op`.
     async fn written(&self, op: &WriteOp) -> Result<u64, Error> {
         match self.write(op).await? {
             WriteOutcome::Written { version } => Ok(version),
@@ -624,6 +643,11 @@ impl Client {
             _ => Err(unavailable("unexpected response type")),
         }
     }
+}
+
+/// A time to live as sent; one too long for the field is over the limit.
+fn ttl_ms(ttl: Duration) -> u64 {
+    ttl.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

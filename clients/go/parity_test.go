@@ -38,6 +38,7 @@ func TestSameMethodsAsRust(t *testing.T) {
 		"Client.connect_cluster": "Connect",
 		"Client.connect":         "Connect",
 		"Client.put_with_ttl":    "Client.PutWithTTL",
+		"Client.set_ttl":         "Client.SetTTL",
 		"Client.session_ts":      "Client.SessionTS",
 	}
 	// Rust closes a client when its last handle is dropped.
@@ -154,12 +155,13 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"CreateIndexRequest":    "keyspace index",
 		"PutRequest":            "keyspace pk value replace_keys keys cond ttl_ms",
 		"AddRequest":            "keyspace pk cond delta min max ttl_ms",
+		"SetTtlRequest":         "keyspace pk ttl_ms cond",
 		"AddKeysRequest":        "keyspace pk keys cond",
 		"RemoveKeysRequest":     "keyspace pk keys cond",
 		"DeleteRequest":         "keyspace pk cond",
 		"TxnRequest":            "conditions ops",
 		"TxnCondition":          "keyspace pk unique cond",
-		"TxnOp":                 "put add_keys remove_keys delete add",
+		"TxnOp":                 "put add_keys remove_keys delete add set_ttl",
 		"GetRequest":            "keyspace pk",
 		"GetManyRequest":        "keyspace pks",
 		"WriteManyRequest":      "ops",
@@ -172,7 +174,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"ReadMode":              "session bounded_ms as_of",
 		"Request": "timeout_ms origin read id no_forward create_keyspace create_index put add_keys " +
 			"remove_keys delete get get_by scan txn register_session add topology changes nodes " +
-			"get_many write_many delete_range cross",
+			"get_many write_many delete_range set_ttl cross",
 		"TopologyRequest":        "keyspaces",
 		"TopologyResponse":       "ranges leaders placements",
 		"Placement":              "keyspace range",

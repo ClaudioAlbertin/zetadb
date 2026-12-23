@@ -176,6 +176,7 @@ changes to indexes:
 | `AddKeys`, `RemoveKeys` | Add or remove index keys of an existing record. | `Version` |
 | `Delete` | Removes the record and its index entries. | `Existed` |
 | `Add` | Adds to a value that holds a number. | `Version`, `Value` |
+| `SetTTL` | Changes when an existing record expires, and nothing else. | `Version`, the one it had |
 
 ```go
 _, err := db.Write(ctx, zeta.Put{
@@ -205,8 +206,14 @@ The common cases have shorthands:
 ```go
 version, err := db.Put(ctx, "users", pk, value)                // leaves index keys alone
 version, err = db.PutWithTTL(ctx, "sessions", pk, value, ttl)  // ttl must be positive
+version, err = db.SetTTL(ctx, "sessions", pk, ttl)             // the same; ErrNotFound if it is gone
 version, left, err := db.Add(ctx, "stock", zeta.Tuple{"widget"}, -3, new(int64(0)), nil)
 ```
+
+`SetTTL` counts from now and leaves the version as it is. `PutWithTTL` and
+`SetTTL` refuse a time to live of zero, so that one that was computed and ran
+out does not make the record permanent. To do that, write a `zeta.SetTTL` with
+no `TTL`.
 
 The last two arguments of `Add` are the least and the most the sum may be;
 `nil` is no bound. `EncodeNumber` and `DecodeNumber` convert a number to and

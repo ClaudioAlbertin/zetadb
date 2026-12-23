@@ -194,6 +194,61 @@ func TestRecords(t *testing.T) {
 	is(t, err, zeta.ErrInvalidArgument)
 }
 
+// A time to live changes on its own: by the client's call, in a batch and in
+// a transaction. The feed reports it under the version the record had.
+// spec: R-API-10, R-API-8, R-TXN-1, R-CDC-2
+func TestSetTTL(t *testing.T) {
+	t.Parallel()
+	c, ctx := start(t, 1, 3).connect(t), t.Context()
+	ok(t, c.CreateKeyspace(ctx, "k"))
+	pk := zeta.Tuple{"s"}
+	version := must(c.Put(ctx, "k", pk, []byte("x")))(t)
+	// Checks when the record expires, to a minute, and that nothing else
+	// about it changed.
+	expires := func(r *zeta.Record, in time.Duration) {
+		t.Helper()
+		if r == nil || r.Version != version || string(r.Value) != "x" || r.ExpiresAt.IsZero() != (in == 0) ||
+			in != 0 && (time.Until(r.ExpiresAt)-in).Abs() > time.Minute {
+			t.Fatalf("%+v, not in %v", r, in)
+		}
+	}
+	if v := must(c.SetTTL(ctx, "k", pk, time.Hour))(t); v != version {
+		t.Fatal(v, version)
+	}
+	expires(must(c.Get(ctx, "k", pk))(t), time.Hour)
+
+	sub := must(c.Subscribe(ctx, zeta.SubscribeRequest{Keyspaces: []string{"k"}, From: zeta.FromBeginning()}))(t)
+	reported := func() *zeta.Record {
+		t.Helper()
+		for {
+			if ch, is := must(sub.Next(ctx))(t).(*zeta.Change); is {
+				return ch.Record
+			}
+		}
+	}
+	expires(reported(), time.Hour)
+
+	set := func(ttl time.Duration) zeta.SetTTL {
+		return zeta.SetTTL{Keyspace: "k", PK: pk, TTL: ttl, Cond: zeta.VersionIs(version)}
+	}
+	missing := zeta.SetTTL{Keyspace: "k", PK: zeta.Tuple{"none"}, TTL: time.Hour}
+	out := must(c.WriteMany(ctx, []zeta.WriteOp{set(24 * time.Hour), missing}))(t)
+	ok(t, out[0].Err)
+	is(t, out[1].Err, zeta.ErrNotFound)
+	expires(reported(), 24*time.Hour)
+
+	o := must(c.Txn(ctx, zeta.Txn{Ops: []zeta.WriteOp{set(0)}}))(t)
+	if o[0].Version != version {
+		t.Fatal(o)
+	}
+	expires(reported(), 0)
+
+	must(c.SetTTL(ctx, "k", pk, 50*time.Millisecond))(t)
+	time.Sleep(60 * time.Millisecond)
+	_, err := c.SetTTL(ctx, "k", pk, time.Hour)
+	is(t, err, zeta.ErrNotFound)
+}
+
 // spec: R-TXN-1, R-TXN-4, R-TXN-6
 func TestTransactions(t *testing.T) {
 	t.Parallel()

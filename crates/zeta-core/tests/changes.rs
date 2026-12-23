@@ -98,6 +98,17 @@ fn state_at(history: &[(u64, Model)], ts: u64) -> &Model {
     &history[i - 1].1
 }
 
+/// The records of keyspace "a" whose time to live `ops` set twice.
+fn twice(ops: &[WriteOp]) -> impl Iterator<Item = Tuple> {
+    let mut seen = BTreeSet::new();
+    ops.iter().filter_map(move |op| match op {
+        WriteOp::SetTtl { keyspace, pk, .. } if keyspace == "a" => {
+            (!seen.insert(pk.clone())).then(|| pk.clone())
+        }
+        _ => None,
+    })
+}
+
 /// Random writes and transactions, with consumers that start from the
 /// beginning, from now and from a past timestamp, some narrowed to a key
 /// prefix, reading pages of random sizes between writes. At every
@@ -126,6 +137,9 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
         let mut consumers: Vec<Consumer> = Vec::new();
         let mut ms = 1_000_000u64;
         let mut at = db.applied_index();
+        // Entries that set one record's time to live twice, which may leave
+        // it as it was (R-API-10).
+        let mut set_twice: BTreeSet<(u64, Tuple)> = BTreeSet::new();
         let mut expiries_possible = false;
         let mut expiries = 0;
         for step in 0..300 {
@@ -189,12 +203,14 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
             if rng.chance(1, 4) {
                 let t = exp.txn(txn(&mut rng));
                 let a = db.write_txn_at(&t, Some(at)).unwrap();
+                set_twice.extend(twice(&t.ops).map(|pk| (db.commit_ts(), pk)));
                 model.begin_entry(db.commit_ts());
                 assert!(same_txn(&a, &model.apply_txn(&t)), "{ctx}");
             } else {
                 let ops = (0..rng.range(1, 4)).map(|_| write_op(&mut rng)).collect();
                 let ops = exp.ops(ops);
                 let got = db.write_batch_at(&ops, Some(at)).unwrap();
+                set_twice.extend(twice(&ops).map(|pk| (db.commit_ts(), pk)));
                 model.begin_entry(db.commit_ts());
                 for (g, op) in got.iter().zip(&ops) {
                     assert!(same(g, &model.apply(op)), "{ctx}");
@@ -260,7 +276,9 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                             last.is_some_and(|r| expired_at(&r, ch.ts - 1))
                         };
                         assert!(
-                            before != then || (then.is_none() && expired()),
+                            before != then
+                                || (then.is_none() && expired())
+                                || set_twice.contains(&(ch.ts, ch.pk.clone())),
                             "{ctx}: no change at {}",
                             ch.ts
                         );

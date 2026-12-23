@@ -209,7 +209,7 @@ func (x NodesRequest_Action) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NodesRequest_Action.Descriptor instead.
 func (NodesRequest_Action) EnumDescriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{41, 0}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{42, 0}
 }
 
 type Empty struct {
@@ -1096,6 +1096,77 @@ func (x *AddRequest) GetTtlMs() uint64 {
 	return 0
 }
 
+// Set when an existing record expires, leaving its value, keys and version
+// as they are (SPEC R-API-10).
+type SetTtlRequest struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
+	Pk       *Tuple                 `protobuf:"bytes,2,opt,name=pk,proto3" json:"pk,omitempty"`
+	// Delete the record this many milliseconds from now; unset: never.
+	TtlMs         *uint64    `protobuf:"varint,3,opt,name=ttl_ms,json=ttlMs,proto3,oneof" json:"ttl_ms,omitempty"`
+	Cond          *Condition `protobuf:"bytes,4,opt,name=cond,proto3" json:"cond,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetTtlRequest) Reset() {
+	*x = SetTtlRequest{}
+	mi := &file_zeta_v1_zeta_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetTtlRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetTtlRequest) ProtoMessage() {}
+
+func (x *SetTtlRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_zeta_v1_zeta_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetTtlRequest.ProtoReflect.Descriptor instead.
+func (*SetTtlRequest) Descriptor() ([]byte, []int) {
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *SetTtlRequest) GetKeyspace() string {
+	if x != nil {
+		return x.Keyspace
+	}
+	return ""
+}
+
+func (x *SetTtlRequest) GetPk() *Tuple {
+	if x != nil {
+		return x.Pk
+	}
+	return nil
+}
+
+func (x *SetTtlRequest) GetTtlMs() uint64 {
+	if x != nil && x.TtlMs != nil {
+		return *x.TtlMs
+	}
+	return 0
+}
+
+func (x *SetTtlRequest) GetCond() *Condition {
+	if x != nil {
+		return x.Cond
+	}
+	return nil
+}
+
 type AddKeysRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Keyspace      string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
@@ -1108,7 +1179,7 @@ type AddKeysRequest struct {
 
 func (x *AddKeysRequest) Reset() {
 	*x = AddKeysRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[11]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1120,7 +1191,7 @@ func (x *AddKeysRequest) String() string {
 func (*AddKeysRequest) ProtoMessage() {}
 
 func (x *AddKeysRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[11]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1133,7 +1204,7 @@ func (x *AddKeysRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddKeysRequest.ProtoReflect.Descriptor instead.
 func (*AddKeysRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{11}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *AddKeysRequest) GetKeyspace() string {
@@ -1176,7 +1247,7 @@ type RemoveKeysRequest struct {
 
 func (x *RemoveKeysRequest) Reset() {
 	*x = RemoveKeysRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[12]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1188,7 +1259,7 @@ func (x *RemoveKeysRequest) String() string {
 func (*RemoveKeysRequest) ProtoMessage() {}
 
 func (x *RemoveKeysRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[12]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1201,7 +1272,7 @@ func (x *RemoveKeysRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveKeysRequest.ProtoReflect.Descriptor instead.
 func (*RemoveKeysRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{12}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *RemoveKeysRequest) GetKeyspace() string {
@@ -1243,7 +1314,7 @@ type DeleteRequest struct {
 
 func (x *DeleteRequest) Reset() {
 	*x = DeleteRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[13]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1255,7 +1326,7 @@ func (x *DeleteRequest) String() string {
 func (*DeleteRequest) ProtoMessage() {}
 
 func (x *DeleteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[13]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1268,7 +1339,7 @@ func (x *DeleteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRequest.ProtoReflect.Descriptor instead.
 func (*DeleteRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{13}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *DeleteRequest) GetKeyspace() string {
@@ -1304,7 +1375,7 @@ type TxnRequest struct {
 
 func (x *TxnRequest) Reset() {
 	*x = TxnRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[14]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1316,7 +1387,7 @@ func (x *TxnRequest) String() string {
 func (*TxnRequest) ProtoMessage() {}
 
 func (x *TxnRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[14]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1329,7 +1400,7 @@ func (x *TxnRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnRequest.ProtoReflect.Descriptor instead.
 func (*TxnRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{14}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *TxnRequest) GetConditions() []*TxnCondition {
@@ -1362,7 +1433,7 @@ type TxnCondition struct {
 
 func (x *TxnCondition) Reset() {
 	*x = TxnCondition{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[15]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1374,7 +1445,7 @@ func (x *TxnCondition) String() string {
 func (*TxnCondition) ProtoMessage() {}
 
 func (x *TxnCondition) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[15]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1387,7 +1458,7 @@ func (x *TxnCondition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnCondition.ProtoReflect.Descriptor instead.
 func (*TxnCondition) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{15}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *TxnCondition) GetKeyspace() string {
@@ -1455,7 +1526,7 @@ type UniqueKey struct {
 
 func (x *UniqueKey) Reset() {
 	*x = UniqueKey{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[16]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1467,7 +1538,7 @@ func (x *UniqueKey) String() string {
 func (*UniqueKey) ProtoMessage() {}
 
 func (x *UniqueKey) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[16]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1480,7 +1551,7 @@ func (x *UniqueKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UniqueKey.ProtoReflect.Descriptor instead.
 func (*UniqueKey) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{16}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *UniqueKey) GetIndex() string {
@@ -1506,6 +1577,7 @@ type TxnOp struct {
 	//	*TxnOp_RemoveKeys
 	//	*TxnOp_Delete
 	//	*TxnOp_Add
+	//	*TxnOp_SetTtl
 	Op            isTxnOp_Op `protobuf_oneof:"op"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1513,7 +1585,7 @@ type TxnOp struct {
 
 func (x *TxnOp) Reset() {
 	*x = TxnOp{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[17]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1525,7 +1597,7 @@ func (x *TxnOp) String() string {
 func (*TxnOp) ProtoMessage() {}
 
 func (x *TxnOp) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[17]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1538,7 +1610,7 @@ func (x *TxnOp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnOp.ProtoReflect.Descriptor instead.
 func (*TxnOp) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{17}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *TxnOp) GetOp() isTxnOp_Op {
@@ -1593,6 +1665,15 @@ func (x *TxnOp) GetAdd() *AddRequest {
 	return nil
 }
 
+func (x *TxnOp) GetSetTtl() *SetTtlRequest {
+	if x != nil {
+		if x, ok := x.Op.(*TxnOp_SetTtl); ok {
+			return x.SetTtl
+		}
+	}
+	return nil
+}
+
 type isTxnOp_Op interface {
 	isTxnOp_Op()
 }
@@ -1617,6 +1698,10 @@ type TxnOp_Add struct {
 	Add *AddRequest `protobuf:"bytes,5,opt,name=add,proto3,oneof"`
 }
 
+type TxnOp_SetTtl struct {
+	SetTtl *SetTtlRequest `protobuf:"bytes,6,opt,name=set_ttl,json=setTtl,proto3,oneof"`
+}
+
 func (*TxnOp_Put) isTxnOp_Op() {}
 
 func (*TxnOp_AddKeys) isTxnOp_Op() {}
@@ -1626,6 +1711,8 @@ func (*TxnOp_RemoveKeys) isTxnOp_Op() {}
 func (*TxnOp_Delete) isTxnOp_Op() {}
 
 func (*TxnOp_Add) isTxnOp_Op() {}
+
+func (*TxnOp_SetTtl) isTxnOp_Op() {}
 
 type GetRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1637,7 +1724,7 @@ type GetRequest struct {
 
 func (x *GetRequest) Reset() {
 	*x = GetRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[18]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1649,7 +1736,7 @@ func (x *GetRequest) String() string {
 func (*GetRequest) ProtoMessage() {}
 
 func (x *GetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[18]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1662,7 +1749,7 @@ func (x *GetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRequest.ProtoReflect.Descriptor instead.
 func (*GetRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{18}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *GetRequest) GetKeyspace() string {
@@ -1690,7 +1777,7 @@ type GetManyRequest struct {
 
 func (x *GetManyRequest) Reset() {
 	*x = GetManyRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[19]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1702,7 +1789,7 @@ func (x *GetManyRequest) String() string {
 func (*GetManyRequest) ProtoMessage() {}
 
 func (x *GetManyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[19]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1715,7 +1802,7 @@ func (x *GetManyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetManyRequest.ProtoReflect.Descriptor instead.
 func (*GetManyRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{19}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *GetManyRequest) GetKeyspace() string {
@@ -1734,7 +1821,7 @@ func (x *GetManyRequest) GetPks() []*Tuple {
 
 // Many single writes of one range, each with its own result (R-API-8):
 // each item is a request of its own, with its own origin, holding a put,
-// add_keys, remove_keys, delete or add. At most 1000.
+// add_keys, remove_keys, delete, add or set_ttl. At most 1000.
 type WriteManyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Ops           []*Request             `protobuf:"bytes,1,rep,name=ops,proto3" json:"ops,omitempty"`
@@ -1744,7 +1831,7 @@ type WriteManyRequest struct {
 
 func (x *WriteManyRequest) Reset() {
 	*x = WriteManyRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[20]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1756,7 +1843,7 @@ func (x *WriteManyRequest) String() string {
 func (*WriteManyRequest) ProtoMessage() {}
 
 func (x *WriteManyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[20]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1769,7 +1856,7 @@ func (x *WriteManyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteManyRequest.ProtoReflect.Descriptor instead.
 func (*WriteManyRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{20}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *WriteManyRequest) GetOps() []*Request {
@@ -1792,7 +1879,7 @@ type DeleteRangeRequest struct {
 
 func (x *DeleteRangeRequest) Reset() {
 	*x = DeleteRangeRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[21]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1804,7 +1891,7 @@ func (x *DeleteRangeRequest) String() string {
 func (*DeleteRangeRequest) ProtoMessage() {}
 
 func (x *DeleteRangeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[21]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1817,7 +1904,7 @@ func (x *DeleteRangeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRangeRequest.ProtoReflect.Descriptor instead.
 func (*DeleteRangeRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{21}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *DeleteRangeRequest) GetKeyspace() string {
@@ -1852,7 +1939,7 @@ type GetByRequest struct {
 
 func (x *GetByRequest) Reset() {
 	*x = GetByRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[22]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1864,7 +1951,7 @@ func (x *GetByRequest) String() string {
 func (*GetByRequest) ProtoMessage() {}
 
 func (x *GetByRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[22]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1877,7 +1964,7 @@ func (x *GetByRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetByRequest.ProtoReflect.Descriptor instead.
 func (*GetByRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{22}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *GetByRequest) GetKeyspace() string {
@@ -1916,7 +2003,7 @@ type ScanRequest struct {
 
 func (x *ScanRequest) Reset() {
 	*x = ScanRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[23]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1928,7 +2015,7 @@ func (x *ScanRequest) String() string {
 func (*ScanRequest) ProtoMessage() {}
 
 func (x *ScanRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[23]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1941,7 +2028,7 @@ func (x *ScanRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanRequest.ProtoReflect.Descriptor instead.
 func (*ScanRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{23}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ScanRequest) GetKeyspace() string {
@@ -2019,7 +2106,7 @@ type ChangesRequest struct {
 
 func (x *ChangesRequest) Reset() {
 	*x = ChangesRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[24]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2031,7 +2118,7 @@ func (x *ChangesRequest) String() string {
 func (*ChangesRequest) ProtoMessage() {}
 
 func (x *ChangesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[24]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2044,7 +2131,7 @@ func (x *ChangesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChangesRequest.ProtoReflect.Descriptor instead.
 func (*ChangesRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{24}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *ChangesRequest) GetKeyspace() string {
@@ -2165,7 +2252,7 @@ type ChangeEvent struct {
 
 func (x *ChangeEvent) Reset() {
 	*x = ChangeEvent{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[25]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2177,7 +2264,7 @@ func (x *ChangeEvent) String() string {
 func (*ChangeEvent) ProtoMessage() {}
 
 func (x *ChangeEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[25]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2190,7 +2277,7 @@ func (x *ChangeEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChangeEvent.ProtoReflect.Descriptor instead.
 func (*ChangeEvent) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{25}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ChangeEvent) GetPk() *Tuple {
@@ -2235,7 +2322,7 @@ type ChangesResponse struct {
 
 func (x *ChangesResponse) Reset() {
 	*x = ChangesResponse{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[26]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2247,7 +2334,7 @@ func (x *ChangesResponse) String() string {
 func (*ChangesResponse) ProtoMessage() {}
 
 func (x *ChangesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[26]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2260,7 +2347,7 @@ func (x *ChangesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChangesResponse.ProtoReflect.Descriptor instead.
 func (*ChangesResponse) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{26}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ChangesResponse) GetChanges() []*ChangeEvent {
@@ -2309,7 +2396,7 @@ type ReadMode struct {
 
 func (x *ReadMode) Reset() {
 	*x = ReadMode{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[27]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2321,7 +2408,7 @@ func (x *ReadMode) String() string {
 func (*ReadMode) ProtoMessage() {}
 
 func (x *ReadMode) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[27]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2334,7 +2421,7 @@ func (x *ReadMode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadMode.ProtoReflect.Descriptor instead.
 func (*ReadMode) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{27}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ReadMode) GetMode() isReadMode_Mode {
@@ -2434,6 +2521,7 @@ type Request struct {
 	//	*Request_GetMany
 	//	*Request_WriteMany
 	//	*Request_DeleteRange
+	//	*Request_SetTtl
 	//	*Request_Cross
 	Op            isRequest_Op `protobuf_oneof:"op"`
 	unknownFields protoimpl.UnknownFields
@@ -2442,7 +2530,7 @@ type Request struct {
 
 func (x *Request) Reset() {
 	*x = Request{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[28]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2454,7 +2542,7 @@ func (x *Request) String() string {
 func (*Request) ProtoMessage() {}
 
 func (x *Request) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[28]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2467,7 +2555,7 @@ func (x *Request) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Request.ProtoReflect.Descriptor instead.
 func (*Request) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{28}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *Request) GetTimeoutMs() uint32 {
@@ -2674,6 +2762,15 @@ func (x *Request) GetDeleteRange() *DeleteRangeRequest {
 	return nil
 }
 
+func (x *Request) GetSetTtl() *SetTtlRequest {
+	if x != nil {
+		if x, ok := x.Op.(*Request_SetTtl); ok {
+			return x.SetTtl
+		}
+	}
+	return nil
+}
+
 func (x *Request) GetCross() *CrossRequest {
 	if x != nil {
 		if x, ok := x.Op.(*Request_Cross); ok {
@@ -2759,6 +2856,10 @@ type Request_DeleteRange struct {
 	DeleteRange *DeleteRangeRequest `protobuf:"bytes,28,opt,name=delete_range,json=deleteRange,proto3,oneof"`
 }
 
+type Request_SetTtl struct {
+	SetTtl *SetTtlRequest `protobuf:"bytes,29,opt,name=set_ttl,json=setTtl,proto3,oneof"`
+}
+
 type Request_Cross struct {
 	// Between nodes only.
 	Cross *CrossRequest `protobuf:"bytes,23,opt,name=cross,proto3,oneof"`
@@ -2800,6 +2901,8 @@ func (*Request_WriteMany) isRequest_Op() {}
 
 func (*Request_DeleteRange) isRequest_Op() {}
 
+func (*Request_SetTtl) isRequest_Op() {}
+
 func (*Request_Cross) isRequest_Op() {}
 
 // Between nodes only: one step of a cross-range transaction at one of its
@@ -2821,7 +2924,7 @@ type CrossRequest struct {
 
 func (x *CrossRequest) Reset() {
 	*x = CrossRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[29]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2833,7 +2936,7 @@ func (x *CrossRequest) String() string {
 func (*CrossRequest) ProtoMessage() {}
 
 func (x *CrossRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[29]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2846,7 +2949,7 @@ func (x *CrossRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CrossRequest.ProtoReflect.Descriptor instead.
 func (*CrossRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{29}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *CrossRequest) GetRange() uint32 {
@@ -2949,7 +3052,7 @@ type CrossPrepare struct {
 
 func (x *CrossPrepare) Reset() {
 	*x = CrossPrepare{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[30]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2961,7 +3064,7 @@ func (x *CrossPrepare) String() string {
 func (*CrossPrepare) ProtoMessage() {}
 
 func (x *CrossPrepare) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[30]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2974,7 +3077,7 @@ func (x *CrossPrepare) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CrossPrepare.ProtoReflect.Descriptor instead.
 func (*CrossPrepare) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{30}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *CrossPrepare) GetAnchor() uint32 {
@@ -3018,7 +3121,7 @@ type CrossResolve struct {
 
 func (x *CrossResolve) Reset() {
 	*x = CrossResolve{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[31]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3030,7 +3133,7 @@ func (x *CrossResolve) String() string {
 func (*CrossResolve) ProtoMessage() {}
 
 func (x *CrossResolve) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[31]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3043,7 +3146,7 @@ func (x *CrossResolve) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CrossResolve.ProtoReflect.Descriptor instead.
 func (*CrossResolve) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{31}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *CrossResolve) GetCommit() bool {
@@ -3077,7 +3180,7 @@ type CrossRecover struct {
 
 func (x *CrossRecover) Reset() {
 	*x = CrossRecover{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[32]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3089,7 +3192,7 @@ func (x *CrossRecover) String() string {
 func (*CrossRecover) ProtoMessage() {}
 
 func (x *CrossRecover) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[32]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3102,7 +3205,7 @@ func (x *CrossRecover) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CrossRecover.ProtoReflect.Descriptor instead.
 func (*CrossRecover) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{32}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *CrossRecover) GetAt() uint64 {
@@ -3122,7 +3225,7 @@ type CrossForget struct {
 
 func (x *CrossForget) Reset() {
 	*x = CrossForget{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[33]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3134,7 +3237,7 @@ func (x *CrossForget) String() string {
 func (*CrossForget) ProtoMessage() {}
 
 func (x *CrossForget) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[33]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3147,7 +3250,7 @@ func (x *CrossForget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CrossForget.ProtoReflect.Descriptor instead.
 func (*CrossForget) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{33}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *CrossForget) GetIds() [][]byte {
@@ -3173,7 +3276,7 @@ type CrossResponse struct {
 
 func (x *CrossResponse) Reset() {
 	*x = CrossResponse{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[34]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3185,7 +3288,7 @@ func (x *CrossResponse) String() string {
 func (*CrossResponse) ProtoMessage() {}
 
 func (x *CrossResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[34]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3198,7 +3301,7 @@ func (x *CrossResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CrossResponse.ProtoReflect.Descriptor instead.
 func (*CrossResponse) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{34}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *CrossResponse) GetOutcome() isCrossResponse_Outcome {
@@ -3304,7 +3407,7 @@ type CrossPrepared struct {
 
 func (x *CrossPrepared) Reset() {
 	*x = CrossPrepared{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[35]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3316,7 +3419,7 @@ func (x *CrossPrepared) String() string {
 func (*CrossPrepared) ProtoMessage() {}
 
 func (x *CrossPrepared) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[35]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3329,7 +3432,7 @@ func (x *CrossPrepared) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CrossPrepared.ProtoReflect.Descriptor instead.
 func (*CrossPrepared) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{35}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *CrossPrepared) GetResults() []*WriteResult {
@@ -3371,7 +3474,7 @@ type CrossLocked struct {
 
 func (x *CrossLocked) Reset() {
 	*x = CrossLocked{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[36]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3383,7 +3486,7 @@ func (x *CrossLocked) String() string {
 func (*CrossLocked) ProtoMessage() {}
 
 func (x *CrossLocked) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[36]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3396,7 +3499,7 @@ func (x *CrossLocked) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CrossLocked.ProtoReflect.Descriptor instead.
 func (*CrossLocked) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{36}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *CrossLocked) GetAnchor() uint32 {
@@ -3432,7 +3535,7 @@ type CrossDecided struct {
 
 func (x *CrossDecided) Reset() {
 	*x = CrossDecided{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[37]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3444,7 +3547,7 @@ func (x *CrossDecided) String() string {
 func (*CrossDecided) ProtoMessage() {}
 
 func (x *CrossDecided) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[37]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3457,7 +3560,7 @@ func (x *CrossDecided) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CrossDecided.ProtoReflect.Descriptor instead.
 func (*CrossDecided) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{37}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *CrossDecided) GetCommitted() bool {
@@ -3493,7 +3596,7 @@ type TopologyRequest struct {
 
 func (x *TopologyRequest) Reset() {
 	*x = TopologyRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[38]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3505,7 +3608,7 @@ func (x *TopologyRequest) String() string {
 func (*TopologyRequest) ProtoMessage() {}
 
 func (x *TopologyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[38]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3518,7 +3621,7 @@ func (x *TopologyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TopologyRequest.ProtoReflect.Descriptor instead.
 func (*TopologyRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{38}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *TopologyRequest) GetKeyspaces() []string {
@@ -3547,7 +3650,7 @@ type TopologyResponse struct {
 
 func (x *TopologyResponse) Reset() {
 	*x = TopologyResponse{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[39]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3559,7 +3662,7 @@ func (x *TopologyResponse) String() string {
 func (*TopologyResponse) ProtoMessage() {}
 
 func (x *TopologyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[39]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3572,7 +3675,7 @@ func (x *TopologyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TopologyResponse.ProtoReflect.Descriptor instead.
 func (*TopologyResponse) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{39}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *TopologyResponse) GetRanges() uint32 {
@@ -3607,7 +3710,7 @@ type Placement struct {
 
 func (x *Placement) Reset() {
 	*x = Placement{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[40]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3619,7 +3722,7 @@ func (x *Placement) String() string {
 func (*Placement) ProtoMessage() {}
 
 func (x *Placement) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[40]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3632,7 +3735,7 @@ func (x *Placement) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Placement.ProtoReflect.Descriptor instead.
 func (*Placement) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{40}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *Placement) GetKeyspace() string {
@@ -3663,7 +3766,7 @@ type NodesRequest struct {
 
 func (x *NodesRequest) Reset() {
 	*x = NodesRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[41]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3675,7 +3778,7 @@ func (x *NodesRequest) String() string {
 func (*NodesRequest) ProtoMessage() {}
 
 func (x *NodesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[41]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3688,7 +3791,7 @@ func (x *NodesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodesRequest.ProtoReflect.Descriptor instead.
 func (*NodesRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{41}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *NodesRequest) GetAction() NodesRequest_Action {
@@ -3722,7 +3825,7 @@ type NodesResponse struct {
 
 func (x *NodesResponse) Reset() {
 	*x = NodesResponse{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[42]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3734,7 +3837,7 @@ func (x *NodesResponse) String() string {
 func (*NodesResponse) ProtoMessage() {}
 
 func (x *NodesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[42]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3747,7 +3850,7 @@ func (x *NodesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodesResponse.ProtoReflect.Descriptor instead.
 func (*NodesResponse) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{42}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *NodesResponse) GetNodes() []*Node {
@@ -3776,7 +3879,7 @@ type Node struct {
 
 func (x *Node) Reset() {
 	*x = Node{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[43]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3788,7 +3891,7 @@ func (x *Node) String() string {
 func (*Node) ProtoMessage() {}
 
 func (x *Node) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[43]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3801,7 +3904,7 @@ func (x *Node) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Node.ProtoReflect.Descriptor instead.
 func (*Node) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{43}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *Node) GetSlot() uint64 {
@@ -3857,7 +3960,7 @@ type Origin struct {
 
 func (x *Origin) Reset() {
 	*x = Origin{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[44]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3869,7 +3972,7 @@ func (x *Origin) String() string {
 func (*Origin) ProtoMessage() {}
 
 func (x *Origin) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[44]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3882,7 +3985,7 @@ func (x *Origin) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Origin.ProtoReflect.Descriptor instead.
 func (*Origin) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{44}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *Origin) GetSession() []byte {
@@ -3912,7 +4015,7 @@ type RegisterSessionRequest struct {
 
 func (x *RegisterSessionRequest) Reset() {
 	*x = RegisterSessionRequest{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[45]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3924,7 +4027,7 @@ func (x *RegisterSessionRequest) String() string {
 func (*RegisterSessionRequest) ProtoMessage() {}
 
 func (x *RegisterSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[45]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3937,7 +4040,7 @@ func (x *RegisterSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterSessionRequest.ProtoReflect.Descriptor instead.
 func (*RegisterSessionRequest) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{45}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *RegisterSessionRequest) GetSession() []byte {
@@ -3969,7 +4072,7 @@ type Record struct {
 
 func (x *Record) Reset() {
 	*x = Record{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[46]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3981,7 +4084,7 @@ func (x *Record) String() string {
 func (*Record) ProtoMessage() {}
 
 func (x *Record) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[46]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3994,7 +4097,7 @@ func (x *Record) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Record.ProtoReflect.Descriptor instead.
 func (*Record) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{46}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *Record) GetPk() *Tuple {
@@ -4034,7 +4137,7 @@ func (x *Record) GetExpiresAtMs() uint64 {
 
 type WriteResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Version       uint64                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"` // the new version; 0 for deletes
+	Version       uint64                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"` // the record's version; 0 for deletes
 	Deleted       bool                   `protobuf:"varint,2,opt,name=deleted,proto3" json:"deleted,omitempty"` // true for deletes
 	Existed       bool                   `protobuf:"varint,3,opt,name=existed,proto3" json:"existed,omitempty"` // deletes only: whether a record existed
 	Added         bool                   `protobuf:"varint,4,opt,name=added,proto3" json:"added,omitempty"`     // true for adds
@@ -4045,7 +4148,7 @@ type WriteResult struct {
 
 func (x *WriteResult) Reset() {
 	*x = WriteResult{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[47]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4057,7 +4160,7 @@ func (x *WriteResult) String() string {
 func (*WriteResult) ProtoMessage() {}
 
 func (x *WriteResult) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[47]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4070,7 +4173,7 @@ func (x *WriteResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteResult.ProtoReflect.Descriptor instead.
 func (*WriteResult) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{47}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *WriteResult) GetVersion() uint64 {
@@ -4121,7 +4224,7 @@ type TxnFailure struct {
 
 func (x *TxnFailure) Reset() {
 	*x = TxnFailure{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[48]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4133,7 +4236,7 @@ func (x *TxnFailure) String() string {
 func (*TxnFailure) ProtoMessage() {}
 
 func (x *TxnFailure) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[48]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4146,7 +4249,7 @@ func (x *TxnFailure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnFailure.ProtoReflect.Descriptor instead.
 func (*TxnFailure) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{48}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *TxnFailure) GetIsCondition() bool {
@@ -4184,7 +4287,7 @@ type TxnResponse struct {
 
 func (x *TxnResponse) Reset() {
 	*x = TxnResponse{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[49]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4196,7 +4299,7 @@ func (x *TxnResponse) String() string {
 func (*TxnResponse) ProtoMessage() {}
 
 func (x *TxnResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[49]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4209,7 +4312,7 @@ func (x *TxnResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnResponse.ProtoReflect.Descriptor instead.
 func (*TxnResponse) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{49}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *TxnResponse) GetCommitted() bool {
@@ -4242,7 +4345,7 @@ type GetResponse struct {
 
 func (x *GetResponse) Reset() {
 	*x = GetResponse{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[50]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4254,7 +4357,7 @@ func (x *GetResponse) String() string {
 func (*GetResponse) ProtoMessage() {}
 
 func (x *GetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[50]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4267,7 +4370,7 @@ func (x *GetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetResponse.ProtoReflect.Descriptor instead.
 func (*GetResponse) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{50}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *GetResponse) GetRecord() *Record {
@@ -4289,7 +4392,7 @@ type GetManyResponse struct {
 
 func (x *GetManyResponse) Reset() {
 	*x = GetManyResponse{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[51]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4301,7 +4404,7 @@ func (x *GetManyResponse) String() string {
 func (*GetManyResponse) ProtoMessage() {}
 
 func (x *GetManyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[51]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4314,7 +4417,7 @@ func (x *GetManyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetManyResponse.ProtoReflect.Descriptor instead.
 func (*GetManyResponse) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{51}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *GetManyResponse) GetRecords() []*GetResponse {
@@ -4334,7 +4437,7 @@ type WriteManyResponse struct {
 
 func (x *WriteManyResponse) Reset() {
 	*x = WriteManyResponse{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[52]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4346,7 +4449,7 @@ func (x *WriteManyResponse) String() string {
 func (*WriteManyResponse) ProtoMessage() {}
 
 func (x *WriteManyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[52]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4359,7 +4462,7 @@ func (x *WriteManyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteManyResponse.ProtoReflect.Descriptor instead.
 func (*WriteManyResponse) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{52}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *WriteManyResponse) GetResults() []*Response {
@@ -4381,7 +4484,7 @@ type DeleteRangeResponse struct {
 
 func (x *DeleteRangeResponse) Reset() {
 	*x = DeleteRangeResponse{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[53]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4393,7 +4496,7 @@ func (x *DeleteRangeResponse) String() string {
 func (*DeleteRangeResponse) ProtoMessage() {}
 
 func (x *DeleteRangeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[53]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4406,7 +4509,7 @@ func (x *DeleteRangeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRangeResponse.ProtoReflect.Descriptor instead.
 func (*DeleteRangeResponse) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{53}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *DeleteRangeResponse) GetDeleted() uint32 {
@@ -4433,7 +4536,7 @@ type ScanItem struct {
 
 func (x *ScanItem) Reset() {
 	*x = ScanItem{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[54]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4445,7 +4548,7 @@ func (x *ScanItem) String() string {
 func (*ScanItem) ProtoMessage() {}
 
 func (x *ScanItem) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[54]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4458,7 +4561,7 @@ func (x *ScanItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanItem.ProtoReflect.Descriptor instead.
 func (*ScanItem) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{54}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *ScanItem) GetKey() *Tuple {
@@ -4487,7 +4590,7 @@ type ScanResponse struct {
 
 func (x *ScanResponse) Reset() {
 	*x = ScanResponse{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[55]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4499,7 +4602,7 @@ func (x *ScanResponse) String() string {
 func (*ScanResponse) ProtoMessage() {}
 
 func (x *ScanResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[55]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4512,7 +4615,7 @@ func (x *ScanResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanResponse.ProtoReflect.Descriptor instead.
 func (*ScanResponse) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{55}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *ScanResponse) GetItems() []*ScanItem {
@@ -4546,7 +4649,7 @@ type Error struct {
 
 func (x *Error) Reset() {
 	*x = Error{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[56]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4558,7 +4661,7 @@ func (x *Error) String() string {
 func (*Error) ProtoMessage() {}
 
 func (x *Error) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[56]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4571,7 +4674,7 @@ func (x *Error) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Error.ProtoReflect.Descriptor instead.
 func (*Error) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{56}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *Error) GetCode() ErrorCode {
@@ -4639,7 +4742,7 @@ type Response struct {
 
 func (x *Response) Reset() {
 	*x = Response{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[57]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4651,7 +4754,7 @@ func (x *Response) String() string {
 func (*Response) ProtoMessage() {}
 
 func (x *Response) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[57]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4664,7 +4767,7 @@ func (x *Response) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Response.ProtoReflect.Descriptor instead.
 func (*Response) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{57}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *Response) GetTs() uint64 {
@@ -4901,7 +5004,7 @@ type Frame struct {
 
 func (x *Frame) Reset() {
 	*x = Frame{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[58]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4913,7 +5016,7 @@ func (x *Frame) String() string {
 func (*Frame) ProtoMessage() {}
 
 func (x *Frame) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[58]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4926,7 +5029,7 @@ func (x *Frame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Frame.ProtoReflect.Descriptor instead.
 func (*Frame) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{58}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *Frame) GetBody() isFrame_Body {
@@ -5039,7 +5142,13 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x06ttl_ms\x18\b \x01(\x04H\x02R\x05ttlMs\x88\x01\x01B\x06\n" +
 	"\x04_minB\x06\n" +
 	"\x04_maxB\t\n" +
-	"\a_ttl_msJ\x04\b\x03\x10\x04\"\x9b\x01\n" +
+	"\a_ttl_msJ\x04\b\x03\x10\x04\"\x9a\x01\n" +
+	"\rSetTtlRequest\x12\x1a\n" +
+	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x1e\n" +
+	"\x02pk\x18\x02 \x01(\v2\x0e.zeta.v1.TupleR\x02pk\x12\x1a\n" +
+	"\x06ttl_ms\x18\x03 \x01(\x04H\x00R\x05ttlMs\x88\x01\x01\x12&\n" +
+	"\x04cond\x18\x04 \x01(\v2\x12.zeta.v1.ConditionR\x04condB\t\n" +
+	"\a_ttl_ms\"\x9b\x01\n" +
 	"\x0eAddKeysRequest\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x1e\n" +
 	"\x02pk\x18\x02 \x01(\v2\x0e.zeta.v1.TupleR\x02pk\x12%\n" +
@@ -5068,14 +5177,15 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x06target\"C\n" +
 	"\tUniqueKey\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\tR\x05index\x12 \n" +
-	"\x03key\x18\x02 \x01(\v2\x0e.zeta.v1.TupleR\x03key\"\x86\x02\n" +
+	"\x03key\x18\x02 \x01(\v2\x0e.zeta.v1.TupleR\x03key\"\xb9\x02\n" +
 	"\x05TxnOp\x12'\n" +
 	"\x03put\x18\x01 \x01(\v2\x13.zeta.v1.PutRequestH\x00R\x03put\x124\n" +
 	"\badd_keys\x18\x02 \x01(\v2\x17.zeta.v1.AddKeysRequestH\x00R\aaddKeys\x12=\n" +
 	"\vremove_keys\x18\x03 \x01(\v2\x1a.zeta.v1.RemoveKeysRequestH\x00R\n" +
 	"removeKeys\x120\n" +
 	"\x06delete\x18\x04 \x01(\v2\x16.zeta.v1.DeleteRequestH\x00R\x06delete\x12'\n" +
-	"\x03add\x18\x05 \x01(\v2\x13.zeta.v1.AddRequestH\x00R\x03addB\x04\n" +
+	"\x03add\x18\x05 \x01(\v2\x13.zeta.v1.AddRequestH\x00R\x03add\x121\n" +
+	"\aset_ttl\x18\x06 \x01(\v2\x16.zeta.v1.SetTtlRequestH\x00R\x06setTtlB\x04\n" +
 	"\x02op\"H\n" +
 	"\n" +
 	"GetRequest\x12\x1a\n" +
@@ -5131,7 +5241,7 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\n" +
 	"bounded_ms\x18\x02 \x01(\rH\x00R\tboundedMs\x12\x15\n" +
 	"\x05as_of\x18\x03 \x01(\x06H\x00R\x04asOfB\x06\n" +
-	"\x04mode\"\xae\t\n" +
+	"\x04mode\"\xe1\t\n" +
 	"\aRequest\x12\x1d\n" +
 	"\n" +
 	"timeout_ms\x18\x01 \x01(\rR\ttimeoutMs\x12'\n" +
@@ -5160,7 +5270,8 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\bget_many\x18\x1a \x01(\v2\x17.zeta.v1.GetManyRequestH\x00R\agetMany\x12:\n" +
 	"\n" +
 	"write_many\x18\x1b \x01(\v2\x19.zeta.v1.WriteManyRequestH\x00R\twriteMany\x12@\n" +
-	"\fdelete_range\x18\x1c \x01(\v2\x1b.zeta.v1.DeleteRangeRequestH\x00R\vdeleteRange\x12-\n" +
+	"\fdelete_range\x18\x1c \x01(\v2\x1b.zeta.v1.DeleteRangeRequestH\x00R\vdeleteRange\x121\n" +
+	"\aset_ttl\x18\x1d \x01(\v2\x16.zeta.v1.SetTtlRequestH\x00R\x06setTtl\x12-\n" +
 	"\x05cross\x18\x17 \x01(\v2\x15.zeta.v1.CrossRequestH\x00R\x05crossB\x04\n" +
 	"\x02op\"\x85\x02\n" +
 	"\fCrossRequest\x12\x14\n" +
@@ -5354,7 +5465,7 @@ func file_zeta_v1_zeta_proto_rawDescGZIP() []byte {
 }
 
 var file_zeta_v1_zeta_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_zeta_v1_zeta_proto_msgTypes = make([]protoimpl.MessageInfo, 59)
+var file_zeta_v1_zeta_proto_msgTypes = make([]protoimpl.MessageInfo, 60)
 var file_zeta_v1_zeta_proto_goTypes = []any{
 	(ErrorCode)(0),                 // 0: zeta.v1.ErrorCode
 	(NodesRequest_Action)(0),       // 1: zeta.v1.NodesRequest.Action
@@ -5369,54 +5480,55 @@ var file_zeta_v1_zeta_proto_goTypes = []any{
 	(*CreateIndexRequest)(nil),     // 10: zeta.v1.CreateIndexRequest
 	(*PutRequest)(nil),             // 11: zeta.v1.PutRequest
 	(*AddRequest)(nil),             // 12: zeta.v1.AddRequest
-	(*AddKeysRequest)(nil),         // 13: zeta.v1.AddKeysRequest
-	(*RemoveKeysRequest)(nil),      // 14: zeta.v1.RemoveKeysRequest
-	(*DeleteRequest)(nil),          // 15: zeta.v1.DeleteRequest
-	(*TxnRequest)(nil),             // 16: zeta.v1.TxnRequest
-	(*TxnCondition)(nil),           // 17: zeta.v1.TxnCondition
-	(*UniqueKey)(nil),              // 18: zeta.v1.UniqueKey
-	(*TxnOp)(nil),                  // 19: zeta.v1.TxnOp
-	(*GetRequest)(nil),             // 20: zeta.v1.GetRequest
-	(*GetManyRequest)(nil),         // 21: zeta.v1.GetManyRequest
-	(*WriteManyRequest)(nil),       // 22: zeta.v1.WriteManyRequest
-	(*DeleteRangeRequest)(nil),     // 23: zeta.v1.DeleteRangeRequest
-	(*GetByRequest)(nil),           // 24: zeta.v1.GetByRequest
-	(*ScanRequest)(nil),            // 25: zeta.v1.ScanRequest
-	(*ChangesRequest)(nil),         // 26: zeta.v1.ChangesRequest
-	(*ChangeEvent)(nil),            // 27: zeta.v1.ChangeEvent
-	(*ChangesResponse)(nil),        // 28: zeta.v1.ChangesResponse
-	(*ReadMode)(nil),               // 29: zeta.v1.ReadMode
-	(*Request)(nil),                // 30: zeta.v1.Request
-	(*CrossRequest)(nil),           // 31: zeta.v1.CrossRequest
-	(*CrossPrepare)(nil),           // 32: zeta.v1.CrossPrepare
-	(*CrossResolve)(nil),           // 33: zeta.v1.CrossResolve
-	(*CrossRecover)(nil),           // 34: zeta.v1.CrossRecover
-	(*CrossForget)(nil),            // 35: zeta.v1.CrossForget
-	(*CrossResponse)(nil),          // 36: zeta.v1.CrossResponse
-	(*CrossPrepared)(nil),          // 37: zeta.v1.CrossPrepared
-	(*CrossLocked)(nil),            // 38: zeta.v1.CrossLocked
-	(*CrossDecided)(nil),           // 39: zeta.v1.CrossDecided
-	(*TopologyRequest)(nil),        // 40: zeta.v1.TopologyRequest
-	(*TopologyResponse)(nil),       // 41: zeta.v1.TopologyResponse
-	(*Placement)(nil),              // 42: zeta.v1.Placement
-	(*NodesRequest)(nil),           // 43: zeta.v1.NodesRequest
-	(*NodesResponse)(nil),          // 44: zeta.v1.NodesResponse
-	(*Node)(nil),                   // 45: zeta.v1.Node
-	(*Origin)(nil),                 // 46: zeta.v1.Origin
-	(*RegisterSessionRequest)(nil), // 47: zeta.v1.RegisterSessionRequest
-	(*Record)(nil),                 // 48: zeta.v1.Record
-	(*WriteResult)(nil),            // 49: zeta.v1.WriteResult
-	(*TxnFailure)(nil),             // 50: zeta.v1.TxnFailure
-	(*TxnResponse)(nil),            // 51: zeta.v1.TxnResponse
-	(*GetResponse)(nil),            // 52: zeta.v1.GetResponse
-	(*GetManyResponse)(nil),        // 53: zeta.v1.GetManyResponse
-	(*WriteManyResponse)(nil),      // 54: zeta.v1.WriteManyResponse
-	(*DeleteRangeResponse)(nil),    // 55: zeta.v1.DeleteRangeResponse
-	(*ScanItem)(nil),               // 56: zeta.v1.ScanItem
-	(*ScanResponse)(nil),           // 57: zeta.v1.ScanResponse
-	(*Error)(nil),                  // 58: zeta.v1.Error
-	(*Response)(nil),               // 59: zeta.v1.Response
-	(*Frame)(nil),                  // 60: zeta.v1.Frame
+	(*SetTtlRequest)(nil),          // 13: zeta.v1.SetTtlRequest
+	(*AddKeysRequest)(nil),         // 14: zeta.v1.AddKeysRequest
+	(*RemoveKeysRequest)(nil),      // 15: zeta.v1.RemoveKeysRequest
+	(*DeleteRequest)(nil),          // 16: zeta.v1.DeleteRequest
+	(*TxnRequest)(nil),             // 17: zeta.v1.TxnRequest
+	(*TxnCondition)(nil),           // 18: zeta.v1.TxnCondition
+	(*UniqueKey)(nil),              // 19: zeta.v1.UniqueKey
+	(*TxnOp)(nil),                  // 20: zeta.v1.TxnOp
+	(*GetRequest)(nil),             // 21: zeta.v1.GetRequest
+	(*GetManyRequest)(nil),         // 22: zeta.v1.GetManyRequest
+	(*WriteManyRequest)(nil),       // 23: zeta.v1.WriteManyRequest
+	(*DeleteRangeRequest)(nil),     // 24: zeta.v1.DeleteRangeRequest
+	(*GetByRequest)(nil),           // 25: zeta.v1.GetByRequest
+	(*ScanRequest)(nil),            // 26: zeta.v1.ScanRequest
+	(*ChangesRequest)(nil),         // 27: zeta.v1.ChangesRequest
+	(*ChangeEvent)(nil),            // 28: zeta.v1.ChangeEvent
+	(*ChangesResponse)(nil),        // 29: zeta.v1.ChangesResponse
+	(*ReadMode)(nil),               // 30: zeta.v1.ReadMode
+	(*Request)(nil),                // 31: zeta.v1.Request
+	(*CrossRequest)(nil),           // 32: zeta.v1.CrossRequest
+	(*CrossPrepare)(nil),           // 33: zeta.v1.CrossPrepare
+	(*CrossResolve)(nil),           // 34: zeta.v1.CrossResolve
+	(*CrossRecover)(nil),           // 35: zeta.v1.CrossRecover
+	(*CrossForget)(nil),            // 36: zeta.v1.CrossForget
+	(*CrossResponse)(nil),          // 37: zeta.v1.CrossResponse
+	(*CrossPrepared)(nil),          // 38: zeta.v1.CrossPrepared
+	(*CrossLocked)(nil),            // 39: zeta.v1.CrossLocked
+	(*CrossDecided)(nil),           // 40: zeta.v1.CrossDecided
+	(*TopologyRequest)(nil),        // 41: zeta.v1.TopologyRequest
+	(*TopologyResponse)(nil),       // 42: zeta.v1.TopologyResponse
+	(*Placement)(nil),              // 43: zeta.v1.Placement
+	(*NodesRequest)(nil),           // 44: zeta.v1.NodesRequest
+	(*NodesResponse)(nil),          // 45: zeta.v1.NodesResponse
+	(*Node)(nil),                   // 46: zeta.v1.Node
+	(*Origin)(nil),                 // 47: zeta.v1.Origin
+	(*RegisterSessionRequest)(nil), // 48: zeta.v1.RegisterSessionRequest
+	(*Record)(nil),                 // 49: zeta.v1.Record
+	(*WriteResult)(nil),            // 50: zeta.v1.WriteResult
+	(*TxnFailure)(nil),             // 51: zeta.v1.TxnFailure
+	(*TxnResponse)(nil),            // 52: zeta.v1.TxnResponse
+	(*GetResponse)(nil),            // 53: zeta.v1.GetResponse
+	(*GetManyResponse)(nil),        // 54: zeta.v1.GetManyResponse
+	(*WriteManyResponse)(nil),      // 55: zeta.v1.WriteManyResponse
+	(*DeleteRangeResponse)(nil),    // 56: zeta.v1.DeleteRangeResponse
+	(*ScanItem)(nil),               // 57: zeta.v1.ScanItem
+	(*ScanResponse)(nil),           // 58: zeta.v1.ScanResponse
+	(*Error)(nil),                  // 59: zeta.v1.Error
+	(*Response)(nil),               // 60: zeta.v1.Response
+	(*Frame)(nil),                  // 61: zeta.v1.Frame
 }
 var file_zeta_v1_zeta_proto_depIdxs = []int32{
 	2,   // 0: zeta.v1.Component.null:type_name -> zeta.v1.Empty
@@ -5434,109 +5546,113 @@ var file_zeta_v1_zeta_proto_depIdxs = []int32{
 	7,   // 12: zeta.v1.PutRequest.cond:type_name -> zeta.v1.Condition
 	4,   // 13: zeta.v1.AddRequest.pk:type_name -> zeta.v1.Tuple
 	7,   // 14: zeta.v1.AddRequest.cond:type_name -> zeta.v1.Condition
-	4,   // 15: zeta.v1.AddKeysRequest.pk:type_name -> zeta.v1.Tuple
-	5,   // 16: zeta.v1.AddKeysRequest.keys:type_name -> zeta.v1.IndexKey
-	7,   // 17: zeta.v1.AddKeysRequest.cond:type_name -> zeta.v1.Condition
-	4,   // 18: zeta.v1.RemoveKeysRequest.pk:type_name -> zeta.v1.Tuple
-	5,   // 19: zeta.v1.RemoveKeysRequest.keys:type_name -> zeta.v1.IndexKey
-	7,   // 20: zeta.v1.RemoveKeysRequest.cond:type_name -> zeta.v1.Condition
-	4,   // 21: zeta.v1.DeleteRequest.pk:type_name -> zeta.v1.Tuple
-	7,   // 22: zeta.v1.DeleteRequest.cond:type_name -> zeta.v1.Condition
-	17,  // 23: zeta.v1.TxnRequest.conditions:type_name -> zeta.v1.TxnCondition
-	19,  // 24: zeta.v1.TxnRequest.ops:type_name -> zeta.v1.TxnOp
-	4,   // 25: zeta.v1.TxnCondition.pk:type_name -> zeta.v1.Tuple
-	18,  // 26: zeta.v1.TxnCondition.unique:type_name -> zeta.v1.UniqueKey
-	7,   // 27: zeta.v1.TxnCondition.cond:type_name -> zeta.v1.Condition
-	4,   // 28: zeta.v1.UniqueKey.key:type_name -> zeta.v1.Tuple
-	11,  // 29: zeta.v1.TxnOp.put:type_name -> zeta.v1.PutRequest
-	13,  // 30: zeta.v1.TxnOp.add_keys:type_name -> zeta.v1.AddKeysRequest
-	14,  // 31: zeta.v1.TxnOp.remove_keys:type_name -> zeta.v1.RemoveKeysRequest
-	15,  // 32: zeta.v1.TxnOp.delete:type_name -> zeta.v1.DeleteRequest
-	12,  // 33: zeta.v1.TxnOp.add:type_name -> zeta.v1.AddRequest
-	4,   // 34: zeta.v1.GetRequest.pk:type_name -> zeta.v1.Tuple
-	4,   // 35: zeta.v1.GetManyRequest.pks:type_name -> zeta.v1.Tuple
-	30,  // 36: zeta.v1.WriteManyRequest.ops:type_name -> zeta.v1.Request
-	8,   // 37: zeta.v1.DeleteRangeRequest.start:type_name -> zeta.v1.Bound
-	8,   // 38: zeta.v1.DeleteRangeRequest.end:type_name -> zeta.v1.Bound
-	4,   // 39: zeta.v1.GetByRequest.key:type_name -> zeta.v1.Tuple
-	8,   // 40: zeta.v1.ScanRequest.start:type_name -> zeta.v1.Bound
-	8,   // 41: zeta.v1.ScanRequest.end:type_name -> zeta.v1.Bound
-	8,   // 42: zeta.v1.ChangesRequest.start:type_name -> zeta.v1.Bound
-	8,   // 43: zeta.v1.ChangesRequest.end:type_name -> zeta.v1.Bound
-	2,   // 44: zeta.v1.ChangesRequest.beginning:type_name -> zeta.v1.Empty
-	2,   // 45: zeta.v1.ChangesRequest.now:type_name -> zeta.v1.Empty
-	4,   // 46: zeta.v1.ChangeEvent.pk:type_name -> zeta.v1.Tuple
-	48,  // 47: zeta.v1.ChangeEvent.record:type_name -> zeta.v1.Record
-	27,  // 48: zeta.v1.ChangesResponse.changes:type_name -> zeta.v1.ChangeEvent
-	46,  // 49: zeta.v1.Request.origin:type_name -> zeta.v1.Origin
-	29,  // 50: zeta.v1.Request.read:type_name -> zeta.v1.ReadMode
-	9,   // 51: zeta.v1.Request.create_keyspace:type_name -> zeta.v1.CreateKeyspaceRequest
-	10,  // 52: zeta.v1.Request.create_index:type_name -> zeta.v1.CreateIndexRequest
-	11,  // 53: zeta.v1.Request.put:type_name -> zeta.v1.PutRequest
-	13,  // 54: zeta.v1.Request.add_keys:type_name -> zeta.v1.AddKeysRequest
-	14,  // 55: zeta.v1.Request.remove_keys:type_name -> zeta.v1.RemoveKeysRequest
-	15,  // 56: zeta.v1.Request.delete:type_name -> zeta.v1.DeleteRequest
-	20,  // 57: zeta.v1.Request.get:type_name -> zeta.v1.GetRequest
-	24,  // 58: zeta.v1.Request.get_by:type_name -> zeta.v1.GetByRequest
-	25,  // 59: zeta.v1.Request.scan:type_name -> zeta.v1.ScanRequest
-	16,  // 60: zeta.v1.Request.txn:type_name -> zeta.v1.TxnRequest
-	47,  // 61: zeta.v1.Request.register_session:type_name -> zeta.v1.RegisterSessionRequest
-	12,  // 62: zeta.v1.Request.add:type_name -> zeta.v1.AddRequest
-	40,  // 63: zeta.v1.Request.topology:type_name -> zeta.v1.TopologyRequest
-	26,  // 64: zeta.v1.Request.changes:type_name -> zeta.v1.ChangesRequest
-	43,  // 65: zeta.v1.Request.nodes:type_name -> zeta.v1.NodesRequest
-	21,  // 66: zeta.v1.Request.get_many:type_name -> zeta.v1.GetManyRequest
-	22,  // 67: zeta.v1.Request.write_many:type_name -> zeta.v1.WriteManyRequest
-	23,  // 68: zeta.v1.Request.delete_range:type_name -> zeta.v1.DeleteRangeRequest
-	31,  // 69: zeta.v1.Request.cross:type_name -> zeta.v1.CrossRequest
-	32,  // 70: zeta.v1.CrossRequest.prepare:type_name -> zeta.v1.CrossPrepare
-	33,  // 71: zeta.v1.CrossRequest.resolve:type_name -> zeta.v1.CrossResolve
-	34,  // 72: zeta.v1.CrossRequest.recover:type_name -> zeta.v1.CrossRecover
-	35,  // 73: zeta.v1.CrossRequest.forget:type_name -> zeta.v1.CrossForget
-	16,  // 74: zeta.v1.CrossPrepare.part:type_name -> zeta.v1.TxnRequest
-	37,  // 75: zeta.v1.CrossResponse.prepared:type_name -> zeta.v1.CrossPrepared
-	51,  // 76: zeta.v1.CrossResponse.aborted:type_name -> zeta.v1.TxnResponse
-	38,  // 77: zeta.v1.CrossResponse.locked:type_name -> zeta.v1.CrossLocked
-	39,  // 78: zeta.v1.CrossResponse.decided:type_name -> zeta.v1.CrossDecided
-	2,   // 79: zeta.v1.CrossResponse.done:type_name -> zeta.v1.Empty
-	49,  // 80: zeta.v1.CrossPrepared.results:type_name -> zeta.v1.WriteResult
-	49,  // 81: zeta.v1.CrossDecided.results:type_name -> zeta.v1.WriteResult
-	42,  // 82: zeta.v1.TopologyResponse.placements:type_name -> zeta.v1.Placement
-	1,   // 83: zeta.v1.NodesRequest.action:type_name -> zeta.v1.NodesRequest.Action
-	45,  // 84: zeta.v1.NodesResponse.nodes:type_name -> zeta.v1.Node
-	4,   // 85: zeta.v1.Record.pk:type_name -> zeta.v1.Tuple
-	5,   // 86: zeta.v1.Record.keys:type_name -> zeta.v1.IndexKey
-	58,  // 87: zeta.v1.TxnFailure.error:type_name -> zeta.v1.Error
-	49,  // 88: zeta.v1.TxnResponse.results:type_name -> zeta.v1.WriteResult
-	50,  // 89: zeta.v1.TxnResponse.failed:type_name -> zeta.v1.TxnFailure
-	48,  // 90: zeta.v1.GetResponse.record:type_name -> zeta.v1.Record
-	52,  // 91: zeta.v1.GetManyResponse.records:type_name -> zeta.v1.GetResponse
-	59,  // 92: zeta.v1.WriteManyResponse.results:type_name -> zeta.v1.Response
-	8,   // 93: zeta.v1.DeleteRangeResponse.next:type_name -> zeta.v1.Bound
-	4,   // 94: zeta.v1.ScanItem.key:type_name -> zeta.v1.Tuple
-	48,  // 95: zeta.v1.ScanItem.record:type_name -> zeta.v1.Record
-	56,  // 96: zeta.v1.ScanResponse.items:type_name -> zeta.v1.ScanItem
-	0,   // 97: zeta.v1.Error.code:type_name -> zeta.v1.ErrorCode
-	58,  // 98: zeta.v1.Response.error:type_name -> zeta.v1.Error
-	2,   // 99: zeta.v1.Response.ok:type_name -> zeta.v1.Empty
-	49,  // 100: zeta.v1.Response.write:type_name -> zeta.v1.WriteResult
-	52,  // 101: zeta.v1.Response.get:type_name -> zeta.v1.GetResponse
-	57,  // 102: zeta.v1.Response.scan:type_name -> zeta.v1.ScanResponse
-	51,  // 103: zeta.v1.Response.txn:type_name -> zeta.v1.TxnResponse
-	41,  // 104: zeta.v1.Response.topology:type_name -> zeta.v1.TopologyResponse
-	36,  // 105: zeta.v1.Response.cross:type_name -> zeta.v1.CrossResponse
-	28,  // 106: zeta.v1.Response.changes:type_name -> zeta.v1.ChangesResponse
-	44,  // 107: zeta.v1.Response.nodes:type_name -> zeta.v1.NodesResponse
-	53,  // 108: zeta.v1.Response.get_many:type_name -> zeta.v1.GetManyResponse
-	54,  // 109: zeta.v1.Response.write_many:type_name -> zeta.v1.WriteManyResponse
-	55,  // 110: zeta.v1.Response.delete_range:type_name -> zeta.v1.DeleteRangeResponse
-	30,  // 111: zeta.v1.Frame.request:type_name -> zeta.v1.Request
-	59,  // 112: zeta.v1.Frame.response:type_name -> zeta.v1.Response
-	113, // [113:113] is the sub-list for method output_type
-	113, // [113:113] is the sub-list for method input_type
-	113, // [113:113] is the sub-list for extension type_name
-	113, // [113:113] is the sub-list for extension extendee
-	0,   // [0:113] is the sub-list for field type_name
+	4,   // 15: zeta.v1.SetTtlRequest.pk:type_name -> zeta.v1.Tuple
+	7,   // 16: zeta.v1.SetTtlRequest.cond:type_name -> zeta.v1.Condition
+	4,   // 17: zeta.v1.AddKeysRequest.pk:type_name -> zeta.v1.Tuple
+	5,   // 18: zeta.v1.AddKeysRequest.keys:type_name -> zeta.v1.IndexKey
+	7,   // 19: zeta.v1.AddKeysRequest.cond:type_name -> zeta.v1.Condition
+	4,   // 20: zeta.v1.RemoveKeysRequest.pk:type_name -> zeta.v1.Tuple
+	5,   // 21: zeta.v1.RemoveKeysRequest.keys:type_name -> zeta.v1.IndexKey
+	7,   // 22: zeta.v1.RemoveKeysRequest.cond:type_name -> zeta.v1.Condition
+	4,   // 23: zeta.v1.DeleteRequest.pk:type_name -> zeta.v1.Tuple
+	7,   // 24: zeta.v1.DeleteRequest.cond:type_name -> zeta.v1.Condition
+	18,  // 25: zeta.v1.TxnRequest.conditions:type_name -> zeta.v1.TxnCondition
+	20,  // 26: zeta.v1.TxnRequest.ops:type_name -> zeta.v1.TxnOp
+	4,   // 27: zeta.v1.TxnCondition.pk:type_name -> zeta.v1.Tuple
+	19,  // 28: zeta.v1.TxnCondition.unique:type_name -> zeta.v1.UniqueKey
+	7,   // 29: zeta.v1.TxnCondition.cond:type_name -> zeta.v1.Condition
+	4,   // 30: zeta.v1.UniqueKey.key:type_name -> zeta.v1.Tuple
+	11,  // 31: zeta.v1.TxnOp.put:type_name -> zeta.v1.PutRequest
+	14,  // 32: zeta.v1.TxnOp.add_keys:type_name -> zeta.v1.AddKeysRequest
+	15,  // 33: zeta.v1.TxnOp.remove_keys:type_name -> zeta.v1.RemoveKeysRequest
+	16,  // 34: zeta.v1.TxnOp.delete:type_name -> zeta.v1.DeleteRequest
+	12,  // 35: zeta.v1.TxnOp.add:type_name -> zeta.v1.AddRequest
+	13,  // 36: zeta.v1.TxnOp.set_ttl:type_name -> zeta.v1.SetTtlRequest
+	4,   // 37: zeta.v1.GetRequest.pk:type_name -> zeta.v1.Tuple
+	4,   // 38: zeta.v1.GetManyRequest.pks:type_name -> zeta.v1.Tuple
+	31,  // 39: zeta.v1.WriteManyRequest.ops:type_name -> zeta.v1.Request
+	8,   // 40: zeta.v1.DeleteRangeRequest.start:type_name -> zeta.v1.Bound
+	8,   // 41: zeta.v1.DeleteRangeRequest.end:type_name -> zeta.v1.Bound
+	4,   // 42: zeta.v1.GetByRequest.key:type_name -> zeta.v1.Tuple
+	8,   // 43: zeta.v1.ScanRequest.start:type_name -> zeta.v1.Bound
+	8,   // 44: zeta.v1.ScanRequest.end:type_name -> zeta.v1.Bound
+	8,   // 45: zeta.v1.ChangesRequest.start:type_name -> zeta.v1.Bound
+	8,   // 46: zeta.v1.ChangesRequest.end:type_name -> zeta.v1.Bound
+	2,   // 47: zeta.v1.ChangesRequest.beginning:type_name -> zeta.v1.Empty
+	2,   // 48: zeta.v1.ChangesRequest.now:type_name -> zeta.v1.Empty
+	4,   // 49: zeta.v1.ChangeEvent.pk:type_name -> zeta.v1.Tuple
+	49,  // 50: zeta.v1.ChangeEvent.record:type_name -> zeta.v1.Record
+	28,  // 51: zeta.v1.ChangesResponse.changes:type_name -> zeta.v1.ChangeEvent
+	47,  // 52: zeta.v1.Request.origin:type_name -> zeta.v1.Origin
+	30,  // 53: zeta.v1.Request.read:type_name -> zeta.v1.ReadMode
+	9,   // 54: zeta.v1.Request.create_keyspace:type_name -> zeta.v1.CreateKeyspaceRequest
+	10,  // 55: zeta.v1.Request.create_index:type_name -> zeta.v1.CreateIndexRequest
+	11,  // 56: zeta.v1.Request.put:type_name -> zeta.v1.PutRequest
+	14,  // 57: zeta.v1.Request.add_keys:type_name -> zeta.v1.AddKeysRequest
+	15,  // 58: zeta.v1.Request.remove_keys:type_name -> zeta.v1.RemoveKeysRequest
+	16,  // 59: zeta.v1.Request.delete:type_name -> zeta.v1.DeleteRequest
+	21,  // 60: zeta.v1.Request.get:type_name -> zeta.v1.GetRequest
+	25,  // 61: zeta.v1.Request.get_by:type_name -> zeta.v1.GetByRequest
+	26,  // 62: zeta.v1.Request.scan:type_name -> zeta.v1.ScanRequest
+	17,  // 63: zeta.v1.Request.txn:type_name -> zeta.v1.TxnRequest
+	48,  // 64: zeta.v1.Request.register_session:type_name -> zeta.v1.RegisterSessionRequest
+	12,  // 65: zeta.v1.Request.add:type_name -> zeta.v1.AddRequest
+	41,  // 66: zeta.v1.Request.topology:type_name -> zeta.v1.TopologyRequest
+	27,  // 67: zeta.v1.Request.changes:type_name -> zeta.v1.ChangesRequest
+	44,  // 68: zeta.v1.Request.nodes:type_name -> zeta.v1.NodesRequest
+	22,  // 69: zeta.v1.Request.get_many:type_name -> zeta.v1.GetManyRequest
+	23,  // 70: zeta.v1.Request.write_many:type_name -> zeta.v1.WriteManyRequest
+	24,  // 71: zeta.v1.Request.delete_range:type_name -> zeta.v1.DeleteRangeRequest
+	13,  // 72: zeta.v1.Request.set_ttl:type_name -> zeta.v1.SetTtlRequest
+	32,  // 73: zeta.v1.Request.cross:type_name -> zeta.v1.CrossRequest
+	33,  // 74: zeta.v1.CrossRequest.prepare:type_name -> zeta.v1.CrossPrepare
+	34,  // 75: zeta.v1.CrossRequest.resolve:type_name -> zeta.v1.CrossResolve
+	35,  // 76: zeta.v1.CrossRequest.recover:type_name -> zeta.v1.CrossRecover
+	36,  // 77: zeta.v1.CrossRequest.forget:type_name -> zeta.v1.CrossForget
+	17,  // 78: zeta.v1.CrossPrepare.part:type_name -> zeta.v1.TxnRequest
+	38,  // 79: zeta.v1.CrossResponse.prepared:type_name -> zeta.v1.CrossPrepared
+	52,  // 80: zeta.v1.CrossResponse.aborted:type_name -> zeta.v1.TxnResponse
+	39,  // 81: zeta.v1.CrossResponse.locked:type_name -> zeta.v1.CrossLocked
+	40,  // 82: zeta.v1.CrossResponse.decided:type_name -> zeta.v1.CrossDecided
+	2,   // 83: zeta.v1.CrossResponse.done:type_name -> zeta.v1.Empty
+	50,  // 84: zeta.v1.CrossPrepared.results:type_name -> zeta.v1.WriteResult
+	50,  // 85: zeta.v1.CrossDecided.results:type_name -> zeta.v1.WriteResult
+	43,  // 86: zeta.v1.TopologyResponse.placements:type_name -> zeta.v1.Placement
+	1,   // 87: zeta.v1.NodesRequest.action:type_name -> zeta.v1.NodesRequest.Action
+	46,  // 88: zeta.v1.NodesResponse.nodes:type_name -> zeta.v1.Node
+	4,   // 89: zeta.v1.Record.pk:type_name -> zeta.v1.Tuple
+	5,   // 90: zeta.v1.Record.keys:type_name -> zeta.v1.IndexKey
+	59,  // 91: zeta.v1.TxnFailure.error:type_name -> zeta.v1.Error
+	50,  // 92: zeta.v1.TxnResponse.results:type_name -> zeta.v1.WriteResult
+	51,  // 93: zeta.v1.TxnResponse.failed:type_name -> zeta.v1.TxnFailure
+	49,  // 94: zeta.v1.GetResponse.record:type_name -> zeta.v1.Record
+	53,  // 95: zeta.v1.GetManyResponse.records:type_name -> zeta.v1.GetResponse
+	60,  // 96: zeta.v1.WriteManyResponse.results:type_name -> zeta.v1.Response
+	8,   // 97: zeta.v1.DeleteRangeResponse.next:type_name -> zeta.v1.Bound
+	4,   // 98: zeta.v1.ScanItem.key:type_name -> zeta.v1.Tuple
+	49,  // 99: zeta.v1.ScanItem.record:type_name -> zeta.v1.Record
+	57,  // 100: zeta.v1.ScanResponse.items:type_name -> zeta.v1.ScanItem
+	0,   // 101: zeta.v1.Error.code:type_name -> zeta.v1.ErrorCode
+	59,  // 102: zeta.v1.Response.error:type_name -> zeta.v1.Error
+	2,   // 103: zeta.v1.Response.ok:type_name -> zeta.v1.Empty
+	50,  // 104: zeta.v1.Response.write:type_name -> zeta.v1.WriteResult
+	53,  // 105: zeta.v1.Response.get:type_name -> zeta.v1.GetResponse
+	58,  // 106: zeta.v1.Response.scan:type_name -> zeta.v1.ScanResponse
+	52,  // 107: zeta.v1.Response.txn:type_name -> zeta.v1.TxnResponse
+	42,  // 108: zeta.v1.Response.topology:type_name -> zeta.v1.TopologyResponse
+	37,  // 109: zeta.v1.Response.cross:type_name -> zeta.v1.CrossResponse
+	29,  // 110: zeta.v1.Response.changes:type_name -> zeta.v1.ChangesResponse
+	45,  // 111: zeta.v1.Response.nodes:type_name -> zeta.v1.NodesResponse
+	54,  // 112: zeta.v1.Response.get_many:type_name -> zeta.v1.GetManyResponse
+	55,  // 113: zeta.v1.Response.write_many:type_name -> zeta.v1.WriteManyResponse
+	56,  // 114: zeta.v1.Response.delete_range:type_name -> zeta.v1.DeleteRangeResponse
+	31,  // 115: zeta.v1.Frame.request:type_name -> zeta.v1.Request
+	60,  // 116: zeta.v1.Frame.response:type_name -> zeta.v1.Response
+	117, // [117:117] is the sub-list for method output_type
+	117, // [117:117] is the sub-list for method input_type
+	117, // [117:117] is the sub-list for extension type_name
+	117, // [117:117] is the sub-list for extension extendee
+	0,   // [0:117] is the sub-list for field type_name
 }
 
 func init() { file_zeta_v1_zeta_proto_init() }
@@ -5568,30 +5684,32 @@ func file_zeta_v1_zeta_proto_init() {
 	file_zeta_v1_zeta_proto_msgTypes[7].OneofWrappers = []any{}
 	file_zeta_v1_zeta_proto_msgTypes[9].OneofWrappers = []any{}
 	file_zeta_v1_zeta_proto_msgTypes[10].OneofWrappers = []any{}
-	file_zeta_v1_zeta_proto_msgTypes[15].OneofWrappers = []any{
+	file_zeta_v1_zeta_proto_msgTypes[11].OneofWrappers = []any{}
+	file_zeta_v1_zeta_proto_msgTypes[16].OneofWrappers = []any{
 		(*TxnCondition_Pk)(nil),
 		(*TxnCondition_Unique)(nil),
 	}
-	file_zeta_v1_zeta_proto_msgTypes[17].OneofWrappers = []any{
+	file_zeta_v1_zeta_proto_msgTypes[18].OneofWrappers = []any{
 		(*TxnOp_Put)(nil),
 		(*TxnOp_AddKeys)(nil),
 		(*TxnOp_RemoveKeys)(nil),
 		(*TxnOp_Delete)(nil),
 		(*TxnOp_Add)(nil),
+		(*TxnOp_SetTtl)(nil),
 	}
-	file_zeta_v1_zeta_proto_msgTypes[24].OneofWrappers = []any{
+	file_zeta_v1_zeta_proto_msgTypes[25].OneofWrappers = []any{
 		(*ChangesRequest_Beginning)(nil),
 		(*ChangesRequest_Now)(nil),
 		(*ChangesRequest_Timestamp)(nil),
 		(*ChangesRequest_Cursor)(nil),
 	}
-	file_zeta_v1_zeta_proto_msgTypes[26].OneofWrappers = []any{}
-	file_zeta_v1_zeta_proto_msgTypes[27].OneofWrappers = []any{
+	file_zeta_v1_zeta_proto_msgTypes[27].OneofWrappers = []any{}
+	file_zeta_v1_zeta_proto_msgTypes[28].OneofWrappers = []any{
 		(*ReadMode_Session)(nil),
 		(*ReadMode_BoundedMs)(nil),
 		(*ReadMode_AsOf)(nil),
 	}
-	file_zeta_v1_zeta_proto_msgTypes[28].OneofWrappers = []any{
+	file_zeta_v1_zeta_proto_msgTypes[29].OneofWrappers = []any{
 		(*Request_CreateKeyspace)(nil),
 		(*Request_CreateIndex)(nil),
 		(*Request_Put)(nil),
@@ -5610,26 +5728,27 @@ func file_zeta_v1_zeta_proto_init() {
 		(*Request_GetMany)(nil),
 		(*Request_WriteMany)(nil),
 		(*Request_DeleteRange)(nil),
+		(*Request_SetTtl)(nil),
 		(*Request_Cross)(nil),
 	}
-	file_zeta_v1_zeta_proto_msgTypes[29].OneofWrappers = []any{
+	file_zeta_v1_zeta_proto_msgTypes[30].OneofWrappers = []any{
 		(*CrossRequest_Prepare)(nil),
 		(*CrossRequest_Resolve)(nil),
 		(*CrossRequest_Recover)(nil),
 		(*CrossRequest_Forget)(nil),
 	}
-	file_zeta_v1_zeta_proto_msgTypes[34].OneofWrappers = []any{
+	file_zeta_v1_zeta_proto_msgTypes[35].OneofWrappers = []any{
 		(*CrossResponse_Prepared)(nil),
 		(*CrossResponse_Aborted)(nil),
 		(*CrossResponse_Locked)(nil),
 		(*CrossResponse_Decided)(nil),
 		(*CrossResponse_Done)(nil),
 	}
-	file_zeta_v1_zeta_proto_msgTypes[35].OneofWrappers = []any{}
-	file_zeta_v1_zeta_proto_msgTypes[40].OneofWrappers = []any{}
-	file_zeta_v1_zeta_proto_msgTypes[46].OneofWrappers = []any{}
-	file_zeta_v1_zeta_proto_msgTypes[56].OneofWrappers = []any{}
-	file_zeta_v1_zeta_proto_msgTypes[57].OneofWrappers = []any{
+	file_zeta_v1_zeta_proto_msgTypes[36].OneofWrappers = []any{}
+	file_zeta_v1_zeta_proto_msgTypes[41].OneofWrappers = []any{}
+	file_zeta_v1_zeta_proto_msgTypes[47].OneofWrappers = []any{}
+	file_zeta_v1_zeta_proto_msgTypes[57].OneofWrappers = []any{}
+	file_zeta_v1_zeta_proto_msgTypes[58].OneofWrappers = []any{
 		(*Response_Error)(nil),
 		(*Response_Ok)(nil),
 		(*Response_Write)(nil),
@@ -5644,7 +5763,7 @@ func file_zeta_v1_zeta_proto_init() {
 		(*Response_WriteMany)(nil),
 		(*Response_DeleteRange)(nil),
 	}
-	file_zeta_v1_zeta_proto_msgTypes[58].OneofWrappers = []any{
+	file_zeta_v1_zeta_proto_msgTypes[59].OneofWrappers = []any{
 		(*Frame_Request)(nil),
 		(*Frame_Response)(nil),
 	}
@@ -5654,7 +5773,7 @@ func file_zeta_v1_zeta_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_zeta_v1_zeta_proto_rawDesc), len(file_zeta_v1_zeta_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   59,
+			NumMessages:   60,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

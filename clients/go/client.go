@@ -269,12 +269,25 @@ func (c *Client) Put(ctx context.Context, keyspace string, pk Tuple, value []byt
 }
 
 // PutWithTTL is [Client.Put] of a record that is gone once ttl has passed,
-// to the millisecond.
+// to the millisecond. [Client.SetTTL] changes only the time to live.
 func (c *Client) PutWithTTL(ctx context.Context, keyspace string, pk Tuple, value []byte, ttl time.Duration) (version uint64, err error) {
 	if ttl == 0 { // In a Put, zero means never.
 		return 0, invalid("a time to live of zero")
 	}
 	o, err := c.Write(ctx, Put{Keyspace: keyspace, PK: pk, Value: value, TTL: ttl})
+	return o.Version, err
+}
+
+// SetTTL lets an existing record expire once ttl has passed from now,
+// whenever it was to expire before. Its value, index keys and version stay.
+// It returns the version, and fails with [ErrNotFound] if the record is
+// missing or has expired. To keep a record for good, [Client.Write] a [SetTTL]
+// with no TTL.
+func (c *Client) SetTTL(ctx context.Context, keyspace string, pk Tuple, ttl time.Duration) (version uint64, err error) {
+	if ttl == 0 { // In a SetTTL, zero means never.
+		return 0, invalid("a time to live of zero")
+	}
+	o, err := c.Write(ctx, SetTTL{Keyspace: keyspace, PK: pk, TTL: ttl})
 	return o.Version, err
 }
 
