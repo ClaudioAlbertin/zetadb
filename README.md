@@ -148,7 +148,7 @@ cargo run --release -p zeta-server -- --listen 127.0.0.1:7402 --data n2 --id 2 -
 cargo run --release -p zeta-server -- --listen 127.0.0.1:7403 --data n3 --id 3 --peers 1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403
 ```
 
-Use the Rust client in `crates/zeta-client`. Clients for other languages,
+Use the Rust client in `clients/rust`. Clients for other languages,
 starting with Go, are planned.
 
 ## License

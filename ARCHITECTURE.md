@@ -186,6 +186,10 @@ goes: code that must be deterministic stays apart from code that talks to
 the network and the disk. The deterministic crates run unchanged inside
 the simulator (§6).
 
+What applications import lives in `clients/`, one folder per language:
+`zeta-client` is `clients/rust`. What runs as a program, and the
+libraries behind it, lives in `crates/` (E-0214).
+
 ```mermaid
 flowchart BT
   subgraph DET["deterministic: runs under the simulator"]

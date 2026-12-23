@@ -82,7 +82,7 @@ async fn main() -> Result<(), Error> {
 ```
 
 A longer tour that uses most of this guide is
-[`crates/zeta-client/examples/tour.rs`](../crates/zeta-client/examples/tour.rs).
+[`clients/rust/examples/tour.rs`](../clients/rust/examples/tour.rs).
 It compiles with the rest of the code; run it against the server above
 with:
 

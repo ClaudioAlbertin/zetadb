@@ -6778,3 +6778,15 @@ runs; scans of 100 records at 2,000/s 0.313 ms (0.317) and 0.483 ms
 A randomized test finds little here unless expired records pile up, which
 random writes alone almost never cause. The tests now write bursts of
 records that expire at once, to keep entries busy while others wait.
+
+## E-0214 · 2026-12-23 · Decision · Client libraries live together, in `clients/`
+
+The Rust client moved from `crates/zeta-client` to `clients/rust`, to make
+room for clients in other languages beside it. The owner chose this over a
+repository for each. `clients/` holds what applications import, and
+`crates/` the programs and the libraries behind them.
+
+One repository, because a change to the protocol then reaches the server
+and every client in one commit, and each client is tested against the
+server it was built with. The crate keeps its name and stays in the
+workspace. Entries before this one name the old path.
