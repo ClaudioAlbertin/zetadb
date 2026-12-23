@@ -85,19 +85,20 @@ let v = db.set_ttl("sessions", key![token], None).await?;
 let existed = db.delete("users", key![1]).await?;
 ```
 
-**Transactions.** An aborted one is an error in both, so that it cannot pass
+**Transactions.** `Require` names a record and a condition on it; if that does
+not hold, nothing is applied. An aborted one is an error in both, so that it cannot pass
 for a commit.
 
 ```go
 _, err = db.Txn(ctx,
-	zeta.Check("carts", zeta.Key(user), zeta.IfVersion(cart.Version)),
+	zeta.Require("carts", zeta.Key(user), zeta.IfVersion(cart.Version)),
 	zeta.IncrementOp("credit", zeta.Key(user), -price, zeta.Min(0)),
 	zeta.InsertOp("orders", zeta.Key(user, id), order))
 ```
 
 ```rust
 db.txn()
-    .check("carts", key![user], Condition::VersionIs(cart.version))
+    .require("carts", key![user], Condition::VersionIs(cart.version))
     .op(Op::increment("credit", key![user], -price).min(0))
     .op(Op::insert("orders", key![user, id], order))
     .await?;
@@ -106,7 +107,7 @@ db.txn()
 The same operations go to `WriteMany` and `Load`.
 
 **Reads.** `Get` takes a primary key or a key of a unique index, so there is
-no `GetBy`; so does the `Check` of a transaction. Writes take a primary key
+no `GetBy`; so does the `Require` of a transaction. Writes take a primary key
 only, which the compiler enforces.
 
 A scan's `Limit` is how many records it returns in all; the client fetches
@@ -190,7 +191,8 @@ loop {
 
 ## The website
 
-Five things change. Indexes are named `email` and `status`. `Add` becomes
+Six things change. Indexes are named `email` and `status`. `Check` becomes
+`Require`. `Add` becomes
 `Increment`. `Put` with `IfNotExists` becomes `Insert`. The scans
 use `KeyPrefix` and `IndexPrefix` instead of `Prefix` and `ByIndex`. The
 feed loop gets an error and a type switch. The rest work as shown.
