@@ -1159,9 +1159,15 @@ impl Sim {
                 want = Some(m);
                 break;
             }
+            // The deletion of an expired record comes later (R-CDC-3).
+            let mut held = c.state[i].clone();
+            held.retain(|_, r| {
+                r.expires_at_ms
+                    .is_none_or(|t| t > zeta_core::hlc::millis(w))
+            });
             match want {
                 Some(m) => assert_eq!(
-                    c.state[i], m,
+                    held, m,
                     "seed {seed}: feed {} of range {} at watermark {w}",
                     f.keyspace, f.range
                 ),
@@ -1766,14 +1772,15 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     (installs, sim.crashes, ops, sim.transfers, sim.stats)
 }
 
-/// In an idle range, whose leader otherwise proposes about once a second,
-/// a record is there until its expiry and gone from every replica soon
-/// after.
-// spec: R-API-9, R-TXN-10
+/// An idle range deletes the records that expire along with the entry its
+/// leader proposes about once a second anyway, and a backlog of more than
+/// one entry may delete soon after, on every replica.
+// spec: R-API-9, R-TXN-10, R-LAT-3
 #[test]
-fn a_record_expires_on_time_in_an_idle_range() {
+fn an_idle_range_deletes_what_has_expired() {
     const TTL_MS: u64 = 300;
-    for seed in seeds(8) {
+    const BACKLOG: u64 = 3_500;
+    for seed in seeds(6) {
         let mut sim = Sim::new(seed);
         sim.faults = false;
         sim.fresh = false;
@@ -1781,53 +1788,56 @@ fn a_record_expires_on_time_in_an_idle_range() {
         for _ in 0..2_000 {
             sim.step();
         }
-        for round in 0..4 {
+        for (round, records) in [1, BACKLOG].into_iter().enumerate() {
             // At different points between the leader's own proposals.
-            for _ in 0..round * 230 {
+            for _ in 0..round * 430 {
                 sim.step();
             }
-            let ctx = format!("seed {seed} round {round}");
+            let ctx = format!("seed {seed}, {records} records");
             let range = RANGES[1];
             let leader = sim.leader(range).expect("a settled range has a leader");
-            let put = WriteOp::Put {
+            let put = |pk: u64| WriteOp::Put {
                 keyspace: KS.into(),
-                pk: tuple![0u64],
+                pk: tuple![1_000 + pk],
                 value: 7u64.to_be_bytes().to_vec(),
                 keys: None,
                 cond: None,
                 ttl_ms: Some(TTL_MS),
             };
-            let op = Prepared::new(BatchOp::Write(put), None);
+            let ops: Vec<_> = (0..records)
+                .map(|pk| {
+                    let op = Prepared::new(BatchOp::Write(put(pk)), None);
+                    ((1 << 40) + pk, op)
+                })
+                .collect();
             let store = sim.store(leader).unwrap();
             let mut x = store.replica_mut(range).unwrap();
-            x.propose(Proposal::Write(vec![(1 << 40, op)]));
+            x.propose(Proposal::Write(ops));
             drop(x);
-            let holds = |sim: &mut Sim, id| {
+            let stored = |sim: &mut Sim, id| {
                 let x = sim.store(id).unwrap().replica(range).unwrap();
-                x.db().get(KS, &tuple![0u64]).unwrap().is_some()
+                x.db().check_expiries().unwrap() as u64
             };
             let start = sim.now;
-            while !holds(&mut sim, leader) {
+            while stored(&mut sim, leader) < records {
                 sim.step();
-                assert!(sim.now < start + 100, "{ctx}: the put commits");
+                assert!(sim.now < start + 200, "{ctx}: the puts commit");
             }
-            while holds(&mut sim, leader) {
+            while stored(&mut sim, leader) > 0 {
                 sim.step();
-                assert!(sim.now < start + 2_000, "{ctx}: the record expires");
+                assert!(sim.now < start + 5_000, "{ctx}: they are deleted");
             }
             let took = sim.now - start;
             // The leader's clock may jump to a node's that is ahead, before
-            // the put or after it (R-TXN-7). Then a tick, and a commit.
-            let bounds = TTL_MS - MAX_SKEW_MS..TTL_MS + MAX_SKEW_MS + 10 * TICK_MS;
-            assert!(
-                bounds.contains(&took),
-                "{ctx}: the record expired after {took} ms"
-            );
+            // the puts or after them (R-TXN-7). Then its next entry, and a
+            // tick and a commit for each further thousand.
+            let bounds = TTL_MS - MAX_SKEW_MS..TTL_MS + MAX_SKEW_MS + 1_000 + 20 * TICK_MS;
+            assert!(bounds.contains(&took), "{ctx}: deleted after {took} ms");
             for _ in 0..100 {
                 sim.step();
             }
             for id in 1..=NODES {
-                assert!(!holds(&mut sim, id), "{ctx}: node {id} still has it");
+                assert_eq!(stored(&mut sim, id), 0, "{ctx}: on node {id}");
             }
         }
     }

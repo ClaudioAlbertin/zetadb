@@ -329,7 +329,7 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
             catalog_changes: 0,
             sessions,
             last_version: meta_u64(LAST_VERSION)?,
-            next_expiry_ms: expiry::first_expiry(&view, sys)?,
+            next_expiry_ms: expiry::first_expiry(&view, sys, 0)?,
             expiry_passed_locked: false,
             applied: meta_u64(APPLIED_INDEX)?,
             locks,
@@ -625,7 +625,7 @@ mod tests {
         assert_eq!(db.lock_count(), 0);
         assert!(locks, "taken while a part held a key");
         assert!(matches!(
-            db.get_in(&before, locks, "k", &pk),
+            db.get_in(&before, locks, 200, "k", &pk),
             Err(Error::Locked { id: 5, .. })
         ));
         assert!(matches!(
@@ -641,7 +641,7 @@ mod tests {
         // A view taken after has the part's write, and skips the lock table.
         let (after, locks) = db.locks.read(&db.store);
         assert!(!locks);
-        let got = db.get_in(&after, locks, "k", &pk).unwrap().unwrap();
+        let got = db.get_in(&after, locks, 200, "k", &pk).unwrap().unwrap();
         assert_eq!(got.value, vec![2]);
     }
 

@@ -4444,3 +4444,142 @@ async fn records_expire() {
         .await;
     assert!(matches!(refused, Err(Error::InvalidArgument(_))));
 }
+
+/// Once the server's clock has reached a record's expiry, no read finds it
+/// and no condition or unique key stands in the way, though the range is
+/// idle and nothing has deleted the record.
+// spec: R-API-9, R-CONS-1
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_record_is_gone_at_once() {
+    const TTL: Duration = Duration::from_millis(60);
+    let server = Server::start(single_node_config()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let ks = "locks";
+    c.create_keyspace(ks, &[IndexDef::new("token", true)])
+        .await
+        .unwrap();
+    let now_ms = || {
+        let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        d.unwrap().as_millis() as u64
+    };
+    for round in 0..12u64 {
+        let lock = |pk: u64| WriteOp::Put {
+            keyspace: ks.into(),
+            pk: tuple![pk],
+            value: vec![],
+            keys: Some(vec![IndexKey::new("token", tuple![round])]),
+            cond: Some(Condition::NotExists),
+            ttl_ms: Some(TTL.as_millis() as u64),
+        };
+        c.write(&lock(round)).await.unwrap();
+        // Written by now, so it expires by then.
+        let gone_at = now_ms() + TTL.as_millis() as u64;
+        while now_ms() < gone_at {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let pk = tuple![round];
+        match round % 6 {
+            0 => assert_eq!(c.get(ks, &pk).await.unwrap(), None),
+            1 => assert_eq!(c.get_by(ks, "token", &pk).await.unwrap(), None),
+            2 => {
+                let got = c.get_many(ks, std::slice::from_ref(&pk)).await.unwrap();
+                assert_eq!(got, [None]);
+            }
+            3 => {
+                let all = ScanRequest::prefix(ks, None, tuple![], 100);
+                let page = c.scan(&all).await.unwrap();
+                assert_eq!((page.items.len(), page.cursor), (0, None));
+            }
+            4 => drop(c.write(&lock(round)).await.unwrap()),
+            _ => drop(c.write(&lock(1_000 + round)).await.unwrap()),
+        }
+    }
+}
+
+/// Scan the whole keyspace, `limit` records a page: how many each page
+/// has.
+async fn page_sizes(c: &Client, keyspace: &str, limit: u32) -> Vec<usize> {
+    let mut req = ScanRequest::prefix(keyspace, None, tuple![], limit);
+    let mut sizes = Vec::new();
+    loop {
+        let page = c.scan(&req).await.unwrap();
+        sizes.push(page.items.len());
+        match page.cursor {
+            Some(next) => req.cursor = Some(next),
+            None => return sizes,
+        }
+    }
+}
+
+/// Scans and range deletes go past more expired records than a page may
+/// pass over.
+// spec: R-API-9, R-API-8
+#[tokio::test(flavor = "multi_thread")]
+async fn scans_and_range_deletes_pass_over_expired_records() {
+    // Long enough to write them all. Right after, most are still stored:
+    // the leader deletes a thousand at a time.
+    const TTL: Duration = Duration::from_millis(1_000);
+    let server = Server::start(single_node_config()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let ks = "cache";
+    c.create_keyspace(ks, &[]).await.unwrap();
+    let put = |pk: u64, ttl_ms| WriteOp::Put {
+        keyspace: ks.into(),
+        pk: tuple![pk],
+        value: vec![],
+        keys: None,
+        cond: None,
+        ttl_ms,
+    };
+    for start in (0..5_000u64).step_by(1_000) {
+        let ops: Vec<_> = (start..start + 1_000)
+            .map(|pk| put(pk, Some(TTL.as_millis() as u64)))
+            .collect();
+        let results = c.write_many(&ops).await.unwrap();
+        assert!(results.iter().all(Result::is_ok));
+    }
+    tokio::time::sleep(TTL).await;
+    for pk in [5_000, 5_001] {
+        c.write(&put(pk, None)).await.unwrap();
+    }
+    let pages = page_sizes(&c, ks, 10).await;
+    assert_eq!(pages.iter().sum::<usize>(), 2);
+    assert!(pages.contains(&0), "pages of nothing but expired records");
+    let everything = std::ops::Bound::Unbounded;
+    let deleted = c.delete_range(ks, everything.clone(), everything).await;
+    assert_eq!(deleted.unwrap(), 2);
+    assert_eq!(page_sizes(&c, ks, 10).await.iter().sum::<usize>(), 0);
+}
+
+/// The later pages of a strong scan, and the rest of a `get_many` too large
+/// for one response, read at the first one's timestamp. They find no
+/// record that had expired by the server's clock when the call began
+/// either.
+// spec: R-API-9, R-CONS-1, R-CONS-2
+#[tokio::test(flavor = "multi_thread")]
+async fn later_pages_find_nothing_that_expired_before_the_first() {
+    const TTL: Duration = Duration::from_millis(80);
+    let server = Server::start(single_node_config()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let ks = "pages";
+    c.create_keyspace(ks, &[]).await.unwrap();
+    // Together more than a response holds.
+    let large = vec![0u8; zeta_core::limits::MAX_VALUE_BYTES];
+    for pk in 0..6u64 {
+        c.put(ks, tuple![pk], large.as_slice()).await.unwrap();
+    }
+    let pks: Vec<_> = (0..7u64).map(|pk| tuple![pk]).collect();
+    for round in 0..6 {
+        c.put_with_ttl(ks, pks[6].clone(), b"x".as_slice(), TTL)
+            .await
+            .unwrap();
+        tokio::time::sleep(TTL + Duration::from_millis(1)).await;
+        if round % 2 == 0 {
+            assert_eq!(page_sizes(&c, ks, 2).await.iter().sum::<usize>(), 6);
+        } else {
+            let got = c.get_many(ks, &pks).await.unwrap();
+            assert_eq!(got.iter().flatten().count(), 6);
+            assert_eq!(got[6], None);
+        }
+    }
+}

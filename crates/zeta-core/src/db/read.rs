@@ -13,6 +13,7 @@ use crate::record::StoredRecord;
 use crate::tuple::Tuple;
 use crate::types::{IndexKey, Record, ScanItem, ScanPage, ScanRequest};
 
+use super::expiry::{expired, first_expiry};
 use super::ops::encode_key;
 use super::{
     COMMIT_TS, Db, HISTORY_FLOOR, PIN_IDLE_MS, PIN_MARGIN_MS, PIN_MAX_MS, as_ref, meta_u64_in,
@@ -31,7 +32,8 @@ impl Db {
         }
     }
 
-    /// The record at `pk_enc`, or `Locked` (R-TXN-6) if `locks`.
+    /// The record stored at `pk_enc`, expired or not, or `Locked`
+    /// (R-TXN-6) if `locks`.
     fn read_unlocked(
         &self,
         view: &ReadView,
@@ -62,14 +64,12 @@ impl Db {
     }
 
     pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
-        let (view, locks) = self.locks.read(&self.store);
-        self.get_in(&view, locks, keyspace, pk)
+        Ok(self.get_ts(keyspace, pk)?.0)
     }
 
     /// Exact lookup on a unique index.
     pub fn get_by(&self, keyspace: &str, index: &str, key: &Tuple) -> Result<Option<Record>> {
-        let (view, locks) = self.locks.read(&self.store);
-        self.get_by_in(&view, locks, keyspace, index, key)
+        Ok(self.get_by_ts(keyspace, index, key)?.0)
     }
 
     /// The commit timestamp of the latest state applied, read without
@@ -94,6 +94,15 @@ impl Db {
                 .pin(ts, until, crate::hlc::from_millis(PIN_MARGIN_MS))
     }
 
+    /// The primary key a scan by primary key got to, from its cursor: that
+    /// of the last record it returned or passed over as expired.
+    pub fn scan_cursor_pk(cursor: &[u8]) -> Result<Tuple> {
+        match layout::parse_record_key(split_cursor(cursor)?.1) {
+            Some((_, pk_enc)) => Tuple::decode(pk_enc),
+            None => Err(Error::InvalidArgument("malformed scan cursor".into())),
+        }
+    }
+
     /// The snapshot timestamp a scan cursor reads at (R-CONS-2).
     pub fn scan_cursor_ts(cursor: &[u8]) -> Result<u64> {
         Ok(split_cursor(cursor)?.0)
@@ -103,8 +112,8 @@ impl Db {
     /// (R-CONS-4).
     pub fn get_ts(&self, keyspace: &str, pk: &Tuple) -> Result<(Option<Record>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
-        let r = self.get_in(&view, locks, keyspace, pk)?;
-        Ok((r, self.commit_ts_in(&view)?))
+        let ts = self.commit_ts_in(&view)?;
+        Ok((self.get_in(&view, locks, ts, keyspace, pk)?, ts))
     }
 
     /// Many records of one keyspace, all from one state, with its commit
@@ -118,8 +127,9 @@ impl Db {
         max_bytes: usize,
     ) -> Result<(Vec<Option<Record>>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
-        let r = get_many_in(pks, max_bytes, |pk| self.get_in(&view, locks, keyspace, pk))?;
-        Ok((r, self.commit_ts_in(&view)?))
+        let ts = self.commit_ts_in(&view)?;
+        let r = self.get_many_in(&view, locks, ts, keyspace, pks, max_bytes)?;
+        Ok((r, ts))
     }
 
     /// [`Db::get_by`], with the commit timestamp of the state read
@@ -131,8 +141,8 @@ impl Db {
         key: &Tuple,
     ) -> Result<(Option<Record>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
-        let r = self.get_by_in(&view, locks, keyspace, index, key)?;
-        Ok((r, self.commit_ts_in(&view)?))
+        let ts = self.commit_ts_in(&view)?;
+        Ok((self.get_by_in(&view, locks, ts, keyspace, index, key)?, ts))
     }
 
     /// A page of a scan. Every page reads the state of the first one
@@ -276,23 +286,55 @@ impl Db {
         Ok(kept.max(meta_u64_in(view, self.sys, HISTORY_FLOOR)?))
     }
 
+    /// The record at `pk` in `view`, the state at commit timestamp `ts`:
+    /// one that has expired by then is not there (R-API-9). The same goes
+    /// for the reads below.
     pub(super) fn get_in(
         &self,
         view: &ReadView,
         locks: bool,
+        ts: u64,
         keyspace: &str,
         pk: &Tuple,
     ) -> Result<Option<Record>> {
         let cat = self.catalog();
-        let ks = cat.get(keyspace)?;
-        let pk_enc = encode_key(pk)?;
-        self.read_unlocked(view, locks, ks, &pk_enc)
+        let r = self.read_unlocked(view, locks, cat.get(keyspace)?, &encode_key(pk)?)?;
+        Ok(r.filter(|r| !expired(r.expires_at_ms, ts)))
+    }
+
+    /// Read `pks` in order until the values read reach `max_bytes`
+    /// (R-API-8).
+    fn get_many_in(
+        &self,
+        view: &ReadView,
+        locks: bool,
+        ts: u64,
+        keyspace: &str,
+        pks: &[Tuple],
+        max_bytes: usize,
+    ) -> Result<Vec<Option<Record>>> {
+        if pks.len() > crate::limits::MAX_BATCH_OPS {
+            return Err(Error::LimitExceeded("batch size"));
+        }
+        let cat = self.catalog();
+        let mut out = Vec::with_capacity(pks.len());
+        let mut bytes = 0;
+        for pk in pks {
+            if bytes >= max_bytes {
+                break;
+            }
+            let r = self.read_unlocked(view, locks, cat.get(keyspace)?, &encode_key(pk)?)?;
+            bytes += r.as_ref().map_or(0, |r| r.value.len());
+            out.push(r.filter(|r| !expired(r.expires_at_ms, ts)));
+        }
+        Ok(out)
     }
 
     fn get_by_in(
         &self,
         view: &ReadView,
         locks: bool,
+        ts: u64,
         keyspace: &str,
         index: &str,
         key: &Tuple,
@@ -316,7 +358,7 @@ impl Db {
         match view.get(&entry)? {
             None => Ok(None),
             Some(pk_enc) => match self.read_unlocked(view, locks, ks, &pk_enc)? {
-                Some(r) => Ok(Some(r)),
+                Some(r) => Ok(Some(r).filter(|r| !expired(r.expires_at_ms, ts))),
                 None => Err(Error::Corruption(format!(
                     "index {index} points to a missing record"
                 ))),
@@ -325,7 +367,9 @@ impl Db {
     }
 
     /// A page of `req` read in `view`, the state at commit timestamp `ts`,
-    /// after `cursor` (a storage key) if set; `req.cursor` is not read.
+    /// after `cursor` (a storage key) if set; `req.cursor` is not read. It
+    /// also ends after passing over [`MAX_SCAN_LIMIT`] expired records, so
+    /// it may be short, or empty, and still have a cursor (R-API-9).
     pub(super) fn scan_in(
         &self,
         view: &ReadView,
@@ -364,6 +408,9 @@ impl Db {
         }
         let mut items = Vec::new();
         let mut bytes = 0usize;
+        // Expired records passed over, not yet deleted (R-API-9).
+        let mut passed = 0u32;
+        let mut full = false;
         let mut last_key: Option<Vec<u8>> = None;
         let limit = req.limit as usize;
         view.scan(as_ref(&lo), as_ref(&hi), req.reverse, |k, v| {
@@ -390,11 +437,15 @@ impl Db {
                 }
             };
             bytes += item.record.value.len();
-            items.push(item);
+            if expired(item.record.expires_at_ms, ts) {
+                passed += 1;
+            } else {
+                items.push(item);
+            }
+            full = items.len() >= limit || bytes >= MAX_SCAN_BYTES || passed >= MAX_SCAN_LIMIT;
             last_key = Some(k.to_vec());
-            Ok(items.len() < limit && bytes < MAX_SCAN_BYTES)
+            Ok(!full)
         })?;
-        let full = items.len() >= limit || bytes >= MAX_SCAN_BYTES;
         Ok(ScanPage {
             items,
             ts,
@@ -411,29 +462,6 @@ impl Db {
 /// transaction, and the id to resume after.
 pub type StaleTransactions = (Vec<(u32, u128)>, Option<u128>);
 
-/// Read `pks` in order with `get` until the values read reach
-/// `max_bytes` (R-API-8).
-fn get_many_in(
-    pks: &[Tuple],
-    max_bytes: usize,
-    mut get: impl FnMut(&Tuple) -> Result<Option<Record>>,
-) -> Result<Vec<Option<Record>>> {
-    if pks.len() > crate::limits::MAX_BATCH_OPS {
-        return Err(Error::LimitExceeded("batch size"));
-    }
-    let mut out = Vec::with_capacity(pks.len());
-    let mut bytes = 0;
-    for pk in pks {
-        if bytes >= max_bytes {
-            break;
-        }
-        let r = get(pk)?;
-        bytes += r.as_ref().map_or(0, |r| r.value.len());
-        out.push(r);
-    }
-    Ok(out)
-}
-
 /// The range's state at one commit timestamp ([`Db::at`]).
 pub struct At<'a> {
     db: &'a Db,
@@ -448,7 +476,13 @@ impl At<'_> {
     }
 
     pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
-        self.db.get_in(&self.view, false, keyspace, pk)
+        self.db.get_in(&self.view, false, self.ts, keyspace, pk)
+    }
+
+    /// When the first of the records there are at this timestamp expires;
+    /// `u64::MAX` if none does.
+    pub fn first_expiry_ms(&self) -> Result<u64> {
+        first_expiry(&self.view, self.db.sys, crate::hlc::millis(self.ts) + 1)
     }
 
     /// [`Db::get_many_ts`] at this timestamp.
@@ -458,12 +492,14 @@ impl At<'_> {
         pks: &[Tuple],
         max_bytes: usize,
     ) -> Result<Vec<Option<Record>>> {
-        get_many_in(pks, max_bytes, |pk| self.get(keyspace, pk))
+        self.db
+            .get_many_in(&self.view, false, self.ts, keyspace, pks, max_bytes)
     }
 
     /// Exact lookup on a unique index.
     pub fn get_by(&self, keyspace: &str, index: &str, key: &Tuple) -> Result<Option<Record>> {
-        self.db.get_by_in(&self.view, false, keyspace, index, key)
+        self.db
+            .get_by_in(&self.view, false, self.ts, keyspace, index, key)
     }
 
     /// A page of a scan at this timestamp; a cursor must come from a
@@ -485,7 +521,8 @@ impl At<'_> {
 }
 
 /// A scan cursor: the commit timestamp its scan reads at, then the last
-/// storage key it returned.
+/// storage key it visited: that of the last record it returned, or passed
+/// over as expired.
 fn split_cursor(c: &[u8]) -> Result<(u64, &[u8])> {
     match c.split_first_chunk::<8>() {
         Some((ts, key)) => Ok((u64::from_be_bytes(*ts), key)),

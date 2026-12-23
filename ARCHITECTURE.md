@@ -21,8 +21,8 @@
   replica that is fresh enough serves the last three, and clients can
   prefer replicas in their own zone. Scans hold their snapshot across
   pages. Bulk reads, writes, loads and range deletes exist (R-API-8).
-- Records can be given a time to live, after which the range's log
-  deletes them (R-API-9).
+- Records can be given a time to live, after which no read or write finds
+  them, and the range's log deletes them in the background (R-API-9).
 - Change feeds can be followed over several keyspaces at once, from any
   replica. Deletions stay in the feed for `--cdc-retention` (a day by
   default, an hour while the disk is nearly full).
@@ -492,8 +492,8 @@ The numbered points below give the details.
    effects. Every replica applies them deterministically, in log order,
    and computes the same results (versions, condition failures).
 4. **Apply.** `Db::apply_batch_from_at(index)` validates each op first,
-   then mutates, as in stage 1. Before the ops, it deletes the records
-   that are due to expire (§3.11). The applied index is written in the same
+   then mutates, as in stage 1. Before the ops, it deletes some
+   of the records that have expired (§3.11). The applied index is written in the same
    engine commit as the data. Each entry's results go back as soon as that
    entry is applied, not after the whole pass (E-0093).
 5. **Asynchronous log writes** (E-0048). The replica thread hands each
@@ -712,6 +712,8 @@ flowchart TD
   short), the commit index of the lease's term, and its applied index. A
   read that finds the lease open and that index applied runs at once, and
   keeps its result only if the lease still holds afterwards.
+- A read that returns a record past its expiry by the clock has an entry
+  committed and runs again (§3.11).
 - The replica closes the gate before a leadership transfer sends
   anything, and whenever it stops leading.
 - **The permit.** Failing the gate, the read asks the replica thread for a
@@ -775,7 +777,7 @@ bounds read in it:
 #### Paged scans (R-CONS-2, E-0128, E-0152)
 
 A scan cursor holds the commit timestamp of the first page's state, then
-the last storage key returned. The first page reads the latest state,
+the last storage key visited. The first page reads the latest state,
 checking locks. Each later page reads at the cursor's timestamp, so writes
 between pages never show. The engine holds the scan's snapshot while its
 pages keep coming (`Lsm::pin`: 60 s past each page, an hour at most, at
@@ -1195,10 +1197,10 @@ the server and by simulated time in the simulator.
   commits nothing but its timestamp, at most once a second. An idle
   range's resolved timestamp then trails the clock by a second or so on
   every replica.
-- **Due records** (R-API-9). With nothing in flight, the leader also
-  proposes an `Advance` at the first tick that finds a record due to
-  expire, since applying the entry deletes it (§3.11), and again at each
-  tick while more are due than one entry may delete.
+- **Expired records** (R-API-9). Applying an `Advance` deletes expired
+  records (§3.11). While the last entry left some behind, more than one
+  entry may delete, the leader proposes one at each tick instead, again
+  with nothing in flight.
 - **On demand** (E-0154). For 10 s after the leader's server last served a
   session or bounded read as a strong one for lack of freshness
   (`RangeStatus::stale_reads_at`), the driver sets `Replica::want_fresh`,
@@ -1507,10 +1509,47 @@ the retention, then purged.
 
 ### 3.11 Expiry (R-API-9)
 
-A record can have an expiry (`StoredRecord::expires_at_ms`). It is not
-hidden from reads when that passes: it is deleted by the next log entry
-whose commit timestamp has reached it, and nothing else in the system
-knows about expiry (E-0209).
+A record can have an expiry (`StoredRecord::expires_at_ms`). Two things
+follow from it, apart from each other (E-0213): from that time on the
+record is gone to every read and write, and some time later the log
+deletes it.
+
+**Gone.** `expired(expiry, ts)` in `db/expiry.rs` is the one rule. Every
+operation applies it at the timestamp it takes effect at, so replicas
+agree, whatever each has deleted:
+
+| Operation | Timestamp |
+|---|---|
+| write, transaction, condition, unique key check (`db/ops.rs`) | the log entry's |
+| read at a timestamp, a scan's later pages (`At`) | that timestamp |
+| read of the latest state (`db/read.rs`) | the last commit's in the view read |
+| cross-range prepare (`cross.rs`) | the prepare's, see below |
+
+- A write that meets an expired record deletes it first, both the one it
+  writes and one that has a unique key it needs.
+- A scan passes over expired records, at most 1000 a page. Its cursor is
+  the last key visited, so a page can be empty and have a cursor.
+  `delete_range` takes its next step from the cursor.
+- **Strong reads** (`current_read` in `zeta-server`). The last commit of a
+  quiet range can be a second behind the clock. If a strong read returns a
+  record that has expired by the leader's clock, the server writes an
+  entry that does nothing (a `Forget` of no transaction), which moves the
+  commit timestamp past the clock, and reads again. Such writes share an
+  entry with whatever else is waiting. Other strong reads only compare the
+  expiries of the records they return, if any has one. The first page of
+  a scan, or part of a large `get_many`, also looks up the first expiry in
+  the range after its timestamp (`At::first_expiry_ms`), because the rest
+  is read at that timestamp.
+- **Cross-range transactions.** A prepare finds the records of its range
+  at its own timestamp, and the transaction commits at the highest of
+  them all. Each prepared part therefore carries `until_ms`, the first
+  expiry among the live records it found, in its intent and its reply. If
+  the commit timestamp reaches it, `Attempt` and `Recovery` alike abort
+  (`coord::in_time`), and the coordinator retries (E-0212).
+- **Change feeds** give records as stored, and report an expiry when the
+  record is deleted.
+
+**Deleted.** Each entry starts by deleting expired records:
 
 ```mermaid
 flowchart LR
@@ -1522,17 +1561,18 @@ flowchart LR
 ```
 
 - **The bound.** Each range keeps in memory a time before which none of
-  its records expires, locked ones aside (`next_expiry_ms`). It is read
-  from the index when the range opens or installs a snapshot, and lowered
-  by each write that sets an earlier expiry. It may be too low, never too
-  high, so replicas whose bounds differ still delete the same records at
-  the same entry. Scans
-  start from it and so skip the tombstones of what expired before.
+  its stored records expires, locked ones aside (`next_expiry_ms`). It is
+  read from the index when the range opens or installs a snapshot, and
+  lowered by each write that sets an earlier expiry. It may be too low,
+  never too high, so replicas whose bounds differ still delete the same
+  records at the same entry. Scans start from it and so skip the
+  tombstones of what was deleted before.
 - **Which entries.** Batches of writes, and `Advance`, which the leader of
-  a quiet range proposes when a record is due (§3.6). Schema changes,
-  session registrations and a new leader's empty entry delete nothing.
+  a quiet range proposes about once a second, and every tick while a
+  backlog is left (§3.6). Schema changes, session registrations and a new
+  leader's empty entry delete nothing.
 - **Falling behind.** `zeta_range_expiry_lag_seconds` reports how long the
-  earliest due record has waited.
+  earliest expired record has waited. No answer depends on it.
 - **Locks.** A record that a cross-range transaction holds locked is
   passed over, and the bound moves past it. When a resolve releases it,
   `released` lowers the bound to its expiry again (E-0210). Passing over
@@ -1540,15 +1580,9 @@ flowchart LR
   counts such records, because replicas can differ in which ones they
   come across: one that restarted meanwhile starts from the index's first
   entry.
-- **Cross-range transactions.** The prepare computes the expiry, from its
-  own timestamp. The intent keeps the part's writes to the index of
-  expiries with the others, and the resolve applies them.
-- **Cross-range transactions.** A prepare finds the records of its range
-  at its own timestamp, and the transaction commits at the highest of
-  them all. Each prepared part therefore carries `until_ms`, the first
-  expiry among the live records it found, in its intent and its reply. If
-  the commit timestamp reaches it, `Attempt` and `Recovery` alike abort
-  (`coord::in_time`), and the coordinator retries (E-0212).
+- **Cross-range transactions.** The prepare computes the expiry of what it
+  writes, from its own timestamp. The intent keeps the part's writes to
+  the index of expiries with the others, and the resolve applies them.
 - `Db::check_expiries` checks the index against the records; the
   simulators and the randomized tests call it.
 
@@ -1636,10 +1670,10 @@ refuses or delays work instead of running out of memory.
 | Raft in flight | 256 appends, 256 MiB uncommitted | proposals rejected |
 | Log size | 1 GiB | leader compacts even if a follower then needs a snapshot |
 | Request deadline | client-set, default 5 s | `DeadlineExceeded`; expired writes are never applied |
-| Scan page | 1000 records or 4 MiB | page ends; cursor returned |
+| Scan page | 1000 records, 4 MiB, or 1000 expired records passed over | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page, an hour at most | a scan not held has the 30 s history window |
 | Change feed pages read at once | 4 per node; a page visits at most 1000 entries (the client asks for 256) | `Overloaded`, retried by the client after 5 ms |
-| Expiry (R-API-9) | 64 records per entry plus one per operation in it, 1000 for an entry with none; 4 MiB of records read, keys included | the rest wait for the next entries |
+| Deleting expired records (R-API-9) | 16 records per entry plus one per operation in it, 1000 for an entry with none; 4 MiB of records read, keys included | the rest wait for the next entries |
 | Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed disk budget | free space checked every 10 s | under 10% free, retention at most an hour |
@@ -1728,9 +1762,13 @@ flowchart LR
 - Expiry (R-API-9): a third of the puts have a time to live. Each such
   expiry is one more possible operation in the key's history, not before
   its time, and once clients stop none may remain. Half the cross-range
-  transfers also write one of a few records that expire, so that some are
-  due while locked. A separate test holds
-  an idle range's leader to deleting a due record within a few ticks.
+  transfers also write one of a few records that expire, so that some
+  expire while locked. A separate test holds an idle range to deleting an
+  expired record with its leader's next entry, and a backlog soon after.
+  Its reads take a permit as the server's do, but not the server's check
+  against the clock (`current_read`), so it holds them only to the log's
+  time: a record is gone from some point on and never back. End-to-end
+  tests cover the check.
 
 **The linearizability checker** reads only client-side records, so it can
 check real clusters too. Its search places known outcomes first and

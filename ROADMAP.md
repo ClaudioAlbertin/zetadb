@@ -323,7 +323,8 @@ Still to do:
 ## Later, not scheduled
 
 - **Expiry (TTL).** Done, per record: a `put` or `add` can give a record
-  a time to live, after which the log deletes it (R-API-9, E-0209). Left,
+  a time to live, after which no read or condition finds it, and the log
+  deletes it in the background (R-API-9, E-0209, E-0213). Left,
   if anyone needs them: a default time to live per keyspace, and a way to
   extend a record's life without sending its value again.
 

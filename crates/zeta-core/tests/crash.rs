@@ -75,8 +75,9 @@ fn run(seed: u64, rounds: u64) -> Stats {
     after.insert(1, model.clone());
     for index in 2..rounds {
         let ctx = format!("seed {seed} index {index}");
-        let ops = (0..rng.range(1, 8)).map(|_| write_op(&mut rng)).collect();
-        let ops = exp.ops(ops);
+        let ops: Vec<_> = (0..rng.range(1, 8))
+            .map(|_| exp.op(write_op(&mut rng)))
+            .collect();
         let stamp = exp.stamp();
         db.stamp_next(stamp);
         let got = db.write_batch_at(&ops, Some(index)).unwrap();

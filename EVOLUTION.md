@@ -6726,3 +6726,55 @@ saves telling the two apart.
 
 **Format.** The intent of a prepared part gains this time after its
 timestamp, and `CrossPrepared` gains `until_ms` on the wire.
+
+## E-0213 · 2026-12-22 · Reversal · Expired records are hidden, and deleted later
+
+E-0209 made an expiry a deletion and nothing else, so an expired record
+stayed readable until the log deleted it: about 100 ms in a quiet range,
+longer when many expired at once. The owner asked for the opposite
+balance: reads and conditions exact, the deletion in no hurry. Expiry is
+now a rule about timestamps (R-API-9): at a timestamp that has reached a
+record's expiry, the record does not exist. What E-0209 built stays as the
+background deletion.
+
+E-0209 rejected this because every read would have to pick a time, and two
+that picked differently would disagree. The answer is that no read picks
+one. Each already has a timestamp at which it takes effect, and that
+decides.
+
+- **Strong reads** take effect at the range's last commit. The leader's
+  clock would be more direct, but nothing records it: after a failover to
+  a node whose clock is behind, a record that a read had reported gone
+  would be back. So a strong read that meets a record which the clock says
+  has expired and the log does not yet know about has an entry committed,
+  and reads again. That is one consensus round, paid only by the first
+  reads of a record that expired since the range's last commit.
+- **Later pages** of a strong scan, and the rest of a large `get_many`,
+  read at the first page's timestamp. The first version of this checked
+  only the records the first page returned, so a later page could return
+  one that had expired before the scan began. A review found it. A first
+  page now also looks up the first expiry in the range after its
+  timestamp.
+- **Change feeds** still report the deletion when it happens. Reporting it
+  at the expiry would need an event with no log entry behind it. The
+  record's expiry is in the feed, so a consumer that needs the exact view
+  leaves expired records out itself.
+- **The deletion can be slow.** A quiet range no longer proposes an entry
+  for each record that expires, but deletes with the entry it writes about
+  once a second anyway. It proposes more only while a backlog remains. An
+  entry deletes 16 records beyond its own operations rather than 64, as
+  nobody waits for them.
+
+**Cost.** None that could be measured, on a RAM disk against the commit
+before. In process, medians of 5 interleaved runs over 40,000 records of
+1 KiB: a read by key 1022 ns (992 before), 726 ns with an expiry (750); a
+scan of 100 records 45 µs (52), 40 µs with expiries (39). Runs differ by
+more than that. Through a server, medians over the runs: reads by key at
+20,000/s have a p50 of 0.056 ms (0.056) and a p99 of 0.142 ms (0.137), 12
+runs; scans of 100 records at 2,000/s 0.313 ms (0.317) and 0.483 ms
+(0.459), 8 runs, whose p99s range from 0.46 to 0.53 ms, and before from
+0.44 to 28 ms.
+
+A randomized test finds little here unless expired records pile up, which
+random writes alone almost never cause. The tests now write bursts of
+records that expire at once, to keep entries busy while others wait.

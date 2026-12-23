@@ -322,7 +322,7 @@ fn metrics(ctx: &Ctx) -> String {
     }
     let _ = writeln!(
         out,
-        "# HELP zeta_range_expiry_lag_seconds How long the range's earliest record that is past its expiry has been so; 0 if none is (R-API-9).\n\
+        "# HELP zeta_range_expiry_lag_seconds How long the range's earliest expired record has waited to be deleted; 0 if none does (R-API-9).\n\
          # TYPE zeta_range_expiry_lag_seconds gauge"
     );
     for (r, db) in ctx.dbs.iter().enumerate() {

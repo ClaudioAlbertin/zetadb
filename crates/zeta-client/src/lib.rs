@@ -489,10 +489,9 @@ impl Client {
         self.written(&op).await
     }
 
-    /// [`Client::put`] of a record that deletes itself once `ttl` has
-    /// passed, to the millisecond (R-API-9): not before, and normally
-    /// within a tenth of a second after. A later `put` without a time to
-    /// live makes it permanent.
+    /// [`Client::put`] of a record that is gone once `ttl` has passed, to
+    /// the millisecond (R-API-9). A later `put` without a time to live
+    /// makes it permanent.
     pub async fn put_with_ttl(
         &self,
         keyspace: &str,
@@ -575,6 +574,8 @@ impl Client {
         }
     }
 
+    /// A page of a scan. It can hold fewer records than `req.limit`, or
+    /// even none (R-API-9): only one without a cursor is the last.
     pub async fn scan(&self, req: &ScanRequest) -> Result<ScanPage, Error> {
         let op = pb::request::Op::Scan(pb::ScanRequest {
             keyspace: req.keyspace.clone(),

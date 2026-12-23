@@ -58,6 +58,20 @@ struct Consumer {
     floor: u64,
 }
 
+/// Whether `r` is gone at timestamp `ts` (R-API-9).
+fn expired_at(r: &Record, ts: u64) -> bool {
+    r.expires_at_ms.is_some_and(|t| t <= hlc::millis(ts))
+}
+
+/// What a consumer that holds `state` at watermark `w` takes the database
+/// to hold: not the expired records whose deletion is still to come
+/// (R-CDC-3).
+fn view_at(state: &BTreeMap<Tuple, Record>, w: u64) -> BTreeMap<Tuple, Record> {
+    let mut s = state.clone();
+    s.retain(|_, r| !expired_at(r, w));
+    s
+}
+
 /// The records of keyspace "a" within the bounds, in the model.
 fn records(model: &Model, start: &Bound<Tuple>, end: &Bound<Tuple>) -> BTreeMap<Tuple, Record> {
     let req = ScanRequest {
@@ -238,7 +252,18 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                         let then = state_at(&history, ch.ts).get("a", &ch.pk).unwrap();
                         assert_eq!(then, ch.record, "{ctx}: state at {}", ch.ts);
                         let before = state_at(&history, ch.ts - 1).get("a", &ch.pk).unwrap();
-                        assert_ne!(before, then, "{ctx}: no change at {}", ch.ts);
+                        // The deletion of an expired record comes some time
+                        // after its expiry (R-API-9).
+                        let expired = || {
+                            let mut past = history.iter().rev().filter(|(t, _)| *t < ch.ts);
+                            let last = past.find_map(|(_, m)| m.get("a", &ch.pk).unwrap());
+                            last.is_some_and(|r| expired_at(&r, ch.ts - 1))
+                        };
+                        assert!(
+                            before != then || (then.is_none() && expired()),
+                            "{ctx}: no change at {}",
+                            ch.ts
+                        );
                         if let Some(l) = c.last.insert(ch.pk.clone(), ch.ts) {
                             assert!(ch.ts > l, "{ctx}: {:?} out of commit order", ch.pk);
                         }
@@ -261,9 +286,9 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                         for ch in &page.changes {
                             assert!(ch.ts <= w, "{ctx}: change above the watermark");
                         }
-                        let want = records(state_at(&history, w), &c.start, &c.end);
+                        let want = view_at(&records(state_at(&history, w), &c.start, &c.end), w);
                         assert!(
-                            c.state == want,
+                            view_at(&c.state, w) == want,
                             "{ctx}: step {step}: at watermark {w}, consumer {:?}, database {:?}",
                             c.state.keys().collect::<Vec<_>>(),
                             want.keys().collect::<Vec<_>>()
@@ -319,8 +344,11 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
                 }
                 c.from = ChangesFrom::Cursor(page.cursor);
                 if let Some(w) = page.watermark {
-                    let want = records(state_at(&history, w), &c.start, &c.end);
-                    assert!(c.state == want, "{ctx}: caught up at watermark {w}");
+                    let want = view_at(&records(state_at(&history, w), &c.start, &c.end), w);
+                    assert!(
+                        view_at(&c.state, w) == want,
+                        "{ctx}: caught up at watermark {w}"
+                    );
                     break;
                 }
             }

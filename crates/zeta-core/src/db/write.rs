@@ -192,8 +192,8 @@ impl Db {
 
     /// Apply an entry that carries nothing but a commit timestamp, as the
     /// command at log index `at`: an idle range's leader proposes one so
-    /// that the range's resolved timestamp keeps up (R-TXN-10), or when a
-    /// record is due to expire (R-API-9).
+    /// that the range's resolved timestamp keeps up (R-TXN-10), or to delete
+    /// expired records that are left (R-API-9).
     pub fn advance_at(&self, at: Option<u64>) -> Result<()> {
         let mut guard = self.lock_writer();
         let ts = guard.next_ts();

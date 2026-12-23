@@ -178,9 +178,14 @@ impl Expiring {
         }
     }
 
-    /// The stamp of the next log entry, a little after the last one's.
+    /// The stamp of the next log entry, a little after the last one's, or
+    /// now and then so long after that more has expired than the entry may
+    /// delete.
     pub fn stamp(&mut self) -> u64 {
-        self.ms += self.rng.range(0, 100);
+        self.ms += match self.rng.below(50) {
+            0 => 2_000,
+            _ => self.rng.range(0, 100),
+        };
         zeta_core::hlc::from_millis(self.ms)
     }
 
@@ -201,13 +206,31 @@ impl Expiring {
     }
 
     pub fn ops(&mut self, ops: Vec<WriteOp>) -> Vec<WriteOp> {
-        ops.into_iter().map(|op| self.op(op)).collect()
+        let mut ops: Vec<_> = ops.into_iter().map(|op| self.op(op)).collect();
+        if self.rng.chance(1, 10) {
+            ops.extend(burst());
+        }
+        ops
     }
 
     pub fn txn(&mut self, mut t: Txn) -> Txn {
-        t.ops = self.ops(t.ops);
+        t.ops = t.ops.into_iter().map(|op| self.op(op)).collect();
         t
     }
+}
+
+/// As many writes as fit in a transaction, of records that expire at once,
+/// before all others: while entries are busy deleting them, others stay
+/// stored past their expiry.
+pub fn burst() -> impl Iterator<Item = WriteOp> {
+    (0..zeta_core::limits::MAX_TXN_PARTS as u64).map(|i| WriteOp::Put {
+        keyspace: "a".into(),
+        pk: tuple!["burst", i],
+        value: vec![],
+        keys: None,
+        cond: None,
+        ttl_ms: Some(1),
+    })
 }
 
 /// An `add`'s amount and bounds (R-API-7): mostly small, now and then

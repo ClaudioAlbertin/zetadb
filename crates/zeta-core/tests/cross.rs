@@ -57,6 +57,8 @@ impl Range {
         db.stamp_next(stamp);
         let r = db.apply_batch_from_at(&[op], &[], Some(self.at)).unwrap();
         assert_eq!(db.commit_ts(), ts);
+        // What a resolve released has expired too, if its time has come.
+        self.model.begin_entry_except(ts, locked);
         r.into_iter().next().expect("one op's result")
     }
 
@@ -284,7 +286,11 @@ fn cross_range_transactions_match_the_model() {
                 _ => {
                     let r = &mut ranges[rng.below(2)];
                     if rng.chance(1, 3) {
-                        let t = exp.txn(txn(&mut rng));
+                        let mut t = exp.txn(txn(&mut rng));
+                        if rng.chance(1, 5) {
+                            t.conditions.clear();
+                            t.ops = burst().collect();
+                        }
                         match r.entry(BatchOp::Txn(t.clone())) {
                             BatchResult::Txn(Err(Error::Locked { .. })) => {}
                             BatchResult::Txn(got) => {

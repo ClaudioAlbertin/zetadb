@@ -140,8 +140,8 @@ keyspace "users"
   A record can have several keys in the same index, for example one per
   tag.
 
-- The expiry, if you gave the record a time to live, is when it deletes
-  itself (see [Records that expire](#records-that-expire)).
+- The expiry, if you gave the record a time to live, is when it is gone
+  (see [Records that expire](#records-that-expire)).
 
 A read returns a `Record` with these fields: `pk`, `value`, `version`,
 `keys` and `expires_at_ms`.
@@ -442,7 +442,7 @@ transactions, where it can also carry a condition.
 
 ### Records that expire
 
-Give a record a time to live and it deletes itself once that has passed.
+Give a record a time to live and it is gone once that has passed.
 Sessions, locks, caches and idempotency keys need no cleanup job then.
 
 ```rust
@@ -455,16 +455,21 @@ println!("until {:?} (ms since 1970)", s.expires_at_ms); // Some(..); None: neve
 `put_with_ttl` is the shorthand. In a `WriteOp::Put`, set `ttl_ms`, for
 example together with index keys, a condition, or in a transaction.
 
-- **It is a real deletion.** The record's index entries go with it, its
-  unique keys are free, a condition such as `NotExists` holds again, and
-  change feeds report a delete.
-- **Timing.** A record is never deleted early by the cluster's clock,
-  which is as exact as the nodes' clocks agree. It normally goes within
-  about a tenth of a second of its expiry; if a great many records expire
-  at the same moment, the last of them take longer, and a record that a
-  transaction is using goes when that is over. Until it is deleted,
-  reads return it. If a record must not be used past its time, compare
-  `expires_at_ms` with your clock.
+- **Gone means gone.** From its expiry on, no read, scan or index lookup
+  returns the record, its unique keys are free, a condition such as
+  `NotExists` holds again, and an `Add` starts from zero.
+- **Timing.** The time is the cluster's: that of the leader's clock for a
+  strong read or a write, which is as exact as the nodes' clocks agree.
+  A read that is not strong goes by the time of the snapshot it reads, so
+  one that is two seconds old can return a record that expired a second
+  ago. A read under way when the record expires may still return it, and
+  so may the later pages of a scan that began before.
+- **Cost.** Expiries cost reads nothing, with one exception: a strong read
+  that comes upon a record which expired in the last second or so, in a
+  keyspace nobody has written to since, takes as long as a write.
+- **The deletion follows.** The space is freed, and change feeds report a
+  delete, some time later: normally within a second or so, longer if a
+  great many records expire at once.
 - **Every `put` sets the expiry anew.** To keep a session alive, put it
   again with a time to live. A `put` without one makes the record
   permanent. `AddKeys` and `RemoveKeys` leave the expiry alone.
@@ -560,8 +565,8 @@ starts with 42", which is exactly what `ScanRequest::prefix` builds.
 A few details:
 
 - `limit` is the most records per page, from 1 to 1000. A page also
-  stops at 4 MiB, and may hold fewer records than the limit; only a
-  missing `cursor` means the scan is done.
+  stops at 4 MiB or after many expired records, and may hold fewer
+  records than the limit, or none; only a missing `cursor` means the scan is done.
 - Scanning a non-unique index returns one item per index entry, in
   order of index key, then primary key. A record with several keys in
   the range appears once for each.
@@ -862,6 +867,11 @@ applied every event before it, your copy holds the subscribed keyspaces
 exactly as they were at timestamp `ts`, consistent across all of them,
 even when a transaction wrote to several. Between watermarks your copy
 may be part way through a change; at a watermark it is exact.
+
+The delete of an [expired record](#records-that-expire) arrives some time
+after its expiry. Until then your copy still holds the record. If that
+matters, leave out the records whose `expires_at_ms` is at or before the
+watermark's time in milliseconds, which is `ts >> 16`.
 
 With `SubscribeFrom::Beginning`, the full current state arrives before
 the first watermark. Until it arrives, your copy is incomplete.

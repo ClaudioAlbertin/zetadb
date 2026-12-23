@@ -1,7 +1,8 @@
-//! Records that expire (R-API-9). An expiry is a deletion made by the log:
-//! an entry starts by deleting the records due at its own commit
-//! timestamp, on every replica alike, so nothing that reads has to know
-//! about expiry.
+//! Records that expire (R-API-9). A record is gone at every timestamp that
+//! has reached its expiry ([`expired`]), which every read and write goes
+//! by. Deleting it follows in the background: an entry starts by deleting
+//! some of the records expired by its own commit timestamp, on every
+//! replica alike, which changes no answer.
 
 use std::ops::Bound;
 
@@ -17,15 +18,15 @@ use crate::types::BatchOp;
 use super::Db;
 use super::ops::{Counters, delete_record};
 
-/// Whether a record with this expiry has expired at timestamp `ts`.
+/// Whether a record with this expiry is gone at timestamp `ts`.
 pub(crate) fn expired(expires_at_ms: Option<u64>, ts: u64) -> bool {
     expires_at_ms.is_some_and(|t| t <= hlc::millis(ts))
 }
 
 /// The most expired records an entry that carries writes deletes, besides
 /// one for each operation: what it creates, a later one can delete, so
-/// expiry keeps up with any rate of writes (R-LAT-3).
-const EXPIRE_PER_ENTRY: usize = 64;
+/// deletion keeps up with any rate of writes (R-LAT-3).
+const EXPIRE_PER_ENTRY: usize = 16;
 
 /// The most an entry with nothing else to do deletes: as many records as a
 /// batch may write.
@@ -156,11 +157,11 @@ fn scan_expiries(
     })
 }
 
-/// When the first of range `sys`'s records expires: `u64::MAX` if none
-/// does.
-pub(super) fn first_expiry(view: &ReadView, sys: u32) -> Result<u64> {
+/// When the first of range `sys`'s records to expire at or after `from_ms`
+/// does: `u64::MAX` if none does.
+pub(super) fn first_expiry(view: &ReadView, sys: u32, from_ms: u64) -> Result<u64> {
     let mut first = u64::MAX;
-    scan_expiries(view, sys, 0, |t, _, _| {
+    scan_expiries(view, sys, from_ms, |t, _, _| {
         first = t;
         Ok(false)
     })?;
@@ -181,8 +182,9 @@ impl Db {
     /// range (for tests and the simulator): each record that expires has
     /// its one entry, there are no others, those before
     /// [`Db::next_expiry_ms`] are locked, and none has a unique key locked
-    /// without being so itself (R-API-9).
-    pub fn check_expiries(&self) -> Result<()> {
+    /// without being so itself (R-API-9). Returns how many records with an
+    /// expiry are stored, those that have expired included.
+    pub fn check_expiries(&self) -> Result<usize> {
         let guard = self.lock_writer();
         let view = self.store.read();
         let mut records = std::collections::BTreeSet::new();
@@ -220,6 +222,6 @@ impl Db {
         if let Some(e) = records.symmetric_difference(&entries).next() {
             return Err(bad(format!("{e:02x?} is in only one of records and index")));
         }
-        Ok(())
+        Ok(entries.len())
     }
 }

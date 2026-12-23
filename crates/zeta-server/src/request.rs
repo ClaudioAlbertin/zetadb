@@ -17,7 +17,10 @@ use crate::cross::{MAX_LOCK_PAUSE, coordinate, wait_for_lock};
 use crate::ctx::Ctx;
 use crate::net::{decode_node_frame, error_response};
 use crate::queue::{Input, ReplyTx, WRITE_COST, ask, write};
-use crate::read::{FeedPermit, Fresh, Mode, fresh, read_mode, read_permit, redirect, strong_read};
+use crate::read::{
+    Expiring, FeedPermit, Fresh, Many, Mode, current_read, fresh, read_mode, read_permit, redirect,
+    strong_read,
+};
 use crate::{metrics, unavailable};
 
 /// Execute one request; `op` is set to its operation's index in
@@ -297,7 +300,7 @@ impl Call<'_> {
     /// has, or `strong` from its latest state once that is allowed; or
     /// send the request to the leader. `cursor` is the timestamp a scan
     /// goes on at.
-    async fn read<T>(
+    async fn read<T: Expiring>(
         self,
         cursor: Option<u64>,
         at: impl FnOnce(At<'_>) -> Result<T, Error>,
@@ -306,7 +309,13 @@ impl Call<'_> {
     ) -> Result<pb::Response, Error> {
         let read = match fresh(self.ctx, self.db, self.range, self.mode, cursor)? {
             Fresh::At(snapshot) => at(snapshot)?,
-            Fresh::Strong => strong_read(self.ctx, self.range, self.deadline, strong).await?,
+            // A scan's later pages read at their cursor's timestamp.
+            Fresh::Strong if cursor.is_some() => {
+                strong_read(self.ctx, self.range, self.deadline, strong).await?
+            }
+            Fresh::Strong => {
+                current_read(self.ctx, self.db, self.range, self.deadline, strong).await?
+            }
             Fresh::Elsewhere => return self.redirect().await,
         };
         Ok(respond(read))
@@ -346,11 +355,16 @@ impl Call<'_> {
         // the rest at the same timestamp (R-API-8).
         let budget = zeta_core::limits::MAX_SCAN_BYTES;
         let db = self.db;
+        let many = |(records, ts): (Vec<_>, u64)| Many {
+            more: records.len() < pks.len(),
+            records,
+            ts,
+        };
         self.read(
             None,
-            |at| Ok((at.get_many(&g.keyspace, &pks, budget)?, at.ts())),
-            || db.get_many_ts(&g.keyspace, &pks, budget),
-            |(records, ts)| {
+            |at| Ok(many((at.get_many(&g.keyspace, &pks, budget)?, at.ts()))),
+            || db.get_many_ts(&g.keyspace, &pks, budget).map(many),
+            |Many { records, ts, .. }| {
                 let records = records
                     .into_iter()
                     .map(|r| pb::GetResponse {
@@ -454,11 +468,13 @@ impl Call<'_> {
         let page = strong_read(self.ctx, self.range, self.deadline, || db.scan(&req)).await?;
         // The next step starts at the last key, not after it: under a
         // scan's prefix bounds, "after (1)" would skip (1, x) too. The
-        // key itself is deleted by then.
+        // key itself is deleted by then, or has expired. Not the last
+        // record's key: a page of expired ones has none (R-API-9).
         let next = page
             .cursor
-            .and(page.items.last())
-            .map(|i| std::ops::Bound::Included(i.record.pk.clone()));
+            .map(|c| Db::scan_cursor_pk(&c))
+            .transpose()?
+            .map(std::ops::Bound::Included);
         let ops = page
             .items
             .iter()

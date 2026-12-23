@@ -457,7 +457,7 @@ message Record {
   uint64 version = 3;
   repeated IndexKey keys = 4;
   reserved 5;
-  // When the record is deleted, in milliseconds since the Unix epoch;
+  // When the record is gone, in milliseconds since the Unix epoch;
   // unset: never (SPEC R-API-9).
   optional uint64 expires_at_ms = 6;
 }
@@ -518,7 +518,9 @@ message ScanItem {
 
 message ScanResponse {
   repeated ScanItem items = 1;
-  bytes cursor = 2; // empty: no more results
+  // Empty: no more results. A page may be short, or have no items, and
+  // still have a cursor (SPEC R-API-9).
+  bytes cursor = 2;
 }
 
 enum ErrorCode {

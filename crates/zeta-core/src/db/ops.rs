@@ -14,6 +14,7 @@ use crate::types::{
 };
 
 use super::changes::{ChangeAt, note_change, unnote_change};
+use super::expiry::expired;
 
 /// What a commit counts as it writes.
 #[derive(Clone, Copy)]
@@ -42,7 +43,7 @@ pub(crate) fn txn_in(
     let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
     let mut failed = Vec::new();
     for (i, c) in txn.conditions.iter().enumerate() {
-        match condition_version(w, cat, c) {
+        match condition_version(w, cat, c, ts) {
             Ok(current_version) => {
                 if !c.cond.holds(current_version) {
                     failed.push((
@@ -69,8 +70,13 @@ pub(crate) fn txn_in(
     Ok(TxnOutcome::Committed(outcomes))
 }
 
-/// The current version of the record a transaction condition names.
-fn condition_version(w: &WriteView, cat: &Catalog, c: &TxnCondition) -> Result<Option<u64>> {
+/// The version at `ts` of the record a transaction condition names.
+fn condition_version(
+    w: &WriteView,
+    cat: &Catalog,
+    c: &TxnCondition,
+    ts: u64,
+) -> Result<Option<u64>> {
     let ks = cat.get(&c.keyspace)?;
     let pk_enc = match &c.target {
         Target::Pk(pk) => encode_key(pk)?,
@@ -92,7 +98,10 @@ fn condition_version(w: &WriteView, cat: &Catalog, c: &TxnCondition) -> Result<O
         }
     };
     match w.get(&layout::record_key(ks.id, &pk_enc))? {
-        Some(b) => Ok(Some(StoredRecord::decode(&b)?.version)),
+        Some(b) => {
+            let r = StoredRecord::decode(&b)?;
+            Ok((!expired(r.expires_at_ms, ts)).then_some(r.version))
+        }
         None if matches!(c.target, Target::Unique { .. }) => Err(Error::Corruption(
             "a unique index entry points to a missing record".into(),
         )),
@@ -132,7 +141,8 @@ fn resolve_keys(ks: &KeyspaceDef, keys: &[IndexKey]) -> Result<KeySet> {
 }
 
 /// Apply one op inside a write transaction. All validation happens before
-/// the first mutation, so a failed op leaves no trace. `ts` is the
+/// the first mutation, so a failed op leaves no trace, except that expired
+/// records in its way may be deleted (R-API-9). `ts` is the
 /// timestamp of the log entry. `feed`: whether to record the change at it
 /// in the keyspace's change feed (R-CDC-1); not in a cross-range prepare,
 /// whose resolve records it at the transaction's own.
@@ -175,15 +185,21 @@ pub(super) fn apply(
     }
     // Stateful checks.
     let rkey = layout::record_key(ks.id, &pk_enc);
-    let (current, current_ts) = w.get_ts_with(&rkey, |b| match b {
+    let (mut current, mut current_ts) = w.get_ts_with(&rkey, |b| match b {
         Some((t, b)) => StoredRecord::decode(b).map(|r| (Some(r), Some(t))),
         None => Ok((None, None)),
     })??;
+    let feed_ts = (feed && ks.changes).then_some(ts);
+    // An expired record is not there (R-API-9): delete it for good.
+    if let Some(r) = current.take_if(|r| expired(r.expires_at_ms, ts)) {
+        let at = current_ts.take().flatten();
+        delete_record(w, ks, &pk_enc, &r, at, feed_ts, n)?;
+    }
     let current_version = current.as_ref().map(|r| r.version);
     // The change feed entry to move, and where to (R-CDC-1): the record's
     // latest state is at its version's commit timestamp, or this commit's
     // if this commit wrote it.
-    let feed = (feed && ks.changes).then(|| ChangeAt {
+    let feed = feed_ts.map(|ts| ChangeAt {
         ts,
         prev: current_ts.map(|t| t.unwrap_or(ts)),
     });
@@ -258,11 +274,12 @@ pub(super) fn apply(
             let (Some(current), Some(current_ts)) = (current, current_ts) else {
                 return Ok(WriteOutcome::Deleted { existed: false });
             };
-            let feed = feed.map(|c| c.ts);
-            delete_record(w, ks, &pk_enc, &current, current_ts, feed, n)?;
+            delete_record(w, ks, &pk_enc, &current, current_ts, feed_ts, n)?;
             return Ok(WriteOutcome::Deleted { existed: true });
         }
     };
+    let added = new_keys.iter().filter(|k| !old_keys.contains(k));
+    claim_unique_keys(w, ks, &pk_enc, added, ts, feed_ts, n)?;
     update_index_entries(w, ks, &pk_enc, &old_keys, &new_keys)?;
     if let Some(c) = &feed {
         note_change(w, ks.id, &pk_enc, c, true)?;
@@ -332,8 +349,49 @@ fn move_expiry(
     Ok(())
 }
 
-/// Move the record's index entries from `old` to `new`. Checks unique
-/// constraints before mutating anything.
+/// Check that no other record has any of the unique keys among `keys`. One
+/// that has expired by `ts` does not count, and is deleted (R-API-9).
+fn claim_unique_keys<'a>(
+    w: &mut WriteView,
+    ks: &KeyspaceDef,
+    pk_enc: &[u8],
+    keys: impl Iterator<Item = &'a (u16, Vec<u8>)>,
+    ts: u64,
+    feed: Option<u64>,
+    n: &mut Counters,
+) -> Result<()> {
+    for (id, key) in keys {
+        let idx = ks.index_by_id(*id)?;
+        if !idx.unique {
+            continue;
+        }
+        let Some(owner) = w.get(&layout::unique_entry_key(ks.id, *id, key))? else {
+            continue;
+        };
+        if owner == pk_enc {
+            continue;
+        }
+        let rkey = layout::record_key(ks.id, &owner);
+        // Untracked: a refusal does not depend on whether the owner is
+        // locked, and the deletion below looks at that.
+        let stored = w.get_untracked(&rkey)?;
+        let expiry = stored.map(|b| StoredRecord::decode_expiry(&b));
+        if !expired(expiry.transpose()?.flatten(), ts) {
+            return Err(Error::UniqueViolation {
+                index: idx.name.clone(),
+            });
+        }
+        let (r, at) = w
+            .get_ts_with(&rkey, |b| {
+                b.map(|(at, b)| StoredRecord::decode(b).map(|r| (r, at)))
+            })?
+            .expect("invariant: read just above")?;
+        delete_record(w, ks, &owner, &r, at, feed, n)?;
+    }
+    Ok(())
+}
+
+/// Move the record's index entries from `old` to `new`.
 fn update_index_entries(
     w: &mut WriteView,
     ks: &KeyspaceDef,
@@ -343,17 +401,6 @@ fn update_index_entries(
 ) -> Result<()> {
     let added: Vec<_> = new.iter().filter(|k| !old.contains(k)).collect();
     let removed: Vec<_> = old.iter().filter(|k| !new.contains(k)).collect();
-    for (id, key) in &added {
-        let idx = ks.index_by_id(*id)?;
-        if idx.unique
-            && let Some(owner) = w.get(&layout::unique_entry_key(ks.id, *id, key))?
-            && owner != pk_enc
-        {
-            return Err(Error::UniqueViolation {
-                index: idx.name.clone(),
-            });
-        }
-    }
     for (id, key) in removed {
         let unique = ks.index_by_id(*id)?.unique;
         let k = if unique {

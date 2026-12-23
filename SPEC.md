@@ -378,8 +378,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     nor the whole is atomic: a record written into the bounds behind the
     steps survives, and a reader may see part of the deletion. The client
     runs the steps one after another until none remain.
-- **R-API-9** [PROPOSED] **Expiry** (E-0209, E-0212). A record can be given a time
-  to live, after which it is deleted without a request, for sessions,
+- **R-API-9** [PROPOSED] **Expiry** (E-0209, E-0212, E-0213). A record can be given
+  a time to live, after which it is gone without a request, for sessions,
   locks, caches, idempotency keys and counters over a window.
   - **Setting it.** `put` and `add` take an optional time to live in
     milliseconds. The record's expiry is the wall-clock part of the
@@ -394,39 +394,52 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     `add` and later ones do not extend it. `add_keys` and `remove_keys`
     leave it as it is. Reads return it, as milliseconds since the Unix
     epoch.
-  - **An expiry is a deletion.** Each log entry that carries writes, or
-    nothing but a timestamp, first deletes the range's records whose
-    expiry is at or before the wall-clock part of its commit timestamp,
-    the earliest first. Such a deletion is a `delete` in every way: the
-    record's index entries go with it, its unique keys are free, and
-    change feeds report a `delete` at that commit timestamp (R-CDC-2).
-    Every replica makes the same deletions at the same place in the log,
-    so every read, condition and snapshot agrees on whether the record is
-    there, and none needs to look at a clock.
-  - **When.** A record is never deleted before its expiry by the HLC of
-    the range's leader (R-TXN-7), so clocks that disagree between nodes can
-    shift it by as much. It stays readable until it is deleted. The leader
-    of a range where a record is due, with nothing else in flight,
-    proposes an entry for it, checking at least every 100 ms *(tbd)*. A
-    client that must not use a record past its expiry compares the expiry
-    it read. A client that holds a lock this way counts the time to live
-    from before it sent the write.
-  - **Bounded** (R-LAT-3). An entry deletes at most 64 *(tbd)* expired
-    records, plus one for each operation it carries, so that expiry keeps
-    up with any rate of writes; one that carries nothing but a timestamp
-    deletes at most 1000 *(tbd)*. Either stops once it has read 4 MiB
-    *(tbd)* of them, keys included. Records due beyond that stay until
-    later entries.
-  - **Locked records.** A record locked by a cross-range transaction
-    (R-TXN-6) is left until an entry after the lock is released. Until
-    then it counts towards no limit and holds up no other record, and the
-    leader does not go on proposing entries for it.
+  - **An expired record does not exist.** At a timestamp whose wall-clock
+    part has reached a record's expiry, the record is gone: no read
+    returns it, no scan or index lookup finds it, `not_exists` holds,
+    `add` starts from zero, and its unique keys are free. The timestamp is
+    the one the operation takes effect at, never a replica's own clock, so
+    every replica and every retry agrees:
+    - for a write or transaction, the commit timestamp of its log entry;
+    - for a cross-range transaction, its commit timestamp (below);
+    - for a read at a timestamp (`session`, `bounded`, `as_of`, a scan's
+      later pages), that timestamp;
+    - for a `strong` read, the range's last commit timestamp.
+  - **Strong reads are up to date.** A `strong` read that would return a
+    record which has expired by the leader's HLC, but not yet by the last
+    commit timestamp, first has the leader commit an entry, and reads
+    again. So does one that the client goes on reading at the same
+    timestamp, a scan's first page or the first part of a `get_many`, if
+    any record of the range has so expired. So once a record's expiry has
+    passed on the leader's clock, no `strong` read that begins then
+    returns it, and none ever returns it again, whichever node leads next.
+    Only such a read pays for the consensus round. Clocks that disagree
+    between nodes can shift an expiry by as much.
   - **Cross-range transactions** (R-TXN-6). A range evaluates its part at
     its prepare's timestamp, which can be below the commit timestamp. Each
     part reports the earliest expiry of the records it found. If the
     commit timestamp would reach any part's, the transaction aborts, and
     is retried as after a conflict: at its commit timestamp, what it found
     would no longer be true.
+  - **Deletion follows in the background** (R-LAT-3). Each log entry that
+    carries writes, or nothing but a timestamp, first deletes the range's
+    records that have expired by its commit timestamp, the earliest first,
+    and a write deletes an expired record in its way. Such a deletion is a
+    `delete` in every way. It changes no answer; it frees the space, and
+    change feeds report it (R-CDC-2). An entry deletes at most 16 *(tbd)*,
+    plus one for each operation it carries, so that deletion keeps up with
+    any rate of writes; one that carries nothing but a timestamp deletes
+    at most 1000 *(tbd)*. Either stops once it has read 4 MiB *(tbd)* of
+    them, keys included. While more had expired by the last entry than it
+    could delete, the leader of a range with nothing else in flight
+    proposes an entry every 100 ms *(tbd)*.
+  - **Locked records.** A record locked by a cross-range transaction
+    (R-TXN-6) is left until an entry after the lock is released. Until
+    then it counts towards no limit, holds up no other record, and has no
+    entries proposed for it.
+  - **Scans** pass over expired records not yet deleted. A page ends after
+    passing 1000 of them, so it can hold fewer records than asked for, or
+    none, and still have a cursor: only a page without one is the last.
 
 ### 3.2 Consistency [PROPOSED]
 
@@ -631,8 +644,8 @@ version.
   state changed since, at its latest state; a record changed several times
   between two watermarks may be delivered once.
 - **R-CDC-2** Each event carries: keyspace, primary key, kind (`put` or
-  `delete`), and for a `put` the record's value, key set and
-  version; and the commit timestamp of that state. Events carry no
+  `delete`), and for a `put` the record's value, key set, version and
+  expiry; and the commit timestamp of that state. Events carry no
   transaction id and no previous value.
 - **R-CDC-3** **Ordering and watermarks.** Events for one record arrive in
   commit order. The stream regularly emits **resolved-timestamp
@@ -640,6 +653,10 @@ version.
   its state for the subscribed keyspaces and filter equals the database's
   at T. A consumer can therefore build a transactionally consistent view as
   of each watermark.
+  - [PROPOSED] **Expired records** (R-API-9). An expiry is reported as a
+    `delete` when the record is deleted, which is some time later. Until
+    then the consumer holds the record with its expiry, and leaves out of
+    its view at T those whose expiry T has reached.
   - **Across ranges** (E-0140). A range's feed is exact only at its own
     watermarks, and holds each record's latest state rather than older
     ones. A subscription over several ranges therefore ends their rounds
@@ -1229,7 +1246,8 @@ The system tolerates, with no data loss:
     `session` or `bounded` read as a strong one because the range was
     not resolved far enough, it does so once the lag passes 200 ms, so
     followers can serve such reads; ranges nobody reads that way stay at
-    a second. It also does so when a record is due to expire (R-API-9).
+    a second. It also does so while expired records remain to be deleted
+    (R-API-9).
 - **R-REPL-1** The transaction layer and the replication layer are separated
   by a narrow interface. Leaderless consensus (Accord/EPaxos) was rejected for
   now (E-0017) but can be revisited behind that interface.
@@ -1435,7 +1453,8 @@ tier.
   model-based case.
 - **R-VER-7** **CDC conformance.** In the simulator, a consumer that rebuilds
   state from a subscription, with forced disconnects and resumes, MUST match the
-  database exactly at every resolved watermark (R-CDC-3).
+  database exactly at every resolved watermark (R-CDC-3), leaving out the
+  records that have expired by it (R-API-9).
 
 ---
 
