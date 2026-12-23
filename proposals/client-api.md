@@ -43,25 +43,31 @@ Go uses functional options, as on the website. Rust uses builders that are
 awaited. Each kind of call accepts only the options that apply to it, so
 `Min` on a `Put` does not compile.
 
-**Schema**
+**Schema.** A record has one primary key and any number of additional keys,
+each under a name: `email` = `ada@example.com`, `status` = `open`. Such a
+name with its keys is an index. The name keeps apart keys that look alike
+but mean different things, as the `status:` in a Redis key `status:open`
+does. It also carries the uniqueness, and a misspelt one is an error. So
+examples name an index after what its keys are (`email`), not after what it
+is for (`by_email`).
 
 ```go
 db, err := zeta.Connect(ctx, "zeta-0:7000", "zeta-1:7000")
-err = db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("by_email"))
-err = db.CreateKeyspace(ctx, "orders", zeta.Index("by_status"), zeta.ChangeFeed())
+err = db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"))
+err = db.CreateKeyspace(ctx, "orders", zeta.Index("status"), zeta.ChangeFeed())
 ```
 
 ```rust
 let db = Client::connect(["zeta-0:7000", "zeta-1:7000"]).await?;
-db.create_keyspace("users").unique_index("by_email").await?;
-db.create_keyspace("orders").index("by_status").change_feed(true).await?;
+db.create_keyspace("users").unique_index("email").await?;
+db.create_keyspace("orders").index("status").change_feed(true).await?;
 ```
 
 **Single writes**
 
 ```go
 v, err := db.Insert(ctx, "users", zeta.Key(1), ada,
-	zeta.IndexKey("by_email", "ada@example.com"))
+	zeta.IndexKey("email", "ada@example.com"))
 v, err = db.Update(ctx, "users", zeta.Key(1), renamed, zeta.IfVersion(v))
 v, err = db.Put(ctx, "sessions", zeta.Key(token), data, zeta.TTL(time.Hour))
 left, err := db.Add(ctx, "stock", zeta.Key(item), -3, zeta.Min(0))
@@ -70,7 +76,7 @@ existed, err := db.Delete(ctx, "users", zeta.Key(1))
 ```
 
 ```rust
-let v = db.insert("users", key![1], ada).index_key("by_email", key!["ada@example.com"]).await?;
+let v = db.insert("users", key![1], ada).index_key("email", key!["ada@example.com"]).await?;
 let v = db.update("users", key![1], renamed).if_version(v).await?;
 let v = db.put("sessions", key![token], data).ttl(HOUR).await?;
 let left = db.add("stock", key![item], -3).min(0).await?;
@@ -106,18 +112,18 @@ names the key it applies to:
 |---|---|
 | `zeta.KeyPrefix(customer)` | primary keys that begin with these components |
 | `zeta.KeyRange(from, to)` | primary keys between two bounds |
-| `zeta.IndexPrefix("by_status", "open")` | keys of that index that begin with these components |
-| `zeta.IndexRange("by_status", from, to)` | keys of that index between two bounds |
+| `zeta.IndexPrefix("status", "open")` | keys of that index that begin with these components |
+| `zeta.IndexRange("status", from, to)` | keys of that index between two bounds |
 
 A prefix is made of whole components: `"open"` matches the key
 `("open", 7)`, not `("opened")`. Without components, as in
-`zeta.IndexPrefix("by_status")`, it matches everything.
+`zeta.IndexPrefix("status")`, it matches everything.
 
 ```go
 rec, err := db.Get(ctx, "users", zeta.Key(1)) // zeta.ErrNotFound if missing
-rec, err = db.GetBy(ctx, "users", zeta.IndexKey("by_email", "ada@example.com"))
+rec, err = db.GetBy(ctx, "users", zeta.IndexKey("email", "ada@example.com"))
 
-open := db.Scan(ctx, "orders", zeta.IndexPrefix("by_status", "open"),
+open := db.Scan(ctx, "orders", zeta.IndexPrefix("status", "open"),
 	zeta.Reverse(), zeta.Limit(50))
 for item, err := range open {
 }
@@ -125,9 +131,9 @@ for item, err := range open {
 
 ```rust
 let rec = db.get("users", key![1]).await?; // None if missing
-let rec = db.get_by("users", "by_email", key!["ada@example.com"]).await?;
+let rec = db.get_by("users", "email", key!["ada@example.com"]).await?;
 
-let mut open = db.scan("orders").index_prefix("by_status", key!["open"]).reverse().limit(50);
+let mut open = db.scan("orders").index_prefix("status", key!["open"]).reverse().limit(50);
 while let Some(item) = open.next().await? {}
 ```
 
@@ -179,7 +185,7 @@ loop {
 
 ## The website
 
-Three things change. `Put` with `IfNotExists` becomes `Insert`. The scans
+Four things change. Indexes are named `email` and `status`. `Put` with `IfNotExists` becomes `Insert`. The scans
 use `KeyPrefix` and `IndexPrefix` instead of `Prefix` and `ByIndex`. The
 feed loop gets an error and a type switch. The rest work as shown.
 
@@ -191,6 +197,9 @@ feed loop gets an error and a type switch. The rest work as shown.
    guide. The rule that a change reaches both clients in one commit needs an
    exception for these two.
 3. The website's examples.
+
+The guides introduce indexes as additional keys under a name, and name them
+as here, when they are rewritten for the new API.
 
 ## Questions for the owner
 
