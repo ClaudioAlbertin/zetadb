@@ -677,6 +677,35 @@ How to use it:
   `replace_all_sorted`, and installing only a range needs range
   tombstones (E-0045). Related to T-012. Measure a large snapshot first.
 
+- T-100 · 2026-12-23 · **Needs more thought before anything is built:
+  distributed locks, and what they would need.** A lock is already
+  possible: `put` with `not_exists` and a time to live, and a delete on
+  condition of its version. Missing are a fencing token, a cheap renewal,
+  and a client helper that does it all. Wanted: a lock released or expired
+  leaves nothing behind.
+  - **Fencing token.** The version works only because of how versions are
+    assigned today; R-DATA-2 promises no order once the record is deleted.
+    A counter kept beside the locks leaves a record behind. The commit
+    timestamp of the write that took the lock needs no storage and always
+    rises within a range (R-TXN-10). But a write now reports its commit
+    timestamp or a later one (E-0139), and a later one could exceed the
+    next holder's.
+  - **Exact timestamps and retries.** A retry gets the remembered reply
+    (R-API-6), which holds no timestamp. Storing it costs about 8 bytes a
+    reply and a format change. Open: could it be kept in memory only? A
+    restart or failover, when retries are likeliest, would lose it, so the
+    retry would have to say that the timestamp is unknown, and the client
+    give the lock up and take it again.
+  - **Locks in memory only,** never in the log, are the other reading of
+    that question. A new leader would not know who holds what, so it would
+    have to grant nothing until every lock the old one gave has expired,
+    and tokens would need another source.
+  - **Renewal.** A `touch` that sets a time to live without sending the
+    value or changing the version. Useful for sessions too, and listed in
+    ROADMAP.md under Expiry.
+  - **Waiting** for a lock: polling at first. Change feeds report an expiry
+    late (R-CDC-3).
+
 ## Issues
 
 - T-096 · 2026-12-22 · **Needs the owner (gated)**: two possible faults in
