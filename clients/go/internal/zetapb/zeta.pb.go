@@ -3665,8 +3665,12 @@ type TopologyResponse struct {
 	// frame's body. It closes the connection on a larger one, so a client
 	// checks before it sends.
 	MaxRequestBytes uint64 `protobuf:"varint,4,opt,name=max_request_bytes,json=maxRequestBytes,proto3" json:"max_request_bytes,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Whether this node leads each range. A range's requests are its
+	// leader's to refuse: too large for another node, one may still go to
+	// the leader.
+	Leads         []bool `protobuf:"varint,5,rep,packed,name=leads,proto3" json:"leads,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TopologyResponse) Reset() {
@@ -3725,6 +3729,13 @@ func (x *TopologyResponse) GetMaxRequestBytes() uint64 {
 		return x.MaxRequestBytes
 	}
 	return 0
+}
+
+func (x *TopologyResponse) GetLeads() []bool {
+	if x != nil {
+		return x.Leads
+	}
+	return nil
 }
 
 type Placement struct {
@@ -5346,14 +5357,15 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\aresults\x18\x02 \x03(\v2\x14.zeta.v1.WriteResultR\aresults\x12\x0e\n" +
 	"\x02ts\x18\x03 \x01(\x06R\x02ts\"/\n" +
 	"\x0fTopologyRequest\x12\x1c\n" +
-	"\tkeyspaces\x18\x01 \x03(\tR\tkeyspaces\"\xa4\x01\n" +
+	"\tkeyspaces\x18\x01 \x03(\tR\tkeyspaces\"\xba\x01\n" +
 	"\x10TopologyResponse\x12\x16\n" +
 	"\x06ranges\x18\x01 \x01(\rR\x06ranges\x12\x18\n" +
 	"\aleaders\x18\x02 \x03(\tR\aleaders\x122\n" +
 	"\n" +
 	"placements\x18\x03 \x03(\v2\x12.zeta.v1.PlacementR\n" +
 	"placements\x12*\n" +
-	"\x11max_request_bytes\x18\x04 \x01(\x04R\x0fmaxRequestBytes\"L\n" +
+	"\x11max_request_bytes\x18\x04 \x01(\x04R\x0fmaxRequestBytes\x12\x14\n" +
+	"\x05leads\x18\x05 \x03(\bR\x05leads\"L\n" +
 	"\tPlacement\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x19\n" +
 	"\x05range\x18\x02 \x01(\rH\x00R\x05range\x88\x01\x01B\b\n" +

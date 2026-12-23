@@ -405,6 +405,10 @@ message TopologyResponse {
   // frame's body. It closes the connection on a larger one, so a client
   // checks before it sends.
   uint64 max_request_bytes = 4;
+  // Whether this node leads each range. A range's requests are its
+  // leader's to refuse: too large for another node, one may still go to
+  // the leader.
+  repeated bool leads = 5;
 }
 
 message Placement {

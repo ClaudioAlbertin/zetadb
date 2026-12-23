@@ -49,9 +49,9 @@ type conn struct {
 	frames chan []byte
 	// done is closed with the connection.
 	done chan struct{}
-	// maxRequest is the largest request the node takes, once asked. It is a
-	// setting, so it changes only with a restart, which ends the connection.
-	maxRequest atomic.Pointer[uint64]
+	// maxRequest is the largest request the node takes; 0 until asked. It is
+	// a setting, so it changes only with a restart, which ends the connection.
+	maxRequest atomic.Uint64
 
 	mu sync.Mutex
 	// pending holds the requests waiting for an answer, by id; nil once
@@ -215,26 +215,37 @@ func (c *conn) removeLocked(id uint64) {
 	}
 }
 
-// takes reports whether the node takes a request of size bytes. It would close
+// takes checks that the node takes a request of size bytes. It would close
 // the connection on a larger one (R-WIRE-1), failing whatever else waits
-// there. Every node takes defaultRequestBytes; for more, it is asked once.
-func (c *conn) takes(ctx context.Context, size int, timeout time.Duration) (bool, *callError) {
-	if size <= defaultRequestBytes {
-		return true, nil
+// there. Every node takes defaultRequestBytes; for more, it is asked. Its
+// settings may differ from the other nodes', so only the leader of the
+// request's range rng refuses for good: another node redirects to it, as it
+// would have with a smaller request.
+func (c *conn) takes(ctx context.Context, size uint64, rng uint32, timeout time.Duration) *callError {
+	if size <= defaultRequestBytes || size <= c.maxRequest.Load() {
+		return nil
 	}
-	limit := c.maxRequest.Load()
-	if limit == nil {
-		resp, err := c.call(ctx, &pb.Request{Op: &pb.Request_Topology{Topology: &pb.TopologyRequest{}}}, timeout)
-		if err != nil {
-			return false, err
-		}
-		if resp.GetTopology() == nil {
-			return false, &callError{err: unexpectedResponse(), healthy: true}
-		}
-		limit = new(resp.GetTopology().GetMaxRequestBytes())
-		c.maxRequest.Store(limit)
+	resp, ce := c.call(ctx, &pb.Request{Op: &pb.Request_Topology{Topology: &pb.TopologyRequest{}}}, timeout)
+	if ce != nil {
+		ce.sent = false // Asking is not sending the request itself.
+		return ce
 	}
-	return uint64(size) <= *limit, nil
+	t := resp.GetTopology()
+	if t == nil {
+		return &callError{err: unexpectedResponse(), healthy: true}
+	}
+	c.maxRequest.Store(t.MaxRequestBytes)
+	if size <= t.MaxRequestBytes {
+		return nil
+	}
+	if int(rng) < len(t.Leads) && t.Leads[rng] {
+		return &callError{err: overLimit("request size"), healthy: true}
+	}
+	leader := ""
+	if int(rng) < len(t.Leaders) {
+		leader = t.Leaders[rng]
+	}
+	return &callError{err: &Error{kind: errNotLeader, Message: leader}, healthy: true}
 }
 
 // call sends req, which it completes with an id and a deadline of `timeout`

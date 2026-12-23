@@ -258,7 +258,7 @@ pub(crate) async fn run(
         write => {
             let bytes = write.encoded_len() + WRITE_COST;
             let op = wire::write_op_from_pb(write)?;
-            call.check_value_size(op.longest_value())?;
+            call.check_value_size(op.longest_value(), call.leads())?;
             call.write(BatchOp::Write(op), origin, bytes).await
         }
     }
@@ -288,11 +288,19 @@ impl Call<'_> {
 
     /// The operator's limit (R-DATA-8), checked here rather than as the
     /// log is applied: nodes may differ in it while it is being changed.
-    fn check_value_size(&self, longest: usize) -> Result<(), Error> {
-        if longest > self.ctx.cfg.max_value_bytes {
+    /// So only the node that `runs` the request refuses it; another one
+    /// names the leader, whose limit may be higher.
+    fn check_value_size(&self, longest: usize, runs: bool) -> Result<(), Error> {
+        if longest <= self.ctx.cfg.max_value_bytes {
+            return Ok(());
+        }
+        if runs {
             return Err(Error::LimitExceeded("value size"));
         }
-        Ok(())
+        let leader = self.ctx.leaders[self.range as usize].load(Ordering::Relaxed);
+        Err(Error::NotLeader {
+            leader: self.ctx.peer_addr(slot_of(leader)),
+        })
     }
 
     /// Send the request on to its range's leader.
@@ -520,8 +528,12 @@ impl Call<'_> {
         zeta_core::model::check_txn(&txn)?;
         let compared = txn.conditions.iter().map(|c| c.cond.value_len());
         let written = txn.ops.iter().map(|op| op.longest_value());
-        self.check_value_size(compared.chain(written).max().unwrap_or(0))?;
+        let longest = compared.chain(written).max().unwrap_or(0);
         let parts = coord::split(&txn, |k| ctx.locate(k).unwrap_or(layout::META_RANGE));
+        // One across ranges runs on any node, but a client that follows
+        // leaders is better served by the anchor's.
+        let runs = self.leads() || (parts.len() > 1 && !self.no_forward);
+        self.check_value_size(longest, runs)?;
         if parts.len() <= 1 {
             return self.write(BatchOp::Txn(txn), origin, bytes).await;
         }
@@ -627,6 +639,11 @@ fn topology(ctx: &Ctx, t: pb::TopologyRequest) -> Result<pb::Response, Error> {
             ctx.peer_addr(slot).unwrap_or_default()
         })
         .collect();
+    let leads = ctx
+        .leaders
+        .iter()
+        .map(|l| l.load(Ordering::Relaxed) == ctx.id)
+        .collect();
     let placements = t
         .keyspaces
         .into_iter()
@@ -640,6 +657,7 @@ fn topology(ctx: &Ctx, t: pb::TopologyRequest) -> Result<pb::Response, Error> {
         leaders,
         placements,
         max_request_bytes: ctx.cfg.max_request_bytes() as u64,
+        leads,
     };
     Ok(response(0, pb::response::Result::Topology(topology)))
 }

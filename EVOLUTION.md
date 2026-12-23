@@ -7029,3 +7029,24 @@ connecting, while queueing on a stalled connection, or while obeying a
 server's hint to wait. "Not applied after any other error" holds for single
 writes and transactions only: a load or a range delete makes many writes, and
 any error can follow some of them.
+
+## E-0223 · 2026-12-24 · Correction · Only a leader refuses a request for its size
+
+Three gaps in limits that nodes may differ in (E-0218, E-0219), found by
+reviews once the change was in:
+- **Any node's limit was final.** While nodes differ in the setting and no
+  leader is known, a client may ask a follower with the lower limit, and it
+  reported a request as too large that the leader takes. The topology now
+  also says which ranges the node leads (`leads`), and a client goes on to
+  the leader as it does when redirected. The leaders' addresses alone did not
+  do: they are empty both when no leader is known and on a single node.
+- **The Rust client could wait past its deadline.** Concurrent large requests
+  shared one question to the node, and with it the deadline of whoever asked
+  first. Each now asks for itself until the limit is known. Both clients also
+  sent the request when asking had used up the time.
+- **A follower refused values over its own limit** before it said that it
+  does not lead. It now names the leader, as for any other write.
+
+E-0219 says that nodes accept anything from each other. Exactly: Raft's
+messages up to protobuf's 2 GiB, and requests passed on up to what the
+highest setting allows.

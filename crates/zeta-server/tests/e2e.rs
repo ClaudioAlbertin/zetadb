@@ -3545,6 +3545,48 @@ async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
         assert!(value.len() == LARGE && value.iter().all(|b| *b == byte));
     }
     assert_eq!(nodes[&low].leader_of(0), leader, "a follower answered");
+    // Nor does it refuse what the leader may take: it names the leader.
+    let to_leader = Error::NotLeader {
+        leader: Some(peers[&leader].clone()),
+    };
+    let large = WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![3u64],
+        value: vec![1; 2 << 10],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let single = wire::write_op_to_pb(&large);
+    let request = pb::Request {
+        op: Some(single.clone()),
+        ..Default::default()
+    };
+    let batch = pb::request::Op::WriteMany(pb::WriteManyRequest {
+        ops: vec![request.clone(), request],
+    });
+    let txn = pb::request::Op::Txn(wire::txn_to_pb(&Txn {
+        conditions: vec![],
+        ops: vec![large],
+    }));
+    for op in [single, batch, txn] {
+        let mut s = tokio::net::TcpStream::connect(&peers[&low]).await.unwrap();
+        let r = raw_call_flags(&mut s, None, op, true).await;
+        let Some(pb::response::Result::Error(e)) = r.result else {
+            panic!("{:?}", r.result);
+        };
+        assert_eq!(wire::error_from_pb(e), to_leader);
+    }
+    // Clients go by what each node says it leads.
+    for id in [leader, low] {
+        let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
+        let r = raw_call(peers[&id].parse().unwrap(), None, op).await;
+        let Some(pb::response::Result::Topology(t)) = r.result else {
+            panic!("{:?}", r.result);
+        };
+        assert_eq!(t.leads.len(), t.ranges as usize);
+        assert_eq!(t.leads[0], id == leader);
+    }
     for (_, n) in nodes {
         n.stop().await;
     }

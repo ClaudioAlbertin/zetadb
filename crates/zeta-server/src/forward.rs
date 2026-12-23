@@ -78,7 +78,7 @@ impl Conn {
                 if wr.write_all(&buf).await.is_err() {
                     return;
                 }
-                wire::clear_buffer(&mut buf);
+                wire::clear_buffer(&mut buf, 1 << 20);
             }
         })
         .abort_handle();

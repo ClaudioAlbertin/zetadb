@@ -405,17 +405,16 @@ impl Client {
             if left.is_zero() {
                 return Err(gave_up(*maybe_executed));
             }
-            let called = match c.takes(size, left).await {
-                Ok(true) => {
+            let called = match c.takes(size, range, left).await {
+                Ok(()) => {
+                    // What asking left of it.
                     let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(gave_up(*maybe_executed));
+                    }
                     c.call(op.clone(), origin, mode, left).await
                 }
-                Ok(false) if *maybe_executed && !read => {
-                    return Err(refused_unanswered("request size"));
-                }
-                Ok(false) => return Err(Error::LimitExceeded("request size")),
-                // Asking the node failed; `op` itself was not sent.
-                Err(e) => Err(CallError { sent: false, ..e }),
+                Err(e) => Err(e),
             };
             match called {
                 Ok((r, ts)) => {
