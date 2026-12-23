@@ -362,7 +362,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     any keyspaces. Each succeeds or fails on its own and has its own
     result, in the order of `ops`; the group is not atomic, which is what
     `txn` is for. Each is idempotent within the client's session
-    (R-API-6). The client sends one request per range.
+    (R-API-6). The client sends the writes of each range in one
+    request, or in several if they would not fit in a frame (R-WIRE-1).
   - **Bulk load** is `write_many` in large batches, several in flight at
     once, through the Raft log like any write. Replication, secondary
     indexes and change feeds (§3.5) treat loaded records like any others.
@@ -572,7 +573,8 @@ keeps the guarantee of R-CONS-1.
     echoes; frames are multiplexed and pipelined over one connection, and
     responses may arrive out of order. A frame is refused from its
     length and its first byte (the tag of the field its `oneof` holds),
-    before the rest of its body is read, by closing the connection: a
+    before the rest of its body is read, by closing the connection (so a
+    client refuses such a request itself, as `LIMIT_EXCEEDED`): a
     request over 8 MiB, a replica message over 32 MiB or before the
     hello, a hello or probe over 1 KiB. So is a frame that does not
     decode. A `Frame` has one field, so a conforming encoder writes that

@@ -1026,5 +1026,6 @@ nothing is ever truncated.
 | Conditions plus operations in one transaction | 256 |
 | Time to live | 1 ms to 100 years |
 | Records per scan page | 1000, and at most 4 MiB; fewer after 1000 expired records |
+| One request, such as a transaction, or one write of a batch | 8 MiB |
 | Records per `get_many`, writes per `write_many` | 1000 |
 | Client connections per node (a client keeps one to each) | 4096 |

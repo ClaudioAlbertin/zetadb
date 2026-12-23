@@ -4583,3 +4583,61 @@ async fn later_pages_find_nothing_that_expired_before_the_first() {
         }
     }
 }
+
+/// A batch whose values together exceed a frame is sent in several
+/// requests: every write is applied, and none is refused for the size of
+/// the others.
+// spec: R-API-8, R-WIRE-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_larger_than_a_frame() {
+    let (_server, c) = start().await;
+    c.create_keyspace("k", &[]).await.unwrap();
+    let ops: Vec<WriteOp> = (0..24u64)
+        .map(|i| WriteOp::Put {
+            keyspace: "k".into(),
+            pk: tuple![i],
+            value: vec![i as u8; 512 << 10],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        })
+        .collect();
+    for r in c.write_many(&ops).await.unwrap() {
+        r.unwrap();
+    }
+    let pks: Vec<Tuple> = (0..24u64).map(|i| tuple![i]).collect();
+    let got = c.get_many("k", &pks).await.unwrap();
+    for (i, r) in got.into_iter().enumerate() {
+        assert_eq!(r.unwrap().value, vec![i as u8; 512 << 10]);
+    }
+}
+
+/// A write too large for any request fails alone, and at once; so does a
+/// transaction.
+// spec: R-API-8, R-WIRE-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_larger_than_a_frame_is_refused() {
+    let (_server, c) = start().await;
+    c.create_keyspace("k", &[]).await.unwrap();
+    let put = |i: u64, len: usize| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![i],
+        value: vec![0; len],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let r = c
+        .write_many(&[put(0, 1), put(1, 9 << 20), put(2, 1)])
+        .await
+        .unwrap();
+    assert!(r[0].is_ok() && r[2].is_ok(), "{r:?}");
+    let refused = Err(Error::LimitExceeded("request size"));
+    assert_eq!(r[1], refused);
+    let ops = (0..9).map(|i| put(i, 1 << 20)).collect();
+    let conditions = vec![];
+    assert_eq!(
+        c.txn(&Txn { conditions, ops }).await.map(|_| ()),
+        Err(Error::LimitExceeded("request size"))
+    );
+}

@@ -117,6 +117,9 @@ struct Shared {
 /// Batches of a [`Client::load`] in flight at once.
 const LOAD_IN_FLIGHT: usize = 4;
 
+/// The largest write of a batch: a frame, less room for what goes around it.
+const MAX_WRITE_BYTES: usize = wire::MAX_FRAME_BODY - 1024;
+
 impl Client {
     /// Connect to a single server (or a cluster through one seed address).
     pub async fn connect(addr: SocketAddr) -> Result<Client, Error> {
@@ -346,7 +349,7 @@ impl Client {
     /// Many single writes, in any keyspaces, each with its own result in
     /// the order of `ops` (R-API-8). Not atomic as a group: use
     /// [`Client::txn`] for that. Each is executed at most once (R-API-6).
-    /// The writes of each range go in one request. At most
+    /// The writes of each range go in as few requests as they fit in. At most
     /// [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS).
     ///
     /// An error in place of the list means that none of them was sent.
@@ -358,15 +361,20 @@ impl Client {
             return Err(Error::LimitExceeded("batch size"));
         }
         let deadline = Instant::now() + self.timeout;
+        let mut out: Vec<Option<Result<WriteOutcome, Error>>> = Vec::new();
+        out.resize_with(ops.len(), || None);
         let mut by_range: std::collections::BTreeMap<u32, Vec<(usize, pb::request::Op)>> =
             std::collections::BTreeMap::new();
         for (i, op) in ops.iter().enumerate() {
             let op = wire::write_op_to_pb(op);
+            if op.encoded_len() > MAX_WRITE_BYTES {
+                // It would fail the whole request it went in.
+                out[i] = Some(Err(Error::LimitExceeded("request size")));
+                continue;
+            }
             let range = self.range(&op).await?;
             by_range.entry(range).or_default().push((i, op));
         }
-        let mut out: Vec<Option<Result<WriteOutcome, Error>>> = Vec::new();
-        out.resize_with(ops.len(), || None);
         for (range, ops) in by_range {
             if let Err(e) = self.write_many_in(range, &ops, &mut out, deadline).await {
                 // The writes answered before it keep their answers.

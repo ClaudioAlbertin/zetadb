@@ -11,6 +11,10 @@ use zeta_proto::{self as wire, pb};
 use super::route::{expired_unanswered, unanswered, unavailable};
 use super::{Client, Shared};
 
+/// About how much of a [`Client::write_many`] goes in one request, so that
+/// large values never fill a frame.
+const MAX_BATCH_BYTES: usize = 4 << 20;
+
 impl Client {
     /// Send a write in the client session (R-API-6): retried until it is
     /// answered or the deadline passes, and executed at most once.
@@ -62,8 +66,9 @@ impl Client {
     }
 
     /// Send `ops`, all of range `range`, as batches in its session: each
-    /// batch takes as many sequence numbers as are free, at least one, so
-    /// concurrent batches never wait on each other's (R-API-6, R-API-8).
+    /// batch takes as many sequence numbers as are free and writes as fit
+    /// in a request, at least one, so concurrent batches never wait on each
+    /// other's (R-API-6, R-API-8).
     /// Each write is retried, and fails, as one sent alone would be
     /// ([`Client::call_in_session`]).
     pub(super) async fn write_many_in(
@@ -75,8 +80,16 @@ impl Client {
     ) -> Result<(), Error> {
         let mut rest: Vec<&(usize, pb::request::Op)> = ops.iter().collect();
         while !rest.is_empty() {
+            let mut size = 0;
+            let fit = rest
+                .iter()
+                .take_while(|op| {
+                    size += op.1.encoded_len();
+                    size <= MAX_BATCH_BYTES
+                })
+                .count();
             let mut held = vec![self.take_seq(range, deadline).await?];
-            while held.len() < rest.len()
+            while held.len() < fit
                 && let Some(s) = self.try_take_seq(range)
             {
                 held.push(s);
