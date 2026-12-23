@@ -431,11 +431,13 @@ client.
 
 ## Where it differs from the Rust client
 
-The two give the same guarantees, for the same operations but one. Go's conventions make for
-these differences:
+The two give the same guarantees, for the same operations but one. These are
+the differences:
 
 - An aborted transaction is an error, `*AbortedError`, not an outcome.
 - Calls take a context, which can end them early.
+- `Load`, `DeleteRange` and `DeletePrefix` return their count with an error
+  too. In Rust an error comes without it.
 - A client is closed with `Close`, not when its last handle goes.
 - `TTL` is a `time.Duration`, and `ExpiresAt` and timestamps in keys are
   `time.Time`.
