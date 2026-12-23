@@ -34,8 +34,9 @@ on the version or the value. `Insert` takes none, since it is one.
 `Put` without index keys therefore removes the record from its indexes. Code
 that relies on today's behaviour must call `Update`; nothing will warn it.
 
-The other writes each get a call: `Delete`, `Add`, `AddIndexKeys`,
-`RemoveIndexKeys` and `SetTTL`.
+The other writes each get a call: `Delete`, `Increment`,
+`AddIndexKeys`, `RemoveIndexKeys` and `SetTTL`. `Increment` is today's `Add`,
+which sounds like adding a record; a negative amount subtracts.
 
 ## Go and Rust side by side
 
@@ -70,7 +71,7 @@ v, err := db.Insert(ctx, "users", zeta.Key(1), ada,
 	zeta.IndexKey("email", "ada@example.com"))
 v, err = db.Update(ctx, "users", zeta.Key(1), renamed, zeta.IfVersion(v))
 v, err = db.Put(ctx, "sessions", zeta.Key(token), data, zeta.TTL(time.Hour))
-left, err := db.Add(ctx, "stock", zeta.Key(item), -3, zeta.Min(0))
+left, err := db.Increment(ctx, "stock", zeta.Key(item), -3, zeta.Min(0))
 v, err = db.SetTTL(ctx, "sessions", zeta.Key(token), zeta.NoTTL)
 existed, err := db.Delete(ctx, "users", zeta.Key(1))
 ```
@@ -79,7 +80,7 @@ existed, err := db.Delete(ctx, "users", zeta.Key(1))
 let v = db.insert("users", key![1], ada).index_key("email", key!["ada@example.com"]).await?;
 let v = db.update("users", key![1], renamed).if_version(v).await?;
 let v = db.put("sessions", key![token], data).ttl(HOUR).await?;
-let left = db.add("stock", key![item], -3).min(0).await?;
+let left = db.increment("stock", key![item], -3).min(0).await?;
 let v = db.set_ttl("sessions", key![token], None).await?;
 let existed = db.delete("users", key![1]).await?;
 ```
@@ -90,14 +91,14 @@ for a commit.
 ```go
 _, err = db.Txn(ctx,
 	zeta.Check("carts", zeta.Key(user), zeta.IfVersion(cart.Version)),
-	zeta.AddOp("credit", zeta.Key(user), -price, zeta.Min(0)),
+	zeta.IncrementOp("credit", zeta.Key(user), -price, zeta.Min(0)),
 	zeta.InsertOp("orders", zeta.Key(user, id), order))
 ```
 
 ```rust
 db.txn()
     .check("carts", key![user], Condition::VersionIs(cart.version))
-    .op(Op::add("credit", key![user], -price).min(0))
+    .op(Op::increment("credit", key![user], -price).min(0))
     .op(Op::insert("orders", key![user, id], order))
     .await?;
 ```
@@ -185,7 +186,8 @@ loop {
 
 ## The website
 
-Four things change. Indexes are named `email` and `status`. `Put` with `IfNotExists` becomes `Insert`. The scans
+Five things change. Indexes are named `email` and `status`. `Add` becomes
+`Increment`. `Put` with `IfNotExists` becomes `Insert`. The scans
 use `KeyPrefix` and `IndexPrefix` instead of `Prefix` and `ByIndex`. The
 feed loop gets an error and a type switch. The rest work as shown.
 
