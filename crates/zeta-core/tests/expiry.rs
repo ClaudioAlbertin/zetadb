@@ -641,7 +641,7 @@ fn an_entry_deletes_a_bounded_number_of_bytes() {
     for pk in 0..10 {
         let mut op = put(pk, Some(100 + pk));
         if let WriteOp::Put { value, .. } = &mut op {
-            *value = vec![0; zeta_core::limits::MAX_VALUE_BYTES];
+            *value = vec![0; 1 << 20];
         }
         l.write(0, op).unwrap();
     }
@@ -687,7 +687,7 @@ fn locked_records_do_not_hold_up_the_others() {
         if let WriteOp::Put { value, .. } = &mut op
             && pk < 8
         {
-            *value = vec![0; zeta_core::limits::MAX_VALUE_BYTES];
+            *value = vec![0; 1 << 20];
         }
         l.write(0, op).unwrap();
     }

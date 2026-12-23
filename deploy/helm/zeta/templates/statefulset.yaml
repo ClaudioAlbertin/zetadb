@@ -93,6 +93,10 @@ spec:
             - --cdc-retention
             - {{ . | quote }}
             {{- end }}
+            {{- with .Values.maxValueSize }}
+            - --max-value-size
+            - {{ . | quote }}
+            {{- end }}
             - --peer-service
             - {{ $name }}-peers
             - --cluster-size

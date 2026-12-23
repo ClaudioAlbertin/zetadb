@@ -32,7 +32,14 @@ pub use generated::zeta::v1 as pb;
 // ---- framing -------------------------------------------------------------
 
 /// Largest accepted frame body. Bounds per-connection memory (SPEC §4.2).
-pub const MAX_FRAME_BODY: usize = 8 << 20;
+pub const MAX_FRAME_BODY: usize = 10 << 20;
+// Room for a write of the longest value on condition of one as long, and
+// for a page of records (`MAX_SCAN_BYTES`) that ends with one.
+const _: () = {
+    use zeta_core::limits::{MAX_SCAN_BYTES, MAX_VALUE_BYTES};
+    assert!(MAX_FRAME_BODY >= 2 * MAX_VALUE_BYTES + (1 << 20));
+    assert!(MAX_FRAME_BODY >= MAX_SCAN_BYTES + MAX_VALUE_BYTES + (1 << 20));
+};
 /// The byte before every frame: field 1 of `Stream`, length-delimited.
 pub const FRAME_TAG: u8 = 0x0A;
 

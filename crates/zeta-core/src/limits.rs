@@ -1,7 +1,11 @@
 //! Hard limits (SPEC §2.3). Requests over a limit are rejected, never truncated.
 
 pub const MAX_KEY_BYTES: usize = 1024;
-pub const MAX_VALUE_BYTES: usize = 1 << 20;
+/// The longest value any node takes. Replicas check this one as they apply
+/// the log, so it is the same everywhere; operators set a lower one
+/// ([`DEFAULT_MAX_VALUE_BYTES`]), which the server checks on requests.
+pub const MAX_VALUE_BYTES: usize = 4 << 20;
+pub const DEFAULT_MAX_VALUE_BYTES: usize = 1 << 20;
 pub const MAX_INDEXES_PER_KEYSPACE: usize = 32;
 pub const MAX_KEYS_PER_RECORD: usize = 64;
 pub const MAX_SCAN_LIMIT: u32 = 1000;

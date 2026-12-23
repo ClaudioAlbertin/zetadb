@@ -24,6 +24,7 @@
 - Records can be given a time to live, after which no read or write finds
   them, and the range's log deletes them in the background (R-API-9).
   `set_ttl` changes it without the value (R-API-10).
+- Values are up to 1 MiB, or what `--max-value-size` says, at most 4 MiB.
 - Change feeds can be followed over several keyspaces at once, from any
   replica. Deletions stay in the feed for `--cdc-retention` (a day by
   default, an hour while the disk is nearly full).
@@ -1434,7 +1435,7 @@ sequenceDiagram
   its current `W`, that first `W`, and the last entry read. It does not
   record the key bounds. A replica behind a cursor answers `NotResolved`.
 - **Page size.** `limit` bounds the entries visited, so a page may hold
-  fewer changes.
+  fewer changes. A page also ends at 4 MiB of records.
 - **Round end.** A request may name where a new round ends (`upto`), at
   most the resolved timestamp (moved up to the history floor if below
   it).
@@ -1607,7 +1608,7 @@ varint length and one `Frame` (E-0192):
 ```
 
 The reader checks the length against a limit chosen by the frame's first
-byte, the tag of its `oneof` field (`node_frame_limit`): 8 MiB for a
+byte, the tag of its `oneof` field (`node_frame_limit`): 10 MiB for a
 request, 32 MiB for a replica message and only after the hello, 1 KiB for
 a hello or probe. It does so before reading the rest of the body. Requests
 carry their own `id` (`fixed64`), which the response echoes; they are
@@ -1635,7 +1636,7 @@ a varint takes 8 or 9 bytes.
 | `add` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | range count, leaders, keyspace ranges |
 | `cross` | 23 | between nodes only: a step of a cross-range transaction |
-| `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of 1 to 1000 entries and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
+| `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of 1 to 1000 entries (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
 | `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone |
 | `get_many` | 26 | a keyspace and up to 1000 keys; the response holds fewer once the records reach 4 MiB |
 | `write_many` | 27 | up to 1000 single writes, each with its own origin; one response per item |
@@ -1661,7 +1662,8 @@ refuses or delays work instead of running out of memory.
 
 | Resource | Bound | When exceeded |
 |---|---|---|
-| Frame size | 8 MiB (between nodes: 32 MiB, an append of 4 MiB plus one entry, or a snapshot chunk) | connection closed |
+| Value size | 1 MiB (`--max-value-size`, up to 4 MiB), checked by the node that runs the request (`Call::check_value_size`); 4 MiB, checked again as the log is applied, where every replica must decide alike | `LimitExceeded` |
+| Frame size | 10 MiB (between nodes: 32 MiB, an append of 4 MiB plus one entry, or a snapshot chunk) | connection closed |
 | Requests in flight per connection | 1024 | server stops reading the socket (TCP backpressure) |
 | Client connections per node; those of other nodes do not count | 4096 | `Overloaded` to the first request, without a hint, and the connection is closed |
 | Client requests in flight per node, on any path (lease reads included) | 16384 (`input_queue`) | `Overloaded`, immediately, without a hint |
@@ -1682,7 +1684,7 @@ refuses or delays work instead of running out of memory.
 | Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed disk budget | free space checked every 10 s | under 10% free, retention at most an hour |
-| Bulk requests | 1000 keys per `get_many`, 1000 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; a full `get_many` response is continued by the client at the same timestamp |
+| Bulk requests | 1000 keys per `get_many`, 1000 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `write_many` at about 4 MiB per request and refuses what cannot be split and is over the frame size (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |

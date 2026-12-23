@@ -341,8 +341,8 @@ Still to do:
   - **Bulk delete or update by range or index prefix:** with bounded work
     per step, so it never blocks foreground traffic (R-LAT-3).
 
-  Open questions: limits per request; how bulk load interacts with
-  replication, CDC and secondary indexes; and whether bulk load bypasses the
+  Open questions: how bulk load interacts with replication, CDC and
+  secondary indexes; and whether bulk load bypasses the
   Raft log, as TiKV's SST ingestion does.
 
 - **Regions (R-HA-6, Q-24).** Replicas spread over regions need little

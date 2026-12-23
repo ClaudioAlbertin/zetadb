@@ -349,8 +349,8 @@ impl Client {
     /// Many single writes, in any keyspaces, each with its own result in
     /// the order of `ops` (R-API-8). Not atomic as a group: use
     /// [`Client::txn`] for that. Each is executed at most once (R-API-6).
-    /// The writes of each range go in one request. At most
-    /// [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS).
+    /// The writes of each range go in one request, or in several of about
+    /// 4 MiB. At most [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS).
     ///
     /// An error in place of the list means that none of them was sent.
     pub async fn write_many(
@@ -393,7 +393,9 @@ impl Client {
     /// it, and some after, may have been applied. Returns how many were
     /// written.
     pub async fn load(&self, ops: impl IntoIterator<Item = WriteOp>) -> Result<u64, Error> {
-        let mut ops = ops.into_iter();
+        // Without the keys, as `write_many` splits what is too large.
+        let size = |op: &WriteOp| op.longest_value() + 128;
+        let mut ops = ops.into_iter().peekable();
         let mut flight = tokio::task::JoinSet::new();
         let mut written = 0u64;
         loop {
@@ -401,12 +403,10 @@ impl Client {
                 let mut batch: Vec<WriteOp> = Vec::new();
                 let mut bytes = 0;
                 while batch.len() < zeta_core::limits::MAX_BATCH_OPS
-                    && bytes < BATCH_BYTES
-                    && let Some(op) = ops.next()
+                    && let Some(op) =
+                        ops.next_if(|op| batch.is_empty() || bytes + size(op) <= BATCH_BYTES)
                 {
-                    if let WriteOp::Put { value, .. } = &op {
-                        bytes += value.len();
-                    }
+                    bytes += size(&op);
                     batch.push(op);
                 }
                 if batch.is_empty() {
@@ -714,6 +714,51 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// A node checks limits before it looks for a remembered reply, and may
+    /// have a lower one than the node that ran an earlier attempt: such a
+    /// write has an unknown outcome. One refused at first has not run.
+    // spec: R-API-5, R-API-6, R-DATA-8
+    #[tokio::test]
+    async fn a_retry_over_a_limit_may_have_been_applied() {
+        let error = |e: Error| pb::response::Result::Error(wire::error_to_pb(&e));
+        let mut calls = 0;
+        let addr = fake_server(move |op| {
+            calls += 1;
+            let r = match calls {
+                1 | 5 => error(Error::Unavailable("stopping".into())),
+                _ => error(Error::LimitExceeded("value size")),
+            };
+            match op {
+                pb::request::Op::WriteMany(w) => {
+                    assert_eq!(w.ops.len(), 1);
+                    pb::response::Result::WriteMany(pb::WriteManyResponse {
+                        results: vec![pb::Response {
+                            result: Some(r),
+                            ..Default::default()
+                        }],
+                    })
+                }
+                _ => r,
+            }
+        })
+        .await;
+        let c = Client::connect(addr).await.unwrap();
+        let op = WriteOp::Delete {
+            keyspace: "k".into(),
+            pk: Tuple(vec![]),
+            cond: None,
+        };
+        let refused = Err(Error::LimitExceeded("value size"));
+        let r = c.write(&op).await;
+        assert!(matches!(r, Err(Error::Unavailable(_))), "{r:?}");
+        assert_eq!(c.write(&op).await, refused);
+        let op = [op];
+        let r = c.write_many(&op).await.unwrap();
+        assert_eq!(r[0], refused);
+        let r = c.write_many(&op).await.unwrap();
+        assert!(matches!(r[0], Err(Error::Unavailable(_))), "{r:?}");
     }
 
     /// Each write of a batch ends as one sent alone would: one refused

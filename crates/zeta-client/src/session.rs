@@ -8,7 +8,7 @@ use zeta_core::limits::SESSION_WINDOW;
 use zeta_core::{Error, Origin, WriteOutcome};
 use zeta_proto::{self as wire, pb};
 
-use super::route::{expired_unanswered, unanswered, unavailable};
+use super::route::{expired_unanswered, refused_unanswered, unanswered, unavailable};
 use super::{BATCH_BYTES, Client, Shared};
 
 impl Client {
@@ -181,6 +181,9 @@ impl Client {
                             if w.maybe_executed =>
                         {
                             unanswered()
+                        }
+                        Error::LimitExceeded(limit) if w.maybe_executed => {
+                            refused_unanswered(limit)
                         }
                         Error::NotLeader { .. } => Error::DeadlineExceeded,
                         e => e,

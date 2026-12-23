@@ -60,14 +60,20 @@ impl Condition {
         }
     }
 
+    /// The length of the value it compares with, if any.
+    pub fn value_len(&self) -> usize {
+        match self {
+            Condition::ValueIs(v) => v.len(),
+            _ => 0,
+        }
+    }
+
     /// Within the limits (R-DATA-8): no longer than a value can be.
     pub fn check(&self) -> crate::error::Result<()> {
-        match self {
-            Condition::ValueIs(v) if v.len() > crate::limits::MAX_VALUE_BYTES => {
-                Err(Error::LimitExceeded("value size"))
-            }
-            _ => Ok(()),
+        if self.value_len() > crate::limits::MAX_VALUE_BYTES {
+            return Err(Error::LimitExceeded("value size"));
         }
+        Ok(())
     }
 }
 
@@ -322,6 +328,19 @@ impl WriteOp {
             | WriteOp::Add { keyspace, .. }
             | WriteOp::SetTtl { keyspace, .. } => keyspace,
         }
+    }
+
+    /// The length of the longest value it carries, to write or to compare.
+    pub fn longest_value(&self) -> usize {
+        let (value, cond) = match self {
+            WriteOp::Put { value, cond, .. } => (value.len(), cond),
+            WriteOp::AddKeys { cond, .. }
+            | WriteOp::RemoveKeys { cond, .. }
+            | WriteOp::Delete { cond, .. }
+            | WriteOp::Add { cond, .. }
+            | WriteOp::SetTtl { cond, .. } => (0, cond),
+        };
+        value.max(cond.as_ref().map_or(0, Condition::value_len))
     }
 }
 

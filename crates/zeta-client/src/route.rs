@@ -415,6 +415,12 @@ impl Client {
                     err: Error::DeadlineExceeded,
                     ..
                 }) => return Err(gave_up(*maybe_executed)),
+                // As over a limit lower than the node had that may have run
+                // an earlier attempt (R-DATA-8).
+                Err(CallError {
+                    err: Error::LimitExceeded(limit),
+                    ..
+                }) if *maybe_executed && !read => return Err(refused_unanswered(limit)),
                 Err(CallError { err, .. }) => return Err(err),
             }
         }
@@ -434,6 +440,14 @@ pub(super) const MAX_RETRY_WAIT: Duration = Duration::from_secs(1);
 /// past.
 pub(super) fn unanswered() -> Error {
     unavailable("no answer within the deadline; the write may or may not have been applied")
+}
+
+/// The error of a write that may have been applied, and is over a limit of
+/// the node now asked about it.
+pub(super) fn refused_unanswered(limit: &str) -> Error {
+    unavailable(format!(
+        "a retry was over the {limit} limit; the write may or may not have been applied"
+    ))
 }
 
 /// The error of a write that may have been applied, and can no longer be

@@ -685,6 +685,24 @@ How to use it:
   what is read again at commit, and transactions across ranges, which lock
   keys and would have to keep others out of a range.
 
+- T-103 · 2026-12-23 · **Other limits that could be settings** (R-K8S-4,
+  E-0218), each once someone needs it:
+  - client connections per node (4096): safe to change, already a field of
+    `Config`; the likeliest, for many application instances;
+  - conditions and operations per transaction (256), and index keys per
+    record (64) and indexes per keyspace (32): each multiplies what one
+    log entry can write, so measure the latency of others first, and
+    check them on requests, not as the log is applied.
+  Not candidates: the key size (index entries and caches count on small
+  keys), page and batch sizes (the client splits and continues by itself),
+  and sessions and their window (part of the replicated state).
+
+- T-104 · 2026-12-23 · A node does not check a frame's size before it sends
+  a request on to another node (`Forwarder::forward`). A part of a
+  cross-range transaction is a few bytes longer than what the client sent,
+  so one within those bytes of the limit makes the other node close the
+  connection, which other requests share.
+
 - T-100 · 2026-12-23 · **Needs more thought before anything is built:
   distributed locks, and what they would need.** A lock is already
   possible: `put` with `not_exists` and a time to live, and a delete on

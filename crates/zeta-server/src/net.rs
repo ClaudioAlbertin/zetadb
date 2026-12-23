@@ -27,7 +27,7 @@ use crate::{metrics, once_per_second};
 /// (`max_batch_bytes`, 4 MiB) plus one client request (`MAX_FRAME_BODY`);
 /// a snapshot chunk carries about 1 MiB plus at least one record.
 /// `Server::start` refuses settings that would exceed it.
-pub(crate) const MAX_PEER_FRAME: usize = 4 * MAX_FRAME_BODY;
+pub(crate) const MAX_PEER_FRAME: usize = 32 << 20;
 
 /// A message to another node, for one range.
 pub(crate) enum PeerMsg {
