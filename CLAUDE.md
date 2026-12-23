@@ -59,8 +59,9 @@ measured.
    including its "Current state" summary, and replaces any sentence it
    makes false instead of adding a new one beside it. A commit that
    changes what users see (a flag, a metric, a guarantee, the client
-   API) updates [docs/cluster.md](docs/cluster.md) or
-   [docs/client.md](docs/client.md) the same way.
+   API) updates [docs/cluster.md](docs/cluster.md),
+   [docs/client.md](docs/client.md) and
+   [docs/client-go.md](docs/client-go.md) the same way.
 3. **Respect the status markers.** Code may implement anything marked
    **[DECIDED]** or **[PROPOSED]**. For anything **[OPEN]**, do not quietly pick
    an answer: either keep the design neutral (an abstraction, a feature flag) or
@@ -87,6 +88,28 @@ measured.
    goes in `proposals/<name>.md` instead, listed in
    [proposals/README.md](proposals/README.md), with the same dating and
    markings.
+
+## Client libraries
+
+Zeta has a client for each language in `clients/`: Rust (`clients/rust`,
+guide [docs/client.md](docs/client.md)) and Go (`clients/go`, guide
+[docs/client-go.md](docs/client-go.md)). They are equals: each offers every
+operation, with the same guarantees (R-WIRE-6).
+
+- **A change reaches all of them in one commit.** That goes for a new or
+  changed request, field, error, limit or guarantee, and for how a client
+  routes, retries, numbers writes, splits batches or follows a feed. So
+  does a bug fix: look for the same bug in the others.
+- **The API follows the language.** Names, errors and defaults are what a
+  user of that language expects. What a call does, and what its outcome
+  means, is the same everywhere. A guide lists where its client differs.
+- **After a change to `zeta.proto`**, run `scripts/gen-go-proto.sh`.
+- **Tests.** `scripts/test-go.sh`, part of the quick tier, runs the Go
+  client against a real server. It fails when the generated code is out of
+  date, and `clients/go/parity_test.go` when the Rust client has a method,
+  or the protocol a field or an error, that Go lacks. It cannot see a
+  change in behaviour: that is for the author and the reviewer. A test of
+  one client's behaviour gets a counterpart in the other.
 
 ## Human-gated changes
 
@@ -149,7 +172,9 @@ to full rather than slowing down iteration.
 ## Definition of done
 
 - `scripts/test-quick.sh` passes: formatting, clippy with `-D warnings`, and
-  all tests.
+  all tests, those of the Go client included.
+- A change to one client library, or to what clients rely on, is in all of
+  them ("Client libraries").
 - At the end of a session, the **full** tier passes:
   `scripts/test-full.sh`. A change that may affect performance also runs
   the perf-tier benchmarks it may affect.
@@ -158,9 +183,10 @@ to full rather than slowing down iteration.
 - SPEC.md and EVOLUTION.md are updated if they need to be, and so are
   ROADMAP.md and ARCHITECTURE.md (rule 2 of "How to work").
 - At the end of a session, alongside the full tier, a cheap fresh agent
-  audits ROADMAP.md, ARCHITECTURE.md, docs/cluster.md and
-  docs/client.md against the code and the session's commits, read-only,
-  and lists statements that are now false or missing. Fix what it finds
+  audits ROADMAP.md, ARCHITECTURE.md, docs/cluster.md, docs/client.md and
+  docs/client-go.md against the code and the session's commits, read-only,
+  and lists statements that are now false or missing, and behaviour that
+  one client library has and another lacks. Fix what it finds
   before the session ends.
 - The change is small enough to review. Split anything that touches more than
   one subsystem.
@@ -173,9 +199,10 @@ spec? What spec requirement does it violate or leave untested?" This catches
 the case where the author agent's context has drifted from the spec.
 
 Also give it the sections of ROADMAP.md, ARCHITECTURE.md,
-docs/cluster.md and docs/client.md that the diff concerns, and ask:
-"Which statements in these does the diff make false, and which new facts
-are missing?"
+docs/cluster.md, docs/client.md and docs/client-go.md that the diff
+concerns, and ask: "Which statements in these does the diff make false, and
+which new facts are missing?" If the diff touches a client library or the
+protocol, also ask: "Does every client in `clients/` still behave the same?"
 
 ## Commits
 
@@ -219,8 +246,8 @@ Co-Authored-By: <the agent's model> <noreply@anthropic.com>
 
 - **Subject:** `<area>: <what changed>`, imperative, ≤ 72 characters.
   `<area>` is the crate without its `zeta-` prefix (`core`, `replica`,
-  `server`, `client`, `proto`, `bench`), or `spec`, `docs`, `scripts`,
-  `build`.
+  `server`, `client`, `proto`, `bench`), or `client-go`, `spec`, `docs`,
+  `scripts`, `build`.
 - **Body:**
   - why the change was made, and what it does in terms of behaviour;
   - how it was verified;

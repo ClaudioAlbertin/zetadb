@@ -318,7 +318,8 @@ Still to do:
 - **Gates.** Latency gates and the accelerated soak (R-PERF-3). The
   extended tier's fuzzing on fresh seeds exists (`scripts/test-extended.sh`,
   `ZETA_SEED_BASE`); the soak does not.
-- **Product.** Security (Q-8), and clients in other languages (Q-15).
+- **Product.** Security (Q-8), and clients in languages other than Rust and
+  Go (Q-15).
 
 ## Later, not scheduled
 
@@ -384,6 +385,6 @@ Still to do:
   human-gated). What we learned from TigerBeetle stays in
   `research/tigerbeetle.md`.
 
-- **Go client.** The owner wants one; it is not started. It follows the Rust
-  client's behaviour: multiplexing, deadlines, redirects, and retrying only
-  what is safe (R-API-5).
+- **Go client.** Done, in `clients/go` (E-0215): everything the Rust client
+  does, and kept in step with it (R-WIRE-6). Left: tagging releases, once
+  Zeta has any.

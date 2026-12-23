@@ -8,3 +8,5 @@ ram=$(scripts/ramdisk.sh)
 cargo fmt --all --check
 cargo clippy --all-targets --release -- -D warnings
 cargo test --release --workspace
+# The Go client, against the server just built.
+scripts/test-go.sh

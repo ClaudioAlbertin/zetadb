@@ -1,9 +1,10 @@
 # Using the Rust client
 
 This guide is for application developers who want to store and read data
-in Zeta from Rust. It starts with the ideas you need, then a small
-working program, then each part of the API in turn: writing, reading,
-transactions, read modes, change feeds, bulk operations and errors.
+in Zeta from Rust. (For Go, there is [a guide of its own](client-go.md).)
+It starts with the ideas you need, then a small working program, then each
+part of the API in turn: writing, reading, transactions, read modes, change
+feeds, bulk operations and errors.
 
 Zeta is a distributed key-value database. You store records under keys,
 and Zeta spreads them over a cluster of nodes, keeps copies of each

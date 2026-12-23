@@ -5,7 +5,7 @@
 > [ROADMAP.md](ROADMAP.md) says what comes next. Update this file in the
 > same change as the code it describes.
 
-**Current state (2026-12-22): stages 3, 4 and 5 in progress.**
+**Current state (2026-12-23): stages 3, 4 and 5 in progress.**
 
 - A cluster has one node or several, normally 3, and a fixed number of
   ranges. Each range is its own Raft group; all ranges on a node share
@@ -31,6 +31,8 @@
   process memory instead (E-0185, E-0189, provisional).
 - Range 0 is the meta range: it holds every keyspace's definition and
   places a new keyspace in the range with the fewest.
+- Applications use it from Rust or Go, through clients that offer the same
+  (§2.1).
 - The `zeta` command removes nodes for good, admits them again and
   evacuates a zone (R-REPL-4b, R-HA-5). Nodes learn their own zone.
 - On one node in containers of 2 CPUs, Zeta outruns Postgres on all six
@@ -154,7 +156,7 @@ flowchart TD
   NL -->|"client retries"| LDR
 ```
 
-The Rust client (`zeta-client`) keeps one multiplexed connection per node,
+A client (`zeta-client`, or the Go one, §2.1) keeps one multiplexed connection per node,
 a leader hint and a session per range, and its session timestamp
 (R-CONS-6). It follows `NOT_LEADER` redirects, retries what is safe to
 retry, and turns change feed pages into subscriptions (R-CDC-1). Reads
@@ -169,8 +171,8 @@ On the server side (`forward.rs`, R-WIRE-2):
   request's deadline and origin. With no leader known it answers
   `NotLeader`.
 - A request with `no_forward` set is redirected
-  instead. The Rust client sets it because it follows leaders
-  itself. A forwarding node sets it too, so a request is forwarded at
+  instead. The clients set it because they follow leaders
+  themselves. A forwarding node sets it too, so a request is forwarded at
   most once.
 - `zeta_proto::request_range` maps each request to its range, for both
   server and client, given a lookup of keyspace ranges. Schema changes
@@ -187,7 +189,7 @@ the network and the disk. The deterministic crates run unchanged inside
 the simulator (§6).
 
 What applications import lives in `clients/`, one folder per language:
-`zeta-client` is `clients/rust`. What runs as a program, and the
+`zeta-client` is `clients/rust`, and `clients/go` a Go module (§2.1). What runs as a program, and the
 libraries behind it, lives in `crates/` (E-0214).
 
 ```mermaid
@@ -260,6 +262,31 @@ The async runtime (tokio) and threads live only in the shells
 (`zeta-server`, `zeta-client`, `zeta-cli`, `zeta-bench`). Anything that
 must be deterministic belongs in `zeta-core` or `zeta-replica` and takes
 its I/O, time and randomness as inputs.
+
+### 2.1 The Go client
+
+`clients/go` is the Rust client's counterpart (R-WIRE-6, E-0215) and works
+the same way (§1.2). Its only dependency is Go's protobuf library.
+
+| File | Holds | In the Rust client |
+|---|---|---|
+| `client.go` | the API | `lib.rs` |
+| `conn.go` | one multiplexed connection | `conn.rs` |
+| `route.go` | routing, redirects and retries | `route.rs` |
+| `session.go` | sessions and batches of writes | `session.rs` |
+| `subscribe.go` | change feeds; its cursors are the Rust client's | `subscribe.rs` |
+| `types.go`, `errors.go`, `convert.go` | the API's types and errors, and their wire forms | `zeta-core`, `zeta-proto` |
+| `internal/zetapb` | messages generated from `zeta.proto` by `scripts/gen-go-proto.sh`, and checked in, so that users need no `protoc` | |
+
+What Go makes different inside:
+
+- A call ends with its context or the client's timeout, whichever is first.
+  A context that ends early does not count against the connection, unless
+  that has brought no answer to anything for a second.
+- Rust closes a connection when its last user drops it. Here one that is
+  replaced is retired, and closes once nothing is waiting on it.
+- Calls that need the same new connection at once share one attempt to
+  open it.
 
 ## 3. How it works
 
@@ -1714,6 +1741,7 @@ flowchart LR
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
+| Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: retries, sessions, batches and how calls end; against real ones, under the race detector: every operation, and exact counts through the loss of a node; `parity_test.go`: nothing that the Rust client or the protocol has is missing |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB, Galera), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 

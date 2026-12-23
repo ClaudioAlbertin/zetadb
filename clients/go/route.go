@@ -1,0 +1,456 @@
+package zeta
+
+import (
+	"context"
+	"errors"
+	"hash/fnv"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
+)
+
+// Where a request goes: the range that holds its keyspace, the node that
+// leads it, and trying again elsewhere.
+
+const (
+	// metaRange is the range that holds the directory of keyspaces.
+	metaRange = 0
+	// maxRanges is the most ranges a cluster can have.
+	maxRanges = 1 << 16
+	// maxPlacements is how many keyspaces' ranges a client remembers.
+	maxPlacements = 1 << 16
+	// retryPause comes before retrying when no leader is known or a node
+	// is unreachable.
+	retryPause = 20 * time.Millisecond
+	// maxRetryWait is the longest pause a server's retry hint causes.
+	maxRetryWait = time.Second
+)
+
+// topology asks the next seed how many ranges the cluster has, and who
+// leads them.
+func (c *Client) topology(ctx context.Context, deadline time.Time) error {
+	t, err := c.askTopology(ctx, deadline)
+	if err != nil {
+		return err
+	}
+	if t.GetRanges() == 0 || t.GetRanges() > maxRanges {
+		return unavailable("a topology of %d ranges cannot be right", t.GetRanges())
+	}
+	leaders := make([]string, t.GetRanges())
+	copy(leaders, t.GetLeaders())
+	c.shared.mu.Lock()
+	defer c.shared.mu.Unlock()
+	c.shared.leaders = leaders
+	return nil
+}
+
+func (c *Client) askTopology(ctx context.Context, deadline time.Time, keyspaces ...string) (*pb.TopologyResponse, error) {
+	cn, err := c.conn(ctx, deadline, metaRange, "")
+	if err != nil {
+		return nil, err
+	}
+	left := time.Until(deadline)
+	if left <= 0 {
+		return nil, notRun(ctx)
+	}
+	req := &pb.Request{Op: &pb.Request_Topology{Topology: &pb.TopologyRequest{Keyspaces: keyspaces}}}
+	resp, ce := cn.call(ctx, req, left)
+	if ce != nil {
+		if !ce.healthy {
+			c.shared.forget(cn)
+		}
+		return nil, ce.err
+	}
+	if t := resp.GetTopology(); t != nil {
+		return t, nil
+	}
+	return nil, unavailable("unexpected response to a topology request")
+}
+
+// rangeOf returns the range that holds keyspace. One this client has not
+// met yet is looked up first; one no node knows goes to the meta range,
+// which answers for it (R-PART-6).
+func (c *Client) rangeOf(ctx context.Context, deadline time.Time, keyspace string) (uint32, error) {
+	s := c.shared
+	s.mu.Lock()
+	r, ok := s.placements[keyspace]
+	s.mu.Unlock()
+	if ok {
+		return r, nil
+	}
+	// A node that cannot be asked is an error, so that the request is not
+	// answered "keyspace not found" for one that exists. Each node at most
+	// once, as a failed connection moves on to the next seed.
+	var t *pb.TopologyResponse
+	var err error
+	for range len(s.seeds) + 1 {
+		if ctx.Err() != nil || time.Until(deadline) <= 0 {
+			return 0, notRun(ctx)
+		}
+		if t, err = c.askTopology(ctx, deadline, keyspace); err == nil || errors.Is(err, ErrInvalidArgument) {
+			break
+		}
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, notRun(ctx)
+		}
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range t.GetPlacements() {
+		if p.Range != nil && int(*p.Range) < len(s.leaders) && p.GetKeyspace() == keyspace {
+			if len(s.placements) >= maxPlacements {
+				clear(s.placements)
+			}
+			s.placements[keyspace] = *p.Range
+			return *p.Range, nil
+		}
+	}
+	return metaRange, nil
+}
+
+// dial is a connection being opened, which any number of calls wait for.
+type dial struct {
+	done chan struct{}
+	conn *conn
+	err  error
+}
+
+// conn returns a connection for range rng: to the node at `to` (a leader
+// hint) if given, else to the range's known leader, else to any node
+// already connected, else to the next seed.
+func (c *Client) conn(ctx context.Context, deadline time.Time, rng uint32, to string) (*conn, error) {
+	s := c.shared
+	s.mu.Lock()
+	if s.isClosed() {
+		s.mu.Unlock()
+		return nil, &Error{kind: ErrClosed}
+	}
+	addr := to
+	if addr == "" && int(rng) < len(s.leaders) {
+		addr = s.leaders[rng]
+	}
+	if addr != "" {
+		if cn := s.conns[addr]; cn != nil && !cn.isClosed() {
+			s.mu.Unlock()
+			return cn, nil
+		}
+	} else {
+		for _, cn := range s.conns {
+			if !cn.isClosed() {
+				s.mu.Unlock()
+				return cn, nil
+			}
+		}
+		addr = s.nextSeedLocked()
+	}
+	d := s.dials[addr]
+	if d == nil {
+		d = &dial{done: make(chan struct{})}
+		s.dials[addr] = d
+		go s.open(addr, d)
+	}
+	s.mu.Unlock()
+
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-d.done:
+		return d.conn, d.err
+	case <-ctx.Done():
+		return nil, unavailable("no connection to %s before the context ended", addr)
+	case <-timer.C:
+		return nil, unavailable("no connection to %s within the deadline", addr)
+	}
+}
+
+// open connects to addr for everyone waiting on d.
+func (s *shared) open(addr string, d *dial) {
+	cn, err := openConn(addr)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.dials, addr)
+	switch {
+	case err != nil:
+		s.forgetLeaderLocked(addr)
+		d.err = err
+	case s.isClosed():
+		cn.close()
+		d.err = &Error{kind: ErrClosed}
+	default:
+		s.conns[addr] = cn
+		d.conn = cn
+	}
+	close(d.done)
+}
+
+func (s *shared) isClosed() bool {
+	select {
+	case <-s.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *shared) nextSeedLocked() string {
+	addr := s.seeds[s.nextSeed%uint32(len(s.seeds))]
+	s.nextSeed++
+	return addr
+}
+
+// forget drops a connection that failed, and forgets it led anything.
+func (s *shared) forget(cn *conn) {
+	s.mu.Lock()
+	s.forgetLeaderLocked(cn.addr)
+	s.mu.Unlock()
+	s.dropConn(cn)
+}
+
+// dropConn closes a connection once the requests on it are done; the next
+// one to its node opens another.
+func (s *shared) dropConn(cn *conn) {
+	s.mu.Lock()
+	if s.conns[cn.addr] == cn {
+		delete(s.conns, cn.addr)
+	}
+	s.mu.Unlock()
+	cn.retire()
+}
+
+func (s *shared) forgetLeaderLocked(addr string) {
+	for i, l := range s.leaders {
+		if l == addr {
+			s.leaders[i] = ""
+		}
+	}
+}
+
+// setLeader notes a range's leader as a node reported it; empty: unknown.
+func (s *shared) setLeader(rng uint32, leader string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if int(rng) < len(s.leaders) {
+		s.leaders[rng] = leader
+	}
+}
+
+func (s *shared) noteTS(ts uint64) {
+	for {
+		old := s.sessionTS.Load()
+		if ts <= old || s.sessionTS.CompareAndSwap(old, ts) {
+			return
+		}
+	}
+}
+
+// pause waits for d, or less if the call or the client ends first; the
+// caller then finds out by itself.
+func (c *Client) pause(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	case <-c.shared.closed:
+	}
+}
+
+// deadline is when a call that starts now ends: after the handle's timeout,
+// or with ctx if that is sooner.
+func (c *Client) deadline(ctx context.Context) time.Time {
+	d := time.Now().Add(c.timeout)
+	if cd, ok := ctx.Deadline(); ok && cd.Before(d) {
+		return cd
+	}
+	return d
+}
+
+// readMode returns the handle's read mode as a request carries it; nil:
+// strong.
+func (c *Client) readMode() *pb.ReadMode {
+	switch c.mode.kind {
+	case readSession:
+		return &pb.ReadMode{Mode: &pb.ReadMode_Session{Session: uint64(c.SessionTS())}}
+	case readBounded:
+		return &pb.ReadMode{Mode: &pb.ReadMode_BoundedMs{BoundedMs: millis32(c.mode.bound, 0)}}
+	case readAsOf:
+		return &pb.ReadMode{Mode: &pb.ReadMode_AsOf{AsOf: uint64(c.mode.ts)}}
+	}
+	return nil
+}
+
+// sendRead sends a read of keyspace in the handle's read mode. One that
+// need not be strong goes to the next node in turn, spreading reads over
+// the replicas; one that is not fresh enough redirects it to the leader
+// (R-CONS-3, R-CONS-5).
+func (c *Client) sendRead(ctx context.Context, keyspace string, req *pb.Request) (*pb.Response, error) {
+	deadline := c.deadline(ctx)
+	rng, err := c.rangeOf(ctx, deadline, keyspace)
+	if err != nil {
+		return nil, err
+	}
+	// Any replica serves a change feed (R-CDC-6), which has no mode.
+	spread := req.GetChanges() != nil
+	if !spread {
+		req.Read = c.readMode()
+		spread = req.Read != nil
+	}
+	to := ""
+	if spread {
+		to = c.shared.pickNode(req.GetScan())
+	}
+	return c.sendTo(ctx, req, rng, to, deadline, new(bool))
+}
+
+// pickNode returns a node for a read any replica may serve: one in the
+// client's zone, if those are known, else any seed. All pages of one scan
+// go to one node, picked from what the scan asks for: the node that served
+// the first page holds the snapshot's history while the scan runs (E-0152).
+func (s *shared) pickNode(scan *pb.ScanRequest) string {
+	var hash uint32
+	if scan != nil {
+		same := &pb.ScanRequest{Keyspace: scan.Keyspace, Index: scan.Index,
+			Start: scan.Start, End: scan.End, Reverse: scan.Reverse}
+		// An error only means that the request itself will fail.
+		b, _ := proto.MarshalOptions{Deterministic: true}.Marshal(same)
+		h := fnv.New64a()
+		h.Write(b)
+		hash = uint32(h.Sum64() >> 32)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nodes := s.near
+	if len(nodes) == 0 {
+		nodes = s.seeds
+	}
+	if scan == nil {
+		hash = s.nextSeed
+		s.nextSeed++
+	}
+	return nodes[hash%uint32(len(nodes))]
+}
+
+// send sends a request to range rng's leader: see sendTo.
+func (c *Client) send(ctx context.Context, req *pb.Request, rng uint32, deadline time.Time, maybeExecuted *bool) (*pb.Response, error) {
+	return c.sendTo(ctx, req, rng, "", deadline, maybeExecuted)
+}
+
+// sendTo sends one request, to the node at `to` first if given, following
+// redirects and retrying until the deadline. A read, a registration or a
+// write with an origin is retried even after a send whose outcome is
+// unknown, and maybeExecuted notes that one was. Any other write is not:
+// its unknown outcome is returned (R-API-5).
+func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to string, deadline time.Time, maybeExecuted *bool) (*pb.Response, error) {
+	s := c.shared
+	read, retryAfterSend := false, req.Origin != nil
+	switch req.Op.(type) {
+	case *pb.Request_Get, *pb.Request_GetBy, *pb.Request_GetMany, *pb.Request_Scan, *pb.Request_Changes:
+		read, retryAfterSend = true, true
+	// A batch's writes each carry an origin, and a range delete's step only
+	// deletes what is there: safe to send again (R-API-8).
+	case *pb.Request_RegisterSession, *pb.Request_WriteMany, *pb.Request_DeleteRange:
+		retryAfterSend = true
+	}
+	gaveUp := func() error {
+		if *maybeExecuted && !read {
+			return unanswered(ctx)
+		}
+		return notRun(ctx)
+	}
+	for {
+		left := time.Until(deadline)
+		if left <= 0 || ctx.Err() != nil {
+			return nil, gaveUp()
+		}
+		cn, err := c.conn(ctx, deadline, rng, to)
+		to = ""
+		if err != nil {
+			switch {
+			case ctx.Err() != nil:
+				return nil, gaveUp()
+			case !s.isClosed() && time.Until(deadline) > retryPause:
+				c.pause(ctx, retryPause)
+				continue
+			case *maybeExecuted:
+				return nil, gaveUp()
+			}
+			// No node could be reached, which says more than the deadline.
+			// Note it if that was the context's.
+			var e *Error
+			if cd, ok := ctx.Deadline(); ok && !cd.After(deadline) && errors.As(err, &e) {
+				late := *e // Other calls may have been given e too.
+				late.cause = context.DeadlineExceeded
+				return nil, &late
+			}
+			return nil, err
+		}
+		attempt := &pb.Request{Origin: req.Origin, Read: req.Read, Op: req.Op}
+		resp, ce := cn.call(ctx, attempt, left)
+		if ce == nil {
+			s.noteTS(resp.GetTs())
+			return resp, nil
+		}
+		switch ce.err.kind {
+		case errNotLeader:
+			if ce.err.Message != cn.addr {
+				to = ce.err.Message
+			}
+			// The node is healthy; it just does not lead this range.
+			s.setLeader(rng, to)
+			if to == "" {
+				// An election or a leadership hand-off is in progress, or
+				// this node is cut off or stopping: give it a moment, then
+				// ask the next seed. A stopping node keeps answering this
+				// way, so its connection is closed; the other ranges it
+				// leads keep their hints, and only reconnect.
+				s.dropConn(cn)
+				c.pause(ctx, retryPause)
+				s.mu.Lock()
+				to = s.nextSeedLocked()
+				s.mu.Unlock()
+			}
+		case ErrUnavailable:
+			if !ce.healthy {
+				s.forget(cn)
+			}
+			if ce.sent {
+				if !retryAfterSend {
+					if !ce.healthy || ctx.Err() != nil {
+						ce.err.Message += "; the write may or may not have been applied"
+						ce.err.cause = ctx.Err()
+					}
+					return nil, ce.err
+				}
+				*maybeExecuted = true
+			}
+			c.pause(ctx, retryPause)
+		case ErrOverloaded:
+			// This attempt never ran, but an earlier one may have, and only
+			// a retry can tell.
+			if !*maybeExecuted {
+				return nil, ce.err
+			}
+			c.pause(ctx, retryWait(ce.err))
+		case ErrDeadlineExceeded:
+			// A server that refused it for its deadline never ran this
+			// attempt, but an earlier one may have.
+			return nil, gaveUp()
+		default:
+			return nil, ce.err
+		}
+	}
+}
+
+// retryWait is how long to wait after an overloaded server's answer: as
+// long as it asks, within reason.
+func retryWait(e *Error) time.Duration {
+	if e.RetryAfter == 0 {
+		return retryPause
+	}
+	return min(e.RetryAfter, maxRetryWait)
+}

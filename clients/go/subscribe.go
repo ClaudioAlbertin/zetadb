@@ -1,0 +1,410 @@
+package zeta
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"slices"
+	"time"
+
+	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
+)
+
+const (
+	// feedPage is how many feed entries a page visits at most.
+	feedPage = 256
+	// maxFeedPoll is the longest pause between polls of a feed with
+	// nothing new.
+	maxFeedPoll = 200 * time.Millisecond
+	// subscriptionCursor is the format of a subscription's cursor.
+	subscriptionCursor = 1
+)
+
+// Cursor is a position in a subscription, to resume from: see [FromCursor].
+// It is opaque, and can be stored.
+type Cursor []byte
+
+// From is where a subscription starts. The zero value is refused.
+type From struct {
+	kind   fromKind
+	ts     Timestamp
+	cursor []byte
+}
+
+type fromKind uint8
+
+const (
+	fromNone fromKind = iota
+	fromBeginning
+	fromNow
+	fromTimestamp
+	fromCursor
+)
+
+// FromBeginning delivers every live record, then every change after them.
+func FromBeginning() From { return From{kind: fromBeginning} }
+
+// FromNow delivers only changes from now on. It starts with a watermark at
+// once, which only marks the position: the consumer holds nothing yet.
+func FromNow() From { return From{kind: fromNow} }
+
+// FromTimestamp delivers every record that changed after ts, then every
+// change after them.
+func FromTimestamp(ts Timestamp) From { return From{kind: fromTimestamp, ts: ts} }
+
+// FromCursor continues just after the event that gave the cursor. The
+// subscription must be for the same keyspaces, and have the same bounds: a
+// cursor does not record those, and others would miss what the first left
+// out.
+func FromCursor(c Cursor) From { return From{kind: fromCursor, cursor: c} }
+
+// SubscribeRequest says what to subscribe to.
+type SubscribeRequest struct {
+	// Keyspaces are one or more, each named once.
+	Keyspaces []string
+	// Start and End bound the primary keys, as in a scan.
+	Start, End Bound
+	From       From
+}
+
+// Event is what a subscription delivers: a [*Change] or a [*Watermark].
+type Event interface {
+	// Cursor is where to resume from just after this event.
+	Cursor() Cursor
+}
+
+// Change is a record's latest state, committed at TS.
+type Change struct {
+	Keyspace string
+	PK       Tuple
+	TS       Timestamp
+	// Record is nil once the record is deleted.
+	Record *Record
+
+	cursor Cursor
+}
+
+// Watermark says that once every event before it is applied, the subscribed
+// keyspaces within the bounds are exactly as the database was at TS.
+type Watermark struct {
+	TS Timestamp
+
+	cursor Cursor
+}
+
+// Cursor implements [Event].
+func (c *Change) Cursor() Cursor { return c.cursor }
+
+// Cursor implements [Event].
+func (w *Watermark) Cursor() Cursor { return w.cursor }
+
+// Subscription is a stream of changes and watermarks over one or more
+// keyspaces, read a page at a time from any replica. The server keeps no
+// state for it: its position is the cursor of the last event taken, and it
+// needs no closing. One goroutine at a time may use it.
+//
+// Each keyspace's feed advances in rounds. With several keyspaces, every
+// round ends at one timestamp for all of them, so that a watermark holds
+// across them all; it is delivered only when all have reached it.
+type Subscription struct {
+	client     *Client
+	start, end *pb.Bound
+	feeds      []*feed
+	events     []Event
+	// target is where the current round ends, for every keyspace.
+	target *uint64
+	// emitted is the last watermark delivered.
+	emitted uint64
+	// next is the next keyspace to read a page of.
+	next int
+	// idle is the pause before the next poll, while nothing new comes.
+	idle time.Duration
+}
+
+type feed struct {
+	keyspace string
+	from     From
+	// watermark is that of its last round; nil before.
+	watermark *uint64
+	// resolved is the timestamp last reported for its range.
+	resolved uint64
+	// done says whether it finished the current round.
+	done bool
+}
+
+// Subscribe subscribes to the change feeds of one or more keyspaces. ctx is
+// for this call only.
+func (c *Client) Subscribe(ctx context.Context, req SubscribeRequest) (*Subscription, error) {
+	names := slices.Clone(req.Keyspaces)
+	slices.Sort(names)
+	names = slices.Compact(names)
+	if len(names) == 0 || len(names) != len(req.Keyspaces) || len(names) > 1<<16-1 {
+		return nil, invalid("subscribe to one or more distinct keyspaces")
+	}
+	froms := slices.Repeat([]From{req.From}, len(names))
+	switch req.From.kind {
+	case fromNone:
+		return nil, invalid("a subscription needs a start")
+	case fromCursor:
+		var err error
+		if froms, err = decodeSubscription(req.From.cursor, names); err != nil {
+			return nil, err
+		}
+	}
+	var e encoder
+	s := &Subscription{client: c, start: e.bound(req.Start), end: e.bound(req.End)}
+	if e.err != nil {
+		return nil, e.err
+	}
+	for i, n := range names {
+		s.feeds = append(s.feeds, &feed{keyspace: n, from: froms[i], done: true})
+	}
+	// Fix `now` before any event, so that every cursor handed out names a
+	// point in time, not "now" again.
+	for _, f := range s.feeds {
+		if f.from.kind == fromNow {
+			page, err := s.page(ctx, f, nil)
+			if err != nil {
+				return nil, err
+			}
+			f.from = pageCursor(page.GetCursor())
+			f.watermark = page.Watermark
+			f.resolved = page.GetResolved()
+		}
+	}
+	return s, nil
+}
+
+// Next returns the next event. It waits for one, polling the feeds, until
+// ctx ends. After an error it can be called again: the subscription is
+// where it was.
+func (s *Subscription) Next(ctx context.Context) (Event, error) {
+	for {
+		if len(s.events) > 0 {
+			e := s.events[0]
+			s.events[0] = nil
+			s.events = s.events[1:]
+			return e, nil
+		}
+		if s.idle > 0 {
+			s.client.pause(ctx, s.idle)
+		}
+		if ctx.Err() != nil {
+			return nil, notRun(ctx)
+		}
+		found, err := s.step(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			s.idle = 0
+		} else {
+			s.idle = min(max(2*s.idle, 5*time.Millisecond), maxFeedPoll)
+		}
+	}
+}
+
+// step reads one page; it reports whether that brought anything to deliver.
+func (s *Subscription) step(ctx context.Context) (bool, error) {
+	if !slices.ContainsFunc(s.feeds, func(f *feed) bool { return !f.done }) {
+		s.startRound()
+	}
+	i := s.next
+	for s.feeds[i].done { // A round has a keyspace left to read.
+		i = (i + 1) % len(s.feeds)
+	}
+	s.next = (i + 1) % len(s.feeds)
+	f := s.feeds[i]
+	page, err := s.page(ctx, f, s.target)
+	if err != nil {
+		return false, err
+	}
+	// Idle only when a round ends where the last one did: a page that moved
+	// through entries, even ones the bounds left out, is progress.
+	found := page.Watermark == nil || f.watermark == nil || *f.watermark != *page.Watermark
+	var events []Event
+	for _, c := range page.GetChanges() {
+		pk, err := tupleFromPB(c.GetPk())
+		if err != nil {
+			return false, err
+		}
+		record, err := recordFromPB(c.GetRecord())
+		if err != nil {
+			return false, err
+		}
+		events = append(events, &Change{Keyspace: f.keyspace, PK: pk, TS: Timestamp(c.GetTs()), Record: record,
+			cursor: s.cursorWith(f, pageCursor(c.GetCursor()))})
+		found = true
+	}
+	s.events = events
+	f.from = pageCursor(page.GetCursor())
+	f.resolved = page.GetResolved()
+	if page.Watermark != nil {
+		f.watermark = page.Watermark
+		f.done = true
+	}
+	// A watermark once every keyspace stands at the same one.
+	if w := s.feeds[0].watermark; w != nil && *w > s.emitted &&
+		!slices.ContainsFunc(s.feeds, func(f *feed) bool {
+			return !f.done || f.watermark == nil || *f.watermark != *w
+		}) {
+		s.emitted = *w
+		s.events = append(s.events, &Watermark{TS: Timestamp(*w), cursor: s.cursorWith(nil, From{})})
+		found = true
+	}
+	return found, nil
+}
+
+// startRound starts a round in every keyspace. Alone, a keyspace's round
+// ends where its replica has resolved. Together, at one timestamp: at least
+// every keyspace's last watermark (a round that outlived the history may
+// have ended later than asked), and otherwise as far as all their ranges
+// have resolved.
+func (s *Subscription) startRound() {
+	resolved := s.feeds[0].resolved
+	var ahead *uint64
+	for _, f := range s.feeds {
+		f.done = false
+		resolved = min(resolved, f.resolved)
+		if f.watermark != nil && (ahead == nil || *f.watermark > *ahead) {
+			ahead = f.watermark
+		}
+	}
+	s.target = nil
+	// Before any round, each keyspace ends its first where it can; the next
+	// brings them together.
+	if len(s.feeds) > 1 && (ahead != nil || resolved != 0) {
+		if ahead != nil {
+			resolved = max(resolved, *ahead)
+		}
+		s.target = &resolved
+	}
+}
+
+// page reads one page of f, from any replica, retrying while the servers are
+// busy, for as long as the client lets a request take.
+func (s *Subscription) page(ctx context.Context, f *feed, upto *uint64) (*pb.ChangesResponse, error) {
+	req := &pb.ChangesRequest{Keyspace: f.keyspace, Start: s.start, End: s.end, Limit: feedPage, Upto: upto}
+	switch f.from.kind {
+	case fromBeginning:
+		req.From = &pb.ChangesRequest_Beginning{Beginning: &pb.Empty{}}
+	case fromNow:
+		req.From = &pb.ChangesRequest_Now{Now: &pb.Empty{}}
+	case fromTimestamp:
+		req.From = &pb.ChangesRequest_Timestamp{Timestamp: uint64(f.from.ts)}
+	case fromCursor:
+		req.From = &pb.ChangesRequest_Cursor{Cursor: f.from.cursor}
+	}
+	deadline := s.client.deadline(ctx)
+	for {
+		resp, err := s.client.sendRead(ctx, f.keyspace, &pb.Request{Op: &pb.Request_Changes{Changes: req}})
+		wait := retryPause
+		var e *Error
+		switch {
+		case err == nil && resp.GetChanges() == nil:
+			return nil, unexpectedResponse()
+		// The history moved on as the round continued: again.
+		case errors.Is(err, ErrSnapshotExpired):
+		case errors.Is(err, ErrOverloaded) && errors.As(err, &e):
+			wait = retryWait(e)
+		default:
+			return resp.GetChanges(), err
+		}
+		if time.Until(deadline) <= wait {
+			return nil, err
+		}
+		s.client.pause(ctx, wait)
+	}
+}
+
+// pageCursor is a position in one keyspace's feed, as a page gave it: not a
+// subscription's.
+func pageCursor(c []byte) From { return From{kind: fromCursor, cursor: c} }
+
+// cursorWith returns the subscription's cursor, with keyspace `moved`, if
+// any, at `at`. It has the same form as the Rust client's.
+func (s *Subscription) cursorWith(moved *feed, at From) Cursor {
+	be := binary.BigEndian
+	v := be.AppendUint16([]byte{subscriptionCursor}, uint16(len(s.feeds)))
+	for _, f := range s.feeds {
+		from := f.from
+		if f == moved {
+			from = at
+		}
+		v = be.AppendUint16(v, uint16(len(f.keyspace)))
+		v = append(v, f.keyspace...)
+		switch from.kind {
+		case fromBeginning:
+			v = append(v, 0)
+		case fromTimestamp:
+			v = be.AppendUint64(append(v, 2), uint64(from.ts))
+		case fromCursor:
+			v = be.AppendUint32(append(v, 3), uint32(len(from.cursor)))
+			v = append(v, from.cursor...)
+		default:
+			// Invariant: Subscribe replaces `now` before any event, and
+			// refuses no start at all.
+			panic("zeta: a cursor taken at an unfixed position")
+		}
+	}
+	return v
+}
+
+// decodeSubscription returns each keyspace's position in a subscription
+// cursor, in the order of names (sorted), which must be the keyspaces it was
+// taken for.
+func decodeSubscription(c []byte, names []string) ([]From, error) {
+	be := binary.BigEndian
+	short := false
+	// take returns the next n bytes, or zeros once there are too few.
+	take := func(n int) []byte {
+		if short || len(c) < n {
+			short = true
+			return make([]byte, min(n, 8))
+		}
+		b := c[:n]
+		c = c[n:]
+		return b
+	}
+	bad := invalid("bad subscription cursor")
+	others := invalid("a subscription cursor for other keyspaces")
+	if take(1)[0] != subscriptionCursor {
+		return nil, bad
+	}
+	count := int(be.Uint16(take(2)))
+	if short {
+		return nil, bad
+	}
+	if count != len(names) {
+		return nil, others
+	}
+	froms := make([]From, 0, count)
+	for _, name := range names {
+		got := take(int(be.Uint16(take(2))))
+		if short {
+			return nil, bad
+		}
+		if string(got) != name {
+			return nil, others
+		}
+		switch tag := take(1)[0]; {
+		case short:
+			return nil, bad
+		case tag == 0:
+			froms = append(froms, FromBeginning())
+		case tag == 2:
+			froms = append(froms, FromTimestamp(Timestamp(be.Uint64(take(8)))))
+		case tag == 3:
+			froms = append(froms, pageCursor(slices.Clone(take(int(be.Uint32(take(4)))))))
+		default:
+			return nil, bad
+		}
+		if short {
+			return nil, bad
+		}
+	}
+	if len(c) != 0 {
+		return nil, bad
+	}
+	return froms, nil
+}

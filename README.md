@@ -15,8 +15,8 @@ read modes served by any replica, and change feeds. Ranges do not yet
 split or move by themselves, and there are no backups. See
 [ROADMAP.md](ROADMAP.md).
 
-To use it: [the client guide](docs/client.md) and [running a Zeta
-cluster](docs/cluster.md).
+To use it: the guides to [the Rust client](docs/client.md) and [the Go
+client](docs/client-go.md), and [running a Zeta cluster](docs/cluster.md).
 
 ## The idea
 
@@ -148,8 +148,9 @@ cargo run --release -p zeta-server -- --listen 127.0.0.1:7402 --data n2 --id 2 -
 cargo run --release -p zeta-server -- --listen 127.0.0.1:7403 --data n3 --id 3 --peers 1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403
 ```
 
-Use the Rust client in `clients/rust`. Clients for other languages,
-starting with Go, are planned.
+Use the Rust client in `clients/rust` or the Go client in `clients/go`.
+
+Building Zeta needs Rust and `protoc`; the tests also need Go.
 
 ## License
 

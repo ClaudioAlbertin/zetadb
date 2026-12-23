@@ -12,6 +12,13 @@ updates:
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
+  - package-ecosystem: gomod
+    directory: /clients/go
+    schedule:
+      interval: monthly
+    groups:
+      go-minor-patch:
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:

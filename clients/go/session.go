@@ -1,0 +1,341 @@
+package zeta
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
+)
+
+// Sessions (R-API-6): numbering writes so that a retry is never executed
+// twice.
+
+// sessionWindow is how many replies the server remembers per session, and
+// so how many requests a client may have in flight in one.
+const sessionWindow = 1024
+
+// maxBatchBytes is about how much of a WriteMany goes in one request, so
+// that large values never fill a frame.
+const maxBatchBytes = 4 << 20
+
+// session is a client session in one range, and the sequence numbers in
+// flight in it. The client's lock guards it.
+type session struct {
+	id   [16]byte
+	next uint64
+	// oldest is the oldest number in flight, or next if there is none. A
+	// new number is never sessionWindow or more past it, so its reply slot
+	// is never reused while it may be retried.
+	oldest   uint64
+	inFlight [sessionWindow]bool
+	// freed is closed when a number is released or the session expires;
+	// nil while nobody waits.
+	freed chan struct{}
+}
+
+// seqHeld is a sequence number in flight. It must be released.
+type seqHeld struct {
+	s   *session
+	seq uint64
+}
+
+func (h seqHeld) origin() *pb.Origin {
+	return &pb.Origin{Session: h.s.id[:], Seq: h.seq}
+}
+
+func (s *session) takeLocked() (seqHeld, bool) {
+	if s.next >= s.oldest+sessionWindow {
+		return seqHeld{}, false
+	}
+	seq := s.next
+	s.next++
+	s.inFlight[seq%sessionWindow] = true
+	return seqHeld{s, seq}, true
+}
+
+func (s *session) wakeLocked() {
+	if s.freed != nil {
+		close(s.freed)
+		s.freed = nil
+	}
+}
+
+// release says that a number will not be sent again.
+func (s *shared) release(h seqHeld) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := h.s
+	x.inFlight[h.seq%sessionWindow] = false
+	for x.oldest < x.next && !x.inFlight[x.oldest%sessionWindow] {
+		x.oldest++
+	}
+	x.wakeLocked()
+}
+
+// expire forgets an expired session; the next write registers a new one.
+func (s *shared) expire(rng uint32, x *session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions[rng] == x {
+		delete(s.sessions, rng)
+	}
+	x.wakeLocked()
+}
+
+// tryTakeSeq returns another number in the range's session, if one is free
+// now.
+func (s *shared) tryTakeSeq(rng uint32) (seqHeld, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if x := s.sessions[rng]; x != nil {
+		return x.takeLocked()
+	}
+	return seqHeld{}, false
+}
+
+// takeSeq returns a number in the range's session, registering one first if
+// there is none.
+func (c *Client) takeSeq(ctx context.Context, rng uint32, deadline time.Time) (seqHeld, error) {
+	s := c.shared
+	for {
+		s.mu.Lock()
+		x := s.sessions[rng]
+		if x == nil {
+			s.mu.Unlock()
+			if err := c.register(ctx, rng, deadline); err != nil {
+				return seqHeld{}, err
+			}
+			continue
+		}
+		h, ok := x.takeLocked()
+		if ok {
+			s.mu.Unlock()
+			return h, nil
+		}
+		// The window is full: wait for a request to finish.
+		if x.freed == nil {
+			x.freed = make(chan struct{})
+		}
+		freed := x.freed
+		s.mu.Unlock()
+		if err := waitFor(ctx, freed, deadline); err != nil {
+			return seqHeld{}, err
+		}
+	}
+}
+
+func (c *Client) register(ctx context.Context, rng uint32, deadline time.Time) error {
+	s := c.shared
+	// One registration at a time per range; a range that elects a leader
+	// holds up no other range's.
+	s.mu.Lock()
+	if s.sessions[rng] != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	if other := s.registering[rng]; other != nil {
+		s.mu.Unlock()
+		// Then look again, and register if that one failed.
+		return waitFor(ctx, other, deadline)
+	}
+	done := make(chan struct{})
+	s.registering[rng] = done
+	s.mu.Unlock()
+
+	x := &session{}
+	rand.Read(x.id[:]) // It never fails.
+	req := &pb.Request{Op: &pb.Request_RegisterSession{RegisterSession: &pb.RegisterSessionRequest{
+		Session: x.id[:], Range: rng}}}
+	// Registering is idempotent, so it is retried freely. Failing leaves
+	// nothing of the caller's applied.
+	sent := false
+	_, err := c.send(ctx, req, rng, deadline, &sent)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.registering, rng)
+	close(done)
+	if err == nil {
+		s.sessions[rng] = x
+	} else if sent && (ctx.Err() != nil || time.Until(deadline) <= 0) {
+		return notRun(ctx)
+	}
+	return err
+}
+
+// waitFor waits for ch to close. An error means that the call is over.
+func waitFor(ctx context.Context, ch <-chan struct{}, deadline time.Time) error {
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	return notRun(ctx)
+}
+
+// callInSession sends a write of keyspace in the client session (R-API-6):
+// retried until it is answered or the deadline passes, and executed at most
+// once.
+func (c *Client) callInSession(ctx context.Context, keyspace string, req *pb.Request) (*pb.Response, error) {
+	deadline := c.deadline(ctx)
+	rng, err := c.rangeOf(ctx, deadline, keyspace)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		h, err := c.takeSeq(ctx, rng, deadline)
+		if err != nil {
+			return nil, err
+		}
+		req.Origin = h.origin()
+		maybeExecuted := false
+		resp, err := c.send(ctx, req, rng, deadline, &maybeExecuted)
+		c.shared.release(h)
+		if !errors.Is(err, errSessionExpired) {
+			return resp, err
+		}
+		c.shared.expire(rng, h.s)
+		if maybeExecuted {
+			return nil, expiredUnanswered()
+		}
+		// Never executed: send it again in a new session.
+	}
+}
+
+// batchedWrite is a write of a WriteMany that has no answer yet.
+type batchedWrite struct {
+	// at is its place in the caller's list.
+	at  int
+	req *pb.Request
+	seq seqHeld
+	// maybeExecuted: an earlier send may have applied it.
+	maybeExecuted bool
+}
+
+// writeManyIn sends writes, all of range rng, as batches in its session,
+// and puts each one's result in out. Each batch takes as many sequence
+// numbers as are free and writes as fit in a request, at least one, so concurrent batches never wait on
+// each other's (R-API-6, R-API-8). Each write is retried, and fails, as one
+// sent alone would be. After an error, writes without a result in out have
+// failed with it.
+func (c *Client) writeManyIn(ctx context.Context, rng uint32, rest []*batchedWrite, out []*WriteResult, deadline time.Time) error {
+	for len(rest) > 0 {
+		h, err := c.takeSeq(ctx, rng, deadline)
+		if err != nil {
+			return err
+		}
+		n, size := 0, 0
+		for ok := true; ok; h, ok = c.shared.tryTakeSeq(rng) {
+			rest[n].seq = h
+			rest[n].req.Origin = h.origin()
+			size += proto.Size(rest[n].req)
+			n++
+			if n == len(rest) || size+proto.Size(rest[n].req) > maxBatchBytes {
+				break
+			}
+		}
+		batch := rest[:n]
+		expired, err := c.sendBatch(ctx, rng, batch, out, deadline)
+		for _, w := range batch {
+			c.shared.release(w.seq)
+		}
+		if err != nil {
+			return err
+		}
+		rest = append(rest[n:], expired...)
+	}
+	return nil
+}
+
+// sendBatch sends one batch until each write has its result, except those
+// it returns: their session expired before they ran.
+func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrite, out []*WriteResult, deadline time.Time) (expired []*batchedWrite, err error) {
+	// Writes without an answer yet go again, with the same origins, after a
+	// growing pause (R-LAT-4).
+	pause := 5 * time.Millisecond
+	// After an error, writes that may have run have an unknown outcome
+	// rather than that error.
+	defer func() {
+		for _, w := range batch {
+			if err != nil && w.maybeExecuted && out[w.at] == nil {
+				out[w.at] = &WriteResult{Err: unanswered(ctx)}
+			}
+		}
+	}()
+	for {
+		reqs := make([]*pb.Request, len(batch))
+		for i, w := range batch {
+			reqs[i] = w.req
+		}
+		req := &pb.Request{Op: &pb.Request_WriteMany{WriteMany: &pb.WriteManyRequest{Ops: reqs}}}
+		maybeExecuted := false
+		resp, err := c.send(ctx, req, rng, deadline, &maybeExecuted)
+		if err != nil {
+			return nil, err
+		}
+		if resp.GetWriteMany() == nil {
+			return nil, unexpectedResponse()
+		}
+		results := resp.GetWriteMany().GetResults()
+		if len(results) != len(batch) {
+			return nil, unavailable("a batch answered with the wrong count")
+		}
+		late := time.Until(deadline) <= pause
+		var again []*batchedWrite
+		for i, w := range batch {
+			w.maybeExecuted = w.maybeExecuted || maybeExecuted
+			if o := results[i].GetWrite(); o != nil {
+				out[w.at] = &WriteResult{WriteOutcome: outcomeFromPB(o)}
+				continue
+			}
+			if results[i].GetError() == nil {
+				return nil, unexpectedResponse()
+			}
+			e := errorFromPB(results[i].GetError())
+			var final error = e
+			switch e.kind {
+			case errSessionExpired:
+				c.shared.expire(rng, w.seq.s)
+				if !w.maybeExecuted {
+					expired = append(expired, w)
+					continue
+				}
+				final = expiredUnanswered()
+			case ErrOverloaded, errNotLeader, ErrUnavailable:
+				if !late {
+					if e.kind == ErrUnavailable {
+						w.maybeExecuted = true
+					}
+					if e.kind == errNotLeader {
+						c.shared.setLeader(rng, e.Message)
+					}
+					again = append(again, w)
+					continue
+				}
+				// This attempt never ran, but an earlier one may have.
+				if w.maybeExecuted && e.kind != ErrUnavailable {
+					final = unanswered(ctx)
+				} else if e.kind == errNotLeader {
+					final = notRun(ctx)
+				}
+			case ErrDeadlineExceeded:
+				if w.maybeExecuted {
+					final = unanswered(ctx)
+				}
+			}
+			out[w.at] = &WriteResult{Err: final}
+		}
+		if len(again) == 0 {
+			return expired, nil
+		}
+		batch = again
+		c.pause(ctx, pause)
+		pause = min(2*pause, 200*time.Millisecond)
+	}
+}

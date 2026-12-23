@@ -629,8 +629,13 @@ keeps the guarantee of R-CONS-1.
     /healthz` (liveness), `/readyz` (readiness, R-K8S-5), `/metrics`
     (Prometheus's text format, R-OBS-1) and `/status` (plain text,
     R-OBS-3). A node that cannot open it still serves data.
-- **R-WIRE-4** [OPEN] Which client languages, and in what order. Rust first;
-  then likely TypeScript, Go, Java and Python.
+- **R-WIRE-4** [OPEN] Which client languages, and in what order. Rust and Go
+  exist (E-0215); then likely TypeScript, Java and Python.
+- **R-WIRE-6** [PROPOSED] **Every client library is complete.** Each offers
+  every operation of §3 meant for applications, with the same guarantees,
+  retries and errors (R-API-5, R-API-6, R-CONS-3..6, R-CDC-1..4), in the form
+  its language's users expect. A change to one, or to what they rely on,
+  reaches all in the same commit.
 
 ### 3.5 Change data capture [PROPOSED]
 
@@ -1479,7 +1484,7 @@ tier.
 | Q-18 | Cross-range consistency without special clocks | §6.3 | Decided: serializable with no stale reads, R-CONS-1, R-CONS-7, R-TXN-7 (E-0024) |
 | Q-13 | CDC cursors: stored by the client or server-side subscriptions | §3.5 | Decided: the client (R-CDC-7, E-0122) |
 | Q-14 | Optimistic interactive transactions | §3.3 | Open, later |
-| Q-15 | Client languages | §3.4 | Open |
+| Q-15 | Client languages | §3.4 | Open; Rust and Go exist (E-0215) |
 | Q-16 | Co-located indexes | §6.2 | Open, after the W6 benchmarks |
 | Q-17 | Should CDC events include the previous value? | §3.5 | Proposed: no, the feed delivers latest states (R-CDC-2, E-0131) |
 | Q-19 | Backups and point-in-time recovery: required before anyone runs critical production data on Zeta | — | Open |

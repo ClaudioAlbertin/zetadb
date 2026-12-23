@@ -6790,3 +6790,48 @@ One repository, because a change to the protocol then reaches the server
 and every client in one commit, and each client is tested against the
 server it was built with. The crate keeps its name and stays in the
 workspace. Entries before this one name the old path.
+
+## E-0215 · 2026-12-23 · Decision · A Go client, kept in step with the Rust one
+
+The owner asked for a Go client, and for it to be maintained like the Rust
+one. Affects R-WIRE-4, R-WIRE-6 (new), R-API-8, Q-15.
+
+**A port, not a binding.** `clients/go` speaks the protocol itself. Wrapping
+the Rust client would need cgo and a build of it per platform, and would hide
+goroutines and contexts from it. The price is a second implementation of
+routing, sessions and feeds, about 2,900 lines with its API and comments, which
+can drift.
+
+**What holds the two together.** A rule in CLAUDE.md, and tests, since a rule
+alone is forgotten. The generated messages are compared with the schema. A
+test reads the Rust source and fails when a public method has no counterpart,
+and another when the protocol has a field or an error that Go does not know.
+A change in behaviour with no change of form still depends on the review.
+
+**Choices in Go.**
+- The client's timeout bounds every call, even when the context allows more.
+  One attempt waits for its node until the deadline, so with a context of an
+  hour a node that vanished would hold a call for an hour.
+- A context that ends early says nothing about the connection, so the client
+  keeps it. But then calls that are all short would never notice a dead one.
+  So a connection that has answered nothing for a second while requests wait
+  is replaced.
+- An aborted transaction is an error. In Rust the compiler makes the caller
+  look at the outcome; in Go a discarded one would pass for a commit.
+- The API is as small as the Rust one allows. Kinds of error are plain values
+  for `errors.Is`, with one type for the details. A subscription's cursor, a
+  scan's and a timestamp each have a type, so that one cannot pass for
+  another. A single page of a feed is left out: it took four types, and
+  `Subscribe` covers its uses.
+- The generated messages stay internal. They are awkward to build by hand
+  and would tie the API to the wire, which is what `convert.go` is for.
+- `Put.Keys` is a pointer to a set. A nil slice and an empty one look alike
+  in Go, and here they would mean "leave the index keys" and "remove them".
+
+**A bug found on the way.** A `write_many` whose values together passed 8 MiB
+was sent as one frame. The server closes the connection on such a frame, so
+the client tried again until its deadline and then reported every write as
+unknown. A `load` into one range always failed so once its records averaged
+over 8 KiB. Both clients now split a batch at about 4 MiB, and refuse at once
+a request that no frame holds, such as a transaction of nine values of 1 MiB.
+The tests had only used small values.
