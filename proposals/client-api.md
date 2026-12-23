@@ -99,18 +99,35 @@ db.txn()
 The same operations go to `WriteMany` and `Load`.
 
 **Reads.** `Limit` is how many records the scan returns in all; the client
-fetches pages as needed.
+fetches pages as needed. What to scan comes first, as one argument that
+names the key it applies to:
+
+| Go | Scans |
+|---|---|
+| `zeta.KeyPrefix(customer)` | primary keys that begin with these components |
+| `zeta.KeyRange(from, to)` | primary keys between two bounds |
+| `zeta.IndexPrefix("by_status", "open")` | keys of that index that begin with these components |
+| `zeta.IndexRange("by_status", from, to)` | keys of that index between two bounds |
+
+A prefix is made of whole components: `"open"` matches the key
+`("open", 7)`, not `("opened")`. Without components, as in
+`zeta.IndexPrefix("by_status")`, it matches everything.
 
 ```go
 rec, err := db.Get(ctx, "users", zeta.Key(1)) // zeta.ErrNotFound if missing
-for item, err := range db.Scan(ctx, "orders", zeta.Prefix("open"),
-	zeta.ByIndex("by_status"), zeta.Reverse(), zeta.Limit(50)) {
+rec, err = db.GetBy(ctx, "users", zeta.IndexKey("by_email", "ada@example.com"))
+
+open := db.Scan(ctx, "orders", zeta.IndexPrefix("by_status", "open"),
+	zeta.Reverse(), zeta.Limit(50))
+for item, err := range open {
 }
 ```
 
 ```rust
 let rec = db.get("users", key![1]).await?; // None if missing
-let mut open = db.scan("orders").prefix(key!["open"]).by_index("by_status").reverse().limit(50);
+let rec = db.get_by("users", "by_email", key!["ada@example.com"]).await?;
+
+let mut open = db.scan("orders").index_prefix("by_status", key!["open"]).reverse().limit(50);
 while let Some(item) = open.next().await? {}
 ```
 
@@ -149,7 +166,8 @@ loop {
 - Administration moves under `db.Admin()` / `db.admin()`: nodes and zones.
 - The preferred zone is an option of `Connect`, and follows the cluster as
   nodes come and go. Relaxed reads reach every node, not only the seeds.
-- `Load` reports which write failed, and how many succeeded.
+- `Load` reports which write failed, and how many succeeded. Range deletes
+  report how many records they deleted before an error, in Rust too.
 - In a Go `WriteMany`, a malformed write fails alone, as in Rust.
 - A Go context may allow a call more than the default 5 seconds.
 - `SetTTL` and `TTL` refuse zero and negative durations.
@@ -161,8 +179,9 @@ loop {
 
 ## The website
 
-Two of its examples change. `Put` with `IfNotExists` becomes `Insert`, and
-the feed loop gets an error and a type switch. The rest work as shown.
+Three things change. `Put` with `IfNotExists` becomes `Insert`. The scans
+use `KeyPrefix` and `IndexPrefix` instead of `Prefix` and `ByIndex`. The
+feed loop gets an error and a type switch. The rest work as shown.
 
 ## Order of work
 
