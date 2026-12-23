@@ -297,6 +297,15 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     whole value is `v`, byte for byte. `v` may be as long as a value
     (§2.3). A condition that fails reports the record's current version,
     not its value.
+- **R-API-11** [PROPOSED] **Put, insert and update** (E-0224). Client
+  libraries offer the `put` of §3.1 as three calls, whose names say what
+  becomes of a record that exists:
+  - `put` replaces it whole: the value, the index keys, of which it keeps
+    none it is not given, and the expiry. It creates a missing record.
+  - `insert` creates a record, and fails with `ALREADY_EXISTS` if it exists.
+  - `update` replaces the value and keeps the index keys. It fails with
+    `NOT_FOUND` if the record does not exist. The expiry is set anew, as by
+    any put.
 - **R-API-2** Every single operation is **atomic**, including all of its
   index-entry changes, even when those entries live in other partitions.
 - **R-API-3** Every request has a client deadline. The server MUST drop work

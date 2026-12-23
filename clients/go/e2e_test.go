@@ -142,12 +142,12 @@ func TestRecords(t *testing.T) {
 	_, err = c.Write(ctx, zeta.Put{Keyspace: "users", PK: zeta.Tuple{2}, Keys: zeta.Keys(keys[0])})
 	is(t, err, zeta.ErrUniqueViolation)
 
-	// Index keys: added, removed, left alone by a put, and cleared by one
-	// that sets none.
+	// Index keys: added, removed, left alone by an update, and cleared by a
+	// put that sets none.
 	alias := []zeta.IndexKey{{Index: "by_email", Key: zeta.Tuple{"b@x"}}}
 	must(c.Write(ctx, &zeta.AddKeys{Keyspace: "users", PK: pk, Keys: alias}))(t)
 	must(c.Write(ctx, zeta.RemoveKeys{Keyspace: "users", PK: pk, Keys: keys[:1]}))(t)
-	must(c.Put(ctx, "users", pk, []byte("al")))(t)
+	must(c.Update(ctx, "users", pk, []byte("al")))(t)
 	r := must(c.GetBy(ctx, "users", "by_email", zeta.Tuple{"b@x"}))(t)
 	if r == nil || string(r.Value) != "al" || len(r.Keys) != 2 {
 		t.Fatalf("%+v", r)
@@ -230,6 +230,41 @@ func TestRequestSizeFollowsTheSetting(t *testing.T) {
 	if r := must(c.Get(ctx, "k", zeta.Tuple{2}))(t); len(r.Value) != len(large) {
 		t.Error(len(r.Value))
 	}
+}
+
+// Put replaces a record whole, Insert only creates, and Update changes the
+// value and keeps the index keys.
+// spec: R-API-11
+func TestPutInsertUpdate(t *testing.T) {
+	t.Parallel()
+	c, ctx, pk := start(t, 1, 1).connect(t), t.Context(), zeta.Tuple{1}
+	ok(t, c.CreateKeyspace(ctx, "k", zeta.IndexDef{Name: "email"}))
+	keyed := func() {
+		must(c.Write(ctx, zeta.Put{Keyspace: "k", PK: pk, Value: []byte("a"),
+			Keys: zeta.Keys(zeta.IndexKey{Index: "email", Key: zeta.Tuple{"a@x"}}), TTL: time.Hour}))(t)
+	}
+	check := func(value string, keys int, expires bool) {
+		t.Helper()
+		r := must(c.Get(ctx, "k", pk))(t)
+		if string(r.Value) != value || len(r.Keys) != keys || r.ExpiresAt.IsZero() == expires {
+			t.Errorf("%+v", r)
+		}
+	}
+	_, err := c.Update(ctx, "k", pk, []byte("x"))
+	is(t, err, zeta.ErrNotFound)
+	must(c.Insert(ctx, "k", pk, []byte("i")))(t)
+	check("i", 0, false)
+	keyed()
+	_, err = c.Insert(ctx, "k", pk, []byte("x"))
+	is(t, err, zeta.ErrAlreadyExists)
+	check("a", 1, true)
+	must(c.Update(ctx, "k", pk, []byte("u")))(t)
+	check("u", 1, false)
+	must(c.PutWithTTL(ctx, "k", pk, []byte("t"), time.Hour))(t)
+	check("t", 0, true)
+	keyed()
+	must(c.Put(ctx, "k", pk, []byte("p")))(t)
+	check("p", 0, false)
 }
 
 // Adding an index, then creating the keyspace with all of them, works on a

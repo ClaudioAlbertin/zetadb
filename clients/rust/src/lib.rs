@@ -490,21 +490,16 @@ impl Client {
         }
     }
 
-    /// Insert or replace a value, leaving its keys unchanged. Returns the new version.
+    /// Write a record as given, whether it exists or not: this value, no
+    /// index keys and no expiry, whatever it had before (R-API-11).
+    /// Returns the new version. [`Client::update`] keeps the index keys.
     pub async fn put(
         &self,
         keyspace: &str,
         pk: Tuple,
         value: impl Into<Vec<u8>>,
     ) -> Result<u64, Error> {
-        let op = WriteOp::Put {
-            keyspace: keyspace.into(),
-            pk,
-            value: value.into(),
-            keys: None,
-            cond: None,
-            ttl_ms: None,
-        };
+        let op = put_op(keyspace, pk, value, Some(vec![]), None, None);
         self.written(&op).await
     }
 
@@ -518,15 +513,40 @@ impl Client {
         value: impl Into<Vec<u8>>,
         ttl: Duration,
     ) -> Result<u64, Error> {
-        let op = WriteOp::Put {
-            keyspace: keyspace.into(),
-            pk,
-            value: value.into(),
-            keys: None,
-            cond: None,
-            ttl_ms: Some(ttl_ms(ttl)),
-        };
+        let op = put_op(keyspace, pk, value, Some(vec![]), None, Some(ttl_ms(ttl)));
         self.written(&op).await
+    }
+
+    /// Create a record (R-API-11). Returns its version; fails with
+    /// `AlreadyExists` if there is one with this key.
+    pub async fn insert(
+        &self,
+        keyspace: &str,
+        pk: Tuple,
+        value: impl Into<Vec<u8>>,
+    ) -> Result<u64, Error> {
+        let cond = Some(Condition::NotExists);
+        let op = put_op(keyspace, pk, value, Some(vec![]), cond, None);
+        self.written(&op).await.map_err(|e| match e {
+            Error::ConditionFailed { .. } => Error::AlreadyExists("record".into()),
+            e => e,
+        })
+    }
+
+    /// Replace an existing record's value and keep its index keys
+    /// (R-API-11). It then never expires. Returns the new version; fails
+    /// with `NotFound` if there is no such record.
+    pub async fn update(
+        &self,
+        keyspace: &str,
+        pk: Tuple,
+        value: impl Into<Vec<u8>>,
+    ) -> Result<u64, Error> {
+        let op = put_op(keyspace, pk, value, None, Some(Condition::Exists), None);
+        self.written(&op).await.map_err(|e| match e {
+            Error::ConditionFailed { .. } => Error::NotFound,
+            e => e,
+        })
     }
 
     /// Let an existing record expire once `ttl` has passed from now, whenever
@@ -653,6 +673,25 @@ impl Client {
             pb::response::Result::Changes(p) => wire::changes_page_from_pb(p),
             _ => Err(unavailable("unexpected response type")),
         }
+    }
+}
+
+/// A put of `value`; `keys` as in [`WriteOp::Put`].
+fn put_op(
+    keyspace: &str,
+    pk: Tuple,
+    value: impl Into<Vec<u8>>,
+    keys: Option<Vec<IndexKey>>,
+    cond: Option<Condition>,
+    ttl_ms: Option<u64>,
+) -> WriteOp {
+    WriteOp::Put {
+        keyspace: keyspace.into(),
+        pk,
+        value: value.into(),
+        keys,
+        cond,
+        ttl_ms,
     }
 }
 

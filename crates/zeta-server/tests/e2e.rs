@@ -4928,6 +4928,46 @@ async fn records_expire() {
     assert!(matches!(refused, Err(Error::InvalidArgument(_))));
 }
 
+/// `put` replaces a record whole, `insert` only creates, and `update`
+/// changes the value and keeps the index keys.
+// spec: R-API-11
+#[tokio::test(flavor = "multi_thread")]
+async fn put_insert_and_update() {
+    let (_server, c) = start().await;
+    let index = IndexDef::new("email", false);
+    c.create_keyspace("k", &[index]).await.unwrap();
+    let pk = || tuple![1u64];
+    let keyed = WriteOp::Put {
+        keyspace: "k".into(),
+        pk: pk(),
+        value: b"a".to_vec(),
+        keys: Some(vec![IndexKey::new("email", tuple!["a@x"])]),
+        cond: None,
+        ttl_ms: Some(3_600_000),
+    };
+    // Its value, how many index keys it has, and whether it expires.
+    let record = async || {
+        let r = c.get("k", &pk()).await.unwrap().unwrap();
+        let value = String::from_utf8(r.value).unwrap();
+        (value, r.keys.len(), r.expires_at_ms.is_some())
+    };
+    assert_eq!(c.update("k", pk(), "x").await, Err(Error::NotFound));
+    c.insert("k", pk(), "i").await.unwrap();
+    assert_eq!(record().await, ("i".into(), 0, false));
+    c.write(&keyed).await.unwrap();
+    let r = c.insert("k", pk(), "x").await;
+    assert!(matches!(r, Err(Error::AlreadyExists(_))), "{r:?}");
+    assert_eq!(record().await, ("a".into(), 1, true));
+    c.update("k", pk(), "u").await.unwrap();
+    assert_eq!(record().await, ("u".into(), 1, false));
+    let hour = Duration::from_secs(3600);
+    c.put_with_ttl("k", pk(), "t", hour).await.unwrap();
+    assert_eq!(record().await, ("t".into(), 0, true));
+    c.write(&keyed).await.unwrap();
+    c.put("k", pk(), "p").await.unwrap();
+    assert_eq!(record().await, ("p".into(), 0, false));
+}
+
 /// Adding an index, then creating the keyspace with all of them, works on
 /// a new database and an old one, however often, as the guides say.
 // spec: R-API-4

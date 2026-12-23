@@ -7050,3 +7050,23 @@ reviews once the change was in:
 E-0219 says that nodes accept anything from each other. Exactly: Raft's
 messages up to protobuf's 2 GiB, and requests passed on up to what the
 highest setting allows.
+
+## E-0224 · 2026-12-24 · Decision · The client APIs are redesigned before the first release
+
+The owner approved [proposals/client-api.md](proposals/client-api.md) after
+going through it call by call. Affects R-API-11 (new), R-WIRE-6.
+
+- **`put` replaces a record whole.** It used to keep index keys while it
+  replaced everything else, so a record could stay findable under an address
+  its value no longer held. `insert` and `update` are the other two things
+  one can mean. All three are the server's put, so the protocol stays.
+- **Go takes functional options, Rust builders.** Each kind of call has its
+  own kind of option, so one that does not apply does not compile.
+- **Names the owner chose:** `Increment` for `Add`, which beside `Insert`
+  sounds like adding a record; `Require` for a condition on another record in
+  a transaction; indexes named after what their keys are (`email`), since an
+  index is an additional key under a name. One `Get` takes either kind of
+  key. A scan names the key its prefix applies to.
+- **Go first, then Rust.** An exception to the rule that a change reaches both
+  clients in one commit, for the form of the API alone. What a call does
+  changes in both at once.

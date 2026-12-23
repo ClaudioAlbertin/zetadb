@@ -15,10 +15,10 @@ var (
 	ErrKeyspaceNotFound = errors.New("keyspace not found")
 	ErrIndexNotFound    = errors.New("index not found")
 	// ErrAlreadyExists: a keyspace or index of that name exists with
-	// another definition.
+	// another definition, or the record to insert exists.
 	ErrAlreadyExists = errors.New("already exists")
-	// ErrNotFound: AddKeys, RemoveKeys or SetTTL on a record that does not
-	// exist.
+	// ErrNotFound: Update, AddKeys, RemoveKeys or SetTTL on a record that
+	// does not exist.
 	ErrNotFound = errors.New("record not found")
 	// ErrConditionFailed: a condition did not hold; nothing changed.
 	ErrConditionFailed = errors.New("condition failed")

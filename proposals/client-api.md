@@ -1,10 +1,9 @@
 # The client APIs, redesigned
 
-2026-12-24. Asks the owner to approve one shape for the Rust and Go client
-APIs before the first release fixes them. Builds on a review of both
-clients as of E-0222 and on the examples on the website. Everything here is
-**[analysis]**. Nothing here is implemented yet, and none of it changes the
-server or the protocol.
+2026-12-24. **Approved** the same day (E-0224), with both recommendations
+below. One shape for the Rust and Go client APIs before the first release
+fixes them. Builds on a review of both clients as of E-0222 and on the
+examples on the website. Everything here is **[analysis]**. None of it changes the server or the protocol.
 
 ## What is wrong today
 
@@ -86,8 +85,8 @@ let existed = db.delete("users", key![1]).await?;
 ```
 
 **Transactions.** `Require` names a record and a condition on it; if that does
-not hold, nothing is applied. An aborted one is an error in both, so that it cannot pass
-for a commit.
+not hold, nothing is applied. An aborted transaction is an error in both, so
+that it cannot pass for a commit.
 
 ```go
 _, err = db.Txn(ctx,
@@ -191,11 +190,12 @@ loop {
 
 ## The website
 
-Six things change. Indexes are named `email` and `status`. `Check` becomes
-`Require`. `Add` becomes
-`Increment`. `Put` with `IfNotExists` becomes `Insert`. The scans
-use `KeyPrefix` and `IndexPrefix` instead of `Prefix` and `ByIndex`. The
-feed loop gets an error and a type switch. The rest work as shown.
+- Indexes are named `email` and `status`.
+- `Check` becomes `Require`, and `Add` becomes `Increment`.
+- `Put` with `IfNotExists` becomes `Insert`.
+- The scans use `KeyPrefix` and `IndexPrefix` instead of `Prefix` and
+  `ByIndex`.
+- The feed loop gets an error and a type switch.
 
 ## Order of work
 
@@ -209,10 +209,9 @@ feed loop gets an error and a type switch. The rest work as shown.
 The guides introduce indexes as additional keys under a name, and name them
 as here, when they are rewritten for the new API.
 
-## Questions for the owner
+## Decided
 
-1. **Is this the API?** Approving it approves the order of work and its
-   exception.
-2. **Should reading one page at a time stay possible?** A web page that shows
-   "next 50" cannot hold an iterator open between requests. Recommended: keep
-   it as `ScanPage`, with a cursor, beside `Scan`.
+The owner approved the API, the order of work and its exception. Reading one
+page at a time stays possible: a web page that shows "next 50" cannot hold an
+iterator open between requests, so `ScanPage`, with a cursor, stays beside
+`Scan`.

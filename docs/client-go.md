@@ -209,7 +209,9 @@ _, err := db.Write(ctx, zeta.Put{
 The common cases have shorthands:
 
 ```go
-version, err := db.Put(ctx, "users", pk, value)                // leaves index keys alone
+version, err := db.Put(ctx, "users", pk, value)                 // replaces the record, index keys too
+version, err = db.Insert(ctx, "users", pk, value)              // ErrAlreadyExists if there is one
+version, err = db.Update(ctx, "users", pk, value)              // keeps index keys; ErrNotFound if missing
 version, err = db.PutWithTTL(ctx, "sessions", pk, value, ttl)  // ttl must be positive
 version, err = db.SetTTL(ctx, "sessions", pk, ttl)             // the same; ErrNotFound if it is gone
 version, left, err := db.Add(ctx, "stock", zeta.Tuple{"widget"}, -3, new(int64(0)), nil)

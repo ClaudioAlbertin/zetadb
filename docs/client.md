@@ -386,9 +386,16 @@ db.write(&WriteOp::AddKeys {
 db.write(&WriteOp::Delete { keyspace: "users".into(), pk: tuple![2u64], cond: None }).await?;
 ```
 
-For the common case there is a shorthand: `db.put(keyspace, pk, value)`
-writes the value unconditionally, leaves the index keys as they are and
-returns the new version.
+For the common cases there are shorthands. Each returns the new version:
+
+| Call | The record exists | It does not |
+|---|---|---|
+| `db.put(keyspace, pk, value)` | It is replaced whole. **Its index keys are removed.** | It is created. |
+| `db.insert(keyspace, pk, value)` | `Error::AlreadyExists` | It is created. |
+| `db.update(keyspace, pk, value)` | Its value is replaced, and its index keys stay. | `Error::NotFound` |
+
+After each of them the record never expires;
+`put_with_ttl` is a `put` with a time to live.
 
 ### Conditions: insert-only and compare-and-set
 
@@ -1067,10 +1074,10 @@ a few groups:
 | `ConditionFailed { current_version }` | A condition did not hold. Nothing changed. | Application logic: read again and retry, or report a conflict. |
 | `UniqueViolation { index }` | The write would give a second record the same key in a unique index. Nothing changed. | Application logic, e.g. "email already taken". |
 | `OutOfRange { value }` | An `add` would leave its bounds. Carries the value before it. Nothing changed. | Application logic, e.g. "out of stock". |
-| `NotFound` | `AddKeys`, `RemoveKeys` or `SetTtl` on a record that does not exist, or has expired. | Application logic. |
+| `NotFound` | `update`, `AddKeys`, `RemoveKeys` or `SetTtl` on a record that does not exist, or has expired. | Application logic. |
 | `KeyspaceNotFound`, `IndexNotFound` | No keyspace or index of that name. | Create it, or fix the name. |
 | `InvalidArgument`, `LimitExceeded(name)` | A malformed request, or one over a [limit](#limits), named in the error. | Fix the request. |
-| `AlreadyExists` | A keyspace or index of that name exists with another definition. | Fix the schema. |
+| `AlreadyExists` | A keyspace or index of that name exists with another definition, or `insert` found a record. | Fix the schema; for a record, application logic. |
 | `Overloaded { retry_after_ms }` | The node is shedding load; the request did not run. A node with too many requests in hand, or too many client connections, gives no `retry_after_ms`; pacing does. | Back off, for `retry_after_ms` if given, and retry. |
 | `DeadlineExceeded` | The deadline passed. For a write, it was not applied. | Retry, perhaps with a longer deadline. |
 | `Unavailable` | The cluster could not be reached in time. For a write, it was not applied. | Retry. |

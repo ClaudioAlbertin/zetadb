@@ -8,6 +8,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Error {
     KeyspaceNotFound(String),
     IndexNotFound(String),
+    /// A keyspace or index of that name exists with another definition, or
+    /// the record a client was to insert exists.
     AlreadyExists(String),
     /// The record does not exist (for operations that need it to).
     NotFound,

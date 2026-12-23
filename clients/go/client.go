@@ -15,6 +15,7 @@ package zeta
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"sync"
 	"sync/atomic"
@@ -262,10 +263,32 @@ func (c *Client) Write(ctx context.Context, op WriteOp) (WriteOutcome, error) {
 	return outcomeFromPB(resp.GetWrite()), nil
 }
 
-// Put inserts or replaces a value, leaving the record's index keys as they
-// are, and returns the new version. The record never expires.
+// Put writes a record as given, whether it exists or not: this value, no
+// index keys and no expiry, whatever it had before. It returns the new
+// version. [Client.Update] keeps the index keys.
 func (c *Client) Put(ctx context.Context, keyspace string, pk Tuple, value []byte) (version uint64, err error) {
-	o, err := c.Write(ctx, Put{Keyspace: keyspace, PK: pk, Value: value})
+	o, err := c.Write(ctx, Put{Keyspace: keyspace, PK: pk, Value: value, Keys: Keys()})
+	return o.Version, err
+}
+
+// Insert creates a record and returns its version. It fails with
+// [ErrAlreadyExists] if there is one with this key.
+func (c *Client) Insert(ctx context.Context, keyspace string, pk Tuple, value []byte) (version uint64, err error) {
+	o, err := c.Write(ctx, Put{Keyspace: keyspace, PK: pk, Value: value, Cond: NotExists()})
+	if errors.Is(err, ErrConditionFailed) {
+		err = &Error{kind: ErrAlreadyExists, Message: "record"}
+	}
+	return o.Version, err
+}
+
+// Update replaces an existing record's value and keeps its index keys. It
+// then never expires. It returns the new version, and fails with
+// [ErrNotFound] if there is no such record.
+func (c *Client) Update(ctx context.Context, keyspace string, pk Tuple, value []byte) (version uint64, err error) {
+	o, err := c.Write(ctx, Put{Keyspace: keyspace, PK: pk, Value: value, Cond: Exists()})
+	if errors.Is(err, ErrConditionFailed) {
+		err = &Error{kind: ErrNotFound}
+	}
 	return o.Version, err
 }
 
@@ -275,7 +298,7 @@ func (c *Client) PutWithTTL(ctx context.Context, keyspace string, pk Tuple, valu
 	if ttl == 0 { // In a Put, zero means never.
 		return 0, invalid("a time to live of zero")
 	}
-	o, err := c.Write(ctx, Put{Keyspace: keyspace, PK: pk, Value: value, TTL: ttl})
+	o, err := c.Write(ctx, Put{Keyspace: keyspace, PK: pk, Value: value, Keys: Keys(), TTL: ttl})
 	return o.Version, err
 }
 
