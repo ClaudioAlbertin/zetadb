@@ -129,6 +129,15 @@ fn add(pk: u64, ttl_ms: Option<u64>) -> WriteOp {
     }
 }
 
+fn set_ttl(pk: u64, ttl_ms: Option<u64>) -> WriteOp {
+    WriteOp::SetTtl {
+        keyspace: "a".into(),
+        pk: tuple![pk],
+        ttl_ms,
+        cond: None,
+    }
+}
+
 fn unique(pk: u64) -> Vec<IndexKey> {
     vec![IndexKey::new("uniq", tuple![pk])]
 }
@@ -223,12 +232,144 @@ fn a_put_replaces_the_expiry_and_an_add_keeps_it() {
     assert!(l.get(1).is_some() && l.get(2).is_none());
 }
 
+/// A time to live can be given, extended, shortened and taken away, and
+/// nothing else about the record changes.
+// spec: R-API-10, R-DATA-11
+#[test]
+fn set_ttl_changes_the_expiry_alone() {
+    let mut l = Log::new();
+    let made = WriteOp::Put {
+        keyspace: "a".into(),
+        pk: tuple![1u64],
+        value: b"v".to_vec(),
+        keys: Some(unique(7)),
+        cond: None,
+        ttl_ms: None,
+    };
+    l.write(0, made).unwrap();
+    let before = l.get(1).unwrap();
+    let version = before.version;
+    for (ms, ttl, expiry) in [
+        (10, Some(100), Some(110)),
+        (20, Some(500), Some(520)),
+        (30, Some(20), Some(50)),
+        (40, None, None),
+        (45, None, None),
+        (50, Some(100), Some(150)),
+    ] {
+        let r = l.write(ms, set_ttl(1, ttl)).unwrap();
+        assert_eq!(r, WriteOutcome::Written { version });
+        assert_eq!(l.expiry(1), expiry);
+        let expires_at_ms = expiry.map(|t| t + START_MS);
+        assert_eq!(
+            l.get(1).unwrap(),
+            Record {
+                expires_at_ms,
+                ..before.clone()
+            }
+        );
+        assert!(l.db.next_expiry_ms() <= expires_at_ms.unwrap_or(u64::MAX));
+    }
+    // No version was used up.
+    let next = l.write(60, put(2, None)).unwrap();
+    assert_eq!(
+        next,
+        WriteOutcome::Written {
+            version: version + 1
+        }
+    );
+    // The last one counts: gone at 150, its unique key with it.
+    l.advance(149);
+    assert!(l.get(1).is_some());
+    l.advance(150);
+    assert!(l.get(1).is_none());
+    assert!(l.db.get_by("a", "uniq", &tuple![7u64]).unwrap().is_none());
+}
+
+/// It brings no record back, and holds to its condition.
+// spec: R-API-10, R-API-1, R-API-4
+#[test]
+fn set_ttl_needs_a_record_that_has_not_expired() {
+    let mut l = Log::new();
+    assert_eq!(l.write(0, set_ttl(1, Some(100))), Err(Error::NotFound));
+    l.write(0, put(1, Some(100))).unwrap();
+    let version = l.get(1).unwrap().version;
+    let renew = |v: u64| WriteOp::SetTtl {
+        keyspace: "a".into(),
+        pk: tuple![1u64],
+        ttl_ms: Some(100),
+        cond: Some(Condition::VersionIs(v)),
+    };
+    assert_eq!(
+        l.write(50, renew(version + 1)),
+        Err(Error::ConditionFailed {
+            current_version: Some(version)
+        })
+    );
+    assert_eq!(l.expiry(1), Some(100), "a refused one changes nothing");
+    l.write(99, renew(version)).unwrap();
+    assert_eq!(l.expiry(1), Some(199));
+    assert_eq!(l.write(199, set_ttl(1, None)), Err(Error::NotFound));
+    assert_eq!(
+        l.write(199, renew(version)),
+        Err(Error::ConditionFailed {
+            current_version: None
+        })
+    );
+    assert!(l.get(1).is_none());
+    // In a transaction, it finds what an operation before it wrote.
+    let t = Txn {
+        conditions: vec![],
+        ops: vec![put(3, None), set_ttl(3, Some(40))],
+    };
+    l.entry(200, &[BatchOp::Txn(t)]);
+    assert_eq!(l.expiry(3), Some(240));
+}
+
+/// In a cross-range transaction too the record must last until the commit,
+/// however long the new time to live, which counts from the prepare.
+// spec: R-API-10, R-API-9, R-TXN-6
+#[test]
+fn a_set_ttl_across_ranges_must_commit_before_the_old_expiry() {
+    let mut l = Log::new();
+    l.write(0, put(1, Some(100))).unwrap();
+    let version = l.get(1).unwrap().version;
+    let part = Txn {
+        conditions: vec![],
+        ops: vec![set_ttl(1, Some(500))],
+    };
+    let r = l.prepare(50, 1, part);
+    let CrossOutcome::Prepared {
+        outcomes, until_ms, ..
+    } = r
+    else {
+        panic!("the part prepares, got {r:?}");
+    };
+    assert_eq!(outcomes, [WriteOutcome::Written { version }]);
+    assert_eq!(until_ms, START_MS + 100);
+    let resolve = CrossOp::Resolve {
+        id: 1,
+        commit: true,
+        at: 0,
+        ts: hlc::from_millis(START_MS + 99),
+    };
+    // The record outlasts its old expiry even if the resolve comes later.
+    l.advance(200);
+    l.cross(300, resolve);
+    assert_eq!(l.expiry(1), Some(550));
+    assert_eq!(l.get(1).unwrap().version, version);
+    l.advance(549);
+    assert!(l.get(1).is_some());
+    l.advance(550);
+    assert!(l.get(1).is_none());
+}
+
 // spec: R-API-9, R-DATA-8
 #[test]
 fn a_time_to_live_out_of_bounds_is_refused() {
     let mut l = Log::new();
     let max = zeta_core::limits::MAX_TTL_MS;
-    for op in [put as fn(u64, Option<u64>) -> WriteOp, add] {
+    for op in [put as fn(u64, Option<u64>) -> WriteOp, add, set_ttl] {
         assert!(matches!(
             l.write(0, op(1, Some(0))),
             Err(Error::InvalidArgument(_))

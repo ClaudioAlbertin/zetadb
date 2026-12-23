@@ -217,6 +217,7 @@ impl Client {
             | Op::RemoveKeys(_)
             | Op::Delete(_)
             | Op::Add(_)
+            | Op::SetTtl(_)
             | Op::Txn(_) => self.call_in_session(op, range, deadline).await,
             Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) | Op::Scan(_) => {
                 use pb::read_mode::Mode;

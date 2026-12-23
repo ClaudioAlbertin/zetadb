@@ -324,10 +324,9 @@ Still to do:
 
 - **Expiry (TTL).** Done, per record: a `put` or `add` can give a record
   a time to live, after which no read or condition finds it, and the log
-  deletes it in the background (R-API-9, E-0209, E-0213). Left,
-  if anyone needs them: a default time to live per keyspace, and a way to
-  change a record's time to live without sending its value again
-  (`set_ttl`, T-101).
+  deletes it in the background (R-API-9, E-0209, E-0213). `set_ttl`
+  changes it without sending the value again (R-API-10, E-0214). Left, if
+  anyone needs it: a default time to live per keyspace.
 
 - **Bulk operations.** Batched gets and writes, bulk load through the
   log and range deletes in bounded steps are done (R-API-8, E-0157).

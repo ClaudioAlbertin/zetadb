@@ -89,6 +89,7 @@ message WriteOp {
     zeta.v1.TxnRequest txn = 7;
     // A step of a cross-range transaction (R-TXN-6). Its `range` is unused.
     zeta.v1.CrossRequest cross = 8;
+    zeta.v1.SetTtlRequest set_ttl = 9;
   }
   // The op's place in its client session, if sent in one (R-API-6).
   zeta.v1.Origin origin = 5;

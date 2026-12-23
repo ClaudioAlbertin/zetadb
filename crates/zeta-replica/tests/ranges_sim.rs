@@ -278,23 +278,33 @@ enum RegOp {
     Put(u64),
     Delete,
     Get,
-    /// The record a put of this value wrote expired (R-API-9): nobody's
-    /// request, and it need not happen, if the value was replaced first.
+    /// The record expired, by the time to live that the put of this value,
+    /// or the `SetTtl` of this number, gave it (R-API-9): nobody's request,
+    /// and it need not happen, if that was replaced first.
     Expire(u64),
+    /// Change the time to live (R-API-10), with a number of its own. Its
+    /// output is `Some` if it found a record.
+    SetTtl(Option<u64>, u64),
 }
 
 impl linearize::Model for Register {
-    type State = Option<u64>;
+    /// The value, and what last set when it expires: the put of that value
+    /// or the `SetTtl` of that number.
+    type State = Option<(u64, u64)>;
     type Input = RegOp;
     type Output = Option<u64>;
 
-    fn step(&self, s: &Option<u64>, i: &RegOp, o: Option<&Option<u64>>) -> Option<Option<u64>> {
+    fn step(&self, s: &Self::State, i: &RegOp, o: Option<&Option<u64>>) -> Option<Self::State> {
         match i {
-            RegOp::Put(v) => Some(Some(*v)),
+            RegOp::Put(v) => Some(Some((*v, *v))),
             RegOp::Delete => Some(None),
-            RegOp::Expire(v) => (*s == Some(*v)).then_some(None),
+            RegOp::Expire(by) => s.is_some_and(|(_, b)| b == *by).then_some(None),
+            RegOp::SetTtl(_, by) => match o {
+                Some(found) if found.is_some() != s.is_some() => None,
+                _ => Some(s.map(|(v, _)| (v, *by))),
+            },
             RegOp::Get => match o {
-                Some(seen) if seen != s => None,
+                Some(seen) if *seen != s.map(|(v, _)| v) => None,
                 _ => Some(*s),
             },
         }
@@ -431,6 +441,8 @@ struct Sim {
     transfers: u64,
     /// Puts given a time to live.
     expiring: u64,
+    /// Changed times to live: those that found a record, and that did not.
+    renewed: (u64, u64),
     steps: BTreeMap<Token, CrossStep>,
     moves: Vec<Transfer>,
     recoveries: Vec<Option<zeta_core::coord::Recovery>>,
@@ -493,6 +505,7 @@ impl Sim {
             // Its own generator, so that seeds replay the rest unchanged.
             ttl_rng: SimRng::new(seed ^ 0x7474_6c00),
             expiring: 0,
+            renewed: (0, 0),
             seed,
             now: 0,
             clock,
@@ -638,11 +651,18 @@ impl Sim {
         match res {
             Ok(v) => {
                 op.ret = Some(now);
+                self.renewed.0 += matches!(op.input, RegOp::SetTtl(..)) as u64;
                 op.output = Some(match op.input {
                     RegOp::Get => v,
+                    RegOp::SetTtl(..) => Some(0),
                     RegOp::Put(_) | RegOp::Delete => None,
                     RegOp::Expire(_) => unreachable!("not a request"),
                 });
+            }
+            Err(Error::NotFound) if matches!(op.input, RegOp::SetTtl(..)) => {
+                op.ret = Some(now);
+                op.output = Some(None);
+                self.renewed.1 += 1;
             }
             Err(e) => {
                 if matches!(e, Error::NotLeader { .. }) {
@@ -691,6 +711,12 @@ impl Sim {
                     RegOp::Put(self.next_value)
                 }
                 4 => RegOp::Delete,
+                _ if self.ttl_rng.chance(1, 5) => {
+                    self.next_value += 1;
+                    let ttl = self.ttl_rng.chance(3, 4);
+                    let ttl = ttl.then(|| self.ttl_rng.range(1, 1_500));
+                    RegOp::SetTtl(ttl, self.next_value)
+                }
                 _ => RegOp::Get,
             };
             let h = self.places.len();
@@ -717,6 +743,15 @@ impl Sim {
                     self.expiring += 1;
                     Some(ttl)
                 }
+                RegOp::SetTtl(Some(ttl), by) => {
+                    list.push(Op {
+                        call: (now + ttl).saturating_sub(MAX_SKEW_MS).max(now),
+                        ret: None,
+                        input: RegOp::Expire(by),
+                        output: None,
+                    });
+                    None
+                }
                 _ => None,
             };
             self.clients[c].waiting = Some((t, node, now + 400, h, key));
@@ -735,6 +770,18 @@ impl Sim {
                                 keys: None,
                                 cond: None,
                                 ttl_ms,
+                            }),
+                            None,
+                        ),
+                    )])),
+                    RegOp::SetTtl(ttl_ms, _) => x.propose(Proposal::Write(vec![(
+                        t,
+                        Prepared::new(
+                            BatchOp::Write(WriteOp::SetTtl {
+                                keyspace: KS.into(),
+                                pk: tuple![key],
+                                ttl_ms,
+                                cond: None,
                             }),
                             None,
                         ),
@@ -1749,7 +1796,9 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     }
     sim.stats.insert("follower_snapshots_rechecked", rechecked);
     sim.stats.insert("puts that expire", sim.expiring);
-    let mut ops = 0;
+    sim.stats.insert("times to live changed", sim.renewed.0);
+    sim.stats.insert("times to live not found", sim.renewed.1);
+    let (mut ops, mut undecided) = (0, 0);
     for ((r, k), h) in &sim.history {
         let kept: Vec<RegHistOp> = h
             .iter()
@@ -1768,7 +1817,9 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
             !matches!(v, Verdict::Violation { .. }),
             "{ctx}: range {r} key {k} is not linearizable: {v:?}"
         );
+        undecided += matches!(v, Verdict::Unknown) as u64;
     }
+    sim.stats.insert("histories undecided", undecided);
     (installs, sim.crashes, ops, sim.transfers, sim.stats)
 }
 
@@ -1926,6 +1977,9 @@ fn ranges_sharing_nodes_stay_consistent_under_faults() {
          leader transfers: {transfers}"
     );
     eprintln!("cross-range transfers: {stats:?}");
+    for k in ["times to live changed", "times to live not found"] {
+        assert!(stats[k] > 0, "{k}: none");
+    }
     if std::env::var("ZETA_SEED").is_err() {
         assert!(installs > 0, "no range caught up from a snapshot");
         for k in ["committed", "aborted", "recoveries", "coordinators lost"] {

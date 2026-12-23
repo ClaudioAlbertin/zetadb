@@ -189,20 +189,41 @@ impl Expiring {
         zeta_core::hlc::from_millis(self.ms)
     }
 
-    /// `op`, one time in three with a time to live: mostly one that ends
-    /// during the test, rarely one that is refused (R-DATA-8).
+    /// `op`, one time in three with a time to live, or now and then a
+    /// change of its record's time to live instead (R-API-10).
     pub fn op(&mut self, mut op: WriteOp) -> WriteOp {
+        if self.rng.chance(1, 8) {
+            return WriteOp::SetTtl {
+                keyspace: op.keyspace().into(),
+                ttl_ms: self.rng.chance(3, 4).then(|| self.ttl()),
+                cond: cond(&mut self.rng),
+                pk: match op {
+                    WriteOp::Put { pk, .. }
+                    | WriteOp::AddKeys { pk, .. }
+                    | WriteOp::RemoveKeys { pk, .. }
+                    | WriteOp::Delete { pk, .. }
+                    | WriteOp::Add { pk, .. }
+                    | WriteOp::SetTtl { pk, .. } => pk,
+                },
+            };
+        }
         if let WriteOp::Put { ttl_ms, .. } | WriteOp::Add { ttl_ms, .. } = &mut op
             && self.rng.chance(1, 3)
         {
-            *ttl_ms = Some(match self.rng.below(60) {
-                0 => 0,
-                1 => zeta_core::limits::MAX_TTL_MS,
-                2 => zeta_core::limits::MAX_TTL_MS + 1,
-                _ => self.rng.range(1, 2_000),
-            });
+            *ttl_ms = Some(self.ttl());
         }
         op
+    }
+
+    /// Mostly one that ends during the test, rarely one that is refused
+    /// (R-DATA-8).
+    fn ttl(&mut self) -> u64 {
+        match self.rng.below(60) {
+            0 => 0,
+            1 => zeta_core::limits::MAX_TTL_MS,
+            2 => zeta_core::limits::MAX_TTL_MS + 1,
+            _ => self.rng.range(1, 2_000),
+        }
     }
 
     pub fn ops(&mut self, ops: Vec<WriteOp>) -> Vec<WriteOp> {

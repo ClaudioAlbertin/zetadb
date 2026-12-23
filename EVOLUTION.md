@@ -6778,3 +6778,36 @@ runs; scans of 100 records at 2,000/s 0.313 ms (0.317) and 0.483 ms
 A randomized test finds little here unless expired records pile up, which
 random writes alone almost never cause. The tests now write bursts of
 records that expire at once, to keep entries busy while others wait.
+
+## E-0214 · 2026-12-23 · Decision · `set_ttl` changes an expiry alone
+
+R-API-10. Until now only a `put` could change when a record expires. It
+sends the value again, and a client that does not mean to undo another's
+write has to read first, make the put conditional and retry. For a counter
+that competes with every `add`.
+
+- **One operation** gives, extends, shortens and removes a time to live,
+  rather than one each. "Only ever extend" can be added if someone needs
+  it.
+- **The name** says what is set: a time to live, counted from now. An
+  expiry is a point in time, which is what reads return. `touch` and
+  `expire`, as Redis calls them, say less or suggest something else.
+- **The version stays.** Otherwise keeping a session alive would fail the
+  conditional writes of whoever is changing it. The price is that a version
+  no longer names one exact state of a record: a change feed reports a new
+  expiry under a version it has reported before, and a `version == v`
+  condition does not notice one.
+- **The same expiry again writes nothing.** The first version rewrote the
+  record and reported it to change feeds as changed. The randomized feed
+  test, which requires every event to change something, found it. Two that
+  cancel out within one entry still report the unchanged record. A review
+  found that. Undoing the first one's writes, in cross-range transactions
+  too, is not worth it for an event that feeds may repeat anyway
+  (R-CDC-4), so the spec allows it, and the test accepts an event without
+  a change for exactly those entries.
+- **The whole record is rewritten,** as the expiry is stored in it. A
+  separate place for expiries would make every read look in two. Not worth
+  it until large records with frequent renewals prove to matter.
+
+**Wire and log format.** A new request (29), transaction operation (6) and
+log operation (9). Nothing existing changes.

@@ -4445,6 +4445,105 @@ async fn records_expire() {
     assert!(matches!(refused, Err(Error::InvalidArgument(_))));
 }
 
+/// A time to live changes on its own: by the client's call, in a batch, and
+/// in a transaction within a range or across two. The change feed reports
+/// each change, under the version the record had.
+// spec: R-API-10, R-API-8, R-TXN-1, R-CDC-2
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_to_live_changes_on_its_own() {
+    use zeta_client::{Event, SubscribeFrom};
+    const HOUR: Duration = Duration::from_secs(3600);
+    let server = Server::start(Config {
+        ranges: 4,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let names = three_keyspaces_in_three_ranges(4);
+    for name in &names {
+        c.create_keyspace(name, &[]).await.unwrap();
+    }
+    let ks = names[0].as_str();
+    let pk = || tuple!["s"];
+    let version = c.put(ks, pk(), b"x".as_slice()).await.unwrap();
+    let mut sub = c
+        .subscribe(
+            &[ks],
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            SubscribeFrom::Beginning,
+        )
+        .await
+        .unwrap();
+    // The next state of the record that the feed reports.
+    let mut reported = async || loop {
+        let e = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("the change arrives")
+            .unwrap();
+        if let Event::Change { record, .. } = e {
+            let r = record.expect("a put");
+            assert_eq!((r.version, &r.value[..]), (version, &b"x"[..]));
+            return r.expires_at_ms;
+        }
+    };
+    assert_eq!(reported().await, None);
+
+    assert_eq!(c.set_ttl(ks, pk(), Some(HOUR)).await.unwrap(), version);
+    let hour = reported().await.expect("it expires now");
+    let set = |keyspace: &str, ttl_ms| WriteOp::SetTtl {
+        keyspace: keyspace.into(),
+        pk: pk(),
+        ttl_ms,
+        cond: Some(Condition::Exists),
+    };
+    let day = 24 * 3_600_000;
+    let r = c
+        .write_many(&[set(ks, Some(day)), set(&names[1], Some(day))])
+        .await;
+    let r = r.unwrap();
+    assert_eq!(r[0], Ok(WriteOutcome::Written { version }));
+    assert!(matches!(r[1], Err(Error::ConditionFailed { .. })));
+    assert!(reported().await.unwrap() > hour, "longer");
+    let other = |keyspace: &str| WriteOp::Put {
+        keyspace: keyspace.into(),
+        pk: tuple!["other"],
+        value: vec![],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let across = Txn {
+        conditions: vec![],
+        ops: vec![set(ks, Some(1_000_000)), other(&names[1])],
+    };
+    let TxnOutcome::Committed(o) = c.txn(&across).await.unwrap() else {
+        panic!("aborted");
+    };
+    assert_eq!(o[0], WriteOutcome::Written { version });
+    assert!(reported().await.unwrap() < hour, "shorter");
+    let within = Txn {
+        conditions: vec![],
+        ops: vec![set(ks, None)],
+    };
+    assert!(matches!(
+        c.txn(&within).await.unwrap(),
+        TxnOutcome::Committed(_)
+    ));
+    assert_eq!(reported().await, None);
+    let r = c.get(ks, &pk()).await.unwrap().unwrap();
+    assert_eq!((r.version, r.expires_at_ms), (version, None));
+    // Shortened, it goes when it says, and is not brought back.
+    c.set_ttl(ks, pk(), Some(Duration::from_millis(50)))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(c.get(ks, &pk()).await.unwrap(), None);
+    let late = c.set_ttl(ks, pk(), Some(HOUR)).await;
+    assert_eq!(late, Err(Error::NotFound));
+}
+
 /// Once the server's clock has reached a record's expiry, no read finds it
 /// and no condition or unique key stands in the way, though the range is
 /// idle and nothing has deleted the record.

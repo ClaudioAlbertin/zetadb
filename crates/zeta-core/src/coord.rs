@@ -40,7 +40,8 @@ pub fn op_keyspace(op: &WriteOp) -> &str {
         | WriteOp::Delete { keyspace, .. }
         | WriteOp::AddKeys { keyspace, .. }
         | WriteOp::RemoveKeys { keyspace, .. }
-        | WriteOp::Add { keyspace, .. } => keyspace,
+        | WriteOp::Add { keyspace, .. }
+        | WriteOp::SetTtl { keyspace, .. } => keyspace,
     }
 }
 

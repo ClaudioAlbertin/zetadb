@@ -23,6 +23,7 @@
   pages. Bulk reads, writes, loads and range deletes exist (R-API-8).
 - Records can be given a time to live, after which no read or write finds
   them, and the range's log deletes them in the background (R-API-9).
+  `set_ttl` changes it without the value (R-API-10).
 - Change feeds can be followed over several keyspaces at once, from any
   replica. Deletions stay in the feed for `--cdc-retention` (a day by
   default, an hour while the disk is nearly full).
@@ -1548,6 +1549,9 @@ agree, whatever each has deleted:
   (`coord::in_time`), and the coordinator retries (E-0212).
 - **Change feeds** give records as stored, and report an expiry when the
   record is deleted.
+- **`set_ttl`** rewrites the stored record with another expiry and the
+  same version, and moves its entries in the index of expiries and the
+  change feed. An expiry that stays the same writes nothing (E-0214).
 
 **Deleted.** Each entry starts by deleting expired records:
 
@@ -1636,6 +1640,7 @@ a varint takes 8 or 9 bytes.
 | `get_many` | 26 | a keyspace and up to 1000 keys; the response holds fewer once values reach 4 MiB |
 | `write_many` | 27 | up to 1000 single writes, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |
+| `set_ttl` | 29 | a write like `put`; `ttl_ms` unset means never (R-API-10) |
 
 Other details:
 
@@ -1761,7 +1766,9 @@ flowchart LR
   cross-range transfers adding up (R-VER-7, E-0142).
 - Expiry (R-API-9): a third of the puts have a time to live. Each such
   expiry is one more possible operation in the key's history, not before
-  its time, and once clients stop none may remain. Half the cross-range
+  its time, and once clients stop none may remain. Clients also change
+  times to live, after which only the new expiry can happen, and must be
+  told rightly whether there was a record. Half the cross-range
   transfers also write one of a few records that expire, so that some
   expire while locked. A separate test holds an idle range to deleting an
   expired record with its leader's next entry, and a backlog soon after.

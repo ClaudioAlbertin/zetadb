@@ -144,7 +144,7 @@ conflict, the goal order in §1.2 settles it.
     (e.g. one per tag);
   - a **version**: a 64-bit number assigned by the server, which increases
     strictly with every change to the record, whether to its value or its
-    keys;
+    keys, but not with one of its expiry alone (R-API-10);
   - optionally an **expiry**: when the record deletes itself (R-API-9).
 - **R-DATA-3** Values are opaque, so the **client supplies the secondary keys**.
   The server stores each record's key set next to the record. Deleting a record
@@ -199,8 +199,8 @@ conflict, the goal order in §1.2 settles it.
 
 - **R-DATA-11** [PROPOSED] **Versions.** Every successful `put`, `add_keys`
   and `remove_keys` assigns the record a new version from **one counter per
-  database**, so versions also order writes across records. Deletes, expiries
-  and failed operations do not consume a version. (From stage 3, the commit timestamp
+  database**, so versions also order writes across records. Deletes, expiries,
+  `set_ttl` and failed operations do not consume a version. (From stage 3, the commit timestamp
   takes this role; see R-TXN-7.)
 
 There is no need to declare which keys are exact and which are range. Every
@@ -247,6 +247,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 | `remove_keys(ks, pk, keys, cond?)` | Remove secondary keys from a record. |
 | `delete(ks, pk, cond?)` | Removes the record and all its index entries. |
 | `add(ks, pk, delta, min?, max?, cond?, ttl?)` | Add a signed amount to a record whose value is a 64-bit integer, within bounds (R-API-7). If it creates the record, `ttl` sets its expiry (R-API-9). |
+| `set_ttl(ks, pk, ttl?, cond?)` | Set an existing record's time to live, or without `ttl` take it away, leaving value, keys and version as they are (R-API-10). |
 | `get(ks, pk)` | Returns `{value, version, keys, expiry?}` or not-found. |
 | `get_by(ks, index, key)` | Exact lookup on a unique index. |
 | `scan(ks, index_or_primary, range, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
@@ -262,8 +263,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     failure is returned:
     1. keyspace, keys and limits;
     2. the condition;
-    3. whether the record exists, for `add_keys` and `remove_keys`, which
-       fail with `NotFound` if it does not;
+    3. whether the record exists, for `add_keys`, `remove_keys` and
+       `set_ttl`, which fail with `NotFound` if it does not;
     4. the key-count limit after merging, or for `add` that the value is a
        number and the result within its bounds;
     5. unique constraints.
@@ -358,8 +359,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     snapshot. The results come in the order of `pks`, each the record or
     not-found.
   - **Batched writes.** `write_many(ops[])` sends up to 1000 single
-    operations (`put`, `add_keys`, `remove_keys`, `delete`, `add`), in
-    any keyspaces. Each succeeds or fails on its own and has its own
+    operations (`put`, `add_keys`, `remove_keys`, `delete`, `add`,
+    `set_ttl`), in any keyspaces. Each succeeds or fails on its own and has its own
     result, in the order of `ops`; the group is not atomic, which is what
     `txn` is for. Each is idempotent within the client's session
     (R-API-6). The client sends one request per range.
@@ -381,7 +382,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 - **R-API-9** [PROPOSED] **Expiry** (E-0209, E-0212, E-0213). A record can be given
   a time to live, after which it is gone without a request, for sessions,
   locks, caches, idempotency keys and counters over a window.
-  - **Setting it.** `put` and `add` take an optional time to live in
+  - **Setting it.** `put`, `add` and `set_ttl` take an optional time to live in
     milliseconds. The record's expiry is the wall-clock part of the
     timestamp of the log entry that executes the write, plus the time to
     live: its commit timestamp, or in a cross-range transaction the
@@ -392,8 +393,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     without a time to live, the record never expires. `add` sets one only
     if it creates the record, so a counter's window starts with its first
     `add` and later ones do not extend it. `add_keys` and `remove_keys`
-    leave it as it is. Reads return it, as milliseconds since the Unix
-    epoch.
+    leave it as it is. `set_ttl` changes nothing else (R-API-10). Reads
+    return it, as milliseconds since the Unix epoch.
   - **An expired record does not exist.** At a timestamp whose wall-clock
     part has reached a record's expiry, the record is gone: no read
     returns it, no scan or index lookup finds it, `not_exists` holds,
@@ -440,6 +441,25 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   - **Scans** pass over expired records not yet deleted. A page ends after
     passing 1000 of them, so it can hold fewer records than asked for, or
     none, and still have a cursor: only a page without one is the last.
+- **R-API-10** [PROPOSED] **Changing a time to live** (E-0214). `set_ttl`
+  replaces the expiry of an existing record, for sessions kept alive by
+  use, renewed locks, and records made permanent after all.
+  - **With a time to live,** the record expires that long after the
+    write, by the rules of R-API-9, whether it had an expiry before or
+    not. The new expiry may be earlier than the old one. **Without one,**
+    the record never expires.
+  - **It never brings a record back.** On a missing record, and so on an
+    expired one, it fails with `NotFound`.
+  - **The version stays,** as do the value and the keys. So a conditional
+    write based on an earlier read still succeeds after another client
+    extended the record's life. It also means that `version == v` says
+    nothing about the expiry. The result reports the version.
+  - **In every other way it is a write**: it takes a condition, works in
+    transactions and `write_many`, is idempotent within a session
+    (R-API-6), and counts as a change of the record's state to change
+    feeds (R-CDC-1), unless the expiry is the same as before. Several in
+    one entry are changes even if the last restores what the first found:
+    a change feed may then deliver the same state again.
 
 ### 3.2 Consistency [PROPOSED]
 
@@ -531,7 +551,7 @@ keeps the guarantee of R-CONS-1.
 - **R-TXN-1** A transaction is **non-interactive**. It is sent as one
   request: a list of **conditions** (R-API-1 conditions on any record, by
   primary key or unique-index key) and a list of **operations** (put,
-  add_keys, remove_keys, delete) across any keyspaces and partitions. It
+  add_keys, remove_keys, delete, add, set_ttl) across any keyspaces and partitions. It
   commits all or nothing.
 - **R-TXN-2** No lock or intent outlives one transaction's commit protocol.
   Locks are never held while waiting for a client. This removes the main cause
@@ -646,7 +666,8 @@ version.
 - **R-CDC-2** Each event carries: keyspace, primary key, kind (`put` or
   `delete`), and for a `put` the record's value, key set, version and
   expiry; and the commit timestamp of that state. Events carry no
-  transaction id and no previous value.
+  transaction id and no previous value. After a `set_ttl` (R-API-10) an
+  event repeats the version of an earlier one, with a new expiry.
 - **R-CDC-3** **Ordering and watermarks.** Events for one record arrive in
   commit order. The stream regularly emits **resolved-timestamp
   watermarks**: once a consumer has applied every event before watermark T,
@@ -1162,8 +1183,8 @@ The system tolerates, with no data loss:
     intents and no record.
 - **R-TXN-9** [PROPOSED] **Multi-range strong reads, until Stage 4.** A
   strong read of keys in several ranges reads them all, then reads their
-  versions again. If no version changed and no intent was met, the values
-  all held at one instant between the two passes, and the read returns
+  versions and expiries again. If none changed and no intent was met, the
+  values all held at one instant between the two passes, and the read returns
   them. Otherwise it retries, and after a few tries reads under locks, as
   a transaction with conditions only.
 - **R-TXN-7** **Timestamps** [DECIDED]. Every node runs a **hybrid logical

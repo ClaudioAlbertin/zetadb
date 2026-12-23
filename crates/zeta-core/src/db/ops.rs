@@ -160,7 +160,8 @@ pub(super) fn apply(
         | WriteOp::AddKeys { pk, cond, .. }
         | WriteOp::RemoveKeys { pk, cond, .. }
         | WriteOp::Delete { pk, cond, .. }
-        | WriteOp::Add { pk, cond, .. } => (pk, cond),
+        | WriteOp::Add { pk, cond, .. }
+        | WriteOp::SetTtl { pk, cond, .. } => (pk, cond),
     };
     let pk_enc = encode_key(pk)?;
     // Stateless validation.
@@ -178,9 +179,12 @@ pub(super) fn apply(
             check_add(*min, *max)?;
             None
         }
-        WriteOp::Delete { .. } => None,
+        WriteOp::Delete { .. } | WriteOp::SetTtl { .. } => None,
     };
-    if let WriteOp::Put { ttl_ms, .. } | WriteOp::Add { ttl_ms, .. } = op {
+    if let WriteOp::Put { ttl_ms, .. }
+    | WriteOp::Add { ttl_ms, .. }
+    | WriteOp::SetTtl { ttl_ms, .. } = op
+    {
         check_ttl(*ttl_ms)?;
     }
     // Stateful checks.
@@ -249,6 +253,21 @@ pub(super) fn apply(
             return Ok(WriteOutcome::Added {
                 version: n.version,
                 value: sum,
+            });
+        }
+        WriteOp::SetTtl { ttl_ms, .. } => {
+            let mut cur = current.ok_or(Error::NotFound)?;
+            cur.expires_at_ms = expiry(ttl_ms);
+            // The same expiry again is no change, for change feeds neither.
+            if cur.expires_at_ms != old_expiry {
+                if let Some(c) = &feed {
+                    note_change(w, ks.id, &pk_enc, c, true)?;
+                }
+                move_expiry(w, ks.id, &pk_enc, old_expiry, cur.expires_at_ms, n)?;
+                w.insert(&rkey, &cur.encode())?;
+            }
+            return Ok(WriteOutcome::Written {
+                version: cur.version,
             });
         }
         WriteOp::AddKeys { .. } | WriteOp::RemoveKeys { .. } => {

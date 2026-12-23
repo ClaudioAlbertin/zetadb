@@ -409,6 +409,17 @@ pub fn write_op_to_pb(op: &WriteOp) -> pb::request::Op {
             cond: cond_to_pb(cond),
             ttl_ms: *ttl_ms,
         }),
+        WriteOp::SetTtl {
+            keyspace,
+            pk,
+            ttl_ms,
+            cond,
+        } => Op::SetTtl(pb::SetTtlRequest {
+            keyspace: keyspace.clone(),
+            pk: Some(tuple_to_pb(pk)),
+            ttl_ms: *ttl_ms,
+            cond: cond_to_pb(cond),
+        }),
     }
 }
 
@@ -453,6 +464,12 @@ pub fn write_op_from_pb(op: pb::request::Op) -> Result<WriteOp, Error> {
             max: a.max,
             cond: cond_from_pb(a.cond)?,
             ttl_ms: a.ttl_ms,
+        },
+        Op::SetTtl(s) => WriteOp::SetTtl {
+            keyspace: s.keyspace,
+            pk: tuple_from_pb(s.pk)?,
+            ttl_ms: s.ttl_ms,
+            cond: cond_from_pb(s.cond)?,
         },
         _ => return Err(bad("not a write operation")),
     })
@@ -647,6 +664,7 @@ pub fn log_op_from_origin_to_pb(op: &WriteOp, origin: Option<Origin>) -> ipb::Wr
             Op::RemoveKeys(r) => L::RemoveKeys(r),
             Op::Delete(d) => L::Delete(d),
             Op::Add(a) => L::Add(a),
+            Op::SetTtl(s) => L::SetTtl(s),
             _ => unreachable!("write_op_to_pb returns write operations only"),
         }),
     }
@@ -661,6 +679,7 @@ pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
         L::RemoveKeys(r) => Op::RemoveKeys(r),
         L::Delete(d) => Op::Delete(d),
         L::Add(a) => Op::Add(a),
+        L::SetTtl(s) => Op::SetTtl(s),
         L::Txn(_) | L::Cross(_) => {
             return Err(bad("a transaction where a write was expected"));
         }
@@ -679,6 +698,7 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
         Op::RemoveKeys(p) => &p.keyspace,
         Op::Delete(p) => &p.keyspace,
         Op::Add(p) => &p.keyspace,
+        Op::SetTtl(p) => &p.keyspace,
         Op::Get(g) => &g.keyspace,
         Op::GetMany(g) => &g.keyspace,
         Op::DeleteRange(d) => &d.keyspace,
@@ -700,6 +720,7 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
                             T::RemoveKeys(p) => p.keyspace.as_str(),
                             T::Delete(p) => p.keyspace.as_str(),
                             T::Add(p) => p.keyspace.as_str(),
+                            T::SetTtl(p) => p.keyspace.as_str(),
                         })
                     })
                 });
@@ -843,6 +864,7 @@ pub fn txn_to_pb(t: &Txn) -> pb::TxnRequest {
                     Op::RemoveKeys(r) => T::RemoveKeys(r),
                     Op::Delete(d) => T::Delete(d),
                     Op::Add(a) => T::Add(a),
+                    Op::SetTtl(s) => T::SetTtl(s),
                     _ => unreachable!("write_op_to_pb returns write operations only"),
                 }),
             })
@@ -880,6 +902,7 @@ pub fn txn_from_pb(t: pb::TxnRequest) -> Result<Txn, Error> {
                 T::RemoveKeys(r) => Op::RemoveKeys(r),
                 T::Delete(d) => Op::Delete(d),
                 T::Add(a) => Op::Add(a),
+                T::SetTtl(s) => Op::SetTtl(s),
             })
         })
         .collect::<Result<_, Error>>()?;
@@ -1199,6 +1222,18 @@ mod tests {
                 WriteOp::Delete {
                     keyspace: "a".into(),
                     pk: tuple![2u64],
+                    cond: None,
+                },
+                WriteOp::SetTtl {
+                    keyspace: "a".into(),
+                    pk: tuple![1u64],
+                    ttl_ms: Some(60_000),
+                    cond: Some(Condition::VersionIs(9)),
+                },
+                WriteOp::SetTtl {
+                    keyspace: "a".into(),
+                    pk: tuple![2u64],
+                    ttl_ms: None,
                     cond: None,
                 },
             ],
