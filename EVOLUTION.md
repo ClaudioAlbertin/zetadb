@@ -6702,3 +6702,27 @@ Only the record's own lock is checked. A transaction that locks a unique
 key which belongs to a record has read that record, and so holds it locked
 too, and nothing can give a locked unique key to another record. The
 randomized tests check this.
+
+## E-0212 · 2026-12-22 · Decision · A prepared part says how long what it found lasts
+
+A cross-range transaction evaluates each part when that part prepares, and
+takes effect at the highest prepare timestamp (R-TXN-10). A record that
+expires in between was there for a condition, and is gone at the commit.
+Until now that could not happen: a locked record was not deleted, so it
+lived until the transaction was over. Once a record is gone at its expiry
+whether deleted or not (E-0213), a snapshot read between the two times
+would find it gone, and the transaction after it found it there: a cycle,
+so not serializable.
+
+So each prepared part reports the earliest expiry among the live records
+it found, and the transaction aborts, to be retried, if its commit
+timestamp reaches it. The retry finds the record gone. The coordinator and
+any recovery compute this from the same prepared parts, so they decide
+alike, and a participant that has already resolved still settles it.
+
+A blind `put` over such a record counts as having found it, although its
+result would be the same without. That costs a rare extra attempt, and
+saves telling the two apart.
+
+**Format.** The intent of a prepared part gains this time after its
+timestamp, and `CrossPrepared` gains `until_ms` on the wire.

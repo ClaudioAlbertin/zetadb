@@ -1245,7 +1245,7 @@ sequenceDiagram
     C->>B: CrossRequest prepare
     B-->>C: Prepared
   end
-  Note over C: all prepared: commit at the<br/>highest prepare timestamp
+  Note over C: all prepared, nothing found expires<br/>by then: commit at the highest<br/>prepare timestamp
   C-->>CL: committed
   par resolve, in the background
     C->>A: CrossRequest resolve
@@ -1288,7 +1288,9 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   tried again after a pause doubling from 1 ms to 50 ms while its
   deadline allows; any other error leaves its outcome unknown.
   `zeta_cross_recoveries_total` counts the recoveries a node starts.
-- **Aborts.** An attempt aborts only once a part refused for good. A part
+- **Aborts.** An attempt aborts only once a part refused for good, or once
+  all have prepared and a record one of them found expires by the commit
+  timestamp (§3.11). A part
   whose reply is lost, or that gave way (wait-die), is recovered by the
   attempt itself. An aborted attempt retries with a new id and the same
   age. One still undecided at the deadline answers an unknown outcome and
@@ -1299,7 +1301,8 @@ A prepare can also answer `Aborted` or `Locked`; see below.
 - **Commit timestamp (R-TXN-10).** An intent keeps its prepare's commit
   timestamp, and a decision marker the transaction's. A commit goes out at
   the highest prepare timestamp, which a recovery finds the same way (or
-  takes from a marker). The resolve writes the part at it
+  takes from a marker), unless a record that a part found expires by then:
+  that aborts it (§3.11). The resolve writes the part at it
   (`WriteView::write_ts`) and its entry commits at or above it, so a
   key's timestamps never go down.
 
@@ -1540,6 +1543,12 @@ flowchart LR
 - **Cross-range transactions.** The prepare computes the expiry, from its
   own timestamp. The intent keeps the part's writes to the index of
   expiries with the others, and the resolve applies them.
+- **Cross-range transactions.** A prepare finds the records of its range
+  at its own timestamp, and the transaction commits at the highest of
+  them all. Each prepared part therefore carries `until_ms`, the first
+  expiry among the live records it found, in its intent and its reply. If
+  the commit timestamp reaches it, `Attempt` and `Recovery` alike abort
+  (`coord::in_time`), and the coordinator retries (E-0212).
 - `Db::check_expiries` checks the index against the records; the
   simulators and the randomized tests call it.
 

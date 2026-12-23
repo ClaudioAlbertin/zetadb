@@ -10,6 +10,10 @@
 //! and the caller retries the transaction as a new attempt with the same
 //! age (wait-die), so it ends up the oldest and cannot be starved.
 //!
+//! A transaction whose parts all prepared still aborts, to be retried, if
+//! a record one of them found expires by the commit timestamp (R-API-9):
+//! see [`in_time`].
+//!
 //! A [`Recovery`] finds the outcome of a transaction whose coordinator may
 //! be gone: it asks the anchor, then every other participant, and a
 //! participant that has not prepared refuses to from then on.
@@ -113,9 +117,10 @@ pub enum Next {
 #[derive(Clone, Debug, PartialEq)]
 enum State {
     Asked,
-    /// Prepared, with the part's outcomes and the prepare's commit
-    /// timestamp (or the transaction's, if already committed).
-    Prepared(Vec<WriteOutcome>, u64),
+    /// Prepared, with the part's outcomes, the prepare's commit timestamp
+    /// (or the transaction's, if already committed), and the first expiry
+    /// among the records it found.
+    Prepared(Vec<WriteOutcome>, u64, u64),
     Failed(Vec<(TxnPart, Error)>),
     /// The range refused the part with an error no retry changes (a
     /// missing keyspace, say): the transaction fails with it.
@@ -124,6 +129,15 @@ enum State {
     Out,
     /// Not known to be prepared or refused: being recovered.
     Unsure,
+}
+
+/// Whether a transaction whose parts have all prepared commits: at `ts`,
+/// the highest of their timestamps, every record that they found must
+/// still be there, the first of which expires at `until_ms` (R-API-9). The
+/// coordinator and any recovery know both from the parts, so they decide
+/// alike.
+fn in_time(ts: u64, until_ms: u64) -> bool {
+    !crate::db::expired(Some(until_ms), ts)
 }
 
 /// Whether a prepare's error means the range ran it and refused it, so
@@ -206,14 +220,19 @@ impl Attempt {
             return Next::Wait;
         }
         self.state[i] = match reply {
-            Ok(CrossOutcome::Prepared { outcomes, ts, .. }) => State::Prepared(outcomes, ts),
+            Ok(CrossOutcome::Prepared {
+                outcomes,
+                ts,
+                until_ms,
+                ..
+            }) => State::Prepared(outcomes, ts, until_ms),
             // Committed by a recovery: it found every part prepared. Its
             // timestamp is the highest of theirs.
             Ok(CrossOutcome::Decided {
                 committed: true,
                 outcomes,
                 ts,
-            }) => State::Prepared(outcomes, ts),
+            }) => State::Prepared(outcomes, ts, u64::MAX),
             Ok(CrossOutcome::Decided {
                 committed: false, ..
             }) => State::Out,
@@ -261,7 +280,12 @@ impl Attempt {
             return Next::Wait;
         }
         self.state[i] = match reply {
-            Ok(CrossOutcome::Prepared { outcomes, ts, .. }) => State::Prepared(outcomes, ts),
+            Ok(CrossOutcome::Prepared {
+                outcomes,
+                ts,
+                until_ms,
+                ..
+            }) => State::Prepared(outcomes, ts, until_ms),
             Ok(CrossOutcome::Aborted(f)) => State::Failed(f),
             Ok(CrossOutcome::Locked { anchor, id, age }) => {
                 if (self.age, self.id) < (age, id) {
@@ -296,10 +320,18 @@ impl Attempt {
 
     fn next(&mut self) -> Next {
         if self.state.iter().all(|s| matches!(s, State::Prepared(..))) {
+            let (ts, until_ms) = self.prepared_at();
+            if !in_time(ts, until_ms) {
+                self.decided = Some(false);
+                return Next::Done {
+                    reply: Err(Error::Conflict),
+                    retry: true,
+                };
+            }
             self.decided = Some(true);
             let mut out: BTreeMap<usize, WriteOutcome> = BTreeMap::new();
             for (p, s) in self.parts.iter().zip(&self.state) {
-                let State::Prepared(o, _) = s else {
+                let State::Prepared(o, ..) = s else {
                     unreachable!()
                 };
                 assert_eq!(o.len(), p.ops.len(), "one outcome per operation");
@@ -391,16 +423,18 @@ impl Attempt {
     /// The timestamp every part commits at, once decided to commit: the
     /// highest of the parts' prepare timestamps (R-TXN-10).
     pub fn commit_ts(&self) -> Option<u64> {
-        if self.decided != Some(true) {
-            return None;
-        }
+        (self.decided == Some(true)).then(|| self.prepared_at().0)
+    }
+
+    /// Once every part has prepared: the highest of their timestamps, and
+    /// the first expiry among the records they found.
+    fn prepared_at(&self) -> (u64, u64) {
         self.state
             .iter()
-            .map(|s| match s {
-                State::Prepared(_, ts) => *ts,
-                _ => unreachable!("a commit follows every part's prepare"),
+            .fold((0, u64::MAX), |(at, until), s| match s {
+                State::Prepared(_, ts, u) => (at.max(*ts), until.min(*u)),
+                _ => unreachable!("asked once every part has prepared"),
             })
-            .max()
     }
 }
 
@@ -421,6 +455,8 @@ pub struct Recovery {
     ts: u64,
     /// Whether `ts` is a participant's committed one.
     committed_ts: bool,
+    /// The first expiry among the records the parts found.
+    until_ms: u64,
 }
 
 /// What the caller does next for a [`Recovery`].
@@ -447,6 +483,7 @@ impl Recovery {
             commit: None,
             ts: 0,
             committed_ts: false,
+            until_ms: u64::MAX,
         }
     }
 
@@ -485,11 +522,15 @@ impl Recovery {
         if range == self.anchor && self.others.is_empty() && self.commit.is_none() {
             match reply {
                 CrossOutcome::Prepared {
-                    participants, ts, ..
+                    participants,
+                    ts,
+                    until_ms,
+                    ..
                 } => {
                     if !self.note_ts(ts, false) {
                         return RecoveryNext::Done;
                     }
+                    self.until_ms = until_ms;
                     self.others = participants
                         .into_iter()
                         .filter(|r| *r != self.anchor)
@@ -523,10 +564,11 @@ impl Recovery {
         };
         slot.1 = true;
         match reply {
-            CrossOutcome::Prepared { ts, .. } => {
+            CrossOutcome::Prepared { ts, until_ms, .. } => {
                 if !self.note_ts(ts, false) {
                     return RecoveryNext::Done;
                 }
+                self.until_ms = self.until_ms.min(until_ms);
             }
             CrossOutcome::Decided { committed, ts, .. } => {
                 // One participant decided: that is the outcome.
@@ -541,8 +583,9 @@ impl Recovery {
             _ => return RecoveryNext::Done,
         }
         if self.others.iter().all(|(_, answered)| *answered) {
-            // Every participant prepared, or one already resolved.
-            self.commit.get_or_insert(true);
+            // One already resolved, or every participant prepared.
+            let in_time = in_time(self.ts, self.until_ms);
+            self.commit.get_or_insert(in_time);
             let others: Vec<u32> = self.others.iter().map(|(r, _)| *r).collect();
             return RecoveryNext::Send(self.resolve(at, &others));
         }

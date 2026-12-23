@@ -563,10 +563,12 @@ pub fn cross_outcome_to_pb(o: CrossOutcome) -> pb::CrossResponse {
             outcomes,
             participants,
             ts,
+            until_ms,
         } => Outcome::Prepared(pb::CrossPrepared {
             results: outcomes.into_iter().map(write_outcome_to_pb).collect(),
             participants,
             ts,
+            until_ms: (until_ms != u64::MAX).then_some(until_ms),
         }),
         CrossOutcome::Aborted(f) => Outcome::Aborted(txn_outcome_to_pb(TxnOutcome::Aborted(f))),
         CrossOutcome::Locked { anchor, id, age } => Outcome::Locked(pb::CrossLocked {
@@ -603,6 +605,7 @@ pub fn cross_outcome_from_pb(r: pb::CrossResponse) -> Result<CrossOutcome, Error
                 outcomes: results(p.results)?,
                 participants: p.participants,
                 ts: p.ts,
+                until_ms: p.until_ms.unwrap_or(u64::MAX),
             },
             Outcome::Aborted(t) => match txn_outcome_from_pb(t)? {
                 TxnOutcome::Aborted(f) => CrossOutcome::Aborted(f),
@@ -1314,6 +1317,13 @@ mod tests {
                 outcomes: vec![out.clone()],
                 participants: vec![1, 2],
                 ts: 5,
+                until_ms: 8,
+            },
+            CrossOutcome::Prepared {
+                outcomes: vec![],
+                participants: vec![],
+                ts: 5,
+                until_ms: u64::MAX,
             },
             CrossOutcome::Aborted(vec![(TxnPart::Op(1), Error::NotFound)]),
             CrossOutcome::Locked {

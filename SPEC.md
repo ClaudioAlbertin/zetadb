@@ -378,7 +378,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     nor the whole is atomic: a record written into the bounds behind the
     steps survives, and a reader may see part of the deletion. The client
     runs the steps one after another until none remain.
-- **R-API-9** [PROPOSED] **Expiry** (E-0209). A record can be given a time
+- **R-API-9** [PROPOSED] **Expiry** (E-0209, E-0212). A record can be given a time
   to live, after which it is deleted without a request, for sessions,
   locks, caches, idempotency keys and counters over a window.
   - **Setting it.** `put` and `add` take an optional time to live in
@@ -421,6 +421,12 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     (R-TXN-6) is left until an entry after the lock is released. Until
     then it counts towards no limit and holds up no other record, and the
     leader does not go on proposing entries for it.
+  - **Cross-range transactions** (R-TXN-6). A range evaluates its part at
+    its prepare's timestamp, which can be below the commit timestamp. Each
+    part reports the earliest expiry of the records it found. If the
+    commit timestamp would reach any part's, the transaction aborts, and
+    is retried as after a conflict: at its commit timestamp, what it found
+    would no longer be true.
 
 ### 3.2 Consistency [PROPOSED]
 
@@ -1115,7 +1121,9 @@ The system tolerates, with no data loss:
     participants, in the same log entry as its intents. It is keyed by the
     session and sequence number (R-API-6), so a retry finds the outcome.
     The transaction committed once every participant has prepared with no
-    condition failed, and aborted once any refused.
+    condition failed, and aborted once any refused. (R-API-9) It also
+    aborts if a record that a participant found expires by the commit
+    timestamp; a recovery decides the same from the prepared parts.
   - [PROPOSED] **Conflicts.** A write or prepare that meets an intent
     waits for it, by wait-die: an older transaction (by its first attempt)
     waits; a younger one aborts with a retryable conflict and is retried,
@@ -1123,7 +1131,8 @@ The system tolerates, with no data loss:
   - [PROPOSED] **Recovery.** Whoever needs the outcome of a `STAGING`
     record whose coordinator is gone asks every participant. One that has
     not prepared records a refusal through its log, so a late prepare
-    fails. All prepared: committed; otherwise aborted. A step refused as
+    fails. All prepared, and no record found expires by the commit
+    timestamp: committed; otherwise aborted. A step refused as
     overloaded did not run (R-LAT-2) and is tried again while its
     deadline allows, not taken for an unknown outcome. A coordinator
     stops trying 8 s after the transaction began, whatever the client's

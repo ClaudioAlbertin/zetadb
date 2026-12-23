@@ -126,11 +126,14 @@ pub enum CrossOp {
 pub enum CrossOutcome {
     /// Prepared, or was already: the part's outcomes, with their versions.
     /// At the anchor, `participants` as prepared. `ts` is the prepare's
-    /// commit timestamp.
+    /// commit timestamp. `until_ms` is the first expiry among the records
+    /// the part found, `u64::MAX` if none expires: a transaction that
+    /// would commit at or after it aborts (R-API-9).
     Prepared {
         outcomes: Vec<WriteOutcome>,
         participants: Vec<u32>,
         ts: u64,
+        until_ms: u64,
     },
     /// A condition or an operation of the part failed; nothing was locked.
     Aborted(Vec<(TxnPart, Error)>),

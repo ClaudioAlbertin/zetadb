@@ -52,9 +52,8 @@ impl Range {
             ts = ts.max(*t);
         }
         let db = &self.db;
-        self.model.begin_entry_except(ts, |ks, pk| {
-            matches!(db.get(ks, pk), Err(Error::Locked { .. }))
-        });
+        let locked = |ks: &str, pk: &Tuple| matches!(db.get(ks, pk), Err(Error::Locked { .. }));
+        self.model.begin_entry_except(ts, locked);
         db.stamp_next(stamp);
         let r = db.apply_batch_from_at(&[op], &[], Some(self.at)).unwrap();
         assert_eq!(db.commit_ts(), ts);
@@ -99,6 +98,8 @@ struct Flight {
     /// prepare's commit timestamp.
     prepared: [Option<u64>; 2],
     ts: [u64; 2],
+    /// The first expiry among the records its parts found (R-API-9).
+    until_ms: u64,
     /// Decided, and which ranges still to resolve.
     decided: Option<bool>,
     resolved: [bool; 2],
@@ -114,8 +115,14 @@ fn prepare(r: &mut Range, f: &mut Flight, i: usize) -> Option<bool> {
         participants: if i == 0 { vec![0, 1] } else { Vec::new() },
     };
     match r.cross(op) {
-        Ok(CrossOutcome::Prepared { outcomes, ts, .. }) => {
+        Ok(CrossOutcome::Prepared {
+            outcomes,
+            ts,
+            until_ms,
+            ..
+        }) => {
             f.ts[i] = ts;
+            f.until_ms = f.until_ms.min(until_ms);
             let mut m = r.model.clone();
             let want = m.apply_txn(&f.parts[i]);
             assert!(
@@ -146,6 +153,12 @@ fn prepare(r: &mut Range, f: &mut Flight, i: usize) -> Option<bool> {
             Some(false)
         }
     }
+}
+
+/// Whether everything a prepared transaction found is still there at its
+/// commit timestamp (R-API-9).
+fn in_time(f: &Flight) -> bool {
+    hlc::millis(f.ts[0].max(f.ts[1])) < f.until_ms
 }
 
 /// Decide: the moment the client hears the outcome. A commit takes effect
@@ -195,8 +208,9 @@ fn recover(ranges: &mut [Range; 2], f: &mut Flight) {
     let mut prepared = true;
     for (i, r) in ranges.iter_mut().enumerate() {
         match r.cross(CrossOp::Recover { id: f.id, at: 0 }).unwrap() {
-            CrossOutcome::Prepared { ts, .. } => {
+            CrossOutcome::Prepared { ts, until_ms, .. } => {
                 assert_eq!(ts, f.ts[i], "an intent keeps its prepare timestamp");
+                assert!(until_ms >= f.until_ms, "and what it found");
             }
             CrossOutcome::Decided { committed, .. } => {
                 prepared = false;
@@ -210,13 +224,15 @@ fn recover(ranges: &mut [Range; 2], f: &mut Flight) {
         }
     }
     if f.decided.is_none() {
-        decide(ranges, f, prepared);
+        let commit = prepared && in_time(f);
+        decide(ranges, f, commit);
     }
 }
 
 // spec: R-TXN-6, R-TXN-2, R-API-9
 #[test]
 fn cross_range_transactions_match_the_model() {
+    let mut late = 0;
     for seed in seeds(40) {
         let mut rng = SimRng::new(seed);
         let mut exp = Expiring::new(seed);
@@ -235,6 +251,7 @@ fn cross_range_transactions_match_the_model() {
                         parts: [part(&mut rng, &mut exp), part(&mut rng, &mut exp)],
                         prepared: [None, None],
                         ts: [0, 0],
+                        until_ms: u64::MAX,
                         decided: None,
                         resolved: [false, false],
                     });
@@ -248,7 +265,9 @@ fn cross_range_transactions_match_the_model() {
                         if let Some(d) = prepare(&mut ranges[i], f, i) {
                             decide(&mut ranges, f, d);
                         } else if f.prepared.iter().all(Option::is_some) {
-                            decide(&mut ranges, f, true);
+                            let commit = in_time(f);
+                            late += u32::from(!commit);
+                            decide(&mut ranges, f, commit);
                         }
                     } else {
                         let i = if f.resolved[0] { 1 } else { 0 };
@@ -312,6 +331,10 @@ fn cross_range_transactions_match_the_model() {
             assert_same_state(&r.db, &r.model, &format!("seed {seed}, range {i}"));
         }
     }
+    assert!(
+        late > 0,
+        "some transactions found what expired by their commit"
+    );
 }
 
 /// A part refused for a failed condition stays refused: a late copy of its

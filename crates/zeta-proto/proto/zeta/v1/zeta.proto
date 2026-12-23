@@ -349,6 +349,10 @@ message CrossPrepared {
   repeated uint32 participants = 2;
   // The prepare's commit timestamp.
   fixed64 ts = 3;
+  // The first expiry among the records the part found, in milliseconds
+  // since the Unix epoch; unset: none expires. A transaction that would
+  // commit at or after it aborts (SPEC R-API-9).
+  optional uint64 until_ms = 4;
 }
 
 message CrossLocked {

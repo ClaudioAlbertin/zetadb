@@ -17,6 +17,11 @@ use crate::types::BatchOp;
 use super::Db;
 use super::ops::{Counters, delete_record};
 
+/// Whether a record with this expiry has expired at timestamp `ts`.
+pub(crate) fn expired(expires_at_ms: Option<u64>, ts: u64) -> bool {
+    expires_at_ms.is_some_and(|t| t <= hlc::millis(ts))
+}
+
 /// The most expired records an entry that carries writes deletes, besides
 /// one for each operation: what it creates, a later one can delete, so
 /// expiry keeps up with any rate of writes (R-LAT-3).

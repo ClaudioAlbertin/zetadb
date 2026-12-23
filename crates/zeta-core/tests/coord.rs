@@ -509,6 +509,7 @@ fn a_refused_part_fails_the_transaction_with_its_error() {
             outcomes: vec![WriteOutcome::Written { version: 1 }],
             participants: Vec::new(),
             ts: 1,
+            until_ms: u64::MAX,
         })
     };
 
@@ -531,4 +532,68 @@ fn a_refused_part_fails_the_transaction_with_its_error() {
         a.on_prepare(2, Err(Error::Unavailable("lost".into()))),
         Next::Recover { range: 2, .. }
     ));
+}
+
+/// A transaction whose parts all prepared commits only if every record
+/// they found is still there at its commit timestamp, the highest of
+/// theirs. The coordinator and a recovery decide it alike.
+// spec: R-API-9, R-TXN-6, R-TXN-10
+#[test]
+fn a_part_that_found_an_expired_record_aborts_the_transaction() {
+    let ts = |ms| hlc::from_millis(ms) + 3;
+    let put = |keyspace: &str| WriteOp::Put {
+        keyspace: keyspace.into(),
+        pk: tuple![1u64],
+        value: vec![],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let txn = Txn {
+        conditions: Vec::new(),
+        ops: vec![put("a"), put("nowhere")],
+    };
+    // The first part prepares at 100 ms, the second at 200.
+    for (first, second, commits) in [
+        (u64::MAX, u64::MAX, true),
+        (201, u64::MAX, true),
+        (200, u64::MAX, false),
+        (150, 300, false),
+        (u64::MAX, 201, true),
+    ] {
+        let prepared = |ms, until_ms| CrossOutcome::Prepared {
+            outcomes: vec![WriteOutcome::Written { version: 1 }],
+            participants: vec![0, 2],
+            ts: ts(ms),
+            until_ms,
+        };
+        let ctx = format!("{first} {second}");
+        let mut a = Attempt::new(coord::split(&txn, range_of), 1, 1);
+        a.on_prepare(0, Ok(prepared(100, first)));
+        match a.on_prepare(2, Ok(prepared(200, second))) {
+            Next::Done { reply, retry } => {
+                assert_eq!(reply.is_ok(), commits, "{ctx}: {reply:?}");
+                assert_eq!(retry, !commits, "{ctx}: retried, it finds the record gone");
+            }
+            other => panic!("{ctx}: decided once both prepared, got {other:?}"),
+        }
+        assert_eq!(a.commit_ts(), commits.then_some(ts(200)), "{ctx}");
+
+        let mut r = Recovery::new(0, 1, 0);
+        assert!(matches!(r.start(0), RecoveryNext::Send(_)));
+        assert!(matches!(
+            r.on_recover(0, Ok(prepared(100, first)), 0),
+            RecoveryNext::Send(_)
+        ));
+        let RecoveryNext::Send(msgs) = r.on_recover(2, Ok(prepared(200, second)), 0) else {
+            panic!("{ctx}: the recovery decides");
+        };
+        assert!(!msgs.is_empty());
+        for (_, m) in msgs {
+            let CrossOp::Resolve { commit, .. } = m else {
+                panic!("{ctx}: a resolve, got {m:?}");
+            };
+            assert_eq!(commit, commits, "{ctx}");
+        }
+    }
 }

@@ -18,6 +18,7 @@ use crate::db::Counters;
 use crate::error::{Error, Result};
 use crate::layout::{self, DONE_INDEX, INTENT_INDEX};
 use crate::lsm::WriteView;
+use crate::record::StoredRecord;
 use crate::session::{self, Remembered};
 use crate::types::{CrossOp, CrossOutcome, Txn, TxnOutcome, WriteOutcome};
 
@@ -103,6 +104,7 @@ fn prepare(
             outcomes: i.outcomes,
             participants: i.participants,
             ts: i.ts,
+            until_ms: i.until_ms,
         });
     }
     crate::model::check_txn(p.part)?;
@@ -151,6 +153,21 @@ fn prepare(
         n.version = before;
         return Ok(l);
     }
+    // What the part found must still be there when the transaction commits
+    // (R-API-9): the first expiry among the records it read. The state is
+    // the one before the part's own writes again.
+    let mut until_ms = u64::MAX;
+    for k in keys
+        .iter()
+        .filter(|k| layout::parse_record_key(k).is_some())
+    {
+        let t = w.get_with(k, |b| b.map(StoredRecord::decode_expiry))?;
+        if let Some(t) = t.transpose()?.flatten()
+            && !crate::db::expired(Some(t), ts)
+        {
+            until_ms = until_ms.min(t);
+        }
+    }
     let lock = encode_lock(p.anchor, p.id, p.age);
     for k in &keys {
         w.insert(&layout::lock_key(sys, k), &lock)?;
@@ -158,6 +175,7 @@ fn prepare(
     *locks += keys.len() as u64;
     let intent = Intent {
         ts,
+        until_ms,
         participants: p.participants.to_vec(),
         locks: keys.into_iter().collect(),
         writes: writes
@@ -172,6 +190,7 @@ fn prepare(
         outcomes,
         participants: p.participants.to_vec(),
         ts,
+        until_ms,
     })
 }
 
@@ -214,6 +233,11 @@ fn resolve(
                 return Err(Error::InvalidArgument(format!(
                     "commit timestamp {ts} below the prepare's {}",
                     i.ts
+                )));
+            }
+            if crate::db::expired(Some(i.until_ms), ts) {
+                return Err(Error::InvalidArgument(format!(
+                    "a record the part found expires by commit timestamp {ts}"
                 )));
             }
             // Every part at the one timestamp (R-TXN-10). The entry
@@ -273,6 +297,7 @@ fn recover(w: &mut WriteView, sys: u32, id: u128, at: u64) -> Result<CrossOutcom
             outcomes: i.outcomes,
             participants: i.participants,
             ts: i.ts,
+            until_ms: i.until_ms,
         });
     }
     w.insert(&done, &encode_marker(None, at, Vec::new()))?;
@@ -384,9 +409,11 @@ pub(crate) fn intent_holder(
 }
 
 /// A prepared part, as stored until it is resolved: `ts` is the prepare's
-/// commit timestamp.
+/// commit timestamp, and `until_ms` the first expiry among the records the
+/// part found (R-API-9), `u64::MAX` if none expires.
 struct Intent {
     ts: u64,
+    until_ms: u64,
     participants: Vec<u32>,
     locks: Vec<Vec<u8>>,
     writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
@@ -397,6 +424,7 @@ impl Intent {
     fn encode(self) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&self.ts.to_be_bytes());
+        b.extend_from_slice(&self.until_ms.to_be_bytes());
         b.extend_from_slice(&(self.participants.len() as u32).to_be_bytes());
         for p in &self.participants {
             b.extend_from_slice(&p.to_be_bytes());
@@ -423,6 +451,7 @@ impl Intent {
     fn decode(b: &[u8]) -> Result<Intent> {
         let mut r = Reader(b);
         let ts = r.u64()?;
+        let until_ms = r.u64()?;
         let n = r.u32()?;
         let participants = (0..n).map(|_| r.u32()).collect::<Result<_>>()?;
         let n = r.u32()?;
@@ -442,6 +471,7 @@ impl Intent {
         let outcomes = decode_outcomes(&mut r)?;
         Ok(Intent {
             ts,
+            until_ms,
             participants,
             locks,
             writes,

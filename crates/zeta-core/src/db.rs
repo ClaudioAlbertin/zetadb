@@ -32,7 +32,7 @@ mod read;
 mod snapshot;
 mod write;
 pub(crate) use changes::{ChangeAt, note_change};
-pub(crate) use expiry::released;
+pub(crate) use expiry::{expired, released};
 pub use meta::{CatalogInstall, Directory};
 use meta::{load_catalog_version, load_directory, validate_keyspace};
 pub use nodes::{MAX_NODE_CHANGE, MAX_ZONE_BYTES, NodeChange, NodeInfo};
