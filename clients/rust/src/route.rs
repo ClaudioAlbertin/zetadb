@@ -15,7 +15,7 @@ impl Client {
     /// Ask the next seed how many ranges the cluster has, and who leads
     /// them.
     pub(super) async fn topology(&self) -> Result<(), Error> {
-        let c = self.conn(0, None).await?;
+        let c = self.conn(0, None, Instant::now() + CONNECT_TIMEOUT).await?;
         let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
         let t = match c.call(op, None, None, self.timeout).await {
             Ok((pb::response::Result::Topology(t), _)) => t,
@@ -44,15 +44,44 @@ impl Client {
     /// The range a request goes to. A keyspace this client has not met
     /// yet is looked up first; one no node knows goes to the meta range,
     /// which answers for it (R-PART-6).
-    pub(super) async fn range(&self, op: &pb::request::Op) -> Result<u32, Error> {
-        if let Some(ks) = wire::request_keyspace(op)
-            && self.placement(ks).is_none()
-        {
-            self.look_up(ks).await?;
+    pub(super) async fn range(
+        &self,
+        op: &pb::request::Op,
+        deadline: Instant,
+    ) -> Result<u32, Error> {
+        if let Some(ks) = wire::request_keyspace(op) {
+            self.locate(ks, deadline).await?;
         }
         wire::request_range(op, self.shared.ranges.load(Ordering::Relaxed), |k| {
             self.placement(k)
         })
+    }
+
+    /// The range that holds `keyspace`, looked up if this client has not
+    /// met it yet; `None` if no node knows it.
+    async fn locate(&self, keyspace: &str, deadline: Instant) -> Result<Option<u32>, Error> {
+        if let Some(r) = self.placement(keyspace) {
+            return Ok(Some(r));
+        }
+        self.look_up(keyspace, deadline).await?;
+        Ok(self.placement(keyspace))
+    }
+
+    /// Whether a transaction's keyspaces lie in several ranges, or may.
+    async fn crosses_ranges(&self, t: &pb::TxnRequest, deadline: Instant) -> Result<bool, Error> {
+        let names: std::collections::BTreeSet<&str> = wire::txn_keyspaces(t).collect();
+        if names.len() < 2 {
+            return Ok(false);
+        }
+        let mut before = None;
+        for name in names {
+            let at = self.locate(name, deadline).await?;
+            if at.is_none() || before.is_some_and(|b| b != at) {
+                return Ok(true);
+            }
+            before = Some(at);
+        }
+        Ok(false)
     }
 
     fn placement(&self, keyspace: &str) -> Option<u32> {
@@ -67,39 +96,19 @@ impl Client {
     /// Ask a node which range holds `keyspace`. If the node does not
     /// know, the request goes to the meta range, which knows it if any node
     /// does. A node that cannot be asked is an error, so that the request
-    /// is not answered `KEYSPACE_NOT_FOUND` for a keyspace that exists.
-    async fn look_up(&self, keyspace: &str) -> Result<(), Error> {
-        // Each node at most once, as a failed connection moves on to the
-        // next seed.
-        let mut last = None;
-        let mut found = None;
-        for _ in 0..=self.shared.seeds.len() {
-            let c = match self.conn(zeta_core::layout::META_RANGE, None).await {
-                Ok(c) => c,
-                Err(e) => {
-                    last = Some(e);
-                    continue;
-                }
+    /// is not answered `KEYSPACE_NOT_FOUND` for a keyspace that exists. It
+    /// is tried again until the deadline, as the request itself would be.
+    async fn look_up(&self, keyspace: &str, deadline: Instant) -> Result<(), Error> {
+        let t = loop {
+            let e = match self.ask_placement(keyspace, deadline).await {
+                Ok(t) => break t,
+                Err(e) => e,
             };
-            let op = pb::request::Op::Topology(pb::TopologyRequest {
-                keyspaces: vec![keyspace.to_string()],
-            });
-            match c.call(op, None, None, self.timeout).await {
-                Ok((pb::response::Result::Topology(t), _)) => {
-                    found = Some(t);
-                    break;
-                }
-                Ok(_) => last = Some(unavailable("unexpected response to a topology request")),
-                Err(e) => {
-                    if !e.answered {
-                        self.forget(&c);
-                    }
-                    last = Some(e.err);
-                }
+            if !matches!(e, Error::Unavailable(_)) || Instant::now() + RETRY_PAUSE >= deadline {
+                return Err(e);
             }
-        }
-        let Some(t) = found else {
-            return Err(last.unwrap_or_else(|| unavailable("no node to ask")));
+            // A failed connection moves on to the next seed.
+            tokio::time::sleep(RETRY_PAUSE).await;
         };
         let ranges = self.shared.ranges.load(Ordering::Relaxed);
         let mut p = self.shared.placements.lock().expect("client lock");
@@ -114,10 +123,37 @@ impl Client {
         Ok(())
     }
 
+    async fn ask_placement(
+        &self,
+        keyspace: &str,
+        deadline: Instant,
+    ) -> Result<pb::TopologyResponse, Error> {
+        let c = self
+            .conn(zeta_core::layout::META_RANGE, None, deadline)
+            .await?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::DeadlineExceeded);
+        }
+        let op = pb::request::Op::Topology(pb::TopologyRequest {
+            keyspaces: vec![keyspace.to_string()],
+        });
+        match c.call(op, None, None, left).await {
+            Ok((pb::response::Result::Topology(t), _)) => Ok(t),
+            Ok(_) => Err(unavailable("unexpected response to a topology request")),
+            Err(e) => {
+                if !e.answered {
+                    self.forget(&c);
+                }
+                Err(e.err)
+            }
+        }
+    }
+
     /// A connection for `range`: to `to` (a leader hint), else to the
     /// range's known leader, else to any node already connected, else to
     /// the next seed.
-    async fn conn(&self, range: u32, to: Option<String>) -> Result<Conn, Error> {
+    async fn conn(&self, range: u32, to: Option<String>, deadline: Instant) -> Result<Conn, Error> {
         let addr = to.or_else(|| {
             self.shared
                 .leaders
@@ -141,7 +177,8 @@ impl Client {
             let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
             self.shared.seeds[i % self.shared.seeds.len()].clone()
         });
-        let opened = tokio::time::timeout(CONNECT_TIMEOUT, Conn::open(&addr))
+        let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+        let opened = tokio::time::timeout_at(limit.into(), Conn::open(&addr))
             .await
             .unwrap_or_else(|_| Err(unavailable(format!("connecting to {addr} timed out"))));
         let c = match opened {
@@ -210,8 +247,13 @@ impl Client {
     ) -> Result<(pb::response::Result, u64), Error> {
         use pb::request::Op;
         let deadline = Instant::now() + self.timeout;
-        let range = self.range(&op).await?;
+        let range = self.range(&op, deadline).await?;
         match op {
+            // The server does not know such a transaction again (T-059), so
+            // it is not sent again once it may have run.
+            Op::Txn(ref t) if self.crosses_ranges(t, deadline).await? => {
+                self.send(op, range, None, deadline, &mut false).await
+            }
             Op::Put(_)
             | Op::AddKeys(_)
             | Op::RemoveKeys(_)
@@ -243,8 +285,9 @@ impl Client {
     /// Send one request, following redirects and retrying until the
     /// deadline. A read, a registration or a write with an `origin` is
     /// retried even after a send whose outcome is unknown, and
-    /// `maybe_executed` notes that one was. Any other write is not: its
-    /// unknown outcome is returned (R-API-5).
+    /// `maybe_executed` notes that one was, and so is an idempotent schema
+    /// change. Any other write is not: its unknown outcome is returned
+    /// (R-API-5).
     pub(super) async fn send(
         &self,
         op: pb::request::Op,
@@ -318,17 +361,23 @@ impl Client {
         maybe_executed: &mut bool,
     ) -> Result<(pb::response::Result, u64), Error> {
         use pb::request::Op;
-        let read = matches!(
-            op,
-            Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) | Op::Scan(_) | Op::Changes(_)
-        );
-        // A batch's writes each carry an origin, and a range delete's step
-        // only deletes what is there: safe to send again (R-API-8).
+        let read = match &op {
+            Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) | Op::Scan(_) | Op::Changes(_) => true,
+            Op::Nodes(n) => n.action == pb::nodes_request::Action::List as i32,
+            _ => false,
+        };
+        // A batch's writes each carry an origin, a range delete's step only
+        // deletes what is there, and creating what exists already succeeds:
+        // safe to send again (R-API-4, R-API-8).
         let retry_after_send = read
             || origin.is_some()
             || matches!(
                 op,
-                Op::RegisterSession(_) | Op::WriteMany(_) | Op::DeleteRange(_)
+                Op::RegisterSession(_)
+                    | Op::WriteMany(_)
+                    | Op::DeleteRange(_)
+                    | Op::CreateKeyspace(_)
+                    | Op::CreateIndex(_)
             );
         let mut hint: Option<String> = to;
         let gave_up = |maybe_executed: bool| {
@@ -339,11 +388,7 @@ impl Client {
             }
         };
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(gave_up(*maybe_executed));
-            }
-            let c = match self.conn(range, hint.take()).await {
+            let c = match self.conn(range, hint.take(), deadline).await {
                 Ok(c) => c,
                 Err(e) => {
                     if Instant::now() + RETRY_PAUSE >= deadline {
@@ -353,6 +398,11 @@ impl Client {
                     continue;
                 }
             };
+            // What connecting left of it.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(gave_up(*maybe_executed));
+            }
             match c.call(op.clone(), origin, mode, left).await {
                 Ok((r, ts)) => {
                     self.shared.session_ts.fetch_max(ts, Ordering::AcqRel);
@@ -388,11 +438,7 @@ impl Client {
                     }
                     if sent {
                         if !retry_after_send {
-                            return Err(Error::Unavailable(if answered {
-                                m
-                            } else {
-                                format!("{m}; the write may or may not have been applied")
-                            }));
+                            return Err(Error::UnknownOutcome(m));
                         }
                         *maybe_executed = true;
                     }
@@ -404,10 +450,11 @@ impl Client {
                     err: Error::Overloaded { retry_after_ms },
                     ..
                 }) if *maybe_executed => {
-                    // As long as the server asks, within reason: the
-                    // deadline still bounds the whole call.
+                    // As long as the server asks, within reason and the
+                    // deadline.
                     let hint = retry_after_ms.map(|ms| Duration::from_millis(u64::from(ms)));
-                    tokio::time::sleep(hint.unwrap_or(RETRY_PAUSE).min(MAX_RETRY_WAIT)).await;
+                    let pause = hint.unwrap_or(RETRY_PAUSE).min(MAX_RETRY_WAIT);
+                    tokio::time::sleep(pause.min(left)).await;
                 }
                 // A server that refused it for its deadline never ran this
                 // attempt, but an earlier one may have.
@@ -433,15 +480,18 @@ pub(super) const MAX_RETRY_WAIT: Duration = Duration::from_secs(1);
 /// The error of a write that may have been applied, once its deadline is
 /// past.
 pub(super) fn unanswered() -> Error {
-    unavailable("no answer within the deadline; the write may or may not have been applied")
+    Error::UnknownOutcome("no answer within the deadline".into())
 }
 
 /// The error of a write that may have been applied, and can no longer be
 /// asked about.
 pub(super) fn expired_unanswered() -> Error {
-    unavailable(
-        "the session expired before an answer came; the write may or may not have been applied",
-    )
+    Error::UnknownOutcome("the session expired before an answer came".into())
+}
+
+/// The error of a write answered with something that is no answer to it.
+pub(super) fn unexpected() -> Error {
+    Error::UnknownOutcome("unexpected response".into())
 }
 
 pub(super) fn unavailable(e: impl std::fmt::Display) -> Error {

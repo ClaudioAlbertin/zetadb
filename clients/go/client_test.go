@@ -21,9 +21,10 @@ import (
 	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
 
-// fakeServer is a server of one range that answers topology and session
-// requests, and every other one with what answer returns; nil: no answer.
-// It returns its address, and a count of the connections it accepted.
+// fakeServer is a server that answers topology and session requests, and
+// every other one with what answer returns; nil: no answer. Of its two
+// ranges, 1 holds the keyspace "far", and 0 the others. It is busy the first
+// three times it is asked for "late". It returns its address, and a count of the connections it accepted.
 func fakeServer(t *testing.T, answer func(*pb.Request) *pb.Response) (addr string, conns func() int) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -33,7 +34,7 @@ func fakeServer(t *testing.T, answer func(*pb.Request) *pb.Response) (addr strin
 	t.Cleanup(func() { l.Close() })
 	addr = l.Addr().String()
 	var mu sync.Mutex
-	accepted := 0
+	accepted, late := 0, 0
 	go func() {
 		for {
 			nc, err := l.Accept()
@@ -54,11 +55,21 @@ func fakeServer(t *testing.T, answer func(*pb.Request) *pb.Response) (addr strin
 					var resp *pb.Response
 					switch op := req.Op.(type) {
 					case *pb.Request_Topology:
-						top := &pb.TopologyResponse{Ranges: 1, Leaders: []string{addr}}
-						for _, k := range op.Topology.Keyspaces {
-							top.Placements = append(top.Placements, &pb.Placement{Keyspace: k, Range: new(uint32(0))})
-						}
+						top := &pb.TopologyResponse{Ranges: 2, Leaders: []string{addr, addr}}
 						resp = &pb.Response{Result: &pb.Response_Topology{Topology: top}}
+						for _, k := range op.Topology.Keyspaces {
+							p := &pb.Placement{Keyspace: k, Range: new(uint32(0))}
+							if k == "far" {
+								p.Range = new(uint32(1))
+							}
+							top.Placements = append(top.Placements, p)
+							mu.Lock()
+							if k == "late" && late < 3 {
+								late++
+								resp = refused(pb.ErrorCode_UNAVAILABLE)
+							}
+							mu.Unlock()
+						}
 					case *pb.Request_RegisterSession:
 						resp = &pb.Response{Result: &pb.Response_Ok{Ok: &pb.Empty{}}}
 					default:
@@ -153,7 +164,7 @@ func TestBatchedWriteEndsAsASingleOneWould(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out[0].Err != nil || !errors.Is(out[1].Err, ErrUnavailable) || out[2].Err != nil || out[3].Err != nil {
+	if out[0].Err != nil || !errors.Is(out[1].Err, ErrUnknownOutcome) || out[2].Err != nil || out[3].Err != nil {
 		t.Fatalf("%+v", out)
 	}
 }
@@ -176,8 +187,126 @@ func TestBatchKeepsTheAnswersItHas(t *testing.T) {
 	}
 	// The second was refused both times: it did not run. The third may have
 	// run the first time.
-	if out[0].Err != nil || !errors.Is(out[1].Err, ErrOverloaded) || !errors.Is(out[2].Err, ErrUnavailable) {
+	if out[0].Err != nil || !errors.Is(out[1].Err, ErrOverloaded) || !errors.Is(out[2].Err, ErrUnknownOutcome) {
 		t.Fatalf("%+v", out)
+	}
+}
+
+// A schema change is sent again after a lost answer, and the first use of a
+// keyspace waits for a node that can say where it is.
+// spec: R-API-4, R-API-5
+func TestSchemaChangesAndLookupsAreRetried(t *testing.T) {
+	calls := 0
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		if req.GetPut() != nil {
+			return wrote(1)
+		}
+		if calls++; calls%2 == 1 {
+			return refused(pb.ErrorCode_UNAVAILABLE)
+		}
+		return &pb.Response{Result: &pb.Response_Ok{Ok: &pb.Empty{}}}
+	})
+	c := connect(t, addr)
+	if err := c.CreateKeyspace(t.Context(), "k"); err != nil {
+		t.Error(err)
+	}
+	if err := c.CreateIndex(t.Context(), "k", IndexDef{Name: "i"}); err != nil {
+		t.Error(err)
+	}
+	if _, err := c.Put(t.Context(), "late", Tuple{1}, nil); err != nil {
+		t.Error(err)
+	}
+}
+
+// A transaction across ranges is sent once: after a lost answer its outcome
+// is unknown, as sent again it could be applied twice. One within a range is
+// sent again in its session.
+// spec: R-API-5, R-API-6, R-PART-5
+func TestTransactionAcrossRangesIsNotSentAgain(t *testing.T) {
+	var calls atomic.Int32
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response {
+		if calls.Add(1) <= 2 {
+			return refused(pb.ErrorCode_UNAVAILABLE)
+		}
+		return &pb.Response{Result: &pb.Response_Txn{Txn: &pb.TxnResponse{Committed: true}}}
+	})
+	c := connect(t, addr)
+	txn := func(other string) error {
+		_, err := c.Txn(t.Context(), Txn{Ops: []WriteOp{Delete{Keyspace: "k"}, Delete{Keyspace: other}}})
+		return err
+	}
+	if err := txn("far"); !errors.Is(err, ErrUnknownOutcome) || calls.Load() != 1 {
+		t.Fatal(err, calls.Load())
+	}
+	if err := txn("near"); err != nil || calls.Load() != 3 {
+		t.Fatal(err, calls.Load())
+	}
+}
+
+// A change to the nodes is not sent again after a lost answer; listing them
+// is.
+// spec: R-API-5
+func TestNodeChangesAreNotSentAgain(t *testing.T) {
+	var calls atomic.Int32
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response {
+		if calls.Add(1) <= 2 {
+			return refused(pb.ErrorCode_UNAVAILABLE)
+		}
+		return &pb.Response{Result: &pb.Response_Nodes{Nodes: &pb.NodesResponse{}}}
+	})
+	c := connect(t, addr)
+	if _, err := c.RemoveNodes(t.Context(), 1); !errors.Is(err, ErrUnknownOutcome) || calls.Load() != 1 {
+		t.Fatal(err, calls.Load())
+	}
+	if _, err := c.Nodes(t.Context()); err != nil || calls.Load() != 3 {
+		t.Fatal(err, calls.Load())
+	}
+}
+
+// Of a batch that takes two requests, only the writes of the one that was
+// sent have an unknown outcome.
+// spec: R-API-5, R-API-8
+func TestUnsentWritesOfABatchAreKnownNotToHaveRun(t *testing.T) {
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return refused(pb.ErrorCode_UNAVAILABLE) })
+	c := connect(t, addr).WithTimeout(500 * time.Millisecond)
+	big := make([]byte, 3<<20)
+	out, err := c.WriteMany(t.Context(), []WriteOp{
+		Put{Keyspace: "k", PK: Tuple{1}, Value: big}, Put{Keyspace: "k", PK: Tuple{2}, Value: big}})
+	if err != nil || !errors.Is(out[0].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, ErrDeadlineExceeded) {
+		t.Fatal(out, err)
+	}
+}
+
+// A server's hint to wait does not keep a call past its deadline.
+// spec: R-API-3
+func TestRetryHintDoesNotOutlastTheDeadline(t *testing.T) {
+	calls := 0
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response {
+		if calls++; calls == 1 {
+			return refused(pb.ErrorCode_UNAVAILABLE)
+		}
+		r := refused(pb.ErrorCode_OVERLOADED)
+		r.GetError().RetryAfterMs = new(uint32(60_000))
+		return r
+	})
+	c := connect(t, addr).WithTimeout(200 * time.Millisecond)
+	start := time.Now()
+	if _, err := c.Put(t.Context(), "k", Tuple{1}, nil); !errors.Is(err, ErrUnknownOutcome) {
+		t.Error(err)
+	}
+	if d := time.Since(start); d > 900*time.Millisecond {
+		t.Error("took", d)
+	}
+}
+
+// Closing the client ends a read under way with ErrClosed.
+func TestCloseEndsReads(t *testing.T) {
+	asked := make(chan struct{}, 1)
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { asked <- struct{}{}; return nil })
+	c := connect(t, addr)
+	go func() { <-asked; c.Close() }()
+	if _, err := c.Get(t.Context(), "k", Tuple{1}); !errors.Is(err, ErrClosed) {
+		t.Error(err)
 	}
 }
 
@@ -257,7 +386,7 @@ func TestHowCallsEnd(t *testing.T) {
 
 	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if err := put(short, c); !errors.Is(err, ErrUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
+	if err := put(short, c); !errors.Is(err, ErrUnknownOutcome) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Error(err)
 	}
 	if err := get(short, c); !errors.Is(err, ErrDeadlineExceeded) || !errors.Is(err, context.DeadlineExceeded) {
@@ -265,7 +394,7 @@ func TestHowCallsEnd(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(t.Context())
 	time.AfterFunc(50*time.Millisecond, cancel)
-	if err := put(canceled, c); !errors.Is(err, ErrUnavailable) || !errors.Is(err, context.Canceled) {
+	if err := put(canceled, c); !errors.Is(err, ErrUnknownOutcome) || !errors.Is(err, context.Canceled) {
 		t.Error(err)
 	}
 	if err := get(canceled, c); err != context.Canceled {
@@ -276,7 +405,7 @@ func TestHowCallsEnd(t *testing.T) {
 	if n := conns(); n != 1 {
 		t.Errorf("%d connections", n)
 	}
-	if err := put(t.Context(), c.WithTimeout(50*time.Millisecond)); !errors.Is(err, ErrUnavailable) {
+	if err := put(t.Context(), c.WithTimeout(50*time.Millisecond)); !errors.Is(err, ErrUnknownOutcome) {
 		t.Error(err)
 	}
 	answer.Store(wrote(1))
@@ -324,6 +453,18 @@ func TestUnreachableUntilTheContextEnds(t *testing.T) {
 	if _, err := c.Get(ctx, "k", Tuple{1}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Error(err)
 	}
+	// Nor can it be asked where another keyspace is.
+	ctx, cancel = context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := c.Get(ctx, "new", Tuple{1}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Error(err)
+	}
+	// A write that was never sent is known not to have run.
+	// spec: R-API-5
+	_, err := c.WithTimeout(100*time.Millisecond).Put(t.Context(), "k", Tuple{1}, nil)
+	if !errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrDeadlineExceeded) {
+		t.Error(err)
+	}
 }
 
 // A write too large for any request fails alone, and at once; so does a
@@ -368,7 +509,7 @@ func TestCanceledBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out[0].Err != nil || !errors.Is(out[1].Err, ErrUnavailable) || !errors.Is(out[1].Err, context.Canceled) ||
+	if out[0].Err != nil || !errors.Is(out[1].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, context.Canceled) ||
 		!errors.Is(out[2].Err, context.Canceled) {
 		t.Fatalf("%+v", out)
 	}

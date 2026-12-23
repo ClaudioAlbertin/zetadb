@@ -709,23 +709,7 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
         Op::Scan(s) => &s.keyspace,
         Op::Changes(c) => &c.keyspace,
         Op::Txn(t) => {
-            use pb::txn_op::Op as T;
-            return t
-                .conditions
-                .first()
-                .map(|c| c.keyspace.as_str())
-                .or_else(|| {
-                    t.ops.iter().find_map(|o| {
-                        Some(match o.op.as_ref()? {
-                            T::Put(p) => p.keyspace.as_str(),
-                            T::AddKeys(p) => p.keyspace.as_str(),
-                            T::RemoveKeys(p) => p.keyspace.as_str(),
-                            T::Delete(p) => p.keyspace.as_str(),
-                            T::Add(p) => p.keyspace.as_str(),
-                            T::SetTtl(p) => p.keyspace.as_str(),
-                        })
-                    })
-                });
+            return txn_keyspaces(t).next();
         }
         Op::CreateKeyspace(_)
         | Op::CreateIndex(_)
@@ -734,6 +718,23 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
         | Op::Cross(_)
         | Op::RegisterSession(_) => return None,
     })
+}
+
+/// The keyspace of each condition of a transaction, then of each operation.
+pub fn txn_keyspaces(t: &pb::TxnRequest) -> impl Iterator<Item = &str> {
+    use pb::txn_op::Op as T;
+    let ops = t.ops.iter().filter_map(|o| {
+        Some(match o.op.as_ref()? {
+            T::Put(p) => p.keyspace.as_str(),
+            T::AddKeys(p) => p.keyspace.as_str(),
+            T::RemoveKeys(p) => p.keyspace.as_str(),
+            T::Delete(p) => p.keyspace.as_str(),
+            T::Add(p) => p.keyspace.as_str(),
+            T::SetTtl(p) => p.keyspace.as_str(),
+        })
+    });
+    let conditions = t.conditions.iter().map(|c| c.keyspace.as_str());
+    conditions.chain(ops)
 }
 
 /// The range a request goes to in a cluster of `ranges` ranges, where
@@ -1019,7 +1020,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::InvalidArgument(_) => (C::InvalidArgument, None),
         Error::Overloaded { .. } => (C::Overloaded, None),
         Error::DeadlineExceeded => (C::DeadlineExceeded, None),
-        Error::Unavailable(_) => (C::Unavailable, None),
+        Error::Unavailable(_) | Error::UnknownOutcome(_) => (C::Unavailable, None),
         Error::Storage(_) => (C::Storage, None),
         Error::Corruption(_) => (C::Corruption, None),
         Error::NotLeader { .. } => (C::NotLeader, None),
@@ -1038,6 +1039,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::LimitExceeded(what) => what.to_string(),
         Error::InvalidArgument(s)
         | Error::Unavailable(s)
+        | Error::UnknownOutcome(s)
         | Error::Storage(s)
         | Error::Corruption(s) => s.clone(),
         Error::NotLeader { leader } => leader.clone().unwrap_or_default(),

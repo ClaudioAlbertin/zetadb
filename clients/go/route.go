@@ -53,7 +53,7 @@ func (c *Client) askTopology(ctx context.Context, deadline time.Time, keyspaces 
 	}
 	left := time.Until(deadline)
 	if left <= 0 {
-		return nil, notRun(ctx)
+		return nil, c.notRun(ctx)
 	}
 	req := &pb.Request{Op: &pb.Request_Topology{Topology: &pb.TopologyRequest{Keyspaces: keyspaces}}}
 	resp, ce := cn.call(ctx, req, left)
@@ -81,23 +81,31 @@ func (c *Client) rangeOf(ctx context.Context, deadline time.Time, keyspace strin
 		return r, nil
 	}
 	// A node that cannot be asked is an error, so that the request is not
-	// answered "keyspace not found" for one that exists. Each node at most
-	// once, as a failed connection moves on to the next seed.
+	// answered "keyspace not found" for one that exists. It is tried again
+	// until the deadline, as the request itself would be; a failed
+	// connection moves on to the next seed.
 	var t *pb.TopologyResponse
-	var err error
-	for range len(s.seeds) + 1 {
+	for {
 		if ctx.Err() != nil || time.Until(deadline) <= 0 {
-			return 0, notRun(ctx)
+			return 0, c.notRun(ctx)
 		}
-		if t, err = c.askTopology(ctx, deadline, keyspace); err == nil || errors.Is(err, ErrInvalidArgument) {
+		var err error
+		if t, err = c.askTopology(ctx, deadline, keyspace); err == nil {
 			break
 		}
-	}
-	if err != nil {
 		if ctx.Err() != nil {
-			return 0, notRun(ctx)
+			return 0, c.notRun(ctx)
 		}
-		return 0, err
+		if !errors.Is(err, ErrUnavailable) {
+			return 0, err
+		}
+		if s.isClosed() {
+			return 0, c.notRun(ctx)
+		}
+		if time.Until(deadline) <= retryPause {
+			return 0, unreached(ctx, deadline, err)
+		}
+		c.pause(ctx, retryPause)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -111,6 +119,35 @@ func (c *Client) rangeOf(ctx context.Context, deadline time.Time, keyspace strin
 		}
 	}
 	return metaRange, nil
+}
+
+// crossesRanges reports whether a transaction's keyspaces lie in several
+// ranges, or may.
+func (c *Client) crossesRanges(ctx context.Context, deadline time.Time, txn Txn) (bool, error) {
+	names := make(map[string]bool)
+	for _, cond := range txn.Conditions {
+		names[cond.Keyspace] = true
+	}
+	for _, op := range txn.Ops {
+		names[op.keyspace()] = true
+	}
+	if len(names) < 2 {
+		return false, nil
+	}
+	ranges := make(map[uint32]bool)
+	for name := range names {
+		rng, err := c.rangeOf(ctx, deadline, name)
+		if err != nil {
+			return false, err
+		}
+		c.shared.mu.Lock()
+		_, known := c.shared.placements[name]
+		c.shared.mu.Unlock()
+		if ranges[rng] = true; !known || len(ranges) > 1 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // dial is a connection being opened, which any number of calls wait for.
@@ -343,24 +380,30 @@ func (c *Client) send(ctx context.Context, req *pb.Request, rng uint32, deadline
 // sendTo sends one request, to the node at `to` first if given, following
 // redirects and retrying until the deadline. A read, a registration or a
 // write with an origin is retried even after a send whose outcome is
-// unknown, and maybeExecuted notes that one was. Any other write is not:
-// its unknown outcome is returned (R-API-5).
+// unknown, and maybeExecuted notes that one was, and so is an idempotent
+// schema change. Any other write is not: its unknown outcome is returned
+// (R-API-5).
 func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to string, deadline time.Time, maybeExecuted *bool) (*pb.Response, error) {
 	s := c.shared
 	read, retryAfterSend := false, req.Origin != nil
-	switch req.Op.(type) {
+	switch op := req.Op.(type) {
+	case *pb.Request_Nodes:
+		read = op.Nodes.GetAction() == pb.NodesRequest_LIST
+		retryAfterSend = read
 	case *pb.Request_Get, *pb.Request_GetBy, *pb.Request_GetMany, *pb.Request_Scan, *pb.Request_Changes:
 		read, retryAfterSend = true, true
-	// A batch's writes each carry an origin, and a range delete's step only
-	// deletes what is there: safe to send again (R-API-8).
-	case *pb.Request_RegisterSession, *pb.Request_WriteMany, *pb.Request_DeleteRange:
+	// A batch's writes each carry an origin, a range delete's step only
+	// deletes what is there, and creating what exists already succeeds: safe
+	// to send again (R-API-4, R-API-8).
+	case *pb.Request_RegisterSession, *pb.Request_WriteMany, *pb.Request_DeleteRange,
+		*pb.Request_CreateKeyspace, *pb.Request_CreateIndex:
 		retryAfterSend = true
 	}
 	gaveUp := func() error {
 		if *maybeExecuted && !read {
-			return unanswered(ctx)
+			return c.unanswered(ctx)
 		}
-		return notRun(ctx)
+		return c.notRun(ctx)
 	}
 	for {
 		left := time.Until(deadline)
@@ -379,15 +422,11 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 			case *maybeExecuted:
 				return nil, gaveUp()
 			}
-			// No node could be reached, which says more than the deadline.
-			// Note it if that was the context's.
-			var e *Error
-			if cd, ok := ctx.Deadline(); ok && !cd.After(deadline) && errors.As(err, &e) {
-				late := *e // Other calls may have been given e too.
-				late.cause = context.DeadlineExceeded
-				return nil, &late
-			}
-			return nil, err
+			return nil, unreached(ctx, deadline, err)
+		}
+		// What connecting left of it.
+		if left = time.Until(deadline); left <= 0 {
+			return nil, gaveUp()
 		}
 		attempt := &pb.Request{Origin: req.Origin, Read: req.Read, Op: req.Op}
 		resp, ce := cn.call(ctx, attempt, left)
@@ -420,11 +459,9 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 			}
 			if ce.sent {
 				if !retryAfterSend {
-					if !ce.healthy || ctx.Err() != nil {
-						ce.err.Message += "; the write may or may not have been applied"
-						ce.err.cause = ctx.Err()
-					}
-					return nil, ce.err
+					e := unknownOutcome(ce.err.Message)
+					e.cause = ctx.Err()
+					return nil, e
 				}
 				*maybeExecuted = true
 			}
@@ -435,7 +472,7 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 			if !*maybeExecuted {
 				return nil, ce.err
 			}
-			c.pause(ctx, retryWait(ce.err))
+			c.pause(ctx, min(retryWait(ce.err), left))
 		case ErrDeadlineExceeded:
 			// A server that refused it for its deadline never ran this
 			// attempt, but an earlier one may have.

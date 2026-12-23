@@ -17,7 +17,8 @@ var (
 	// ErrAlreadyExists: a keyspace or index of that name exists with
 	// another definition.
 	ErrAlreadyExists = errors.New("already exists")
-	// ErrNotFound: AddKeys or RemoveKeys on a record that does not exist.
+	// ErrNotFound: AddKeys, RemoveKeys or SetTTL on a record that does not
+	// exist.
 	ErrNotFound = errors.New("record not found")
 	// ErrConditionFailed: a condition did not hold; nothing changed.
 	ErrConditionFailed = errors.New("condition failed")
@@ -29,12 +30,15 @@ var (
 	// ErrOverloaded: the server is over capacity and did not run the
 	// request; retry later.
 	ErrOverloaded = errors.New("overloaded")
-	// ErrDeadlineExceeded: the deadline passed. A write was not applied,
-	// except perhaps a transaction across ranges that took over 8 seconds.
+	// ErrDeadlineExceeded: the deadline passed. A write was not applied.
 	ErrDeadlineExceeded = errors.New("deadline exceeded")
-	// ErrUnavailable: the cluster could not be reached in time. A write may
-	// or may not have been applied.
+	// ErrUnavailable: the cluster could not be reached in time. A write was
+	// not applied.
 	ErrUnavailable = errors.New("unavailable")
+	// ErrUnknownOutcome: a write may or may not have been applied: it was
+	// sent, and no answer came. After any other error it was not, except in
+	// part by Load, DeleteRange and DeletePrefix.
+	ErrUnknownOutcome = errors.New("outcome unknown: the write may or may not have been applied")
 	// ErrClosed: the client was closed before the call had any effect.
 	ErrClosed     = errors.New("client closed")
 	ErrStorage    = errors.New("storage error")
@@ -158,29 +162,56 @@ func overLimit(name string) *Error {
 
 func unexpectedResponse() *Error { return unavailable("unexpected response type") }
 
-// notRun is the error of a request that ended with ctx, or with its
-// deadline, and had no effect.
-func notRun(ctx context.Context) error {
-	if ctx.Err() == context.Canceled {
+func unknownOutcome(why string) *Error {
+	return &Error{kind: ErrUnknownOutcome, Message: why}
+}
+
+// unexpectedAnswer is the error of a write answered with something that is
+// no answer to it.
+func unexpectedAnswer() *Error { return unknownOutcome("unexpected response") }
+
+// notRun is the error of a request that had no effect, and ended with ctx,
+// with its deadline or with the client.
+func (c *Client) notRun(ctx context.Context) error {
+	switch {
+	case ctx.Err() == context.Canceled:
 		return context.Canceled
+	case ctx.Err() == nil && c.shared.isClosed():
+		return &Error{kind: ErrClosed}
 	}
 	return &Error{kind: ErrDeadlineExceeded, cause: ctx.Err()}
 }
 
-// unanswered is the error of a write that may have been applied, once its
-// deadline is past or its context has ended.
-func unanswered(ctx context.Context) error {
-	e := unavailable("no answer within the deadline; the write may or may not have been applied")
-	if e.cause = ctx.Err(); e.cause == context.Canceled {
-		e.Message = "canceled; the write may or may not have been applied"
+// unanswered is the error of a write that may have been applied, and ended
+// likewise.
+func (c *Client) unanswered(ctx context.Context) error {
+	e := unknownOutcome("no answer within the deadline")
+	e.cause = ctx.Err()
+	switch {
+	case e.cause == context.Canceled:
+		e.Message = "canceled"
+	case e.cause == nil && c.shared.isClosed():
+		e.Message = "the client was closed"
 	}
 	return e
+}
+
+// unreached is err, of a call that reached no node by its deadline, which
+// says more than the deadline. It notes if that was the context's.
+func unreached(ctx context.Context, deadline time.Time, err error) error {
+	var e *Error
+	if cd, ok := ctx.Deadline(); ok && !cd.After(deadline) && errors.As(err, &e) {
+		late := *e // Other calls may have been given e too.
+		late.cause = context.DeadlineExceeded
+		return &late
+	}
+	return err
 }
 
 // expiredUnanswered is the error of a write that may have been applied,
 // and can no longer be asked about.
 func expiredUnanswered() error {
-	return unavailable("the session expired before an answer came; the write may or may not have been applied")
+	return unknownOutcome("the session expired before an answer came")
 }
 
 // errorKinds has the kind of each error code of the protocol. A test checks

@@ -194,6 +194,25 @@ func TestRecords(t *testing.T) {
 	is(t, err, zeta.ErrInvalidArgument)
 }
 
+// Adding an index, then creating the keyspace with all of them, works on a
+// new database and an old one, however often, as the guides say.
+// spec: R-API-4
+func TestAddingAnIndexAtStartup(t *testing.T) {
+	t.Parallel()
+	c, ctx := start(t, 1, 3).connect(t), t.Context()
+	user, status := zeta.IndexDef{Name: "by_user"}, zeta.IndexDef{Name: "by_status"}
+	ok(t, c.CreateKeyspace(ctx, "old", user))
+	for range 2 {
+		for _, k := range []string{"old", "new"} {
+			if err := c.CreateIndex(ctx, k, status); err != nil {
+				is(t, err, zeta.ErrKeyspaceNotFound)
+			}
+			ok(t, c.CreateKeyspace(ctx, k, user, status))
+		}
+	}
+	is(t, c.CreateKeyspace(ctx, "old", user), zeta.ErrAlreadyExists)
+}
+
 // A time to live changes on its own: by the client's call, in a batch and in
 // a transaction. The feed reports it under the version the record had.
 // spec: R-API-10, R-API-8, R-TXN-1, R-CDC-2

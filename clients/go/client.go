@@ -105,7 +105,7 @@ func Connect(ctx context.Context, seeds ...string) (*Client, error) {
 			return c, nil
 		}
 		if ctx.Err() != nil {
-			err = notRun(ctx)
+			err = c.notRun(ctx)
 			break
 		}
 	}
@@ -233,6 +233,9 @@ func (c *Client) nodes(ctx context.Context, req *pb.NodesRequest) ([]Node, error
 	if err != nil {
 		return nil, err
 	}
+	if resp.GetNodes() == nil && req.Action != pb.NodesRequest_LIST {
+		return nil, unexpectedAnswer()
+	}
 	if resp.GetNodes() == nil {
 		return nil, unexpectedResponse()
 	}
@@ -251,12 +254,12 @@ func (c *Client) Write(ctx context.Context, op WriteOp) (WriteOutcome, error) {
 	if e.err != nil {
 		return WriteOutcome{}, e.err
 	}
-	resp, err := c.callInSession(ctx, op.keyspace(), req)
+	resp, err := c.callInSession(ctx, op.keyspace(), req, c.deadline(ctx))
 	if err != nil {
 		return WriteOutcome{}, err
 	}
 	if resp.GetWrite() == nil {
-		return WriteOutcome{}, unexpectedResponse()
+		return WriteOutcome{}, unexpectedAnswer()
 	}
 	return outcomeFromPB(resp.GetWrite()), nil
 }
@@ -304,6 +307,10 @@ func (c *Client) Add(ctx context.Context, keyspace string, pk Tuple, delta int64
 // applied in order, all or nothing. It returns each operation's outcome. An
 // aborted transaction fails with an [*AbortedError] that says which parts
 // failed; nothing was applied.
+//
+// One whose keyspaces lie in several ranges is not sent again once it may
+// have run, as it could then be applied twice: if its answer is lost, it
+// fails with [ErrUnknownOutcome] at once.
 func (c *Client) Txn(ctx context.Context, txn Txn) ([]WriteOutcome, error) {
 	var e encoder
 	req := &pb.Request{Op: &pb.Request_Txn{Txn: e.txn(txn)}}
@@ -321,12 +328,27 @@ func (c *Client) Txn(ctx context.Context, txn Txn) ([]WriteOutcome, error) {
 	default:
 		return nil, invalid("an empty transaction")
 	}
-	resp, err := c.callInSession(ctx, keyspace, req)
+	deadline := c.deadline(ctx)
+	crosses, err := c.crossesRanges(ctx, deadline, txn)
+	if err != nil {
+		return nil, err
+	}
+	var resp *pb.Response
+	if crosses {
+		// The server does not know such a transaction again (T-059), so it
+		// is not sent again once it may have run.
+		var rng uint32
+		if rng, err = c.rangeOf(ctx, deadline, keyspace); err == nil {
+			resp, err = c.send(ctx, req, rng, deadline, new(bool))
+		}
+	} else {
+		resp, err = c.callInSession(ctx, keyspace, req, deadline)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if resp.GetTxn() == nil {
-		return nil, unexpectedResponse()
+		return nil, unexpectedAnswer()
 	}
 	return txnOutcomeFromPB(resp.GetTxn())
 }
@@ -584,7 +606,7 @@ func (c *Client) DeleteRange(ctx context.Context, keyspace string, start, end Bo
 		}
 		d := resp.GetDeleteRange()
 		if d == nil {
-			return total, unexpectedResponse()
+			return total, unexpectedAnswer()
 		}
 		total += uint64(d.GetDeleted())
 		if d.GetNext() == nil {

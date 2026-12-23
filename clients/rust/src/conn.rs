@@ -126,6 +126,7 @@ impl Conn {
         read: Option<pb::ReadMode>,
         timeout: Duration,
     ) -> Result<(pb::response::Result, u64), CallError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         let not_sent = |e| CallError {
@@ -156,8 +157,16 @@ impl Conn {
             Some(m) => m.insert(id, tx),
             None => return Err(not_sent("connection closed")),
         };
-        if self.frames.send(frame).await.is_err() {
-            return Err(not_sent("connection closed"));
+        // A node that stopped reading fills the queue.
+        match tokio::time::timeout_at(deadline, self.frames.send(frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(not_sent("connection closed")),
+            Err(_) => {
+                if let Some(m) = self.pending.lock().expect("pending lock").as_mut() {
+                    m.remove(&id);
+                }
+                return Err(not_sent("the connection is stalled"));
+            }
         }
         let sent = |err| CallError {
             sent: true,
@@ -165,7 +174,7 @@ impl Conn {
             err,
         };
         // Allow a little slack beyond the server-side deadline for the trip back.
-        match tokio::time::timeout(timeout + Duration::from_millis(250), rx).await {
+        match tokio::time::timeout_at(deadline + Duration::from_millis(250), rx).await {
             Ok(Ok(resp)) => match resp.result {
                 Some(pb::response::Result::Error(e)) => Err(CallError {
                     sent: true,

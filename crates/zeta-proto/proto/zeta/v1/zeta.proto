@@ -549,7 +549,7 @@ enum ErrorCode {
   INVALID_ARGUMENT = 8;
   OVERLOADED = 9;
   DEADLINE_EXCEEDED = 10;
-  UNAVAILABLE = 11;
+  UNAVAILABLE = 11; // for a write: it may or may not have been applied
   STORAGE = 12;
   CORRUPTION = 13;
   // This node cannot serve the request because it is not the leader. The

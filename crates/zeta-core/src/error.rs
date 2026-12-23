@@ -27,10 +27,16 @@ pub enum Error {
     Overloaded {
         retry_after_ms: Option<u32>,
     },
-    /// The request's deadline passed before it was executed (R-API-3).
+    /// The request's deadline passed before it was executed (R-API-3): a
+    /// write was not applied.
     DeadlineExceeded,
-    /// The server could not be reached or the connection failed.
+    /// The server could not be reached or the connection failed. From the
+    /// client library, a single write that fails with it was not applied; from a
+    /// server, that is not known (R-API-5).
     Unavailable(String),
+    /// A write may or may not have been applied: it was sent, and no answer
+    /// came. Only the client library makes it (R-API-5).
+    UnknownOutcome(String),
     Storage(String),
     Corruption(String),
     /// This node is not the leader, so it did not execute the request;
@@ -91,6 +97,12 @@ impl fmt::Display for Error {
             Error::Overloaded { .. } => write!(f, "overloaded"),
             Error::DeadlineExceeded => write!(f, "deadline exceeded"),
             Error::Unavailable(m) => write!(f, "unavailable: {m}"),
+            Error::UnknownOutcome(m) => {
+                write!(
+                    f,
+                    "outcome unknown: the write may or may not have been applied: {m}"
+                )
+            }
             Error::Storage(m) => write!(f, "storage error: {m}"),
             Error::Corruption(m) => write!(f, "corruption: {m}"),
             Error::NotLeader { leader } => write!(f, "not the leader (leader: {leader:?})"),

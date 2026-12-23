@@ -280,7 +280,7 @@ Behind the handle, the client:
   (the range) holding its keyspace, and follows the cluster through
   failovers by itself;
 - retries reads, and retries writes safely, so that a retry after a lost
-  answer is never applied twice, except for transactions across ranges
+  answer is never applied twice; what cannot be sent again safely is not
   (see [Retries](#retries-sessions-and-unknown-outcomes)).
 
 Every call has a deadline, 5 seconds unless you choose another. The
@@ -310,6 +310,22 @@ choice) fails with `AlreadyExists`.
 
 ```rust
 db.create_index("orders", &IndexDef::new("by_status", false)).await?;
+```
+
+Repeating it is fine, but it changes the keyspace's definition: the
+`create_keyspace` above now fails with `AlreadyExists`, as it names other
+indexes. When a new version of your application needs another index, let it
+add that index first, and then create the keyspace with all of them, the
+new one last (the order counts). That works on a new database and on an
+old one, however often it runs:
+
+```rust
+match db.create_index("orders", &IndexDef::new("by_status", false)).await {
+    Ok(()) | Err(Error::KeyspaceNotFound(_)) => {} // a new database: created below
+    Err(e) => return Err(e),
+}
+db.create_keyspace("orders", &[IndexDef::new("by_user", false), IndexDef::new("by_status", false)])
+    .await?;
 ```
 
 A new index starts empty. Records already in the keyspace are not in it
@@ -706,9 +722,8 @@ same account then never conflict.
 Cost: a transaction within one range costs about as much as a single
 write. One across ranges takes an extra round of messages between the
 ranges, and is given at most 8 seconds, whatever its deadline: past that,
-it ends with `DeadlineExceeded` (its outcome unknown, so read before
-retrying). Keyspaces are placed in ranges by the cluster; you do not
-choose.
+it ends with [`UnknownOutcome`](#retries-sessions-and-unknown-outcomes).
+Keyspaces are placed in ranges by the cluster; you do not choose.
 
 ## Read modes
 
@@ -828,28 +843,32 @@ sequenceDiagram
     L->>C: the remembered reply
 ```
 
-So failovers, redirects and lost answers inside the deadline never
-reach your code, and each write takes effect exactly once. Transactions
-across ranges (keyspaces that live in different ranges) are the
-exception for now: the server does not remember their answers, so one
-sent again after a lost answer can be applied twice. Give such a
-transaction a condition that fails the second time, for example a record
-it creates with `NotExists`; if that condition fails, read the record to
-see whether the first attempt went through. What can
+So failovers, redirects and lost answers inside the deadline never reach
+your code, and each write takes effect exactly once. Transactions across
+ranges (keyspaces that live in different ranges) are the exception for
+now: the server does not remember their answers, so the client does not
+send one again once it may have run. The same goes for one that names a
+keyspace whose range the client cannot find out. If its answer is lost,
+in a failover for example, you get `UnknownOutcome` at once. What can
 reach your code:
 
-- `DeadlineExceeded` on a write: the deadline passed and no attempt
-  ran. It was not applied.
-- `Unavailable` on a write: no answer came in time, and the write may
+- `UnknownOutcome` on a write: it was sent and no answer came, so it may
   or may not have been applied.
+- Any other error on a single write or a transaction: it was not
+  applied. With `DeadlineExceeded` and `Unavailable`, no attempt ran,
+  and you can simply try again.
 
-After an `Unavailable` write, your own retry is a new request, which
-the server cannot match to the old one. Make it safe with a condition:
-an insert with `NotExists` fails harmlessly if the first attempt
-landed, and an update with `VersionIs` does the same. Or read the
-record to find out. A `set_ttl` can simply be sent again. Be careful with `add` here, which is not naturally
-repeatable: read the record, or put the add in a transaction with a
-condition that only the first attempt could satisfy.
+`load`, `delete_range` and `delete_prefix` make many writes, so after any
+error some may have been applied. A range delete can simply be called
+again.
+
+After an `UnknownOutcome`, your own retry is a new request, which the
+server cannot match to the old one. Make it safe with a condition: an
+insert with `NotExists` fails harmlessly if the first attempt landed,
+and an update with `VersionIs` does the same. Or read the record to find
+out. A `set_ttl` can simply be sent again. Be careful with `add` here,
+which is not naturally repeatable: read the record, or put the add in a
+transaction with a condition that only the first attempt could satisfy.
 
 ## Change feeds
 
@@ -884,7 +903,9 @@ loop {
             sub = db.subscribe(&["orders", "stock"], Bound::Unbounded, Bound::Unbounded,
                                SubscribeFrom::Beginning).await?;
         }
-        Err(Error::Unavailable(_) | Error::DeadlineExceeded) => continue, // next() resumes
+        // next() resumes where it was.
+        Err(Error::Unavailable(_) | Error::DeadlineExceeded | Error::Overloaded { .. }
+            | Error::SnapshotExpired) => continue,
         Err(e) => return Err(e), // a bad request: the keyspace, the cursor
     }
 }
@@ -899,7 +920,7 @@ flowchart TD
     Apply --> Next
     Next -- "Watermark" --> Save["your copy is exact as of ts:<br/>save the cursor with it"]
     Save --> Next
-    Next -- "Unavailable or DeadlineExceeded" --> Next
+    Next -- "Unavailable, DeadlineExceeded,<br/>Overloaded or SnapshotExpired" --> Next
     Next -- "CursorExpired" --> Reset["clear your copy,<br/>subscribe from Beginning"]
     Reset --> Next
 ```
@@ -1028,7 +1049,9 @@ let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
 | `db.admit_nodes(&[slot])` | Lets removed nodes back in. They return with empty data, as new replicas. |
 | `db.evacuate_zone(zone)` | Removes every node of a zone. |
 
-Each returns the list of nodes after the change. The `zeta` command
+Each returns the list of nodes after the change. A change is not sent
+again once it may have been made: if its answer is lost, it fails with
+`UnknownOutcome`, and `db.nodes()` shows what happened. The `zeta` command
 does the same from a shell; see [running a Zeta cluster](cluster.md).
 
 ## Errors
@@ -1047,7 +1070,8 @@ a few groups:
 | `AlreadyExists` | A keyspace or index of that name exists with another definition. | Fix the schema. |
 | `Overloaded { retry_after_ms }` | The node is shedding load; the request did not run. A node with too many requests in hand, or too many client connections, gives no `retry_after_ms`; pacing does. | Back off, for `retry_after_ms` if given, and retry. |
 | `DeadlineExceeded` | The deadline passed. For a write, it was not applied. | Retry, perhaps with a longer deadline. |
-| `Unavailable` | The cluster could not be reached in time. For a write, it may or may not have been applied. | See [unknown outcomes](#retries-sessions-and-unknown-outcomes): read to find out, or retry with a condition. |
+| `Unavailable` | The cluster could not be reached in time. For a write, it was not applied. | Retry. |
+| `UnknownOutcome` | A write was sent and no answer came: it may or may not have been applied. | See [unknown outcomes](#retries-sessions-and-unknown-outcomes): read to find out, or retry with a condition. |
 | `Conflict` | A cross-range transaction gave way to another one and did nothing. Rare. | Retry; it is safe. |
 | `SnapshotExpired` | A scan continued after sitting idle over a minute (or after an hour, or on another node), or an `AsOf` read further back than history is kept. | Start the scan again; read at a later timestamp. |
 | `CursorExpired` | A change feed cursor older than the deletions kept. | Clear the copy and subscribe from `Beginning`. |

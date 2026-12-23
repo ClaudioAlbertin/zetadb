@@ -249,7 +249,7 @@ fn error(c: &mut Vec<Component>, e: &Error) {
         // The hint is for the moment it was given: not remembered.
         Error::Overloaded { .. } => c.push(Component::U64(9)),
         Error::DeadlineExceeded => c.push(Component::U64(10)),
-        Error::Unavailable(m) => s(c, 11, m),
+        Error::Unavailable(m) | Error::UnknownOutcome(m) => s(c, 11, m),
         Error::Storage(m) => s(c, 12, m),
         Error::Corruption(m) => s(c, 13, m),
         Error::NotLeader { leader } => {

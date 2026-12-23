@@ -503,10 +503,11 @@ How to use it:
   zero-filled runway ahead of the records (E-0116), is in. Left: measure
   it end to end once benchmarking resumes.
 - T-059 · 2026-12-18 · **Cross-range transactions are not deduplicated.**
-  A client retrying one after an unknown outcome (its coordinator crashed,
-  a connection dropped) may apply it twice: the origin is ignored and each
-  attempt has a fresh id. Fix: the anchor's prepare admits the origin in
-  its session table, the anchor's intent keeps it, and whoever resolves the
+  The origin is ignored and each attempt has a fresh id, so one sent again
+  may apply twice. The clients therefore do not send it again, and report
+  an unknown outcome (E-0220), more often than for other writes: whenever
+  its coordinator crashes or a connection drops. Fix: the anchor's
+  prepare admits the origin in its session table, the anchor's intent keeps it, and whoever resolves the
   anchor remembers the whole outcome there (the resolve must carry the
   merged outcomes, or each intent its positions in the transaction).
 - T-060 · 2026-12-18 · Cross-range transactions, still to do: forget

@@ -8,7 +8,7 @@ use zeta_core::limits::SESSION_WINDOW;
 use zeta_core::{Error, Origin, WriteOutcome};
 use zeta_proto::{self as wire, pb};
 
-use super::route::{expired_unanswered, unanswered, unavailable};
+use super::route::{expired_unanswered, unanswered, unexpected};
 use super::{BATCH_BYTES, Client, Shared};
 
 impl Client {
@@ -67,7 +67,8 @@ impl Client {
     /// and about [`BATCH_BYTES`] at most. A write too large for any request
     /// fails alone.
     /// Each write is retried, and fails, as one sent alone would be
-    /// ([`Client::call_in_session`]).
+    /// ([`Client::call_in_session`]). After an error, the writes without a
+    /// result in `out` never ran.
     pub(super) async fn write_many_in(
         &self,
         range: u32,
@@ -128,26 +129,49 @@ impl Client {
                     ops: batch.iter().map(|w| w.request.clone()).collect(),
                 });
                 let mut maybe_executed = false;
-                let (r, _) = self
+                let r = self
                     .send(op, range, None, deadline, &mut maybe_executed)
-                    .await?;
-                let pb::response::Result::WriteMany(answer) = r else {
-                    return Err(unavailable("unexpected response type"));
+                    .await;
+                let results = match r {
+                    Ok((pb::response::Result::WriteMany(a), _))
+                        if a.results.len() == batch.len() =>
+                    {
+                        a.results
+                    }
+                    Ok(_) => {
+                        for w in &batch {
+                            out[w.op.0] = Some(Err(unexpected()));
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        for w in &batch {
+                            let unknown = maybe_executed || w.maybe_executed;
+                            let e = if unknown { unanswered() } else { e.clone() };
+                            out[w.op.0] = Some(Err(e));
+                        }
+                        // The writes not in this batch never ran.
+                        return Err(match e {
+                            Error::UnknownOutcome(_) => Error::DeadlineExceeded,
+                            e => e,
+                        });
+                    }
                 };
-                if answer.results.len() != batch.len() {
-                    return Err(unavailable("a batch answered with the wrong count"));
-                }
                 let late = Instant::now() + pause >= deadline;
                 let mut again = Vec::new();
-                for (mut w, r) in batch.into_iter().zip(answer.results) {
+                for (mut w, r) in batch.into_iter().zip(results) {
                     w.maybe_executed |= maybe_executed;
                     let e = match r.result {
                         Some(pb::response::Result::Write(o)) => {
-                            out[w.op.0] = Some(wire::write_outcome_from_pb(o));
+                            out[w.op.0] =
+                                Some(wire::write_outcome_from_pb(o).map_err(|_| unexpected()));
                             continue;
                         }
                         Some(pb::response::Result::Error(e)) => wire::error_from_pb(e),
-                        _ => return Err(unavailable("unexpected response type")),
+                        _ => {
+                            out[w.op.0] = Some(Err(unexpected()));
+                            continue;
+                        }
                     };
                     out[w.op.0] = Some(Err(match e {
                         Error::SessionExpired => {
@@ -167,10 +191,6 @@ impl Client {
                             if let Error::NotLeader { leader } = e {
                                 self.set_leader(range, leader);
                             }
-                            // Its answer if the batch fails before another.
-                            if w.maybe_executed {
-                                out[w.op.0] = Some(Err(unanswered()));
-                            }
                             again.push(w);
                             continue;
                         }
@@ -183,6 +203,7 @@ impl Client {
                             unanswered()
                         }
                         Error::NotLeader { .. } => Error::DeadlineExceeded,
+                        Error::Unavailable(m) => Error::UnknownOutcome(m),
                         e => e,
                     }));
                 }
@@ -253,8 +274,14 @@ impl Client {
             session: wire::session_to_pb(id),
             range,
         });
-        // Registering is idempotent, so it is retried freely.
-        self.send(op, range, None, deadline, &mut false).await?;
+        // Registering is idempotent, so it is retried freely. Whether it
+        // happened or not, the caller's write did not.
+        self.send(op, range, None, deadline, &mut false)
+            .await
+            .map_err(|e| match e {
+                Error::UnknownOutcome(_) => Error::DeadlineExceeded,
+                e => e,
+            })?;
         self.shared.sessions.lock().expect("session lock").insert(
             range,
             Session {

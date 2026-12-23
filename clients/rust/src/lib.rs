@@ -27,7 +27,7 @@ use zeta_core::{
 use zeta_proto::{self as wire, pb};
 
 use conn::Conn;
-use route::unavailable;
+use route::{unavailable, unexpected};
 use session::Session;
 pub use subscribe::{Event, SubscribeFrom, Subscription};
 pub use zeta_core::{
@@ -61,8 +61,9 @@ pub struct Node {
 /// range's first write, so a
 /// write whose outcome is unknown is retried too, and takes effect exactly
 /// once. Only if no answer comes before the deadline, or the session
-/// expires after a send, does a write fail with `Unavailable`: it may or
-/// may not have been applied.
+/// expires after a send, does a write fail with `UnknownOutcome`: it may or
+/// may not have been applied. After any other error it was not, except in
+/// part by [`Client::load`] and [`Client::delete_range`].
 #[derive(Clone)]
 pub struct Client {
     shared: Arc<Shared>,
@@ -300,15 +301,17 @@ impl Client {
                     live: n.live,
                 })
                 .collect()),
-            _ => Err(unavailable("unexpected response type")),
+            _ => Err(unexpected()),
         }
     }
 
     /// Any single write operation.
     pub async fn write(&self, op: &WriteOp) -> Result<WriteOutcome, Error> {
         match self.call(wire::write_op_to_pb(op)).await? {
-            pb::response::Result::Write(w) => wire::write_outcome_from_pb(w),
-            _ => Err(unavailable("unexpected response type")),
+            pb::response::Result::Write(w) => {
+                wire::write_outcome_from_pb(w).map_err(|_| unexpected())
+            }
+            _ => Err(unexpected()),
         }
     }
 
@@ -365,7 +368,7 @@ impl Client {
             std::collections::BTreeMap::new();
         for (i, op) in ops.iter().enumerate() {
             let op = wire::write_op_to_pb(op);
-            let range = self.range(&op).await?;
+            let range = self.range(&op, deadline).await?;
             by_range.entry(range).or_default().push((i, op));
         }
         let mut out: Vec<Option<Result<WriteOutcome, Error>>> = Vec::new();
@@ -418,7 +421,8 @@ impl Client {
             let Some(done) = flight.join_next().await else {
                 return Ok(written);
             };
-            let results = done.map_err(|e| unavailable(format!("a load batch failed: {e}")))??;
+            let results =
+                done.map_err(|e| Error::UnknownOutcome(format!("a load batch failed: {e}")))??;
             for r in results {
                 r?;
                 written += 1;
@@ -430,7 +434,8 @@ impl Client {
     /// `start` and `end`, with the prefix semantics of a scan, in steps of
     /// at most [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS) records
     /// (R-API-8). Not atomic: a record written into the range behind the
-    /// steps survives. Returns how many it deleted.
+    /// steps survives. Returns how many it deleted. After any error, some
+    /// may have been deleted; it is safe to call again.
     pub async fn delete_range(
         &self,
         keyspace: &str,
@@ -447,7 +452,7 @@ impl Client {
                 end: Some(end.clone()),
             });
             let pb::response::Result::DeleteRange(d) = self.call(op).await? else {
-                return Err(unavailable("unexpected response type"));
+                return Err(unexpected());
             };
             deleted += u64::from(d.deleted);
             match d.next {
@@ -471,13 +476,17 @@ impl Client {
     /// A transaction (R-TXN-1): if every condition holds, its operations
     /// are applied in order, all or nothing. An aborted transaction is an
     /// `Ok` outcome that says which parts failed (R-TXN-4).
+    ///
+    /// One whose keyspaces lie in several ranges is not sent again once it
+    /// may have run, as it could then be applied twice: if its answer is
+    /// lost, it fails with `UnknownOutcome` at once.
     pub async fn txn(&self, txn: &Txn) -> Result<TxnOutcome, Error> {
         match self
             .call(pb::request::Op::Txn(wire::txn_to_pb(txn)))
             .await?
         {
-            pb::response::Result::Txn(t) => wire::txn_outcome_from_pb(t),
-            _ => Err(unavailable("unexpected response type")),
+            pb::response::Result::Txn(t) => wire::txn_outcome_from_pb(t).map_err(|_| unexpected()),
+            _ => Err(unexpected()),
         }
     }
 
@@ -543,7 +552,7 @@ impl Client {
     async fn written(&self, op: &WriteOp) -> Result<u64, Error> {
         match self.write(op).await? {
             WriteOutcome::Written { version } => Ok(version),
-            _ => Err(unavailable("unexpected response type")),
+            _ => Err(unexpected()),
         }
     }
 
@@ -570,7 +579,7 @@ impl Client {
         };
         match self.write(&op).await? {
             WriteOutcome::Added { version, value } => Ok((version, value)),
-            _ => Err(unavailable("unexpected response type")),
+            _ => Err(unexpected()),
         }
     }
 
@@ -659,14 +668,16 @@ mod tests {
     use prost::Message;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// A server of one range that answers every other request with what
-    /// `answer` returns.
+    /// A server that answers every other request with what `answer`
+    /// returns. Of its two ranges, 1 holds the keyspace "far", and 0 the
+    /// others. It is busy the first three times it is asked for "late".
     async fn fake_server(
         mut answer: impl FnMut(pb::request::Op) -> pb::response::Result + Send + 'static,
     ) -> std::net::SocketAddr {
         use pb::request::Op;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let mut late = 0;
         tokio::spawn(async move {
             // One connection at a time: the client keeps one per node.
             while let Ok((mut s, _)) = listener.accept().await {
@@ -688,15 +699,20 @@ mod tests {
                         panic!("not a request: {frame:?}");
                     };
                     let result = match req.op.unwrap() {
+                        Op::Topology(t) if t.keyspaces == ["late"] && late < 3 => {
+                            late += 1;
+                            let busy = Error::Unavailable("starting".into());
+                            pb::response::Result::Error(wire::error_to_pb(&busy))
+                        }
                         Op::Topology(t) => pb::response::Result::Topology(pb::TopologyResponse {
-                            ranges: 1,
-                            leaders: vec![addr.to_string()],
+                            ranges: 2,
+                            leaders: vec![addr.to_string(); 2],
                             placements: t
                                 .keyspaces
                                 .into_iter()
                                 .map(|keyspace| pb::Placement {
+                                    range: Some(u32::from(keyspace == "far")),
                                     keyspace,
-                                    range: Some(0),
                                 })
                                 .collect(),
                         }),
@@ -770,9 +786,155 @@ mod tests {
             .collect();
         let out = c.write_many(&ops).await.unwrap();
         assert!(out[0].is_ok(), "{out:?}");
-        assert!(matches!(out[1], Err(Error::Unavailable(_))), "{out:?}");
+        assert!(matches!(out[1], Err(Error::UnknownOutcome(_))), "{out:?}");
         assert!(out[2].is_ok(), "{out:?}");
         assert!(out[3].is_ok(), "{out:?}");
+    }
+
+    fn lost() -> pb::response::Result {
+        pb::response::Result::Error(wire::error_to_pb(&Error::Unavailable("no answer".into())))
+    }
+
+    /// A schema change is sent again after a lost answer, and the first use
+    /// of a keyspace waits for a node that can say where it is.
+    // spec: R-API-4, R-API-5
+    #[tokio::test]
+    async fn schema_changes_and_lookups_are_retried() {
+        let mut calls = 0;
+        let addr = fake_server(move |_| {
+            calls += 1;
+            match calls % 2 {
+                1 => lost(),
+                _ => pb::response::Result::Ok(pb::Empty {}),
+            }
+        })
+        .await;
+        let c = Client::connect(addr).await.unwrap();
+        c.create_keyspace("k", &[]).await.unwrap();
+        c.create_index("k", &IndexDef::new("i", false))
+            .await
+            .unwrap();
+        let addr = fake_server(|_| {
+            pb::response::Result::Write(wire::write_outcome_to_pb(WriteOutcome::Written {
+                version: 1,
+            }))
+        })
+        .await;
+        let c = Client::connect(addr).await.unwrap();
+        c.put("late", tuple![1], "").await.unwrap();
+    }
+
+    /// A transaction across ranges is sent once: after a lost answer its
+    /// outcome is unknown, as sent again it could be applied twice. One
+    /// within a range is sent again in its session.
+    // spec: R-API-5, R-API-6, R-PART-5
+    #[tokio::test]
+    async fn a_transaction_across_ranges_is_not_sent_again() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = calls.clone();
+        let addr = fake_server(move |_| match seen.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => lost(),
+            _ => pb::response::Result::Txn(wire::txn_outcome_to_pb(TxnOutcome::Committed(vec![]))),
+        })
+        .await;
+        let c = Client::connect(addr).await.unwrap();
+        let txn = |other: &str| Txn {
+            conditions: vec![],
+            ops: ["k", other]
+                .map(|k| WriteOp::Delete {
+                    keyspace: k.into(),
+                    pk: tuple![1],
+                    cond: None,
+                })
+                .into(),
+        };
+        let r = c.txn(&txn("far")).await;
+        assert!(matches!(r, Err(Error::UnknownOutcome(_))), "{r:?}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        c.txn(&txn("near")).await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    /// A change to the nodes is not sent again after a lost answer; listing
+    /// them is.
+    // spec: R-API-5
+    #[tokio::test]
+    async fn node_changes_are_not_sent_again() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = calls.clone();
+        let addr = fake_server(move |_| match seen.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => lost(),
+            _ => pb::response::Result::Nodes(pb::NodesResponse::default()),
+        })
+        .await;
+        let c = Client::connect(addr).await.unwrap();
+        let r = c.remove_nodes(&[1]).await;
+        assert!(matches!(r, Err(Error::UnknownOutcome(_))), "{r:?}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        c.nodes().await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    /// Of a batch that takes two requests, only the writes of the one that
+    /// was sent have an unknown outcome.
+    // spec: R-API-5, R-API-8
+    #[tokio::test]
+    async fn unsent_writes_of_a_batch_are_known_not_to_have_run() {
+        let addr = fake_server(|_| lost()).await;
+        let c = Client::connect(addr).await.unwrap();
+        let c = c.with_timeout(Duration::from_millis(500));
+        let ops = [1u64, 2].map(|i| WriteOp::Put {
+            keyspace: "k".into(),
+            pk: tuple![i],
+            value: vec![0; 3 << 20],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        });
+        let out = c.write_many(&ops).await.unwrap();
+        assert!(matches!(out[0], Err(Error::UnknownOutcome(_))), "{out:?}");
+        assert_eq!(out[1], Err(Error::DeadlineExceeded));
+    }
+
+    /// A server's hint to wait does not keep a call past its deadline.
+    // spec: R-API-3
+    #[tokio::test]
+    async fn a_retry_hint_does_not_outlast_the_deadline() {
+        let mut calls = 0;
+        let addr = fake_server(move |_| {
+            calls += 1;
+            match calls {
+                1 => lost(),
+                _ => pb::response::Result::Error(wire::error_to_pb(&Error::Overloaded {
+                    retry_after_ms: Some(60_000),
+                })),
+            }
+        })
+        .await;
+        let c = Client::connect(addr).await.unwrap();
+        let c = c.with_timeout(Duration::from_millis(200));
+        let start = Instant::now();
+        let r = c.put("k", tuple![1], "").await;
+        assert!(matches!(r, Err(Error::UnknownOutcome(_))), "{r:?}");
+        assert!(start.elapsed() < Duration::from_millis(900));
+    }
+
+    /// A write that may have run and one that was never sent fail with
+    /// different errors.
+    // spec: R-API-5
+    #[tokio::test]
+    async fn an_unsent_write_is_known_not_to_have_run() {
+        // It stops, listener and all, at the first write.
+        let addr = fake_server(|_| panic!("the node dies (expected)")).await;
+        let c = Client::connect(addr).await.unwrap();
+        let c = c.with_timeout(Duration::from_millis(200));
+        let r = c.put("k", tuple![1], "").await;
+        assert!(matches!(r, Err(Error::UnknownOutcome(_))), "{r:?}");
+        let r = c.put("k", tuple![1], "").await;
+        assert!(
+            matches!(r, Err(Error::Unavailable(_) | Error::DeadlineExceeded)),
+            "{r:?}"
+        );
     }
 
     /// A batch that is refused as a whole when part of it is sent again
@@ -784,9 +946,6 @@ mod tests {
             pb::response::Result::Error(wire::error_to_pb(&Error::Overloaded {
                 retry_after_ms: None,
             }))
-        };
-        let lost = || {
-            pb::response::Result::Error(wire::error_to_pb(&Error::Unavailable("no answer".into())))
         };
         let mut first = true;
         let addr = fake_server(move |_| {
@@ -820,7 +979,7 @@ mod tests {
         // Refused both times: it did not run.
         assert!(matches!(out[1], Err(Error::Overloaded { .. })), "{out:?}");
         // It may have run the first time.
-        assert!(matches!(out[2], Err(Error::Unavailable(_))), "{out:?}");
+        assert!(matches!(out[2], Err(Error::UnknownOutcome(_))), "{out:?}");
     }
 
     /// A subscription whose servers stay busy says so once the client's

@@ -190,7 +190,7 @@ func (s *Subscription) Next(ctx context.Context) (Event, error) {
 			s.client.pause(ctx, s.idle)
 		}
 		if ctx.Err() != nil {
-			return nil, notRun(ctx)
+			return nil, s.client.notRun(ctx)
 		}
 		found, err := s.step(ctx)
 		if err != nil {

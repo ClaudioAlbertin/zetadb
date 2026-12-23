@@ -298,14 +298,14 @@ async fn expired_requests_are_not_executed() {
         match r {
             Ok(_) => assert!(stored.is_some(), "acknowledged write {i} missing"),
             // These promise the write was never executed (R-API-5).
-            Err(Error::DeadlineExceeded) | Err(Error::Overloaded { .. }) => {
+            Err(Error::DeadlineExceeded | Error::Overloaded { .. } | Error::Unavailable(_)) => {
                 assert!(
                     stored.is_none(),
                     "write {i} reported as not executed was applied"
                 )
             }
             // Outcome unknown: either is fine.
-            Err(Error::Unavailable(_)) => {}
+            Err(Error::UnknownOutcome(_)) => {}
             Err(e) => panic!("unexpected error {e}"),
         }
     }
@@ -4575,6 +4575,27 @@ async fn records_expire() {
         .put_with_ttl(ks, tuple![0u64], b"x".as_slice(), Duration::ZERO)
         .await;
     assert!(matches!(refused, Err(Error::InvalidArgument(_))));
+}
+
+/// Adding an index, then creating the keyspace with all of them, works on
+/// a new database and an old one, however often, as the guides say.
+// spec: R-API-4
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_can_be_added_at_every_start() {
+    let (_server, c) = start().await;
+    let user = IndexDef::new("by_user", false);
+    let status = IndexDef::new("by_status", false);
+    let all = [user.clone(), status.clone()];
+    c.create_keyspace("old", &all[..1]).await.unwrap();
+    for _ in 0..2 {
+        for k in ["old", "new"] {
+            let r = c.create_index(k, &status).await;
+            assert!(matches!(r, Ok(()) | Err(Error::KeyspaceNotFound(_))));
+            c.create_keyspace(k, &all).await.unwrap();
+        }
+    }
+    let r = c.create_keyspace("old", &all[..1]).await;
+    assert!(matches!(r, Err(Error::AlreadyExists(_))));
 }
 
 /// A write can depend on a record's exact value: alone, in a batch, and in

@@ -44,7 +44,7 @@ const (
 	ErrorCode_INVALID_ARGUMENT       ErrorCode = 8
 	ErrorCode_OVERLOADED             ErrorCode = 9
 	ErrorCode_DEADLINE_EXCEEDED      ErrorCode = 10
-	ErrorCode_UNAVAILABLE            ErrorCode = 11
+	ErrorCode_UNAVAILABLE            ErrorCode = 11 // for a write: it may or may not have been applied
 	ErrorCode_STORAGE                ErrorCode = 12
 	ErrorCode_CORRUPTION             ErrorCode = 13
 	// This node cannot serve the request because it is not the leader. The

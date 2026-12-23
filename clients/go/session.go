@@ -122,7 +122,7 @@ func (c *Client) takeSeq(ctx context.Context, rng uint32, deadline time.Time) (s
 		}
 		freed := x.freed
 		s.mu.Unlock()
-		if err := waitFor(ctx, freed, deadline); err != nil {
+		if err := c.waitFor(ctx, freed, deadline); err != nil {
 			return seqHeld{}, err
 		}
 	}
@@ -140,7 +140,7 @@ func (c *Client) register(ctx context.Context, rng uint32, deadline time.Time) e
 	if other := s.registering[rng]; other != nil {
 		s.mu.Unlock()
 		// Then look again, and register if that one failed.
-		return waitFor(ctx, other, deadline)
+		return c.waitFor(ctx, other, deadline)
 	}
 	done := make(chan struct{})
 	s.registering[rng] = done
@@ -150,24 +150,23 @@ func (c *Client) register(ctx context.Context, rng uint32, deadline time.Time) e
 	rand.Read(x.id[:]) // It never fails.
 	req := &pb.Request{Op: &pb.Request_RegisterSession{RegisterSession: &pb.RegisterSessionRequest{
 		Session: x.id[:], Range: rng}}}
-	// Registering is idempotent, so it is retried freely. Failing leaves
-	// nothing of the caller's applied.
-	sent := false
-	_, err := c.send(ctx, req, rng, deadline, &sent)
+	// Registering is idempotent, so it is retried freely. Whether it
+	// happened or not, the caller's write did not.
+	_, err := c.send(ctx, req, rng, deadline, new(bool))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.registering, rng)
 	close(done)
 	if err == nil {
 		s.sessions[rng] = x
-	} else if sent && (ctx.Err() != nil || time.Until(deadline) <= 0) {
-		return notRun(ctx)
+	} else if errors.Is(err, ErrUnknownOutcome) {
+		return c.notRun(ctx)
 	}
 	return err
 }
 
 // waitFor waits for ch to close. An error means that the call is over.
-func waitFor(ctx context.Context, ch <-chan struct{}, deadline time.Time) error {
+func (c *Client) waitFor(ctx context.Context, ch <-chan struct{}, deadline time.Time) error {
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {
@@ -176,14 +175,13 @@ func waitFor(ctx context.Context, ch <-chan struct{}, deadline time.Time) error 
 	case <-ctx.Done():
 	case <-timer.C:
 	}
-	return notRun(ctx)
+	return c.notRun(ctx)
 }
 
 // callInSession sends a write of keyspace in the client session (R-API-6):
 // retried until it is answered or the deadline passes, and executed at most
 // once.
-func (c *Client) callInSession(ctx context.Context, keyspace string, req *pb.Request) (*pb.Response, error) {
-	deadline := c.deadline(ctx)
+func (c *Client) callInSession(ctx context.Context, keyspace string, req *pb.Request, deadline time.Time) (*pb.Response, error) {
 	rng, err := c.rangeOf(ctx, deadline, keyspace)
 	if err != nil {
 		return nil, err
@@ -221,9 +219,9 @@ type batchedWrite struct {
 // writeManyIn sends writes, all of range rng, as batches in its session,
 // and puts each one's result in out. Each batch takes as many sequence
 // numbers as are free and writes as fit in a request, at least one, so
-// concurrent batches never wait on each other's (R-API-6, R-API-8). Each write is retried, and fails, as one
-// sent alone would be. After an error, writes without a result in out have
-// failed with it.
+// concurrent batches never wait on each other's (R-API-6, R-API-8). Each
+// write is retried, and fails, as one sent alone would be. After an error,
+// the writes without a result in out never ran.
 func (c *Client) writeManyIn(ctx context.Context, rng uint32, rest []*batchedWrite, out []*WriteResult, deadline time.Time) error {
 	for len(rest) > 0 {
 		h, err := c.takeSeq(ctx, rng, deadline)
@@ -255,19 +253,10 @@ func (c *Client) writeManyIn(ctx context.Context, rng uint32, rest []*batchedWri
 
 // sendBatch sends one batch until each write has its result, except those
 // it returns: their session expired before they ran.
-func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrite, out []*WriteResult, deadline time.Time) (expired []*batchedWrite, err error) {
+func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrite, out []*WriteResult, deadline time.Time) (expired []*batchedWrite, _ error) {
 	// Writes without an answer yet go again, with the same origins, after a
 	// growing pause (R-LAT-4).
 	pause := 5 * time.Millisecond
-	// After an error, writes that may have run have an unknown outcome
-	// rather than that error.
-	defer func() {
-		for _, w := range batch {
-			if err != nil && w.maybeExecuted && out[w.at] == nil {
-				out[w.at] = &WriteResult{Err: unanswered(ctx)}
-			}
-		}
-	}()
 	for {
 		reqs := make([]*pb.Request, len(batch))
 		for i, w := range batch {
@@ -277,14 +266,24 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 		maybeExecuted := false
 		resp, err := c.send(ctx, req, rng, deadline, &maybeExecuted)
 		if err != nil {
+			for _, w := range batch {
+				out[w.at] = &WriteResult{Err: err}
+				if maybeExecuted || w.maybeExecuted {
+					out[w.at].Err = c.unanswered(ctx)
+				}
+			}
+			// The writes not in this batch never ran.
+			if errors.Is(err, ErrUnknownOutcome) {
+				err = c.notRun(ctx)
+			}
 			return nil, err
-		}
-		if resp.GetWriteMany() == nil {
-			return nil, unexpectedResponse()
 		}
 		results := resp.GetWriteMany().GetResults()
 		if len(results) != len(batch) {
-			return nil, unavailable("a batch answered with the wrong count")
+			for _, w := range batch {
+				out[w.at] = &WriteResult{Err: unexpectedAnswer()}
+			}
+			return expired, nil
 		}
 		late := time.Until(deadline) <= pause
 		var again []*batchedWrite
@@ -295,7 +294,8 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 				continue
 			}
 			if results[i].GetError() == nil {
-				return nil, unexpectedResponse()
+				out[w.at] = &WriteResult{Err: unexpectedAnswer()}
+				continue
 			}
 			e := errorFromPB(results[i].GetError())
 			var final error = e
@@ -318,15 +318,15 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 					again = append(again, w)
 					continue
 				}
-				// This attempt never ran, but an earlier one may have.
-				if w.maybeExecuted && e.kind != ErrUnavailable {
-					final = unanswered(ctx)
+				// This attempt never ran, or may have, or an earlier one.
+				if w.maybeExecuted || e.kind == ErrUnavailable {
+					final = c.unanswered(ctx)
 				} else if e.kind == errNotLeader {
-					final = notRun(ctx)
+					final = c.notRun(ctx)
 				}
 			case ErrDeadlineExceeded:
 				if w.maybeExecuted {
-					final = unanswered(ctx)
+					final = c.unanswered(ctx)
 				}
 			}
 			out[w.at] = &WriteResult{Err: final}

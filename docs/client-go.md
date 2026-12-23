@@ -120,8 +120,9 @@ return new handles that share the original's connections and session; they
 are cheap.
 
 Ending a write early, by its context or its deadline, does not undo it. If
-it may already have reached a node, the call fails with `ErrUnavailable`: it
-may or may not have been applied. See
+it may already have reached a node, the call fails with `ErrUnknownOutcome`:
+it may or may not have been applied. After any other error it was not, except
+in part by `Load`, `DeleteRange` and `DeletePrefix`. See
 [unknown outcomes](client.md#retries-sessions-and-unknown-outcomes).
 
 ## Keys
@@ -163,7 +164,11 @@ err = db.CreateIndex(ctx, "orders", zeta.IndexDef{Name: "by_status"})
 err = db.CreateKeyspaceWith(ctx, "sessions", nil, new(false)) // no change feed
 ```
 
-See [Keyspaces and indexes](client.md#keyspaces-and-indexes).
+Creating a keyspace again succeeds only with the same indexes in the same
+order, so once `CreateIndex` has added one, the `CreateKeyspace` above fails
+with `ErrAlreadyExists`. [Keyspaces and indexes](client.md#keyspaces-and-indexes)
+shows how to add an index in a way that can run at every start: `CreateIndex`
+first, ignoring `ErrKeyspaceNotFound`, then `CreateKeyspace` with all indexes.
 
 ## Writing
 
@@ -329,7 +334,8 @@ for {
 	case err == nil:
 	case errors.Is(err, zeta.ErrCursorExpired):
 		return resync() // Clear the copy, and subscribe from the beginning.
-	case errors.Is(err, zeta.ErrUnavailable), errors.Is(err, zeta.ErrDeadlineExceeded):
+	case errors.Is(err, zeta.ErrUnavailable), errors.Is(err, zeta.ErrDeadlineExceeded),
+		errors.Is(err, zeta.ErrOverloaded), errors.Is(err, zeta.ErrSnapshotExpired):
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -409,14 +415,14 @@ When the context ends a call:
 | | Canceled | Deadline passed |
 |---|---|---|
 | A read, or a write that did not run | `context.Canceled` | `ErrDeadlineExceeded`, or `ErrUnavailable` if no node could be reached |
-| A write that may have run | `ErrUnavailable` | `ErrUnavailable` |
+| A write that may have run | `ErrUnknownOutcome` | `ErrUnknownOutcome` |
 
 `errors.Is(err, context.Canceled)`, or `context.DeadlineExceeded` when it was
 the context's deadline that passed, holds in all four.
 
-As in Rust, a transaction across ranges is given at most 8 seconds. One that
-takes longer ends with `ErrDeadlineExceeded` although it may have been
-applied: read before trying again.
+As in Rust, a transaction across ranges is given at most 8 seconds, and is
+not sent again once it may have run: it then fails with `ErrUnknownOutcome`.
+Read before trying again.
 
 After `Close`, calls fail with `ErrClosed`.
 

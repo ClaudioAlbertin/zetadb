@@ -6924,3 +6924,40 @@ splits and refuses alike.
 under way. In Go no time to live is written as zero, as in a `Put`. The call
 that takes one as an argument refuses zero, as `PutWithTTL` does: a time that
 was computed and ran out must not make a record permanent.
+
+## E-0220 · 2026-12-23 · Correction · The clients say what became of a write
+
+A review of both client APIs by an agent that had seen neither found that
+their errors could mislead. Affects R-API-5, R-API-6, R-PART-5.
+
+- **`Unavailable` meant two opposite things**: no node could be reached, so
+  the write did not run; or it was sent and no answer came. Only the message
+  told them apart, so nobody could safely repeat an `add`. An unknown outcome
+  now has an error of its own, and after any other error the write was not
+  applied. The protocol is unchanged: a server that answers a write
+  `UNAVAILABLE` does not know its outcome, and the clients take it so.
+- **Transactions across ranges were sent again** after a lost answer like any
+  write in a session, though the server ignores the session for them (T-059).
+  One could apply twice, or fail on its own first attempt and be reported as
+  aborted. The clients know each keyspace's range, so they now send such a
+  transaction once. The price is an unknown outcome in many failovers, until
+  T-059 is done.
+- **Creating a keyspace or an index was not tried again**, although it is
+  idempotent. The Go client's failover test failed about once in 160 runs
+  because of it, before any failover: a connection dropped while the cluster
+  was still forming.
+- **Looking up a keyspace gave up** after asking each node once, so its first
+  use could fail in an outage that later calls sit out. In Rust each attempt
+  also had the whole timeout to itself.
+
+The specification and the guides also said that a transaction across ranges
+that runs out of its 8 seconds ends with `DeadlineExceeded`. The coordinator
+always answered an unknown outcome.
+
+A second reviewer, given only the specification and the change, found gaps
+in the first version of it. A batch split over several requests reported
+writes it never sent as unknown. Calls could outlast their deadline while
+connecting, while queueing on a stalled connection, or while obeying a
+server's hint to wait. "Not applied after any other error" holds for single
+writes and transactions only: a load or a range delete makes many writes, and
+any error can follow some of them.

@@ -293,9 +293,19 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   **was not executed** and never will be, so the client may retry it
   anywhere. Clients follow redirects within the request deadline. They retry
   reads after any connection failure, but a write whose connection failed
-  after it was sent has an **unknown outcome** and is reported as
-  `UNAVAILABLE`, never retried silently, unless it belongs to a session
-  (R-API-6), which makes the retry safe.
+  after it was sent has an **unknown outcome**, and is never retried
+  silently unless that is safe: because it belongs to a session (R-API-6),
+  or because repeating it changes nothing, as with `create_keyspace` and
+  `create_index` (R-API-4).
+  - [PROPOSED] **Told apart** (E-0220). A client library reports an
+    unknown outcome with an error of its own. After any other error,
+    `UNAVAILABLE` and `DEADLINE_EXCEEDED` included, a single write or a
+    transaction was not applied. A call that makes many writes on its
+    own (a load, a range delete) may have been applied in part after any
+    error. A creation sent again answers `ALREADY_EXISTS` if what it
+    created was changed since. A server answers a write `UNAVAILABLE`
+    when it does not know its outcome, so to a client that answer means
+    unknown.
 - **R-API-6** [PROPOSED] **Idempotent writes** (closes Q-21, E-0075).
   - **Sessions.** A client may open a session: a 128-bit id it draws at
     random and registers once. Registering is idempotent. Reads need no
@@ -330,9 +340,10 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     sent in the old one keep an unknown outcome.
   - **Retries.** A client retries reads, registrations and writes in a
     session after a failure whose outcome is unknown. Any other write it
-    does not retry after it may have been sent: its outcome is reported
-    unknown (R-API-5). If its deadline passes after any attempt may have
-    run, a write's outcome is reported unknown, never `DEADLINE_EXCEEDED`.
+    does not retry after it may have been sent, and so not a transaction
+    across ranges until those are deduplicated (R-PART-5): its outcome is
+    reported unknown (R-API-5). If its deadline passes after any attempt
+    may have run, a write's outcome is reported unknown, never `DEADLINE_EXCEEDED`.
 
 - **R-API-7** [PROPOSED] **Atomic add** (P7, E-0076).
   - **The operation.** `add` reads the record's value as a signed 64-bit
@@ -1017,7 +1028,7 @@ The system tolerates, with no data loss:
     ranges goes to its anchor's range, the range of its first condition or
     else of its first operation, and the node that receives it coordinates
     it across the ranges (R-TXN-6). Until T-059 it is not deduplicated by
-    its session: retried after an unknown outcome, it may apply twice.
+    its session, so a client does not send it again once it may have run.
   - **Sessions and versions.** Each range keeps its own client sessions
     (R-API-6): a client registers a session in each range it writes to.
     Versions are unique and increasing per record (R-DATA-2), counted per
@@ -1187,7 +1198,7 @@ The system tolerates, with no data loss:
     overloaded did not run (R-LAT-2) and is tried again while its
     deadline allows, not taken for an unknown outcome. A coordinator
     stops trying 8 s after the transaction began, whatever the client's
-    deadline (`DeadlineExceeded`, outcome unknown, R-API-5), so one that
+    deadline (outcome unknown, R-API-5), so one that
     began over 10 s ago is taken for abandoned: the leader of each range
     holding a part of it recovers it in the background, on a budget
     (R-LAT-3), and a request that meets one of its locks recovers it at

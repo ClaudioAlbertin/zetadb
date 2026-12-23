@@ -1348,7 +1348,7 @@ same answer.
 
 A write or transaction may carry an origin, `(session, seq)`. The server
 refuses an origin on anything else, and does not use that of a
-transaction across ranges, whose retry can therefore run twice (T-059).
+transaction across ranges, which clients therefore do not retry (T-059).
 Applying the request
 (`Db::write_batch_from_at`, `Db::write_txn_from_at`) first admits it
 (`session::admit`):
@@ -1385,9 +1385,14 @@ per request, and its in-memory stamps change only after the batch commits.
 - A number is released when its request ends, even if the caller drops
   it. The client never takes one 1,024 or more past the oldest it may
   still retry.
+- A transaction whose keyspaces lie in several ranges, or may, goes
+  without an origin and is not sent again once it may have run (T-059).
+- Looking up a keyspace's range and creating a keyspace or an index are
+  tried again until the deadline as well.
 - On `SessionExpired` it registers a new session, and resends the write
   only if no earlier attempt may have run. Otherwise, as at the deadline,
-  the outcome is reported unknown.
+  the outcome is reported unknown, as `Error::UnknownOutcome`, which only
+  the client makes.
 
 ### 3.9 Atomic add (R-API-7)
 
