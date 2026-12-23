@@ -5,7 +5,7 @@
 > [ROADMAP.md](ROADMAP.md) says what comes next. Update this file in the
 > same change as the code it describes.
 
-**Current state (2026-12-22): stages 3, 4 and 5 in progress.**
+**Current state (2026-12-23): stages 3, 4 and 5 in progress.**
 
 - A cluster has one node or several, normally 3, and a fixed number of
   ranges. Each range is its own Raft group; all ranges on a node share
