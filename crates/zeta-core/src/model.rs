@@ -349,6 +349,7 @@ impl Model {
             | WriteOp::SetTtl { pk, cond, .. } => (pk, cond),
         };
         check_key(pk)?;
+        cond.as_ref().map_or(Ok(()), Condition::check)?;
         let req_keys = match op {
             WriteOp::Put { value, keys, .. } => {
                 if value.len() > MAX_VALUE_BYTES {
@@ -383,7 +384,7 @@ impl Model {
         let current = ks.records.get(pk);
         let current_version = current.map(|r| r.version);
         if let Some(c) = cond
-            && !c.holds(current_version)
+            && !c.holds(current.map(|r| (r.version, &r.value[..])))
         {
             return Err(Error::ConditionFailed { current_version });
         }
@@ -500,10 +501,11 @@ impl Model {
                 Target::Pk(pk) => self.get(&c.keyspace, pk),
                 Target::Unique { index, key } => self.get_by(&c.keyspace, index, key),
             };
-            match rec {
+            let keyspace = self.ks(&c.keyspace).map(|_| ());
+            match keyspace.and_then(|()| c.cond.check()).and(rec) {
                 Ok(r) => {
-                    let current_version = r.map(|r| r.version);
-                    if !c.cond.holds(current_version) {
+                    if !c.cond.holds(r.as_ref().map(|r| (r.version, &r.value[..]))) {
+                        let current_version = r.map(|r| r.version);
                         failed.push((
                             TxnPart::Condition(i),
                             Error::ConditionFailed { current_version },

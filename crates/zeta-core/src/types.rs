@@ -42,16 +42,31 @@ impl IndexKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Condition {
     VersionIs(u64),
+    /// The record exists and its whole value is exactly these bytes.
+    ValueIs(Vec<u8>),
     Exists,
     NotExists,
 }
 
 impl Condition {
-    pub fn holds(&self, current_version: Option<u64>) -> bool {
+    /// Whether it holds for the record with this version and value, or for
+    /// no record.
+    pub fn holds(&self, current: Option<(u64, &[u8])>) -> bool {
         match self {
-            Condition::VersionIs(v) => current_version == Some(*v),
-            Condition::Exists => current_version.is_some(),
-            Condition::NotExists => current_version.is_none(),
+            Condition::VersionIs(v) => current.is_some_and(|(version, _)| version == *v),
+            Condition::ValueIs(v) => current.is_some_and(|(_, value)| value == v),
+            Condition::Exists => current.is_some(),
+            Condition::NotExists => current.is_none(),
+        }
+    }
+
+    /// Within the limits (R-DATA-8): no longer than a value can be.
+    pub fn check(&self) -> crate::error::Result<()> {
+        match self {
+            Condition::ValueIs(v) if v.len() > crate::limits::MAX_VALUE_BYTES => {
+                Err(Error::LimitExceeded("value size"))
+            }
+            _ => Ok(()),
         }
     }
 }

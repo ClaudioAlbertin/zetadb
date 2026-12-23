@@ -4445,6 +4445,103 @@ async fn records_expire() {
     assert!(matches!(refused, Err(Error::InvalidArgument(_))));
 }
 
+/// A write can depend on a record's exact value: alone, in a batch, and in
+/// a transaction within a range or across two, by primary or unique key.
+/// The expected value may be as long as a value can be.
+// spec: R-API-1, R-API-8, R-TXN-1, R-TXN-8, R-DATA-8
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_can_depend_on_a_value() {
+    let server = Server::start(Config {
+        ranges: 4,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let names = three_keyspaces_in_three_ranges(4);
+    for name in &names {
+        c.create_keyspace(name, &[IndexDef::new("ref", true)])
+            .await
+            .unwrap();
+    }
+    let ks = names[0].as_str();
+    let is = |v: &[u8]| Condition::ValueIs(v.to_vec());
+    let put = |keyspace: &str, value: &[u8], cond| WriteOp::Put {
+        keyspace: keyspace.into(),
+        pk: tuple!["order"],
+        value: value.to_vec(),
+        keys: Some(vec![IndexKey::new("ref", tuple!["r1"])]),
+        cond,
+        ttl_ms: None,
+    };
+    let failed = |current_version| Error::ConditionFailed { current_version };
+    // No record has no value, not even an empty one.
+    let r = c.write(&put(ks, b"open", Some(is(b"")))).await;
+    assert_eq!(r, Err(failed(None)));
+    c.write(&put(ks, b"open", None)).await.unwrap();
+    let r = c.write(&put(ks, b"paid", Some(is(b"open")))).await;
+    let WriteOutcome::Written { version } = r.unwrap() else {
+        panic!("a put writes");
+    };
+    // Exactly the value: not another, nor a part of it.
+    for v in [&b"open"[..], b"pai", b"paid ", b""] {
+        let r = c.write(&put(ks, b"sent", Some(is(v)))).await;
+        assert_eq!(r, Err(failed(Some(version))), "{v:?}");
+    }
+    let del = |v: &[u8]| WriteOp::Delete {
+        keyspace: ks.into(),
+        pk: tuple!["order"],
+        cond: Some(is(v)),
+    };
+    // In a batch, whose writes run in no particular order.
+    let r = c.write_many(&[del(b"open")]).await.unwrap();
+    assert_eq!(r, [Err(failed(Some(version)))]);
+    let r = c.write_many(&[del(b"paid")]).await.unwrap();
+    assert_eq!(r, [Ok(WriteOutcome::Deleted { existed: true })]);
+
+    // The longest value there can be, and one byte more.
+    let long = vec![7; zeta_core::limits::MAX_VALUE_BYTES];
+    c.write(&put(ks, &long, None)).await.unwrap();
+    let r = c
+        .write(&put(ks, b"open", Some(is(&[&long[..], b"7"].concat()))))
+        .await;
+    assert_eq!(r, Err(Error::LimitExceeded("value size")));
+    c.write(&put(ks, b"open", Some(is(&long)))).await.unwrap();
+
+    // In transactions, on a record they do not write.
+    let txn = |target, v: &[u8], to: &str| Txn {
+        conditions: vec![TxnCondition {
+            keyspace: ks.into(),
+            target,
+            cond: is(v),
+        }],
+        ops: vec![WriteOp::Put {
+            keyspace: to.into(),
+            pk: tuple!["other"],
+            value: vec![],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        }],
+    };
+    let by_pk = || Target::Pk(tuple!["order"]);
+    let by_ref = || Target::Unique {
+        index: "ref".into(),
+        key: tuple!["r1"],
+    };
+    let version = c.get(ks, &tuple!["order"]).await.unwrap().unwrap().version;
+    for to in [ks, names[1].as_str()] {
+        for target in [&by_pk as &dyn Fn() -> Target, &by_ref] {
+            assert_eq!(
+                c.txn(&txn(target(), b"paid", to)).await.unwrap(),
+                TxnOutcome::Aborted(vec![(TxnPart::Condition(0), failed(Some(version)))])
+            );
+            let r = c.txn(&txn(target(), b"open", to)).await.unwrap();
+            assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
+        }
+    }
+}
+
 /// A time to live changes on its own: by the client's call, in a batch, and
 /// in a transaction within a range or across two. The change feed reports
 /// each change, under the version the record had.

@@ -51,6 +51,7 @@ message Condition {
     uint64 version_is = 1;
     Empty exists = 2;
     Empty not_exists = 3;
+    bytes value_is = 4;  // the whole value, byte for byte
   }
 }
 

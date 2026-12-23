@@ -382,6 +382,7 @@ when the write applies:
 | `Condition::NotExists` | There is no such record. Use it to insert without overwriting. |
 | `Condition::Exists` | The record exists. Use it to update without creating. |
 | `Condition::VersionIs(v)` | The record exists and its version is still `v`. |
+| `Condition::ValueIs(v)` | The record exists and its whole value is `v`, byte for byte. Use it when you know the value to expect, and need no read first. |
 
 If the condition does not hold, nothing is written and the call returns
 `Error::ConditionFailed { current_version }`, with the record's version
@@ -411,6 +412,24 @@ loop {
     }
 }
 ```
+
+When you know what the value should be, `ValueIs` saves the read:
+
+```rust
+// Mark the order paid, only if it is still open.
+db.write(&WriteOp::Put {
+    keyspace: "order_status".into(),
+    pk: tuple![1001u64],
+    value: b"paid".to_vec(),
+    keys: None,
+    cond: Some(Condition::ValueIs(b"open".to_vec())),
+    ttl_ms: None,
+})
+.await?;
+```
+
+It asks what the value is now, not whether it changed: a value that was
+changed and changed back passes, as it would not with `VersionIs`.
 
 ### Atomic add
 
@@ -665,7 +684,8 @@ what to write. Instead, read first, then send the transaction with
 conditions saying that what you read has not changed, usually
 `VersionIs` on each record you based a decision on. If one has changed,
 the transaction aborts and you read again, as in the compare-and-set
-loop above. A version does not cover the record's time to live. Nothing is locked while your application thinks.
+loop above. A version does not cover the record's time to live. Nothing
+is locked while your application thinks.
 
 A condition can also find its record by a unique index key instead of
 the primary key:
@@ -984,7 +1004,8 @@ let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
   meaning it has for a single write. The outer error is for a call that
   sent no write (a batch over 1000, no node to ask where a keyspace is).
   Each write in a batch is applied at most once, like a single write,
-  even when the client sends the batch again.
+  even when the client sends the batch again. The writes run in no
+  particular order, not even two of the same record.
 - `load` stops at the first write that fails and returns its error. The
   writes before it, and some after it, may have been applied. On
   success it returns how many it wrote. Loaded records go through the

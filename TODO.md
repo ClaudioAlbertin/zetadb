@@ -677,6 +677,14 @@ How to use it:
   `replace_all_sorted`, and installing only a range needs range
   tombstones (E-0045). Related to T-012. Measure a large snapshot first.
 
+- T-102 · 2026-12-23 · **Range conditions**: a transaction that commits
+  only if a range of keys still holds what a scan found. `version == v` on
+  each record misses new ones; today only a counter that every writer of
+  the range changes catches them. Design first: how the client says what
+  it saw (a digest of keys and versions, or a timestamp), the bound on
+  what is read again at commit, and transactions across ranges, which lock
+  keys and would have to keep others out of a range.
+
 - T-100 · 2026-12-23 · **Needs more thought before anything is built:
   distributed locks, and what they would need.** A lock is already
   possible: `put` with `not_exists` and a time to live, and a delete on

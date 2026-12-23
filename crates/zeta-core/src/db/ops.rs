@@ -9,8 +9,8 @@ use crate::lsm::WriteView;
 use crate::record::StoredRecord;
 use crate::tuple::Tuple;
 use crate::types::{
-    IndexKey, Target, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome, apply_add,
-    check_add, check_ttl, encode_number,
+    Condition, IndexKey, Target, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
+    apply_add, check_add, check_ttl, encode_number,
 };
 
 use super::changes::{ChangeAt, note_change, unnote_change};
@@ -43,9 +43,10 @@ pub(crate) fn txn_in(
     let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
     let mut failed = Vec::new();
     for (i, c) in txn.conditions.iter().enumerate() {
-        match condition_version(w, cat, c, ts) {
-            Ok(current_version) => {
-                if !c.cond.holds(current_version) {
+        match condition_record(w, cat, c, ts) {
+            Ok(r) => {
+                if !c.cond.holds(r.as_ref().map(|r| (r.version, &r.value[..]))) {
+                    let current_version = r.map(|r| r.version);
                     failed.push((
                         TxnPart::Condition(i),
                         Error::ConditionFailed { current_version },
@@ -70,14 +71,15 @@ pub(crate) fn txn_in(
     Ok(TxnOutcome::Committed(outcomes))
 }
 
-/// The version at `ts` of the record a transaction condition names.
-fn condition_version(
+/// The record a transaction condition names, as it is at `ts`.
+fn condition_record(
     w: &WriteView,
     cat: &Catalog,
     c: &TxnCondition,
     ts: u64,
-) -> Result<Option<u64>> {
+) -> Result<Option<StoredRecord>> {
     let ks = cat.get(&c.keyspace)?;
+    c.cond.check()?;
     let pk_enc = match &c.target {
         Target::Pk(pk) => encode_key(pk)?,
         Target::Unique { index, key } => {
@@ -100,7 +102,7 @@ fn condition_version(
     match w.get(&layout::record_key(ks.id, &pk_enc))? {
         Some(b) => {
             let r = StoredRecord::decode(&b)?;
-            Ok((!expired(r.expires_at_ms, ts)).then_some(r.version))
+            Ok((!expired(r.expires_at_ms, ts)).then_some(r))
         }
         None if matches!(c.target, Target::Unique { .. }) => Err(Error::Corruption(
             "a unique index entry points to a missing record".into(),
@@ -165,6 +167,7 @@ pub(super) fn apply(
     };
     let pk_enc = encode_key(pk)?;
     // Stateless validation.
+    cond.as_ref().map_or(Ok(()), Condition::check)?;
     let request_keys = match op {
         WriteOp::Put { value, keys, .. } => {
             if value.len() > MAX_VALUE_BYTES {
@@ -208,7 +211,7 @@ pub(super) fn apply(
         prev: current_ts.map(|t| t.unwrap_or(ts)),
     });
     if let Some(c) = cond
-        && !c.holds(current_version)
+        && !c.holds(current.as_ref().map(|r| (r.version, &r.value[..])))
     {
         return Err(Error::ConditionFailed { current_version });
     }

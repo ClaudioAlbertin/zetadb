@@ -276,8 +276,13 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     range appears once for each key.
   - **`create_keyspace` and `create_index`** are idempotent when the definition
     is identical, and fail with `AlreadyExists` when it differs.
-- **R-API-1** `cond` is an optional precondition: `version == v`, `exists`, or
-  `not_exists`. This makes compare-and-set possible without a transaction.
+- **R-API-1** `cond` is an optional precondition: `version == v`,
+  `value == v`, `exists`, or `not_exists`. This makes compare-and-set
+  possible without a transaction.
+  - [PROPOSED] **`value == v`** (E-0215) holds if the record exists and its
+    whole value is `v`, byte for byte. `v` may be as long as a value
+    (§2.3). A condition that fails reports the record's current version,
+    not its value.
 - **R-API-2** Every single operation is **atomic**, including all of its
   index-entry changes, even when those entries live in other partitions.
 - **R-API-3** Every request has a client deadline. The server MUST drop work
@@ -362,7 +367,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     operations (`put`, `add_keys`, `remove_keys`, `delete`, `add`,
     `set_ttl`), in any keyspaces. Each succeeds or fails on its own and has its own
     result, in the order of `ops`; the group is not atomic, which is what
-    `txn` is for. Each is idempotent within the client's session
+    `txn` is for, and its operations run in no particular order. Each is idempotent within the client's session
     (R-API-6). The client sends one request per range.
   - **Bulk load** is `write_many` in large batches, several in flight at
     once, through the Raft log like any write. Replication, secondary

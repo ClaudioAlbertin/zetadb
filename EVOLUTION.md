@@ -6811,3 +6811,28 @@ that competes with every `add`.
 
 **Wire and log format.** A new request (29), transaction operation (6) and
 log operation (9). Nothing existing changes.
+
+## E-0215 · 2026-12-23 · Decision · A condition on a record's value
+
+R-API-1 gains `value == v`. A client that knows what the value should be,
+such as a status or the owner of a lock, had to read the record to learn
+its version, though the server reads the record anyway to check the
+condition.
+
+- **The whole value, byte for byte.** Values stay opaque. Prefixes,
+  comparisons and fields within a value would each make the server know
+  more about what is in them.
+- **As long as a value.** A smaller limit was considered, since the
+  expected value goes through the log with the write. The owner preferred
+  no second limit: it costs no more than writing a value of that size.
+- **A failure reports the version, not the value,** as the other
+  conditions do. A value can be large, and most callers know what they
+  expected.
+- **It does not see that a value changed and changed back.** `version == v`
+  does.
+
+**Wire and log format.** A condition has a new kind (4). Nothing existing
+changes.
+
+A range condition, that a scan would still find the same records, is the
+gap that remains (T-102).

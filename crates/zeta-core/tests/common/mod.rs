@@ -163,11 +163,15 @@ pub fn write_op(rng: &mut SimRng) -> WriteOp {
 }
 
 /// Gives writes a time to live (R-API-9), and the time that passes between
-/// them. It draws from a generator of its own, so that a seed found before
-/// records could expire still runs the same operations.
+/// them, and has some depend on a record's value (R-API-1). It draws from a
+/// generator of its own, so that a seed found before there was either still
+/// draws the same operations, before these changes to them.
 pub struct Expiring {
     rng: SimRng,
     ms: u64,
+    /// What each record's last put wrote, if it went through, for
+    /// conditions that hold.
+    values: std::collections::BTreeMap<(String, Tuple), Vec<u8>>,
 }
 
 impl Expiring {
@@ -175,6 +179,7 @@ impl Expiring {
         Expiring {
             rng: SimRng::new(seed ^ 0x7474_6c00),
             ms: 1_000_000,
+            values: Default::default(),
         }
     }
 
@@ -189,9 +194,48 @@ impl Expiring {
         zeta_core::hlc::from_millis(self.ms)
     }
 
+    pub fn op(&mut self, op: WriteOp) -> WriteOp {
+        let mut op = self.with_ttl(op);
+        let keyspace = op.keyspace().to_string();
+        let (WriteOp::Put { pk, cond, .. }
+        | WriteOp::AddKeys { pk, cond, .. }
+        | WriteOp::RemoveKeys { pk, cond, .. }
+        | WriteOp::Delete { pk, cond, .. }
+        | WriteOp::Add { pk, cond, .. }
+        | WriteOp::SetTtl { pk, cond, .. }) = &mut op;
+        let record = (keyspace, pk.clone());
+        if self.rng.chance(1, 8)
+            && let Some(v) = self.values.get(&record)
+        {
+            *cond = Some(Condition::ValueIs(v.clone()));
+        }
+        if let WriteOp::Put { value, .. } = &op {
+            self.values.insert(record, value.clone());
+        }
+        op
+    }
+
+    /// Has a condition ask for a record's value: mostly the one last put,
+    /// sometimes none, rarely one too long (R-DATA-8).
+    fn value_is(&mut self, c: &mut TxnCondition) {
+        let v = match self.rng.below(20) {
+            0 => vec![7; zeta_core::limits::MAX_VALUE_BYTES + 1],
+            1..=3 => vec![],
+            _ if self.values.is_empty() => vec![],
+            _ => {
+                let i = self.rng.below(self.values.len());
+                let ((keyspace, pk), v) = self.values.iter().nth(i).expect("i is below its length");
+                c.keyspace = keyspace.clone();
+                c.target = Target::Pk(pk.clone());
+                v.clone()
+            }
+        };
+        c.cond = Condition::ValueIs(v);
+    }
+
     /// `op`, one time in three with a time to live, or now and then a
     /// change of its record's time to live instead (R-API-10).
-    pub fn op(&mut self, mut op: WriteOp) -> WriteOp {
+    fn with_ttl(&mut self, mut op: WriteOp) -> WriteOp {
         if self.rng.chance(1, 8) {
             return WriteOp::SetTtl {
                 keyspace: op.keyspace().into(),
@@ -236,6 +280,11 @@ impl Expiring {
 
     pub fn txn(&mut self, mut t: Txn) -> Txn {
         t.ops = t.ops.into_iter().map(|op| self.op(op)).collect();
+        for c in &mut t.conditions {
+            if self.rng.chance(1, 4) {
+                self.value_is(c);
+            }
+        }
         t
     }
 }
