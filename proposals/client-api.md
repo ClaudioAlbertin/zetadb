@@ -105,9 +105,13 @@ db.txn()
 
 The same operations go to `WriteMany` and `Load`.
 
-**Reads.** `Limit` is how many records the scan returns in all; the client
-fetches pages as needed. What to scan comes first, as one argument that
-names the key it applies to:
+**Reads.** `Get` takes a primary key or a key of a unique index, so there is
+no `GetBy`; so does the `Check` of a transaction. Writes take a primary key
+only, which the compiler enforces.
+
+A scan's `Limit` is how many records it returns in all; the client fetches
+pages as needed. What to scan comes first, as one argument that names the
+key it applies to:
 
 | Go | Scans |
 |---|---|
@@ -122,7 +126,7 @@ A prefix is made of whole components: `"open"` matches the key
 
 ```go
 rec, err := db.Get(ctx, "users", zeta.Key(1)) // zeta.ErrNotFound if missing
-rec, err = db.GetBy(ctx, "users", zeta.IndexKey("email", "ada@example.com"))
+rec, err = db.Get(ctx, "users", zeta.IndexKey("email", "ada@example.com"))
 
 open := db.Scan(ctx, "orders", zeta.IndexPrefix("status", "open"),
 	zeta.Reverse(), zeta.Limit(50))
@@ -132,7 +136,7 @@ for item, err := range open {
 
 ```rust
 let rec = db.get("users", key![1]).await?; // None if missing
-let rec = db.get_by("users", "email", key!["ada@example.com"]).await?;
+let rec = db.get("users", index_key("email", key!["ada@example.com"])).await?;
 
 let mut open = db.scan("orders").index_prefix("status", key!["open"]).reverse().limit(50);
 while let Some(item) = open.next().await? {}
