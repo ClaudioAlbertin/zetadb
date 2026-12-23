@@ -66,7 +66,7 @@ use crate::datadir::{
 };
 use crate::join::{announce, identity};
 use crate::net::{accept_connections, spawn_peer};
-use crate::queue::{Input, RAFT_HEADROOM, Router};
+use crate::queue::{Admission, Input, MAX_QUEUED_BYTES, RAFT_HEADROOM, Router};
 use crate::tasks::{cdc_disk_budget, check_removed, report_zone};
 
 pub use config::{Config, parse_duration, parse_size, stateful_set_peers};
@@ -189,12 +189,15 @@ impl Server {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64)
         })));
+        let mut tuning = cfg.tuning.clone();
+        let uncommitted = tuning.max_uncommitted_bytes as usize;
+        tuning.max_uncommitted_bytes = cfg.request_budget(uncommitted) as u64;
         let store = Store::open(
             &ReplicaConfig {
                 id,
                 voters,
                 db: cfg.db.clone(),
-                tuning: cfg.tuning.clone(),
+                tuning,
                 seed,
                 record_applied: false,
                 hlc: hlc.clone(),
@@ -266,7 +269,7 @@ impl Server {
             hlc,
             dbs,
             input: input.clone(),
-            admission: Arc::default(),
+            admission: Arc::new(Admission::new(cfg.request_budget(MAX_QUEUED_BYTES))),
             pacer: std::sync::Mutex::new(Pacer::new()),
             epoch,
             gates,

@@ -17,10 +17,13 @@ use crate::unknown_outcome;
 /// Room in the input queue that only Raft messages can use.
 pub(crate) const RAFT_HEADROOM: usize = 4096;
 
-/// Most bytes of client requests waiting in the input queue.
-const MAX_QUEUED_BYTES: usize = 256 << 20;
+/// Most bytes of client requests waiting in the input queue, unless values
+/// may be so long that this holds too few ([`Config::request_budget`]).
+///
+/// [`Config::request_budget`]: crate::Config::request_budget
+pub(crate) const MAX_QUEUED_BYTES: usize = 256 << 20;
 
-/// What a write is charged against [`MAX_QUEUED_BYTES`] besides what it
+/// What a write is charged against the budget for bytes besides what it
 /// carries.
 pub(crate) const WRITE_COST: usize = 64;
 
@@ -48,17 +51,25 @@ impl Drop for Working {
 }
 
 /// Admission control for client requests into the input queue.
-#[derive(Default)]
 pub(crate) struct Admission {
+    max_bytes: usize,
     pub(crate) count: std::sync::atomic::AtomicUsize,
     pub(crate) bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl Admission {
+    pub(crate) fn new(max_bytes: usize) -> Admission {
+        Admission {
+            max_bytes,
+            count: Default::default(),
+            bytes: Default::default(),
+        }
+    }
+
     fn admit(&self, max_count: usize, bytes: usize) -> bool {
         let c = self.count.fetch_add(1, Ordering::AcqRel);
         let b = self.bytes.fetch_add(bytes, Ordering::AcqRel);
-        if c >= max_count || b + bytes > MAX_QUEUED_BYTES {
+        if c >= max_count || b + bytes > self.max_bytes {
             self.release(bytes);
             return false;
         }
@@ -74,7 +85,7 @@ impl Admission {
     /// whose body counts against memory before it is queued (T-023).
     fn reserve(&self, bytes: usize) -> bool {
         let b = self.bytes.fetch_add(bytes, Ordering::AcqRel);
-        if b + bytes > MAX_QUEUED_BYTES {
+        if b + bytes > self.max_bytes {
             self.bytes.fetch_sub(bytes, Ordering::AcqRel);
             return false;
         }
@@ -393,10 +404,7 @@ mod tests {
     // spec: R-LAT-2, R-LAT-4
     #[test]
     fn paced_writes_count_against_the_queued_bytes() {
-        let a = Admission {
-            count: Default::default(),
-            bytes: Default::default(),
-        };
+        let a = Admission::new(MAX_QUEUED_BYTES);
         let half = MAX_QUEUED_BYTES / 2;
         let one = Reserved::new(&a, half).unwrap();
         let two = Reserved::new(&a, half).unwrap();

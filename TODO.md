@@ -516,7 +516,8 @@ How to use it:
   strong reads (R-TXN-9); accept cross-range steps
   (`CrossRequest`) only from peers, as today any client can send one
   (a hello alone would not tell them apart, since anything can send
-  one; this waits for authentication). Done: a step refused with
+  one; this waits for authentication), and check the values in them,
+  which only the coordinator does (E-0219). Done: a step refused with
   `Overloaded` is tried again (E-0199); a part refused with an
   error no retry changes (a missing keyspace, say) now fails the
   transaction with that error.
@@ -685,23 +686,24 @@ How to use it:
   what is read again at commit, and transactions across ranges, which lock
   keys and would have to keep others out of a range.
 
-- T-103 · 2026-12-23 · **Other limits that could be settings** (R-K8S-4,
-  E-0218), each once someone needs it:
-  - client connections per node (4096): safe to change, already a field of
-    `Config`; the likeliest, for many application instances;
-  - conditions and operations per transaction (256), and index keys per
-    record (64) and indexes per keyspace (32): each multiplies what one
-    log entry can write, so measure the latency of others first, and
-    check them on requests, not as the log is applied.
-  Not candidates: the key size (index entries and caches count on small
-  keys), page and batch sizes (the client splits and continues by itself),
-  and sessions and their window (part of the replicated state).
-
-- T-104 · 2026-12-23 · A node does not check a frame's size before it sends
-  a request on to another node (`Forwarder::forward`). A part of a
-  cross-range transaction is a few bytes longer than what the client sent,
-  so one within those bytes of the limit makes the other node close the
-  connection, which other requests share.
+- T-103 · 2026-12-24 · **Other limits as settings** (R-K8S-4, E-0218,
+  E-0219). The owner wants limits chosen without a physical reason to be
+  settings, with today's values as defaults, and is to approve the list:
+  - limits applications meet: key size, index keys per record, indexes per
+    keyspace, parts of a transaction, items per `get_many` and
+    `write_many`, records and bytes per page, name length. Those checked
+    as the log is applied against what is stored (index keys per record)
+    need the leader's value in the log entry, as `cdc_retention_ms` has;
+  - node capacity: client connections, requests in progress per node and
+    connection, bytes waiting, memtable size, log kept for a follower,
+    change feed pages at once;
+  - times: the default deadline, the history window, how long a scan's
+    snapshot is held, change feed retention on a nearly full disk.
+  Election timeout and clock difference must be the same on every node, so
+  they need a design of their own. The session window stays fixed.
+- T-105 · 2026-12-24 · **Large values in pieces.** One message holds a
+  whole value, so a very large one holds up its connections and is limited
+  by protobuf (E-0219). Only if someone stores such values.
 
 - T-100 · 2026-12-23 · **Needs more thought before anything is built:
   distributed locks, and what they would need.** A lock is already

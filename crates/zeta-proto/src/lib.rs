@@ -31,14 +31,31 @@ pub use generated::zeta::v1 as pb;
 
 // ---- framing -------------------------------------------------------------
 
-/// Largest accepted frame body. Bounds per-connection memory (SPEC §4.2).
-pub const MAX_FRAME_BODY: usize = 10 << 20;
-// Room for a write of the longest value on condition of one as long, and
-// for a page of records (`MAX_SCAN_BYTES`) that ends with one.
+/// The longest any protobuf message can be, which every implementation of
+/// it assumes: the largest frame between nodes, which trust each other, and
+/// the largest response a client takes.
+pub const MAX_MESSAGE_BYTES: usize = i32::MAX as usize;
+/// The largest request a node takes from a client, unless it allows values
+/// that need more: see [`max_request_bytes`].
+pub const DEFAULT_REQUEST_BYTES: usize = 10 << 20;
+
+/// The largest request a node takes from a client if values may be
+/// `max_value` bytes (SPEC §2.3): room for a write of the longest value that
+/// expects another as long, and its keys.
+pub const fn max_request_bytes(max_value: usize) -> usize {
+    let needed = 2 * max_value + (2 << 20);
+    if needed > DEFAULT_REQUEST_BYTES {
+        needed
+    } else {
+        DEFAULT_REQUEST_BYTES
+    }
+}
+
+// An append of up to 4 MiB of entries plus one more, a batch of 4 MiB and
+// the request that overflowed it, is the largest message there is.
 const _: () = {
-    use zeta_core::limits::{MAX_SCAN_BYTES, MAX_VALUE_BYTES};
-    assert!(MAX_FRAME_BODY >= 2 * MAX_VALUE_BYTES + (1 << 20));
-    assert!(MAX_FRAME_BODY >= MAX_SCAN_BYTES + MAX_VALUE_BYTES + (1 << 20));
+    let request = max_request_bytes(zeta_core::limits::MAX_VALUE_BYTES);
+    assert!(request + (16 << 20) <= MAX_MESSAGE_BYTES);
 };
 /// The byte before every frame: field 1 of `Stream`, length-delimited.
 pub const FRAME_TAG: u8 = 0x0A;
@@ -53,6 +70,17 @@ pub fn encode_frame(out: &mut BytesMut, frame: &impl Message) {
     frame
         .encode_length_delimited(out)
         .expect("BytesMut grows as needed");
+}
+
+/// Empty a connection's write buffer for its next frames. One that a large
+/// frame made grow is given back, rather than kept for as long as the
+/// connection lasts.
+pub fn clear_buffer(buf: &mut BytesMut) {
+    if buf.capacity() > 1 << 20 {
+        *buf = BytesMut::with_capacity(64 << 10);
+    } else {
+        buf.clear();
+    }
 }
 
 /// A frame holding `req`, sent as request `id`.

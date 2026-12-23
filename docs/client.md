@@ -841,7 +841,7 @@ reach your code:
 - `DeadlineExceeded` on a write: the deadline passed and no attempt
   ran. It was not applied.
 - `Unavailable` on a write: no answer came in time, or a retry met a
-  node with a lower limit on the value size, and the write may or may
+  node with a lower limit on the size of values or requests, and the write may or may
   not have been applied.
 
 After an `Unavailable` write, your own retry is a new request, which
@@ -1070,8 +1070,8 @@ nothing is ever truncated.
 | Limit | Value |
 |---|---|
 | Key size, primary or index, once encoded | 1 KiB |
-| Value size, written or compared | 1 MiB; the operator can set it, up to 4 MiB ([`--max-value-size`](cluster.md)) |
-| One write, or one transaction with everything in it | 10 MiB (`request size`) |
+| Value size, written or compared | 1 MiB; the operator can set it, up to 1000 MiB ([`--max-value-size`](cluster.md)) |
+| One write, or one transaction with everything in it | 10 MiB (`request size`); more if values may be over 4 MiB |
 | Indexes per keyspace | 32 |
 | Index keys per record, all indexes together | 64 |
 | Keyspace and index names | 128 bytes |

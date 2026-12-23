@@ -77,14 +77,7 @@ impl Client {
     ) -> Result<(), Error> {
         // With room for what a request holds besides its operation.
         let size = |op: &(usize, pb::request::Op)| op.1.encoded_len() + 128;
-        let mut rest: Vec<&(usize, pb::request::Op)> = Vec::with_capacity(ops.len());
-        for op in ops {
-            if size(op) > wire::MAX_FRAME_BODY {
-                out[op.0] = Some(Err(Error::LimitExceeded("request size")));
-            } else {
-                rest.push(op);
-            }
-        }
+        let mut rest: Vec<&(usize, pb::request::Op)> = ops.iter().collect();
         while !rest.is_empty() {
             let mut held = vec![self.take_seq(range, deadline).await?];
             let mut bytes = size(rest[0]);
@@ -128,9 +121,20 @@ impl Client {
                     ops: batch.iter().map(|w| w.request.clone()).collect(),
                 });
                 let mut maybe_executed = false;
-                let (r, _) = self
+                let r = self
                     .send(op, range, None, deadline, &mut maybe_executed)
-                    .await?;
+                    .await;
+                let r = match r {
+                    Ok((r, _)) => r,
+                    // Not the later batches' error, which have not been
+                    // sent: this one may be too large, for example.
+                    Err(e) => {
+                        for w in &batch {
+                            out[w.op.0].get_or_insert_with(|| Err(e.clone()));
+                        }
+                        break;
+                    }
+                };
                 let pb::response::Result::WriteMany(answer) = r else {
                     return Err(unavailable("unexpected response type"));
                 };

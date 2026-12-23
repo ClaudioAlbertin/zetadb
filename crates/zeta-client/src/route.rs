@@ -330,6 +330,8 @@ impl Client {
                 op,
                 Op::RegisterSession(_) | Op::WriteMany(_) | Op::DeleteRange(_)
             );
+        // With room for what a request holds besides its operation.
+        let size = op.encoded_len() + 128;
         let mut hint: Option<String> = to;
         let gave_up = |maybe_executed: bool| {
             if maybe_executed && !read {
@@ -353,7 +355,19 @@ impl Client {
                     continue;
                 }
             };
-            match c.call(op.clone(), origin, mode, left).await {
+            let called = match c.takes(size, left).await {
+                Ok(true) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    c.call(op.clone(), origin, mode, left).await
+                }
+                Ok(false) if *maybe_executed && !read => {
+                    return Err(refused_unanswered("request size"));
+                }
+                Ok(false) => return Err(Error::LimitExceeded("request size")),
+                // Asking the node failed; `op` itself was not sent.
+                Err(e) => Err(CallError { sent: false, ..e }),
+            };
+            match called {
                 Ok((r, ts)) => {
                     self.shared.session_ts.fetch_max(ts, Ordering::AcqRel);
                     return Ok((r, ts));

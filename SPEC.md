@@ -218,8 +218,8 @@ possible (§4.3).
 | Limit | Value |
 |---|---|
 | Max encoded key size (primary or index) | 1 KiB *(tbd)* |
-| Max value size | 1 MiB, a setting (R-K8S-4) up to 4 MiB *(tbd)* |
-| Max size of a request, such as a transaction with everything in it | 10 MiB *(tbd)* (R-WIRE-1) |
+| Max value size | 1 MiB *(tbd)*, a setting (R-K8S-4) up to 1000 MiB, which is what a protobuf message allows (E-0219) |
+| Max size of a request, such as a transaction with everything in it | 10 MiB *(tbd)* (R-WIRE-1), or if more, twice the max value size and 2 MiB |
 | Max indexes per keyspace | 32 *(tbd)* |
 | Max keyspaces per range | 65,535 *(tbd)*: each range owns a block of keyspace ids (E-0081) |
 | Max range ids in a cluster | 65,536 *(tbd)*, for the same reason; provisional until splits (E-0081) |
@@ -232,7 +232,8 @@ possible (§4.3).
 
 - **R-DATA-8** Requests over any limit are rejected with an error, never
   truncated. A request over the size limit is the exception: a node closes
-  the connection (R-WIRE-1), so clients check it before they send.
+  the connection (R-WIRE-1), so clients check it before they send. Every
+  node takes 10 MiB, and tells its own limit with the topology.
   - [PROPOSED] A limit that is a setting (E-0218) is checked by the node
     that runs the request, before it reaches the log, never as the log is
     applied: replicas must decide alike, and nodes differ in a setting
@@ -612,8 +613,10 @@ keeps the guarantee of R-CONS-1.
     responses may arrive out of order. A frame is refused from its
     length and its first byte (the tag of the field its `oneof` holds),
     before the rest of its body is read, by closing the connection: a
-    request or response over 10 MiB, a replica message over 32 MiB or before the
-    hello, a hello or probe over 1 KiB. So is a frame that does not
+    client's request over the limit of §2.3, a replica message before the
+    hello, a hello or probe over 1 KiB, anything over 2 GiB. The settings
+    of nodes may differ for a while, so what one sends another after the
+    hello is only limited by what the highest settings allow. So is a frame that does not
     decode. A `Frame` has one field, so a conforming encoder writes that
     field's tag first.
 
@@ -1017,8 +1020,9 @@ The system tolerates, with no data loss:
     node that does not lead that range forwards the request there, or
     answers `NOT_LEADER` with that range's leader if the request asks
     not to be forwarded (R-WIRE-2). A client learns the count, the
-    leaders a node knows of, and the ranges of the keyspaces it names,
-    with a topology request, and caches the ranges.
+    leaders a node knows of, the ranges of the keyspaces it names, and the
+    largest request the node takes (§2.3), with a topology request, and
+    caches the ranges.
   - **Transactions.** A transaction whose keyspaces lie in different
     ranges goes to its anchor's range, the range of its first condition or
     else of its first operation, and the node that receives it coordinates

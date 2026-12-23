@@ -691,6 +691,7 @@ mod tests {
                         Op::Topology(t) => pb::response::Result::Topology(pb::TopologyResponse {
                             ranges: 1,
                             leaders: vec![addr.to_string()],
+                            max_request_bytes: 0,
                             placements: t
                                 .keyspaces
                                 .into_iter()

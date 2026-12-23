@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use zeta_core::{Error, Origin};
-use zeta_proto::{self as wire, MAX_FRAME_BODY, pb};
+use zeta_proto::{self as wire, MAX_MESSAGE_BYTES, pb};
 
 use super::route::unavailable;
 
@@ -25,11 +25,16 @@ async fn read_response(rd: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<p
             break n;
         }
     };
-    if len > MAX_FRAME_BODY as u64 {
+    if len > MAX_MESSAGE_BYTES as u64 {
         return None;
     }
-    let mut body = vec![0u8; len as usize];
-    rd.read_exact(&mut body).await.ok()?;
+    // Grow the buffer as bytes arrive, rather than trusting the length for
+    // the allocation.
+    let mut body = Vec::with_capacity((len as usize).min(1 << 20));
+    let n = rd.take(len).read_to_end(&mut body).await.ok()?;
+    if n as u64 != len {
+        return None;
+    }
     match pb::Frame::decode(bytes::Bytes::from(body)).ok()?.body? {
         pb::frame::Body::Response(r) => Some(r),
         pb::frame::Body::Request(_) => None,
@@ -49,13 +54,16 @@ pub(super) struct Conn {
     frames: mpsc::Sender<BytesMut>,
     pending: Pending,
     next_id: Arc<AtomicU64>,
+    /// The largest request the node takes, once asked. It is a setting, so
+    /// it changes only with a restart, which ends the connection.
+    max_request: Arc<tokio::sync::OnceCell<usize>>,
 }
 
 pub(super) struct CallError {
     /// Whether the request may have reached the server.
     pub(super) sent: bool,
-    /// Whether the connection is healthy: the server itself answered with
-    /// the error, or the request was refused before it was sent.
+    /// Whether the server itself answered with the error, so the
+    /// connection is healthy.
     pub(super) answered: bool,
     pub(super) err: Error,
 }
@@ -80,7 +88,7 @@ impl Conn {
                 if wr.write_all(&buf).await.is_err() {
                     return;
                 }
-                buf.clear();
+                wire::clear_buffer(&mut buf);
             }
         });
         let p = pending.clone();
@@ -107,6 +115,7 @@ impl Conn {
             frames,
             pending,
             next_id: Arc::new(AtomicU64::new(1)),
+            max_request: Arc::default(),
         })
     }
 
@@ -116,6 +125,28 @@ impl Conn {
 
     pub(super) fn is_closed(&self) -> bool {
         self.pending.lock().expect("pending lock").is_none() || self.frames.is_closed()
+    }
+
+    /// Whether the node takes a request of `size` bytes. It would close the
+    /// connection on a larger one (R-WIRE-1), failing whatever else waits
+    /// there. Every node takes [`wire::DEFAULT_REQUEST_BYTES`]; for more,
+    /// it is asked once.
+    pub(super) async fn takes(&self, size: usize, timeout: Duration) -> Result<bool, CallError> {
+        if size <= wire::DEFAULT_REQUEST_BYTES {
+            return Ok(true);
+        }
+        let ask = || async {
+            let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
+            match self.call(op, None, None, timeout).await? {
+                (pb::response::Result::Topology(t), _) => Ok(t.max_request_bytes as usize),
+                _ => Err(CallError {
+                    sent: false,
+                    answered: true,
+                    err: unavailable("unexpected response to a topology request"),
+                }),
+            }
+        };
+        Ok(size <= *self.max_request.get_or_try_init(ask).await?)
     }
 
     /// The response, and the timestamp it was served at.
@@ -143,15 +174,6 @@ impl Conn {
         let mut frame = BytesMut::new();
         // This client follows leaders itself: redirect it, never forward.
         wire::request_frame(&mut frame, id, true, req);
-        // The server would close the connection on it (R-WIRE-1), failing
-        // whatever else waits there.
-        if frame.len() > MAX_FRAME_BODY {
-            return Err(CallError {
-                sent: false,
-                answered: true,
-                err: Error::LimitExceeded("request size"),
-            });
-        }
         match self.pending.lock().expect("pending lock").as_mut() {
             Some(m) => m.insert(id, tx),
             None => return Err(not_sent("connection closed")),

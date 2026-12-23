@@ -401,6 +401,10 @@ message TopologyResponse {
   // The requested keyspaces' ranges, in the order asked, as far as the
   // node knows them.
   repeated Placement placements = 3;
+  // The largest request this node takes from a client, in bytes of the
+  // frame's body. It closes the connection on a larger one, so a client
+  // checks before it sends.
+  uint64 max_request_bytes = 4;
 }
 
 message Placement {

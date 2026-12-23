@@ -67,14 +67,6 @@ impl Condition {
             _ => 0,
         }
     }
-
-    /// Within the limits (R-DATA-8): no longer than a value can be.
-    pub fn check(&self) -> crate::error::Result<()> {
-        if self.value_len() > crate::limits::MAX_VALUE_BYTES {
-            return Err(Error::LimitExceeded("value size"));
-        }
-        Ok(())
-    }
 }
 
 /// The record a transaction condition checks: by primary key, or by a key

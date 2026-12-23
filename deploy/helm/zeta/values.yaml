@@ -22,7 +22,7 @@ changes: true
 # A consumer away longer reads the whole state again.
 cdcRetention: ""
 # The longest value a client may write, e.g. 512KiB, 2MiB; unset means
-# 1 MiB, and 4 MiB is the most.
+# 1 MiB, and 1000MiB is the most.
 maxValueSize: ""
 
 image:

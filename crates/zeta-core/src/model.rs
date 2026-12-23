@@ -349,14 +349,8 @@ impl Model {
             | WriteOp::SetTtl { pk, cond, .. } => (pk, cond),
         };
         check_key(pk)?;
-        cond.as_ref().map_or(Ok(()), Condition::check)?;
         let req_keys = match op {
-            WriteOp::Put { value, keys, .. } => {
-                if value.len() > MAX_VALUE_BYTES {
-                    return Err(Error::LimitExceeded("value size"));
-                }
-                keys.as_ref().map(|k| ks.check_keys(k)).transpose()?
-            }
+            WriteOp::Put { keys, .. } => keys.as_ref().map(|k| ks.check_keys(k)).transpose()?,
             WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => {
                 Some(ks.check_keys(keys)?)
             }
@@ -502,7 +496,7 @@ impl Model {
                 Target::Unique { index, key } => self.get_by(&c.keyspace, index, key),
             };
             let keyspace = self.ks(&c.keyspace).map(|_| ());
-            match keyspace.and_then(|()| c.cond.check()).and(rec) {
+            match keyspace.and(rec) {
                 Ok(r) => {
                     if !c.cond.holds(r.as_ref().map(|r| (r.version, &r.value[..]))) {
                         let current_version = r.map(|r| r.version);
