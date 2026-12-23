@@ -3264,6 +3264,138 @@ fn node_frame(body: zeta_proto::ipb::node_frame::Body) -> bytes::BytesMut {
     out
 }
 
+/// Bulk writes too large for one request go in several, each write with
+/// its own result; what cannot be split and is too large is refused, at
+/// once and without harm to other requests.
+// spec: R-API-8, R-DATA-8, R-WIRE-1
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_writes_of_any_total_size_go_through() {
+    let (_server, c) = start().await;
+    c.create_keyspace("k", &[]).await.unwrap();
+    let put = |pk: u64, len: usize| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![pk],
+        value: vec![7; len],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    // Twice the largest request, in small values and in large ones.
+    let n = c.load((0..1600).map(|i| put(i, 10 << 10))).await.unwrap();
+    assert_eq!(n, 1600);
+    let large: Vec<WriteOp> = (0..16).map(|i| put(i, 1 << 20)).collect();
+    for r in c.write_many(&large).await.unwrap() {
+        r.unwrap();
+    }
+    let r = c.get("k", &tuple![15u64]).await.unwrap().unwrap();
+    assert_eq!(r.value.len(), 1 << 20);
+    // A transaction is one request, and so is one write.
+    let too_large = Error::LimitExceeded("request size");
+    let txn = Txn {
+        conditions: vec![],
+        ops: large,
+    };
+    let start = std::time::Instant::now();
+    let other = c.clone();
+    let reads = tokio::spawn(async move {
+        for _ in 0..50 {
+            other.get("k", &tuple![100u64]).await.unwrap().unwrap();
+        }
+    });
+    assert_eq!(c.txn(&txn).await, Err(too_large.clone()));
+    let r = c
+        .write_many(&[put(1, 1), put(2, 11 << 20), put(3, 1)])
+        .await
+        .unwrap();
+    assert!(r[0].is_ok() && r[2].is_ok(), "{r:?}");
+    assert_eq!(r[1], Err(too_large));
+    reads.await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2), "without retries");
+}
+
+/// Pages of large records, or of small ones with large keys, stay within a
+/// response: scans, reads of many records and change feeds all get through
+/// them.
+// spec: R-DATA-6, R-API-8, R-CDC-1, R-WIRE-1
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_of_large_records_fit_in_a_response() {
+    use std::ops::Bound;
+    use zeta_client::{Event, SubscribeFrom};
+    let (_server, c) = start().await;
+    let by = |name: &str| IndexDef {
+        name: name.into(),
+        unique: false,
+    };
+    c.create_keyspace("k", &[by("tag")]).await.unwrap();
+    // 25 MiB of values, then 18 MiB of keys.
+    let put = |pk: u64, len: usize, keys: u64| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![pk],
+        value: vec![7; len],
+        keys: Some(
+            (0..keys)
+                .map(|n| IndexKey {
+                    index: "tag".into(),
+                    key: tuple![n, "t".repeat(900)],
+                })
+                .collect(),
+        ),
+        cond: None,
+        ttl_ms: None,
+    };
+    let ops = (0..256)
+        .map(|i| put(i, 100 << 10, 0))
+        .chain((256..576).map(|i| put(i, 1, 64)));
+    assert_eq!(c.load(ops).await.unwrap(), 576);
+    let timely = |f| tokio::time::timeout(Duration::from_secs(4), f);
+
+    let pks: Vec<Tuple> = (0..576u64).map(|i| tuple![i]).collect();
+    let many = timely(c.get_many("k", &pks)).await;
+    let many = many.expect("get_many ends").unwrap();
+    assert!(many.iter().all(|r| r.is_some()) && many.len() == 576);
+
+    let mut scan = ScanRequest {
+        keyspace: "k".into(),
+        index: None,
+        start: Bound::Unbounded,
+        end: Bound::Unbounded,
+        reverse: false,
+        limit: 1000,
+        cursor: None,
+    };
+    let mut seen = 0;
+    loop {
+        let page = tokio::time::timeout(Duration::from_secs(4), c.scan(&scan)).await;
+        let page = page.expect("a scan ends").unwrap();
+        seen += page.items.len();
+        scan.cursor = page.cursor;
+        if scan.cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, 576);
+
+    let mut sub = c
+        .subscribe(
+            &["k"],
+            Bound::Unbounded,
+            Bound::Unbounded,
+            SubscribeFrom::Beginning,
+        )
+        .await
+        .unwrap();
+    let mut seen = 0;
+    while let Event::Change { record, .. } =
+        tokio::time::timeout(Duration::from_secs(4), sub.next())
+            .await
+            .expect("a feed goes on")
+            .unwrap()
+    {
+        seen += u64::from(record.is_some());
+    }
+    assert_eq!(seen, 576);
+}
+
 /// A connection that breaks the framing, or sends what its state does not
 /// allow, is closed without an answer; the server goes on serving others.
 // spec: R-WIRE-1
@@ -4445,6 +4577,103 @@ async fn records_expire() {
     assert!(matches!(refused, Err(Error::InvalidArgument(_))));
 }
 
+/// A write can depend on a record's exact value: alone, in a batch, and in
+/// a transaction within a range or across two, by primary or unique key.
+/// The expected value may be as long as a value can be.
+// spec: R-API-1, R-API-8, R-TXN-1, R-TXN-8, R-DATA-8
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_can_depend_on_a_value() {
+    let server = Server::start(Config {
+        ranges: 4,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let names = three_keyspaces_in_three_ranges(4);
+    for name in &names {
+        c.create_keyspace(name, &[IndexDef::new("ref", true)])
+            .await
+            .unwrap();
+    }
+    let ks = names[0].as_str();
+    let is = |v: &[u8]| Condition::ValueIs(v.to_vec());
+    let put = |keyspace: &str, value: &[u8], cond| WriteOp::Put {
+        keyspace: keyspace.into(),
+        pk: tuple!["order"],
+        value: value.to_vec(),
+        keys: Some(vec![IndexKey::new("ref", tuple!["r1"])]),
+        cond,
+        ttl_ms: None,
+    };
+    let failed = |current_version| Error::ConditionFailed { current_version };
+    // No record has no value, not even an empty one.
+    let r = c.write(&put(ks, b"open", Some(is(b"")))).await;
+    assert_eq!(r, Err(failed(None)));
+    c.write(&put(ks, b"open", None)).await.unwrap();
+    let r = c.write(&put(ks, b"paid", Some(is(b"open")))).await;
+    let WriteOutcome::Written { version } = r.unwrap() else {
+        panic!("a put writes");
+    };
+    // Exactly the value: not another, nor a part of it.
+    for v in [&b"open"[..], b"pai", b"paid ", b""] {
+        let r = c.write(&put(ks, b"sent", Some(is(v)))).await;
+        assert_eq!(r, Err(failed(Some(version))), "{v:?}");
+    }
+    let del = |v: &[u8]| WriteOp::Delete {
+        keyspace: ks.into(),
+        pk: tuple!["order"],
+        cond: Some(is(v)),
+    };
+    // In a batch, whose writes run in no particular order.
+    let r = c.write_many(&[del(b"open")]).await.unwrap();
+    assert_eq!(r, [Err(failed(Some(version)))]);
+    let r = c.write_many(&[del(b"paid")]).await.unwrap();
+    assert_eq!(r, [Ok(WriteOutcome::Deleted { existed: true })]);
+
+    // The longest value there can be, and one byte more.
+    let long = vec![7; zeta_core::limits::MAX_VALUE_BYTES];
+    c.write(&put(ks, &long, None)).await.unwrap();
+    let r = c
+        .write(&put(ks, b"open", Some(is(&[&long[..], b"7"].concat()))))
+        .await;
+    assert_eq!(r, Err(Error::LimitExceeded("value size")));
+    c.write(&put(ks, b"open", Some(is(&long)))).await.unwrap();
+
+    // In transactions, on a record they do not write.
+    let txn = |target, v: &[u8], to: &str| Txn {
+        conditions: vec![TxnCondition {
+            keyspace: ks.into(),
+            target,
+            cond: is(v),
+        }],
+        ops: vec![WriteOp::Put {
+            keyspace: to.into(),
+            pk: tuple!["other"],
+            value: vec![],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        }],
+    };
+    let by_pk = || Target::Pk(tuple!["order"]);
+    let by_ref = || Target::Unique {
+        index: "ref".into(),
+        key: tuple!["r1"],
+    };
+    let version = c.get(ks, &tuple!["order"]).await.unwrap().unwrap().version;
+    for to in [ks, names[1].as_str()] {
+        for target in [&by_pk as &dyn Fn() -> Target, &by_ref] {
+            assert_eq!(
+                c.txn(&txn(target(), b"paid", to)).await.unwrap(),
+                TxnOutcome::Aborted(vec![(TxnPart::Condition(0), failed(Some(version)))])
+            );
+            let r = c.txn(&txn(target(), b"open", to)).await.unwrap();
+            assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
+        }
+    }
+}
+
 /// A time to live changes on its own: by the client's call, in a batch, and
 /// in a transaction within a range or across two. The change feed reports
 /// each change, under the version the record had.
@@ -4681,62 +4910,4 @@ async fn later_pages_find_nothing_that_expired_before_the_first() {
             assert_eq!(got[6], None);
         }
     }
-}
-
-/// A batch whose values together exceed a frame is sent in several
-/// requests: every write is applied, and none is refused for the size of
-/// the others.
-// spec: R-API-8, R-WIRE-1
-#[tokio::test(flavor = "multi_thread")]
-async fn a_batch_larger_than_a_frame() {
-    let (_server, c) = start().await;
-    c.create_keyspace("k", &[]).await.unwrap();
-    let ops: Vec<WriteOp> = (0..24u64)
-        .map(|i| WriteOp::Put {
-            keyspace: "k".into(),
-            pk: tuple![i],
-            value: vec![i as u8; 512 << 10],
-            keys: None,
-            cond: None,
-            ttl_ms: None,
-        })
-        .collect();
-    for r in c.write_many(&ops).await.unwrap() {
-        r.unwrap();
-    }
-    let pks: Vec<Tuple> = (0..24u64).map(|i| tuple![i]).collect();
-    let got = c.get_many("k", &pks).await.unwrap();
-    for (i, r) in got.into_iter().enumerate() {
-        assert_eq!(r.unwrap().value, vec![i as u8; 512 << 10]);
-    }
-}
-
-/// A write too large for any request fails alone, and at once; so does a
-/// transaction.
-// spec: R-API-8, R-WIRE-1
-#[tokio::test(flavor = "multi_thread")]
-async fn a_request_larger_than_a_frame_is_refused() {
-    let (_server, c) = start().await;
-    c.create_keyspace("k", &[]).await.unwrap();
-    let put = |i: u64, len: usize| WriteOp::Put {
-        keyspace: "k".into(),
-        pk: tuple![i],
-        value: vec![0; len],
-        keys: None,
-        cond: None,
-        ttl_ms: None,
-    };
-    let r = c
-        .write_many(&[put(0, 1), put(1, 9 << 20), put(2, 1)])
-        .await
-        .unwrap();
-    assert!(r[0].is_ok() && r[2].is_ok(), "{r:?}");
-    let refused = Err(Error::LimitExceeded("request size"));
-    assert_eq!(r[1], refused);
-    let ops = (0..9).map(|i| put(i, 1 << 20)).collect();
-    let conditions = vec![];
-    assert_eq!(
-        c.txn(&Txn { conditions, ops }).await.map(|_| ()),
-        Err(Error::LimitExceeded("request size"))
-    );
 }

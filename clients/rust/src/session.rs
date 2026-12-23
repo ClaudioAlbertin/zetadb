@@ -9,11 +9,7 @@ use zeta_core::{Error, Origin, WriteOutcome};
 use zeta_proto::{self as wire, pb};
 
 use super::route::{expired_unanswered, unanswered, unavailable};
-use super::{Client, Shared};
-
-/// About how much of a [`Client::write_many`] goes in one request, so that
-/// large values never fill a frame.
-const MAX_BATCH_BYTES: usize = 4 << 20;
+use super::{BATCH_BYTES, Client, Shared};
 
 impl Client {
     /// Send a write in the client session (R-API-6): retried until it is
@@ -66,9 +62,10 @@ impl Client {
     }
 
     /// Send `ops`, all of range `range`, as batches in its session: each
-    /// batch takes as many sequence numbers as are free and writes as fit
-    /// in a request, at least one, so concurrent batches never wait on each
-    /// other's (R-API-6, R-API-8).
+    /// batch takes as many sequence numbers as are free, at least one, so
+    /// concurrent batches never wait on each other's (R-API-6, R-API-8),
+    /// and about [`BATCH_BYTES`] at most. A write too large for any request
+    /// fails alone.
     /// Each write is retried, and fails, as one sent alone would be
     /// ([`Client::call_in_session`]).
     pub(super) async fn write_many_in(
@@ -78,20 +75,24 @@ impl Client {
         out: &mut [Option<Result<WriteOutcome, Error>>],
         deadline: Instant,
     ) -> Result<(), Error> {
-        let mut rest: Vec<&(usize, pb::request::Op)> = ops.iter().collect();
+        // With room for what a request holds besides its operation.
+        let size = |op: &(usize, pb::request::Op)| op.1.encoded_len() + 128;
+        let mut rest: Vec<&(usize, pb::request::Op)> = Vec::with_capacity(ops.len());
+        for op in ops {
+            if size(op) > wire::MAX_FRAME_BODY {
+                out[op.0] = Some(Err(Error::LimitExceeded("request size")));
+            } else {
+                rest.push(op);
+            }
+        }
         while !rest.is_empty() {
-            let mut size = 0;
-            let fit = rest
-                .iter()
-                .take_while(|op| {
-                    size += op.1.encoded_len();
-                    size <= MAX_BATCH_BYTES
-                })
-                .count();
             let mut held = vec![self.take_seq(range, deadline).await?];
-            while held.len() < fit
+            let mut bytes = size(rest[0]);
+            while let Some(next) = rest.get(held.len())
+                && bytes + size(next) <= BATCH_BYTES
                 && let Some(s) = self.try_take_seq(range)
             {
+                bytes += size(next);
                 held.push(s);
             }
             let _held: Vec<HeldSeq> = held

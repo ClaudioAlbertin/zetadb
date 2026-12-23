@@ -599,6 +599,7 @@ type Condition struct {
 	//	*Condition_VersionIs
 	//	*Condition_Exists
 	//	*Condition_NotExists
+	//	*Condition_ValueIs
 	Kind          isCondition_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -668,6 +669,15 @@ func (x *Condition) GetNotExists() *Empty {
 	return nil
 }
 
+func (x *Condition) GetValueIs() []byte {
+	if x != nil {
+		if x, ok := x.Kind.(*Condition_ValueIs); ok {
+			return x.ValueIs
+		}
+	}
+	return nil
+}
+
 type isCondition_Kind interface {
 	isCondition_Kind()
 }
@@ -684,11 +694,17 @@ type Condition_NotExists struct {
 	NotExists *Empty `protobuf:"bytes,3,opt,name=not_exists,json=notExists,proto3,oneof"`
 }
 
+type Condition_ValueIs struct {
+	ValueIs []byte `protobuf:"bytes,4,opt,name=value_is,json=valueIs,proto3,oneof"` // the whole value, byte for byte
+}
+
 func (*Condition_VersionIs) isCondition_Kind() {}
 
 func (*Condition_Exists) isCondition_Kind() {}
 
 func (*Condition_NotExists) isCondition_Kind() {}
+
+func (*Condition_ValueIs) isCondition_Kind() {}
 
 type Bound struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -2095,7 +2111,8 @@ type ChangesRequest struct {
 	//	*ChangesRequest_Timestamp
 	//	*ChangesRequest_Cursor
 	From isChangesRequest_From `protobuf_oneof:"from"`
-	// Feed entries to visit at most (1 to 1000).
+	// Feed entries to visit at most (1 to 1000). A page also ends at about
+	// 4 MiB of records.
 	Limit uint32 `protobuf:"varint,8,opt,name=limit,proto3" json:"limit,omitempty"`
 	// Where a round starting with this page ends; absent: the replica's
 	// resolved timestamp.
@@ -5099,13 +5116,14 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x03key\x18\x02 \x01(\v2\x0e.zeta.v1.TupleR\x03key\"6\n" +
 	"\bIndexDef\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
-	"\x06unique\x18\x02 \x01(\bR\x06unique\"\x8f\x01\n" +
+	"\x06unique\x18\x02 \x01(\bR\x06unique\"\xac\x01\n" +
 	"\tCondition\x12\x1f\n" +
 	"\n" +
 	"version_is\x18\x01 \x01(\x04H\x00R\tversionIs\x12(\n" +
 	"\x06exists\x18\x02 \x01(\v2\x0e.zeta.v1.EmptyH\x00R\x06exists\x12/\n" +
 	"\n" +
-	"not_exists\x18\x03 \x01(\v2\x0e.zeta.v1.EmptyH\x00R\tnotExistsB\x06\n" +
+	"not_exists\x18\x03 \x01(\v2\x0e.zeta.v1.EmptyH\x00R\tnotExists\x12\x1b\n" +
+	"\bvalue_is\x18\x04 \x01(\fH\x00R\avalueIsB\x06\n" +
 	"\x04kind\"\x9b\x01\n" +
 	"\x05Bound\x12.\n" +
 	"\tunbounded\x18\x01 \x01(\v2\x0e.zeta.v1.EmptyH\x00R\tunbounded\x12,\n" +
@@ -5675,6 +5693,7 @@ func file_zeta_v1_zeta_proto_init() {
 		(*Condition_VersionIs)(nil),
 		(*Condition_Exists)(nil),
 		(*Condition_NotExists)(nil),
+		(*Condition_ValueIs)(nil),
 	}
 	file_zeta_v1_zeta_proto_msgTypes[6].OneofWrappers = []any{
 		(*Bound_Unbounded)(nil),

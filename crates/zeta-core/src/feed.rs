@@ -23,9 +23,9 @@ use std::ops::Bound;
 use crate::db::{Db, read_record};
 use crate::error::{Error, Result};
 use crate::layout;
-use crate::limits::MAX_SCAN_LIMIT;
+use crate::limits::{MAX_SCAN_BYTES, MAX_SCAN_LIMIT};
 use crate::tuple::Tuple;
-use crate::types::{Change, ChangesFrom, ChangesPage, ChangesRequest, in_bounds};
+use crate::types::{Change, ChangesFrom, ChangesPage, ChangesRequest, Record, in_bounds};
 
 const CURSOR_FORMAT: u8 = 2;
 const CURSOR_HEAD: usize = 29;
@@ -217,11 +217,13 @@ impl Db {
         };
         let mut changes = Vec::new();
         let mut visited = 0u32;
+        // A page fits in a response, whatever the records' size.
+        let mut bytes = 0;
         let mut last = None;
         // Whether an entry follows the last one visited.
         let mut more = false;
         at.view.scan(lo, hi, false, |k, v| {
-            if visited == req.limit {
+            if visited == req.limit || bytes >= MAX_SCAN_BYTES {
                 more = true;
                 return Ok(false);
             }
@@ -257,6 +259,7 @@ impl Db {
                 after: Some(k.to_vec()),
             }
             .encode();
+            bytes += 64 + pk.size() + cursor.len() + record.as_ref().map_or(0, Record::size);
             changes.push(Change {
                 pk,
                 ts,

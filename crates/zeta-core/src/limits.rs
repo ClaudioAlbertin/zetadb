@@ -34,6 +34,7 @@ pub const LIMIT_NAMES: &[&str] = &[
     "snapshot size",
     "changes per add",
     "batch size",
+    "request size",
     "time to live",
 ];
 

@@ -192,8 +192,8 @@ _, err := db.Write(ctx, zeta.Put{
 - **`Keys`** replaces the record's whole set of index keys. Unset, it leaves
   them as they are. `zeta.Keys()` is the empty set, and so is
   `zeta.Keys(ks...)` of an empty slice.
-- **`Cond`** is `NotExists()`, `Exists()` or `VersionIs(v)`; unset, none. If
-  it does not hold, nothing changes and the call fails with
+- **`Cond`** is `NotExists()`, `Exists()`, `VersionIs(v)` or `ValueIs(b)`;
+  unset, none. If it does not hold, nothing changes and the call fails with
   `ErrConditionFailed`. See
   [conditions](client.md#conditions-insert-only-and-compare-and-set) and the
   compare-and-set loop in the tour.
@@ -371,7 +371,8 @@ deleted, err := db.DeletePrefix(ctx, "orders", zeta.Tuple{uint64(42)})
 deleted, err = db.DeleteRange(ctx, "orders", start, end)
 ```
 
-None is atomic as a whole. `WriteMany` returns an error itself only if it
+None is atomic as a whole, and writes run in no particular order, not even
+two of the same record. `WriteMany` returns an error itself only if it
 sent nothing, so look at each result's `Err` too. After an error, `Load` and
 the deletes also return how many writes they know were applied. The client's timeout
 applies to each batch of a `Load` and each step of a delete, and the context

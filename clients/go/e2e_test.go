@@ -249,6 +249,35 @@ func TestSetTTL(t *testing.T) {
 	is(t, err, zeta.ErrNotFound)
 }
 
+// A write can depend on a record's exact value: alone, in a batch and in a
+// transaction.
+// spec: R-API-1, R-API-8, R-TXN-1
+func TestValueIs(t *testing.T) {
+	t.Parallel()
+	c, ctx := start(t, 1, 3).connect(t), t.Context()
+	ok(t, c.CreateKeyspace(ctx, "k"))
+	pk := zeta.Tuple{"order"}
+	put := func(value, when string) zeta.Put {
+		return zeta.Put{Keyspace: "k", PK: pk, Value: []byte(value), Cond: zeta.ValueIs([]byte(when))}
+	}
+	_, err := c.Write(ctx, put("open", "")) // No record has no value.
+	is(t, err, zeta.ErrConditionFailed)
+	must(c.Put(ctx, "k", pk, []byte("open")))(t)
+	must(c.Write(ctx, put("paid", "open")))(t)
+	for _, v := range []string{"open", "pai", "paid ", ""} {
+		_, err := c.Write(ctx, put("sent", v))
+		is(t, err, zeta.ErrConditionFailed)
+	}
+	out := must(c.WriteMany(ctx, []zeta.WriteOp{put("sent", "open")}))(t)
+	is(t, out[0].Err, zeta.ErrConditionFailed)
+	when := func(v string) []zeta.TxnCondition {
+		return []zeta.TxnCondition{{Keyspace: "k", PK: pk, Cond: zeta.ValueIs([]byte(v))}}
+	}
+	_, err = c.Txn(ctx, zeta.Txn{Conditions: when("open"), Ops: []zeta.WriteOp{zeta.Delete{Keyspace: "k", PK: pk}}})
+	is(t, err, zeta.ErrConditionFailed)
+	must(c.Txn(ctx, zeta.Txn{Conditions: when("paid"), Ops: []zeta.WriteOp{zeta.Delete{Keyspace: "k", PK: pk}}}))(t)
+}
+
 // spec: R-TXN-1, R-TXN-4, R-TXN-6
 func TestTransactions(t *testing.T) {
 	t.Parallel()

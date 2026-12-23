@@ -54,8 +54,8 @@ pub(super) struct Conn {
 pub(super) struct CallError {
     /// Whether the request may have reached the server.
     pub(super) sent: bool,
-    /// Whether the server itself answered with the error, so the
-    /// connection is healthy.
+    /// Whether the connection is healthy: the server itself answered with
+    /// the error, or the request was refused before it was sent.
     pub(super) answered: bool,
     pub(super) err: Error,
 }
@@ -143,8 +143,9 @@ impl Conn {
         let mut frame = BytesMut::new();
         // This client follows leaders itself: redirect it, never forward.
         wire::request_frame(&mut frame, id, true, req);
+        // The server would close the connection on it (R-WIRE-1), failing
+        // whatever else waits there.
         if frame.len() > MAX_FRAME_BODY {
-            // The server would close the connection on it.
             return Err(CallError {
                 sent: false,
                 answered: true,

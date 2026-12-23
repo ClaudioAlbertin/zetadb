@@ -147,7 +147,7 @@ func TestEveryErrorHasAKind(t *testing.T) {
 func TestEveryFieldIsHandled(t *testing.T) {
 	known := map[string]string{
 		"Component":             "null bytes string i64 u64 f64 bool uuid timestamp",
-		"Condition":             "version_is exists not_exists",
+		"Condition":             "version_is exists not_exists value_is",
 		"Bound":                 "unbounded included excluded",
 		"IndexKey":              "index key",
 		"IndexDef":              "name unique",

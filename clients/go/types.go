@@ -75,6 +75,7 @@ type Record struct {
 type Condition struct {
 	kind    condKind
 	version uint64
+	value   string
 }
 
 type condKind uint8
@@ -82,12 +83,17 @@ type condKind uint8
 const (
 	condNone condKind = iota
 	condVersionIs
+	condValueIs
 	condExists
 	condNotExists
 )
 
 // VersionIs holds if the record exists and its version is still v.
 func VersionIs(v uint64) Condition { return Condition{kind: condVersionIs, version: v} }
+
+// ValueIs holds if the record exists and its whole value is v, byte for byte.
+// It does not notice that a value was changed and changed back.
+func ValueIs(v []byte) Condition { return Condition{kind: condValueIs, value: string(v)} }
 
 // Exists holds if the record exists.
 func Exists() Condition { return Condition{kind: condExists} }

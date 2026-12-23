@@ -220,8 +220,8 @@ type batchedWrite struct {
 
 // writeManyIn sends writes, all of range rng, as batches in its session,
 // and puts each one's result in out. Each batch takes as many sequence
-// numbers as are free and writes as fit in a request, at least one, so concurrent batches never wait on
-// each other's (R-API-6, R-API-8). Each write is retried, and fails, as one
+// numbers as are free and writes as fit in a request, at least one, so
+// concurrent batches never wait on each other's (R-API-6, R-API-8). Each write is retried, and fails, as one
 // sent alone would be. After an error, writes without a result in out have
 // failed with it.
 func (c *Client) writeManyIn(ctx context.Context, rng uint32, rest []*batchedWrite, out []*WriteResult, deadline time.Time) error {

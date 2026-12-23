@@ -6812,7 +6812,62 @@ that competes with every `add`.
 **Wire and log format.** A new request (29), transaction operation (6) and
 log operation (9). Nothing existing changes.
 
-## E-0215 · 2026-12-23 · Decision · Client libraries live together, in `clients/`
+## E-0215 · 2026-12-23 · Decision · A condition on a record's value
+
+R-API-1 gains `value == v`. A client that knows what the value should be,
+such as a status or the owner of a lock, had to read the record to learn
+its version, though the server reads the record anyway to check the
+condition.
+
+- **The whole value, byte for byte.** Values stay opaque. Prefixes,
+  comparisons and fields within a value would each make the server know
+  more about what is in them.
+- **As long as a value.** A smaller limit was considered, since the
+  expected value goes through the log with the write. The owner preferred
+  no second limit: it costs no more than writing a value of that size.
+- **A failure reports the version, not the value,** as the other
+  conditions do. A value can be large, and most callers know what they
+  expected.
+- **It does not see that a value changed and changed back.** `version == v`
+  does.
+
+**Wire and log format.** A condition has a new kind (4). Nothing existing
+changes.
+
+A range condition, that a scan would still find the same records, is the
+gap that remains (T-102).
+
+## E-0216 · 2026-12-23 · Discovery · Large bulk writes never went through
+
+A node closes a connection that sends a request over the frame limit
+(R-WIRE-1), as it cannot answer what it has not read. The client did not
+know the limit. A `write_many` or bulk load of up to 1000 writes is over it
+from about 8 KiB a value, so it failed: each attempt lost the connection,
+with every other request on it, and was tried again until the deadline,
+which reported that the writes might have been applied. A review of
+`value == v`, which can double a request's size, found it.
+
+- **Bulk writes are split by size,** at about 4 MiB a request. That is
+  what one log entry takes, so larger requests would save nothing.
+- **What cannot be split is refused by the client,** before it is sent, as
+  over a limit named `request size`. Any client has to do this itself.
+
+## E-0217 · 2026-12-23 · Discovery · Pages could be too large to send
+
+A client refuses a response over the frame limit of 8 MiB by closing the
+connection, and asks again, for the same page. Two kinds of page could get
+that large, found by asking what a higher value limit would break:
+
+- **Change feed pages** had no limit in bytes, only 256 entries. Records of
+  32 KiB and up could stop a subscription for good.
+- **Scans and `get_many`** counted only values towards their 4 MiB. A
+  record may have 64 index keys of 1 KiB, so a page of small values could
+  hold 64 MiB of keys.
+
+All three now end at 4 MiB of records, keys included (`Record::size`, which
+estimates on the high side). A page then holds under 4 MiB plus one record.
+
+## E-0218 · 2026-12-23 · Decision · Client libraries live together, in `clients/`
 
 The Rust client moved from `crates/zeta-client` to `clients/rust`, to make
 room for clients in other languages beside it. The owner chose this over a
@@ -6824,7 +6879,7 @@ and every client in one commit, and each client is tested against the
 server it was built with. The crate keeps its name and stays in the
 workspace. Entries before this one name the old path.
 
-## E-0216 · 2026-12-23 · Decision · A Go client, kept in step with the Rust one
+## E-0219 · 2026-12-23 · Decision · A Go client, kept in step with the Rust one
 
 The owner asked for a Go client, and for it to be maintained like the Rust
 one. Affects R-WIRE-4, R-WIRE-6 (new), R-API-8, Q-15.
@@ -6861,13 +6916,9 @@ A change in behaviour with no change of form still depends on the review.
 - `Put.Keys` is a pointer to a set. A nil slice and an empty one look alike
   in Go, and here they would mean "leave the index keys" and "remove them".
 
-**A bug found on the way.** A `write_many` whose values together passed 8 MiB
-was sent as one frame. The server closes the connection on such a frame, so
-the client tried again until its deadline and then reported every write as
-unknown. A `load` into one range always failed so once its records averaged
-over 8 KiB. Both clients now split a batch at about 4 MiB, and refuse at once
-a request that no frame holds, such as a transaction of nine values of 1 MiB.
-The tests had only used small values.
+**What `main` gained meanwhile.** Both sides found that a large `write_many`
+filled more than a frame (E-0216). The fix on `main` is kept for Rust, and Go
+splits and refuses alike.
 
 **`SetTTL` with none.** `set_ttl` (R-API-10) reached `main` while this was
 under way. In Go no time to live is written as zero, as in a `Put`. The call

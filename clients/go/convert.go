@@ -103,6 +103,8 @@ func (c Condition) encode() *pb.Condition {
 	switch c.kind {
 	case condVersionIs:
 		return &pb.Condition{Kind: &pb.Condition_VersionIs{VersionIs: c.version}}
+	case condValueIs:
+		return &pb.Condition{Kind: &pb.Condition_ValueIs{ValueIs: []byte(c.value)}}
 	case condExists:
 		return &pb.Condition{Kind: &pb.Condition_Exists{Exists: &pb.Empty{}}}
 	case condNotExists:

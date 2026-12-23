@@ -425,6 +425,15 @@ enum Seen {
     Txn(TxnSeen),
 }
 
+/// A condition on a record's version, or on its being a small number, as
+/// the values that adds work on are.
+fn version_or_value(rng: &mut SimRng) -> Condition {
+    match rng.range(1, 40) {
+        v @ ..=30 => Condition::VersionIs(v),
+        v => Condition::ValueIs(encode_number(v as i64 - 35).to_vec()),
+    }
+}
+
 /// A transaction's result with errors by kind.
 type TxnSeen = Result<
     Result<Vec<WriteOutcome>, Vec<(TxnPart, std::mem::Discriminant<Error>)>>,
@@ -1578,7 +1587,7 @@ impl Sim {
                     cond: match rng.below(3) {
                         0 => Condition::Exists,
                         1 => Condition::NotExists,
-                        _ => Condition::VersionIs(rng.range(1, 40)),
+                        _ => version_or_value(rng),
                     },
                 })
                 .collect();
@@ -1656,7 +1665,7 @@ impl Sim {
         }
         let cond = match rng.below(4) {
             0 => Some(Condition::NotExists),
-            1 => Some(Condition::VersionIs(rng.range(1, 40))),
+            1 => Some(version_or_value(rng)),
             _ => None,
         };
         // Room for the attempt tag, added when the request is sent; or,

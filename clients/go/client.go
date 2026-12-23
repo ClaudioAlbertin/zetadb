@@ -443,9 +443,9 @@ func (c *Client) Scan(ctx context.Context, req ScanRequest) (*ScanPage, error) {
 }
 
 // WriteMany performs many single writes, in any keyspaces, and returns each
-// one's result in the order of ops. It is not atomic as a group: use
-// [Client.Txn] for that. Each write is applied at most once. At most
-// [MaxBatchOps].
+// one's result in the order of ops. They run in no particular order, not even
+// two of the same record, and are not atomic as a group: use [Client.Txn] for
+// either. Each write is applied at most once. At most [MaxBatchOps].
 //
 // An error in place of the results means that none of them was sent.
 func (c *Client) WriteMany(ctx context.Context, ops []WriteOp) ([]WriteResult, error) {
@@ -492,8 +492,9 @@ func (c *Client) WriteMany(ctx context.Context, ops []WriteOp) ([]WriteResult, e
 	return out, nil
 }
 
-// Load performs any number of writes: batches of [MaxBatchOps], a few in
-// flight at once, each with the client's timeout. It stops at the first
+// Load performs any number of writes, in no particular order: batches of up to
+// [MaxBatchOps] and a few megabytes, some in flight at once, each with the
+// client's timeout. It stops at the first
 // write that fails, and returns its error; the writes before it, and some
 // after, may have been applied. It returns how many it knows were. What ops
 // yields must not change until Load returns: a buffer used again for the
@@ -515,11 +516,14 @@ func (c *Client) Load(ctx context.Context, ops iter.Seq[WriteOp]) (uint64, error
 	for {
 		for more && failed == nil && inFlight < loadInFlight {
 			var batch []WriteOp
-			for len(batch) < MaxBatchOps {
+			for size := 0; len(batch) < MaxBatchOps && size < maxBatchBytes; {
 				op, ok := next()
 				if !ok {
 					more = false
 					break
+				}
+				if p, is := op.(Put); is {
+					size += len(p.Value)
 				}
 				batch = append(batch, op)
 			}

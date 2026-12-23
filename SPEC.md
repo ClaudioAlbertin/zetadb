@@ -222,7 +222,7 @@ possible (§4.3).
 | Max range ids in a cluster | 65,536 *(tbd)*, for the same reason; provisional until splits (E-0081) |
 | Max keys per record (all indexes together) | 64 *(tbd)* |
 | Max conditions plus operations per transaction | 256 *(tbd)* |
-| Max scan page size | 1000 records or 4 MiB, whichever comes first *(tbd)* |
+| Max page size of a scan, a `get_many` or a change feed | 1000 records or 4 MiB with their keys, whichever comes first *(tbd)* |
 | Max client sessions (R-API-6), per range | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
 | Time to live of a record (R-API-9) | 1 ms to 100 years *(tbd)* |
@@ -276,8 +276,13 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     range appears once for each key.
   - **`create_keyspace` and `create_index`** are idempotent when the definition
     is identical, and fail with `AlreadyExists` when it differs.
-- **R-API-1** `cond` is an optional precondition: `version == v`, `exists`, or
-  `not_exists`. This makes compare-and-set possible without a transaction.
+- **R-API-1** `cond` is an optional precondition: `version == v`,
+  `value == v`, `exists`, or `not_exists`. This makes compare-and-set
+  possible without a transaction.
+  - [PROPOSED] **`value == v`** (E-0215) holds if the record exists and its
+    whole value is `v`, byte for byte. `v` may be as long as a value
+    (§2.3). A condition that fails reports the record's current version,
+    not its value.
 - **R-API-2** Every single operation is **atomic**, including all of its
   index-entry changes, even when those entries live in other partitions.
 - **R-API-3** Every request has a client deadline. The server MUST drop work
@@ -362,9 +367,10 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     operations (`put`, `add_keys`, `remove_keys`, `delete`, `add`,
     `set_ttl`), in any keyspaces. Each succeeds or fails on its own and has its own
     result, in the order of `ops`; the group is not atomic, which is what
-    `txn` is for. Each is idempotent within the client's session
-    (R-API-6). The client sends the writes of each range in one
-    request, or in several if they would not fit in a frame (R-WIRE-1).
+    `txn` is for, and its operations run in no particular order. Each is
+    idempotent within the client's session (R-API-6). The client sends one
+    request per range, or several where one would be too large
+    (R-WIRE-1).
   - **Bulk load** is `write_many` in large batches, several in flight at
     once, through the Raft log like any write. Replication, secondary
     indexes and change feeds (§3.5) treat loaded records like any others.
@@ -650,7 +656,7 @@ keeps the guarantee of R-CONS-1.
     (Prometheus's text format, R-OBS-1) and `/status` (plain text,
     R-OBS-3). A node that cannot open it still serves data.
 - **R-WIRE-4** [OPEN] Which client languages, and in what order. Rust and Go
-  exist (E-0216); then likely TypeScript, Java and Python.
+  exist (E-0219); then likely TypeScript, Java and Python.
 - **R-WIRE-6** [PROPOSED] **Every client library is complete.** Each offers
   every operation of §3 meant for applications, with the same guarantees,
   retries and errors (R-API-5, R-API-6, R-CONS-3..6, R-CDC-1..4), in the form
@@ -718,7 +724,7 @@ version.
   - (E-0140) Any replica serves a page of a feed from what it has
     resolved, and sends one it cannot to the leader as R-WIRE-2 does. A
     node reads a bounded number of pages at once and refuses others as
-    `OVERLOADED`.
+    `OVERLOADED`. A page is bounded in entries and in bytes (§2.3).
 - **R-CDC-7** [DECIDED] **Clients keep their cursors** (E-0122). The server
   stays stateless: it keeps no subscriptions and no consumer positions, and a
   consumer resumes by presenting the last cursor it processed. Durable named
@@ -1505,7 +1511,7 @@ tier.
 | Q-18 | Cross-range consistency without special clocks | §6.3 | Decided: serializable with no stale reads, R-CONS-1, R-CONS-7, R-TXN-7 (E-0024) |
 | Q-13 | CDC cursors: stored by the client or server-side subscriptions | §3.5 | Decided: the client (R-CDC-7, E-0122) |
 | Q-14 | Optimistic interactive transactions | §3.3 | Open, later |
-| Q-15 | Client languages | §3.4 | Open; Rust and Go exist (E-0216) |
+| Q-15 | Client languages | §3.4 | Open; Rust and Go exist (E-0219) |
 | Q-16 | Co-located indexes | §6.2 | Open, after the W6 benchmarks |
 | Q-17 | Should CDC events include the previous value? | §3.5 | Proposed: no, the feed delivers latest states (R-CDC-2, E-0131) |
 | Q-19 | Backups and point-in-time recovery: required before anyone runs critical production data on Zeta | — | Open |

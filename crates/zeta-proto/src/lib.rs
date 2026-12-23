@@ -186,6 +186,7 @@ pub fn cond_to_pb(c: &Option<Condition>) -> Option<pb::Condition> {
     c.as_ref().map(|c| pb::Condition {
         kind: Some(match c {
             Condition::VersionIs(v) => Kind::VersionIs(*v),
+            Condition::ValueIs(v) => Kind::ValueIs(Bytes::copy_from_slice(v)),
             Condition::Exists => Kind::Exists(pb::Empty {}),
             Condition::NotExists => Kind::NotExists(pb::Empty {}),
         }),
@@ -198,6 +199,7 @@ pub fn cond_from_pb(c: Option<pb::Condition>) -> Result<Option<Condition>, Error
     Ok(Some(
         match c.kind.ok_or_else(|| bad("empty condition"))? {
             Kind::VersionIs(v) => Condition::VersionIs(v),
+            Kind::ValueIs(v) => Condition::ValueIs(v.to_vec()),
             Kind::Exists(_) => Condition::Exists,
             Kind::NotExists(_) => Condition::NotExists,
         },
@@ -1234,7 +1236,7 @@ mod tests {
                     keyspace: "a".into(),
                     pk: tuple![2u64],
                     ttl_ms: None,
-                    cond: None,
+                    cond: Some(Condition::ValueIs(vec![1, 2])),
                 },
             ],
         };
