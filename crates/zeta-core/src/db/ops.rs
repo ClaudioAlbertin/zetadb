@@ -4,13 +4,13 @@
 use crate::catalog::{Catalog, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout;
-use crate::limits::{MAX_KEY_BYTES, MAX_KEYS_PER_RECORD, MAX_VALUE_BYTES};
+use crate::limits::{MAX_KEY_BYTES, MAX_KEYS_PER_RECORD};
 use crate::lsm::WriteView;
 use crate::record::StoredRecord;
 use crate::tuple::Tuple;
 use crate::types::{
-    Condition, IndexKey, Target, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
-    apply_add, check_add, check_ttl, encode_number,
+    IndexKey, Target, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome, apply_add,
+    check_add, check_ttl, encode_number,
 };
 
 use super::changes::{ChangeAt, note_change, unnote_change};
@@ -79,7 +79,6 @@ fn condition_record(
     ts: u64,
 ) -> Result<Option<StoredRecord>> {
     let ks = cat.get(&c.keyspace)?;
-    c.cond.check()?;
     let pk_enc = match &c.target {
         Target::Pk(pk) => encode_key(pk)?,
         Target::Unique { index, key } => {
@@ -167,14 +166,8 @@ pub(super) fn apply(
     };
     let pk_enc = encode_key(pk)?;
     // Stateless validation.
-    cond.as_ref().map_or(Ok(()), Condition::check)?;
     let request_keys = match op {
-        WriteOp::Put { value, keys, .. } => {
-            if value.len() > MAX_VALUE_BYTES {
-                return Err(Error::LimitExceeded("value size"));
-            }
-            keys.as_ref().map(|k| resolve_keys(ks, k)).transpose()?
-        }
+        WriteOp::Put { keys, .. } => keys.as_ref().map(|k| resolve_keys(ks, k)).transpose()?,
         WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => {
             Some(resolve_keys(ks, keys)?)
         }

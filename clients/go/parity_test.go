@@ -109,7 +109,7 @@ func TestSameLimitsAsRust(t *testing.T) {
 		{"crates/zeta-core/src/limits.rs", "SESSION_WINDOW", sessionWindow},
 		{"crates/zeta-core/src/layout.rs", "META_RANGE", metaRange},
 		{"crates/zeta-core/src/hlc.rs", "LOGICAL_BITS", logicalBits},
-		{"crates/zeta-proto/src/lib.rs", "MAX_FRAME_BODY", maxFrameBody},
+		{"crates/zeta-proto/src/lib.rs", "DEFAULT_REQUEST_BYTES", defaultRequestBytes},
 		{"crates/zeta-proto/src/lib.rs", "FRAME_TAG", frameTag},
 		{"clients/rust/src/subscribe.rs", "SUBSCRIPTION_CURSOR", subscriptionCursor},
 	} {
@@ -176,7 +176,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 			"remove_keys delete get get_by scan txn register_session add topology changes nodes " +
 			"get_many write_many delete_range set_ttl cross",
 		"TopologyRequest":        "keyspaces",
-		"TopologyResponse":       "ranges leaders placements",
+		"TopologyResponse":       "ranges leaders placements max_request_bytes",
 		"Placement":              "keyspace range",
 		"NodesRequest":           "action slots zone",
 		"NodesResponse":          "nodes",

@@ -20,8 +20,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
 
@@ -483,10 +481,6 @@ func (c *Client) WriteMany(ctx context.Context, ops []WriteOp) ([]WriteResult, e
 		req := e.write(op).alone
 		if e.err != nil {
 			return nil, e.err
-		}
-		if proto.Size(req) > maxWriteSize {
-			results[i] = &WriteResult{Err: overLimit("request size")}
-			continue
 		}
 		rng, err := c.rangeOf(ctx, deadline, op.keyspace())
 		if err != nil {

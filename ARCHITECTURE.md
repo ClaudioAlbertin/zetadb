@@ -24,7 +24,8 @@
 - Records can be given a time to live, after which no read or write finds
   them, and the range's log deletes them in the background (R-API-9).
   `set_ttl` changes it without the value (R-API-10).
-- Values are up to 1 MiB, or what `--max-value-size` says, at most 4 MiB.
+- Values are up to 1 MiB, or what `--max-value-size` says; the sizes of
+  requests and of the budgets they share follow from it.
 - Change feeds can be followed over several keyspaces at once, from any
   replica. Deletions stay in the feed for `--cdc-retention` (a day by
   default, an hour while the disk is nearly full).
@@ -192,7 +193,7 @@ the simulator (§6).
 
 What applications import lives in `clients/`, one folder per language:
 `zeta-client` is `clients/rust`, and `clients/go` a Go module (§2.1). What runs as a program, and the
-libraries behind it, lives in `crates/` (E-0219).
+libraries behind it, lives in `crates/` (E-0220).
 
 ```mermaid
 flowchart BT
@@ -267,7 +268,7 @@ its I/O, time and randomness as inputs.
 
 ### 2.1 The Go client
 
-`clients/go` is the Rust client's counterpart (R-WIRE-6, E-0220) and works
+`clients/go` is the Rust client's counterpart (R-WIRE-6, E-0221) and works
 the same way (§1.2). Its only dependency is Go's protobuf library.
 
 | File | Holds | In the Rust client |
@@ -610,6 +611,9 @@ node (`LogStore`) shared by all Raft groups:
 - Records carry a group id. Each group reads and appends through its own
   `RaftLog` handle, and one flush makes every group's appends durable.
 - A segment is deleted once no group needs an entry in it.
+- Entries appended together go into records of at most about a segment
+  each, or of one entry. No record may exceed 2 GiB: recovery takes one
+  for a torn write (E-0219), so writing it is an assertion.
 - Writes zero-fill up to 1 MiB ahead of the last record (`RUNWAY`), so a
   synced write rarely grows the file and its fsync need not commit a new
   size (E-0116). Replay stops at an all-zero tail.
@@ -1029,7 +1033,7 @@ limit.
 - The pacer takes the time as an argument, so it is deterministic
   (E-0071).
 - A write waiting in the pacer holds its bytes of the node's queued-bytes
-  budget (256 MiB) but no place in the input queue, so its body counts
+  budget (section 5) but no place in the input queue, so its body counts
   against memory while reads still get in.
 - **Quorum debt.** Followers report their debt to the leader once per
   heartbeat interval (a `PeerStatus` peer message). A commit waits for a
@@ -1644,9 +1648,10 @@ varint length and one `Frame` (E-0192):
 ```
 
 The reader checks the length against a limit chosen by the frame's first
-byte, the tag of its `oneof` field (`node_frame_limit`): 10 MiB for a
-request, 32 MiB for a replica message and only after the hello, 1 KiB for
-a hello or probe. It does so before reading the rest of the body. Requests
+byte, the tag of its `oneof` field (`node_frame_limit`): the limit of section 5 for a
+client's request, 1 KiB for a hello or probe, and after a hello 2 GiB for
+replica messages, and for requests another node passes on what the highest
+setting allows, as its settings may differ. It does so before reading the rest of the body. Requests
 carry their own `id` (`fixed64`), which the response echoes; they are
 multiplexed and may complete out of order. Nodes decode every frame as
 `ipb::NodeFrame`, a superset of the public `pb::Frame`:
@@ -1698,8 +1703,9 @@ refuses or delays work instead of running out of memory.
 
 | Resource | Bound | When exceeded |
 |---|---|---|
-| Value size | 1 MiB (`--max-value-size`, up to 4 MiB), checked by the node that runs the request (`Call::check_value_size`); 4 MiB, checked again as the log is applied, where every replica must decide alike | `LimitExceeded` |
-| Frame size | 10 MiB (between nodes: 32 MiB, an append of 4 MiB plus one entry, or a snapshot chunk) | connection closed |
+| Value size | 1 MiB (`--max-value-size`, up to 1000 MiB), checked by the node that runs the request (`Call::check_value_size`), never as the log is applied | `LimitExceeded` |
+| Request from a client | 10 MiB, or twice the value size and 2 MiB (`max_request_bytes`). A client asks a node for it once per connection, before it sends more than 10 MiB (`Conn::takes`) | connection closed |
+| Other frames | 2 GiB, the most a protobuf message can have; read into a buffer that grows as bytes arrive. An append is up to 4 MiB of entries plus one more, a snapshot chunk about 1 MiB plus one record | connection closed |
 | Requests in flight per connection | 1024 | server stops reading the socket (TCP backpressure) |
 | Client connections per node; those of other nodes do not count | 4096 | `Overloaded` to the first request, without a hint, and the connection is closed |
 | Client requests in flight per node, on any path (lease reads included) | 16384 (`input_queue`) | `Overloaded`, immediately, without a hint |
@@ -1707,10 +1713,10 @@ refuses or delays work instead of running out of memory.
 | Writes per proposal | 1024 ops or 4 MiB | the rest go in the next proposal |
 | Log-writer queue | 1024 jobs, at most 256 per fsync | the replica thread blocks |
 | Log acknowledged but not fsynced (`--ack memory` only) | the queue's 1024 jobs plus one batch; pacing starts at 512 | the replica thread blocks on the full queue |
-| Queued client request bytes | 256 MiB per node, in the input queue or waiting in the pacer | `Overloaded` |
+| Queued client request bytes | 256 MiB per node, or two of the largest requests if that is more, in the input queue or waiting in the pacer | `Overloaded` |
 | Peer send queue | 4096 messages | dropped; Raft retransmits |
 | Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |
-| Raft in flight | 256 appends, 256 MiB uncommitted | proposals rejected |
+| Raft in flight | 256 appends, 256 MiB uncommitted, or two of the largest requests if that is more | proposals rejected |
 | Log size | 1 GiB | leader compacts even if a follower then needs a snapshot |
 | Request deadline | client-set, default 5 s | `DeadlineExceeded`; expired writes are never applied |
 | Scan page | 1000 records, 4 MiB of them (`Record::size`: values and keys), or 1000 expired records passed over | page ends; cursor returned |
@@ -1720,7 +1726,7 @@ refuses or delays work instead of running out of memory.
 | Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed disk budget | free space checked every 10 s | under 10% free, retention at most an hour |
-| Bulk requests | 1000 keys per `get_many`, 1000 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `write_many` at about 4 MiB per request and refuses what cannot be split and is over the frame size (`request size`); a full `get_many` response is continued by the client at the same timestamp |
+| Bulk requests | 1000 keys per `get_many`, 1000 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `write_many` at about 4 MiB per request and refuses what cannot be split and is over the node's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |

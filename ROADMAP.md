@@ -383,7 +383,7 @@ Still to do:
   human-gated). What we learned from TigerBeetle stays in
   `research/tigerbeetle.md`.
 
-- **Go client.** Done, in `clients/go` (E-0220): everything the Rust client
+- **Go client.** Done, in `clients/go` (E-0221): everything the Rust client
   does, but for reading a single page of a feed, and kept in step with it
   (R-WIRE-6). Left: tagging releases, once
   Zeta has any.

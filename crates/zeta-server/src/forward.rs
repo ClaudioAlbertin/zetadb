@@ -17,7 +17,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use zeta_core::Error;
 use zeta_proto::ipb::{self, node_frame::Body};
-use zeta_proto::{self as wire, MAX_FRAME_BODY, pb};
+use zeta_proto::{self as wire, MAX_MESSAGE_BYTES, pb};
 
 use crate::net::node_frame;
 
@@ -78,7 +78,7 @@ impl Conn {
                 if wr.write_all(&buf).await.is_err() {
                     return;
                 }
-                buf.clear();
+                wire::clear_buffer(&mut buf);
             }
         })
         .abort_handle();
@@ -88,7 +88,8 @@ impl Conn {
         let reader = tokio::spawn(async move {
             let mut rd = BufReader::with_capacity(64 << 10, rd);
             loop {
-                let Some(body) = crate::net::read_frame(&mut rd, |_| MAX_FRAME_BODY).await else {
+                let Some(body) = crate::net::read_frame(&mut rd, |_| MAX_MESSAGE_BYTES).await
+                else {
                     break;
                 };
                 let Ok(pb::Frame {
@@ -303,7 +304,7 @@ mod tests {
             let mut rd = BufReader::new(rd);
             // Its hello, which tells it from a client, then the request.
             let mut next = async || {
-                crate::net::read_frame(&mut rd, |_| MAX_FRAME_BODY)
+                crate::net::read_frame(&mut rd, |_| MAX_MESSAGE_BYTES)
                     .await
                     .unwrap()
             };

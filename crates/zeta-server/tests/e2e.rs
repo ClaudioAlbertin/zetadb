@@ -3465,23 +3465,25 @@ async fn the_maximum_value_size_is_a_setting() {
     c.create_keyspace("k", &[]).await.unwrap();
     check(&c, "k", "k", DEFAULT_MAX_VALUE_BYTES).await;
 
-    // As high as it goes, over two ranges; then lower, on the same data.
+    // Larger than any fixed frame or buffer, over two ranges; then lower,
+    // on the same data.
+    const LARGE: usize = 16 << 20;
     let mut cfg = Config {
         ranges: 2,
-        max_value_bytes: MAX_VALUE_BYTES,
+        max_value_bytes: LARGE,
         ..single_node_config()
     };
     let server = Server::start(cfg.clone()).await.unwrap();
     let c = Client::connect(server.addr).await.unwrap();
     c.create_keyspace("a", &[]).await.unwrap();
     c.create_keyspace("b", &[]).await.unwrap();
-    check(&c, "a", "b", MAX_VALUE_BYTES).await;
+    check(&c, "a", "b", LARGE).await;
     server.stop().await;
     cfg.max_value_bytes = 1 << 10;
     let server = Server::start(cfg.clone()).await.unwrap();
     let c = Client::connect(server.addr).await.unwrap();
     let r = c.get("a", &tuple![1u64]).await.unwrap().unwrap();
-    assert_eq!(r.value.len(), MAX_VALUE_BYTES);
+    assert_eq!(r.value.len(), LARGE);
     check(&c, "a", "b", 1 << 10).await;
     server.stop().await;
 
@@ -3496,14 +3498,16 @@ async fn the_maximum_value_size_is_a_setting() {
 // spec: R-DATA-8, R-CONS-3
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
-    use zeta_core::limits::MAX_VALUE_BYTES;
+    const LARGE: usize = 16 << 20;
     use zeta_proto::{self as wire, pb};
     let (peers, data) = three_peers();
     let cfg = |id, max_value_bytes| Config {
         max_value_bytes,
+        // Large entries hold up heartbeats.
+        tick: Duration::from_millis(100),
         ..node_config(id, &peers, &data)
     };
-    let starts = (1..=3).map(|id| (id, cfg(id, MAX_VALUE_BYTES))).collect();
+    let starts = (1..=3).map(|id| (id, cfg(id, LARGE))).collect();
     let mut nodes = start_nodes(starts).await;
     let leader = wait_for_leader(&nodes).await;
     let seeds: Vec<String> = peers.values().cloned().collect();
@@ -3512,7 +3516,7 @@ async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
     let put = |pk: u64, byte: u8, cond: Option<Condition>| WriteOp::Put {
         keyspace: "k".into(),
         pk: tuple![pk],
-        value: vec![byte; MAX_VALUE_BYTES],
+        value: vec![byte; LARGE],
         keys: None,
         cond,
         ttl_ms: None,
@@ -3523,7 +3527,7 @@ async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
     nodes.insert(low, start_again(|| cfg(low, 1 << 10)).await);
     c.write(&put(2, 1, None)).await.unwrap();
     // It must find that the condition holds, as the leader did.
-    let is = Condition::ValueIs(vec![1; MAX_VALUE_BYTES]);
+    let is = Condition::ValueIs(vec![1; LARGE]);
     c.write(&put(1, 2, Some(is))).await.unwrap();
     let at = c.session_ts();
     for (pk, byte) in [(1u64, 2u8), (2, 1)] {
@@ -3538,12 +3542,167 @@ async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
             panic!("{:?}", r.result);
         };
         let value = r.record.unwrap().value;
-        assert!(value.len() == MAX_VALUE_BYTES && value.iter().all(|b| *b == byte));
+        assert!(value.len() == LARGE && value.iter().all(|b| *b == byte));
     }
     assert_eq!(nodes[&low].leader_of(0), leader, "a follower answered");
     for (_, n) in nodes {
         n.stop().await;
     }
+}
+
+/// A node passes a large request on to a leader with a lower limit, which
+/// refuses it like any: their connection, which other requests share,
+/// stays open.
+// spec: R-DATA-8, R-WIRE-1, R-WIRE-2
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_request_may_be_over_the_leaders_limit() {
+    use zeta_proto::{self as wire, pb};
+    let (peers, data) = three_peers();
+    let starts = (1..=3)
+        .map(|id| (id, node_config(id, &peers, &data)))
+        .collect();
+    let mut nodes = start_nodes(starts).await;
+    let leader = wait_for_leader(&nodes).await;
+    let c = Client::connect(peers[&leader].parse().unwrap())
+        .await
+        .unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let high = leader % 3 + 1;
+    nodes.remove(&high).unwrap().stop().await;
+    let cfg = || Config {
+        max_value_bytes: 16 << 20,
+        ..node_config(high, &peers, &data)
+    };
+    nodes.insert(high, start_again(cfg).await);
+    let put = |len| {
+        wire::write_op_to_pb(&WriteOp::Put {
+            keyspace: "k".into(),
+            pk: tuple![1u64],
+            value: vec![1; len],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        })
+    };
+    let addr = peers[&high].parse().unwrap();
+    let small = raw_call_retrying(addr, None, put(1)).await;
+    assert!(
+        matches!(small.result, Some(pb::response::Result::Write(_))),
+        "{:?}",
+        small.result
+    );
+    let large = raw_call_retrying(addr, None, put(16 << 20)).await;
+    let Some(pb::response::Result::Error(e)) = large.result else {
+        panic!("{:?}", large.result);
+    };
+    assert_eq!(
+        wire::error_from_pb(e),
+        Error::LimitExceeded("value size"),
+        "answered by the leader"
+    );
+    // A client that goes to the leader goes by the leader's limit, not by
+    // what another node would take.
+    let seeds: Vec<String> = [high, leader].iter().map(|id| peers[id].clone()).collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    let start = std::time::Instant::now();
+    let op = WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![2u64],
+        value: vec![1; 16 << 20],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    assert_eq!(
+        c.write(&op).await,
+        Err(Error::LimitExceeded("request size"))
+    );
+    assert!(start.elapsed() < Duration::from_secs(2), "without retries");
+    for (_, n) in nodes {
+        n.stop().await;
+    }
+}
+
+/// A client learns the largest request a node takes, and learns it again
+/// when it has changed: a larger one goes through once it may, and one
+/// that no longer may fails at once instead of at its deadline, and alone.
+// spec: R-DATA-8, R-WIRE-1, R-API-5
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_follow_a_change_of_the_request_size() {
+    const LARGE: usize = 16 << 20;
+    let port = free_port();
+    let data = temp_path();
+    let cfg = |max_value_bytes| Config {
+        listen: format!("127.0.0.1:{port}").parse().unwrap(),
+        data: data.clone(),
+        max_value_bytes,
+        ..single_node_config()
+    };
+    let put = |len| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![1u64],
+        value: vec![1; len],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let server = Server::start(cfg(1 << 20)).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let refused = Err(Error::LimitExceeded("request size"));
+    assert_eq!(c.write(&put(LARGE)).await, refused);
+    server.stop().await;
+    let server = start_again(|| cfg(LARGE)).await;
+    c.write(&put(LARGE)).await.unwrap();
+    server.stop().await;
+    let server = start_again(|| cfg(1 << 20)).await;
+    let start = std::time::Instant::now();
+    assert_eq!(c.write(&put(LARGE)).await, refused);
+    let r = c
+        .write_many(&[put(1), put(LARGE), put(2), put(3)])
+        .await
+        .unwrap();
+    assert!(r[0].is_ok() && r[2].is_ok() && r[3].is_ok(), "{r:?}");
+    assert_eq!(r[1], refused);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    server.stop().await;
+}
+
+/// The longest value there can be goes in, is compared, and is there after
+/// a restart. Needs about 15 GB of memory and 6 GB of disk, so it runs only
+/// when asked for.
+// spec: R-DATA-8, R-API-1
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs about 15 GB of memory"]
+async fn the_longest_value_possible_can_be_used() {
+    use zeta_core::limits::MAX_VALUE_BYTES;
+    let cfg = Config {
+        max_value_bytes: MAX_VALUE_BYTES,
+        ..single_node_config()
+    };
+    let server = Server::start(cfg.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let c = c.with_timeout(Duration::from_secs(120));
+    c.create_keyspace("k", &[]).await.unwrap();
+    let put = |byte: u8, cond| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![1u64],
+        value: vec![byte; MAX_VALUE_BYTES],
+        keys: None,
+        cond,
+        ttl_ms: None,
+    };
+    c.write(&put(1, None)).await.unwrap();
+    let is = Condition::ValueIs(vec![1; MAX_VALUE_BYTES]);
+    c.write(&put(2, Some(is))).await.unwrap();
+    server.stop().await;
+    let server = Server::start(cfg.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let c = c.with_timeout(Duration::from_secs(120));
+    let r = c.get("k", &tuple![1u64]).await.unwrap().unwrap();
+    assert!(r.value.len() == MAX_VALUE_BYTES && r.value.iter().all(|b| *b == 2));
+    server.stop().await;
+    std::fs::remove_dir_all(&cfg.data).unwrap();
 }
 
 /// A connection that breaks the framing, or sends what its state does not
@@ -3556,7 +3715,7 @@ async fn malformed_frames_close_the_connection() {
     let connect = || async { tokio::net::TcpStream::connect(server.addr).await.unwrap() };
     // A request longer than the limit, refused from its length.
     let mut too_long = vec![zeta_proto::FRAME_TAG];
-    let mut n = (zeta_proto::MAX_FRAME_BODY + 1) as u64;
+    let mut n = (zeta_proto::DEFAULT_REQUEST_BYTES + 1) as u64;
     while n >= 0x80 {
         too_long.push((n as u8) | 0x80);
         n >>= 7;

@@ -192,6 +192,7 @@ fn config(id: u64, seed: u64, clock: &Clock) -> ReplicaConfig {
             max_log_bytes: 3 << 10,
             segment_bytes: 1 << 10,
             max_msg_bytes: 2 << 10,
+            max_uncommitted_bytes: 256 << 20,
             snapshot_chunk_bytes: 1 << 10,
         },
         seed,

@@ -194,6 +194,44 @@ func TestRecords(t *testing.T) {
 	is(t, err, zeta.ErrInvalidArgument)
 }
 
+// The client learns the largest request a node takes, and learns it again
+// when it has changed: a larger one goes through once it may, and one that
+// may not fails at once, and alone.
+// spec: R-DATA-8, R-WIRE-1, R-API-5
+func TestRequestSizeFollowsTheSetting(t *testing.T) {
+	t.Parallel()
+	cl, ctx := start(t, 1, 1), t.Context()
+	c := cl.connect(t)
+	ok(t, c.CreateKeyspace(ctx, "k"))
+	large := make([]byte, 16<<20)
+	put := func(pk int, v []byte) zeta.Put { return zeta.Put{Keyspace: "k", PK: zeta.Tuple{pk}, Value: v} }
+	restart := func(args ...string) {
+		old := cl.nodes[0]
+		old.Process.Kill()
+		old.Wait()
+		cmd := exec.Command(old.Path, append(old.Args[1:len(old.Args):len(old.Args)], args...)...)
+		ok(t, cmd.Start())
+		t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+		cl.nodes[0] = cmd
+	}
+	begin := time.Now()
+	out := must(c.WriteMany(ctx, []zeta.WriteOp{put(1, nil), put(2, large), put(3, nil)}))(t)
+	ok(t, out[0].Err)
+	is(t, out[1].Err, zeta.ErrLimitExceeded)
+	ok(t, out[2].Err)
+	if d := time.Since(begin); d > 2*time.Second {
+		t.Error("took", d)
+	}
+	restart("--max-value-size", "16MiB")
+	must(c.Write(ctx, put(2, large)))(t)
+	replace := put(2, large)
+	replace.Cond = zeta.ValueIs(large)
+	must(c.Write(ctx, replace))(t)
+	if r := must(c.Get(ctx, "k", zeta.Tuple{2}))(t); len(r.Value) != len(large) {
+		t.Error(len(r.Value))
+	}
+}
+
 // Adding an index, then creating the keyspace with all of them, works on a
 // new database and an old one, however often, as the guides say.
 // spec: R-API-4

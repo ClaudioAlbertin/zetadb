@@ -2,7 +2,7 @@
 
 2026-12-24. Asks the owner to approve one shape for the Rust and Go client
 APIs before the first release fixes them. Builds on a review of both
-clients as of E-0221 and on the examples on the website. Everything here is
+clients as of E-0222 and on the examples on the website. Everything here is
 **[analysis]**. Nothing here is implemented yet, and none of it changes the
 server or the protocol.
 

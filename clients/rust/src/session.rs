@@ -78,14 +78,7 @@ impl Client {
     ) -> Result<(), Error> {
         // With room for what a request holds besides its operation.
         let size = |op: &(usize, pb::request::Op)| op.1.encoded_len() + 128;
-        let mut rest: Vec<&(usize, pb::request::Op)> = Vec::with_capacity(ops.len());
-        for op in ops {
-            if size(op) > wire::MAX_FRAME_BODY {
-                out[op.0] = Some(Err(Error::LimitExceeded("request size")));
-            } else {
-                rest.push(op);
-            }
-        }
+        let mut rest: Vec<&(usize, pb::request::Op)> = ops.iter().collect();
         while !rest.is_empty() {
             let mut held = vec![self.take_seq(range, deadline).await?];
             let mut bytes = size(rest[0]);
@@ -138,23 +131,21 @@ impl Client {
                     {
                         a.results
                     }
-                    Ok(_) => {
-                        for w in &batch {
-                            out[w.op.0] = Some(Err(unexpected()));
-                        }
-                        break;
-                    }
-                    Err(e) => {
+                    // The later batches have not been sent, and go on: this
+                    // one may be too large, for example.
+                    r => {
+                        let e = r.err().unwrap_or_else(unexpected);
                         for w in &batch {
                             let unknown = maybe_executed || w.maybe_executed;
-                            let e = if unknown { unanswered() } else { e.clone() };
+                            let known = !matches!(e, Error::UnknownOutcome(_));
+                            let e = if unknown && known {
+                                unanswered()
+                            } else {
+                                e.clone()
+                            };
                             out[w.op.0] = Some(Err(e));
                         }
-                        // The writes not in this batch never ran.
-                        return Err(match e {
-                            Error::UnknownOutcome(_) => Error::DeadlineExceeded,
-                            e => e,
-                        });
+                        break;
                     }
                 };
                 let late = Instant::now() + pause >= deadline;

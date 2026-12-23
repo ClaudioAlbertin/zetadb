@@ -8,11 +8,8 @@ use std::time::Duration;
 
 use zeta_core::limits::{DEFAULT_MAX_VALUE_BYTES, MAX_VALUE_BYTES};
 use zeta_core::{DbOptions, Error, layout};
-use zeta_proto::MAX_FRAME_BODY;
 use zeta_replica::membership::slot_of;
 use zeta_replica::{Ack, Tuning};
-
-use crate::net::MAX_PEER_FRAME;
 
 /// A node's settings.
 #[derive(Clone, Debug)]
@@ -68,7 +65,8 @@ pub struct Config {
     pub cdc_retention: Option<Duration>,
     /// The longest value a request may write or compare with (R-DATA-8), up
     /// to [`MAX_VALUE_BYTES`]. The node that runs the request checks it, so
-    /// give every node the same.
+    /// give every node the same. The sizes of requests and of the budgets
+    /// they wait in follow from it.
     pub max_value_bytes: usize,
     /// When a write counts as held by a replica (E-0185, E-0189): durable
     /// on disk (the default), or in process memory with `Ack::Memory`,
@@ -87,6 +85,17 @@ impl Config {
         }
     }
 
+    /// The largest request this node takes from a client.
+    pub(crate) fn max_request_bytes(&self) -> usize {
+        zeta_proto::max_request_bytes(self.max_value_bytes)
+    }
+
+    /// Room for some of the largest requests in a budget of `bytes` that
+    /// all of them share.
+    pub(crate) fn request_budget(&self, bytes: usize) -> usize {
+        bytes.max(2 * self.max_request_bytes())
+    }
+
     /// Refuse settings a node cannot run with.
     pub(crate) fn check(&self) -> Result<(), Error> {
         if self
@@ -101,18 +110,6 @@ impl Config {
             return Err(Error::InvalidArgument(format!(
                 "the maximum value size must be at most {} MiB, and not zero",
                 MAX_VALUE_BYTES >> 20
-            )));
-        }
-        // The largest frame this node sends must fit what its peers accept:
-        // an append of up to `max_msg_bytes` of entries plus one more entry
-        // (a batch, plus the request that overflowed it), or a snapshot
-        // chunk plus one record.
-        let append = self.tuning.max_msg_bytes as usize + self.max_batch_bytes + MAX_FRAME_BODY;
-        let chunk = self.tuning.snapshot_chunk_bytes + MAX_FRAME_BODY;
-        if append.max(chunk) + (1 << 20) > MAX_PEER_FRAME {
-            return Err(Error::InvalidArgument(format!(
-                "peer frames of up to {} bytes would exceed the {MAX_PEER_FRAME}-byte limit",
-                append.max(chunk)
             )));
         }
         if self.ranges == 0 || self.ranges > layout::MAX_RANGES {

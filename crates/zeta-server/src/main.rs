@@ -62,7 +62,7 @@ fn main() {
                 cfg.max_value_bytes = zeta_server::parse_size(&val())
                     .filter(|n| (1..=zeta_core::limits::MAX_VALUE_BYTES).contains(n))
                     .unwrap_or_else(|| {
-                        usage("bad --max-value-size: e.g. 512KiB, 2MiB; at most 4MiB")
+                        usage("bad --max-value-size: e.g. 512KiB, 16MiB; at most 1000MiB")
                     });
             }
             "--changes" => {

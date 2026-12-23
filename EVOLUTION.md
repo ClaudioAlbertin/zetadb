@@ -6899,7 +6899,43 @@ lower limit protects a cluster's latency from one careless writer.
 
 **Wire format.** The frame limit alone; messages are unchanged.
 
-## E-0219 · 2026-12-23 · Decision · Client libraries live together, in `clients/`
+## E-0219 · 2026-12-24 · Reversal · The value size has no limit but the physical one
+
+E-0218 capped `--max-value-size` at 4 MiB, because larger values cost
+others latency. The owner reversed that: whoever raises a limit accepts what
+it costs, and a maximum should only be where something cannot work.
+
+- **The maximum is 1000 MiB.** Protobuf limits a message to 2 GiB. Its
+  encoding does not, but its implementations do, clients in other languages
+  among them. A write may hold a value and another as long to compare
+  (E-0215). Our own lengths, in 32 bits, would allow twice as much.
+- **What depended on 1 or 4 MiB follows the setting:** the largest request,
+  and the budgets for waiting requests and uncommitted entries, which must
+  hold at least two. With the default nothing changes.
+- **Nodes accept anything from each other.** A frame limit between nodes
+  that followed the setting would cut off a node restarted with a lower one
+  from the log of the others.
+- **Clients ask a node for its request limit,** with the topology, once per
+  connection and only before sending more than the 10 MiB every node takes.
+  The first version kept one limit for the cluster. A review found that
+  while nodes differ, the client would then send what a leader refuses, over
+  and over. A node's limit changes only with a restart, which ends the
+  connection, so one kept with it is never stale.
+- **The state machine no longer checks values.** Its fixed limit was only a
+  second check, at a size no test could reach.
+
+**A log record over 256 MiB was lost.** Recovery took a longer one for a torn
+write and cut the log there, though appending never checked. Raft may hold
+256 MiB of uncommitted entries, and all that were handed over at once went
+into one record. It would have taken a great backlog to get there; nothing
+suggests it ever happened. Entries now go into records of about a segment,
+64 MiB, or of one entry, and writing one that could not be read back is an
+assertion.
+
+**Wire format.** The topology gains `max_request_bytes` (4). The log format
+is unchanged.
+
+## E-0220 · 2026-12-23 · Decision · Client libraries live together, in `clients/`
 
 The Rust client moved from `crates/zeta-client` to `clients/rust`, to make
 room for clients in other languages beside it. The owner chose this over a
@@ -6911,7 +6947,7 @@ and every client in one commit, and each client is tested against the
 server it was built with. The crate keeps its name and stays in the
 workspace. Entries before this one name the old path.
 
-## E-0220 · 2026-12-23 · Decision · A Go client, kept in step with the Rust one
+## E-0221 · 2026-12-23 · Decision · A Go client, kept in step with the Rust one
 
 The owner asked for a Go client, and for it to be maintained like the Rust
 one. Affects R-WIRE-4, R-WIRE-6 (new), R-API-8, Q-15.
@@ -6957,7 +6993,7 @@ under way. In Go no time to live is written as zero, as in a `Put`. The call
 that takes one as an argument refuses zero, as `PutWithTTL` does: a time that
 was computed and ran out must not make a record permanent.
 
-## E-0221 · 2026-12-23 · Correction · The clients say what became of a write
+## E-0222 · 2026-12-23 · Correction · The clients say what became of a write
 
 A review of both client APIs by an agent that had seen neither found that
 their errors could mislead. Affects R-API-5, R-API-6, R-PART-5.

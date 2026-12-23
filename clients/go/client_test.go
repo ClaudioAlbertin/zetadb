@@ -509,7 +509,7 @@ func TestOversizedRequests(t *testing.T) {
 		return batch(results...)
 	})
 	c := connect(t, addr)
-	huge := Put{Keyspace: "k", PK: Tuple{1}, Value: make([]byte, maxFrameBody)}
+	huge := Put{Keyspace: "k", PK: Tuple{1}, Value: make([]byte, defaultRequestBytes)}
 	out, err := c.WriteMany(t.Context(), []WriteOp{Delete{Keyspace: "k"}, huge, Delete{Keyspace: "k"}})
 	if err != nil {
 		t.Fatal(err)

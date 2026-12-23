@@ -239,12 +239,9 @@ func (c *Client) writeManyIn(ctx context.Context, rng uint32, rest []*batchedWri
 			}
 		}
 		batch := rest[:n]
-		expired, err := c.sendBatch(ctx, rng, batch, out, deadline)
+		expired := c.sendBatch(ctx, rng, batch, out, deadline)
 		for _, w := range batch {
 			c.shared.release(w.seq)
-		}
-		if err != nil {
-			return err
 		}
 		rest = append(rest[n:], expired...)
 	}
@@ -253,7 +250,7 @@ func (c *Client) writeManyIn(ctx context.Context, rng uint32, rest []*batchedWri
 
 // sendBatch sends one batch until each write has its result, except those
 // it returns: their session expired before they ran.
-func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrite, out []*WriteResult, deadline time.Time) (expired []*batchedWrite, _ error) {
+func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrite, out []*WriteResult, deadline time.Time) (expired []*batchedWrite) {
 	// Writes without an answer yet go again, with the same origins, after a
 	// growing pause (R-LAT-4).
 	pause := 5 * time.Millisecond
@@ -265,25 +262,20 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 		req := &pb.Request{Op: &pb.Request_WriteMany{WriteMany: &pb.WriteManyRequest{Ops: reqs}}}
 		maybeExecuted := false
 		resp, err := c.send(ctx, req, rng, deadline, &maybeExecuted)
+		results := resp.GetWriteMany().GetResults()
+		if err == nil && len(results) != len(batch) {
+			err = unexpectedAnswer()
+		}
 		if err != nil {
+			// The later batches have not been sent, and go on: this one may
+			// be too large, for example.
 			for _, w := range batch {
 				out[w.at] = &WriteResult{Err: err}
-				if maybeExecuted || w.maybeExecuted {
+				if (maybeExecuted || w.maybeExecuted) && !errors.Is(err, ErrUnknownOutcome) {
 					out[w.at].Err = c.unanswered(ctx)
 				}
 			}
-			// The writes not in this batch never ran.
-			if errors.Is(err, ErrUnknownOutcome) {
-				err = c.notRun(ctx)
-			}
-			return nil, err
-		}
-		results := resp.GetWriteMany().GetResults()
-		if len(results) != len(batch) {
-			for _, w := range batch {
-				out[w.at] = &WriteResult{Err: unexpectedAnswer()}
-			}
-			return expired, nil
+			return expired
 		}
 		late := time.Until(deadline) <= pause
 		var again []*batchedWrite
@@ -336,7 +328,7 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 			out[w.at] = &WriteResult{Err: final}
 		}
 		if len(again) == 0 {
-			return expired, nil
+			return expired
 		}
 		batch = again
 		c.pause(ctx, pause)

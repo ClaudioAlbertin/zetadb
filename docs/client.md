@@ -854,8 +854,8 @@ in a failover for example, you get `UnknownOutcome` at once. What can
 reach your code:
 
 - `UnknownOutcome` on a write: it was sent and no answer came, or a
-  retry met a node with a lower limit on the value size, so it may or
-  may not have been applied.
+  retry met a node with a lower limit on the size of values or requests,
+  so it may or may not have been applied.
 - Any other error on a single write or a transaction: it was not
   applied. With `DeadlineExceeded` and `Unavailable`, no attempt ran,
   and you can simply try again.
@@ -1095,8 +1095,8 @@ nothing is ever truncated.
 | Limit | Value |
 |---|---|
 | Key size, primary or index, once encoded | 1 KiB |
-| Value size, written or compared | 1 MiB; the operator can set it, up to 4 MiB ([`--max-value-size`](cluster.md)) |
-| One write, or one transaction with everything in it | 10 MiB (`request size`) |
+| Value size, written or compared | 1 MiB; the operator can set it, up to 1000 MiB ([`--max-value-size`](cluster.md)) |
+| One write, or one transaction with everything in it | 10 MiB (`request size`); more if values may be over 4 MiB |
 | Indexes per keyspace | 32 |
 | Index keys per record, all indexes together | 64 |
 | Keyspace and index names | 128 bytes |

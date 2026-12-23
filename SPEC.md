@@ -218,8 +218,8 @@ possible (§4.3).
 | Limit | Value |
 |---|---|
 | Max encoded key size (primary or index) | 1 KiB *(tbd)* |
-| Max value size | 1 MiB, a setting (R-K8S-4) up to 4 MiB *(tbd)* |
-| Max size of a request, such as a transaction with everything in it | 10 MiB *(tbd)* (R-WIRE-1) |
+| Max value size | 1 MiB *(tbd)*, a setting (R-K8S-4) up to 1000 MiB, which is what a protobuf message allows (E-0219) |
+| Max size of a request, such as a transaction with everything in it | 10 MiB *(tbd)* (R-WIRE-1), or if more, twice the max value size and 2 MiB |
 | Max indexes per keyspace | 32 *(tbd)* |
 | Max keyspaces per range | 65,535 *(tbd)*: each range owns a block of keyspace ids (E-0081) |
 | Max range ids in a cluster | 65,536 *(tbd)*, for the same reason; provisional until splits (E-0081) |
@@ -232,7 +232,8 @@ possible (§4.3).
 
 - **R-DATA-8** Requests over any limit are rejected with an error, never
   truncated. A request over the size limit is the exception: a node closes
-  the connection (R-WIRE-1), so clients check it before they send.
+  the connection (R-WIRE-1), so clients check it before they send. Every
+  node takes 10 MiB, and tells its own limit with the topology.
   - [PROPOSED] A limit that is a setting (E-0218) is checked by the node
     that runs the request, before it reaches the log, never as the log is
     applied: replicas must decide alike, and nodes differ in a setting
@@ -308,7 +309,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   silently unless that is safe: because it belongs to a session (R-API-6),
   or because repeating it changes nothing, as with `create_keyspace` and
   `create_index` (R-API-4).
-  - [PROPOSED] **Told apart** (E-0221). A client library reports an
+  - [PROPOSED] **Told apart** (E-0222). A client library reports an
     unknown outcome with an error of its own. After any other error,
     `UNAVAILABLE` and `DEADLINE_EXCEEDED` included, a single write or a
     transaction was not applied. A call that makes many writes on its
@@ -622,10 +623,11 @@ keeps the guarantee of R-CONS-1.
     echoes; frames are multiplexed and pipelined over one connection, and
     responses may arrive out of order. A frame is refused from its
     length and its first byte (the tag of the field its `oneof` holds),
-    before the rest of its body is read, by closing the connection (so a
-    client refuses such a request itself, as `LIMIT_EXCEEDED`): a request
-    or response over 10 MiB, a replica message over 32 MiB or before the
-    hello, a hello or probe over 1 KiB. So is a frame that does not
+    before the rest of its body is read, by closing the connection: a
+    client's request over the limit of §2.3, a replica message before the
+    hello, a hello or probe over 1 KiB, anything over 2 GiB. The settings
+    of nodes may differ for a while, so what one sends another after the
+    hello is only limited by what the highest settings allow. So is a frame that does not
     decode. A `Frame` has one field, so a conforming encoder writes that
     field's tag first.
 
@@ -679,7 +681,7 @@ keeps the guarantee of R-CONS-1.
     (Prometheus's text format, R-OBS-1) and `/status` (plain text,
     R-OBS-3). A node that cannot open it still serves data.
 - **R-WIRE-4** [OPEN] Which client languages, and in what order. Rust and Go
-  exist (E-0220); then likely TypeScript, Java and Python.
+  exist (E-0221); then likely TypeScript, Java and Python.
 - **R-WIRE-6** [PROPOSED] **Every client library is complete.** Each offers
   every operation of §3 meant for applications, with the same guarantees,
   retries and errors (R-API-5, R-API-6, R-CONS-3..6, R-CDC-1..4), in the form
@@ -1034,8 +1036,9 @@ The system tolerates, with no data loss:
     node that does not lead that range forwards the request there, or
     answers `NOT_LEADER` with that range's leader if the request asks
     not to be forwarded (R-WIRE-2). A client learns the count, the
-    leaders a node knows of, and the ranges of the keyspaces it names,
-    with a topology request, and caches the ranges.
+    leaders a node knows of, the ranges of the keyspaces it names, and the
+    largest request the node takes (§2.3), with a topology request, and
+    caches the ranges.
   - **Transactions.** A transaction whose keyspaces lie in different
     ranges goes to its anchor's range, the range of its first condition or
     else of its first operation, and the node that receives it coordinates
@@ -1535,7 +1538,7 @@ tier.
 | Q-18 | Cross-range consistency without special clocks | §6.3 | Decided: serializable with no stale reads, R-CONS-1, R-CONS-7, R-TXN-7 (E-0024) |
 | Q-13 | CDC cursors: stored by the client or server-side subscriptions | §3.5 | Decided: the client (R-CDC-7, E-0122) |
 | Q-14 | Optimistic interactive transactions | §3.3 | Open, later |
-| Q-15 | Client languages | §3.4 | Open; Rust and Go exist (E-0220) |
+| Q-15 | Client languages | §3.4 | Open; Rust and Go exist (E-0221) |
 | Q-16 | Co-located indexes | §6.2 | Open, after the W6 benchmarks |
 | Q-17 | Should CDC events include the previous value? | §3.5 | Proposed: no, the feed delivers latest states (R-CDC-2, E-0131) |
 | Q-19 | Backups and point-in-time recovery: required before anyone runs critical production data on Zeta | — | Open |

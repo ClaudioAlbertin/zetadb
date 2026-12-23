@@ -12,8 +12,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
 use zeta_core::Error;
 use zeta_core::hlc::Hlc;
+use zeta_core::limits::MAX_VALUE_BYTES;
 use zeta_proto::ipb::node_frame::Body;
-use zeta_proto::{self as wire, MAX_FRAME_BODY, ipb, pb};
+use zeta_proto::{self as wire, MAX_MESSAGE_BYTES, ipb, pb};
 use zeta_replica::raft::prelude::Message as RaftMessage;
 
 use crate::ctx::Ctx;
@@ -21,13 +22,6 @@ use crate::join::{MAX_PROBE_FRAME, send_probe_reply};
 use crate::queue::{Input, Working};
 use crate::request::execute;
 use crate::{metrics, once_per_second};
-
-/// Largest frame between nodes. An append carries up to `max_msg_bytes`
-/// (4 MiB) of entries plus at least one entry, itself at most one batch
-/// (`max_batch_bytes`, 4 MiB) plus one client request (`MAX_FRAME_BODY`);
-/// a snapshot chunk carries about 1 MiB plus at least one record.
-/// `Server::start` refuses settings that would exceed it.
-pub(crate) const MAX_PEER_FRAME: usize = 32 << 20;
 
 /// A message to another node, for one range.
 pub(crate) enum PeerMsg {
@@ -79,13 +73,18 @@ pub(crate) async fn read_frame(
 }
 
 /// The largest frame a node accepts by its first byte (the `NodeFrame`
-/// field tag): requests up to `MAX_FRAME_BODY`, replica messages up to
-/// `MAX_PEER_FRAME` and only after a hello, hellos and probes up to
-/// `MAX_PROBE_FRAME`, anything else not at all.
-fn node_frame_limit(tag: u8, hello_ok: bool) -> usize {
+/// field tag): a client's requests up to `max_request`, which its settings
+/// give, hellos and probes up to `MAX_PROBE_FRAME`. After a hello, replica
+/// messages of any size a message can have, and requests of any size a
+/// node may take from a client: the other node's settings may differ while
+/// they are being changed, and it must still get through. Anything else is
+/// not accepted at all.
+fn node_frame_limit(tag: u8, hello_ok: bool, max_request: usize) -> usize {
     match tag {
-        0x0A => MAX_FRAME_BODY,
-        0x1A if hello_ok => MAX_PEER_FRAME,
+        0x1A if hello_ok => MAX_MESSAGE_BYTES,
+        // With room for what passing a request on adds to it.
+        0x0A if hello_ok => wire::max_request_bytes(MAX_VALUE_BYTES) + (1 << 10),
+        0x0A => max_request,
         0x22 | 0x2A | 0x32 => MAX_PROBE_FRAME,
         _ => 0,
     }
@@ -157,10 +156,10 @@ pub(crate) fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Send
                             }
                         }
                         if wr.write_all(&buf).await.is_err() {
-                            buf.clear();
+                            wire::clear_buffer(&mut buf);
                             break;
                         }
-                        buf.clear();
+                        wire::clear_buffer(&mut buf);
                         backoff = Duration::from_millis(20);
                     }
                     // The peer never writes on this connection, so a read
@@ -171,7 +170,7 @@ pub(crate) fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Send
                     // times out (E-0112): redial at once instead.
                     r = rd.read(&mut scratch) => {
                         if matches!(r, Ok(0) | Err(_)) {
-                            buf.clear();
+                            wire::clear_buffer(&mut buf);
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(Duration::from_secs(1));
                             break;
@@ -264,7 +263,9 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
             .with_time(KEEPALIVE)
             .with_interval(KEEPALIVE_INTERVAL),
     );
-    let Some(first) = read_frame(&mut stream, |t| node_frame_limit(t, false)).await else {
+    let max_request = ctx.cfg.max_request_bytes();
+    let limit = |t| node_frame_limit(t, false, max_request);
+    let Some(first) = read_frame(&mut stream, limit).await else {
         return;
     };
     let Some(first) = decode_node_frame(first.clone()).map(|b| (b, first)) else {
@@ -314,7 +315,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
             if wr.write_all(&buf).await.is_err() {
                 return;
             }
-            buf.clear();
+            wire::clear_buffer(&mut buf);
         }
     });
     let inflight = Arc::new(Semaphore::new(ctx.cfg.max_inflight_per_conn));
@@ -324,7 +325,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
         let (frame, raw) = match first.take() {
             Some(f) => f,
             None => {
-                let limit = |t| node_frame_limit(t, hello_ok);
+                let limit = |t| node_frame_limit(t, hello_ok, max_request);
                 let Some(raw) = read_frame(&mut rd, limit).await else {
                     break;
                 };

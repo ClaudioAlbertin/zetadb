@@ -4,9 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
+	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protodelim"
@@ -16,11 +20,11 @@ import (
 )
 
 const (
-	// maxFrameBody is the largest frame either side accepts.
-	maxFrameBody = 10 << 20
-	// maxWriteSize is the largest write of a batch: a frame, less room for
-	// what goes around it.
-	maxWriteSize = maxFrameBody - 1024
+	// maxMessageBytes is the longest any protobuf message can be.
+	maxMessageBytes = math.MaxInt32
+	// defaultRequestBytes is the largest request that every node takes. For
+	// more, a node is asked.
+	defaultRequestBytes = 10 << 20
 	// frameTag comes before every frame: field 1 of Stream, length-delimited.
 	frameTag = 0x0A
 	// connectTimeout is the longest wait for a connection, so that a node
@@ -45,6 +49,9 @@ type conn struct {
 	frames chan []byte
 	// done is closed with the connection.
 	done chan struct{}
+	// maxRequest is the largest request the node takes, once asked. It is a
+	// setting, so it changes only with a restart, which ends the connection.
+	maxRequest atomic.Pointer[uint64]
 
 	mu sync.Mutex
 	// pending holds the requests waiting for an answer, by id; nil once
@@ -132,8 +139,21 @@ func readResponse(r *bufio.Reader) (*pb.Response, error) {
 	if tag, err := r.ReadByte(); err != nil || tag != frameTag {
 		return nil, errors.Join(err, errors.New("no frame"))
 	}
+	n, err := binary.ReadUvarint(r)
+	if err != nil {
+		return nil, err
+	}
+	if n > maxMessageBytes {
+		return nil, errors.New("frame too long")
+	}
+	// Grow the buffer as bytes arrive, rather than trusting the length for
+	// the allocation.
+	body := bytes.NewBuffer(make([]byte, 0, min(n, 1<<20)+bytes.MinRead))
+	if _, err := io.CopyN(body, r, int64(n)); err != nil {
+		return nil, err
+	}
 	var f pb.Frame
-	if err := (protodelim.UnmarshalOptions{MaxSize: maxFrameBody}).UnmarshalFrom(r, &f); err != nil {
+	if err := proto.Unmarshal(body.Bytes(), &f); err != nil {
 		return nil, err
 	}
 	resp := f.GetResponse()
@@ -146,10 +166,6 @@ func readResponse(r *bufio.Reader) (*pb.Response, error) {
 // encodeFrame returns req as a frame.
 func encodeFrame(req *pb.Request) ([]byte, *Error) {
 	f := &pb.Frame{Body: &pb.Frame_Request{Request: req}}
-	if proto.Size(f) > maxFrameBody {
-		// The server would close the connection on it.
-		return nil, overLimit("request size")
-	}
 	var buf bytes.Buffer
 	buf.WriteByte(frameTag)
 	if _, err := protodelim.MarshalTo(&buf, f); err != nil {
@@ -197,6 +213,28 @@ func (c *conn) removeLocked(id uint64) {
 	if len(c.pending) == 0 && c.retired {
 		c.closeLocked()
 	}
+}
+
+// takes reports whether the node takes a request of size bytes. It would close
+// the connection on a larger one (R-WIRE-1), failing whatever else waits
+// there. Every node takes defaultRequestBytes; for more, it is asked once.
+func (c *conn) takes(ctx context.Context, size int, timeout time.Duration) (bool, *callError) {
+	if size <= defaultRequestBytes {
+		return true, nil
+	}
+	limit := c.maxRequest.Load()
+	if limit == nil {
+		resp, err := c.call(ctx, &pb.Request{Op: &pb.Request_Topology{Topology: &pb.TopologyRequest{}}}, timeout)
+		if err != nil {
+			return false, err
+		}
+		if resp.GetTopology() == nil {
+			return false, &callError{err: unexpectedResponse(), healthy: true}
+		}
+		limit = new(resp.GetTopology().GetMaxRequestBytes())
+		c.maxRequest.Store(limit)
+	}
+	return uint64(size) <= *limit, nil
 }
 
 // call sends req, which it completes with an id and a deadline of `timeout`

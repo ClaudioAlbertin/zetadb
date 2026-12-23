@@ -105,6 +105,7 @@ fn tuning() -> Tuning {
         max_log_bytes: 1 << 20,
         segment_bytes: 4 << 10,
         max_msg_bytes: 2 << 10,
+        max_uncommitted_bytes: 256 << 20,
         // Snapshots come in many chunks.
         snapshot_chunk_bytes: 4 << 10,
     }

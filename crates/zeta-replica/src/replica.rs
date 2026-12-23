@@ -92,6 +92,9 @@ pub struct Tuning {
     pub max_msg_bytes: u64,
     /// Bytes of entries per snapshot chunk (at least one entry).
     pub snapshot_chunk_bytes: usize,
+    /// Most bytes of proposals not yet committed, per range; one is always
+    /// let in.
+    pub max_uncommitted_bytes: u64,
 }
 
 impl Default for Tuning {
@@ -104,6 +107,7 @@ impl Default for Tuning {
             segment_bytes: crate::log::SEGMENT_BYTES,
             max_msg_bytes: 4 << 20,
             snapshot_chunk_bytes: 1 << 20,
+            max_uncommitted_bytes: 256 << 20,
         }
     }
 }
@@ -601,7 +605,7 @@ impl Replica {
             read_only_option: ReadOnlyOption::Safe,
             max_size_per_msg: t.max_msg_bytes,
             max_inflight_msgs: 256,
-            max_uncommitted_size: 256 << 20,
+            max_uncommitted_size: t.max_uncommitted_bytes,
             ..Config::default()
         };
         // Everything recovered is durable (replay synced it).

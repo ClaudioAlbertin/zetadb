@@ -111,7 +111,9 @@ pub fn cond(rng: &mut SimRng) -> Option<Condition> {
 
 pub fn value(rng: &mut SimRng) -> Vec<u8> {
     if rng.chance(1, 1000) {
-        vec![7; zeta_core::limits::MAX_VALUE_BYTES + 1]
+        // Kept in a blob file, and far from filling a page, whose limit in
+        // bytes the model does not know.
+        vec![7; 5000]
     } else if rng.chance(1, 4) {
         // A number, so an `add` can work on what a `put` wrote (R-API-7).
         zeta_core::encode_number(rng.range(0, 21) as i64 - 10).to_vec()
@@ -216,11 +218,10 @@ impl Expiring {
     }
 
     /// Has a condition ask for a record's value: mostly the one last put,
-    /// sometimes none, rarely one too long (R-DATA-8).
+    /// sometimes none.
     fn value_is(&mut self, c: &mut TxnCondition) {
         let v = match self.rng.below(20) {
-            0 => vec![7; zeta_core::limits::MAX_VALUE_BYTES + 1],
-            1..=3 => vec![],
+            0..=3 => vec![],
             _ if self.values.is_empty() => vec![],
             _ => {
                 let i = self.rng.below(self.values.len());

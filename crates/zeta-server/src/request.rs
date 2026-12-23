@@ -639,6 +639,7 @@ fn topology(ctx: &Ctx, t: pb::TopologyRequest) -> Result<pb::Response, Error> {
         ranges: ctx.cfg.ranges,
         leaders,
         placements,
+        max_request_bytes: ctx.cfg.max_request_bytes() as u64,
     };
     Ok(response(0, pb::response::Result::Topology(topology)))
 }

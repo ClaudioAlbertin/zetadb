@@ -71,8 +71,9 @@ use zeta_core::crc::crc32c;
 
 /// A segment is closed and a new one started once it reaches this size.
 pub const SEGMENT_BYTES: u64 = 64 << 20;
-/// Records larger than this are corruption, not data (bounds recovery memory).
-const MAX_RECORD: usize = 256 << 20;
+/// Records larger than this are corruption, not data. No larger one is ever
+/// written: recovery would take it, and all that follows, for a torn tail.
+const MAX_RECORD: usize = i32::MAX as usize;
 const HEADER: usize = 8;
 
 const KIND_ENTRIES: u8 = 1;
@@ -506,6 +507,10 @@ impl LogStore {
 
     fn end_record(&mut self, start: usize) {
         let body = &self.pending[start + HEADER..];
+        // Invariant: the server keeps an entry, a batch and one request, to
+        // less than this (`zeta_proto::max_request_bytes`), and a record of
+        // several entries is about a segment.
+        assert!(body.len() <= MAX_RECORD, "a log record of {}", body.len());
         let len = body.len() as u32;
         let crc = crc32c(body);
         self.pending[start..start + 4].copy_from_slice(&len.to_le_bytes());
@@ -746,18 +751,32 @@ impl RaftLog {
             let e = gr.entries.pop_back().expect("last() >= at > snap_index");
             gr.entry_bytes -= e.data.len() as u64;
         }
-        let start = l.begin_record(KIND_ENTRIES, g);
-        l.pending
-            .extend_from_slice(&(ents.len() as u32).to_le_bytes());
         for (i, e) in ents.iter().enumerate() {
             assert_eq!(e.index, at + i as u64, "entries must be contiguous");
-            let len_at = l.pending.len();
-            l.pending.extend_from_slice(&[0; 4]);
-            e.write_to_vec(&mut l.pending).map_err(io_err)?;
-            let n = (l.pending.len() - len_at - 4) as u32;
-            l.pending[len_at..len_at + 4].copy_from_slice(&n.to_le_bytes());
         }
-        l.end_record(start);
+        // Records of at most about a segment, or of one entry.
+        let most = l.segment_bytes as usize;
+        let mut rest = ents;
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let fits = rest.iter().take_while(|e| {
+                bytes += e.data.len();
+                bytes <= most
+            });
+            let (record, later) = rest.split_at(fits.count().max(1));
+            rest = later;
+            let start = l.begin_record(KIND_ENTRIES, g);
+            l.pending
+                .extend_from_slice(&(record.len() as u32).to_le_bytes());
+            for e in record {
+                let len_at = l.pending.len();
+                l.pending.extend_from_slice(&[0; 4]);
+                e.write_to_vec(&mut l.pending).map_err(io_err)?;
+                let n = (l.pending.len() - len_at - 4) as u32;
+                l.pending[len_at..len_at + 4].copy_from_slice(&n.to_le_bytes());
+            }
+            l.end_record(start);
+        }
         let gr = l.group_mut(g);
         for e in ents {
             gr.entry_bytes += e.data.len() as u64;
@@ -1143,6 +1162,30 @@ mod tests {
         (log.first()..=log.last())
             .map(|i| (i, log.term(i).unwrap()))
             .collect()
+    }
+
+    /// Entries appended together may be large: they go into records that
+    /// recovery reads back, not into one it would take for a torn tail.
+    // spec: R-REPL-1, R-DATA-8
+    #[test]
+    fn large_appends_survive_reopen() {
+        let vfs = SimVfs::new();
+        let mut log = open(&vfs);
+        let half = vec![1; SEGMENT_BYTES as usize / 2];
+        // More than any record could once hold, alone and in all.
+        let large = vec![2; 257 << 20];
+        log.append(&[
+            ent(1, 1, &half),
+            ent(2, 1, &half),
+            ent(3, 1, b"c"),
+            ent(4, 1, &large),
+            ent(5, 1, &half),
+        ])
+        .unwrap();
+        log.flush().unwrap();
+        drop(log);
+        let log = open(&vfs);
+        assert_eq!(terms(&log), (1..=5).map(|i| (i, 1)).collect::<Vec<_>>());
     }
 
     #[test]
