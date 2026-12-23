@@ -1569,15 +1569,26 @@ mod tests {
                     let log = &mut logs[g];
                     let lo = log.first().max(log.last().saturating_sub(2));
                     let at = rng.range(lo, log.last() + 2);
+                    // Now and then more than one record holds.
+                    let longest = if rng.chance(1, 5) { 1500 } else { 300 };
                     let ents: Vec<Entry> = (0..rng.range(1, 4))
                         .map(|i| {
-                            let len = rng.range(0, 300) as usize;
+                            let len = rng.range(0, longest) as usize;
                             ent(at + i, term, &rng.bytes(len))
                         })
                         .collect();
                     log.append(&ents).unwrap();
                     shadow[g].truncate(at as usize - 1);
-                    shadow[g].extend(ents.iter().map(|e| e.term));
+                    let mut record = 0;
+                    for e in &ents {
+                        if record + e.data.len() > 2048 {
+                            // The records before this one may land alone.
+                            allowed.push(shadow.clone());
+                            record = 0;
+                        }
+                        record += e.data.len();
+                        shadow[g].push(e.term);
+                    }
                     allowed.push(shadow.clone());
                     if rng.chance(1, 3) {
                         if rng.chance(1, 4) {
