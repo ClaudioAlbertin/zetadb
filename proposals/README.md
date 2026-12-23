@@ -23,3 +23,4 @@ replaced.
 | [durability-modes.md](durability-modes.md) | Opt-in durability modes: majority in memory, asynchronous replication, memory only; what each loses, what keeps the cluster correct, how to measure them first | 2026-12-21 |
 | [forget-markers.md](forget-markers.md) | Forgetting the markers of decided cross-range transactions: participants by age, the anchor after every participant resolved; questions for the owner | 2026-12-22 |
 | [cross-range-txns.md](cross-range-txns.md) | Cross-range transactions (M5): HLC, MVCC, parallel commit with intents, wait-die, recovery; the gated changes it needs | 2026-12-18 |
+| [client-api.md](client-api.md) | One shape for the Rust and Go client APIs before the first release: put, insert and update, options and builders, scans and feeds as loops; questions for the owner | 2026-12-24 |
