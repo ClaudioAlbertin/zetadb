@@ -265,25 +265,14 @@ details .in{padding:20px 22px 22px}
 
 
 /* engineering */
-.prin{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px 28px;margin-top:36px}
-.prin>.dst{grid-column:1/-1;margin-top:8px;padding:24px 26px;border:1px solid rgba(76,111,255,.45);border-radius:12px;background:linear-gradient(rgba(76,111,255,.09),rgba(76,111,255,.02))}
-.dst b{font-size:19px}
-.dst p{font-size:15px;color:var(--mute);max-width:52em;margin-top:8px}
-.dst ul{list-style:none;padding:0;display:grid;grid-template-columns:repeat(3,1fr);gap:14px 24px;margin-top:18px}
-.dst li{font-size:14px;color:var(--mute);padding-top:10px;border-top:1px solid rgba(76,111,255,.3)}
-.dst li b{display:block;font-size:14.5px;font-weight:500;color:var(--paper);margin-bottom:2px}
-@media(max-width:860px){.dst ul{grid-template-columns:1fr}}
-@media(max-width:760px){.prin{grid-template-columns:1fr}}
-.prin div{padding-top:16px;border-top:1px solid var(--line)}
-.prin b{display:block;font:600 16px var(--sans);margin-bottom:4px}
-.prin span{font-size:14.5px;color:var(--mute)}
+.tech{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:30px 48px;margin-top:38px}
+.tech>div{padding-top:18px;border-top:1px solid var(--line)}
+.tech p,.dst p{font-size:15.5px;color:var(--mute)}
+.dst{margin-top:40px;padding:24px 28px 26px;border:1px solid rgba(76,111,255,.45);border-radius:12px;background:linear-gradient(rgba(76,111,255,.09),rgba(76,111,255,.02))}
+.dst p{max-width:54em}
+@media(max-width:760px){.tech{grid-template-columns:1fr;gap:24px}.dst{padding:20px}}
 .stack{font:400 13px var(--mono);color:var(--dim);margin-top:28px}
-.eng{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 28px;margin-top:36px}
 
-@media(max-width:760px){.eng{grid-template-columns:1fr}}
-.eng div{padding:15px 0;border-top:1px solid var(--line)}
-.eng b{font:600 15.5px var(--sans);display:block;margin-bottom:2px}
-.eng span{color:var(--mute);font-size:14.5px}
 .more{font-size:14.5px;color:var(--mute);margin-top:24px}
 .more a{color:var(--paper);text-decoration-color:rgba(76,111,255,.6);text-underline-offset:3px}
 
@@ -574,30 +563,21 @@ for ev, err := range sub.Events(ctx) {
 
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
-  <h2>How it's built.</h2>
-  <div class="prin">
-    <div><b>Keep it simple</b><span>No query planner, no coordinator service, no clock servers. Fewer parts mean fewer stalls, fewer bugs and less to tune.</span></div>
-    <div><b>Predictable over peak</b><span>A steady p99.9 beats a faster average. Every queue has a limit, so overload is refused instead of piling up.</span></div>
-    <div><b>Explicit over magic</b><span>Clients name the key, the consistency and the transaction. The server never guesses.</span></div>
-    <div class="dst"><b>Deterministic simulation testing</b>
-      <p>The worst bugs need bad timing, like a crash just as the network splits. To find them, the tests run a whole cluster of Zeta's real code in one process, on a simulated clock, disk and network. A single random seed decides every delay and every fault, so the same seed always gives exactly the same run.</p>
-      <ul>
-        <li><b>Inject faults</b>Crashes, torn writes, failed I/O, lost, duplicated and delayed messages, network partitions, clock skew.</li>
-        <li><b>Check the guarantees</b>Client histories must be linearizable, results must match a reference model, and all replicas must converge.</li>
-        <li><b>Replay the seed</b>A failing seed reproduces its bug step for step. Once the bug is fixed, the seed stays in the test suite.</li>
-      </ul></div>
+  <h2>How it works inside.</h2>
+  <p class="sub">Few moving parts: no query planner, no coordinator service, no clock servers. That leaves less that can stall, fail or need tuning.</p>
+
+  <div class="tech">
+    <div><h3>Transactions without row locks</h3><p>Within a range, a transaction is a single entry in the replicated log. Its conditions are checked and its writes applied in one step, so a record that everyone updates at once stays fast.</p></div>
+    <div><h3>Serializable across machines</h3><p>Hybrid logical clocks order transactions that span ranges, on ordinary hardware. If the node running one dies, another finishes or undoes it.</p></div>
+    <div><h3>Change feeds that match exactly</h3><p>A feed is updated in the same commit as the data. At every watermark, a cache or search index built from it is an exact copy of the database at that moment.</p></div>
+    <div><h3>One log, one engine</h3><p>The replication log is also the write-ahead log, so data isn't logged twice. It feeds a storage engine built for Zeta, which writes 1.2 to 2.2 times as fast as RocksDB in our tests.</p></div>
   </div>
 
-  <div class="eng">
-    <div><b>Hot records stay fast</b><span>Many clients can sell the same item at once. Within a range, a transaction is one log entry that checks its conditions and applies its writes in order, so there are no row locks to queue for.</span></div>
-    <div><b>Retries never run twice</b><span>When a connection drops mid-write, did it happen? The client sends the write again under the same number, and the server returns the first answer instead of applying it twice.</span></div>
-    <div><b>Caches that can't drift</b><span>A change feed is updated in the same commit as the data. At every watermark, your cache or search index matches the database exactly, and a cursor resumes it after a crash.</span></div>
-    <div><b>Strong reads, no round trip</b><span>A leader holds a lease that always ends before another node can take over. So it answers from its own memory or disk, and the answer is never stale.</span></div>
-    <div><b>Serializable, on ordinary clocks</b><span>Transactions span machines without atomic clocks or a central timestamp server. If the node running one dies, another finishes or undoes it.</span></div>
-    <div><b>Written once, not twice</b><span>The replication log is also the write-ahead log, feeding an LSM engine of our own. In our tests it takes writes 1.2 to 2.2 times as fast as RocksDB.</span></div>
-  </div>
+  <div class="dst"><h3>Tested by deterministic simulation</h3>
+    <p>Whole clusters of Zeta's real code run on a simulated clock, disk and network. Machines crash, writes tear, messages get lost and networks split, in combinations that would take years to meet in production. Every run is checked for lost writes, stale reads and copies that disagree, and can be replayed exactly from a single number.</p></div>
+
+  <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a> and the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">benchmarks</a>.</p>
   <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
-  <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/EVOLUTION.md">every decision and why</a>.</p>
 </div></section>
 
 <section id="status"><div class="wrap">
@@ -754,7 +734,7 @@ for ev, err := range sub.Events(ctx) {
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.08});
-    $$('.card,.pf,.lab,.prin div,.eng div,.mini div,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
+    $$('.card,.pf,.lab,.mini div,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
 </body>
