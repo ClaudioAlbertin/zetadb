@@ -23,21 +23,22 @@ waits for it (R-TXN-6). What an application retries is a write whose
 
 ## 2. What it looks like
 
-One option, `Wait` (`.wait()` in Rust), on any single write or on a
-transaction as a whole:
+One option, `Wait` (`.wait(duration)` in Rust), on any single write or on a
+transaction as a whole. It says how long to wait at most:
 
 ```go
-// Take 3 from stock, or wait until there are 3.
-left, err := db.Increment(ctx, "stock", zeta.Key("widget"), -3, zeta.Min(0), zeta.Wait())
+// Take 3 from stock, or wait up to 30 seconds until there are 3.
+left, err := db.Increment(ctx, "stock", zeta.Key("widget"), -3,
+	zeta.Min(0), zeta.Wait(30*time.Second))
 
 // Take both locks, or wait until both are free. Never holds just one.
-locks, err := db.Txn(ctx, zeta.Wait(),
+locks, err := db.Txn(ctx, zeta.Wait(30*time.Second),
 	zeta.InsertOp("locks", zeta.Key("a"), nil, zeta.TTL(10*time.Second)),
 	zeta.InsertOp("locks", zeta.Key("b"), nil, zeta.TTL(10*time.Second)))
 ```
 
 If the write fails for a reason that another write or an expiry can remove,
-it waits and runs once that has happened. If its time runs out first, the
+it waits and runs once that has happened. If the wait ends first, the
 answer is the failure it would have had without `Wait`.
 
 | The write failed because | With `Wait` |
@@ -54,6 +55,25 @@ does not report all: operations are not looked at while a condition fails. It ta
 `Wait` as a whole: an operation inside it, or a write of a batch, that has the
 option is refused.
 
+### How long
+
+The wait is separate from the call's timeout, because the two answer different
+questions: how long the caller is willing to queue, and how long the cluster may
+take to do the work.
+
+- **The timeout does not count the wait.** The client's timeout, 5 seconds
+  unless chosen, comes on top of it. Otherwise that default would cut every
+  longer wait short, and the last try would have to fit before a deadline that
+  the wait has used up.
+- **It is per call, and the same in every language.** The timeout itself is not:
+  a Go context can bring a deadline per call, while Rust has none and sets it on
+  a client handle (`with_timeout`).
+- **A Go context still ends the call,** wait included, if its deadline comes
+  first or it is cancelled.
+- **On the wire** a request carries both, as the time left in milliseconds, so
+  clocks need not agree. One that is sent again carries what is left of the
+  wait.
+
 ### Read, decide, write
 
 To wait with `IfVersion` would be useless, so a client that reads before it
@@ -61,7 +81,7 @@ writes has to queue before it reads. A record serves as the lock:
 
 ```go
 turn, err := db.Insert(ctx, "locks", zeta.Key("acct-7"), nil,
-	zeta.TTL(10*time.Second), zeta.Wait())
+	zeta.TTL(10*time.Second), zeta.Wait(30*time.Second))
 acct, err := db.Get(ctx, "accounts", zeta.Key(7))
 // decide
 _, err = db.Txn(ctx,
@@ -148,8 +168,9 @@ wrong costs time and never correctness.
   notices only when the record is deleted, up to about a second later.
 - **Pacing.** What the leader proposes from the list is paced like a write that
   arrives (R-LAT-4).
-- **Running out of time.** Shortly before the client's deadline, the leader
-  proposes it a last time, without the flag. Its result is the answer
+- **The end of the wait.** The leader then proposes it a last time, without the
+  flag, for which the call's timeout still leaves time. If a context's deadline
+  comes first, the client shortens the wait so that some time is left. Its result is the answer
   and is remembered. So no older copy of the request can run after the client
   was told that it failed. If the entry does not commit in time, the outcome is
   unknown, as now.
@@ -178,7 +199,7 @@ stateDiagram-v2
   Attempt --> Ask: a condition or operation failed
   Ask --> Ask: not yet (pause, 1 to 50 ms)
   Ask --> Attempt: every part would succeed,<br/>or one never can
-  Ask --> Answer: time is up
+  Ask --> Answer: the wait is over
 ```
 
 - **An attempt** is a transaction as today: prepared on every range, then
@@ -205,11 +226,11 @@ stateDiagram-v2
 - **Each attempt after a wait begins anew,** with an age and the 8 seconds of
   R-TXN-6 of its own. With the old age, other nodes would take it for abandoned
   after 10 seconds and abort it.
-- **When time is up,** the answer is the failure of the last attempt. It was
+- **When the wait is over,** the answer is the failure of the last attempt. It was
   true after the request began, it is in the logs, and an aborted attempt cannot
-  run later: its id is not used again. No attempt starts shortly before the
-  deadline, since cutting it off would turn a plain failure into an unknown
-  outcome.
+  run later: its id is not used again. An attempt under way has the call's
+  timeout to finish, so that it is not cut off, which would turn a plain failure
+  into an unknown outcome.
 - **If the coordinator dies,** the client cannot know whether an attempt was
   under way, and reports an unknown outcome. That is so today (T-059), but
   waiting makes it likelier. A node that is stopped in an orderly way answers
@@ -257,7 +278,12 @@ stateDiagram-v2
   coordinator asks again.
 - **A doomed transaction may wait on.** One that waits for stock and also has an
   `IfVersion` is not tried when that record changes, only when the stock does.
-  It then fails at the latest when its time is up.
+  It then fails at the latest when the wait is over.
+
+- **A node that hangs is noticed late.** While a write waits, the client cannot
+  tell a node that says nothing because there is nothing to say from one that
+  hangs with its connections open. It finds out when the wait and the timeout
+  are over. A connection that breaks is noticed as today.
 
 ### Left out
 
@@ -283,7 +309,8 @@ transaction.
 
 ## 5. What changes
 
-- **Spec**, in [PROPOSED] items: a new requirement in §3.1 for `Wait`; R-API-6 for results that are not remembered and for the client's
+- **Spec**, in [PROPOSED] items: a new requirement in §3.1 for `Wait`,
+  R-API-3 for a wait beside the deadline; R-API-6 for results that are not remembered and for the client's
   second session; R-LAT-4 for the pacing of what the
   leader proposes itself; R-TXN-6 for the age and the 8 seconds, which begin
   anew after a wait; R-WIRE-1 for the message that gives up a request; R-OBS-5
@@ -298,9 +325,9 @@ transaction.
   acknowledged stay as they are.
 - **Coordinator:** the loop around its attempts, and the request that asks. How
   one attempt commits, aborts or is recovered does not change.
-- **Protocol and log entry:** a flag on writes and transactions, the message
-  that gives up, and the request between nodes that asks. All are approved in
-  advance until the first release.
+- **Protocol and log entry:** how long a request may wait, a flag in the log
+  entry on writes and transactions, the message that gives up, and the request
+  between nodes that asks. All are approved in advance until the first release.
 - **Settings:** none new. The descriptions of `--max-waiting-size`,
   `--max-requests` and `--max-requests-per-connection` change.
 - **Cost when unused:** one check per applied entry.
