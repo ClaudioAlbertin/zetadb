@@ -434,7 +434,7 @@ None of these calls is atomic as a whole.
 
 All the writes of a `Batch` share the client's timeout. Each request that
 reads (1000 keys) and each step of a delete has it anew, and the context
-applies to the whole. To load more than can be written in that time, use
+applies to the whole. To write more than can be written in that time, use
 several batches. A `GetMany` that takes longer
 than the history is kept fails with `ErrSnapshotExpired`. See
 [Bulk operations](client-rust.md#bulk-operations).

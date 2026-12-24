@@ -334,9 +334,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   - [PROPOSED] **Told apart** (E-0222). A client library reports an
     unknown outcome with an error of its own. After any other error,
     `UNAVAILABLE` and `DEADLINE_EXCEEDED` included, a single write or a
-    transaction was not applied. A call that makes many writes on its
-    own (a load, a range delete) may have been applied in part after any
-    error. A creation sent again answers `ALREADY_EXISTS` if what it
+    transaction was not applied. A range delete, which makes many writes,
+    may have been applied in part after any error. A creation sent again answers `ALREADY_EXISTS` if what it
     created was changed since. A server answers a write `UNAVAILABLE`
     when it does not know its outcome, so to a client that answer means
     unknown.

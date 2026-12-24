@@ -1049,7 +1049,7 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
   the same record, and reads can see different moments: `get_many` reads as of
   one. A batch may be of any size. The client sends it in as few
   requests as it fits in, to all nodes concerned at once. The writes share the
-  client's timeout, and each request that reads has it. To load more
+  client's timeout, and each request that reads has it. To write more
   than can be written in that time, use several batches.
 - `get_many` asks for 1000 records at a time, each time with the handle's
   timeout. All come from the first answer's snapshot, so one that takes
