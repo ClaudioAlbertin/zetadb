@@ -44,6 +44,7 @@ h1 em{font-style:normal;color:var(--acc)}
 .btn.p{background:var(--paper);color:var(--bg);border-color:var(--paper)}
 .btn:hover{border-color:var(--paper)}
 .btn svg{width:17px;height:17px;fill:currentColor}
+@media(max-width:620px){.cta .gh{display:none}}
 
 section{padding:84px 0;border-top:1px solid var(--line)}
 section .wrap{position:relative}
@@ -265,23 +266,21 @@ details .in{padding:20px 22px 22px}
 
 
 /* engineering */
-.prin{display:grid;grid-template-columns:repeat(6,1fr);gap:22px 16px;margin-top:36px}
-.prin>div{grid-column:span 2}
-.prin>div:nth-child(4),.prin>div:nth-child(5){grid-column:span 3}
+.prin{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px 28px;margin-top:36px}
 .prin>.dst{grid-column:1/-1;margin-top:8px;padding:24px 26px;border:1px solid rgba(76,111,255,.45);border-radius:12px;background:linear-gradient(rgba(76,111,255,.09),rgba(76,111,255,.02))}
 .dst b{font-size:19px}
 .dst p{font-size:15px;color:var(--mute);max-width:52em;margin-top:8px}
 .dst ul{list-style:none;padding:0;display:grid;grid-template-columns:repeat(3,1fr);gap:14px 24px;margin-top:18px}
 .dst li{font-size:14px;color:var(--mute);padding-top:10px;border-top:1px solid rgba(76,111,255,.3)}
 .dst li b{display:block;font-size:14.5px;font-weight:500;color:var(--paper);margin-bottom:2px}
-@media(max-width:860px){.prin{grid-template-columns:1fr 1fr}.prin>div,.prin>div:nth-child(4),.prin>div:nth-child(5){grid-column:span 1}.dst ul{grid-template-columns:1fr}}
-@media(max-width:560px){.prin{grid-template-columns:1fr}}
+@media(max-width:860px){.dst ul{grid-template-columns:1fr}}
+@media(max-width:760px){.prin{grid-template-columns:1fr}}
 .prin div{padding-top:16px;border-top:1px solid var(--line)}
 .prin b{display:block;font:600 16px var(--sans);margin-bottom:4px}
 .prin span{font-size:14.5px;color:var(--mute)}
-.stack{font:400 13px var(--mono);color:var(--dim);margin-top:56px}
-.eng{display:grid;grid-template-columns:repeat(2,1fr);gap:0 44px;margin-top:8px}
-.eng h4{grid-column:1/-1;font:500 12px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--acc);margin:30px 0 4px}
+.stack{font:400 13px var(--mono);color:var(--dim);margin-top:28px}
+.eng{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 28px;margin-top:36px}
+
 @media(max-width:760px){.eng{grid-template-columns:1fr}}
 .eng div{padding:15px 0;border-top:1px solid var(--line)}
 .eng b{font:600 15.5px var(--sans);display:block;margin-bottom:2px}
@@ -343,7 +342,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 </svg></div>
   <h1>Predictably fast. <em>Hard to break.</em></h1>
   <p class="lede">Zeta is a distributed key-value database built for high throughput and low, steady latency. Every write is on disk in several data centers before it's confirmed, and nothing one client does can stall the rest.</p>
-  <div class="cta"><a class="btn p" href="#model">See how it works</a><a class="btn" href="#performance">See the numbers</a><a class="btn" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>View on GitHub</a></div>
+  <div class="cta"><a class="btn p" href="#model">See how it works</a><a class="btn" href="#performance">See the numbers</a><a class="btn gh" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>View on GitHub</a></div>
   <div class="mini">
     <div><b>Fast, and stays fast</b><span>High throughput, a flat tail. No query, client or maintenance job can drag the rest down.</span></div>
     <div><b>Nothing lost</b><span>Synchronous replication across zones or regions, with automatic failover.</span></div>
@@ -514,8 +513,8 @@ for ev, err := range sub.Events(ctx) {
 
   <div class="row3" style="margin-top:28px">
     <div class="pf"><div class="x">45×</div><h3>Steady under contention</h3><p>p99 of 8.5 ms against 388 ms, for transactions on records that many clients update at once.</p></div>
-    <div class="pf"><div class="x">3.3×</div><h3>More in flight</h3><p>Inserts when each connection carries 16 requests at once, like a busy service's. From an earlier run, December 18.</p></div>
-    <div class="pf"><div class="x">16×</div><h3>With three copies</h3><p>The same transactions on three nodes, each write confirmed by a majority.</p></div>
+    <div class="pf"><div class="x">16×</div><h3>With three copies</h3><p>Throughput of the same transactions on three nodes, each write confirmed by a majority.</p></div>
+    <div class="pf"><div class="x">3.9×</div><h3>Updates, three copies</h3><p>13.0&nbsp;k updates per second against 3.3&nbsp;k, also on three nodes with a majority.</p></div>
   </div>
 
   <div class="also a4">
@@ -576,35 +575,29 @@ for ev, err := range sub.Events(ctx) {
 
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
-  <h2>The principles behind it.</h2>
+  <h2>How it's built.</h2>
   <div class="prin">
-    <div><b>Keep it simple</b><span>Fewer moving parts: fewer stalls, fewer bugs, less to tune.</span></div>
-    <div><b>Predictable over peak</b><span>A steady p99.9 beats a faster average.</span></div>
-    <div><b>Bounded everything</b><span>Every queue and retry has a limit. Overload is refused, never absorbed.</span></div>
+    <div><b>Keep it simple</b><span>No query planner, no coordinator service, no clock servers. Fewer parts mean fewer stalls, fewer bugs and less to tune.</span></div>
+    <div><b>Predictable over peak</b><span>A steady p99.9 beats a faster average. Every queue has a limit, so overload is refused instead of piling up.</span></div>
     <div><b>Explicit over magic</b><span>Clients name the key, the consistency and the transaction. The server never guesses.</span></div>
-    <div><b>Built for performance</b><span>Layout, copies, allocations, round trips and disk syncs are designed for speed up front.</span></div>
-    <div class="dst"><b>Testable by construction: deterministic simulation</b>
-      <p>Time, disk, network and randomness all reach the code through interfaces. So the real database, not a model of it, runs a whole cluster inside one process, on simulated time. A single seed drives every random choice: the same seed always produces the same run, step for step. A rare failure in a distributed system becomes a bug that replays exactly, every time, until it's fixed.</p>
+    <div class="dst"><b>A whole cluster, simulated in one process</b>
+      <p>Time, disk, network and randomness reach the code through interfaces, so the simulator runs the real database, not a model of it. One seed decides everything that happens. A failure that would show up once a year in production becomes a bug that replays, step for step, until it's fixed.</p>
       <ul>
-        <li><b>It breaks everything</b>Crashes in the middle of a write, half-written disk blocks, failed I/O, lost, duplicated and delayed messages, network splits, drifting clocks.</li>
-        <li><b>It checks everything</b>After every run: no confirmed write lost, no stale read, every copy identical, and every result matching a simple reference model.</li>
-        <li><b>Again and again</b>Every change runs many seeds, and longer runs thousands: far more combinations of failures than a test cluster would meet. Every seed that ever found a bug runs every time.</li>
+        <li><b>It breaks everything</b>Crashes in the middle of a write, half-written blocks, lost and delayed messages, network splits, drifting clocks.</li>
+        <li><b>It checks everything</b>No confirmed write lost, no stale read, every copy identical, every result as in a simple reference model.</li>
+        <li><b>It never forgets</b>Every change runs many seeds, and every seed that ever found a bug runs again.</li>
       </ul></div>
   </div>
 
-  <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
   <div class="eng">
-    <h4>Replication</h4>
-    <div><b>Multi-Raft</b><span>Every range is its own Raft group with its own leader, so leadership spreads over all nodes.</span></div>
-    <div><b>Lease reads</b><span>Leaders serve strong reads from a lease, with no network round trip.</span></div>
-    <div><b>No clock service</b><span>Hybrid logical clocks make cross-range transactions serializable without atomic clocks or a timestamp oracle.</span></div>
-    <div><b>Follower reads</b><span>Closed timestamps let any fresh-enough copy serve relaxed and point-in-time reads.</span></div>
-    <h4>Storage</h4>
-    <div><b>Its own LSM engine</b><span>About twice RocksDB's write rate in our tests. Large values live in blob files, so compaction moves keys, not values.</span></div>
-    <div><b>One log</b><span>The replication log is also the write-ahead log, so data reaches disk once.</span></div>
-    <div><b>MVCC</b><span>Versions carry commit timestamps, which make snapshots and point-in-time reads cheap.</span></div>
-    <div><b>Ordered keys</b><span>Typed tuples encode to bytes that sort correctly, scanned by plain byte comparison.</span></div>
+    <div><b>Many Raft groups, one log</b><span>Each range replicates and elects its leader on its own. All of a node's ranges share one log, so a single disk sync covers writes to all of them.</span></div>
+    <div><b>Reads from a lease</b><span>A leader confirms once that it still leads, then answers strong reads alone for a while. The lease always ends before another node can take over.</span></div>
+    <div><b>Order without a clock service</b><span>Hybrid logical clocks make transactions across ranges serializable, with no atomic clocks and no central timestamp server.</span></div>
+    <div><b>Copies that know their age</b><span>Closed timestamps tell each follower how current it is, so it knows by itself which reads it may answer.</span></div>
+    <div><b>Versions instead of read locks</b><span>Each version keeps its commit time, so a long scan reads one snapshot and never holds up a write.</span></div>
+    <div><b>Its own storage engine</b><span>An LSM tree with 1.2 to 2.2 times RocksDB's write rate in our tests. Large values live in separate files, so compaction rarely copies them.</span></div>
   </div>
+  <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
   <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/EVOLUTION.md">every decision and why</a>.</p>
 </div></section>
 
