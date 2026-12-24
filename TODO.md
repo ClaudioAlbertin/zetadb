@@ -747,8 +747,11 @@ How to use it:
     have to grant nothing until every lock the old one gave has expired,
     and tokens would need another source.
   - **Renewal.** By `set_ttl`, which is built (R-API-10).
-  - **Waiting** for a lock: polling at first. Change feeds report an expiry
-    late (R-CDC-3).
+  - **Waiting** for a lock: [waiting-writes.md](proposals/waiting-writes.md)
+    proposes it for any write with a condition, and waits for the owner. It
+    also shows that data in Zeta needs no fencing token: the transaction
+    that writes it requires the lock's version. A token is only for what
+    lies outside Zeta.
 - T-114 · 2026-12-24 · Lower what additional ranges cost, asked for by the
   owner, so that a cluster can start with many. Idle, with every range on
   each of three nodes, a node used about 1% of a core and 18 MB with 1
