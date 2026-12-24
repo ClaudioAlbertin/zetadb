@@ -66,6 +66,11 @@ pub struct Node {
 pub struct Client {
     shared: Arc<Shared>,
     pub(crate) timeout: Duration,
+    /// Whether that is one call's own, which limits all its requests together.
+    /// Otherwise each has it anew.
+    one_call: bool,
+    /// When that one call ends, once it has begun.
+    ends: Option<Instant>,
     read_mode: ReadMode,
     /// Where the client runs, if it said ([`Client::with_zone`]).
     zone: Option<Arc<str>>,
@@ -165,6 +170,8 @@ impl Client {
                 seq_freed: Notify::new(),
             }),
             timeout: Duration::from_secs(5),
+            one_call: false,
+            ends: None,
             read_mode: ReadMode::Strong,
             zone: None,
             trace: Bytes::new(),
@@ -184,8 +191,27 @@ impl Client {
     pub fn with_timeout(&self, timeout: Duration) -> Client {
         Client {
             timeout: timeout.min(MAX_TIMEOUT),
+            one_call: false,
+            ends: None,
             ..self.clone()
         }
+    }
+
+    /// Have the call this handle was made for take at most `timeout`, from
+    /// its [`Client::begin`] on.
+    pub(crate) fn time_call(&mut self, timeout: Duration) {
+        self.timeout = timeout.min(MAX_TIMEOUT);
+        self.one_call = true;
+    }
+
+    /// The call this handle was made for begins.
+    pub(crate) fn begin(&mut self) {
+        self.ends = self.one_call.then(|| Instant::now() + self.timeout);
+    }
+
+    /// When a request made now ends.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.ends.unwrap_or_else(|| Instant::now() + self.timeout)
     }
 
     /// A handle whose reads use `mode` (R-CONS-3). It shares this one's
@@ -387,7 +413,7 @@ impl Client {
     /// writes of a keyspace this client has not met go on their own, once it
     /// is looked up.
     pub async fn write_many(&self, ops: &[WriteOp]) -> Vec<Result<WriteOutcome, Error>> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = self.deadline();
         // By range, or by keyspace if its range is not known yet.
         let mut groups: std::collections::BTreeMap<_, Vec<(usize, pb::request::Op)>> =
             std::collections::BTreeMap::new();

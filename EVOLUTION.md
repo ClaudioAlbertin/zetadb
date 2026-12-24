@@ -7650,3 +7650,20 @@ in a task of its own, which the next call takes the answer of.
   time with the option set. The real server sets it, and so does the fake one
   now. The tests for this entry have a server that takes 100 ms, so they do
   not depend on the platform.
+
+## E-0254 · 2026-12-24 · Decision · A single call takes its own timeout in Rust
+
+Affects: R-API-3, R-WIRE-6.
+
+Go gives each call its timeout with a context. Rust had only `with_timeout`,
+which makes a handle. The owner asked for a way per call.
+
+- **An option on the call**, `db.get(..).timeout(..)`, as other options are. For
+  that, `get` and `get_many` are builders now, as writes were.
+- **It limits the whole call**, as a context does. A handle's timeout is given
+  anew to each request of `get_many` and `delete_range` and to each request of
+  a batch that reads, so that they can take as long as they need.
+- **Not on scans, subscriptions and admin calls.** The first two are loops of
+  many calls, and the last are rare: they use the handle's.
+- **Go stays as it is.** One difference remains: a context cannot outlast what
+  `WithTimeout` set, while the option in Rust replaces what `with_timeout` set.

@@ -17,8 +17,8 @@
 //! numbered in a session, so that a retry after a lost answer is never
 //! applied twice (except for a transaction across ranges).
 //!
-//! Calls with options are builders: awaiting one runs it, and nothing happens
-//! before. Dropping a future stops waiting for its call, but does not undo a
+//! Reads and writes are builders, to which options are added: awaiting one runs
+//! it, and nothing happens before. Dropping a future stops waiting for its call, but does not undo a
 //! write that was sent.
 //!
 //! `docs/client-rust.md` in Zeta's repository is the guide.
@@ -41,7 +41,7 @@ use std::time::Duration;
 pub use admin::{Admin, Node};
 pub use batch::{Batch, BatchOp, BatchOutcome};
 pub use error::{DeleteError, Error, TxnFailure, TxnPart};
-pub use reads::{Scan, ScanCursor, ScanItem, ScanPage};
+pub use reads::{Get, GetMany, Scan, ScanCursor, ScanItem, ScanPage};
 pub use schema::{CreateIndex, CreateKeyspace};
 pub use subscribe::{Change, Cursor, Event, Subscribe, SubscribeFrom, Subscription, Watermark};
 pub use types::{ReadMode, Record, RecordKey, Timestamp, TraceContext, index_key};
@@ -60,6 +60,21 @@ macro_rules! key {
 /// What awaiting a builder runs.
 pub type Call<T, E = Error> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
 
+/// The `timeout` of a call that is built, given where its client is.
+macro_rules! timeout {
+    ($($client:ident).+) => {
+        /// The call takes at most `timeout`, retries included, whether that is
+        /// shorter or longer than the client's timeout. It limits the call as a
+        /// whole, also one of many requests, which under the client's timeout
+        /// can take longer.
+        pub fn timeout(mut self, timeout: std::time::Duration) -> Self {
+            self.$($client).+.time_call(timeout);
+            self
+        }
+    };
+}
+pub(crate) use timeout;
+
 /// A handle to a Zeta cluster. It is cheap to clone, and any number of tasks
 /// can use it at once: clones, and handles made with [`Client::with_timeout`],
 /// [`Client::with_read_mode`], [`Client::with_zone`] and
@@ -67,7 +82,9 @@ pub type Call<T, E = Error> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>
 /// connections close with the last of them.
 ///
 /// Every call ends after the client's timeout, 5 seconds unless
-/// [`Client::with_timeout`] sets another, retries included.
+/// [`Client::with_timeout`] sets another, retries included. A single call takes
+/// its own with `timeout`, as in `db.get(..).timeout(..)`; not so scans,
+/// subscriptions and the calls of [`Client::admin`].
 #[derive(Clone)]
 pub struct Client {
     raw: raw::Client,
@@ -83,7 +100,12 @@ impl Client {
         Ok(Client { raw })
     }
 
-    /// A handle whose calls take at most `timeout`, retries included.
+    /// A handle whose calls take at most `timeout`, retries included, or each of
+    /// their requests for [`Client::get_many`], [`Client::delete_range`] and the
+    /// reads of a [`Client::batch`]. For one
+    /// call only, add `timeout` to the call instead, such as
+    /// [`Get::timeout`]. A scan, a subscription and the calls of
+    /// [`Client::admin`] take the timeout of the handle that they are made from.
     pub fn with_timeout(&self, timeout: Duration) -> Client {
         Client {
             raw: self.raw.with_timeout(timeout),
@@ -130,5 +152,103 @@ impl Client {
         Admin {
             raw: self.raw.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    /// Every call that is built takes a timeout of its own, which replaces the
+    /// client's whether that is longer or shorter, and leaves the client's as
+    /// it was.
+    // spec: R-API-3
+    #[tokio::test]
+    async fn a_call_takes_its_own_timeout() {
+        let addr = raw::tests::fake_node(|_| None, |_| true).await;
+        let db = Client::connect([addr]).await.unwrap();
+        let patient = db.with_timeout(Duration::from_secs(60));
+        let short = Duration::from_millis(50);
+        let begun = Instant::now();
+        let late = Err(Error::DeadlineExceeded);
+        assert_eq!(
+            patient.get("k", key![1]).timeout(short).await,
+            late.clone().map(|()| None)
+        );
+        let many = [key![1], key![2]];
+        let got = patient.get_many("k", &many).timeout(short).await;
+        assert_eq!(got, late.clone().map(|()| Vec::new()));
+        let w = patient.insert("k", key![1], "v").timeout(short).await;
+        assert!(matches!(w, Err(Error::UnknownOutcome(_))), "{w:?}");
+        let t = patient.txn().op(Op::delete("k", key![1])).timeout(short);
+        assert!(matches!(t.await, Err(Error::UnknownOutcome(_))));
+        let b = patient.batch().op(Op::get("k", key![1])).timeout(short);
+        assert!(matches!(b.await[..], [Err(Error::DeadlineExceeded)]));
+        let d = patient.delete_range("k").key_prefix(key![1]).timeout(short);
+        assert!(d.await.is_err());
+        assert!(patient.create_keyspace("k").timeout(short).await.is_err());
+        assert!(patient.create_index("k", "i").timeout(short).await.is_err());
+        let took = begun.elapsed();
+        assert!(took < Duration::from_secs(30), "took {took:?}");
+
+        // A longer one than the client's, whose own stays.
+        let hasty = db.with_timeout(short);
+        let long = Duration::from_millis(400);
+        let begun = Instant::now();
+        let r = hasty.get("k", key![1]).timeout(long).await;
+        assert_eq!(r, late.clone().map(|()| None));
+        assert!(begun.elapsed() >= long);
+        let begun = Instant::now();
+        assert_eq!(hasty.get("k", key![1]).await, late.map(|()| None));
+        assert!(begun.elapsed() < long);
+    }
+
+    /// It limits a call of many requests as a whole.
+    // spec: R-API-3
+    #[tokio::test]
+    async fn its_own_timeout_covers_all_requests_of_a_call() {
+        use zeta_proto::pb::{self, request::Op as Asked, response::Result as Answer};
+        // Slow to answer, but always in time for one request. The delete has
+        // always more to do.
+        let addr = raw::tests::fake_server(|op| {
+            if matches!(op, Asked::GetMany(_) | Asked::DeleteRange(_)) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if matches!(op, Asked::GetBy(_)) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            match op {
+                Asked::GetMany(g) => Answer::GetMany(pb::GetManyResponse {
+                    records: vec![pb::GetResponse::default(); g.pks.len()],
+                }),
+                Asked::DeleteRange(d) => Answer::DeleteRange(pb::DeleteRangeResponse {
+                    deleted: 1,
+                    next: d.start,
+                }),
+                Asked::GetBy(_) => Answer::Get(pb::GetResponse::default()),
+                Asked::Nodes(_) => Answer::Nodes(pb::NodesResponse::default()),
+                op => panic!("not asked for: {op:?}"),
+            }
+        })
+        .await;
+        let db = Client::connect([addr]).await.unwrap();
+        let time = Duration::from_millis(500);
+        let limit = Duration::from_secs(20);
+        let d = db.delete_range("k").key_prefix(key![1]).timeout(time);
+        let d = tokio::time::timeout(limit, d.into_future()).await;
+        assert!(d.expect("it ends").is_err());
+        // Twenty requests, a second at least.
+        let pks = vec![key![1]; 20_000];
+        let got = db.get_many("k", &pks).timeout(time).await;
+        assert_eq!(got, Err(Error::DeadlineExceeded));
+        // 400 requests, two seconds at least, of which 64 are sent at once.
+        let gets = (0..400).map(|i| Op::get("k", index_key("i", key![i])));
+        let got = db.batch().ops(gets).timeout(time).await;
+        assert!(got.contains(&Err(Error::DeadlineExceeded)));
+        // Given to a handle, each request has it.
+        let db = db.with_timeout(time);
+        assert_eq!(db.get_many("k", &pks).await.unwrap().len(), pks.len());
     }
 }

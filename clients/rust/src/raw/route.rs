@@ -253,7 +253,7 @@ impl Client {
         op: pb::request::Op,
     ) -> Result<(pb::response::Result, u64), Error> {
         use pb::request::Op;
-        let deadline = Instant::now() + self.timeout;
+        let deadline = self.deadline();
         let range = self.range(&op, deadline).await?;
         match op {
             // The server does not know such a transaction again (T-059), so

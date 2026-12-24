@@ -4,7 +4,7 @@ use std::future::IntoFuture;
 
 use zeta_core::IndexDef;
 
-use crate::{Call, Client, raw};
+use crate::{Call, Client, raw, timeout};
 
 impl Client {
     /// Create a keyspace, with the indexes added to it before it is awaited:
@@ -51,6 +51,8 @@ pub struct CreateKeyspace {
 }
 
 impl CreateKeyspace {
+    timeout!(raw);
+
     /// With an index in which any number of records can have the same key. An
     /// index holds additional keys of a keyspace's records under a name,
     /// which says what the keys are: `status`, for example.
@@ -97,6 +99,8 @@ pub struct CreateIndex {
 }
 
 impl CreateIndex {
+    timeout!(raw);
+
     /// Only one record can have a key in it.
     pub fn unique(mut self) -> Self {
         self.index.unique = true;

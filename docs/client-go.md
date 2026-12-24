@@ -489,7 +489,10 @@ The two have the same operations, under the same names, with the same
 guarantees. Options are arguments here, and methods in Rust. Beyond that:
 
 - A missing record is the error `ErrNotFound`, not `None`.
-- Calls take a context, which can end them early.
+- Calls take a context, which can end them early and gives a single call its
+  timeout. In Rust that is the option `timeout`. Either limits the call as a
+  whole. The one in Rust can also be longer than what `with_timeout` set, while
+  a context cannot outlast `WithTimeout`.
 - An error ends a loop over a scan, and looping again starts the scan anew.
   In Rust, `next` can be called again, and goes on where it was. To go on
   after an error in Go, use `ScanPage` and its cursor.
