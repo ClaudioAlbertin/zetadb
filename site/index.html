@@ -16,6 +16,7 @@
 --sans:'Inter',system-ui,sans-serif;--mono:'JetBrains Mono',ui-monospace,Menlo,monospace}
 *{box-sizing:border-box;margin:0}
 html{scroll-behavior:smooth;background:var(--bg)}
+body{text-wrap:pretty}h1,h2,h3{text-wrap:balance}
 body{background:var(--bg);color:var(--paper);font:400 16px/1.65 var(--sans);-webkit-font-smoothing:antialiased}
 a{color:inherit}
 .wrap{max-width:1040px;margin:0 auto;padding:0 28px}
@@ -159,9 +160,9 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .perf{margin-top:36px;background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:24px}
 .sc{display:block;width:100%;height:auto}
 .sc .gl{stroke:#1f2430}.sc .ax{stroke:#3a4152}.sc .ld{stroke:#4a5163}.sc .far{fill:none;stroke:#7d8396;stroke-width:1.25;stroke-linecap:round;stroke-linejoin:round}
-.sc text{font:12px Inter,system-ui,sans-serif;fill:#7d8396}
+.sc text{font:12px Inter,system-ui,sans-serif;fill:#7d8396}.sc .tt{fill:#b4b9c5}.sc .hint{fill:#7d8396}
 .sc .pt text{fill:#b4b9c5;paint-order:stroke;stroke:var(--bg2);stroke-width:4px;stroke-linejoin:round}.sc .pt .nt{fill:#7d8396;font-size:11px}.sc .pt.z text{fill:#F3F1EC;font-weight:600}
-.wk{display:flex;gap:4px;margin:0 0 6px -10px;overflow-x:auto;scrollbar-width:none}
+.wk{display:flex;gap:4px;margin:0 0 24px -10px;overflow-x:auto;scrollbar-width:none}
 .wk::-webkit-scrollbar{display:none}
 .wk button{flex:none;white-space:nowrap;font:500 13px var(--sans);background:none;color:var(--mute);border:0;border-radius:6px;padding:5px 10px;cursor:pointer}
 .wk button:hover{color:var(--paper)}
@@ -174,7 +175,7 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .perf .tabs button[aria-pressed=true]{background:none;color:var(--paper);border-bottom-color:var(--acc)}
 .perf{position:relative}
 .perf #pclg{position:absolute;top:0;right:24px;height:51px;align-items:center}
-@media(max-width:860px){.perf #pclg{position:static;height:auto;margin:-4px 0 14px}.perf .tabs button{padding:15px 8px 13px;font-size:13.5px}}
+@media(max-width:860px){.perf #pclg{position:static;height:auto;margin:0 0 18px}.perf .tabs button{padding:15px 8px 13px;font-size:13.5px}}
 .lg{display:flex;flex-wrap:wrap;gap:16px;font:500 12.5px var(--sans);color:var(--mute)}
 .lg i{display:inline-block;width:14px;height:8px;margin-right:7px;vertical-align:middle;border-radius:2px}
 .pr{display:grid;grid-template-columns:200px minmax(0,1fr) 92px;gap:16px;align-items:center;padding:13px 0;border-top:1px solid var(--line)}
@@ -654,7 +655,7 @@ for ev, err := range sub.Events(ctx) {
       h+='<div class="pr"><div class="w">'+w[0]+'<small>'+w[1]+'</small></div><div class="bars">'
         +'<div class="br z"><div class="t"><i style="width:'+(z/mx*100)+'%"></i></div><span>'+fmt(z,lat)+'</span></div>'
         +'<div class="br"><div class="t"><i style="width:'+(p/mx*100)+'%"></i></div><span>'+fmt(p,lat)+'</span></div></div>'
-        +'<div class="x'+(lo?' lo':'')+'">'+r.toFixed(1)+'×<small>'+(lo?'Postgres ahead':(lat?'lower':'throughput'))+'</small></div></div>'});
+        +'<div class="x'+(lo?' lo':'')+'">'+(r<10?r.toFixed(1):Math.floor(r))+'×<small>'+(lo?'Postgres ahead':(lat?'lower':'throughput'))+'</small></div></div>'});
     $('#pcr').innerHTML=h+'<p class="note">Bars start at zero. Each workload has its own scale, so compare bars within a row.</p>'}
   /* every system: throughput against p99, on linear axes from zero */
   var S={'Transactions on hot records':[['Zeta',18.3,8.5],['Postgres',2.0,388,'select for update'],['Postgres',1.9,136,'advisory locks'],['Postgres',0.6,759,'serializable'],['MariaDB',5.2,47],['Redis',5.9,18],['SQLite',1.0,1660],['TiKV',0.3,2630]],
@@ -668,7 +669,7 @@ for ev, err := range sub.Events(ctx) {
   var wcur='Transactions on hot records';
   function axis(mx,k){var p=Math.pow(10,Math.floor(Math.log10(mx/k))),st=[1,2,2.5,5,10].map(function(m){return m*p}).filter(function(v){return v*k>=mx})[0],n=Math.ceil(mx/st-1e-9),t=[];for(var i=0;i<=n;i++)t.push(+(st*i).toPrecision(6));return t}
   function scatter(){
-    var sl0=$('#pcr .wk')?$('#pcr .wk').scrollLeft:0,pts=S[wcur],VW=Math.max(280,Math.min(960,$('#pcr').clientWidth)),nar=VW<600,VH=nar?340:380,L=nar?42:46,R=nar?14:24,T=36,B=48;
+    var sl0=$('#pcr .wk')?$('#pcr .wk').scrollLeft:0,pts=S[wcur],VW=Math.max(280,Math.min(960,$('#pcr').clientWidth)),nar=VW<600,VH=nar?360:400,L=nar?42:46,R=nar?14:24,T=44,B=56;
     /* a p99 over six times the median would flatten the rest: it gets an arrow at the edge, with its value */
     var ls=pts.map(function(q){return q[2]}).sort(function(a,b){return a-b}),md=(ls[(ls.length-1)>>1]+ls[ls.length>>1])/2,far=function(q){return q[2]>6*md},some=pts.some(far);
     var xt=axis(Math.max.apply(0,pts.map(function(q){return q[1]}))*1.04,nar?4:6),yt=axis(Math.max.apply(0,pts.filter(function(q){return !far(q)}).map(function(q){return q[2]}))*(some?1.2:1.04),5),xm=xt[xt.length-1],ym=yt[yt.length-1];
@@ -677,8 +678,8 @@ for ev, err := range sub.Events(ctx) {
     h+='<svg class="sc" viewBox="0 0 '+VW+' '+VH+'" role="img" aria-label="Throughput against p99 latency for every system, '+wcur+'">';
     xt.forEach(function(v){h+='<line class="'+(v?'gl':'ax')+'" x1="'+X(v)+'" x2="'+X(v)+'" y1="'+T+'" y2="'+(VH-B)+'"/><text x="'+X(v)+'" y="'+(VH-B+18)+'" text-anchor="middle">'+v+(v?'k':'')+'</text>'});
     yt.forEach(function(v){h+='<line class="'+(v?'gl':'ax')+'" x1="'+L+'" x2="'+(VW-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'"/><text x="'+(L-9)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+v.toLocaleString('en')+'</text>'});
-    h+='<text x="'+((L+VW-R)/2)+'" y="'+(VH-6)+'" text-anchor="middle">'+(nar?'throughput per second (more is better)':'throughput, operations per second (more is better)')+'</text>';
-    h+='<text x="0" y="14">p99 latency, milliseconds (less is better)</text>';
+    h+='<text class="tt" x="'+((L+VW-R)/2)+'" y="'+(VH-6)+'" text-anchor="middle">'+(nar?'Throughput per second':'Throughput, operations per second')+'<tspan class="hint" dx="8">more is better</tspan></text>';
+    h+='<text class="tt" x="0" y="12">p99 latency, milliseconds<tspan class="hint" dx="8">less is better</tspan></text>';
     /* labels: beside the dot if there is room, else above it, higher up with a line to the dot */
     var dots=pts.map(function(q){return [X(q[1]),far(q)?T+8:Y(q[2])]}),boxes=[];
     function ov(a,b){return Math.max(0,Math.min(a[2],b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[3],b[3])-Math.max(a[1],b[1]))}
@@ -694,7 +695,7 @@ for ev, err := range sub.Events(ctx) {
       c.forEach(function(cc,n){var o=cost([cc[0]-2,cc[1],cc[0]+w+2,cc[1]+14])+n*.01;if(o<best){best=o;k=n}});
       var bx=c[k][0],by=c[k][1];boxes.push([bx-3,by-1,bx+w+3,by+15]);if(k>2){boxes.push([x-1,by+15,x+1,y]);h+='<line class="ld" x1="'+x+'" x2="'+x+'" y1="'+(by+16)+'" y2="'+y+'"/>'}
       out+='<g class="pt'+(z?' z':'')+'"><title>'+q[0]+(nt?', '+nt:'')+': '+fmt(q[1])+', p99 '+fmt(q[2],1)+'</title><circle cx="'+x+'" cy="'+y+'" r="14" fill="transparent"/><circle cx="'+x+'" cy="'+y+'" r="'+(z?7:5)+'" fill="'+(z?'#4C6FFF':'#7d8396')+'" stroke="#12151c" stroke-width="2"/><text x="'+bx+'" y="'+(by+11)+'">'+q[0]+(nt?'<tspan class="nt" dx="6">'+nt+'</tspan>':'')+'</text></g>'});
-    $('#pcr').innerHTML=h+out+'</svg>'+(some?'<p class="note">↑ Too slow for this scale: the arrow gives the actual p99.</p>':'');
+    $('#pcr').innerHTML=h+out+'</svg>'+(some?'<p class="note">↑ Off the scale: the label gives the actual p99.</p>':'');
     $$('#pcr .wk button').forEach(function(b){b.onclick=function(){wcur=b.textContent;scatter()}});$('#pcr .wk').scrollLeft=sl0}
   var lg0=$('#pclg').innerHTML;
   function view(m){if(m==='both'){press(pb,'p',m);$('#pclg').innerHTML='<span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i>others, one node each</span>';scatter()}else{$('#pclg').innerHTML=lg0;pc(m)}}
