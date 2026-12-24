@@ -154,6 +154,12 @@ impl Client {
     /// range's known leader, else to any node already connected, else to
     /// the next seed.
     async fn conn(&self, range: u32, to: Option<String>, deadline: Instant) -> Result<Conn, Error> {
+        // Of a connection given up on: forget the node, as after any failure.
+        let silent: Vec<Conn> = {
+            let conns = self.shared.conns.lock().expect("client lock");
+            conns.values().filter(|c| c.is_silent()).cloned().collect()
+        };
+        silent.iter().for_each(|c| self.forget(c));
         let addr = to.or_else(|| {
             self.shared
                 .leaders

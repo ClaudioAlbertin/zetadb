@@ -145,7 +145,8 @@ type ScanItem struct {
 //
 // What to scan is a [KeyPrefix], [KeyRange], [IndexPrefix] or [IndexRange].
 // Records are fetched as the loop needs them, a page at a time, each within
-// the client's timeout. An error ends the loop.
+// the client's timeout. An error ends the loop, and looping again starts the
+// scan anew.
 func (c *Client) Scan(ctx context.Context, keyspace string, what Span, opts ...ScanOption) iter.Seq2[ScanItem, error] {
 	return func(yield func(ScanItem, error) bool) {
 		req, limit, err := newScan(keyspace, what, opts)
@@ -252,6 +253,9 @@ func (c *Client) scan(ctx context.Context, req *pb.ScanRequest) (*ScanPage, erro
 	s := resp.GetScan()
 	if s == nil {
 		return nil, unexpectedResponse()
+	}
+	if len(s.GetItems()) > int(req.Limit) {
+		return nil, unavailable("a scan answered with too much")
 	}
 	page := &ScanPage{TS: Timestamp(resp.GetTs())}
 	if len(s.GetCursor()) > 0 {

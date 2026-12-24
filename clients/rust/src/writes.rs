@@ -244,6 +244,15 @@ fn ttl_ms(ttl: Duration) -> u64 {
     ttl.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
+/// Whether it has a time to live under a millisecond, which is refused.
+fn expires_at_once(op: &WriteOp) -> bool {
+    match op {
+        WriteOp::Put { ttl_ms, .. } | WriteOp::Add { ttl_ms, .. } => *ttl_ms == Some(0),
+        WriteOp::SetTtl { ttl_ms, .. } => *ttl_ms == Some(0),
+        _ => false,
+    }
+}
+
 impl<K: Kind, On> Write<K, On> {
     fn cond(mut self, c: Condition) -> Self {
         match &mut self.op {
@@ -410,6 +419,12 @@ impl IntoFuture for Txn {
 
     fn into_future(self) -> Call<Vec<WriteOutcome>> {
         Box::pin(async move {
+            // Refused as a whole: an abort is an answer, and this is a mistake.
+            if self.txn.ops.iter().any(expires_at_once) {
+                return Err(Error::InvalidArgument(
+                    "a time to live under a millisecond".into(),
+                ));
+            }
             let failed = match self.raw.txn(&self.txn).await? {
                 core::TxnOutcome::Committed(o) => {
                     return Ok(o.into_iter().map(WriteOutcome::from).collect());

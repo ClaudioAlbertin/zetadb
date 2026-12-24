@@ -118,6 +118,9 @@ type Subscription struct {
 	turn int
 	// idle is the pause before the next poll, while nothing new comes.
 	idle time.Duration
+	// nextPoll is when to poll again. A point in time, not a pause: a caller
+	// whose loops end early would start a pause over each time.
+	nextPoll time.Time
 }
 
 type feed struct {
@@ -212,7 +215,7 @@ func (s *Subscription) Events(ctx context.Context) iter.Seq2[Event, error] {
 		for {
 			ev, err := s.next(ctx)
 			if ctx.Err() == nil && !s.client.shared.isClosed() && passes(err) {
-				s.client.pause(ctx, maxFeedPoll)
+				s.nextPoll = time.Now().Add(maxFeedPoll)
 				continue
 			}
 			if !yield(ev, err) || err != nil {
@@ -239,8 +242,8 @@ func (s *Subscription) next(ctx context.Context) (Event, error) {
 			s.events = s.events[1:]
 			return e, nil
 		}
-		if s.idle > 0 {
-			s.client.pause(ctx, s.idle)
+		if wait := time.Until(s.nextPoll); wait > 0 {
+			s.client.pause(ctx, wait)
 		}
 		if ctx.Err() != nil {
 			return nil, s.client.notRun(ctx)
@@ -254,6 +257,7 @@ func (s *Subscription) next(ctx context.Context) (Event, error) {
 		} else {
 			s.idle = min(max(2*s.idle, 5*time.Millisecond), maxFeedPoll)
 		}
+		s.nextPoll = time.Now().Add(s.idle)
 	}
 }
 

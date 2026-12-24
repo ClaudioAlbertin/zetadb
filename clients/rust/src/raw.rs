@@ -298,6 +298,9 @@ impl Client {
                     live: n.live,
                 })
                 .collect()),
+            _ if action == pb::nodes_request::Action::List => {
+                Err(unavailable("unexpected response type"))
+            }
             _ => Err(unexpected()),
         }
     }
@@ -334,8 +337,8 @@ impl Client {
             let pb::response::Result::GetMany(g) = r else {
                 return Err(unavailable("unexpected response type"));
             };
-            if g.records.is_empty() {
-                return Err(unavailable("a batched read answered nothing"));
+            if g.records.is_empty() || g.records.len() > pks.len() - out.len() {
+                return Err(unavailable("a batched read answered with the wrong count"));
             }
             for r in g.records {
                 out.push(r.record.map(wire::record_from_pb).transpose()?);
@@ -628,13 +631,14 @@ pub(crate) mod tests {
     pub(crate) async fn fake_server(
         answer: impl FnMut(pb::request::Op) -> pb::response::Result + Send + 'static,
     ) -> std::net::SocketAddr {
-        fake_node(answer, |_| true).await
+        let mut answer = answer;
+        fake_node(move |op| Some(answer(op)), |_| true).await
     }
 
-    /// A fake server whose topology `edit` changes, or returns false for no
-    /// answer at all.
+    /// A fake server that may give no answer, and whose topology `edit`
+    /// changes, or returns false for no answer at all.
     async fn fake_node(
-        mut answer: impl FnMut(pb::request::Op) -> pb::response::Result + Send + 'static,
+        mut answer: impl FnMut(pb::request::Op) -> Option<pb::response::Result> + Send + 'static,
         mut edit: impl FnMut(&mut pb::TopologyResponse) -> bool + Send + 'static,
     ) -> std::net::SocketAddr {
         use pb::request::Op;
@@ -688,7 +692,10 @@ pub(crate) mod tests {
                             pb::response::Result::Topology(t)
                         }
                         Op::RegisterSession(_) => pb::response::Result::Ok(pb::Empty {}),
-                        op => answer(op),
+                        op => match answer(op) {
+                            Some(r) => r,
+                            None => continue,
+                        },
                     };
                     let mut buf = BytesMut::new();
                     let resp = pb::Response {
@@ -772,7 +779,7 @@ pub(crate) mod tests {
     async fn only_the_leader_refuses_a_large_request() {
         const LARGE: usize = 11 << 20;
         let leader = fake_node(
-            |_| written(),
+            |_| Some(written()),
             |t| {
                 t.max_request_bytes = 12 << 20;
                 true
@@ -809,7 +816,7 @@ pub(crate) mod tests {
     async fn asking_for_the_request_limit_keeps_the_deadline() {
         let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let s = silent.clone();
-        let addr = fake_node(|_| written(), move |_| !s.load(Ordering::Relaxed)).await;
+        let addr = fake_node(|_| Some(written()), move |_| !s.load(Ordering::Relaxed)).await;
         let c = Client::connect(addr).await.unwrap();
         c.write(&put(1)).await.unwrap();
         silent.store(true, Ordering::Relaxed);
@@ -1130,5 +1137,79 @@ pub(crate) mod tests {
         assert_eq!(reached(&near).await, [30, 0, 0], "none near: any live one");
         list.lock().unwrap()[1].live = true;
         assert_eq!(reached(&near).await, [0, 30, 0]);
+    }
+
+    /// A connection that brings no answers is given up on, though every call
+    /// on it ends before its own deadline because its caller drops it.
+    #[tokio::test]
+    async fn silent_connection_is_replaced() {
+        let addr = fake_node(|_| None, |_| true).await;
+        let c = Client::connect(addr).await.unwrap();
+        let open = |c: &Client| c.shared.conns.lock().unwrap().values().next().cloned();
+        let first = open(&c).expect("connected");
+        let c = c.api();
+        for _ in 0..8 {
+            let get = c.get("k", crate::key![1]).into_future();
+            let r = tokio::time::timeout(Duration::from_millis(200), get).await;
+            assert!(r.is_err(), "{r:?}");
+        }
+        let last = open(&c.raw);
+        assert!(!last.is_some_and(|l| l.is_same(&first)), "still on it");
+    }
+
+    /// Scans go on past pages that are short or empty, to their limit.
+    // spec: R-API-8
+    #[tokio::test]
+    async fn scans_cross_short_pages() {
+        // Of ten records, one answer holds none, and the others at most two.
+        let addr = fake_server(|op| {
+            let pb::request::Op::Scan(scan) = op else {
+                panic!("not a scan")
+            };
+            let mut at = scan.cursor.first().copied().unwrap_or(0);
+            let mut items = Vec::new();
+            let mut cursor = vec![at, 1];
+            if scan.cursor.len() != 1 {
+                // Every other one is empty.
+                for _ in 0..scan.limit.min(2) {
+                    let pk = Some(wire::tuple_to_pb(&crate::key![i64::from(at)]));
+                    items.push(pb::ScanItem {
+                        key: pk.clone(),
+                        record: Some(pb::Record {
+                            pk,
+                            ..Default::default()
+                        }),
+                    });
+                    at += 1;
+                }
+                cursor = if at == 10 { vec![] } else { vec![at] };
+            }
+            pb::response::Result::Scan(pb::ScanResponse {
+                items,
+                cursor: cursor.into(),
+            })
+        })
+        .await;
+        let c = crate::Client::connect([addr]).await.unwrap();
+        for (limit, want) in [(1, 1), (4, 4), (5, 5), (10, 10), (99, 10)] {
+            let mut scan = c.scan("k").limit(limit);
+            let mut n = 0;
+            while let Some(item) = scan.next().await.unwrap() {
+                assert_eq!(item.key, crate::key![n]);
+                n += 1;
+            }
+            assert_eq!(n, want, "limit {limit}");
+        }
+    }
+
+    /// A time to live under a millisecond in a transaction is a mistake, and
+    /// not an answer of the database: nothing is sent.
+    #[tokio::test]
+    async fn transactions_refuse_instant_expiry() {
+        let addr = fake_server(|_| panic!("sent")).await;
+        let c = crate::Client::connect([addr]).await.unwrap();
+        let put = crate::Op::put("k", crate::key![1], "").ttl(Duration::from_micros(9));
+        let r = c.txn().op(put).await;
+        assert!(matches!(r, Err(crate::Error::InvalidArgument(_))), "{r:?}");
     }
 }

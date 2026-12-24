@@ -7140,3 +7140,25 @@ The owner chose the MIT licence, which answers Q-22 on the permissive
 side: anyone may use, change and offer Zeta, cloud providers included,
 as long as the copyright notice travels with it. The text is in
 `LICENSE`, and every crate declares it through the workspace.
+
+## E-0229 · 2026-12-24 · Discovery · A pause a caller can cut short is a point in time
+
+Affects: R-CDC-1, R-WIRE-6.
+
+A review of both clients found that a subscription read with a short timeout
+could stall for good. Its pause between polls, up to 200 ms, started over
+with each call, so a caller giving up after 100 ms never reached the next
+poll. What is kept across calls is now the time of the next poll.
+
+- **Found in one client each.** The Rust client kept using a connection that
+  brings no answers if its callers dropped their calls before the deadline;
+  it now gives up on it after a second of silence, as the Go client did. Go's
+  `Load` cancelled its batches in flight at the first failure, leaving their
+  outcomes unknown and uncounted; they now finish, as in Rust. Go's
+  `TimestampAt` wrapped around before 1970, and a write took the zero value
+  of a condition for none. Rust sent a transaction with a time to live under
+  a millisecond, and so reported an abort where Go reported an invalid
+  argument.
+- **A caller that gives up early is a case of its own.** No test had one:
+  each waited patiently for what it had called. A new call that waits needs
+  a test in which its caller drops the future or ends the context.

@@ -1081,3 +1081,89 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	change(func() { list[1].Live = true })
 	reached(near, [3]int{0, 30, 0})
 }
+
+// Batches in flight when a write of a load fails go through, and count.
+func TestLoadCountsBatchesInFlight(t *testing.T) {
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		var results []*pb.Response
+		wait := 50 * time.Millisecond
+		for _, op := range req.GetWriteMany().GetOps() {
+			if op.GetPut() != nil {
+				wait = 0
+				results = append(results, refused(pb.ErrorCode_CONDITION_FAILED))
+			} else {
+				results = append(results, wrote(1))
+			}
+		}
+		time.Sleep(wait) // The one that fails is answered first.
+		return batch(results...)
+	})
+	ops := deletes(2500)
+	ops[600] = InsertOp("k", Key(1), nil)
+	n, err := connect(t, addr).Load(t.Context(), slices.Values(ops))
+	if !errors.Is(err, ErrAlreadyExists) || n != 2499 {
+		t.Fatal(n, err)
+	}
+}
+
+// Times outside of what a timestamp holds become the nearest one.
+func TestTimestampAt(t *testing.T) {
+	now := time.UnixMilli(1_700_000_000_123)
+	for at, want := range map[time.Time]Timestamp{
+		{}:                      0,
+		time.UnixMilli(-1):      0,
+		time.UnixMilli(1 << 50): (1<<48 - 1) << 16,
+		now:                     1_700_000_000_123 << 16,
+	} {
+		if got := TimestampAt(at); got != want {
+			t.Errorf("%v: %d", at, got)
+		}
+	}
+}
+
+// The zero value of a condition is refused, not taken for none.
+func TestEmptyConditionIsRefused(t *testing.T) {
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return wrote(1) })
+	c := connect(t, addr)
+	if _, err := c.Put(t.Context(), "k", Key(1), nil, MatchCondition{}); !errors.Is(err, ErrInvalidArgument) {
+		t.Error(err)
+	}
+	if _, err := c.Update(t.Context(), "k", Key(1), nil, MatchCondition{}); !errors.Is(err, ErrInvalidArgument) {
+		t.Error(err)
+	}
+}
+
+// Loops over a feed that end sooner than it is polled still get what comes.
+// spec: R-CDC-1
+func TestImpatientLoopsGetTheEvents(t *testing.T) {
+	// An idle feed, whose watermark moves on after a second.
+	begun := time.Now()
+	var polls atomic.Int32
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response {
+		polls.Add(1)
+		ts := uint64(5)
+		if time.Since(begun) > time.Second {
+			ts = 6
+		}
+		return &pb.Response{Result: &pb.Response_Changes{Changes: &pb.ChangesResponse{Watermark: &ts}}}
+	})
+	sub := connect(t, addr).Subscribe(t.Context(), []string{"k"}, FromBeginning())
+	var got []Timestamp
+	for len(got) < 2 && time.Since(begun) < 10*time.Second {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		for ev, err := range sub.Events(ctx) {
+			if err == nil {
+				got = append(got, ev.(*Watermark).TS)
+			} else if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+		}
+		cancel()
+	}
+	if !slices.Equal(got, []Timestamp{5, 6}) {
+		t.Fatal(got)
+	}
+	if n := polls.Load(); n >= 30 {
+		t.Errorf("%d polls: it still pauses between them", n)
+	}
+}

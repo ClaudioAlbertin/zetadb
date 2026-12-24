@@ -2,9 +2,9 @@
 //! them by id.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use prost::Message;
@@ -45,7 +45,42 @@ async fn read_response(rd: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<p
 /// retry elsewhere rather than the whole deadline.
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
-type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
+/// How long a connection with requests on it may bring no answer to anything
+/// before a call that its caller ends early counts against it.
+const MAX_SILENCE: Duration = Duration::from_secs(1);
+
+type Pending = Arc<Mutex<Option<Waiting>>>;
+
+/// The calls that wait for an answer on a connection.
+#[derive(Default)]
+struct Waiting {
+    calls: HashMap<u64, oneshot::Sender<pb::Response>>,
+    /// When the first request was sent since the last answer.
+    silent_since: Option<Instant>,
+}
+
+/// A call that waits. Once it stops, by its answer, its deadline or because
+/// its caller dropped it, its entry goes, and the connection is given up on
+/// if it has been silent for too long.
+struct Entry<'a> {
+    conn: &'a Conn,
+    id: u64,
+}
+
+impl Drop for Entry<'_> {
+    fn drop(&mut self) {
+        // Not a panic within one: a poisoned lock leaves the entry.
+        let Ok(mut pending) = self.conn.pending.lock() else {
+            return;
+        };
+        if let Some(w) = pending.as_mut()
+            && w.calls.remove(&self.id).is_some()
+            && w.silent_since.is_some_and(|t| t.elapsed() >= MAX_SILENCE)
+        {
+            self.conn.silent.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 /// One multiplexed connection to one server.
 #[derive(Clone)]
@@ -57,6 +92,9 @@ pub(super) struct Conn {
     /// The largest request the node takes; 0 until asked. It is a setting,
     /// so it changes only with a restart, which ends the connection.
     max_request: Arc<AtomicU64>,
+    /// It has brought no answer for so long that it is probably broken. Calls
+    /// that wait on it still may; new ones go elsewhere.
+    silent: Arc<AtomicBool>,
 }
 
 pub(super) struct CallError {
@@ -73,7 +111,7 @@ impl Conn {
         let stream = TcpStream::connect(addr).await.map_err(unavailable)?;
         stream.set_nodelay(true).map_err(unavailable)?;
         let (rd, mut wr) = stream.into_split();
-        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let pending: Pending = Arc::new(Mutex::new(Some(Waiting::default())));
         let (frames, mut frames_rx) = mpsc::channel::<BytesMut>(4096);
         tokio::spawn(async move {
             let mut buf = BytesMut::with_capacity(64 << 10);
@@ -98,11 +136,10 @@ impl Conn {
                 let Some(resp) = read_response(&mut rd).await else {
                     break;
                 };
-                let tx = p
-                    .lock()
-                    .expect("pending lock")
-                    .as_mut()
-                    .and_then(|m| m.remove(&resp.id));
+                let tx = p.lock().expect("pending lock").as_mut().and_then(|w| {
+                    w.silent_since = None;
+                    w.calls.remove(&resp.id)
+                });
                 if let Some(tx) = tx {
                     let _ = tx.send(resp);
                 }
@@ -116,6 +153,7 @@ impl Conn {
             pending,
             next_id: Arc::new(AtomicU64::new(1)),
             max_request: Arc::default(),
+            silent: Arc::default(),
         })
     }
 
@@ -125,6 +163,10 @@ impl Conn {
 
     pub(super) fn is_closed(&self) -> bool {
         self.pending.lock().expect("pending lock").is_none() || self.frames.is_closed()
+    }
+
+    pub(super) fn is_silent(&self) -> bool {
+        self.silent.load(Ordering::Relaxed)
     }
 
     /// Check that the node takes a request of `size` bytes. It would close
@@ -203,19 +245,18 @@ impl Conn {
         // This client follows leaders itself: redirect it, never forward.
         wire::request_frame(&mut frame, id, true, req);
         match self.pending.lock().expect("pending lock").as_mut() {
-            Some(m) => m.insert(id, tx),
+            Some(w) => {
+                w.silent_since.get_or_insert_with(Instant::now);
+                w.calls.insert(id, tx);
+            }
             None => return Err(not_sent("connection closed")),
-        };
+        }
+        let _entry = Entry { conn: self, id };
         // A node that stopped reading fills the queue.
         match tokio::time::timeout_at(deadline, self.frames.send(frame)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return Err(not_sent("connection closed")),
-            Err(_) => {
-                if let Some(m) = self.pending.lock().expect("pending lock").as_mut() {
-                    m.remove(&id);
-                }
-                return Err(not_sent("the connection is stalled"));
-            }
+            Err(_) => return Err(not_sent("the connection is stalled")),
         }
         let sent = |err| CallError {
             sent: true,
@@ -234,14 +275,9 @@ impl Conn {
                 None => Err(sent(unavailable("empty response"))),
             },
             Ok(Err(_)) => Err(sent(unavailable("connection closed"))),
-            Err(_) => {
-                if let Some(m) = self.pending.lock().expect("pending lock").as_mut() {
-                    m.remove(&id);
-                }
-                // We stopped waiting, but the server may still execute it:
-                // the outcome is unknown, never "not executed" (R-API-5).
-                Err(sent(unavailable("no response within the deadline")))
-            }
+            // We stopped waiting, but the server may still execute it: the
+            // outcome is unknown, never "not executed" (R-API-5).
+            Err(_) => Err(sent(unavailable("no response within the deadline"))),
         }
     }
 }

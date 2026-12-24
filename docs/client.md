@@ -103,6 +103,7 @@ this repository:
 [dependencies]
 zeta-client = { git = "<this repository>" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+uuid = { version = "1", features = ["v7"] } # Only for UUIDs in keys.
 ```
 
 Everything an application needs is in `zeta_client`. The snippets below leave

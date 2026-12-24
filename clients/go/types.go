@@ -14,8 +14,12 @@ type Timestamp uint64
 // A timestamp's counter is its low 16 bits.
 const logicalBits = 16
 
-// TimestampAt returns the first timestamp of t's millisecond.
-func TimestampAt(t time.Time) Timestamp { return Timestamp(t.UnixMilli()) << logicalBits }
+// TimestampAt returns the first timestamp of t's millisecond; for a time
+// before 1970, the first of all.
+func TimestampAt(t time.Time) Timestamp {
+	const most = 1<<(64-logicalBits) - 1
+	return Timestamp(min(max(t.UnixMilli(), 0), most)) << logicalBits
+}
 
 // Time returns the wall-clock time of ts, to the millisecond.
 func (ts Timestamp) Time() time.Time { return time.UnixMilli(int64(ts >> logicalBits)) }

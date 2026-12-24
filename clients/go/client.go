@@ -398,8 +398,6 @@ func (c *Client) WriteMany(ctx context.Context, ops []WriteOp) ([]WriteResult, e
 // must not change until Load returns: a buffer used again for the next value
 // would spoil the last.
 func (c *Client) Load(ctx context.Context, ops iter.Seq[WriteOp]) (written uint64, err error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	next, stop := iter.Pull(ops)
 	defer stop()
 	type result struct {
@@ -457,8 +455,9 @@ func (c *Client) Load(ctx context.Context, ops iter.Seq[WriteOp]) (written uint6
 		inFlight--
 		written += r.written
 		if r.err != nil && err == nil {
+			// The batches in flight still finish, so that what they wrote is
+			// counted.
 			err = r.err
-			cancel()
 		}
 	}
 }

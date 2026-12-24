@@ -210,7 +210,16 @@ const (
 	condValue
 	condExists
 	condNotExists
+	condEmpty // The zero value of a condition was given: refused.
 )
+
+// given returns a condition as a write takes it, which has none otherwise.
+func (c condition) given() condition {
+	if c.kind == condNone {
+		c.kind = condEmpty
+	}
+	return c
+}
 
 // MatchCondition is what [IfVersion] and [IfValue] return.
 type MatchCondition struct{ c condition }
@@ -234,7 +243,7 @@ func IfExists() PresenceCondition { return PresenceCondition{condition{kind: con
 func IfNotExists() PresenceCondition { return PresenceCondition{condition{kind: condNotExists}} }
 
 func (m MatchCondition) condition() condition { return m.c }
-func (m MatchCondition) apply(op *WriteOp)    { op.cond = m.c }
+func (m MatchCondition) apply(op *WriteOp)    { op.cond = m.c.given() }
 func (MatchCondition) forPut()                {}
 func (MatchCondition) forUpdate()             {}
 func (MatchCondition) forDelete()             {}
@@ -243,7 +252,7 @@ func (MatchCondition) forIndexKeys()          {}
 func (MatchCondition) forSetTTL()             {}
 
 func (p PresenceCondition) condition() condition { return p.c }
-func (p PresenceCondition) apply(op *WriteOp)    { op.cond = p.c }
+func (p PresenceCondition) apply(op *WriteOp)    { op.cond = p.c.given() }
 func (PresenceCondition) forIncrement()          {}
 
 // TxnPart is a part of a transaction: a [Requirement] or a [WriteOp].
@@ -305,6 +314,9 @@ type writeRequest struct {
 }
 
 func (e *encoder) write(op WriteOp) writeRequest {
+	if op.cond.kind == condEmpty {
+		e.fail(invalid("an empty condition"))
+	}
 	pk, cond, ttl := e.tuple(op.pk), op.cond.encode(), e.ttl(op.ttl)
 	switch op.kind {
 	case opPut, opInsert, opUpdate:

@@ -106,6 +106,7 @@ impl Subscribe {
             emitted: 0,
             next: 0,
             idle: Duration::ZERO,
+            next_poll: Instant::now(),
         };
         // Fix `now` before any event, so that every cursor handed out
         // names a point in time, not "now" again.
@@ -222,6 +223,9 @@ pub struct Subscription {
     next: usize,
     /// The pause before the next poll, while nothing new comes.
     idle: Duration,
+    /// When to poll again. A point in time, not a pause: a caller that keeps
+    /// giving up on `next` early would start a pause over each time.
+    next_poll: Instant,
 }
 
 struct Feed {
@@ -245,8 +249,8 @@ impl Subscription {
             if let Some(e) = self.events.pop_front() {
                 return Ok(e);
             }
-            if !self.idle.is_zero() {
-                tokio::time::sleep(self.idle).await;
+            if self.next_poll > Instant::now() {
+                tokio::time::sleep_until(self.next_poll.into()).await;
             }
             self.idle = match self.step().await {
                 Ok(true) => Duration::ZERO,
@@ -260,6 +264,7 @@ impl Subscription {
                 ) => MAX_FEED_POLL,
                 Err(e) => return Err(e),
             };
+            self.next_poll = Instant::now() + self.idle;
         }
     }
 
@@ -537,5 +542,43 @@ mod tests {
         busy.store(false, Ordering::Relaxed);
         let r = tokio::time::timeout(Duration::from_secs(10), sub.next()).await;
         assert_eq!(r.unwrap(), Err(Error::CursorExpired));
+    }
+
+    /// A caller that gives up on `next` sooner than the feed is polled still
+    /// gets what comes.
+    // spec: R-CDC-1
+    #[tokio::test]
+    async fn impatient_calls_get_the_events() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use zeta_proto::pb;
+        // An idle feed, whose watermark moves on after a second.
+        let begun = Instant::now();
+        let polls = std::sync::Arc::new(AtomicU64::new(0));
+        let seen = polls.clone();
+        let addr = crate::raw::tests::fake_server(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            let ts = 5 + u64::from(begun.elapsed() > Duration::from_secs(1));
+            pb::response::Result::Changes(pb::ChangesResponse {
+                watermark: Some(ts),
+                ..Default::default()
+            })
+        })
+        .await;
+        let c = Client::connect([addr]).await.unwrap();
+        let sub = c.subscribe(["k"], SubscribeFrom::Beginning).await;
+        let mut sub = sub.unwrap();
+        let mut got = Vec::new();
+        while got.len() < 2 && begun.elapsed() < Duration::from_secs(10) {
+            let next = tokio::time::timeout(Duration::from_millis(20), sub.next());
+            if let Ok(e) = next.await {
+                let Event::Watermark(w) = e.unwrap() else {
+                    panic!("a change")
+                };
+                got.push(u64::from(w.ts));
+            }
+        }
+        assert_eq!(got, [5, 6]);
+        let n = polls.load(Ordering::Relaxed);
+        assert!(n < 30, "{n} polls: it still pauses between them");
     }
 }

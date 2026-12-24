@@ -371,7 +371,8 @@ for ev, err := range sub.Events(ctx) {
   compiler tells them apart.
 - The loop waits for events until its context ends. It also waits while no
   node can be reached or the servers are busy. Only an error that needs you
-  ends it. `Subscribe` itself reports an error there too.
+  ends it. The loop also reports what was wrong with the call to
+  `Subscribe`, which returns no error itself.
 - A loop that was left can be started again, and goes on where it was.
 - One goroutine at a time may use a `Subscription`. It needs no closing.
 
@@ -452,5 +453,9 @@ guarantees. Options are arguments here, and methods in Rust. Beyond that:
 
 - A missing record is the error `ErrNotFound`, not `None`.
 - Calls take a context, which can end them early.
+- An error ends a loop over a scan, and looping again starts the scan anew.
+  In Rust, `next` can be called again, and goes on where it was. To go on
+  after an error in Go, use `ScanPage` and its cursor.
+- `SetTTL` takes `NoTTL` to keep a record for good, not `None`.
 - A client is closed with `Close`, not when its last handle goes.
 - `ExpiresAt` and timestamps in keys are `time.Time`.
