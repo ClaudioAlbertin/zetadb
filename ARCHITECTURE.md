@@ -2005,6 +2005,13 @@ flowchart LR
   reads (each read checked against a window of log indexes),
   convergence, and linearizability of the clients' own history, checked
   black-box. It includes the isolated-leader lease regression (E-0036).
+- Read modes: in seeds of their own, whose timestamps follow the nodes'
+  clocks, clients also read in the `session`, `bounded` and `as_of`
+  modes from random replicas. Each read must be the model's state at its
+  snapshot's log index, that index as recent as the mode promises, and the
+  linearizability checker has it as called when the oldest state it may
+  return was current (E-0282). A read that the replica would send to the
+  leader is left out; the server's own choice is tested end to end.
 - One seed in four runs `Ack::Memory`, with a writer that acknowledges
   jobs as they are queued. A node forgets on a crash only while every
   other node and voter is up, out of recovery and not cut off;
