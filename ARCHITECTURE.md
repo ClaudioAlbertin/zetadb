@@ -310,7 +310,8 @@ its periodic work. The rest:
   pod's Kubernetes node, read from the API server at startup.
 - **Deletions** (E-0228): a task adds up what the change feeds' deletions
   take every 5 s, for their retention by size (§3.10).
-- The binary allocates with jemalloc (E-0106).
+- The binary allocates with jemalloc (E-0106). The task that
+  runs a write frees its operations, not the replica thread (§3.3, E-0282).
 
 The async runtime (tokio) and threads live only in the shells
 (`zeta-server`, `zeta-client`, `zeta-cli`, `zeta-bench`). Anything that
@@ -615,7 +616,11 @@ The numbered points below give the details.
 2. **Encoding off the thread.** Each op is encoded for the log on the
    tokio task that received it (`Prepared`). The replica thread only joins
    encodings into the entry, and the leader applies its own entries from
-   the ops it proposed, without decoding them (E-0095).
+   the ops it proposed, without decoding them (E-0095). The task keeps the
+   op and its encoding until the reply and frees them itself: the replica
+   thread only borrows them, and lets go before it answers. It frees them only if
+   the task gave up at its deadline. The task also makes the room that a
+   transaction's outcomes come back in (E-0282).
 3. **Logical commands.** A log entry holds the operations, not their
    effects. Every replica applies them deterministically, in log order,
    and computes the same results (versions, condition failures).

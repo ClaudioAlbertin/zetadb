@@ -4,6 +4,7 @@
 //! some of the records expired by its own commit timestamp, on every
 //! replica alike, which changes no answer.
 
+use std::borrow::Borrow;
 use std::ops::Bound;
 
 use crate::catalog::Catalog;
@@ -33,10 +34,10 @@ const EXPIRE_PER_ENTRY: usize = 16;
 pub(super) const EXPIRE_WHEN_IDLE: usize = crate::limits::MAX_BATCH_OPS;
 
 /// How many expired records an entry of `ops` deletes at most.
-pub(super) fn budget(ops: &[BatchOp]) -> usize {
+pub(super) fn budget<T: Borrow<BatchOp>>(ops: &[T]) -> usize {
     let carried: usize = ops
         .iter()
-        .map(|op| match op {
+        .map(|op| match op.borrow() {
             BatchOp::Write(_) => 1,
             BatchOp::Txn(t) => t.ops.len(),
             BatchOp::Cross(crate::types::CrossOp::Prepare { part, .. }) => part.ops.len(),

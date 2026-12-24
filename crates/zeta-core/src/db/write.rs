@@ -1,6 +1,7 @@
 //! Applying log entries: batches of writes and transactions, client
 //! sessions, and entries that only move the clock.
 
+use std::borrow::Borrow;
 use std::ops::Bound;
 
 use crate::catalog::Catalog;
@@ -93,9 +94,9 @@ impl Db {
     /// op, or none at all: an op in a client session is executed once, and
     /// a retry gets the reply it had (R-API-6). The outer `Err` means the
     /// commit itself failed and nothing was applied.
-    pub fn apply_batch_from_at(
+    pub fn apply_batch_from_at<T: Borrow<BatchOp>>(
         &self,
-        ops: &[BatchOp],
+        ops: &[T],
         origins: &[Option<Origin>],
         at: Option<u64>,
     ) -> Result<Vec<BatchResult>> {
@@ -114,7 +115,7 @@ impl Db {
         } else {
             guard.next_ts()
         };
-        let ts = ops.iter().fold(first, |t, op| match op {
+        let ts = ops.iter().fold(first, |t, op| match op.borrow() {
             BatchOp::Cross(CrossOp::Resolve {
                 commit: true, ts, ..
             }) => t.max(*ts),
@@ -142,7 +143,7 @@ impl Db {
             for (i, op) in ops.iter().enumerate() {
                 let origin = origins.get(i).copied().flatten();
                 let admission = batch.admit(w, &guard.sessions, origin)?;
-                results.push(match op {
+                results.push(match op.borrow() {
                     BatchOp::Write(op) => BatchResult::Write(match admission {
                         Admission::Execute => batch.write(w, op, origin)?,
                         Admission::Answer(Remembered::Write(r)) => r,
@@ -177,7 +178,7 @@ impl Db {
             // A batch of nothing must change nothing: only some replicas
             // commit it.
             if !ops.is_empty() {
-                left = self.tend_markers(w, &cat, (prev, ts), 2 * budget(&[]), left)?;
+                left = self.tend_markers(w, &cat, (prev, ts), 2 * budget::<BatchOp>(&[]), left)?;
             }
             record_applied(self.sys, w, at, ts)?;
             // Last before the commit, which is all that follows.

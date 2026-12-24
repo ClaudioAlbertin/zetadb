@@ -46,6 +46,7 @@
 //! serving until its next check-quorum, up to a full election timeout after
 //! a new leader is elected (see the regression test in `tests/sim.rs`).
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::Arc;
@@ -201,28 +202,48 @@ pub enum Proposal {
 /// a client session if sent in one: already encoded as the entry holds it,
 /// on whatever thread prepared it, so that the replica thread only joins
 /// encodings (E-0095).
+///
+/// Clones share it. Whoever prepared it can keep one until the reply comes:
+/// the replica has let go of its own by then, so the memory is not freed on
+/// the replica thread (E-0282).
 #[derive(Clone, Debug)]
-pub struct Prepared {
-    pub origin: Option<Origin>,
-    pub op: BatchOp,
+pub struct Prepared(Arc<PreparedOp>);
+
+#[derive(Debug)]
+struct PreparedOp {
+    origin: Option<Origin>,
+    op: BatchOp,
     encoded: Vec<u8>,
 }
 
 impl Prepared {
     pub fn new(op: BatchOp, origin: Option<Origin>) -> Prepared {
         let encoded = wire::batch_op_to_pb(&op, origin).encode_to_vec();
-        Prepared {
+        Prepared(Arc::new(PreparedOp {
             origin,
             op,
             encoded,
-        }
+        }))
+    }
+
+    /// Whether this is the only clone left, so that dropping it frees the
+    /// memory.
+    pub fn is_last(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
     }
 }
 
-/// The ops of a proposed batch, kept until its entry is applied: the
-/// leader applies them as they are instead of decoding its own entry.
-struct Batch {
-    ops: Vec<BatchOp>,
+impl Borrow<BatchOp> for Prepared {
+    fn borrow(&self) -> &BatchOp {
+        &self.0.op
+    }
+}
+
+/// The ops of an entry: decoded from it (`BatchOp`), or as proposed
+/// (`Prepared`). The leader keeps the latter until the entry is applied, and
+/// applies them as they are instead of decoding its own entry.
+struct Batch<T> {
+    ops: Vec<T>,
     origins: Vec<Option<Origin>>,
     /// The leader's stamp (R-TXN-10).
     ts: u64,
@@ -332,7 +353,7 @@ enum Waiting {
 struct Pending {
     term: u64,
     waiting: Waiting,
-    batch: Option<Batch>,
+    batch: Option<Batch<Prepared>>,
 }
 
 /// The leader's right to serve strong reads alone (R-HA-2): in `term`,
@@ -646,7 +667,7 @@ impl Replica {
         {
             // A group just founded starts after an empty snapshot at
             // INIT_INDEX (E-0113): the state machine, empty, is at it.
-            db.apply_batch_from_at(&[], &[], Some(INIT_INDEX))
+            db.apply_batch_from_at::<BatchOp>(&[], &[], Some(INIT_INDEX))
                 .map_err(io_err)?;
         }
         // What a deleted replica left counts for nothing: `wipe` finishes
@@ -2065,7 +2086,7 @@ impl Replica {
         self.node.propose(vec![], data).is_ok()
     }
 
-    fn propose_data(&mut self, data: Vec<u8>, waiting: Waiting, batch: Option<Batch>) {
+    fn propose_data(&mut self, data: Vec<u8>, waiting: Waiting, batch: Option<Batch<Prepared>>) {
         match self.node.propose(vec![], data) {
             Ok(()) => {
                 let index = self.node.raft.raft_log.last_index();
@@ -2406,7 +2427,10 @@ impl Replica {
                 {
                     let decoded = decode_batch(index, &e.data)?;
                     assert!(
-                        decoded.as_ref().is_some_and(|d| d.ops == b.ops
+                        decoded.as_ref().is_some_and(|d| d
+                            .ops
+                            .iter()
+                            .eq(b.ops.iter().map(Borrow::<BatchOp>::borrow))
                             && d.origins == b.origins
                             && d.ts == b.ts
                             && d.retention == b.retention),
@@ -2877,11 +2901,11 @@ fn join_batch(
     ops: Vec<(Token, Prepared)>,
     ts: u64,
     retention: u64,
-) -> (Vec<u8>, Vec<Token>, Batch) {
+) -> (Vec<u8>, Vec<Token>, Batch<Prepared>) {
     use prost::encoding::{encode_varint, encoded_len_varint};
     const FIELD_1_LEN: u8 = (1 << 3) | 2;
     let field = |n: usize| 1 + encoded_len_varint(n as u64) + n;
-    let len: usize = ops.iter().map(|(_, p)| field(p.encoded.len())).sum();
+    let len: usize = ops.iter().map(|(_, p)| field(p.0.encoded.len())).sum();
     let mut data =
         Vec::with_capacity(field(len) + 2 + encoded_len_varint(ts) + encoded_len_varint(retention));
     data.push(FIELD_1_LEN); // Command.write
@@ -2895,11 +2919,11 @@ fn join_batch(
     };
     for (t, p) in ops {
         data.push(FIELD_1_LEN); // WriteBatch.ops
-        encode_varint(p.encoded.len() as u64, &mut data);
-        data.extend_from_slice(&p.encoded);
+        encode_varint(p.0.encoded.len() as u64, &mut data);
+        data.extend_from_slice(&p.0.encoded);
         tokens.push(t);
-        batch.ops.push(p.op);
-        batch.origins.push(p.origin);
+        batch.origins.push(p.0.origin);
+        batch.ops.push(p);
     }
     data.push(11 << 3); // Command.ts, a varint
     encode_varint(ts, &mut data);
@@ -2910,7 +2934,12 @@ fn join_batch(
     (data, tokens, batch)
 }
 
-fn batch_from_pb(index: u64, b: ipb::WriteBatch, ts: u64, retention: u64) -> io::Result<Batch> {
+fn batch_from_pb(
+    index: u64,
+    b: ipb::WriteBatch,
+    ts: u64,
+    retention: u64,
+) -> io::Result<Batch<BatchOp>> {
     let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
     let mut batch = Batch {
         ops: Vec::with_capacity(b.ops.len()),
@@ -2931,7 +2960,7 @@ fn batch_from_pb(index: u64, b: ipb::WriteBatch, ts: u64, retention: u64) -> io:
 
 /// The batch an entry holds, if it holds one.
 #[cfg(debug_assertions)]
-fn decode_batch(index: u64, data: &[u8]) -> io::Result<Option<Batch>> {
+fn decode_batch(index: u64, data: &[u8]) -> io::Result<Option<Batch<BatchOp>>> {
     let cmd = ipb::Command::decode(data).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3010,6 +3039,69 @@ mod tests {
             let rec = r.db().get("k", &tuple![pk]).unwrap();
             assert_eq!(rec.map(|r| r.value), Some(vec![v]), "record {pk}");
         }
+    }
+
+    /// When a write is answered, applied or not, the replica holds nothing of
+    /// it any more: the task that prepared it frees it, not this thread.
+    // spec: R-EXEC-2
+    #[test]
+    fn a_write_is_let_go_of_before_its_reply() {
+        let cfg = ReplicaConfig {
+            id: 1,
+            members: Members::voters(vec![1]),
+            db: DbOptions::default(),
+            tuning: Tuning::default(),
+            seed: 1,
+            record_applied: false,
+            hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
+            ack: Ack::Disk,
+        };
+        let mut r = Replica::open(cfg, Arc::new(SimVfs::new())).unwrap();
+        let put = |keyspace: &str| WriteOp::Put {
+            keyspace: keyspace.into(),
+            pk: tuple![1u64],
+            value: vec![7],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        };
+        // Propose, and give for each reply whether it succeeded.
+        let run = |r: &mut Replica| {
+            let txn = Txn {
+                conditions: vec![],
+                ops: vec![put("k")],
+            };
+            let ops = [
+                Prepared::new(BatchOp::Write(put("k")), None),
+                Prepared::new(BatchOp::Write(put("missing")), None),
+                Prepared::new(BatchOp::Txn(txn), None),
+            ];
+            r.propose(Proposal::Write((0..).zip(ops.iter().cloned()).collect()));
+            let mut got = Vec::new();
+            let mut reply = |t: Token, _: u64, res: Result<Reply, Error>| {
+                assert!(ops[t as usize].is_last(), "op {t}");
+                got.push(res.is_ok());
+            };
+            for _ in 0..5 {
+                r.handle_ready_with(None, Some(&mut reply)).unwrap();
+            }
+            for (t, i, res) in r.take_output().replies {
+                reply(t, i, res);
+            }
+            got
+        };
+        assert_eq!(run(&mut r), [false; 3], "no leader yet");
+        r.campaign();
+        for _ in 0..5 {
+            r.handle_ready().unwrap();
+        }
+        assert!(r.is_leader());
+        r.propose(Proposal::CreateKeyspace(9, "k".into(), vec![], true, 1));
+        for _ in 0..5 {
+            r.handle_ready().unwrap();
+        }
+        r.take_output();
+        assert_eq!(run(&mut r), [true, false, true]);
     }
 
     /// A node back from an unclean stop does not take its own stall for a

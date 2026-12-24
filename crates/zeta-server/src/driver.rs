@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use zeta_core::db::Nodes;
 use zeta_core::lsm::pace::Debt;
 use zeta_core::lsm::{Lsm, Work};
-use zeta_core::{Db, Error, NodeChange, Placement, PlacementChange, layout};
+use zeta_core::{Db, Error, NodeChange, Placement, PlacementChange, WriteOutcome, layout};
 use zeta_proto::pb::{self, nodes_request::Action};
 use zeta_replica::membership::{must_hand_off, plan_member_change, slot_of};
 use zeta_replica::placement::{self, Node, Step, first_placement, plan_placement};
@@ -214,8 +214,9 @@ fn follow_table(
 type Batch = Vec<(Token, Prepared)>;
 
 enum Waiter {
-    /// Taken from the queue at this time.
-    Write(ReplyTx, Instant),
+    /// Taken from the queue at this time, with room for a transaction's
+    /// outcomes ([`Answer::new`]).
+    Write(ReplyTx, Instant, Vec<WriteOutcome>),
     Read(oneshot::Sender<Result<(), Error>>),
 }
 
@@ -800,19 +801,22 @@ impl Driver {
             Input::Write {
                 range,
                 op,
+                room,
                 bytes,
                 deadline,
                 reply,
             } => {
                 let now = Instant::now();
                 if deadline <= now {
-                    let _ = reply.send(Answer::refused(Error::DeadlineExceeded, now));
+                    // First, so that its task frees it, not this thread.
+                    drop(op);
+                    let _ = reply.send(Answer::refused(Error::DeadlineExceeded, now, room));
                     return None;
                 }
-                self.batch(range, op, bytes, Waiter::Write(reply, now));
+                self.batch(range, op, bytes, Waiter::Write(reply, now, room));
             }
             Input::CreateKeyspace(range, name, idx, changes, reply) => {
-                let t = self.token(Waiter::Write(reply, Instant::now()));
+                let t = self.token(Waiter::Write(reply, Instant::now(), Vec::new()));
                 let ranges = self.cfg.all_ranges();
                 self.propose(
                     range,
@@ -820,34 +824,34 @@ impl Driver {
                 );
             }
             Input::CreateIndex(range, ks, idx, reply) => {
-                let t = self.token(Waiter::Write(reply, Instant::now()));
+                let t = self.token(Waiter::Write(reply, Instant::now(), Vec::new()));
                 self.propose(range, Proposal::CreateIndex(t, ks, idx));
             }
             Input::RegisterSession(range, id, reply) => {
-                let t = self.token(Waiter::Write(reply, Instant::now()));
+                let t = self.token(Waiter::Write(reply, Instant::now(), Vec::new()));
                 self.propose(range, Proposal::RegisterSession(t, id));
             }
             Input::Nodes(range, req, reply) if req.action() == Action::Replicate => {
                 match self.new_factor(&req) {
                     Ok(c) => {
-                        let t = self.token(Waiter::Write(reply, Instant::now()));
+                        let t = self.token(Waiter::Write(reply, Instant::now(), Vec::new()));
                         self.propose(range, Proposal::Placement(t, c));
                     }
                     Err(e) => {
-                        let _ = reply.send(Answer::refused(e, Instant::now()));
+                        let _ = reply.send(Answer::refused(e, Instant::now(), Vec::new()));
                     }
                 }
             }
             Input::Nodes(range, req, reply) => match self.node_change(range, req) {
                 Ok(c) => {
-                    let t = self.token(Waiter::Write(reply, Instant::now()));
+                    let t = self.token(Waiter::Write(reply, Instant::now(), Vec::new()));
                     if matches!(c, NodeChange::Remove(_)) {
                         self.removing = Some(t);
                     }
                     self.propose(range, Proposal::Nodes(t, c));
                 }
                 Err(e) => {
-                    let _ = reply.send(Answer::refused(e, Instant::now()));
+                    let _ = reply.send(Answer::refused(e, Instant::now(), Vec::new()));
                 }
             },
             Input::Read(range, reply) => {
@@ -1129,17 +1133,17 @@ impl Driver {
             // Each entry's replies leave as soon as it is applied.
             // What is found committed below is known to be from here on.
             let committed = Instant::now();
-            let answer = |result, taken| Answer {
-                result,
-                times: Times {
+            let answer = |result, taken, room| {
+                let times = Times {
                     taken,
                     committed,
                     applied: Instant::now(),
-                },
+                };
+                Answer::new(result, times, room)
             };
             let mut reply = |t: Token, _: u64, r: Result<Reply, Error>| {
-                if let Some(Waiter::Write(tx, taken)) = waiting.remove(&t) {
-                    let _ = tx.send(answer(r, taken));
+                if let Some(Waiter::Write(tx, taken, room)) = waiting.remove(&t) {
+                    let _ = tx.send(answer(r, taken, room));
                 }
             };
             if let Err(e) = x.handle_ready_with(Some(&mut send), Some(&mut reply)) {
@@ -1205,8 +1209,8 @@ impl Driver {
                 }
             }
             for (t, _, r) in out.replies {
-                if let Some(Waiter::Write(tx, taken)) = waiting.remove(&t) {
-                    let _ = tx.send(answer(r, taken));
+                if let Some(Waiter::Write(tx, taken, room)) = waiting.remove(&t) {
+                    let _ = tx.send(answer(r, taken, room));
                 }
             }
             for (t, r) in out.reads {

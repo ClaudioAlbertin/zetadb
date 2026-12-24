@@ -8453,3 +8453,43 @@ The spec's rule stands: the full tier passes before a merge. Work committed to `
 request, so its session still runs the full tier itself. CI's quick tier uses
 the `quick` build profile, where `scripts/test-full.sh` uses `release`; the
 scaled tests use `release` in both.
+
+## E-0282 · 2026-12-24 · Decision · The replica thread no longer frees a write's memory
+
+Affects: `Prepared` and `Db::apply_batch_from_at`, `queue.rs`, `driver.rs`;
+R-EXEC-2. Follows up what E-0106 left (issue #26).
+
+**Context.** A write's operations and their encoding were allocated by the task
+that received it, on a network thread, and freed on the replica thread: the
+encoding once it was joined into the entry, the operations once applied. A
+transaction's outcomes went the other way. Responses are encoded on the network
+side already, so nothing else of a reply crossed.
+
+**Decision.** `Prepared` is a shared pointer. The task keeps a clone until it has
+its answer; the replica thread borrows the operations to apply them and drops
+its clone before it answers, so the last one, which frees the memory, is the
+task's. For a transaction the task also allocates the room for the outcomes, and
+the replica thread moves them into it and frees its own list.
+
+**Why not a pool of buffers per connection.** Operations are trees of strings,
+tuples and values, not one buffer, so a pool would need types of its own for
+them, and a limit. Sharing needs neither and works for requests that come from
+no connection, such as the steps of a cross-range transaction. The number of
+allocations stays about the same: one more per write for the shared pointer, and
+one per transaction for the room. So R-EXEC-2 is not met yet.
+
+**Limits.**
+- The encoding now lives until the write is answered, not only until it is
+  proposed: up to one more copy of each write in flight.
+- If the task gives up first, at its deadline, the replica thread frees the
+  memory after all.
+- Tokio often resumes a task on another network thread than the one that
+  allocated. The memory then still moves, but between network threads.
+- Still moving between the network and replica threads: errors with their text
+  and the list of what failed in a transaction, the participants of a
+  cross-range prepare, the outcomes a recovery finds, at times the reply channel
+  itself, requests that are not writes to records (creating a keyspace, say),
+  and Raft messages to and from the other nodes.
+
+**Not measured.** What this gains with jemalloc is unknown until W2 and W7 are
+run against the version before it.

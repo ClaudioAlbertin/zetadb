@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak, mpsc as smpsc};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
-use zeta_core::{BatchOp, CrossOp, Error, IndexDef};
+use zeta_core::{BatchOp, CrossOp, CrossOutcome, Error, IndexDef, TxnOutcome, WriteOutcome};
 use zeta_proto::{ipb, pb};
 use zeta_replica::raft::prelude::Message as RaftMessage;
 use zeta_replica::{Prepared, Reply};
@@ -130,8 +130,11 @@ pub(crate) type ReplyTx = oneshot::Sender<Answer>;
 
 /// A replica thread's answer to a request.
 pub(crate) struct Answer {
-    pub(crate) result: Result<Reply, Error>,
-    pub(crate) times: Times,
+    result: Result<Reply, Error>,
+    times: Times,
+    /// The request's room for outcomes, if they did not need it: its task
+    /// frees it.
+    _room: Vec<WriteOutcome>,
 }
 
 /// How far a request had come with its replica thread, and when.
@@ -146,16 +149,42 @@ pub(crate) struct Times {
 }
 
 impl Answer {
-    /// To a request refused as soon as the thread took it.
-    pub(crate) fn refused(e: Error, taken: Instant) -> Answer {
-        Answer {
-            result: Err(e),
-            times: Times {
-                taken,
-                committed: taken,
-                applied: taken,
-            },
+    /// A transaction's outcomes move into the `room` its task made for them
+    /// (`outcome_room`), so that the replica thread frees what it allocated
+    /// itself (E-0282).
+    pub(crate) fn new(
+        mut result: Result<Reply, Error>,
+        times: Times,
+        mut room: Vec<WriteOutcome>,
+    ) -> Answer {
+        let outcomes = match &mut result {
+            Ok(Reply::Txn(TxnOutcome::Committed(o))) => Some(o),
+            Ok(Reply::Cross(
+                CrossOutcome::Prepared { outcomes, .. } | CrossOutcome::Decided { outcomes, .. },
+            )) => Some(outcomes),
+            _ => None,
+        };
+        // They do not fit if the request made no room, as a recovery does not,
+        // or if the reply is one remembered for another transaction.
+        if let Some(o) = outcomes.filter(|o| o.len() <= room.capacity()) {
+            room.append(o);
+            *o = std::mem::take(&mut room);
         }
+        Answer {
+            result,
+            times,
+            _room: room,
+        }
+    }
+
+    /// To a request refused as soon as the thread took it.
+    pub(crate) fn refused(e: Error, taken: Instant, room: Vec<WriteOutcome>) -> Answer {
+        let times = Times {
+            taken,
+            committed: taken,
+            applied: taken,
+        };
+        Answer::new(Err(e), times, room)
     }
 }
 
@@ -179,7 +208,9 @@ impl Waiting {
     async fn answer(self, deadline: Instant) -> Option<Result<Reply, Error>> {
         let queued = self.queued;
         match tokio::time::timeout_at(deadline.into(), self.rx).await {
-            Ok(Ok(Answer { result, times: t })) => {
+            Ok(Ok(Answer {
+                result, times: t, ..
+            })) => {
                 let took = |from: Instant, to: Instant| to.saturating_duration_since(from);
                 trace::spent(Stage::Queue, queued, took(queued, t.taken));
                 trace::spent(Stage::Commit, t.taken, took(t.taken, t.committed));
@@ -202,10 +233,12 @@ pub(crate) enum Input {
     Raft(u32, RaftMessage),
     Peer(u32, ipb::PeerMessage),
     /// A write or a transaction, encoded for the log already by the task
-    /// that received it.
+    /// that received it, which keeps a clone of it to free it (E-0282).
     Write {
         range: u32,
         op: Prepared,
+        /// Where a transaction's outcomes go: see [`outcome_room`].
+        room: Vec<WriteOutcome>,
         bytes: usize,
         deadline: Instant,
         reply: ReplyTx,
@@ -430,18 +463,39 @@ pub(crate) async fn write(
     if is_paced(&op) {
         pace(ctx, range, bytes, deadline).await?;
     }
-    // Encoded here, on this task, not on the replica thread.
+    let room = outcome_room(&op);
+    // Encoded here, on this task, not on the replica thread, and freed here
+    // too: the replica lets go of its clone before it answers (E-0282).
     let op = Prepared::new(op, origin);
     let (reply, waiting) = Waiting::new();
     let write = Input::Write {
         range,
-        op,
+        op: op.clone(),
+        room,
         bytes,
         deadline,
         reply,
     };
     submit_reserved(ctx, write, held)?;
-    outcome(ctx, waiting, deadline).await
+    let result = outcome(ctx, waiting, deadline).await;
+    // Invariant: the replica lets go of a write before it answers. The errors
+    // left out may mean that no answer came.
+    assert!(
+        op.is_last() || !matches!(result, Ok(_) | Err(Error::DeadlineExceeded)),
+        "an answered write is still held"
+    );
+    result
+}
+
+/// Room for the outcomes of a transaction's operations, allocated by the task
+/// that frees them with the reply. A single write's outcome needs none.
+fn outcome_room(op: &BatchOp) -> Vec<WriteOutcome> {
+    match op {
+        BatchOp::Txn(t) | BatchOp::Cross(CrossOp::Prepare { part: t, .. }) => {
+            Vec::with_capacity(t.ops.len())
+        }
+        BatchOp::Write(_) | BatchOp::Cross(_) => Vec::new(),
+    }
 }
 
 /// Have the replica thread run anything else that changes the state.
@@ -584,6 +638,71 @@ mod tests {
         ));
     }
 
+    /// A transaction's outcomes reach its task in the memory it made for
+    /// them, unless they do not fit.
+    // spec: R-EXEC-2
+    #[test]
+    fn outcomes_come_back_in_the_tasks_own_memory() {
+        let outcomes = vec![
+            WriteOutcome::Written { version: 3 },
+            WriteOutcome::Deleted { existed: true },
+        ];
+        let del = zeta_core::WriteOp::Delete {
+            keyspace: "k".into(),
+            pk: zeta_core::tuple![1u64],
+            cond: None,
+        };
+        let part = zeta_core::Txn {
+            conditions: vec![],
+            ops: vec![del; 2],
+        };
+        let txn = BatchOp::Txn(part.clone());
+        let prepare = BatchOp::Cross(CrossOp::Prepare {
+            id: 1,
+            anchor: 0,
+            age: 0,
+            part,
+            participants: vec![],
+        });
+        let committed = Reply::Txn(TxnOutcome::Committed(outcomes.clone()));
+        let prepared = Reply::Cross(CrossOutcome::Prepared {
+            outcomes: outcomes.clone(),
+            participants: vec![],
+            ts: 1,
+            until_ms: 2,
+        });
+        let at = |r: &Result<Reply, Error>| match r {
+            Ok(Reply::Txn(TxnOutcome::Committed(o))) => o.as_ptr(),
+            Ok(Reply::Cross(CrossOutcome::Prepared { outcomes, .. })) => outcomes.as_ptr(),
+            r => panic!("{r:?}"),
+        };
+        let now = Instant::now();
+        let times = Times {
+            taken: now,
+            committed: now,
+            applied: now,
+        };
+        for (op, reply) in [(txn, committed), (prepare, prepared)] {
+            let room = outcome_room(&op);
+            let own = room.as_ptr();
+            let got = Answer::new(Ok(reply.clone()), times, room);
+            assert_eq!(got.result, Ok(reply.clone()));
+            assert_eq!(at(&got.result), own);
+
+            let result = Ok(reply.clone());
+            let as_was = at(&result);
+            let got = Answer::new(result, times, Vec::new());
+            assert_eq!(got.result, Ok(reply));
+            assert_eq!(at(&got.result), as_was);
+
+            // Not needed, it goes back as it is.
+            let room = outcome_room(&op);
+            let own = room.as_ptr();
+            let got = Answer::refused(Error::DeadlineExceeded, now, room);
+            assert_eq!(got._room.as_ptr(), own);
+        }
+    }
+
     /// A request went through the queue also if the replica thread took it, or
     /// even answered it, before the task that sent it ran again.
     // spec: R-OBS-4
@@ -600,6 +719,7 @@ mod tests {
                 committed: taken + MS,
                 applied: taken + 2 * MS,
             },
+            _room: Vec::new(),
         };
         assert!(reply.send(answer).is_ok());
         let metrics = crate::metrics::Metrics::default();
