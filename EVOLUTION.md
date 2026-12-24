@@ -7976,3 +7976,30 @@ one of the other three voters down, it lacked a majority.
 
 It now has to hold some of the log. Found by the simulation of moving replicas,
 where a node lost its disk just then (seed 2018).
+
+## E-0262 · 2026-12-24 · Decision · The meta range says where every replica belongs
+
+Affects: R-PART-7, R-REPL-3, R-REPL-4, T-056. Changes the log's format and the
+commands of the meta range. The owner decided on
+`proposals/replica-placement.md`; this is the table of its third stage.
+
+So far a range's members followed from what nodes announced: whoever joined on a
+slot replaced what was there before. That cannot say that a range is to move. The
+meta range now holds one table, changed by a command that names the version it
+was planned against and does nothing if another came first.
+
+- **Ids come from the log.** A new replica's id is its node's slot and the index
+  of the command that placed it. So ids of a slot only ever rise, which deleting
+  a replica needs (E-0251), and an id says how new a copy of the table must be to
+  know the replica.
+- **The id of the node** stands beside it. A node that lost its data comes back
+  under another id, which is how the table's owner learns that the replicas it
+  placed there are gone.
+- **`leaving`** names replicas that are still members until their range reports
+  otherwise. Without it a node would delete a replica that the range may still
+  count on.
+
+**The configuration records the version it follows**, in the change's context, in
+the log and in snapshots. A leader whose copy of the table is old would otherwise
+undo what its predecessor did. Where the members are right already, a change that
+changes nothing records the version: raft-rs takes one that names node 0 for that.

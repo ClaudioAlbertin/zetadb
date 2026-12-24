@@ -608,7 +608,7 @@ impl Sim {
         store
             .maintain()
             .unwrap_or_else(|e| panic!("seed {seed}: node {id}: {e}"));
-        let transfers = store.balance(&nodes) as u64;
+        let transfers = store.balance(&nodes, &zeta_core::Placement::default()) as u64;
         // The freeze rule must not let the shared memtable grow without
         // bound (one pass's writes past twice its size, at most).
         let e = store.engine();

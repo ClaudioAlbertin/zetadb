@@ -28,6 +28,7 @@ mod expiry;
 mod meta;
 mod nodes;
 mod ops;
+mod placement;
 mod read;
 mod snapshot;
 mod write;
@@ -38,6 +39,8 @@ use meta::{load_catalog_version, load_directory, validate_keyspace};
 pub use nodes::{MAX_NODE_CHANGE, MAX_ZONE_BYTES, NodeChange, NodeInfo};
 use nodes::{Nodes, load_nodes};
 pub(crate) use ops::{Counters, txn_in};
+use placement::load_placement;
+pub use placement::{Place, Placed, PlacedReplica, Placement, PlacementChange, SLOT_BITS};
 pub(crate) use read::read_record;
 pub use read::{At, StaleTransactions};
 pub use snapshot::{SnapshotChunk, SnapshotStage};
@@ -65,6 +68,8 @@ pub struct Db {
     directory: RwLock<Arc<Directory>>,
     /// The meta range's table of nodes: empty in every other range.
     nodes: RwLock<Arc<Nodes>>,
+    /// The meta range's table of placements: empty in every other range.
+    placement: RwLock<Arc<Placement>>,
     /// The change feed retention of the entry being applied (R-CDC-5).
     cdc_retention: std::sync::atomic::AtomicU64,
     /// The directory version this range's catalog matches (R-PART-6).
@@ -247,6 +252,7 @@ impl Db {
         let (catalog, state) = load_state(sys, &store)?;
         let directory = load_directory(sys, &store)?;
         let nodes = load_nodes(sys, &store)?;
+        let placement = load_placement(sys, &store)?;
         let (catalog_version, catalog_installs) = load_catalog_version(sys, &store)?;
         Ok(Db {
             store,
@@ -258,6 +264,7 @@ impl Db {
             catalog: RwLock::new(Arc::new(catalog)),
             directory: RwLock::new(Arc::new(directory)),
             nodes: RwLock::new(Arc::new(nodes)),
+            placement: RwLock::new(Arc::new(placement)),
             cdc_retention: std::sync::atomic::AtomicU64::new(0),
             catalog_version: std::sync::atomic::AtomicU64::new(catalog_version),
             catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),

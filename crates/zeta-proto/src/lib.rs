@@ -844,6 +844,48 @@ pub fn node_change_from_pb(c: ipb::NodeChange) -> Result<zeta_core::NodeChange, 
     })
 }
 
+pub fn placement_change_to_pb(c: &zeta_core::PlacementChange) -> ipb::PlacementChange {
+    use zeta_core::Place;
+    let replica = |r: &zeta_core::PlacedReplica| ipb::PlacedReplica {
+        id: r.id,
+        node: r.node,
+    };
+    let range = |(range, place): &(u32, Place)| ipb::RangePlacement {
+        range: *range,
+        replicas: match place {
+            Place::On(on) => on.iter().map(replica).collect(),
+            Place::Done => Vec::new(),
+        },
+    };
+    ipb::PlacementChange {
+        after: c.after,
+        factor: c.factor.unwrap_or(0),
+        ranges: c.ranges.iter().map(range).collect(),
+    }
+}
+
+pub fn placement_change_from_pb(
+    c: ipb::PlacementChange,
+) -> Result<zeta_core::PlacementChange, Error> {
+    use zeta_core::{Place, PlacedReplica};
+    let range = |r: ipb::RangePlacement| {
+        let on = r.replicas.iter().map(|r| PlacedReplica {
+            id: r.id,
+            node: r.node,
+        });
+        let place = match r.replicas.is_empty() {
+            true => Place::Done,
+            false => Place::On(on.collect()),
+        };
+        (r.range, place)
+    };
+    Ok(zeta_core::PlacementChange {
+        after: c.after,
+        factor: (c.factor > 0).then_some(c.factor),
+        ranges: c.ranges.into_iter().map(range).collect(),
+    })
+}
+
 pub fn session_to_pb(id: u128) -> bytes::Bytes {
     bytes::Bytes::copy_from_slice(&id.to_be_bytes())
 }

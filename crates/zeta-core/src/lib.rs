@@ -26,6 +26,7 @@ pub mod types;
 pub mod vfs;
 
 pub use db::{At, CatalogInstall, Db, DbOptions, Directory, NodeChange, NodeInfo};
+pub use db::{Place, Placed, PlacedReplica, Placement, PlacementChange, SLOT_BITS};
 pub use error::{Error, Result};
 pub use feed::{CDC_RETENTION_MS, MINUTE_MS};
 pub use tuple::{Component, Tuple};

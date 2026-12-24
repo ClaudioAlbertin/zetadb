@@ -219,6 +219,7 @@ impl Cluster {
                 MemberChange::AddLearner(id) => learners.contains(&id),
                 MemberChange::Promote(id) => voters.contains(&id),
                 MemberChange::Remove(id) => !voters.contains(&id) && !learners.contains(&id),
+                MemberChange::Record => unreachable!("changes no member"),
             };
             if done {
                 return;
@@ -227,7 +228,7 @@ impl Cluster {
                 let to = self.at(l).transfer_target().unwrap();
                 self.at(l).transfer_leader(to);
             }
-            self.at(l).propose_conf_change(c);
+            self.at(l).propose_conf_change(c, 0);
             self.run(3);
         }
         panic!("{c:?} never took effect");
@@ -547,7 +548,8 @@ fn members_known_early_do_not_hide_a_later_change() {
             }
             true
         });
-        c.at(l).propose_conf_change(MemberChange::AddLearner(ghost));
+        c.at(l)
+            .propose_conf_change(MemberChange::AddLearner(ghost), 0);
         c.step();
         assert!(c.at(l).conf().1.contains(&ghost));
         let others: Vec<u64> = (1..=3).filter(|n| *n != l).collect();
@@ -659,4 +661,42 @@ fn a_range_comes_back_no_older_than_it_left() {
     let (from, _) = c.at(3).db().last_snapshot().unwrap().unwrap();
     assert!(from >= left_at, "from {from}, was at {left_at}");
     assert_eq!(c.at(3).db().wiped_at().unwrap(), 0);
+}
+
+/// The version of the placement that the members follow is durable, travels
+/// in snapshots, and keeps a leader with an older table from changing them.
+// spec: R-PART-7, R-REPL-4
+#[test]
+fn members_follow_no_older_placement() {
+    let spare = 4 | 9 << SLOT_BITS;
+    let mut c = Cluster::with_spare(4);
+    let l = c.leader();
+    let members = c.at(l).conf();
+    assert!(!c.at(l).propose_conf_change(MemberChange::Record, 0));
+    assert!(c.at(l).propose_conf_change(MemberChange::Record, 9));
+    c.run(3);
+    let follows = |c: &mut Cluster, n: u64| {
+        let x = c.at(n);
+        (x.conf_placed(), x.conf())
+    };
+    for n in 1..=3 {
+        assert_eq!(follows(&mut c, n), (9, members.clone()));
+        c.crash(n);
+        assert_eq!(follows(&mut c, n), (9, members.clone()));
+    }
+    let l = c.leader();
+    for (change, placed) in [
+        (MemberChange::Record, 9),
+        (MemberChange::AddLearner(spare), 8),
+        (MemberChange::Remove(if l == 1 { 2 } else { 1 }), 8),
+    ] {
+        assert!(!c.at(l).propose_conf_change(change, placed), "{change:?}");
+    }
+    assert!(c.at(4).assign(spare).unwrap());
+    assert!(
+        c.at(l)
+            .propose_conf_change(MemberChange::AddLearner(spare), 9)
+    );
+    c.run(20);
+    assert_eq!(follows(&mut c, 4), (9, (members.0, vec![spare])));
 }

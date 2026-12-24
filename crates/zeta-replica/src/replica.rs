@@ -64,13 +64,13 @@ use zeta_core::lsm::pace::Debt;
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::Vfs;
 use zeta_core::{
-    BatchOp, BatchResult, CatalogInstall, Db, DbOptions, Error, IndexDef, Origin, TxnOutcome,
-    WriteOutcome,
+    BatchOp, BatchResult, CatalogInstall, Db, DbOptions, Error, IndexDef, Origin, PlacementChange,
+    TxnOutcome, WriteOutcome,
 };
 use zeta_proto::{self as wire, ipb};
 
 use crate::log::{INIT_INDEX, INIT_TERM, InlineWriter, LogWriter, RaftLog};
-use crate::membership::{Members, preferred_leader};
+use crate::membership::Members;
 
 /// Identifies a client request across the replica boundary.
 pub type Token = u64;
@@ -171,6 +171,9 @@ pub enum MemberChange {
     AddLearner(u64),
     Promote(u64),
     Remove(u64),
+    /// No change of the members: the configuration only records which version
+    /// of the range's placement it follows.
+    Record,
 }
 
 pub enum Proposal {
@@ -265,17 +268,18 @@ const BALANCE_AFTER_ELECTIONS: u64 = 3;
 /// fetched from the sender in chunks ([`Replica::step_peer`]).
 const STREAMED_SNAPSHOT: &[u8] = b"zeta-streamed-snapshot-1";
 
-/// A snapshot's data: the marker, then the index of the configuration
-/// change its configuration reflects when that is later than the
-/// snapshot's own index (E-0113). `None` if the data is not ours; `Some(0)`
-/// for a plain marker.
-fn snapshot_conf_index(data: &[u8]) -> Option<u64> {
-    let rest = data.strip_prefix(STREAMED_SNAPSHOT)?;
-    match rest.len() {
-        0 => Some(0),
-        8 => Some(u64::from_le_bytes(rest.try_into().ok()?)),
-        _ => None,
-    }
+/// What a snapshot's data says of its configuration, after the marker: the
+/// index of the configuration change it reflects, which may be later than
+/// the snapshot's own (E-0113), and the version of the range's placement it
+/// follows (R-PART-7). `None` if the data is not ours.
+fn snapshot_conf(data: &[u8]) -> Option<(u64, u64)> {
+    let (index, placed) = data
+        .strip_prefix(STREAMED_SNAPSHOT)?
+        .split_first_chunk::<8>()?;
+    Some((
+        u64::from_le_bytes(*index),
+        u64::from_le_bytes(placed.try_into().ok()?),
+    ))
 }
 /// A fetch request unanswered for this many ticks is sent again, and a
 /// fetch that made no progress in this many retries is abandoned (the
@@ -1416,7 +1420,7 @@ impl Replica {
     /// installed.
     fn receive_snapshot(&mut self, msg: Message) {
         let index = msg.get_snapshot().get_metadata().index;
-        if msg.term < self.term() || snapshot_conf_index(msg.get_snapshot().get_data()).is_none() {
+        if msg.term < self.term() || snapshot_conf(msg.get_snapshot().get_data()).is_none() {
             return; // stale, or not ours: as if lost
         }
         if index < self.node.raft.pending_request_snapshot {
@@ -1711,17 +1715,15 @@ impl Replica {
         self.fix_election_timeout();
     }
 
-    /// Hand leadership to the preferred leader of `range`, this one, in a
-    /// cluster of `nodes` ([`preferred_leader`]), so that leaders spread
-    /// evenly over nodes (R-PART-3). Nodes that know the same nodes compute
-    /// the same choice, so leadership does not move back and forth. Only a
-    /// leader of some
-    /// standing does it (`BALANCE_AFTER_ELECTIONS` election timeouts), and
+    /// Hand leadership to the one of the voters that `preferred` names, so that
+    /// leaders spread evenly over nodes (R-PART-3). Nodes that know the same
+    /// compute the same choice, so leadership does not move back and forth.
+    /// Only a leader of some standing does it (`BALANCE_AFTER_ELECTIONS` election timeouts), and
     /// only to a voter that is active and holds the whole log: one that
     /// just stopped has stopped counting as active by then, and a
     /// caught-up one takes over at once, so writes pause only briefly.
     /// Returns whether a transfer started.
-    pub fn balance(&mut self, range: u32, nodes: &[u64]) -> bool {
+    pub fn balance(&mut self, preferred: impl FnOnce(&[u64]) -> Option<u64>) -> bool {
         if !self.is_leader()
             || self.transferring()
             || self.led_ticks < BALANCE_AFTER_ELECTIONS * self.tuning.election_ticks as u64
@@ -1729,7 +1731,7 @@ impl Replica {
             return false;
         }
         let voters: Vec<u64> = self.node.raft.prs().conf().voters().ids().iter().collect();
-        let Some(to) = preferred_leader(range, &voters, nodes) else {
+        let Some(to) = preferred(&voters) else {
             return false;
         };
         let last = self.node.raft.raft_log.last_index();
@@ -1796,8 +1798,17 @@ impl Replica {
     /// learner a voter, or remove a member. One at a time, so each change
     /// moves at most one voter and needs no joint configuration. Returns
     /// whether it was proposed; it then takes effect once applied.
-    pub fn propose_conf_change(&mut self, change: MemberChange) -> bool {
-        if !self.is_leader() || self.node.raft.has_pending_conf() || self.transferring() {
+    ///
+    /// `placed` is the version of the range's placement that the change
+    /// follows, 0 in the meta range. The configuration records it, so that a
+    /// later leader with an older copy of the table does not undo the change
+    /// (R-PART-7).
+    pub fn propose_conf_change(&mut self, change: MemberChange, placed: u64) -> bool {
+        if !self.is_leader()
+            || self.node.raft.has_pending_conf()
+            || self.transferring()
+            || placed < self.conf_placed()
+        {
             return false;
         }
         let (voters, learners) = self.conf();
@@ -1813,6 +1824,8 @@ impl Replica {
             {
                 (ConfChangeType::RemoveNode, id)
             }
+            // raft-rs changes nothing for the node 0.
+            MemberChange::Record if placed > self.conf_placed() => (ConfChangeType::AddNode, 0),
             _ => return false,
         };
         let mut single = ConfChangeSingle::default();
@@ -1824,7 +1837,28 @@ impl Replica {
         // leaves, and raft-rs then replaces every later change with an
         // empty entry.
         cc.mut_changes().push(single);
+        if placed > 0 {
+            cc.context = placed.to_le_bytes().to_vec().into();
+        }
         self.node.propose_conf_change(Vec::new(), cc).is_ok()
+    }
+
+    /// The version of the range's placement that its members follow, 0 if
+    /// none.
+    pub fn conf_placed(&self) -> u64 {
+        self.node.store().conf_placed()
+    }
+
+    /// As leader: whether a majority of the voters is known to have committed
+    /// the last change of the members. No voter it removed can then help to
+    /// elect a leader any more.
+    pub fn conf_settled(&self) -> bool {
+        let index = self.node.store().conf_index();
+        let prs = self.node.raft.prs();
+        let voters = prs.conf().voters().ids();
+        let knows = |id: &u64| prs.get(*id).is_some_and(|p| p.committed_index >= index);
+        let known = voters.iter().filter(knows).count();
+        self.is_leader() && !self.node.raft.has_pending_conf() && known * 2 > voters.len()
     }
 
     /// Whether a leadership transfer is in progress. Raft drops one that
@@ -1908,20 +1942,33 @@ impl Replica {
         self.propose_data(data, waiting, None);
     }
 
+    /// As the meta range's leader, propose a change to the table of
+    /// placements (R-PART-7). Nobody waits for it: the caller sees it applied
+    /// in [`Db::placement`], or proposes another. Whether it was proposed.
+    pub fn propose_placement(&mut self, c: &PlacementChange) -> bool {
+        self.propose_unawaited(ipb::command::Cmd::Placement(wire::placement_change_to_pb(
+            c,
+        )))
+    }
+
     /// As leader, propose installing keyspace definitions from the meta
     /// range's directory at `version` (R-PART-6). Nobody waits for it: the
     /// caller sees it applied in [`Db::catalog_version`]. Whether it was
     /// proposed.
     pub fn propose_install(&mut self, i: &CatalogInstall) -> bool {
+        self.propose_unawaited(ipb::command::Cmd::InstallCatalog(ipb::InstallCatalog {
+            version: i.version,
+            defs: i.defs.iter().map(|d| d.encode().into()).collect(),
+            after: i.after,
+        }))
+    }
+
+    fn propose_unawaited(&mut self, cmd: ipb::command::Cmd) -> bool {
         if !self.is_leader() || self.paused() {
             return false;
         }
         let data = ipb::Command {
-            cmd: Some(ipb::command::Cmd::InstallCatalog(ipb::InstallCatalog {
-                version: i.version,
-                defs: i.defs.iter().map(|d| d.encode().into()).collect(),
-                after: i.after,
-            })),
+            cmd: Some(cmd),
             origin: None,
             ts: self.hlc.now(),
             ranges: 0,
@@ -2201,8 +2248,9 @@ impl Replica {
         // changes it holds, so replay of this log skips just those.
         let conf = s.get_metadata().get_conf_state().clone();
         // Checked when the message arrived (receive_snapshot).
-        let conf_index = snapshot_conf_index(s.get_data()).unwrap_or(0).max(index);
-        self.node.mut_store().set_conf_state(conf, conf_index);
+        let (conf_index, placed) = snapshot_conf(s.get_data()).unwrap_or_default();
+        let log = self.node.mut_store();
+        log.set_conf_state(conf, conf_index.max(index), placed);
         self.node.mut_store().sync()?;
         let back = self.db.install_snapshot_stage(stage).map_err(io_err)?;
         // Invariant: a whole-engine install never waits for a
@@ -2343,6 +2391,9 @@ impl Replica {
         // that does not apply here would leave this replica's view of the
         // group wrong, so it stops the replica rather than being skipped.
         let conf = self.node.apply_conf_change(&cc).map_err(io_err)?;
+        // The meta range's changes follow no placement.
+        let follows = <[u8; 8]>::try_from(cc.context.as_ref()).map_or(0, u64::from_le_bytes);
+        let placed = follows.max(self.conf_placed());
         if self.is_leader() && !conf.voters.contains(&self.id()) {
             // A leader that applies its own removal: elected with the
             // change already in its log, after the leader that proposed it
@@ -2353,7 +2404,7 @@ impl Replica {
             self.node.raft.become_follower(term, raft::INVALID_ID);
         }
         let log = self.node.mut_store();
-        log.set_conf_state(conf, index);
+        log.set_conf_state(conf, index, placed);
         log.flush()?;
         log.writer().wait_all()?;
         self.conf_changes += 1;
@@ -2539,6 +2590,17 @@ impl Replica {
                 let change = wire::node_change_from_pb(c)
                     .map_err(|e| bad(format!("bad node change at {index}: {e}")))?;
                 let r = self.db.change_nodes_at(&change, at);
+                if let Err(e) = &r
+                    && fatal(e)
+                {
+                    return Err(io_err(e));
+                }
+                Applied::Admin(r)
+            }
+            Some(ipb::command::Cmd::Placement(c)) => {
+                let change = wire::placement_change_from_pb(c)
+                    .map_err(|e| bad(format!("bad placement at {index}: {e}")))?;
+                let r = self.db.change_placement_at(&change, at);
                 if let Err(e) = &r
                     && fatal(e)
                 {

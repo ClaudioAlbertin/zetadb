@@ -15,7 +15,7 @@ use zeta_core::layout::META_RANGE;
 
 use crate::MemberChange;
 
-pub const SLOT_BITS: u32 = 16;
+pub use zeta_core::SLOT_BITS;
 
 /// The slot of replica `id`.
 pub fn slot_of(id: u64) -> u64 {

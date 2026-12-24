@@ -1144,6 +1144,35 @@ The system tolerates, with no data loss:
     on that leader's word, given once its directory holds every committed
     change and still lacks it; with no such leader, `NOT_LEADER`.
 
+- **R-PART-7** [PROPOSED] **Placement** (E-0262, E-0263). The meta range holds
+  the **table of placements**: the replication factor and, for each other range,
+  the replicas it is to have, on which nodes, and those that are to leave. Its
+  leader decides what the table says; the ranges carry it out. The meta range
+  itself is on every node and not in the table (R-PART-6).
+  - **Identities.** The table gives each new replica its id, one that no
+    replica of the range had on that node. A replica belongs to a node's data:
+    if the node loses it, the replica is gone, and its place gets a new one.
+  - **Carrying it out.** Each range's leader moves the range's members towards
+    the table, one change at a time (R-REPL-4): it adds what is missing,
+    promotes it once caught up, and removes what is to go only once all
+    replicas the table names vote. So a range has no fewer live replicas while
+    it moves than before. A node takes up the replicas the table gives it,
+    and deletes one (R-REPL-4c) only once the table no longer names it, which
+    is after the range does without it for good.
+  - **Old copies.** Nodes act on their own copy of the table, which may be old.
+    A range's members therefore record the version of the table they follow, and
+    no leader with an older one changes them. A node deletes no replica by a
+    copy older than the replica.
+  - **What it aims for**, in this order: no replica on a node that was removed
+    or that lost its data; each range on as many nodes as the factor, or on all
+    if there are fewer; the replicas of a range in different zones, as far as
+    there are enough; every node with as many replicas as the others, give or
+    take one; every node the preferred leader of as many ranges (R-PART-3).
+  - **What it leaves alone.** A node that is only down keeps its replicas
+    (R-HA-5) and gets no new ones. A range moves one replica at a time, and a
+    node takes up one at a time, except for those it lost with its data. Moves
+    for balance wait until no range lacks a replica.
+
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 
 - **R-HA-1** Replication factor 3 by default (`--replication-factor`), or a

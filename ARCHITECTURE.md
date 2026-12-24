@@ -83,7 +83,7 @@
 | origin | The `(session, seq)` pair a write carries, so a retry gets the remembered reply instead of running again. |
 | watermark | A timestamp at the end of a change feed round: a consumer that applied every change so far holds the keyspace exactly as it was then. |
 | delete marker | A record of a deletion, kept for the change feed until the retention passes. |
-| meta range | Range 0. It holds the directory of keyspaces and the table of nodes. |
+| meta range | Range 0. It holds the directory of keyspaces, the table of nodes and the table of placements. |
 | slot, incarnation | A node's place in the cluster (1, 2, 3...) and which copy of that place it is. A replica id holds both. |
 | run | A sorted, immutable file the LSM engine writes when it flushes or compacts. |
 | durable tag | The applied log index that the engine's newest flushed state includes. |
@@ -391,6 +391,7 @@ indexes and system data are all keys in it. `ks_id` is the keyspace's id;
 | Marker purge (R-CDC-5) | `sys · 10u16 · ks(u32)` | `E` (u64 BE), then the pk of the last entry visited at `E`, if any |
 | Directory (R-PART-6) | `sys0 · 11u16 · name`, range 0 only | `KeyspaceDef`, as in the catalog; its id names the keyspace's range |
 | Table of nodes (R-REPL-4b) | `sys0 · 12u16 · slot(u64 BE)`, range 0 only | removed flag (one byte), then the zone it reported (§3.6) |
+| Table of placements (R-PART-7) | `sys0 · 15u16 · range(u32 BE)`, range 0 only | the version of the entry, how many replicas the range is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under range 0: the table's version and the replication factor |
 | Expiry (R-API-9, §3.11) | `sys · 13u16 · expiry ms(u64 BE) · ks(u32) · enc(pk)` | empty |
 
 Three details make this work:
@@ -1261,12 +1262,31 @@ decide together.
      its slot is active.
 - The status page lists each range's voters and learners.
 
+#### The table of placements (R-PART-7, E-0262)
+
+The meta range holds which replicas each other range is to have
+(`zeta_core::db::placement`, `Db::placement`). It changes only through a
+`PlacementChange` log command, which its leader proposes
+(`Replica::propose_placement`) and which does nothing if the table changed since
+it was planned. Its log index is the table's new version, and part of the ids it
+gives new replicas: `slot | index << 16`.
+
+Each change of a range's members carries the version of the placement it follows
+(`propose_conf_change`), in the context of the Raft entry. The log keeps it with
+the configuration, and snapshots carry it (`Replica::conf_placed`). A leader
+refuses to change the members by an older one. `Replica::conf_settled` says
+whether the last change can still be undone.
+
+Nothing proposes changes to the table yet: the server's ranges stay where they
+are.
+
 #### Leader placement and hand-off (R-PART-3, R-HA-4)
 
 - Leaders spread over nodes by a fixed preference (`Store::balance`,
   called on every pass of a replica thread): range `r` prefers the
   node at place `r mod n` by slot, or the next with a voter
-  (`membership::preferred_leader`). Its leader hands over once it has led for three
+  (`membership::preferred_leader`). With an entry in the table of placements,
+  it is the first replica there that votes instead. Its leader hands over once it has led for three
   election timeouts and the preferred node is active and caught up.
 - A node that is stopping hands off instead (`hand_off`), retrying until
   it leads nothing. A stopped node closes incoming peer connections, so

@@ -10,6 +10,7 @@ use crate::lsm::ReadView;
 
 use super::meta::{load_catalog_version, load_directory};
 use super::nodes::load_nodes;
+use super::placement::load_placement;
 use super::{
     APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, WIPED_AT, WriterState, load_state, meta_u64_in,
 };
@@ -375,6 +376,8 @@ impl Db {
             Arc::new(load_directory(self.sys, &self.store)?);
         *self.nodes.write().expect("nodes lock poisoned") =
             Arc::new(load_nodes(self.sys, &self.store)?);
+        *self.placement.write().expect("placement lock poisoned") =
+            Arc::new(load_placement(self.sys, &self.store)?);
         let (version, installs) = load_catalog_version(self.sys, &self.store)?;
         self.catalog_version
             .store(version, std::sync::atomic::Ordering::Release);

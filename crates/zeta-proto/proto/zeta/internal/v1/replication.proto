@@ -28,6 +28,8 @@ message Command {
     InstallCatalog install_catalog = 7;
     // A change to the meta range's table of nodes (R-REPL-4b).
     NodeChange nodes = 8;
+    // A change to the meta range's table of placements (R-PART-7).
+    PlacementChange placement = 9;
   }
   // The transaction's place in its client session, if sent in one.
   zeta.v1.Origin origin = 10;
@@ -66,6 +68,28 @@ message NodeChange {
   repeated uint64 slots = 2;
   // ZONE only, for its one slot.
   string zone = 3;
+}
+
+// Change where ranges are to be (Db::change_placement_at), planned against
+// the table's version `after`.
+message PlacementChange {
+  uint64 after = 1;
+  // The new replication factor; 0 keeps it.
+  uint32 factor = 2;
+  repeated RangePlacement ranges = 3;
+}
+
+message RangePlacement {
+  uint32 range = 1;
+  // The replicas the range is to have; none says that those leaving are out.
+  repeated PlacedReplica replicas = 2;
+}
+
+message PlacedReplica {
+  // 0 for a new one.
+  uint64 id = 1;
+  // The id of the node.
+  uint64 node = 2;
 }
 
 // An entry that only moves the range's commit timestamp up to its stamp.

@@ -297,7 +297,7 @@ impl Driver {
                 self.hand_off();
             } else {
                 // Spread range leaders over the nodes (R-PART-3).
-                self.store.balance(&self.nodes);
+                self.store.balance(&self.nodes, &self.meta.placement());
                 self.reconcile();
                 self.install_catalogs();
             }
@@ -479,7 +479,7 @@ impl Driver {
                 |slot| addrs.contains_key(&slot),
                 matched,
                 last,
-            ) && x.propose_conf_change(c)
+            ) && x.propose_conf_change(c, 0)
             {
                 tracing::info!(range, change = ?c, "proposed a membership change");
             }

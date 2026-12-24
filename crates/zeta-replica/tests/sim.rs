@@ -1265,7 +1265,7 @@ impl Sim {
             last,
         );
         if let Some(c) = change
-            && r.propose_conf_change(c)
+            && r.propose_conf_change(c, 0)
         {
             self.stats.conf_changes += 1;
             self.ready(slot);
@@ -2059,7 +2059,9 @@ fn replay(
                 }
             }
             // Moves only the commit timestamp, which the model has none of.
-            ipb::command::Cmd::Advance(_) | ipb::command::Cmd::Nodes(_) => {}
+            ipb::command::Cmd::Advance(_)
+            | ipb::command::Cmd::Nodes(_)
+            | ipb::command::Cmd::Placement(_) => {}
             ipb::command::Cmd::RegisterSession(r) => {
                 model.register_session(wire::session_from_pb(&r.session).unwrap());
             }
@@ -2807,7 +2809,7 @@ fn a_leader_that_applies_its_own_removal_steps_down() {
         let x = if l == 1 { 2 } else { 1 };
         let r = sim.nodes[(l - 1) as usize].replica.as_mut().unwrap();
         assert!(
-            r.propose_conf_change(MemberChange::Remove(x)),
+            r.propose_conf_change(MemberChange::Remove(x), 0),
             "seed {seed}"
         );
         r.transfer_leader(x);

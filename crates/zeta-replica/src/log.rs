@@ -14,8 +14,10 @@
 //! STATE   := index:u64le  term:u64le  last:u64le   COMPACT, and entries > last
 //!                                                  gone (they were truncated)
 //! CONF    := eraftpb.ConfState                      the group's members
-//! CONF_AT := index:u64le  eraftpb.ConfState    the members as of the
-//!                                  configuration change at `index`
+//! CONF_AT := index:u64le  placed:u64le  eraftpb.ConfState    the members
+//!                                  as of the configuration change at
+//!                                  `index`, and the version of the table of
+//!                                  placements they follow
 //! REPLICA := id:u64le  gone:u64le  the group's replica on this node, and
 //!                                  whether it was deleted; what other
 //!                                  replicas of the group wrote is void
@@ -244,6 +246,9 @@ struct Group {
     conf: Option<ConfState>,
     /// The index of the configuration change `conf` reflects, 0 if none.
     conf_index: u64,
+    /// The version of the range's entry in the table of placements that
+    /// `conf` follows (R-PART-7), 0 if none.
+    conf_placed: u64,
 }
 
 impl Group {
@@ -339,6 +344,7 @@ impl LogStore {
                     entries: r.entries,
                     conf: r.conf,
                     conf_index: r.conf_index,
+                    conf_placed: r.conf_placed,
                 },
             );
         }
@@ -568,15 +574,16 @@ impl LogStore {
     }
 
     fn push_conf(&mut self, g: u64) {
-        let (conf, index) = {
+        let (conf, index, placed) = {
             let gr = self.group(g);
-            (gr.conf.clone(), gr.conf_index)
+            (gr.conf.clone(), gr.conf_index, gr.conf_placed)
         };
         let Some(conf) = conf else {
             return;
         };
         let start = self.begin_record(KIND_CONF_AT, g);
         self.pending.extend_from_slice(&index.to_le_bytes());
+        self.pending.extend_from_slice(&placed.to_le_bytes());
         // Invariant: encoding a message into a Vec cannot fail.
         conf.write_to_vec(&mut self.pending)
             .expect("ConfState encodes");
@@ -778,16 +785,24 @@ impl RaftLog {
         self.lock().group(self.group).conf_index
     }
 
+    /// The version of the range's entry in the table of placements that the
+    /// configuration follows, 0 if none.
+    pub fn conf_placed(&self) -> u64 {
+        self.lock().group(self.group).conf_placed
+    }
+
     /// Record a new configuration, as of the configuration change at
-    /// `index` (or a snapshot's). Not durable until a flush. The index may
+    /// `index` (or a snapshot's), that follows version `placed` of the
+    /// range's placement. Not durable until a flush. The index may
     /// be lower than before: a snapshot's configuration can be older than
     /// one this replica was given early (E-0252), and the changes between
     /// the two are then applied again.
-    pub fn set_conf_state(&mut self, conf: ConfState, index: u64) {
+    pub fn set_conf_state(&mut self, conf: ConfState, index: u64, placed: u64) {
         let mut l = self.lock();
         let gr = l.group_mut(self.group);
         gr.conf = Some(conf);
         gr.conf_index = index;
+        gr.conf_placed = placed;
         l.push_conf(self.group);
     }
 
@@ -992,6 +1007,7 @@ struct Replay {
     gap: Option<u64>,
     conf: Option<ConfState>,
     conf_index: u64,
+    conf_placed: u64,
 }
 
 impl Replay {
@@ -1132,15 +1148,16 @@ fn replay_record(
             Ok(())
         }
         KIND_CONF | KIND_CONF_AT => {
-            let index = if kind == KIND_CONF_AT {
-                u64_at(&mut b)?
+            let (index, placed) = if kind == KIND_CONF_AT {
+                (u64_at(&mut b)?, u64_at(&mut b)?)
             } else {
-                0
+                (0, 0)
             };
             let conf =
                 ConfState::parse_from_bytes(b).map_err(|_| bad("undecodable configuration"))?;
             r.conf = Some(conf);
             r.conf_index = index;
+            r.conf_placed = placed;
             Ok(())
         }
         KIND_RESET => {
@@ -1266,13 +1283,12 @@ impl Storage for RaftLog {
         if index < min {
             return Err(unavailable());
         }
+        // The configuration may reflect a change after the snapshot's index:
+        // say which, so the follower does not apply it again (E-0113). And
+        // say which placement it follows.
         let mut data = data;
-        let conf_index = self.conf_index();
-        if conf_index > index {
-            // The configuration reflects a change after the snapshot's
-            // index: say which, so the follower does not apply it again
-            // (E-0113).
-            data.extend_from_slice(&conf_index.to_le_bytes());
+        for v in [self.conf_index(), self.conf_placed()] {
+            data.extend_from_slice(&v.to_le_bytes());
         }
         let mut s = raft::prelude::Snapshot::default();
         s.set_data(data.into());
@@ -1390,7 +1406,7 @@ mod tests {
         assert_eq!(log.initial_state().unwrap().conf_state, conf());
         // A new configuration, such as a snapshot's, replaces it.
         let mut log = log;
-        log.set_conf_state(other.clone(), 0);
+        log.set_conf_state(other.clone(), 0, 0);
         log.sync().unwrap();
         drop(log);
         assert_eq!(open(&vfs).conf_state(), other);
@@ -1899,7 +1915,7 @@ mod tests {
         [_, b] = open(&vfs);
         assert_eq!(b.replica(), (new, false));
         empty(&b);
-        b.set_conf_state(conf(), 20);
+        b.set_conf_state(conf(), 20, 8);
         b.apply_snapshot(20, 3).unwrap();
         for i in 21..60 {
             b.append(&[ent(i, 3, b"c")]).unwrap();

@@ -97,6 +97,10 @@ pub const EXPIRY_INDEX: u16 = 13;
 /// system keyspace: the minute of their commit timestamps (u64 BE) → bytes
 /// (u64 BE), about, before compression.
 pub const MARKER_SIZE_INDEX: u16 = 14;
+/// Where each range's replicas are to be (R-PART-7): in range
+/// [`META_RANGE`]'s system keyspace, range (u32 BE) → its replicas; under
+/// the meta range's own number, the table's version and the factor.
+pub const PLACEMENT_INDEX: u16 = 15;
 /// The range that holds the directory and the catalog of every keyspace
 /// (R-PART-6). In a cluster it holds no keyspace itself (E-0250).
 pub const META_RANGE: u32 = 0;
@@ -196,6 +200,13 @@ pub fn directory_key(name: &str) -> Vec<u8> {
 pub fn node_key(slot: u64) -> Vec<u8> {
     let mut k = prefix(system_ks(META_RANGE), NODES_INDEX);
     k.extend_from_slice(&slot.to_be_bytes());
+    k
+}
+
+/// Range `range`'s entry in the meta range's table of placements.
+pub fn placement_key(range: u32) -> Vec<u8> {
+    let mut k = prefix(system_ks(META_RANGE), PLACEMENT_INDEX);
+    k.extend_from_slice(&range.to_be_bytes());
     k
 }
 

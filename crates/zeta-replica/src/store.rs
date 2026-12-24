@@ -20,11 +20,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use zeta_core::Placement;
 use zeta_core::lsm::Lsm;
 use zeta_core::vfs::Vfs;
 
 use crate::log::{LogStore, LogWriter, SharedLog};
-use crate::membership::Members;
+use crate::membership::{Members, preferred_leader};
 use crate::replica::{Replica, ReplicaConfig};
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -158,11 +159,21 @@ impl Store {
     /// Hand each range this node leads to its preferred leader once that
     /// is safe ([`Replica::balance`]), so that leaders spread evenly over the
     /// cluster's nodes, `nodes`, given in the order of their slots
-    /// (R-PART-3). Cheap; call it once per pass. Returns the number of
-    /// transfers started.
-    pub fn balance(&mut self, nodes: &[u64]) -> usize {
+    /// (R-PART-3): the first replica that the table of placements names for
+    /// the range and that votes, or without an entry [`preferred_leader`].
+    /// Cheap; call it once per pass. Returns the number of transfers started.
+    pub fn balance(&mut self, nodes: &[u64], table: &Placement) -> usize {
         self.replicas_mut()
-            .filter_map(|(r, mut x)| x.balance(r, nodes).then_some(()))
+            .filter_map(|(r, mut x)| {
+                let preferred = |voters: &[u64]| match table.ranges.get(&r) {
+                    Some(p) => {
+                        let mut named = p.replicas.iter().map(|r| r.id);
+                        named.find(|id| voters.contains(id))
+                    }
+                    None => preferred_leader(r, voters, nodes),
+                };
+                x.balance(preferred).then_some(())
+            })
             .count()
     }
 
