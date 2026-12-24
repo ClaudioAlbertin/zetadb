@@ -25,4 +25,4 @@ replaced.
 | [cross-range-txns.md](cross-range-txns.md) | Cross-range transactions (M5): HLC, MVCC, parallel commit with intents, wait-die, recovery; the gated changes it needs | 2026-12-18 |
 | [client-api.md](client-api.md) | One shape for the Rust and Go client APIs before the first release: put, insert and update, options and builders, scans and feeds as loops; questions for the owner | 2026-12-24 |
 | [replica-placement.md](replica-placement.md) | More nodes than replicas: a replication factor, placement kept in the meta range, moving replicas, stages; questions for the owner | 2026-12-24 |
-| [waiting-writes.md](waiting-writes.md) | Writes that wait until their condition holds, instead of failing and being tried again: a list in the leader's memory, locks and read-decide-write built on it; a question for the owner | 2026-12-24 |
+| [waiting-writes.md](waiting-writes.md) | Writes and transactions that wait until their conditions hold, instead of failing and being tried again: a list in the leader's memory, locks and read-decide-write built on it; a question for the owner | 2026-12-24 |
