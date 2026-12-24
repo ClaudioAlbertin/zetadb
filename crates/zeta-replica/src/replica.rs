@@ -1058,7 +1058,15 @@ impl Replica {
             // No campaign while it may lack committed entries.
             self.node.raft.election_elapsed = 0;
         }
-        if self.members_outdated() {
+        self.drop_needless_fetch();
+        let timeout = self.tuning.election_ticks;
+        if !self.is_leader()
+            && self.node.raft.election_elapsed + 1 >= timeout
+            && self.members_outdated()
+        {
+            // It may not stand for election now, but votes: only a replica
+            // that hears from its leader refuses to.
+            self.node.raft.leader_id = raft::INVALID_ID;
             self.node.raft.election_elapsed = 0;
         }
         self.node.tick();
@@ -1479,6 +1487,16 @@ impl Replica {
             retries: 0,
         });
         self.ask_for_chunk();
+    }
+
+    /// Drop a snapshot that is being fetched, or waits to be installed, once
+    /// the log is committed past it: nothing is missing, and waiting for it
+    /// would only keep this replica from applying.
+    fn drop_needless_fetch(&mut self) {
+        let committed = self.node.raft.raft_log.committed;
+        let needless = |f: &mut Fetch| f.stage.index() <= committed;
+        self.fetch.take_if(needless);
+        self.installing.take_if(needless);
     }
 
     fn ask_for_chunk(&mut self) {
@@ -3076,6 +3094,112 @@ mod tests {
         r.step(append(first + 1, 2, &[2], first + 2));
         settle(&mut r);
         assert!(!r.recovering() && !r.lacking());
+    }
+
+    /// A replica that loads a snapshot, and so applies nothing, hears of a
+    /// change of the members. It does not stand for election by those from
+    /// before, but votes once it no longer hears its leader. When its log
+    /// reaches past the snapshot, it drops that and goes on applying.
+    // spec: R-REPL-3, R-REPL-4, R-HA-3
+    #[test]
+    fn a_replica_with_outdated_members_votes_but_does_not_stand() {
+        let members = Members::voters(vec![1, 2, 3]);
+        let cfg = ReplicaConfig {
+            id: 2,
+            members: Members::default(),
+            db: DbOptions::default(),
+            tuning: Tuning::default(),
+            seed: 1,
+            record_applied: false,
+            hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
+            ack: Ack::Disk,
+        };
+        let vfs = Arc::new(SimVfs::new());
+        let mut store = crate::store::Store::open(
+            &cfg,
+            &[(0, members.clone()), (1, members)],
+            vfs.clone(),
+            vfs,
+            Arc::new(crate::log::InlineWriter::default()),
+        )
+        .unwrap();
+        let mut r = store.replica_mut(1).unwrap();
+        let settle = |r: &mut Replica| {
+            for _ in 0..3 {
+                r.handle_ready().unwrap();
+            }
+        };
+        let from = |from: u64, term: u64, t: MessageType| {
+            let mut m = Message::default();
+            m.set_msg_type(t);
+            (m.from, m.to, m.term) = (from, 2, term);
+            m
+        };
+        let first = r.last_index();
+        let log_term = r.node.raft.raft_log.term(first).unwrap();
+        let snap = first + 6;
+
+        let mut m = from(1, 2, MessageType::MsgSnapshot);
+        let s = m.mut_snapshot();
+        s.data = [STREAMED_SNAPSHOT, &[0; 16]].concat().into();
+        (s.mut_metadata().index, s.mut_metadata().term) = (snap, 2);
+        s.mut_metadata().mut_conf_state().voters = vec![1, 2, 3];
+        r.step(m);
+        assert!(r.paused());
+
+        // The next leader still has the entries, and sends some.
+        let append = |after: u64, to: u64| {
+            let mut m = from(3, 3, MessageType::MsgAppend);
+            let term = if after == first { log_term } else { 3 };
+            (m.index, m.log_term, m.commit) = (after, term, to);
+            for i in after + 1..=to {
+                let mut e = Entry::default();
+                (e.index, e.term) = (i, 3);
+                if i == first + 1 {
+                    let mut cc = ConfChangeV2::default();
+                    let mut single = ConfChangeSingle::default();
+                    single.set_change_type(ConfChangeType::AddLearnerNode);
+                    single.node_id = 4;
+                    cc.mut_changes().push(single);
+                    e.set_entry_type(EntryType::EntryConfChangeV2);
+                    e.data = protobuf::Message::write_to_bytes(&cc).unwrap().into();
+                }
+                m.entries.push(e);
+            }
+            m
+        };
+        r.step(append(first, first + 2));
+        settle(&mut r);
+        assert_eq!((r.committed(), r.applied), (first + 2, first));
+        assert!(r.members_outdated());
+
+        // That leader falls silent. Long enough to stand for election twice.
+        r.take_output();
+        for _ in 0..4 * r.tuning.election_ticks {
+            r.tick();
+            settle(&mut r);
+            assert!(r.paused() && r.node.raft.state == StateRole::Follower);
+        }
+        r.campaign();
+        r.step(from(3, 3, MessageType::MsgTimeoutNow));
+        assert_eq!(r.node.raft.state, StateRole::Follower);
+        r.take_output();
+        let mut ask = from(1, 4, MessageType::MsgRequestPreVote);
+        (ask.index, ask.log_term) = (first + 9, 3);
+        r.step(ask);
+        settle(&mut r);
+        let vote = r.take_output().messages.into_iter();
+        let mut vote = vote.filter(|m| m.get_msg_type() == MessageType::MsgRequestPreVoteResponse);
+        assert!(vote.next().is_some_and(|m| m.to == 1 && !m.reject));
+
+        // Its log comes to hold more than the snapshot has.
+        r.step(append(first + 2, snap + 1));
+        settle(&mut r);
+        r.tick();
+        settle(&mut r);
+        assert!(!r.paused());
+        assert_eq!(r.applied, snap + 1);
+        assert_eq!(r.conf(), (vec![1, 2, 3], vec![4]));
     }
 
     /// A leader does not count what a node acknowledged before it stopped

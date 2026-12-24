@@ -8212,5 +8212,11 @@ replica could stand for election by members it knew to be outdated, and as leade
 start another change on top. The simulator found one that ended a swap a second
 time, which no replica could apply (seed 65035). Now a replica that knows of
 a committed change it has not applied neither stands for election nor starts a change
-(`Replica::members_outdated`). The pause ends by itself, with the snapshot or once
-nobody answers for it.
+(`Replica::members_outdated`).
+
+Holding such a replica back must not cost its vote. raft-rs ignores requests for a
+vote from whoever heard from a leader lately, and measures that with the same timer
+as its own candidacy, so a first version that only reset the timer kept the range
+without a leader for as long as the snapshot took. Now the replica forgets a leader
+that it no longer hears. And it drops a snapshot that its log has passed, which a
+new leader with a longer log may bring about, rather than wait for it.

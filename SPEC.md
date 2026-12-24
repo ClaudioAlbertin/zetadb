@@ -1223,7 +1223,7 @@ The system tolerates, with no data loss:
   replica that restarts with a change in its log that another one follows takes it as
   final, whatever it remembers of what was committed, and one that knows of a
   final change that it has not carried out neither stands for election nor starts
-  another (E-0269): otherwise the members from before could elect a second
+  another, though it votes (E-0269): otherwise the members from before could elect a second
   leader. A learner becomes a voter only once it has nearly
   caught up with the leader's log, and never while it holds nothing, however
   short that log is. A replica whose data was lost never rejoins under its

@@ -1264,7 +1264,7 @@ decide together.
   follows as committed (`RaftLog::followed_conf_change`): the commit index that
   said so is written after the entries, and a power loss may have torn it off
   (E-0269). While a replica that is paused has yet to apply a committed change
-  (`Replica::members_outdated`), it does not campaign or change members.
+  (`Replica::members_outdated`), it does not campaign or change members, but votes.
 - The status page lists each range's voters and learners.
 
 #### The table of placements (R-PART-7, E-0262)
