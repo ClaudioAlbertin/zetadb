@@ -301,6 +301,20 @@ footer .wrap{position:relative;display:flex;gap:24px;align-items:center;flex-wra
 footer .mark{height:32px}
 footer a{color:var(--mute)}
 footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
+/* small motions, each showing what changed */
+@media(prefers-reduced-motion:no-preference){
+  #pcr .t i{transform-origin:0 50%}
+  #pcr.wait .t i{transform:scaleX(0)}
+  #pcr.go .t i{animation:grow .7s cubic-bezier(.2,.7,.2,1) backwards}
+  #pcr.go .pr:nth-child(2) i{animation-delay:.05s}#pcr.go .pr:nth-child(3) i{animation-delay:.1s}#pcr.go .pr:nth-child(4) i{animation-delay:.15s}#pcr.go .pr:nth-child(5) i{animation-delay:.2s}#pcr.go .pr:nth-child(6) i{animation-delay:.25s}
+  #pcr.go .pt{animation:show .45s ease-out backwards;transform-box:fill-box;transform-origin:50% 50%}
+  .si,.si svg,.ks,.ks li,.does>div{transition:opacity .4s,background-color .4s,border-color .4s,color .4s}
+  .si .le{transition:fill .4s}
+  .ks .ld{animation:lead .9s ease-out}
+}
+@keyframes grow{from{transform:scaleX(0)}}
+@keyframes show{from{opacity:0;transform:translateY(6px)}}
+@keyframes lead{from{box-shadow:0 0 0 0 rgba(76,111,255,.55)}to{box-shadow:0 0 0 8px rgba(76,111,255,0)}}
 .rv{opacity:0;transform:translateY(14px);transition:opacity .6s,transform .6s}
 .rv.in{opacity:1;transform:none}
 :focus-visible{outline:2px solid var(--acc);outline-offset:3px}
@@ -637,7 +651,9 @@ for ev, err := range sub.Events(ctx) {
     function show(k){var w=ways[k];
       m.setAttribute('data-w',k);
       bs.forEach(function(b,i){b.setAttribute('aria-pressed',i===k)});
+      var was=trs.map(function(r){return r.getBoundingClientRect().top});
       w.s.forEach(function(i){body.appendChild(trs[i])});
+      if(!RM&&body.animate)trs.forEach(function(r,i){var d=was[i]-r.getBoundingClientRect().top;if(d)r.animate([{transform:'translateY('+d+'px)'},{transform:'none'}],{duration:350,easing:'cubic-bezier(.2,.7,.2,1)'})});
       trs.forEach(function(r,i){r.classList.toggle('on',w.on.indexOf(i)>=0)});
       $('.scroll',m).scrollLeft=k===2?999:0;$('#dmc').innerHTML=hl(w.c);$('#dmt').textContent=w.t;$('#dmo').textContent=w.o}
     bs.forEach(function(b,i){b.onclick=function(){show(i)}});show(0)})();
@@ -692,11 +708,13 @@ for ev, err := range sub.Events(ctx) {
       var bx=c[k][0],by=c[k][1];boxes.push([bx-3,by-1,bx+w+3,by+15]);if(k>2){boxes.push([x-1,by+15,x+1,y]);h+='<line class="ld" x1="'+x+'" x2="'+x+'" y1="'+(by+16)+'" y2="'+y+'"/>'}
       out+='<g class="pt'+(z?' z':'')+'"><title>'+q[0]+(nt?', '+nt:'')+': '+fmt(q[1])+', p99 '+fmt(q[2],1)+'</title><circle cx="'+x+'" cy="'+y+'" r="14" fill="transparent"/><circle cx="'+x+'" cy="'+y+'" r="'+(z?7:5)+'" fill="'+(z?'#4C6FFF':'#7d8396')+'" stroke="#12151c" stroke-width="2"/><text x="'+bx+'" y="'+(by+11)+'">'+q[0]+(nt?'<tspan class="nt" dx="6">'+nt+'</tspan>':'')+'</text></g>'});
     $('#pcr').innerHTML=h+out+'</svg>'+(some?'<p class="note">↑ Off the scale: the label gives the actual p99.</p>':'');
-    $$('#pcr .wk button').forEach(function(b){b.onclick=function(){wcur=b.textContent;scatter()}});$('#pcr .wk').scrollLeft=sl0}
+    $$('#pcr .wk button').forEach(function(b){b.onclick=function(){wcur=b.textContent;$('#pcr').classList.add('go');scatter()}});$('#pcr .wk').scrollLeft=sl0}
   var lg0=$('#pclg').innerHTML;
   function view(m){if(m==='both'){press(pb,'p',m);$('#pclg').innerHTML='<span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i>others, one node each</span>';scatter()}else{$('#pclg').innerHTML=lg0;pc(m)}}
-  pb.forEach(function(b){b.onclick=function(){view(b.dataset.p)}});pc('ops');
-  addEventListener('resize',function(){if($('#pcr .sc'))scatter()});
+  pb.forEach(function(b){b.onclick=function(){$('#pcr').classList.remove('wait');$('#pcr').classList.add('go');view(b.dataset.p)}});pc('ops');
+  addEventListener('resize',function(){if($('#pcr .sc')){$('#pcr').classList.remove('go');scatter()}});
+  if(!RM&&'IntersectionObserver' in window){var pr=$('#pcr');pr.classList.add('wait');
+    new IntersectionObserver(function(es,o){if(es[es.length-1].isIntersecting){pr.classList.remove('wait');pr.classList.add('go');o.disconnect()}},{threshold:.2}).observe(pr)}
 
   /* reliability: which sites are up decides what works */
   (function(){var m=$('#rep'),el=[].slice.call($$('.si',m)),dd=$$('.does dd',m),up=[1,1,1],ks=['users','orders','events'];
