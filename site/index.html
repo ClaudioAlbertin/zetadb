@@ -231,28 +231,33 @@ details .in{padding:20px 22px 22px}
 .also.a4 div{font-size:14px}
 /* reliability */
 .rel{margin-top:40px}
-.say{padding:22px 24px 4px}
+.say{padding:18px 24px 0}
 .say b{display:block;font:600 19px/1.35 var(--sans);letter-spacing:-.01em}
 .say span{font-size:14.5px;color:var(--mute)}
-.sis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;padding:18px 24px 22px}
-.si{border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:16px 18px}
+.sis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;padding:14px 24px 18px}
+.si{display:flex;align-items:center;gap:14px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:12px 14px}
+.si>div{flex:1;min-width:0}
+.si svg{flex:none;width:36px;height:42px}
+.si .fr{fill:var(--bg2);stroke:#4a5163;stroke-width:1.5}.si .sv{fill:#222836}.si .vt{stroke:#4a5163;stroke-width:1.5;stroke-linecap:round}.si .le{fill:var(--ok)}
+.si.lead .fr{stroke:var(--acc)}
+.si.off svg{opacity:.55}.si.off .le{fill:var(--bad)}
 .si b{display:block;font-weight:500;font-size:15.5px}
 .si .ro{display:block;font-size:13.5px;color:var(--mute)}
 .si.lead{border-color:var(--acc)}.si.lead .ro{color:var(--acc2)}
 .si.off{border-style:dashed;background:none}.si.off b{color:var(--dim)}.si.off .ro{color:var(--bad)}
-.si button{margin-top:14px;font:500 13px var(--sans);color:var(--paper);background:rgba(243,241,236,.06);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
+.si button{flex:none;font:500 13px var(--sans);color:var(--paper);background:rgba(243,241,236,.06);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
 .si button:hover{border-color:var(--mute)}
-.does{border-top:1px solid var(--line);padding:6px 24px;background:var(--bg)}
-.does div{display:grid;grid-template-columns:150px minmax(0,1fr);gap:2px 16px;padding:12px 0}
+.does{border-top:1px solid var(--line);padding:4px 24px;background:var(--bg)}
+.does div{display:grid;grid-template-columns:150px minmax(0,1fr);gap:2px 16px;padding:8px 0}
 .does div+div{border-top:1px solid var(--line)}
 .does dt{font-weight:500;font-size:15px}
 .does dt::before{content:"✓";display:inline-block;width:24px;color:var(--ok)}
 .does .no dt::before{content:"–";color:var(--str)}
 .does dd{font-size:14.5px;color:var(--mute);min-height:1.65em}
-@media(max-width:620px){.say{padding:18px 16px 2px}.sis{gap:8px;padding:14px 16px 18px}.si{padding:12px 10px}.si button{padding:6px 0;width:100%;font-size:12.5px}.does{padding:4px 16px}.does div{grid-template-columns:1fr}.does dd{padding-left:24px;min-height:3.3em}}
-.rel .list{columns:2;column-gap:44px;margin-top:28px}
-.rel .list li{break-inside:avoid}
-@media(max-width:760px){.rel .list{columns:1}}
+@media(max-width:860px){.si{flex-direction:column;align-items:flex-start;gap:8px}}
+@media(max-width:620px){.say{padding:16px 16px 0}.say b{min-height:2.7em}.sis{gap:8px;padding:12px 16px 14px}.si{padding:12px 6px 8px;align-items:center;text-align:center}.si button{padding:6px 0;width:100%;font-size:12px;white-space:nowrap}.does{padding:4px 16px}.does div{grid-template-columns:1fr}.does dd{padding-left:24px;min-height:3.3em}}
+.rel .list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 36px;margin-top:22px}
+@media(max-width:760px){.rel .list{grid-template-columns:1fr}}
 
 
 
@@ -554,13 +559,12 @@ for ev, err := range sub.Events(ctx) {
   <p class="sub">Replication is synchronous: a write is confirmed only once a majority of copies, each in its own zone or region, have it on disk. Systems that confirm first and copy later can lose the latest writes when they fail over. Zeta can't.</p>
   <div class="rel">
     <div class="model" id="rep">
-      <div class="say" aria-live="polite"><b></b><span></span></div>
-      <div class="sis"><div class="si"><b>Site A</b><span class="ro"></span><button type="button">Take offline</button></div><div class="si"><b>Site B</b><span class="ro"></span><button type="button">Take offline</button></div><div class="si"><b>Site C</b><span class="ro"></span><button type="button">Take offline</button></div></div>
-      <dl class="does"><div><dt>Writes</dt><dd></dd></div><div><dt>Reads</dt><dd></dd></div><div><dt>Nearby reads</dt><dd></dd></div></dl>
+      <div class="say"><b></b><span></span></div>
+      <div class="sis"><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site A</b><span class="ro"></span></div><button type="button">Take offline</button></div><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site B</b><span class="ro"></span></div><button type="button">Take offline</button></div><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site C</b><span class="ro"></span></div><button type="button">Take offline</button></div></div>
+      <dl class="does"><div><dt>Writes</dt><dd></dd></div><div><dt>Reads</dt><dd></dd></div><div><dt>Follower reads</dt><dd></dd></div></dl>
     </div>
     <ul class="list">
-      <li><b>Automatic failover.</b> A new leader takes over within seconds. Nobody gets paged.</li>
-      <li><b>No stale reads.</b> A new leader waits out the old one's lease before it answers.</li>
+      <li><b>Current by default.</b> Reads return the latest value, also right after a failover. Only follower reads can be behind, and you choose those.</li>
       <li><b>Corruption is never served.</b> Everything on disk is checksummed, and a bad copy is repaired from a good one.</li>
       <li><b>Tested by breaking it.</b> Whole clusters run in a simulator that crashes machines, cuts networks and skews clocks at random. <a href="#engineering" style="color:var(--paper)">More below</a>.</li>
     </ul>
@@ -715,11 +719,19 @@ for ev, err := range sub.Events(ctx) {
       $('b',say).textContent=off.length===0?'Your data is in three places. Take one offline.':off.length===1?'Site '+names(off)+' is gone. Nothing is lost, and your app carries on.':off.length===2?'Only one site is left. Zeta pauses, and nothing is lost.':'Everything is down. Nothing is lost.';
       $('span',say).textContent=off.length===0?'Each site is its own zone or region.':off.length===1?'When it returns, it catches up by itself.':'Bring '+(off.length===2?'one':'two')+' back and it carries on.';
       var t=[
-        off.length===0?'A write is confirmed once two of the three sites have it on disk.':ok?'A write is confirmed once both remaining sites have it on disk.':'Paused. Two sites must have a write on disk before it is confirmed.',
-        ok?(moved?L+' took over within seconds, with every confirmed write. It':L+', the leader,')+' answers with the latest value.':on.length?'Paused. One site alone can\'t know that its value is the latest.':'Paused until two sites are back.',
-        ok?(off.length?'Either remaining site':'Any site')+' answers from its own copy, if that is as recent as you ask for.':on.length?'Site '+names(on)+' answers until its copy is older than you allow.':'Paused until a site is back.'];
+        off.length===0?'A write is confirmed once two of the three sites have it on disk.':ok?'A write is confirmed once both remaining sites have it on disk.':'Paused. A write needs two sites to have it on disk.',
+        ok?L+(moved?' took over within seconds, and':', the leader,')+' answers with the latest value.':on.length?'Paused. One site can\'t know if its value is the latest.':'Paused until two sites are back.',
+        ok?(off.length?'Either site':'Any site')+' answers, at most as far behind as you allow.':on.length?'Site '+names(on)+' answers until its copy is older than you allow.':'Paused until a site is back.'];
       t.forEach(function(x,i){dd[i].textContent=x;dd[i].parentNode.className=ok||(i===2&&on.length)?'':'no'})}
-    el.forEach(function(e,i){$('button',e).onclick=function(){up[i]=up[i]?0:1;draw()}});draw()})();
+    /* while nobody interacts: one site down, back, two down, back, and so on; it holds under the pointer or the keyboard focus, and for a while after a click */
+    var tour=[[1,1,1],[0,1,1],[1,1,1],[1,0,0]],k=0,hold=0,over=false,seen=false,say0=$('.say',m);
+    el.forEach(function(e,i){$('button',e).onclick=function(){hold=Date.now()+20000;say0.setAttribute('aria-live','polite');up[i]=up[i]?0:1;draw()}});
+    m.addEventListener('pointerenter',function(e){over=e.pointerType==='mouse'});m.addEventListener('pointerleave',function(){over=false});
+    draw();
+    if(!RM&&'IntersectionObserver' in window){
+      new IntersectionObserver(function(es){seen=es[es.length-1].isIntersecting},{threshold:.6}).observe(m);
+      setInterval(function(){if(!seen||over||document.hidden||Date.now()<hold||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
+        say0.removeAttribute('aria-live');k=(k+1)%tour.length;up=tour[k].slice();draw()},4500)}})();
 
   /* latency trace */
   var cv=$('#tlc'),cx=cv.getContext('2d'),run=false,t0=performance.now(),WIN=16,PER=5.5,lab=['unindexed query','stalled client','maintenance'];
