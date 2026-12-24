@@ -7686,3 +7686,26 @@ Rust client's `raw` layer, the server and the metric label `op` still said
 `write_many`. The owner wants one name, so all of them say `batch` now. The
 protocol's `BatchRequest` carries only a batch's writes; its reads travel as
 `get_many` and `get_by`, as before. Field numbers are unchanged.
+
+## E-0272 · 2026-12-24 · Decision · The quick tier compiles with a profile of its own
+
+Affects: SPEC §10.1.
+
+The quick tier had come to take several minutes, nearly all of it compiling.
+Every test program was built as a release is, with thin LTO and one codegen
+unit, and each program repeats that work for all it links. After a change to
+`zeta-core`, building the tests took 93 s, and all Rust tests ran in about
+80 s.
+
+- **A profile `quick`**, without LTO, with 16 codegen units and incremental:
+  the same build takes about 20 s, and from nothing 2.5 minutes instead of 4.
+  The simulators, the model-based tests and the LSM tests run as fast, within
+  6%. Debug assertions stay off, as in a release.
+- **The full tier still tests a release**, by `PROFILE=release`. What only
+  LTO brings out is found there, at the end of a session.
+- **Seeds in parallel.** `an_idle_range_deletes_what_has_expired` alone took
+  28 s, one seed after another. It and its neighbour now run their seeds on
+  all cores. The seeds and the checks are the same.
+- **Splitting the tier does not help.** `cargo test --workspace --exclude x`
+  resolves features differently from the whole workspace, so it compiles most
+  crates again.

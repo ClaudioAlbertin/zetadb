@@ -1890,8 +1890,10 @@ multiplies the seed count (the full tier uses 20); `ZETA_SEED_BASE=b`
 starts the seeds at `b` rather than 0. A seed the extended tier found
 failing stays in its test's fixed set, through `seeds_with` (R-VER-2).
 
-**Tiers** (SPEC §10.1): `scripts/test-quick.sh` (about 30 s today),
-`scripts/test-full.sh` (the quick tier plus the scaled tests), and, on
+**Tiers** (SPEC §10.1): `scripts/test-quick.sh`, built with the Cargo profile
+`quick`, which compiles much faster than `release` and runs about as fast
+(E-0272); `scripts/test-full.sh` (the quick tier's checks on a `release`
+build, plus the scaled tests); and, on
 request only, `scripts/test-extended.sh`, which reruns the randomized
 tests on fresh seed ranges for `HOURS`. The accelerated soak (R-PERF-3)
 has no script yet.

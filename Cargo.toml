@@ -73,3 +73,12 @@ lto = "thin"
 
 [profile.bench]
 inherits = "release"
+
+# The quick test tier (scripts/test-quick.sh): code nearly as fast as a
+# release's, compiled much faster. The full tier tests a release (E-0272).
+[profile.quick]
+inherits = "release"
+debug = false
+codegen-units = 16
+lto = false
+incremental = true

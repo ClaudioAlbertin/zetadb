@@ -40,7 +40,7 @@ commit=$(git rev-parse --short HEAD)
 # Host: no build or test process using CPU, and under 2 MB/s on disk0.
 host_quiet() {
   local busy mbps
-  busy=$(ps -Ao pcpu=,command= | awk '$1 > 2 && /cargo|rustc|clippy|nextest|\/target\/(debug|release)\//' | wc -l)
+  busy=$(ps -Ao pcpu=,command= | awk '$1 > 2 && /cargo|rustc|clippy|nextest|\/target\/(debug|release|quick)\//' | wc -l)
   mbps=$(iostat -d -w 1 -c 2 disk0 | tail -1 | awk '{print $3}')
   (( busy == 0 )) && awk -v m="$mbps" 'BEGIN { exit !(m < 2) }'
 }

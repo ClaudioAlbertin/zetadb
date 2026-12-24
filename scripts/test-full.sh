@@ -5,5 +5,6 @@
 # performance.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-scripts/test-quick.sh
+# Of the build that is released, not the one that compiles fast.
+PROFILE=release scripts/test-quick.sh
 scripts/test-scaled.sh

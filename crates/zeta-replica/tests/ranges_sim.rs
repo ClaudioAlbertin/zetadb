@@ -32,8 +32,9 @@
 //! seeds.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use zeta_core::catalog::KeyspaceDef;
 use zeta_core::linearize::{self, Op, Verdict};
@@ -125,6 +126,30 @@ fn seeds(n: u64) -> Vec<u64> {
             .chain(REGRESSIONS.iter().copied().filter(|s| *s >= n * scale))
             .collect(),
     }
+}
+
+/// Run `f` for each of [`seeds`], on as many threads as there are cores: a
+/// run depends on its seed alone. Once one fails, no other is started.
+fn for_each_seed(n: u64, f: impl Fn(u64) + Sync) {
+    let seeds = seeds(n);
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let work = || {
+        while !failed.load(Ordering::Relaxed)
+            && let Some(seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed))
+        {
+            if let Err(e) = catch_unwind(AssertUnwindSafe(|| f(*seed))) {
+                failed.store(true, Ordering::Relaxed);
+                resume_unwind(e);
+            }
+        }
+    };
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..cores.min(seeds.len())).map(|_| s.spawn(work)).collect();
+        for t in threads {
+            t.join().unwrap_or_else(|e| resume_unwind(e));
+        }
+    });
 }
 
 /// Where the seeds start: `ZETA_SEED_BASE`, 0 by default. The extended
@@ -1828,7 +1853,7 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
 fn an_idle_range_deletes_what_has_expired() {
     const TTL_MS: u64 = 300;
     const BACKLOG: u64 = 3_500;
-    for seed in seeds(6) {
+    for_each_seed(6, |seed| {
         let mut sim = Sim::new(seed);
         sim.faults = false;
         sim.fresh = false;
@@ -1888,7 +1913,7 @@ fn an_idle_range_deletes_what_has_expired() {
                 assert_eq!(stored(&mut sim, id), 0, "{ctx}: on node {id}");
             }
         }
-    }
+    });
 }
 
 /// An idle range's leader goes on proposing until the delete markers past
@@ -1897,7 +1922,7 @@ fn an_idle_range_deletes_what_has_expired() {
 #[test]
 fn an_idle_range_purges_a_burst_of_deletions() {
     const BURST: u64 = 7_000;
-    for seed in seeds(6) {
+    for_each_seed(6, |seed| {
         let ctx = format!("seed {seed}");
         let mut sim = Sim::new(seed);
         sim.faults = false;
@@ -1973,7 +1998,7 @@ fn an_idle_range_purges_a_burst_of_deletions() {
         let x = sim.store(leader).unwrap().replica(range).unwrap();
         let more = x.db().applied_index() - applied.iter().max().unwrap();
         assert!(more <= 5, "{ctx}: {more} entries while idle");
-    }
+    });
 }
 
 /// A replica's applied index and commit timestamp.

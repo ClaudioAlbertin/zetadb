@@ -163,7 +163,7 @@ scripts/test-quick.sh
 ```
 
 This runs formatting, clippy and all tests, in a few minutes. The **full**
-tier also needs Docker, for the benchmarks:
+tier runs them on a release build, then the randomized ones on many more seeds:
 
 ```bash
 scripts/test-full.sh
