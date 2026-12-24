@@ -254,6 +254,9 @@ details .in{padding:20px 22px 22px}
 .si>div{flex:1;min-width:0}
 .si svg{flex:none;width:36px;height:42px}
 .si .fr{fill:var(--bg2);stroke:#4a5163;stroke-width:1.5}.si .sv{fill:#222836}.si .vt{stroke:#4a5163;stroke-width:1.5;stroke-linecap:round}.si .le{fill:var(--ok)}
+.si.bad{border-color:rgba(240,180,90,.6)}.si.bad .ro{color:#f0b45a}.si.bad .le{fill:#f0b45a}
+.si.sync{border-color:rgba(76,111,255,.5)}.si.sync .ro{color:#8ea3ff}.si.sync .le{fill:var(--acc)}.si.sync .ks{opacity:.75}
+.ks .el{border-color:var(--acc);border-style:dashed;color:var(--mute)}
 .si.off svg{opacity:.55}.si.off .le{fill:var(--bad)}
 .si b{display:block;font-weight:500;font-size:15.5px}
 .si .ro{display:block;font-size:13.5px;color:var(--mute)}
@@ -336,9 +339,13 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   .si,.si svg,.ks,.ks li,.does>div{transition:opacity .4s,background-color .4s,border-color .4s,color .4s}
   .si .le{transition:fill .4s}
   .ks .ld{animation:lead .9s ease-out}
+  .si.bad .le{animation:flick .9s steps(1) infinite}.si.bad .le:nth-of-type(2){animation-delay:-.35s}.si.bad .le:nth-of-type(3){animation-delay:-.6s}
+  .si.sync .le{animation:soft 1s ease-in-out infinite alternate}.ks .el{animation:soft .6s ease-in-out infinite alternate}
 }
 @keyframes grow{from{transform:scaleX(0)}}
 @keyframes show{from{opacity:0;transform:translateY(6px)}}
+@keyframes flick{0%,100%{opacity:1}20%{opacity:.15}35%{opacity:1}60%{opacity:.25}70%{opacity:1}}
+@keyframes soft{from{opacity:.45}to{opacity:1}}
 @keyframes lead{from{box-shadow:0 0 0 0 rgba(76,111,255,.55)}to{box-shadow:0 0 0 8px rgba(76,111,255,0)}}
 .rv{opacity:0;transform:translateY(14px);transition:opacity .6s,transform .6s}
 .rv.in{opacity:1;transform:none}
@@ -753,34 +760,48 @@ for ev, err := range sub.Events(ctx) {
   if(!RM&&'IntersectionObserver' in window){var pr=$('#pcr');pr.classList.add('wait');
     new IntersectionObserver(function(es,o){if(es[es.length-1].isIntersecting){pr.classList.remove('wait');pr.classList.add('go');o.disconnect()}},{threshold:.2}).observe(pr)}
 
-  /* reliability: which sites are up decides what works */
-  (function(){var m=$('#rep'),el=[].slice.call($$('.si',m)),dd=$$('.does dd',m),up=[1,1,1],ks=['users','orders','events'];
+  /* reliability: which sites are up decides what works. A change plays out in stages: a site gets unstable, goes offline, and another takes over;
+     on its return it catches up, then leads again. up is what was asked for, vis what each site shows, lead who leads each keyspace (-1: nobody yet) */
+  (function(){var m=$('#rep'),el=[].slice.call($$('.si',m)),dd=$$('.does dd',m),ks=['users','orders','events'],up=[1,1,1],vis=['on','on','on'],lead=[0,1,2],timer=0;
+    var RO={on:'online',bad:'unstable',off:'offline',sync:'catching up'};
+    function which(f){return [0,1,2].filter(f)}
     function names(l){return l.map(function(i){return 'ABC'[i]}).join(' and ')}
     function draw(){
-      var on=[0,1,2].filter(function(i){return up[i]}),off=[0,1,2].filter(function(i){return !up[i]}),ok=on.length>1,
-          lead=ks.map(function(_,k){return [k,(k+1)%3,(k+2)%3].filter(function(i){return up[i]})[0]}); /* each keyspace has a preferred site, and gets it back when the site returns */
-      el.forEach(function(e,i){e.className='si'+(up[i]?'':' off');$('.ro',e).textContent=!up[i]?'offline':ok?'online':'waiting';
+      var on=which(function(i){return vis[i]==='on'||vis[i]==='bad'}),off=which(function(i){return on.indexOf(i)<0}),bad=which(function(i){return vis[i]==='bad'}),sync=which(function(i){return vis[i]==='sync'}),ok=on.length>1,vote=ok&&lead.indexOf(-1)>=0;
+      el.forEach(function(e,i){e.className='si '+vis[i];$('.ro',e).textContent=vis[i]==='on'&&!ok?'waiting':RO[vis[i]];
         var mine=ks.filter(function(_,k){return ok&&lead[k]===i});
-        [].forEach.call($$('.ks li',e),function(c,k){c.className=ok&&lead[k]===i?'ld':''});
+        [].forEach.call($$('.ks li',e),function(c,k){c.className=ok&&lead[k]===i?'ld':ok&&lead[k]<0&&on.indexOf(i)>=0?'el':''});
         $('.ks',e).setAttribute('aria-label',mine.length?'Keyspaces here. This site leads '+mine.join(' and '):'Keyspaces here. This site leads none');
         var b=$('button',e);b.textContent=up[i]?'Take offline':'Bring back';b.setAttribute('aria-label',b.textContent+': site '+'ABC'[i])});
-      var say=$('.say',m);
-      $('b',say).textContent=off.length===0?'Your data is in three places. Take one offline.':off.length===1?'Site '+names(off)+' is gone. Nothing is lost, and your app carries on.':off.length===2?'Only one site is left. Zeta pauses, and nothing is lost.':'Everything is down. Nothing is lost.';
-      $('span',say).textContent=off.length===0?'Each site leads a part of it, in blue.':off.length===1?'On return, it catches up and leads again.':'Bring '+(off.length===2?'one':'two')+' back and it carries on.';
+      var say=$('.say',m),h,d;
+      if(bad.length){h=(bad.length>1?'Sites ':'Site ')+names(bad)+(bad.length>1?' are':' is')+' failing.';d='Requests still get through, for now.'}
+      else if(sync.length){h=(sync.length>1?'Sites ':'Site ')+names(sync)+(sync.length>1?' are':' is')+' back, and catching up.';d='The log replays every write that was missed.'}
+      else if(vote){h='Site '+names(off)+' is offline. The others elect a new leader.';d='Requests for the '+ks[lead.indexOf(-1)]+' keyspace wait a second or two.'}
+      else if(!off.length){h='Your data is in three places. Take one offline.';d='Each site leads a part of it, in blue.'}
+      else if(ok){h='Site '+names(off)+' is gone. Nothing is lost, and your app carries on.';d='On return, it catches up and leads again.'}
+      else{h=on.length?'Only one site is left. Zeta pauses, and nothing is lost.':'Everything is down. Nothing is lost.';d='Bring '+(on.length?'one':'two')+' back and it carries on.'}
+      $('b',say).textContent=h;$('span',say).textContent=d;
       var t=[
-        off.length===0?'A write is confirmed once two of the three sites have it on disk.':ok?'A write is confirmed once both remaining sites have it on disk.':'Paused. A write needs two sites to have it on disk.',
-        !ok?(on.length?'Paused. One site can\'t know if its value is the latest.':'Paused until two sites are back.'):off.length?'Site '+'ABC'[lead[off[0]]]+' took over '+ks[off[0]]+' in a second or two. The rest never stopped.':'The site that leads a keyspace answers with the latest value.',
+        !off.length?'A write is confirmed once two of the three sites have it on disk.':ok?'A write is confirmed once both remaining sites have it on disk.':'Paused. A write needs two sites to have it on disk.',
+        !ok?(on.length?'Paused. One site can\'t know if its value is the latest.':'Paused until two sites are back.'):vote?'A new leader for '+ks[lead.indexOf(-1)]+' is being elected. The rest carry on.':off.length?'Site '+'ABC'[lead[off[0]]]+' took over '+ks[off[0]]+' in a second or two. The rest never stopped.':'The site that leads a keyspace answers with the latest value.',
         ok?(off.length?'Either site':'Any site')+' answers, at most as far behind as you allow.':on.length?'Site '+names(on)+' answers until its copy is older than you allow.':'Paused until a site is back.'];
       t.forEach(function(x,i){dd[i].textContent=x;dd[i].parentNode.className=ok||(i===2&&on.length)?'':'no'})}
+    /* each keyspace has a preferred site, and gets it back when the site returns */
+    function settle(){vis=up.map(function(u){return u?'on':'off'});lead=ks.map(function(_,k){return [k,(k+1)%3,(k+2)%3].filter(function(i){return up[i]})[0]});draw()}
+    function go(){clearTimeout(timer);
+      if(RM)return settle();
+      vis=vis.map(function(v,i){return up[i]?(v==='off'||v==='sync'?'sync':'on'):v==='off'?'off':'bad'});draw();
+      if(vis.indexOf('bad')<0){timer=setTimeout(settle,1900);return}
+      timer=setTimeout(function(){vis=vis.map(function(v){return v==='bad'?'off':v});lead=lead.map(function(l){return l<0||vis[l]!=='on'?-1:l});draw();timer=setTimeout(settle,1700)},1700)}
     /* while nobody interacts: one site down, back, two down, back, and so on; it holds for a moment after the pointer moves over it, for longer after a click, and under the keyboard focus */
-    var tour=[[1,1,1],[0,1,1],[1,1,1],[1,0,0]],k=0,hold=0,seen=false,say0=$('.say',m);
-    el.forEach(function(e,i){$('button',e).onclick=function(){hold=Date.now()+10000;say0.setAttribute('aria-live','polite');up[i]=up[i]?0:1;draw()}});
+    var tour=[[1,1,1],[0,1,1],[1,1,1],[1,0,0]],k=0,hold=0,seen=false,next=0,say0=$('.say',m);
+    el.forEach(function(e,i){$('button',e).onclick=function(){hold=Date.now()+12000;say0.setAttribute('aria-live','polite');up[i]=up[i]?0:1;go()}});
     m.addEventListener('pointermove',function(e){if(e.pointerType==='mouse')hold=Math.max(hold,Date.now()+3000)});
-    draw();
+    settle();
     if(!RM&&'IntersectionObserver' in window){
-      new IntersectionObserver(function(es){seen=es[es.length-1].isIntersecting},{threshold:.4}).observe(m);
-      setInterval(function(){if(!seen||document.hidden||Date.now()<hold||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
-        say0.removeAttribute('aria-live');k=(k+1)%tour.length;up=tour[k].slice();draw()},4500)}})();
+      new IntersectionObserver(function(es){var was=seen;seen=es[es.length-1].isIntersecting;if(seen&&!was)next=Date.now()+2000},{threshold:.4}).observe(m);
+      setInterval(function(){var n=Date.now();if(!seen||document.hidden||n<hold||n<next||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
+        next=n+7200;say0.removeAttribute('aria-live');k=(k+1)%tour.length;up=tour[k].slice();go()},300)}})();
 
   /* latency over time: the window slides over two equal periods, so the newest value enters at the right edge, under the dots */
   (function(){var m=$('.lat'),w=$('.latw',m),tr=$('.latt',m),hd=$$('.hd',m),lb=[].slice.call($$('b',m)),run=false,at=0,last=0,PER=18000;
