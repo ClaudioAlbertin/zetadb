@@ -7,9 +7,13 @@
 //! keyspaces, sessions and clients are never one, as there is no limit to
 //! how many there are.
 
-use std::fmt::{Display, Write as _};
+use std::fmt::Display;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use prometheus_client::collector::Collector;
+use prometheus_client::encoding::{DescriptorEncoder, NoLabelSet, prometheus_text};
+use prometheus_client::metrics::MetricType::{self, Counter, Gauge};
+use prometheus_client::registry::Registry;
 use zeta_core::{hlc, layout};
 
 use crate::admin::readiness;
@@ -19,94 +23,141 @@ use crate::metrics::{BOUNDS_NS, LINKS, RangeStatus, Totals, Traffic};
 use crate::process;
 use crate::vfs::Disk;
 
-/// Builds the page.
+/// The page, collected and then written by `prometheus-client`.
+///
+/// Only its writer is used. Its own counters are shared by all threads, and
+/// its histograms take a lock for each request; those of `metrics.rs` do
+/// neither (E-0245).
+#[derive(Debug, Default)]
 pub struct Page {
-    out: String,
+    families: Vec<Family>,
 }
 
-type Labels<'a> = [(&'a str, &'a dyn Display)];
+#[derive(Debug)]
+struct Family {
+    name: &'static str,
+    kind: MetricType,
+    help: &'static str,
+    samples: Vec<(Vec<(&'static str, String)>, Value)>,
+}
+
+#[derive(Debug)]
+pub enum Value {
+    Whole(u64),
+    Real(f64),
+    Histogram(Totals),
+}
+
+impl From<u64> for Value {
+    fn from(n: u64) -> Value {
+        Value::Whole(n)
+    }
+}
+
+impl From<usize> for Value {
+    fn from(n: usize) -> Value {
+        Value::Whole(n as u64)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(b: bool) -> Value {
+        Value::Whole(b.into())
+    }
+}
+
+impl From<f64> for Value {
+    fn from(n: f64) -> Value {
+        Value::Real(n)
+    }
+}
+
+type Labels<'a> = [(&'static str, &'a dyn Display)];
 
 impl Page {
-    pub fn new() -> Page {
-        Page {
-            out: String::with_capacity(32 << 10),
-        }
+    /// Start a metric: all its samples follow.
+    pub fn family(&mut self, name: &'static str, kind: MetricType, help: &'static str) {
+        self.families.push(Family {
+            name,
+            kind,
+            help,
+            samples: Vec::new(),
+        });
+    }
+
+    /// Add one to the metric last started.
+    pub fn sample(&mut self, labels: &Labels<'_>, value: impl Into<Value>) {
+        // Invariant: every caller starts a family first.
+        let family = self.families.last_mut().expect("a sample has its metric");
+        let labels = labels.iter().map(|(k, v)| (*k, v.to_string())).collect();
+        family.samples.push((labels, value.into()));
+    }
+
+    pub fn gauge(&mut self, name: &'static str, help: &'static str, value: impl Into<Value>) {
+        self.family(name, Gauge, help);
+        self.sample(&[], value);
+    }
+
+    pub fn counter(&mut self, name: &'static str, help: &'static str, value: impl Into<Value>) {
+        self.family(name, Counter, help);
+        self.sample(&[], value);
     }
 
     pub fn finish(self) -> String {
-        self.out
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(self));
+        let mut out = String::with_capacity(32 << 10);
+        // Invariant: writing to a string does not fail, nor does `encode`.
+        prometheus_text::encode(&mut out, &registry).expect("a string takes what is written");
+        out
     }
+}
 
-    /// Start a metric: all its samples follow.
-    pub fn family(&mut self, name: &str, kind: &str, help: &str) {
-        let _ = writeln!(self.out, "# HELP {name} {help}\n# TYPE {name} {kind}");
-    }
-
-    pub fn sample(&mut self, name: &str, labels: &Labels<'_>, value: impl Display) {
-        self.out.push_str(name);
-        for (i, (label, v)) in labels.iter().enumerate() {
-            let _ = write!(self.out, "{}{label}=\"", if i == 0 { '{' } else { ',' });
-            for c in v.to_string().chars() {
-                match c {
-                    '\\' => self.out.push_str("\\\\"),
-                    '"' => self.out.push_str("\\\""),
-                    '\n' => self.out.push_str("\\n"),
-                    c => self.out.push(c),
+impl Collector for Page {
+    fn encode(&self, mut encoder: DescriptorEncoder<'_>) -> Result<(), std::fmt::Error> {
+        for f in &self.families {
+            // The library adds this itself.
+            let name = f.name.strip_suffix("_total").unwrap_or(f.name);
+            let mut metric = encoder.encode_descriptor(name, f.help, None, f.kind)?;
+            for (labels, value) in &f.samples {
+                let mut m = metric.encode_family(labels)?;
+                match (value, f.kind) {
+                    (Value::Whole(n), Counter) => {
+                        m.encode_counter::<NoLabelSet, _, u64>(n, None)?
+                    }
+                    (Value::Real(n), Counter) => m.encode_counter::<NoLabelSet, _, u64>(n, None)?,
+                    (Value::Whole(n), _) => m.encode_gauge(n)?,
+                    (Value::Real(n), _) => m.encode_gauge(n)?,
+                    (Value::Histogram(t), _) => {
+                        let bounds = BOUNDS_NS.iter().map(|&ns| seconds(ns));
+                        let buckets: Vec<_> =
+                            bounds.chain([f64::INFINITY]).zip(t.buckets).collect();
+                        m.encode_histogram::<NoLabelSet>(
+                            seconds(t.sum_ns),
+                            t.count(),
+                            &buckets,
+                            None,
+                        )?;
+                    }
                 }
             }
-            self.out.push('"');
         }
-        let end = if labels.is_empty() { "" } else { "}" };
-        let _ = writeln!(self.out, "{end} {value}");
-    }
-
-    pub fn gauge(&mut self, name: &str, help: &str, value: impl Display) {
-        self.family(name, "gauge", help);
-        self.sample(name, &[], value);
-    }
-
-    pub fn counter(&mut self, name: &str, help: &str, value: impl Display) {
-        self.family(name, "counter", help);
-        self.sample(name, &[], value);
-    }
-
-    /// One series of a histogram.
-    pub fn histogram(&mut self, name: &str, labels: &Labels<'_>, t: &Totals) {
-        let bucket = format!("{name}_bucket");
-        let mut below = 0;
-        for (i, n) in t.buckets.iter().enumerate() {
-            below += n;
-            let le = match BOUNDS_NS.get(i) {
-                Some(&ns) => format_seconds(ns),
-                None => "+Inf".to_string(),
-            };
-            let mut labels = labels.to_vec();
-            labels.push(("le", &le));
-            self.sample(&bucket, &labels, below);
-        }
-        let sum = format_seconds(t.sum_ns);
-        self.sample(&format!("{name}_sum"), labels, sum);
-        self.sample(&format!("{name}_count"), labels, below);
+        Ok(())
     }
 }
 
-/// Nanoseconds as seconds, exactly, without trailing zeros.
-pub fn format_seconds(ns: u64) -> String {
-    let (s, frac) = (ns / 1_000_000_000, ns % 1_000_000_000);
-    if frac == 0 {
-        return s.to_string();
-    }
-    let f = format!("{frac:09}");
-    format!("{s}.{}", f.trim_end_matches('0'))
+/// Nanoseconds as seconds.
+pub fn seconds(ns: u64) -> f64 {
+    ns as f64 / 1e9
 }
 
-fn millis(ms: u64) -> String {
-    format_seconds(ms.saturating_mul(1_000_000))
+fn millis(ms: u64) -> f64 {
+    ms as f64 / 1e3
 }
 
 /// The page for this node.
 pub(crate) fn render(ctx: &Ctx) -> String {
-    let mut page = Page::new();
+    let mut page = Page::default();
     node(ctx, &mut page);
     ctx.metrics.render(&mut page);
     limits(ctx, &mut page);
@@ -120,21 +171,21 @@ pub(crate) fn render(ctx: &Ctx) -> String {
 
 /// What this node is, and whether it is well.
 fn node(ctx: &Ctx, page: &mut Page) {
-    page.family("zeta_build_info", "gauge", "The server's version.");
+    page.family("zeta_build_info", Gauge, "The server's version.");
     let version = env!("CARGO_PKG_VERSION");
-    page.sample("zeta_build_info", &[("version", &version)], 1);
+    page.sample(&[("version", &version)], true);
     page.family(
         "zeta_node_info",
-        "gauge",
+        Gauge,
         "This node's id, and the zone it runs in, empty if unknown (R-K8S-3).",
     );
     let zone = ctx.cfg.zone.as_deref().unwrap_or_default();
     let labels: [(_, &dyn Display); 2] = [("node", &ctx.cfg.id), ("zone", &zone)];
-    page.sample("zeta_node_info", &labels, 1);
+    page.sample(&labels, true);
     page.gauge(
         "zeta_ready",
         "Whether the node is ready to serve, as /readyz says (R-K8S-5).",
-        u8::from(readiness(ctx).is_ok()),
+        readiness(ctx).is_ok(),
     );
     page.gauge(
         "zeta_recovering_ranges",
@@ -151,7 +202,7 @@ fn node(ctx: &Ctx, page: &mut Page) {
     page.counter(
         "process_cpu_seconds_total",
         "Processor time the server has used, on all cores.",
-        format_seconds(cpu),
+        seconds(cpu),
     );
     page.gauge(
         "zeta_cpus",
@@ -178,12 +229,12 @@ fn limits(ctx: &Ctx, page: &mut Page) {
     let name = "zeta_refused_total";
     page.family(
         name,
-        "counter",
+        Counter,
         "Requests this node refused as overloaded, and steps of larger ones, by which limit \
          it had reached.",
     );
     for (reason, n) in g.refusals() {
-        page.sample(name, &[("reason", &reason)], n);
+        page.sample(&[("reason", &reason)], n);
     }
     let conns = ctx.cfg.max_client_conns;
     page.gauge(
@@ -249,18 +300,14 @@ fn network(ctx: &Ctx, page: &mut Page) {
         LINKS.into_iter().zip(n)
     };
     let name = "zeta_network_received_bytes_total";
-    page.family(
-        name,
-        "counter",
-        "Bytes received from clients and from nodes.",
-    );
+    page.family(name, Counter, "Bytes received from clients and from nodes.");
     for (link, n) in sum(|t| &t.received) {
-        page.sample(name, &[("link", &link)], n);
+        page.sample(&[("link", &link)], n);
     }
     let name = "zeta_network_sent_bytes_total";
-    page.family(name, "counter", "Bytes sent to clients and to nodes.");
+    page.family(name, Counter, "Bytes sent to clients and to nodes.");
     for (link, n) in sum(|t| &t.sent) {
-        page.sample(name, &[("link", &link)], n);
+        page.sample(&[("link", &link)], n);
     }
     page.counter(
         "zeta_forwarded_requests_total",
@@ -277,21 +324,21 @@ fn network(ctx: &Ctx, page: &mut Page) {
     let name = "zeta_peer_connected";
     page.family(
         name,
-        "gauge",
+        Gauge,
         "Whether this node is connected to each of the others.",
     );
     for (slot, up) in links {
-        page.sample(name, &[("peer", &slot)], u8::from(up.load(relaxed)));
+        page.sample(&[("peer", &slot)], up.load(relaxed));
     }
     let name = "zeta_peer_messages_dropped_total";
     page.family(
         name,
-        "counter",
+        Counter,
         "Replication messages to and from other nodes that were dropped. What is still \
          needed is sent again.",
     );
     for (reason, n) in g.drops() {
-        page.sample(name, &[("reason", &reason)], n);
+        page.sample(&[("reason", &reason)], n);
     }
 }
 
@@ -305,14 +352,13 @@ fn work(ctx: &Ctx, page: &mut Page) {
     let g = &ctx.gauges;
     page.family(
         "zeta_replica_thread_busy_seconds_total",
-        "counter",
+        Counter,
         "Time each replica thread spent working: at one second per second, it is what \
          holds up the writes of its ranges.",
     );
     for (t, busy) in g.replica_busy_ns.iter().enumerate() {
-        let busy = format_seconds(busy.load(Ordering::Relaxed));
-        let name = "zeta_replica_thread_busy_seconds_total";
-        page.sample(name, &[("thread", &t)], busy);
+        let busy = seconds(busy.load(Ordering::Relaxed));
+        page.sample(&[("thread", &t)], busy);
     }
     page.counter(
         "zeta_cross_retries_total",
@@ -336,13 +382,13 @@ fn work(ctx: &Ctx, page: &mut Page) {
     let name = "zeta_trace_spans_dropped_total";
     page.family(
         name,
-        "counter",
+        Counter,
         "Spans of traces dropped, as too many waited to be sent or the collector did not \
          take them.",
     );
     let dropped = exporter.map_or([0; 2], |e| e.dropped());
     for (reason, n) in export::DROPPED.iter().zip(dropped) {
-        page.sample(name, &[("reason", reason)], n);
+        page.sample(&[("reason", reason)], n);
     }
 }
 
@@ -350,9 +396,9 @@ fn work(ctx: &Ctx, page: &mut Page) {
 /// it, where there is something to read.
 type RangeMetric<'a> = (
     &'static str,
+    MetricType,
     &'static str,
-    &'static str,
-    &'a dyn Fn(usize) -> Option<String>,
+    &'a dyn Fn(usize) -> Option<Value>,
 );
 
 /// Each range's state on this node. The number of ranges is fixed when the
@@ -362,10 +408,10 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
     let wall_ms = crate::cross::now_ms();
     let leader = |r: usize| ctx.leaders[r].load(Ordering::Relaxed);
     let status = |r: usize, get: fn(&RangeStatus) -> &AtomicU64| {
-        Some(get(&ctx.status[r]).load(Ordering::Relaxed).to_string())
+        Some(get(&ctx.status[r]).load(Ordering::Relaxed).into())
     };
-    let lag = |at_ms: u64| Some(millis(wall_ms.saturating_sub(at_ms)));
-    let flag = |b: bool| Some(u8::from(b).to_string());
+    let lag = |at_ms: u64| Some(millis(wall_ms.saturating_sub(at_ms)).into());
+    let flag = |b: bool| Some(Value::from(b));
     // Its voters, and those heard from, if this node leads it and knows.
     let led = |r: usize| {
         if leader(r) != ctx.id {
@@ -387,76 +433,76 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
     let metrics: [RangeMetric<'_>; 14] = [
         (
             "zeta_range_has_leader",
-            "gauge",
+            Gauge,
             "Whether this node knows a leader of the range. Without one it takes no writes.",
             &|r| flag(leader(r) != 0),
         ),
         (
             "zeta_range_is_leader",
-            "gauge",
+            Gauge,
             "Whether this node leads the range.",
             &|r| flag(leader(r) == ctx.id),
         ),
         (
             "zeta_range_term",
-            "gauge",
+            Gauge,
             "The range's Raft term: each election raises it.",
             &|r| status(r, |s| &s.term),
         ),
         (
             "zeta_range_last_index",
-            "gauge",
+            Gauge,
             "The last entry in this node's log of the range.",
             &|r| status(r, |s| &s.last_index),
         ),
         (
             "zeta_range_commit_index",
-            "gauge",
+            Gauge,
             "The last entry of the range this node knows a majority holds.",
             &|r| status(r, |s| &s.commit),
         ),
         (
             "zeta_range_applied_index",
-            "gauge",
+            Gauge,
             "The last entry of the range this node has applied.",
             &|r| status(r, |s| &s.applied),
         ),
         (
             "zeta_range_voters",
-            "gauge",
+            Gauge,
             "On the node that leads the range, how many replicas vote.",
-            &|r| Some(led(r)?.0.to_string()),
+            &|r| Some(led(r)?.0.into()),
         ),
         (
             "zeta_range_live_voters",
-            "gauge",
+            Gauge,
             "How many of those the leader has heard from lately, itself included. Without a \
              majority the range takes no writes.",
-            &|r| Some(led(r)?.1.to_string()),
+            &|r| Some(led(r)?.1.into()),
         ),
         (
             "zeta_range_log_bytes",
-            "gauge",
+            Gauge,
             "Entries of the range that this node's log holds, for replicas that are behind \
              and for a restart.",
             &|r| status(r, |s| &s.log_bytes),
         ),
         (
             "zeta_range_snapshots_installed_total",
-            "counter",
+            Counter,
             "Times this node was so far behind, or so new, that it was sent the whole range \
              instead of the entries it lacked.",
             &|r| status(r, |s| &s.snapshots_installed),
         ),
         (
             "zeta_range_expired_records_total",
-            "counter",
+            Counter,
             "Expired records this node has deleted (R-API-9). Every replica deletes the same.",
-            &|r| Some(ctx.dbs[r].expired_records().to_string()),
+            &|r| Some(ctx.dbs[r].expired_records().into()),
         ),
         (
             "zeta_range_resolved_lag_seconds",
-            "gauge",
+            Gauge,
             "How far the range's resolved timestamp trails this node's clock: how stale a \
              change feed or a read of it here can be (R-CDC-3).",
             &|r| {
@@ -466,24 +512,24 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
         ),
         (
             "zeta_range_expiry_lag_seconds",
-            "gauge",
+            Gauge,
             "How long the range's earliest expired record has waited to be deleted; 0 if \
              none does (R-API-9).",
             &|r| lag(ctx.dbs[r].next_expiry_ms()),
         ),
         (
             "zeta_range_cross_locks",
-            "gauge",
+            Gauge,
             "Keys locked for cross-range transactions not yet resolved (R-TXN-6). A count \
              that stays up means abandoned transactions.",
-            &|r| Some(ctx.dbs[r].lock_count().to_string()),
+            &|r| Some(ctx.dbs[r].lock_count().into()),
         ),
     ];
     for (name, kind, help, get) in metrics {
         page.family(name, kind, help);
         for r in 0..ctx.dbs.len() {
             if let Some(v) = get(r) {
-                page.sample(name, &[("range", &r)], v);
+                page.sample(&[("range", &r)], v);
             }
         }
     }
@@ -494,47 +540,44 @@ fn disks(ctx: &Ctx, page: &mut Page) {
     let name = "zeta_disk_operation_duration_seconds";
     page.family(
         name,
-        "histogram",
+        MetricType::Histogram,
         "Time each access to the files of the data and of the log took. A sync makes writes \
          durable; reads and writes mostly meet the system's cache.",
     );
     for (dir, d) in &ctx.disks {
         for (op, h) in [("read", &d.reads), ("write", &d.writes), ("sync", &d.syncs)] {
-            page.histogram(name, &[("dir", dir), ("op", &op)], &h.totals());
+            page.sample(&[("dir", dir), ("op", &op)], Value::Histogram(h.totals()));
         }
     }
-    let mut each = |name: &str, kind: &str, help: &str, get: &dyn Fn(&Disk) -> Option<u64>| {
+    let mut each = |name, kind, help, get: &dyn Fn(&Disk) -> Option<u64>| {
         page.family(name, kind, help);
         for (dir, d) in &ctx.disks {
             if let Some(v) = get(d) {
-                page.sample(name, &[("dir", dir)], v);
+                page.sample(&[("dir", dir)], v);
             }
         }
     };
     each(
         "zeta_disk_read_bytes_total",
-        "counter",
+        Counter,
         "Bytes read from those files.",
         &|d| Some(d.read_bytes.load(Ordering::Relaxed)),
     );
     each(
         "zeta_disk_written_bytes_total",
-        "counter",
+        Counter,
         "Bytes written to those files.",
         &|d| Some(d.written_bytes.load(Ordering::Relaxed)),
     );
     each(
         "zeta_disk_free_bytes",
-        "gauge",
+        Gauge,
         "Space left on the disk that holds them.",
         &|d| Some(d.space().ok()?.0),
     );
-    each(
-        "zeta_disk_size_bytes",
-        "gauge",
-        "Size of that disk.",
-        &|d| Some(d.space().ok()?.1),
-    );
+    each("zeta_disk_size_bytes", Gauge, "Size of that disk.", &|d| {
+        Some(d.space().ok()?.1)
+    });
 }
 
 /// The log and the storage engine.
@@ -568,19 +611,19 @@ fn storage(ctx: &Ctx, page: &mut Page) {
     let levels = engine.levels();
     page.family(
         "zeta_storage_level_runs",
-        "gauge",
+        Gauge,
         "Sorted files in each level.",
     );
     for (l, (runs, _)) in levels.iter().enumerate() {
-        page.sample("zeta_storage_level_runs", &[("level", &l)], runs);
+        page.sample(&[("level", &l)], *runs);
     }
     page.family(
         "zeta_storage_level_bytes",
-        "gauge",
+        Gauge,
         "Size of the sorted files in each level.",
     );
     for (l, (_, bytes)) in levels.iter().enumerate() {
-        page.sample("zeta_storage_level_bytes", &[("level", &l)], bytes);
+        page.sample(&[("level", &l)], *bytes);
     }
     page.gauge(
         "zeta_storage_background_workers",
@@ -590,13 +633,13 @@ fn storage(ctx: &Ctx, page: &mut Page) {
     let name = "zeta_storage_background_seconds_total";
     page.family(
         name,
-        "counter",
+        Counter,
         "Time those threads spent on each kind of work, added up.",
     );
     let (g, relaxed) = (&ctx.gauges, Ordering::Relaxed);
     let spent = [("flush", &g.flush_ns), ("compaction", &g.compaction_ns)];
     for (work, ns) in spent {
-        page.sample(name, &[("work", &work)], format_seconds(ns.load(relaxed)));
+        page.sample(&[("work", &work)], seconds(ns.load(relaxed)));
     }
     let stats = engine.stats();
     page.counter(
@@ -673,25 +716,39 @@ fn storage(ctx: &Ctx, page: &mut Page) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn seconds_are_exact() {
-        assert_eq!(format_seconds(100_000), "0.0001");
-        assert_eq!(format_seconds(2_500_000_000), "2.5");
-        assert_eq!(format_seconds(10_000_000_000), "10");
-        assert_eq!(format_seconds(1), "0.000000001");
-        assert_eq!(format_seconds(0), "0");
-    }
+    use crate::metrics::Histogram;
+    use std::time::Duration;
 
     // spec: R-OBS-1
     #[test]
-    fn label_values_are_escaped() {
-        let mut page = Page::new();
-        page.sample("m", &[("a", &"x\"y\\z\n"), ("b", &1)], 2.5);
-        page.gauge("n", "Help.", 3);
-        assert_eq!(
-            page.finish(),
-            "m{a=\"x\\\"y\\\\z\\n\",b=\"1\"} 2.5\n# HELP n Help.\n# TYPE n gauge\nn 3\n"
+    fn the_page_is_in_prometheus_text_format() {
+        let mut page = Page::default();
+        page.family("m_total", Counter, "Help.");
+        page.sample(&[("a", &"x\"y\\z\n"), ("b", &1)], 7u64);
+        page.gauge("n", "More help.", 2.5);
+        let h = Histogram::default();
+        h.observe(Duration::from_micros(10));
+        h.observe(Duration::from_secs(1000));
+        let mut t = Totals::default();
+        t.add(&h);
+        page.family("t_seconds", MetricType::Histogram, "Time.");
+        page.sample(&[("op", &"get")], Value::Histogram(t));
+        let text = page.finish();
+        assert!(
+            text.starts_with(
+                "# HELP m_total Help.\n# TYPE m_total counter\nm_total{a=\"x\\\"y\\\\z\\n\",b=\"1\"} 7\n\
+                 # HELP n More help.\n# TYPE n gauge\nn 2.5\n"
+            ),
+            "{text}"
         );
+        for line in [
+            "t_seconds_bucket{op=\"get\",le=\"1e-05\"} 1\n",
+            "t_seconds_bucket{op=\"get\",le=\"0.0001\"} 1\n",
+            "t_seconds_bucket{op=\"get\",le=\"+Inf\"} 2\n",
+            "t_seconds_sum{op=\"get\"} 1000.00001\n",
+            "t_seconds_count{op=\"get\"} 2\n",
+        ] {
+            assert!(text.contains(line), "{line}{text}");
+        }
     }
 }

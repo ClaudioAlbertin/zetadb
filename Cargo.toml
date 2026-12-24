@@ -56,6 +56,9 @@ tracing-appender = "0.2"
 # label from the API server (R-K8S-3).
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 serde_json = "1"
+# The writer of the metrics page (R-OBS-1); what it shows is counted in
+# zeta-server's metrics.rs.
+prometheus-client = "0.26"
 # Traces for a collector (R-OBS-6), from the server binary's own HTTP client.
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }

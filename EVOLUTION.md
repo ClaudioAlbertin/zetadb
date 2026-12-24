@@ -7528,3 +7528,20 @@ collector.
 - **`with_trace_id` became `with_trace`**: a span needs a parent and the
   application's sampling decision, not the id alone. `Request.trace` went from 16
   to 25 bytes.
+
+## E-0245 · 2026-12-24 · Decision · A library writes the metrics page, but does not count
+
+Affects: R-OBS-1.
+
+The server wrote Prometheus's text format itself, about 90 lines. The owner
+asked why it did not use a library, and whether one could be used at no cost to
+requests. `prometheus-client` can: its `Collector` takes values counted elsewhere
+and writes the same format as before.
+
+- **Counting stays ours.** With `prometheus-client`, a histogram takes a lock for
+  each request, and a counter is one number that all threads write to. The
+  `prometheus` crate has shared numbers too, and a lock to find the one for a
+  label. Zeta's are split among threads, and no request waits for another.
+- **Times are floating-point numbers now**, as everywhere in Prometheus. A sum of
+  nanoseconds is exact up to 104 days, and beyond that to 16 digits.
+- It adds three small packages.

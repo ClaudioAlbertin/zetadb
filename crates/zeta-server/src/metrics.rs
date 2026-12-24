@@ -10,11 +10,12 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use prometheus_client::metrics::MetricType;
 use zeta_core::Error;
 use zeta_proto::pb::request::Op;
 
 use crate::logs::Limiter;
-use crate::prometheus::Page;
+use crate::prometheus::{Page, Value};
 use crate::trace::{STAGES, Spent};
 
 /// Operation names, the `op` label. The last is a request without a
@@ -153,7 +154,7 @@ impl Histogram {
 }
 
 /// What one or more histograms held when read.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct Totals {
     pub buckets: [u64; BOUNDS_NS.len() + 1],
     pub sum_ns: u64,
@@ -259,7 +260,7 @@ impl Metrics {
     pub fn render(&self, page: &mut Page) {
         page.family(
             "zeta_request_duration_seconds",
-            "histogram",
+            MetricType::Histogram,
             "Time from reading a request off its connection to its reply, by operation. \
              One that another node forwarded counts at both.",
         );
@@ -274,13 +275,13 @@ impl Metrics {
                 }
             }
             if took.count() > 0 {
-                page.histogram("zeta_request_duration_seconds", &[("op", name)], &took);
+                page.sample(&[("op", name)], Value::Histogram(took));
             }
         }
         let name = "zeta_request_stage_duration_seconds";
         page.family(
             name,
-            "histogram",
+            MetricType::Histogram,
             "How long requests spent in each stage, each counted in those it went through \
              (R-OBS-4). The writes of a batch and the steps of a transaction count one by one.",
         );
@@ -288,18 +289,18 @@ impl Metrics {
             let mut took = Totals::default();
             self.stages.iter().for_each(|s| took.add(&s[i]));
             if took.count() > 0 {
-                page.histogram(name, &[("stage", stage)], &took);
+                page.sample(&[("stage", stage)], Value::Histogram(took));
             }
         }
         page.family(
             "zeta_request_errors_total",
-            "counter",
+            MetricType::Counter,
             "Requests answered with an error, by operation and code.",
         );
         for (op, name) in OPS.iter().enumerate() {
             for (code, n) in CODES.iter().zip(errors[op]).filter(|(_, n)| *n > 0) {
                 let labels: [(_, &dyn std::fmt::Display); 2] = [("op", name), ("code", code)];
-                page.sample("zeta_request_errors_total", &labels, n);
+                page.sample(&labels, n);
             }
         }
     }
@@ -490,7 +491,7 @@ mod tests {
     use super::*;
 
     fn rendered(m: &Metrics) -> String {
-        let mut page = Page::new();
+        let mut page = Page::default();
         m.render(&mut page);
         page.finish()
     }

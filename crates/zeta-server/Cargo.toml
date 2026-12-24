@@ -22,6 +22,7 @@ tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 ureq.workspace = true
 serde_json.workspace = true
+prometheus-client.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
