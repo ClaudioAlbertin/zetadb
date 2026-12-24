@@ -564,10 +564,10 @@ for ev, err := range sub.Events(ctx) {
       <dl class="does"><div><dt>Writes</dt><dd></dd></div><div><dt>Reads</dt><dd></dd></div><div><dt>Follower reads</dt><dd></dd></div></dl>
     </div>
     <ul class="list">
-      <li><b>RPO: zero.</b> Losing a site loses no confirmed write.</li>
-      <li><b>RTO: one to two seconds.</b> The other sites elect a new leader by themselves. Nobody gets paged.</li>
+      <li><b>No data loss.</b> Every confirmed write survives the loss of a site, for an RPO of zero.</li>
+      <li><b>Failover in a second or two.</b> The other sites elect a new leader by themselves, so your RTO doesn't depend on waking anyone.</li>
       <li><b>Current by default.</b> Reads return the latest value, also right after a failover. Only follower reads can be behind, and you choose those.</li>
-      <li><b>Damaged data repairs itself.</b> Checksums catch corruption on disk before it reaches you, and a good copy replaces the bad one.</li>
+      <li><b>Damaged data repairs itself.</b> Checksums catch corruption before it reaches you, and a good copy replaces the bad one.</li>
     </ul>
   </div>
 </div></section>
