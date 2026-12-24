@@ -7673,7 +7673,7 @@ The owner asked why it is not always kept apart.
   too. Start with empty directories. Data without a `RANGES` file, from before
   ranges, used to open as one range, and is refused now.
 - `--follower-log-size` is per range, so its worst case grew with the default
-  (T-115).
+  (T-125).
 
 ## E-0251 · 2026-12-24 · Decision · The log says which replica of a range a node holds
 
@@ -7700,7 +7700,7 @@ placement back in time.
   and what is left of its records would look like a range that lacks some.
 - **A range with no applied index has resolved nothing** (`Db::resolved_ts` is
   0), so a new replica sends reads elsewhere until its snapshot is in.
-- Reading the install code for this turned up T-116, which waits for the owner.
+- Reading the install code for this turned up T-126, which waits for the owner.
 
 ## E-0252 · 2026-12-24 · Fix · A snapshot's members are durable before its state
 
@@ -7785,22 +7785,23 @@ which makes a handle. The owner asked for a way per call.
 - **Go stays as it is.** One difference remains: a context cannot outlast what
   `WithTimeout` set, while the option in Rust replaces what `with_timeout` set.
 
-## E-0255 · 2026-12-24 · Fix · The check for returned nodes looks only at leaders that have applied the removal
+## E-0255 · 2026-12-24 · Discovery · A wait is timed from before the request is handed over
 
-Affects: R-REPL-4b, R-VER-2. Human-approved (T-095). Only the simulator.
+Affects: R-OBS-4.
 
-`check_removed` asserts that no leader counts a removed node as a member
-again. It looked at the leader of the newest term among those leading. Two such
-leaders still go by the old members, and nothing is wrong: one that was
-deposed and never heard of the removal, and a new one that holds its entry but
-may not take it for committed until an entry of its own term is. Seven seeds
-of the extended tier and of a later search failed for this.
+A test of the metrics failed now and then on CI: fewer writes had gone
+through the queue than had been written. The task that sends a request to a
+replica thread took the time only after sending it. On a busy machine the
+thread took the request before the task ran again, the wait came out as zero,
+and a stage that took no time does not count. So the metric left out some of
+the shortest waits, and the longer ones weighed more than they should.
 
-The check now notes how far the first leader without the node had applied. The
-removal is at or below that index, so a leader that has applied as much has
-applied the removal, and if it lists the node again, somebody added it. Seed
-30000055 is a regression test. Leaders made to add the node again are still
-caught, in six of eight seeds tried.
+The time is now taken before the request is queued, together with the
+channel for its answer, so that the two cannot be put in the wrong order. The
+wait for a lease had the same fault, and lost only the time in between.
+
+With two worker threads at low priority, ten at a time, the test failed in 5
+of 228 runs before, each time in this stage, and in none of 255 after.
 
 ## E-0256 · 2026-12-24 · Decision · Leaders announce themselves to every node
 
@@ -8279,3 +8280,24 @@ unit, and each program repeats that work for all it links. After a change to
 - **Splitting the tier does not help.** `cargo test --workspace --exclude x`
   resolves features differently from the whole workspace, so it compiles most
   crates again.
+
+## E-0273 · 2026-12-24 · Fix · The check for returned nodes looks only at leaders that have applied the removal
+
+Affects: R-REPL-4b, R-VER-2. Human-approved (T-095). Only the simulator.
+
+`check_removed` asserts that no leader counts a removed node as a member
+again. It looked at the leader of the newest term among those leading. Two such
+leaders still go by the old members, and nothing is wrong: one that was
+deposed and never heard of the removal, and a new one that holds its entry but
+may not take it for committed until an entry of its own term is. Seven seeds
+of the extended tier and of a later search failed for this.
+
+The check now notes how far the first leader without the node had applied. The
+removal is at or below that index, so a leader that has applied as much has
+applied the removal, and if it lists the node again, somebody added it. Seed
+30000055 is a regression test. Leaders made to add the node again are still
+caught, in six of eight seeds tried.
+
+This entry was E-0255 until the merge with the public main branch, which had
+one of its own; T-115 and T-116 became T-125 and T-126 for the same reason.
+Commit messages before the merge use the old numbers.

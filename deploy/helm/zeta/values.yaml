@@ -42,7 +42,8 @@ settings: {}
 image:
   # Published by CI (.github/workflows/image.yml).
   repository: ghcr.io/claudioalbertin/zetadb
-  # Defaults to the chart's appVersion, published once that version is
+  # Defaults to the chart's appVersion, which CI sets to the image it
+  # publishes the chart with. In the repository that is a version not yet
   # tagged; `main` is the latest build of the main branch.
   tag: ""
   pullPolicy: IfNotPresent

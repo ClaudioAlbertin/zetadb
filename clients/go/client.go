@@ -9,7 +9,26 @@
 // Every call ends with its context. One whose context has no deadline ends
 // after 5 seconds, unless [Client.WithTimeout] sets another time.
 //
-// docs/client-go.md in Zeta's repository is the guide.
+// # Finding your way
+//
+//   - [Connect] returns a [Client], which has every operation as a method.
+//   - [Key] makes a primary key, and [IndexKey] a key in an index. They say
+//     which record is meant; [KeyPrefix], [KeyRange], [IndexPrefix] and
+//     [IndexRange] say which part of a keyspace to scan.
+//   - What follows the key and the value of a write are options: conditions
+//     such as [IfVersion], a [TTL], or index keys.
+//   - [Client.Txn] applies several writes all or nothing, and [Client.Batch]
+//     runs independent operations in one call. Both take writes made by
+//     [PutOp], [InsertOp] and the like.
+//   - [Client.WithReadMode] lets reads be served by any replica that is fresh
+//     enough. Reads are strong by default.
+//   - [Client.Subscribe] follows a keyspace's changes.
+//   - Errors are compared with [errors.Is], to [ErrNotFound] and the like. After
+//     [ErrUnknownOutcome], a write may or may not have been applied.
+//
+// The [guide] explains all of this, with examples.
+//
+// [guide]: https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client-go.md
 package zeta
 
 import (
@@ -195,11 +214,8 @@ func (c *Client) toMeta(ctx context.Context, req *pb.Request) (*pb.Response, err
 	return c.send(ctx, req, metaRange, c.deadline(ctx), new(bool))
 }
 
-// CreateKeyspace creates a keyspace with the indexes given:
-//
-//	db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"), zeta.Index("status"))
-//
-// Creating one that exists with the same definition succeeds.
+// CreateKeyspace creates a keyspace with the indexes given. Creating one
+// that exists with the same definition succeeds.
 func (c *Client) CreateKeyspace(ctx context.Context, name string, opts ...KeyspaceOption) error {
 	req := &pb.CreateKeyspaceRequest{Name: name}
 	for _, o := range opts {
@@ -303,12 +319,6 @@ func (c *Client) write(ctx context.Context, op WriteOp) (WriteOutcome, error) {
 
 // Txn runs a transaction: if everything it requires holds, its operations are
 // applied in order, all or nothing.
-//
-//	_, err := db.Txn(ctx,
-//		zeta.Require("users", zeta.Key(user), zeta.IfExists()),
-//		zeta.IncrementOp("stock", zeta.Key(item), -1, zeta.Min(0)),
-//		zeta.InsertOp("orders", zeta.Key(user, id), order),
-//	)
 //
 // The requirements are checked before any operation, wherever they stand. Txn
 // returns each operation's outcome. An aborted transaction fails with an
@@ -426,9 +436,7 @@ func (c *Client) writeBatch(ctx context.Context, ops []WriteOp) []BatchResult {
 }
 
 // DeleteRange deletes the records of a part of a keyspace, which is a
-// [KeyPrefix] or [KeyRange], as in a [Client.Scan]:
-//
-//	deleted, err := db.DeleteRange(ctx, "orders", zeta.KeyPrefix(42))
+// [KeyPrefix] or [KeyRange], as in a [Client.Scan].
 //
 // It deletes in steps of at most 1000 records, each with the client's timeout.
 // It is not atomic: a record written into the range behind the steps survives.

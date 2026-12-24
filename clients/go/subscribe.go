@@ -204,18 +204,7 @@ func (s *Subscription) begin(ctx context.Context, keyspaces []string, from From,
 }
 
 // Events returns the subscription's events from where it stands, as they come:
-//
-//	for ev, err := range sub.Events(ctx) {
-//		if err != nil {
-//			return err
-//		}
-//		switch ev := ev.(type) {
-//		case *zeta.Change:
-//			// ev.Record is the record now; nil: deleted.
-//		case *zeta.Watermark:
-//			// Everything up to ev.TS has come. Save ev.Cursor to resume here.
-//		}
-//	}
+// each a [*Change] or a [*Watermark].
 //
 // While no node can be reached, or those that can are too busy, it waits. An
 // error ends the loop: that of ctx once it ends, or one that needs the caller,

@@ -13,8 +13,8 @@ yet keep data in it that exists nowhere else.
 - **One binary**, `zeta-server`, built with
   `cargo build --release -p zeta-server`, or the container image. CI
   publishes it as `ghcr.io/claudioalbertin/zetadb`: tag `main` for the
-  latest build of the main branch, and `X.Y.Z` for each release
-  (linux/amd64). To build it yourself:
+  latest build of the main branch, and `X.Y.Z` for each release,
+  each for linux/amd64 and linux/arm64. To build it yourself:
 
   ```bash
   docker build -f deploy/Dockerfile -t zeta:dev .
@@ -40,6 +40,13 @@ memory for speed is the block cache (`--cache-mb`, 256 MiB by default).
 zeta-server --listen 0.0.0.0:7400 --data /var/lib/zeta
 ```
 
+Or in a container, with nothing to build:
+
+```bash
+docker run -d --name zeta -p 127.0.0.1:7400:7400 -v zeta:/data \
+  ghcr.io/claudioalbertin/zetadb:main
+```
+
 A single node is one replica of every range. It is durable on its own
 disk but has no failover. Use it for development and tests.
 
@@ -63,6 +70,24 @@ write.
 The first start needs every node: none serves until all have agreed to form
 the cluster with the same peers and settings. If one of them is gone for good
 by then, start another with its id and an empty data directory.
+
+To try a cluster on one machine, give each node its own port and data
+directory. From a clone of the repository, this starts three in the background:
+
+```bash
+cargo build --release -p zeta-server
+peers=1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403
+for id in 1 2 3; do
+  cargo run --release -p zeta-server -- --listen 127.0.0.1:740$id \
+    --data /tmp/zeta-cluster/n$id --id $id --peers $peers &
+done
+```
+
+Clients connect to `127.0.0.1:7401`. To stop the nodes:
+
+```bash
+pkill -f zeta-cluster/n
+```
 
 Options that count when the cluster is created (set them the same on every
 node):
@@ -138,12 +163,19 @@ still on its way to it goes elsewhere, after a minute.
 The Helm chart in `deploy/helm/zeta` runs a cluster as one StatefulSet:
 
 ```bash
-helm install zeta deploy/helm/zeta --set image.tag=main
+helm install zeta oci://ghcr.io/claudioalbertin/charts/zeta --version 0.0.0-main
 ```
 
-The chart pulls the published image; `image.tag` defaults to the chart's
-`appVersion`, which exists once that version is released. Set
-`image.repository` to use an image of your own.
+CI publishes the chart along with the image, and each chart installs the
+image it was published with: version `0.0.0-main` the latest build of
+the main branch, and `X.Y.Z` that release. Without `--version`, Helm takes
+the newest release; there is none yet. Set `image.repository` and
+`image.tag` to use an image of your own. From a clone of the repository,
+`deploy/helm/zeta` works in place of the address, with
+`--set image.tag=main`. On a local cluster with
+one machine, add
+`--set spread.zones=ScheduleAnyway,spread.nodes=ScheduleAnyway`, or the
+pods are not all scheduled.
 
 Clients connect to the Service `zeta.<namespace>.svc:7400` (in general
 `<release>-zeta`, or the release's name if it contains "zeta"). For now

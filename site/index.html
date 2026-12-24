@@ -342,7 +342,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   <a href="#top" aria-label="zetadb home"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="12 8 76 130" role="img" aria-label="zetadb">
 <rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect>
 </svg></a>
-  <div class="links"><a href="#idea">The idea</a><a href="#model">Data model</a><a href="#performance">Performance</a><a href="#stability">Stability</a><a href="#reliability">Reliability</a><a href="#engineering">Engineering</a></div>
+  <div class="links"><a href="#idea">The idea</a><a href="#model">Usage</a><a href="#performance">Performance</a><a href="#stability">Stability</a><a href="#reliability">Reliability</a><a href="#engineering">Engineering</a></div>
   <a class="gh" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
   <span class="pill">early development</span>
 </div></nav>
@@ -402,7 +402,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 </div></section>
 
 <section id="model"><div class="wrap">
-  <div class="eyebrow">Data model</div>
+  <div class="eyebrow">Usage</div>
   <h2>Keys, values and indexes. That's the whole model.</h2>
   <p class="sub">Each value lives under a primary key in a keyspace. Find it by that key, read it with its neighbours, or come in through an index.</p>
   <div class="model" id="dm" data-w="0">
@@ -426,8 +426,14 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 
   <div class="exs">
   <details class="ex">
-    <summary><b>Setting up</b><span>Connect, create keyspaces</span></summary>
+    <summary><b>Setting up</b><span>Install, connect, create keyspaces</span></summary>
     <div class="rows">
+    <div class="r"><div class="d"><b>Run a single node</b>One container and a volume for its data, enough for development and tests. Clients connect to localhost:7400.</div><pre><code class="sh">docker run -d --name zeta \
+    -p 127.0.0.1:7400:7400 -v zeta:/data \
+    ghcr.io/claudioalbertin/zetadb:main</code></pre></div>
+    <div class="r"><div class="d"><b>Run a cluster on Kubernetes</b>The Helm chart starts three nodes, each with its own volume. The spread settings let them share one machine, for a local cluster; leave them out in production. Apps in the same namespace connect to zeta:7400.</div><pre><code class="sh">helm install zeta \
+    oci://ghcr.io/claudioalbertin/charts/zeta --version 0.0.0-main \
+    --set spread.zones=ScheduleAnyway,spread.nodes=ScheduleAnyway</code></pre></div>
     <div class="r"><div class="d"><b>Connect</b>Any node will do: the client finds the others, and follows the data when it moves.</div><pre><code>db, err := zeta.Connect(ctx, "10.0.0.1:7400", "10.0.0.2:7400")</code></pre></div>
     <div class="r"><div class="d"><b>Create keyspaces</b>A keyspace is a named set of values, like a table without columns: your code decides what a value holds. Creating one names its indexes and whether it keeps a change feed, and that is all the schema there is.</div><pre><code>db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"))
 db.CreateKeyspace(ctx, "carts")
@@ -640,7 +646,7 @@ for ev, err := range sub.Events(ctx) {
 <section id="status"><div class="wrap">
   <div class="eyebrow">Status</div>
   <h2>Early days, moving fast.</h2>
-  <p class="sub">Zeta isn't ready for production yet. Today it runs on one or three nodes, and each holds all the data. The next big step is to split and move data automatically, so that every node you add brings capacity.</p>
+  <p class="sub">Zeta isn't ready for production yet. Today it runs on one node or many, and spreads your data again as nodes come and go, so that every node you add brings capacity. The next big step is to split data automatically as it grows.</p>
   <div class="road">
     <div class="on"><b>Works today</b><ul><li>Replication and failover</li><li>Transactions and change feeds</li><li>Rust and Go clients</li></ul></div>
     <div class="wip"><b>In progress</b><ul><li>Running on Kubernetes</li><li>Operating tools and metrics</li></ul></div>
@@ -662,11 +668,13 @@ for ev, err := range sub.Events(ctx) {
 
   /* syntax highlighting */
   var TOK=/(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*"|`[^`]*`)|\b(if|else|for|range|switch|case|return|func|var|nil|true|false)\b|(\bzeta\.)|\b([A-Z][A-Za-z0-9]*)\b|(-?\b\d+\b)/g;
+  /* shell: comments and line ends, strings, (no keywords), the command, its flags; continued lines are indented */
+  var SH=/((?:^|\s)#[^\n]*|\\$)|("[^"\n]*"|'[^'\n]*')|((?!))|^([a-z][\w-]*)|(\s--?[a-z][\w-]*)/gm;
   function esc(t){return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
-  function hl(src){var out='',last=0,m;TOK.lastIndex=0;
-    while((m=TOK.exec(src))){out+=esc(src.slice(last,m.index));var c=m[1]?'c':m[2]?'s':m[3]?'y':m[4]?'m':m[5]?'t':'n';out+='<span class="'+c+'">'+esc(m[0])+'</span>';last=TOK.lastIndex}
+  function hl(src,re){var out='',last=0,m;re=re||TOK;re.lastIndex=0;
+    while((m=re.exec(src))){out+=esc(src.slice(last,m.index));var c=m[1]?'c':m[2]?'s':m[3]?'y':m[4]?'m':m[5]?'t':'n';out+='<span class="'+c+'">'+esc(m[0])+'</span>';last=re.lastIndex}
     return out+esc(src.slice(last))}
-  $$('pre code').forEach(function(e){e.innerHTML=hl(e.textContent)});
+  $$('pre code').forEach(function(e){e.innerHTML=hl(e.textContent,e.className==='sh'?SH:TOK)});
 
   /* data model: what each way to read finds, in the order it reads it */
   (function(){var m=$('#dm'),body=$('tbody',m),trs=[].slice.call($$('tr',body)),bs=$$('.tabs button',m);

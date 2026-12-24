@@ -1180,7 +1180,7 @@ impl Sim {
         // leader that has applied as much: a replica's members are those it
         // has applied. A deposed leader may never apply the removal, and a
         // new one holds its entry but applies it only once an entry of its
-        // own term is committed (Raft §5.4.2, E-0255).
+        // own term is committed (Raft §5.4.2, E-0273).
         let (out, at) = (self.removed_out, self.removed_at);
         for n in &self.nodes {
             let Some(r) = n.replica.as_ref().filter(|r| {

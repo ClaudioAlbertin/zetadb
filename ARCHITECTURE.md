@@ -2086,7 +2086,8 @@ has no script yet.
   each node.
 - Kubernetes: the image is `deploy/Dockerfile` (`docker build -f
   deploy/Dockerfile -t zeta:dev .`), distroless (glibc and libgcc, no
-  shell), the chart `deploy/helm/zeta`. The
+  shell), the chart `deploy/helm/zeta`. CI publishes both to ghcr.io
+  (`.github/workflows/image.yml`). The
   chart has one StatefulSet in parallel pod management, a headless Service
   that publishes pods before they are ready (for peers), a client Service,
   and a PodDisruptionBudget of one. Each pod derives its id and peers from

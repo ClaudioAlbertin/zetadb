@@ -38,13 +38,7 @@ type BatchResult struct {
 }
 
 // Batch performs many independent operations, reads and writes of any records
-// in any keyspaces, and returns each one's result in the order of ops:
-//
-//	results := db.Batch(ctx,
-//		zeta.GetOp("users", zeta.Key(42)),
-//		zeta.PutOp("orders", zeta.Key(42, 1), order),
-//		zeta.IncrementOp("stats", zeta.Key("orders"), 1),
-//	)
+// in any keyspaces, and returns each one's result in the order of ops.
 //
 // Each does what it would do alone. None waits for another or sees its effect
 // for sure, not even one of the same record. For that, use [Client.Txn]; and

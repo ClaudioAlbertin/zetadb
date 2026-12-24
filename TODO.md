@@ -500,11 +500,16 @@ How to use it:
   and a node drain under load, and measure the blip against R-HA-4;
   (2) zone detection (R-K8S-3): done (E-0149), shown on the status page
   and in metrics; nothing places by zone yet; (3) done: CI publishes the
-  image to ghcr.io on pushes to main and version tags, linux/amd64 only
-  (arm64 needs native runners or cross-compiling, not emulation);
+  image and the chart to ghcr.io on pushes to main and version tags, the
+  image for linux/amd64 and linux/arm64;
   (4) done: structured logs (E-0147); (5) done: queue depths,
   background-work time, writes paced, resolved-timestamp lag (E-0147);
   (6) a second volume for the log (T-005).
+- T-115 · 2026-12-24 · Versions of the clients. The Go module is in a
+  subdirectory, so Go ignores the tag `vX.Y.Z` that publishes the image: a
+  release also needs the tag `clients/go/vX.Y.Z`. Until then `go get` and
+  pkg.go.dev give an untagged commit. The Rust client is not on crates.io
+  (`publish = false`).
 - T-053 · 2026-12-18 · Light-load commit latency: measured. At 64 in
   flight Zeta's log fsyncs take 2.6-3.1 ms against Postgres's 1.0 ms,
   with the same batching, because each lands past the file's end: on
@@ -593,6 +598,13 @@ How to use it:
 
 ## Later
 
+- T-116 · 2026-12-24 · An insert in a transaction that leaves an existing
+  record in place and lets the rest go on, as SQL's `ON CONFLICT DO NOTHING`
+  does (R-API-1, R-TXN-8). Today a failed insert aborts everything, so it
+  takes a second transaction without the insert. Suggested: an option of
+  insert, `SkipIfExists()` in Go and `.skip_if_exists()` in Rust. Not
+  `IfNotExists`: a condition that does not hold aborts everywhere else. A key
+  taken in a unique index would still abort. The owner put it off.
 - T-062 · 2026-12-18 · Review how long history is kept: done (E-0152),
   scans hold their snapshots on the node serving their pages. Left: a
   scan whose node is lost partway gets only the 30 s window elsewhere;
@@ -774,7 +786,7 @@ How to use it:
 
 ## Issues
 
-- T-115 · 2026-12-24 · `--follower-log-size` is per range (1 GiB) and held
+- T-125 · 2026-12-24 · `--follower-log-size` is per range (1 GiB) and held
   in memory. With 12 ranges by default, a node whose ranges are all busy
   while a follower is down may hold 12 GiB, where one range held 1. Make
   it a budget of the node, shared by its ranges, or keep the entries on

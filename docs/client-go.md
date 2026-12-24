@@ -4,7 +4,8 @@ This guide is for application developers who want to store and read data in
 Zeta from Go. It shows how each part of the API looks in Go. What the parts
 mean (keys, indexes, conditions, read modes, change feeds) is the same in
 every client, and [the Rust client's guide](client-rust.md) explains it in full;
-each section links there.
+each section links there. Every type and function is described in the
+[API reference](https://pkg.go.dev/github.com/ClaudioAlbertin/zetadb/clients/go).
 
 ## Contents
 
