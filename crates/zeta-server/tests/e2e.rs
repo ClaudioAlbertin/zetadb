@@ -1762,6 +1762,8 @@ async fn the_replication_factor_changes() {
     let mut nodes = start_nodes((1..=5).map(|id| (id, cfg(id))).collect()).await;
     let seeds: Vec<String> = peers.values().cloned().collect();
     let c = Client::connect_cluster(&seeds).await.unwrap();
+    // At once: it waits until the new cluster has placed its replicas.
+    c.set_replication_factor(4).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
     assert!(c.set_replication_factor(0).await.is_err());
     let mut written = 0;

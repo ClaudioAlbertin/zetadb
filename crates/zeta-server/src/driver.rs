@@ -823,7 +823,9 @@ impl Driver {
         }
         let table = self.meta.placement();
         if table.version == 0 {
-            return Err(Error::Unavailable("the cluster is still forming".into()));
+            // The cluster is still forming. Nothing has run: the client asks
+            // again until it has.
+            return Err(Error::NotLeader { leader: None });
         }
         Ok(PlacementChange {
             after: table.version,
