@@ -244,7 +244,7 @@ details .in{padding:20px 22px 22px}
 .si .fr{fill:var(--bg2);stroke:#4a5163;stroke-width:1.5}.si .sv{fill:#222836}.si .vt{stroke:#4a5163;stroke-width:1.5;stroke-linecap:round}.si .le{fill:var(--ok)}
 .si.on{border-color:rgba(111,211,160,.45);background:linear-gradient(rgba(111,211,160,.08),rgba(111,211,160,.03)),var(--bg)}.si.on .ro{color:var(--ok)}.si.on .fr{stroke:rgba(111,211,160,.6)}
 .si.wait{border-color:rgba(236,212,92,.55);background:linear-gradient(rgba(236,212,92,.08),rgba(236,212,92,.03)),var(--bg)}.si.wait .ro{color:#ecd45c}.si.wait .fr{stroke:rgba(236,212,92,.6)}.si.wait .le{fill:#ecd45c}.si.wait .ks li{border-color:rgba(236,212,92,.35);color:#d9c875}
-.si.bad{border-color:rgba(240,180,90,.6);background:linear-gradient(rgba(240,180,90,.08),rgba(240,180,90,.03)),var(--bg)}.si.bad .ro{color:#f0b45a}.si.bad .le{fill:#f0b45a}
+.si.bad{border-color:#f0a24a;background:linear-gradient(rgba(240,160,74,.16),rgba(240,160,74,.06)),var(--bg)}.si.bad .ro{color:#f0a24a}.si.bad .le{fill:#f0a24a}
 .si.sync{border-color:rgba(76,111,255,.5)}.si.sync .ro{color:#8ea3ff}.si.sync .le{fill:var(--acc)}.si.sync .ks{opacity:.75}
 .ks .el{border-color:var(--acc);border-style:dashed;color:var(--mute)}
 .si.off svg{opacity:.55}.si.off .le{fill:var(--bad)}
@@ -273,20 +273,22 @@ details .in{padding:20px 22px 22px}
 
 
 /* engineering */
-.gone{margin:36px 0 0}
-.gone>div{display:grid;grid-template-columns:230px minmax(0,1fr);gap:6px 32px;align-items:baseline;padding:20px 0;border-top:1px solid var(--line)}
-.gone dt{font-weight:600;font-size:20px;letter-spacing:-.01em;color:#c3c7d1}
-.gone s{text-decoration:none;background:linear-gradient(var(--acc),var(--acc)) 0 56%/100% 2px no-repeat}
-.gone dd b{font-weight:600;color:var(--paper)}
-.gone dd{margin:0;max-width:40em;color:var(--mute);font-size:16px}
-.left{margin-top:20px;border:1px solid rgba(76,111,255,.5);border-radius:14px;background:linear-gradient(rgba(76,111,255,.1),rgba(76,111,255,.04)),var(--bg2);padding:26px 28px 28px}
-.left h3{font-size:20px}.left>p{max-width:46em;color:var(--mute);font-size:16px}
-.kp{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:34px;margin:20px 0 22px}
-.kp div{position:relative;border:1px solid rgba(76,111,255,.45);border-radius:10px;background:var(--bg);padding:13px 16px 14px}
-.kp div+div::before{content:"";position:absolute;left:-28px;top:50%;width:21px;height:1px;background:#5d74d8}
-.kp div+div::after{content:"";position:absolute;left:-14px;top:calc(50% - 3px);width:6px;height:6px;border:solid #5d74d8;border-width:1px 1px 0 0;transform:rotate(45deg)}
-.kp b{display:block;font-weight:600;font-size:16.5px}.kp span{font-size:14.5px;color:var(--mute)}
-@media(max-width:760px){.gone>div{grid-template-columns:1fr;padding:18px 0}.left{padding:20px 18px 22px}.kp{grid-template-columns:1fr;gap:24px}.kp div+div::before{left:26px;top:-20px;width:1px;height:14px}.kp div+div::after{left:23px;top:-13px;transform:rotate(135deg)}}
+.prin{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px 28px;margin-top:36px}
+.prin>div{padding-top:16px;border-top:1px solid var(--line)}
+.prin b{display:block;font-weight:600;font-size:17px;margin-bottom:4px}
+.prin span{font-size:15px;color:var(--mute)}
+.dst{margin-top:36px;padding:26px 28px 28px;border:1px solid rgba(76,111,255,.45);border-radius:14px;background:linear-gradient(rgba(76,111,255,.1),rgba(76,111,255,.03))}
+.dst h3{font-size:20px;margin-bottom:8px}
+.dst p{max-width:48em;color:var(--mute);font-size:16px}
+.dst ul{list-style:none;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 28px;margin:20px 0 0;padding:0}
+.dst li{font-size:14.5px;color:var(--mute)}
+.dst li b{display:block;font-weight:600;font-size:15.5px;margin-bottom:3px;color:var(--paper)}
+.eng{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 44px;margin-top:10px}
+.eng h4{grid-column:1/-1;font:500 13px var(--mono);color:var(--acc);margin:32px 0 12px}
+.eng div{padding:15px 0 17px;border-top:1px solid var(--line)}
+.eng b{display:block;font-weight:600;font-size:16px;margin-bottom:3px}
+.eng span{color:var(--mute);font-size:15px}
+@media(max-width:760px){.prin,.dst ul,.eng{grid-template-columns:1fr}.prin{gap:16px}.dst{padding:20px 18px 22px}}
 .stack{font:400 13px var(--mono);color:var(--dim);margin-top:28px}
 
 .more{font-size:14.5px;color:var(--mute);margin-top:24px}
@@ -314,14 +316,14 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   #pcr.go .pt{animation:show .45s ease-out backwards;transform-box:fill-box;transform-origin:50% 50%}
   .si,.si svg,.ks,.ks li,.does>div{transition:opacity .4s,background-color .4s,border-color .4s,color .4s}
   .si .le{transition:fill .4s}.si .fr{transition:stroke .4s}
-  .gone .rv s{background-size:0 2px}
-  .gone .rv.in s{background-size:100% 2px;transition:background-size .5s ease-out .35s}
   .ks .ld{animation:lead .9s ease-out}
+  .si.bad{animation:shaky 1.3s ease-in-out infinite}
   .si.bad .le{animation:flick .9s steps(1) infinite}.si.bad .le:nth-of-type(2){animation-delay:-.35s}.si.bad .le:nth-of-type(3){animation-delay:-.6s}
   .si.sync .le{animation:soft 1s ease-in-out infinite alternate}.ks .el{animation:soft .6s ease-in-out infinite alternate}
 }
 @keyframes grow{from{transform:scaleX(0)}}
 @keyframes show{from{opacity:0;transform:translateY(6px)}}
+@keyframes shaky{0%,100%{box-shadow:0 0 0 0 rgba(240,180,90,0)}50%{box-shadow:0 0 0 4px rgba(240,180,90,.22)}}
 @keyframes flick{0%,100%{opacity:1}20%{opacity:.15}35%{opacity:1}60%{opacity:.25}70%{opacity:1}}
 @keyframes soft{from{opacity:.45}to{opacity:1}}
 @keyframes lead{from{box-shadow:0 0 0 0 rgba(76,111,255,.55)}to{box-shadow:0 0 0 8px rgba(76,111,255,0)}}
@@ -589,7 +591,7 @@ for ev, err := range sub.Events(ctx) {
       <dl class="does"><div><dt>Writes</dt><dd></dd></div><div><dt>Reads</dt><dd></dd></div><div><dt>Follower reads</dt><dd></dd></div></dl>
     </div>
     <ul class="list">
-      <li><b>No data loss.</b> Every confirmed write survives the loss of a site, for an RPO of zero.</li>
+      <li><b>No data loss.</b> Confirmed writes survive any number of sites going offline, and losing one of them for good. That's an RPO of zero.</li>
       <li><b>Failover in a second or two.</b> The other sites elect a new leader by themselves, so your RTO doesn't depend on waking anyone.</li>
       <li><b>Current by default.</b> Reads return the latest value, also right after a failover. Only follower reads can be behind, and you choose those.</li>
       <li><b>Damaged data repairs itself.</b> Checksums catch corruption before it reaches you, and a good copy replaces the bad one.</li>
@@ -599,21 +601,34 @@ for ev, err := range sub.Events(ctx) {
 
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
-  <h2>Built by leaving things out.</h2>
-  <p class="sub">Every moving part can stall, fail or need tuning. So we asked of each one whether a database could do without it. These are the ones that went.</p>
-  <dl class="gone">
-    <div><dt><s>Query planner</s></dt><dd><b>Costs you can predict.</b> Your request names the key or index it uses. The server has nothing to guess, so a query can't switch to a slower plan overnight.</dd></div>
-    <div><dt><s>Row locks</s></dt><dd><b>Hot records stay fast.</b> A transaction arrives whole and takes its place in a log, which every node applies in the same order. Only transactions that span ranges of data lock their keys, and never while waiting for a client.</dd></div>
-    <div><dt><s>Second log</s></dt><dd><b>Less work per write.</b> Replicated databases often log a write twice, once to copy it and once to survive a crash. In Zeta one log does both, and one disk sync covers many writes.</dd></div>
-    <div><dt><s>Quorum reads</s></dt><dd><b>The latest value from one node.</b> Some systems ask several nodes to be sure. In Zeta each range of data has a leader, and a lease keeps any other node from taking over, so it can answer alone.</dd></div>
-    <div><dt><s>Helper services</s></dt><dd><b>One program to run.</b> Every node is the same. There's no separate coordinator, timestamp service or failover tool to install, watch and upgrade.</dd></div>
-  </dl>
-  <div class="left">
-    <h3>What's left is simple enough to simulate.</h3>
-    <div class="kp"><div><b>Keys</b><span>say what you want</span></div><div><b>Log</b><span>puts it in order, on several nodes</span></div><div><b>Engine</b><span>applies it and stores it</span></div></div>
-    <p>The core is deterministic: it has no clock, threads or network of its own. So our tests run whole clusters inside one process, crash them, split their network, skew their clocks, and check that no confirmed write is lost and no read is stale. Any run can be replayed exactly from a single number.</p>
+  <h2>The principles behind it.</h2>
+  <div class="prin">
+    <div><b>Keep it simple</b><span>No query planner, no second log, no helper services to run. Fewer parts that can stall, fail or need tuning.</span></div>
+    <div><b>Predictable over peak</b><span>A steady p99.9 beats a faster average. Every queue, retry and background job has a limit.</span></div>
+    <div><b>Explicit over magic</b><span>You name the key, the consistency and the transaction. The server never guesses.</span></div>
   </div>
-  <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a> and the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">benchmarks</a>.</p>
+  <div class="dst">
+    <h3>Testable by construction</h3>
+    <p>The core of Zeta is deterministic. It has no clock, threads or network of its own, so the same input always gives the same result. Our tests use that to run the real code as a whole cluster inside one process, on a simulated network, disk and clock.</p>
+    <ul>
+      <li><b>It breaks everything</b>Crashes in the middle of a write, torn disk blocks, lost and delayed messages, split networks, drifting clocks.</li>
+      <li><b>It checks everything</b>No confirmed write lost, no stale read, every copy identical, every result as a simple reference model predicts.</li>
+      <li><b>It repeats anything</b>One seed decides every event. Run it again and the same cluster fails in the same way, step for step.</li>
+    </ul>
+  </div>
+  <div class="eng">
+    <h4>Replication</h4>
+    <div><b>Multi-Raft</b><span>Data is divided into ranges, each its own Raft group with its own leader. Leaders spread over the nodes, so there's no single primary.</span></div>
+    <div><b>Operations in the log</b><span>The log holds requests, not results, and every replica applies them in the same order. Transactions within a range need no locks, so hot records stay fast.</span></div>
+    <div><b>Lease reads</b><span>A leader's lease ends before any other node could be elected. Until then it serves strong reads from its own copy, with no network round trip.</span></div>
+    <div><b>No clock service</b><span>Hybrid logical clocks order transactions across ranges, without atomic clocks or a timestamp server.</span></div>
+    <h4>Storage</h4>
+    <div><b>One log</b><span>The replication log is also the write-ahead log. A write is logged once per node, and one disk sync covers many ranges.</span></div>
+    <div><b>Its own LSM engine</b><span>Large values live in separate files, so compaction moves keys and small values only. It runs on a budget, to keep it out of your latency.</span></div>
+    <div><b>Versions by commit time</b><span>Every version carries its commit timestamp, so any replica can serve a consistent snapshot of a past moment.</span></div>
+    <div><b>Feeds from an index</b><span>Each keyspace keeps an index of its changes, updated in the same commit as the data. A consumer resumes from any replica.</span></div>
+  </div>
+  <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/EVOLUTION.md">every decision and why</a>.</p>
   <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
 </div></section>
 
@@ -754,17 +769,17 @@ for ev, err := range sub.Events(ctx) {
       if(RM)return settle();
       vis=vis.map(function(v,i){return up[i]?(v==='off'||v==='sync'?'sync':'on'):v==='off'?'off':'bad'});if(now&&vis.indexOf('bad')>=0)return fail();draw();
       if(vis.indexOf('bad')<0){timer=setTimeout(settle,1900);return}
-      timer=setTimeout(fail,1700)}
+      timer=setTimeout(fail,2600)}
     function fail(){vis=vis.map(function(v){return v==='bad'?'off':v});lead=lead.map(function(l){return l<0||vis[l]!=='on'?-1:l});draw();timer=setTimeout(settle,1700)}
-    /* while nobody interacts: one site down, back, two down, back, and so on; it holds for a moment after the pointer moves over it, for longer after a click, and under the keyboard focus */
+    /* while nobody interacts: one site down, back, two down, back, and so on; it holds for a moment after the pointer moves over it, for longer after a click, and under the keyboard focus. After a click it first brings every site back, so that each outage is seen from its start */
     var tour=[[1,1,1],[0,1,1],[1,1,1],[1,0,0]],k=0,hold=0,seen=false,next=0,say0=$('.say',m);
-    el.forEach(function(e,i){$('button',e).onclick=function(){hold=Date.now()+12000;say0.setAttribute('aria-live','polite');up[i]=up[i]?0:1;go(true)}});
+    el.forEach(function(e,i){$('button',e).onclick=function(){hold=Date.now()+12000;k=-1;say0.setAttribute('aria-live','polite');up[i]=up[i]?0:1;go(true)}});
     m.addEventListener('pointermove',function(e){if(e.pointerType==='mouse')hold=Math.max(hold,Date.now()+3000)});
     settle();
     if(!RM&&'IntersectionObserver' in window){
       new IntersectionObserver(function(es){var was=seen;seen=es[es.length-1].isIntersecting;if(seen&&!was)next=Date.now()+2000},{threshold:.4}).observe(m);
       setInterval(function(){var n=Date.now();if(!seen||document.hidden||n<hold||n<next||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
-        next=n+7200;say0.removeAttribute('aria-live');k=(k+1)%tour.length;up=tour[k].slice();go()},300)}})();
+        next=n+8200;say0.removeAttribute('aria-live');k=(k+1)%tour.length;if(!k&&up.join()==='1,1,1')k=1;up=tour[k].slice();go()},300)}})();
 
   /* latency over time, drawn live: the newest value is the dot at the right edge */
   (function(){var m=$('.lat'),cv=$('canvas',m),cx=cv.getContext('2d'),run=false,T=14.4,last=0,WIN=15,PER=5,DT=.05,lab=['unindexed query','stalled client','maintenance'],at=[1.1,1.75,.45];
@@ -815,7 +830,7 @@ for ev, err := range sub.Events(ctx) {
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.08});
-    $$('.card,.pf,.lab,.mini div,.perf,.gone>div,.left').forEach(function(e){e.classList.add('rv');io.observe(e)})}
+    $$('.card,.pf,.lab,.mini div,.perf,.prin>div,.dst,.eng div').forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
 </body>
