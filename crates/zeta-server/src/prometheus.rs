@@ -155,6 +155,12 @@ fn millis(ms: u64) -> f64 {
     ms as f64 / 1e3
 }
 
+/// Seconds from timestamp `ts` to `wall_ms`. None for 0, which a range has
+/// until its first commit: not a lag, let alone one since 1970.
+fn since(wall_ms: u64, ts: u64) -> Option<f64> {
+    (ts > 0).then(|| millis(wall_ms.saturating_sub(hlc::millis(ts))))
+}
+
 /// The page for this node.
 pub(crate) fn render(ctx: &Ctx) -> String {
     let mut page = Page::default();
@@ -505,10 +511,7 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
             Gauge,
             "How far the range's resolved timestamp trails this node's clock: how stale a \
              change feed or a read of it here can be (R-CDC-3).",
-            &|r| {
-                let ts = ctx.dbs[r].resolved_ts().ok()?;
-                lag(hlc::millis(ts))
-            },
+            &|r| since(wall_ms, ctx.dbs[r].resolved_ts().ok()?).map(Value::from),
         ),
         (
             "zeta_range_expiry_lag_seconds",
@@ -718,6 +721,15 @@ mod tests {
     use super::*;
     use crate::metrics::Histogram;
     use std::time::Duration;
+
+    // spec: R-OBS-1
+    #[test]
+    fn a_range_without_a_commit_has_no_lag() {
+        let wall_ms = 1_800_000_000_000;
+        let ts = hlc::from_millis(wall_ms - 1_500);
+        assert_eq!(since(wall_ms, ts), Some(1.5));
+        assert_eq!(since(wall_ms, 0), None);
+    }
 
     // spec: R-OBS-1
     #[test]
