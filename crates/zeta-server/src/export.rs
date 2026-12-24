@@ -16,7 +16,7 @@
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
@@ -34,6 +34,7 @@ use opentelemetry_sdk::trace::{
 };
 
 use crate::ctx::Ctx;
+use crate::logs::Outage;
 use crate::metrics;
 use crate::trace::{Finished, Span, random, target};
 
@@ -98,7 +99,7 @@ impl Exporter {
             to,
             url: url.to_string(),
             counts: counts.clone(),
-            failing: AtomicBool::new(false),
+            outage: Outage::every(10),
         })
         .with_batch_config(batches)
         .build();
@@ -302,7 +303,7 @@ struct Counted {
     to: opentelemetry_otlp::SpanExporter,
     url: String,
     counts: Arc<Counts>,
-    failing: AtomicBool,
+    outage: Outage,
 }
 
 impl SpanExporter for Counted {
@@ -317,17 +318,22 @@ impl SpanExporter for Counted {
         };
         count.fetch_add(n, Ordering::Relaxed);
         self.counts.waiting.fetch_sub(n, Ordering::Relaxed);
-        let before = self.failing.swap(failed, Ordering::Relaxed);
         match &sent {
-            Err(e) if !before => tracing::warn!(
-                collector = self.url,
-                error = %e,
-                "cannot send traces to the collector: dropping them"
-            ),
-            Ok(()) if before => {
-                tracing::info!(collector = self.url, "sending traces again");
+            Err(e) => {
+                if let Some(skipped) = self.outage.failed() {
+                    tracing::warn!(
+                        collector = self.url,
+                        error = %e,
+                        skipped,
+                        "cannot send traces to the collector: dropping them"
+                    );
+                }
             }
-            _ => {}
+            Ok(()) => {
+                if self.outage.worked() {
+                    tracing::info!(collector = self.url, "sending traces again");
+                }
+            }
         }
         sent
     }

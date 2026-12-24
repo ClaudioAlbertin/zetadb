@@ -2,10 +2,11 @@
 //! lasting fault would repeat is written once in a while, with a count of
 //! those left out, and an outage once when it starts and once when it ends.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Limits a line to one every so many seconds.
+#[derive(Debug)]
 pub(crate) struct Limiter {
     every: u64,
     /// The second it last allowed one.
@@ -25,10 +26,7 @@ impl Limiter {
     /// Whether to log now, and then how many lines were left out since the
     /// last.
     pub(crate) fn allow(&self) -> Option<u64> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        self.allow_at(now)
+        self.allow_at(seconds())
     }
 
     fn allow_at(&self, now: u64) -> Option<u64> {
@@ -49,18 +47,66 @@ impl Limiter {
     }
 }
 
+/// The time, in seconds.
+fn seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Something that is tried again and again: whether to say that it fails, and
+/// that it works again. Once for each outage, and seldom if it keeps coming
+/// and going.
+#[derive(Debug)]
+pub(crate) struct Outage {
+    said: AtomicBool,
+    limit: Limiter,
+}
+
+impl Outage {
+    pub(crate) const fn every(seconds: u64) -> Outage {
+        Outage {
+            said: AtomicBool::new(false),
+            limit: Limiter::every(seconds),
+        }
+    }
+
+    /// It failed. Whether to log that, and then how many failures were not
+    /// logged since the last.
+    pub(crate) fn failed(&self) -> Option<u64> {
+        self.failed_at(seconds())
+    }
+
+    fn failed_at(&self, now: u64) -> Option<u64> {
+        if self.said.load(Ordering::Relaxed) {
+            return None;
+        }
+        let skipped = self.limit.allow_at(now)?;
+        self.said.store(true, Ordering::Relaxed);
+        Some(skipped)
+    }
+
+    /// It worked. Whether to log that: only if the log says that it fails.
+    pub(crate) fn worked(&self) -> bool {
+        self.said.swap(false, Ordering::Relaxed)
+    }
+}
+
 /// Says when the link to another node comes and goes: once for each outage,
-/// however often it is dialed meanwhile.
+/// however often it is dialed meanwhile. A lost link is routine when a node
+/// restarts, so it is a warning only once it lasts.
 pub(crate) struct LinkLog {
     node: u64,
     addr: String,
-    /// What it said last, if anything.
-    said: Option<bool>,
+    /// Whether it said that the link is up, and since then not that it is lost.
+    up: bool,
+    /// Whether it warned of this outage.
+    warned: bool,
     down_since: Instant,
 }
 
 impl LinkLog {
-    /// A node that cannot be reached for this long is worth a line: longer
+    /// A node that cannot be reached for this long is worth a warning: longer
     /// than nodes started together take to find each other.
     const UNREACHABLE: Duration = Duration::from_secs(5);
     /// A connection that stands for this long has not been turned away.
@@ -70,27 +116,30 @@ impl LinkLog {
         LinkLog {
             node,
             addr: addr.to_string(),
-            said: None,
+            up: false,
+            warned: false,
             down_since: Instant::now(),
         }
     }
 
     /// Whether it still has to say that the link is up.
     pub(crate) fn unsettled(&self) -> bool {
-        self.said != Some(true)
+        !self.up
     }
 
     /// The connection has stood for [`LinkLog::SETTLED`].
     pub(crate) fn settled(&mut self) {
-        self.said = Some(true);
+        self.up = true;
+        self.warned = false;
         tracing::info!(node = self.node, addr = self.addr, "connected to a node");
     }
 
     /// The connection ended.
     pub(crate) fn lost(&mut self) {
-        if self.said == Some(true) {
-            self.said = Some(false);
-            tracing::warn!(
+        if self.up {
+            self.up = false;
+            self.down_since = Instant::now();
+            tracing::info!(
                 node = self.node,
                 addr = self.addr,
                 "lost the connection to a node: trying again"
@@ -100,8 +149,8 @@ impl LinkLog {
 
     /// It could not be dialed.
     pub(crate) fn failed(&mut self, e: &std::io::Error) {
-        if self.said.is_none() && self.down_since.elapsed() >= Self::UNREACHABLE {
-            self.said = Some(false);
+        if !self.up && !self.warned && self.down_since.elapsed() >= Self::UNREACHABLE {
+            self.warned = true;
             tracing::warn!(
                 node = self.node,
                 addr = self.addr,
@@ -127,5 +176,23 @@ mod tests {
         assert_eq!(l.allow_at(1011), None);
         // The clock was set back.
         assert_eq!(l.allow_at(500), Some(1));
+    }
+
+    // spec: R-OBS-2
+    #[test]
+    fn an_outage_is_said_once_and_seldom_if_it_comes_and_goes() {
+        let o = Outage::every(10);
+        assert!(!o.worked());
+        assert_eq!(o.failed_at(1000), Some(0));
+        assert_eq!(o.failed_at(1020), None);
+        assert!(o.worked());
+        assert!(!o.worked());
+        // It fails again, soon after a line that said so.
+        assert_eq!(o.failed_at(1021), Some(0));
+        assert!(o.worked());
+        assert_eq!(o.failed_at(1025), None);
+        // The log did not say that it failed, so not that it works either.
+        assert!(!o.worked());
+        assert_eq!(o.failed_at(1031), Some(1));
     }
 }

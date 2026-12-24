@@ -145,7 +145,7 @@ async fn probe_until_decided(cfg: &Config, listener: &TcpListener) -> Start {
                 Start::Wait => {
                     if said.elapsed() >= Duration::from_secs(10) {
                         let n = replies.iter().flatten().count();
-                        tracing::info!(
+                        tracing::warn!(
                             node = cfg.id,
                             answered = n,
                             peers = replies.len(),

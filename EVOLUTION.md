@@ -7545,3 +7545,23 @@ and writes the same format as before.
 - **Times are floating-point numbers now**, as everywhere in Prometheus. A sum of
   nanoseconds is exact up to 104 days, and beyond that to 16 digits.
 - It adds three small packages.
+
+## E-0247 · 2026-12-24 · Decision · A lost connection is a warning only if it lasts
+
+Affects: R-OBS-2, E-0243.
+
+Every line was held against the rule for its level. Most kept it; what changed:
+
+- **`lost the connection to a node` is INFO.** It came at once, so each planned
+  restart of a node raised a warning on every other. `cannot connect to a node`
+  is the warning, five seconds into the outage. Before, it was left out if the
+  loss had been logged.
+- **`waiting for every peer before founding the cluster` is WARN.** With a wrong
+  address among the peers a new node waits forever, and said so as if all were
+  well.
+- **A storage thread that cannot be started is logged then**, not when the node
+  stops.
+- **A collector that keeps failing and working again** logs that at most every
+  10 s, and storage work that keeps failing its error likewise.
+- **`slow request` stays INFO.** It explains one request, and one alone needs
+  nobody. Whether many are slow is for the metrics to say.

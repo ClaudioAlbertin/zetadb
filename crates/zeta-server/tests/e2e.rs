@@ -4879,7 +4879,8 @@ async fn a_failing_collector_holds_up_nothing() {
 }
 
 /// An operator learns from the logs of the others that a node went away and
-/// came back: a line for each, however often it is dialed in between.
+/// came back: a line for each, however often it is dialed in between. It is
+/// a warning only once it lasts, as a node that restarts goes away too.
 // spec: R-OBS-2
 #[tokio::test(flavor = "multi_thread")]
 async fn an_outage_of_a_node_is_logged_once() {
@@ -4916,6 +4917,10 @@ async fn an_outage_of_a_node_is_logged_once() {
     let mut again = start_nodes(vec![(3, node_config(3, &peers, &data))]).await;
     nodes.append(&mut again);
     wait_for("connected to a node", 4).await;
+    assert_eq!(lines("\"level\":\"WARN\""), 0);
+    nodes.remove(&3).unwrap().kill();
+    wait_for("cannot connect to a node", 2).await;
+    assert_eq!(lines("\"level\":\"WARN\""), 2);
 }
 
 /// Transactions across ranges slow down with storage as other writes do:

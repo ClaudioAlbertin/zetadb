@@ -1478,6 +1478,8 @@ The system tolerates, with no data loss:
     put events in order. WARN is for what may need attention if it lasts,
     ERROR for what does. A line left out by a rate limit is counted, and an
     outage is logged when it starts and when it ends, not while it lasts.
+    What happens in every restart, such as the loss of a connection to another
+    node, is a warning only once it lasts.
 - **R-OBS-4** [PROPOSED] (E-0242) The time a request takes is measured by
   **stage**, each named for what the request waits for: pacing, the queue,
   commit, apply, the read, confirming the lease, a lock, a timestamp to be
