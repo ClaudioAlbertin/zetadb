@@ -7,6 +7,8 @@
 
 [![CI](https://github.com/ClaudioAlbertin/zetadb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ClaudioAlbertin/zetadb/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/ClaudioAlbertin/zetadb/clients/go.svg)](https://pkg.go.dev/github.com/ClaudioAlbertin/zetadb/clients/go)
+[![Docker image](https://img.shields.io/badge/docker-ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/ClaudioAlbertin/zetadb/pkgs/container/zetadb)
+[![Helm chart](https://img.shields.io/badge/helm-ghcr.io-0F1689?logo=helm&logoColor=white)](https://github.com/ClaudioAlbertin/zetadb/pkgs/container/charts%2Fzeta)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Zeta is a distributed, strongly consistent key-value database, built to be the

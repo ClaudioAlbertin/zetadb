@@ -75,8 +75,8 @@ scripts/test-go.sh
 `internal/zetapb` is generated from the protocol's schema. After a change to the
 schema, run `scripts/gen-go-proto.sh`.
 
-To read the reference as your checkout has it:
+To read the reference as your checkout has it, from the root of the repository:
 
 ```bash
-go doc -http
+go doc -C clients/go -http
 ```
