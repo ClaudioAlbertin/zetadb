@@ -235,15 +235,17 @@ details .in{padding:20px 22px 22px}
 .say b{display:block;font:600 19px/1.35 var(--sans);letter-spacing:-.01em}
 .say span{font-size:14.5px;color:var(--mute)}
 .sis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;padding:14px 24px 18px}
-.si{display:flex;align-items:center;gap:14px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:12px 14px}
+.si{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:12px 14px}
 .si>div{flex:1;min-width:0}
 .si svg{flex:none;width:36px;height:42px}
 .si .fr{fill:var(--bg2);stroke:#4a5163;stroke-width:1.5}.si .sv{fill:#222836}.si .vt{stroke:#4a5163;stroke-width:1.5;stroke-linecap:round}.si .le{fill:var(--ok)}
-.si.lead .fr{stroke:var(--acc)}
 .si.off svg{opacity:.55}.si.off .le{fill:var(--bad)}
 .si b{display:block;font-weight:500;font-size:15.5px}
 .si .ro{display:block;font-size:13.5px;color:var(--mute)}
-.si.lead{border-color:var(--acc)}.si.lead .ro{color:var(--acc2)}
+.ks{list-style:none;padding:0;margin:0;flex:1 0 100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.ks li{font:12.5px/1 var(--mono);text-align:center;padding:6px 2px;border-radius:6px;border:1px solid var(--line);color:var(--dim)}
+.ks .ld{background:rgba(75,107,251,.2);border-color:var(--acc);color:var(--paper)}
+.si.off .ks{opacity:.5}
 .si.off{border-style:dashed;background:none}.si.off b{color:var(--dim)}.si.off .ro{color:var(--bad)}
 .si button{flex:none;font:500 13px var(--sans);color:var(--paper);background:rgba(243,241,236,.06);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
 .si button:hover{border-color:var(--mute)}
@@ -254,8 +256,8 @@ details .in{padding:20px 22px 22px}
 .does dt::before{content:"✓";display:inline-block;width:24px;color:var(--ok)}
 .does .no dt::before{content:"–";color:var(--str)}
 .does dd{font-size:14.5px;color:var(--mute);min-height:1.65em}
-@media(max-width:860px){.si{flex-direction:column;align-items:flex-start;gap:8px}}
-@media(max-width:620px){.say{padding:16px 16px 0}.say b{min-height:2.7em}.sis{gap:8px;padding:12px 16px 14px}.si{padding:12px 6px 8px;align-items:center;text-align:center}.si button{padding:6px 0;width:100%;font-size:12px;white-space:nowrap}.does{padding:4px 16px}.does div{grid-template-columns:1fr}.does dd{padding-left:24px;min-height:3.3em}}
+@media(max-width:860px){.si{gap:8px 10px}.si button{order:3;flex:1 0 100%}}
+@media(max-width:620px){.say{padding:16px 16px 0}.say b{min-height:2.7em}.sis{gap:8px;padding:12px 16px 14px}.si{padding:12px 6px 8px;flex-direction:column;text-align:center}.si .ks{flex:none;width:100%;grid-template-columns:1fr;gap:4px}.si .ks li{padding:4px 2px}.si button{flex:none;padding:6px 0;width:100%;font-size:12px;white-space:nowrap}.does{padding:4px 16px}.does div{grid-template-columns:1fr}.does dd{padding-left:24px;min-height:3.3em}}
 .rel .list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 44px;margin-top:22px}
 @media(max-width:760px){.rel .list{grid-template-columns:1fr}}
 
@@ -560,7 +562,7 @@ for ev, err := range sub.Events(ctx) {
   <div class="rel">
     <div class="model" id="rep">
       <div class="say"><b></b><span></span></div>
-      <div class="sis"><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site A</b><span class="ro"></span></div><button type="button">Take offline</button></div><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site B</b><span class="ro"></span></div><button type="button">Take offline</button></div><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site C</b><span class="ro"></span></div><button type="button">Take offline</button></div></div>
+      <div class="sis"><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site A</b><span class="ro"></span></div><button type="button">Take offline</button><ul class="ks"><li>users</li><li>orders</li><li>events</li></ul></div><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site B</b><span class="ro"></span></div><button type="button">Take offline</button><ul class="ks"><li>users</li><li>orders</li><li>events</li></ul></div><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site C</b><span class="ro"></span></div><button type="button">Take offline</button><ul class="ks"><li>users</li><li>orders</li><li>events</li></ul></div></div>
       <dl class="does"><div><dt>Writes</dt><dd></dd></div><div><dt>Reads</dt><dd></dd></div><div><dt>Follower reads</dt><dd></dd></div></dl>
     </div>
     <ul class="list">
@@ -707,21 +709,22 @@ for ev, err := range sub.Events(ctx) {
   addEventListener('resize',function(){if($('#pcr .sc'))scatter()});
 
   /* reliability: which sites are up decides what works */
-  (function(){var m=$('#rep'),el=[].slice.call($$('.si',m)),dd=$$('.does dd',m),up=[1,1,1],lead=0,
-      had=[0,1,2]; /* the sites that were up when a majority last was: one of them has every confirmed write */
+  (function(){var m=$('#rep'),el=[].slice.call($$('.si',m)),dd=$$('.does dd',m),up=[1,1,1],ks=['users','orders','events'];
     function names(l){return l.map(function(i){return 'ABC'[i]}).join(' and ')}
     function draw(){
-      var on=[0,1,2].filter(function(i){return up[i]}),off=[0,1,2].filter(function(i){return !up[i]}),ok=on.length>1,moved=false;
-      if(ok){if(!up[lead]||had.indexOf(lead)<0){lead=on.filter(function(i){return had.indexOf(i)>=0})[0];moved=true}had=on}
-      el.forEach(function(e,i){e.className='si'+(!up[i]?' off':ok&&i===lead?' lead':'');
-        $('.ro',e).textContent=!up[i]?'offline':!ok?'waiting':i===lead?'leader':'follower';
+      var on=[0,1,2].filter(function(i){return up[i]}),off=[0,1,2].filter(function(i){return !up[i]}),ok=on.length>1,
+          lead=ks.map(function(_,k){return [k,(k+1)%3,(k+2)%3].filter(function(i){return up[i]})[0]}); /* each keyspace has a preferred site, and gets it back when the site returns */
+      el.forEach(function(e,i){e.className='si'+(up[i]?'':' off');$('.ro',e).textContent=!up[i]?'offline':ok?'online':'waiting';
+        var mine=ks.filter(function(_,k){return ok&&lead[k]===i});
+        [].forEach.call($$('.ks li',e),function(c,k){c.className=ok&&lead[k]===i?'ld':''});
+        $('.ks',e).setAttribute('aria-label',mine.length?'Keyspaces here. This site leads '+mine.join(' and '):'Keyspaces here. This site leads none');
         var b=$('button',e);b.textContent=up[i]?'Take offline':'Bring back';b.setAttribute('aria-label',b.textContent+': site '+'ABC'[i])});
-      var L='Site '+'ABC'[lead],say=$('.say',m);
+      var say=$('.say',m);
       $('b',say).textContent=off.length===0?'Your data is in three places. Take one offline.':off.length===1?'Site '+names(off)+' is gone. Nothing is lost, and your app carries on.':off.length===2?'Only one site is left. Zeta pauses, and nothing is lost.':'Everything is down. Nothing is lost.';
-      $('span',say).textContent=off.length===0?'Each site is its own zone or region.':off.length===1?'When it returns, it catches up by itself.':'Bring '+(off.length===2?'one':'two')+' back and it carries on.';
+      $('span',say).textContent=off.length===0?'Each site leads a part of it, in blue.':off.length===1?'On return, it catches up and leads again.':'Bring '+(off.length===2?'one':'two')+' back and it carries on.';
       var t=[
         off.length===0?'A write is confirmed once two of the three sites have it on disk.':ok?'A write is confirmed once both remaining sites have it on disk.':'Paused. A write needs two sites to have it on disk.',
-        ok?L+(moved?' took over in a second or two, and':', the leader,')+' answers with the latest value.':on.length?'Paused. One site can\'t know if its value is the latest.':'Paused until two sites are back.',
+        !ok?(on.length?'Paused. One site can\'t know if its value is the latest.':'Paused until two sites are back.'):off.length?'Site '+'ABC'[lead[off[0]]]+' took over '+ks[off[0]]+' in a second or two. The rest never stopped.':'The site that leads a keyspace answers with the latest value.',
         ok?(off.length?'Either site':'Any site')+' answers, at most as far behind as you allow.':on.length?'Site '+names(on)+' answers until its copy is older than you allow.':'Paused until a site is back.'];
       t.forEach(function(x,i){dd[i].textContent=x;dd[i].parentNode.className=ok||(i===2&&on.length)?'':'no'})}
     /* while nobody interacts: one site down, back, two down, back, and so on; it holds under the pointer or the keyboard focus, and for a while after a click */
