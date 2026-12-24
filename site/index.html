@@ -589,12 +589,12 @@ for ev, err := range sub.Events(ctx) {
   </div>
 
   <div class="eng">
-    <div><b>Transactions as one log entry</b><span>A transaction arrives whole and, within a range, commits as a single log entry. It takes no locks, even on records many clients update at once. Across ranges, it's a two-phase commit.</span></div>
-    <div><b>Many Raft groups, one log</b><span>Each range replicates and elects its leader on its own. All of a node's ranges share one log, which is also the write-ahead log, so one disk sync covers many writes.</span></div>
-    <div><b>Strong reads from a lease</b><span>A leader confirms with a majority that it still leads, then answers reads alone for a while. The lease always ends before another node can take over.</span></div>
-    <div><b>Snapshots from any copy</b><span>Hybrid logical clocks order commits across ranges without a clock service. Closed timestamps tell a follower how far it's complete, so it can serve a consistent past state.</span></div>
-    <div><b>Its own LSM engine</b><span>1.2 to 2.2 times RocksDB's write rate in our tests. Large values live in separate blob files, so compaction rarely copies them.</span></div>
-    <div><b>Change feeds as an index</b><span>Each record has one feed entry, moved in the same commit as the record. There's no queue to fall out of step, and a consumer's copy is exact at every watermark.</span></div>
+    <div><b>Hot records stay fast</b><span>Many clients can sell the same item at once. Within a range, a transaction is one log entry that checks its conditions and applies its writes in order, so there are no row locks to queue for.</span></div>
+    <div><b>Retries never run twice</b><span>When a connection drops mid-write, did it happen? The client sends the write again under the same number, and the server returns the first answer instead of applying it twice.</span></div>
+    <div><b>Caches that can't drift</b><span>A change feed is updated in the same commit as the data. At every watermark, your cache or search index matches the database exactly, and a cursor resumes it after a crash.</span></div>
+    <div><b>Strong reads, no round trip</b><span>A leader holds a lease that always ends before another node can take over. So it answers from its own memory or disk, and the answer is never stale.</span></div>
+    <div><b>Serializable, on ordinary clocks</b><span>Transactions span machines without atomic clocks or a central timestamp server. If the node running one dies, another finishes or undoes it.</span></div>
+    <div><b>Written once, not twice</b><span>The replication log is also the write-ahead log, feeding an LSM engine of our own. In our tests it takes writes 1.2 to 2.2 times as fast as RocksDB.</span></div>
   </div>
   <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
   <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/EVOLUTION.md">every decision and why</a>.</p>
