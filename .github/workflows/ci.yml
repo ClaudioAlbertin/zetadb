@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
       # For the Go client's tests. The version is the oldest it supports.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: clients/go/go.mod
           cache-dependency-path: clients/go/go.sum
