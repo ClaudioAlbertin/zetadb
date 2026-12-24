@@ -44,8 +44,6 @@ h1 em{font-style:normal;color:var(--acc)}
 .btn{font:500 15px var(--sans);text-decoration:none;padding:11px 20px;border-radius:8px;border:1px solid var(--line);display:inline-flex;align-items:center;gap:9px}
 .btn.p{background:var(--paper);color:var(--bg);border-color:var(--paper)}
 .btn:hover{border-color:var(--paper)}
-.btn svg{width:17px;height:17px;fill:currentColor}
-@media(max-width:620px){.cta .gh{display:none}}
 
 section{padding:84px 0;border-top:1px solid var(--line)}
 section .wrap{position:relative}
@@ -343,7 +341,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 </svg></div>
   <h1>Predictably fast. <em>Hard to break.</em></h1>
   <p class="lede">Zeta is a distributed key-value database built for high throughput and low, steady latency. Every write is on disk in several data centers before it's confirmed, and nothing one client does can stall the rest.</p>
-  <div class="cta"><a class="btn p" href="#model">See how it works</a><a class="btn" href="#performance">See the numbers</a><a class="btn gh" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>View on GitHub</a></div>
+  <div class="cta"><a class="btn p" href="#model">See how it works</a><a class="btn" href="#performance">See the numbers</a></div>
   <div class="mini">
     <div><b>Fast, and stays fast</b><span>High throughput, a flat tail. No query, client or maintenance job can drag the rest down.</span></div>
     <div><b>Nothing lost</b><span>Synchronous replication across zones or regions, with automatic failover.</span></div>
