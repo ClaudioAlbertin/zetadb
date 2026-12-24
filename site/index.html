@@ -579,12 +579,12 @@ for ev, err := range sub.Events(ctx) {
     <div><b>Keep it simple</b><span>No query planner, no coordinator service, no clock servers. Fewer parts mean fewer stalls, fewer bugs and less to tune.</span></div>
     <div><b>Predictable over peak</b><span>A steady p99.9 beats a faster average. Every queue has a limit, so overload is refused instead of piling up.</span></div>
     <div><b>Explicit over magic</b><span>Clients name the key, the consistency and the transaction. The server never guesses.</span></div>
-    <div class="dst"><b>A whole cluster, simulated in one process</b>
-      <p>Time, disk, network and randomness reach the code through interfaces, so the simulator runs the real database, not a model of it. One seed decides everything that happens. A failure that would show up once a year in production becomes a bug that replays, step for step, until it's fixed.</p>
+    <div class="dst"><b>Tested in a simulated cluster</b>
+      <p>The worst bugs need bad timing, like a crash just as the network splits. On real machines that can take years to happen. So the tests run Zeta's real code as a whole cluster inside one program, where the clock, the disks and the network are simulated and can fail at any moment.</p>
       <ul>
-        <li><b>It breaks everything</b>Crashes in the middle of a write, half-written blocks, lost and delayed messages, network splits, drifting clocks.</li>
-        <li><b>It checks everything</b>No confirmed write lost, no stale read, every copy identical, every result as in a simple reference model.</li>
-        <li><b>It never forgets</b>Every change runs many seeds, and every seed that ever found a bug runs again.</li>
+        <li><b>Break it on purpose</b>Crashes in the middle of a write, lost messages, network splits and drifting clocks, in random combinations.</li>
+        <li><b>Check what's left</b>No confirmed write is lost, no read is stale, and all copies are identical.</li>
+        <li><b>Replay any failure</b>Each run is generated from one number. The same number gives exactly the same run, so even a rare bug can be repeated until it's fixed.</li>
       </ul></div>
   </div>
 
