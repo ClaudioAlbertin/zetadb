@@ -200,7 +200,7 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .pf p{font-size:14.5px;color:var(--mute)}
 .note{font-size:13.5px;color:var(--dim);margin-top:16px;max-width:52em}
 .note a{color:var(--mute)}
-.lat{position:relative;height:200px;border:1px solid var(--line);border-radius:8px;background:repeating-linear-gradient(#1a1e28 0 1px,transparent 1px 4px),var(--bg);overflow:hidden}
+.lat{position:relative;height:210px}
 .lat canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 .list{list-style:none;padding:0;margin-top:4px}
 .list li{color:var(--mute);padding:9px 0 9px 22px;position:relative}
@@ -781,33 +781,39 @@ for ev, err := range sub.Events(ctx) {
         next=n+7200;say0.removeAttribute('aria-live');k=(k+1)%tour.length;up=tour[k].slice();go()},300)}})();
 
   /* latency over time, drawn live: the newest value is the dot at the right edge */
-  (function(){var m=$('.lat'),cv=$('canvas',m),cx=cv.getContext('2d'),run=false,T=13.6,last=0,WIN=16,PER=5.5,DT=.035,lab=['unindexed query','stalled client','maintenance'],at=[1.2,1.5,.35];
-    function n1(t){return Math.sin(t*7.1)*.5+Math.sin(t*13.7+1)*.3+Math.sin(t*29.3+2)*.2}
+  (function(){var m=$('.lat'),cv=$('canvas',m),cx=cv.getContext('2d'),run=false,T=14.4,last=0,WIN=15,PER=5,DT=.05,lab=['unindexed query','stalled client','maintenance'],at=[1.1,1.75,.45];
+    function n1(t){return Math.sin(t*2.3)*.5+Math.sin(t*4.1+1)*.3+Math.sin(t*6.7+2)*.2}
+    function n2(t){return Math.sin(t*15.1)*.5+Math.sin(t*24.7+1)*.35+Math.sin(t*9.3+2)*.4}
     function sm(x){x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)}
-    function typ(t){var c=Math.floor(t/PER),p=t-c*PER,k=(c%3+3)%3,v=26+4.5*n1(t);
-      if(k===0&&p<2.4)v+=40*sm(p/.25)*sm((2.4-p)/.25)+9*n1(t*1.7);      /* a scan hogs the machine for a while */
-      else if(k===1&&p<2)v+=56*Math.pow(p/2,1.6)*sm((2-p)/.08)+3*n1(t*2); /* requests pile up behind held locks */
-      else if(k===2&&p<.7){var s=Math.sin(Math.PI*p/.7);v+=54*s*s}       /* a burst of maintenance */
+    function typ(t){var c=Math.floor(t/PER),p=t-c*PER,k=(c%3+3)%3,v=25+3*n1(t),e;
+      if(k===0&&p<2.2){e=sm(p/.35)*sm((2.2-p)/.35);v+=e*(44+7*n2(t))}            /* a scan hogs the machine for a while */
+      else if(k===1&&p<2.1){e=Math.pow(Math.min(1,p/1.85),2.2)*sm((2.1-p)/.22);v+=e*(60+3*n2(t))} /* requests pile up behind held locks */
+      else if(k===2&&p<.9)v+=52*Math.pow(Math.sin(Math.PI*p/.9),2);              /* a burst of maintenance */
       return v}
-    function zt(t){return 10+2.2*n1(t+9)}
-    function draw(){var dpr=devicePixelRatio||1,W=m.clientWidth,H=m.clientHeight,R=W-16,g;
+    function zt(t){return 9+1.1*n1(t*1.3+9)}
+    function draw(){var dpr=devicePixelRatio||1,W=m.clientWidth,H=m.clientHeight,R=W-14,B=H-20,g,i;
       if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr)}
       cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,W,H);
-      function X(t){return R-(T-t)/WIN*R}function Y(v){return H-8-v/100*(H-28)}
-      /* sampled at fixed times, so the lines slide instead of shimmering */
-      function path(f){cx.beginPath();cx.moveTo(X(T-WIN-DT),Y(f(T-WIN-DT)));for(var i=Math.ceil((T-WIN)/DT);i*DT<T;i++)cx.lineTo(X(i*DT),Y(f(i*DT)));cx.lineTo(R,Y(f(T)))}
-      cx.lineJoin='round';
-      path(typ);cx.lineTo(R,H);cx.lineTo(0,H);cx.closePath();g=cx.createLinearGradient(0,Y(85),0,Y(30));g.addColorStop(0,'rgba(255,110,110,.24)');g.addColorStop(1,'rgba(255,110,110,0)');cx.fillStyle=g;cx.fill();
-      path(typ);g=cx.createLinearGradient(0,Y(72),0,Y(36));g.addColorStop(0,'#ff7a7a');g.addColorStop(1,'#9AA0AE');cx.strokeStyle=g;cx.lineWidth=1.75;cx.stroke();
-      path(zt);cx.save();cx.shadowColor='rgba(76,111,255,.9)';cx.shadowBlur=9*dpr;cx.strokeStyle='#5d7dff';cx.lineWidth=2;cx.stroke();cx.restore();
-      var ph=RM?0:T%1.6/1.6,hot=typ(T)>54;
-      [[typ,hot?'255,122,122':'195,199,209'],[zt,'93,125,255']].forEach(function(d){var y=Y(d[0](T));
-        cx.fillStyle='rgba('+d[1]+','+.4*(1-ph)+')';cx.beginPath();cx.arc(R,y,4+8*ph,0,7);cx.fill();cx.fillStyle='rgb('+d[1]+')';cx.beginPath();cx.arc(R,y,3.5,0,7);cx.fill()});
-      /* a cause is named once its peak is drawn, and fades before it would be cut off */
-      cx.font='500 12px Inter, system-ui, sans-serif';cx.fillStyle='#ff8a8a';cx.textAlign='center';
+      function X(t){return R-(T-t)/WIN*R}function Y(v){return B-v/100*(B-14)}
+      cx.lineWidth=1;cx.strokeStyle='rgba(255,255,255,.055)';for(i=1;i<4;i++){var gy=Math.round(Y(i*25))+.5;cx.beginPath();cx.moveTo(0,gy);cx.lineTo(R,gy);cx.stroke()}
+      cx.strokeStyle='#2c3240';cx.beginPath();cx.moveTo(0,B+.5);cx.lineTo(R,B+.5);cx.stroke();
+      /* sampled at fixed times and joined by curves, so the lines slide without shimmering */
+      function path(f){var i0=Math.floor((T-WIN)/DT)-1,px=X(i0*DT),py=Y(f(i0*DT)),x,y;cx.beginPath();cx.moveTo(px,py);for(var i=i0+1;i*DT<T;i++){x=X(i*DT);y=Y(f(i*DT));cx.quadraticCurveTo(px,py,(px+x)/2,(py+y)/2);px=x;py=y}cx.quadraticCurveTo(px,py,R,Y(f(T)))}
+      cx.lineJoin=cx.lineCap='round';
+      path(typ);cx.lineTo(R,B);cx.lineTo(0,B);cx.closePath();g=cx.createLinearGradient(0,Y(85),0,Y(24));g.addColorStop(0,'rgba(240,124,124,.26)');g.addColorStop(1,'rgba(240,124,124,0)');cx.fillStyle=g;cx.fill();
+      path(typ);g=cx.createLinearGradient(0,Y(70),0,Y(32));g.addColorStop(0,'#f07c7c');g.addColorStop(1,'#8b91a1');cx.strokeStyle=g;cx.lineWidth=1.75;cx.stroke();
+      path(zt);cx.lineTo(R,B);cx.lineTo(0,B);cx.closePath();cx.fillStyle='rgba(76,111,255,.14)';cx.fill();
+      path(zt);cx.strokeStyle='#5d7dff';cx.lineWidth=2;cx.stroke();
+      var ph=RM?0:T%1.8/1.8,h=Math.max(0,Math.min(1,(typ(T)-34)/30)),mx=function(a,b){return Math.round(a+(b-a)*h)};
+      [[typ,mx(195,240)+','+mx(199,124)+','+mx(209,124)],[zt,'93,125,255']].forEach(function(d){var y=Y(d[0](T));
+        cx.fillStyle='rgba('+d[1]+','+.35*(1-ph)+')';cx.beginPath();cx.arc(R,y,3.5+7*ph,0,7);cx.fill();cx.fillStyle='rgb('+d[1]+')';cx.beginPath();cx.arc(R,y,3.5,0,7);cx.fill()});
+      /* the past fades out on the left */
+      cx.save();cx.globalCompositeOperation='destination-in';g=cx.createLinearGradient(0,0,W*.16,0);g.addColorStop(0,'rgba(0,0,0,0)');g.addColorStop(1,'#000');cx.fillStyle=g;cx.fillRect(0,0,W,H);cx.restore();
+      /* a cause is named over its peak once that is drawn, and fades before it would be cut off */
+      cx.font='500 12px Inter, system-ui, sans-serif';cx.textAlign='center';cx.fillStyle='#e9a3a3';
       for(var c=Math.floor((T-WIN)/PER);c<=Math.floor(T/PER);c++){var k=(c%3+3)%3,x=X(c*PER+at[k]),ls=W<400?lab[k].split(' '):[lab[k]],hw=Math.max.apply(0,ls.map(function(l){return cx.measureText(l).width}))/2;
-        cx.globalAlpha=Math.max(0,Math.min(1,(W-6-x-hw)/20,(x-hw-4)/20));ls.forEach(function(l,i){cx.fillText(l,x,18+i*14)})}
-      cx.globalAlpha=1}
+        cx.globalAlpha=Math.max(0,Math.min(1,(W-4-x-hw)/28,(x-hw-W*.04)/28));ls.forEach(function(l,i){cx.fillText(l,x,12+(i+(ls.length<2&&W<400?1:0))*14)})}
+      cx.globalAlpha=1;cx.font='400 12px Inter, system-ui, sans-serif';cx.fillStyle='#7d8396';cx.textAlign='right';cx.fillText('now',W-2,H-4)}
     function step(t){if(!run)return;T+=Math.min(100,t-last)/1000;last=t;draw();requestAnimationFrame(step)}
     draw();addEventListener('resize',draw);
     if(!RM&&'IntersectionObserver' in window)new IntersectionObserver(function(es){var on=es[es.length-1].isIntersecting;if(on&&!run){run=true;last=performance.now();requestAnimationFrame(step)}else if(!on)run=false},{threshold:.1}).observe(m)})();
