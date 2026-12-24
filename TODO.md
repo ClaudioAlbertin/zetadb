@@ -939,14 +939,23 @@ How to use it:
   patch; not traced further, so that they are the same gap is likely but
   unconfirmed.
 
-- T-089 · 2026-12-21 · The replication simulation fails at
-  `ZETA_SEED=305`: `replicated_group_is_consistent_under_faults` finds
-  node 1 at 23 160 ms seeing members `[1, 2, 3]` where the others see
-  `[1, 2, 65539]`, so a membership change has not reached it. It fails
-  the same way at 7665540, before the site and docs work, and the
-  nearest membership change is 064eb9c (a leader that applies its own
-  removal steps down). Caught by the full tier; not yet investigated.
-  Consensus logic, so a fix needs the owner's approval.
+- T-089 · 2026-12-21 · **Needs the owner (gated).** With `--ack memory`,
+  a group can stay without a leader for good. Found by the replication
+  simulation at `ZETA_SEED=305`, diagnosed 2026-12-24. A follower that
+  restarted after an unclean stop does not vote until it has relearned
+  what it may have lost, or has had no leader for `RECOVERY_TICKS`
+  election timeouts. That fallback never comes if it heard a leader
+  first and the leader then dies for good: `check_recovered` counts only
+  while no leader is known, and `tick_elapsed` holds back the election
+  timer whose end would make raft-rs forget the dead one. With two of
+  three voters up, no leader came within 30 simulated seconds in 100 of
+  100 seeds. Proposed fix: count from the last append or heartbeat of a
+  leader instead; then a leader came in all 100, and 1,600 seeds of the
+  simulation pass. Its cost: a recovering node cut off from a leader
+  that lives gives up as well, and may then vote with a short log, which
+  widens the gap of T-091. So decide the two together. The seed itself
+  passes since f2ade79, which changed the simulated crashes, so the fix
+  needs that scenario as its test.
 
 - T-063 · 2026-12-18 · Open points from the review of commit timestamps
   and versions (E-0123, E-0124):
