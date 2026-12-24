@@ -8375,7 +8375,7 @@ tasks at the same time. Past those, a start is dropped and the issue stays in
 Affects: R-CONS-1, R-CONS-7, R-TXN-7, R-VER-3, R-HA-2b.
 
 The range simulator now checks R-CONS-1 across ranges. Records carry
-versions, and every write a value of its own, so what clients saw gives
+versions, and every value names the transaction that wrote it, so what clients saw gives
 the order directly, as in Elle, and no search is needed. Real time counts
 between accesses that share a range, which permits exactly the anomaly of
 R-CONS-7. With clocks up to 250 ms apart, 60 of 512 runs had that anomaly

@@ -219,7 +219,7 @@ Still to do:
     transfer is one round trip with no conflicts: done (E-0076).
   - Global secondary indexes that stay consistent across ranges (R-DATA-10).
 - **Reads.** Multi-range strong reads, validated by a second pass (R-TXN-9).
-- **Verification.** A strict-serializability checker for cross-range
+- **Verification.** A checker of R-CONS-1 for cross-range
   transactions, with coordinator crashes injected. Today: a model-based
   test of coordinators and recoveries over a faulty network (one range
   per participant, no Raft), and a three-node e2e test that crashes the

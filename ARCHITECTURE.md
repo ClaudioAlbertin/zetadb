@@ -2058,7 +2058,7 @@ flowchart LR
   tests cover the check.
 
 **The serializability checker** needs no search: versions rise and every
-write has a value of its own, so what clients saw fixes which access comes
+value names its writer, so what clients saw fixes which access comes
 before which, and an order exists unless these form a cycle. A transaction
 whose coordinator died is settled by asking its ranges, as a recovery does.
 

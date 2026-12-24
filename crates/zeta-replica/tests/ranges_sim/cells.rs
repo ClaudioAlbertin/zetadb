@@ -1,8 +1,8 @@
 //! A load for checking the guarantee across ranges (R-CONS-1, R-VER-3):
 //! clients read and write a few cells in every range, alone and in
 //! cross-range transactions with conditions on what they saw, while others
-//! read all cells of all ranges in one snapshot. Every write has a value of
-//! its own, so that [`serialize::check`] can tell from what clients saw
+//! read all cells of all ranges in one snapshot. Every value names the
+//! access that wrote it, so that [`serialize::check`] can tell from what clients saw
 //! whether one order explains it all, but for the anomaly of R-CONS-7.
 //!
 //! It runs only where a test asks for it, so that other seeds replay

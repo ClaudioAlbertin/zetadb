@@ -4,8 +4,8 @@
 //! the spec promises.
 //!
 //! It is black-box, like [`crate::linearize`], but searches for no order.
-//! Records carry versions that only rise, and every write a value of its
-//! own, so what clients saw already says which transactions must come
+//! Records carry versions that only rise, and every value names the access
+//! that wrote it, so what clients saw already says which transactions must come
 //! before which:
 //! - the writer of a version before the writer of the record's next one;
 //! - the writer of a version before whoever read it;
