@@ -157,7 +157,7 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 /* performance */
 .perf{margin-top:36px;background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:24px}
 .sc{display:block;width:100%;height:auto}
-.sc .gl{stroke:#1f2430}.sc .ax{stroke:#3a4152}.sc .ld{stroke:#4a5163}
+.sc .gl{stroke:#1f2430}.sc .ax{stroke:#3a4152}.sc .ld{stroke:#4a5163}.sc .far{fill:none;stroke:#7d8396;stroke-width:1.25;stroke-linecap:round;stroke-linejoin:round}
 .sc text{font:12px Inter,system-ui,sans-serif;fill:#7d8396}
 .sc .pt text{fill:#b4b9c5;paint-order:stroke;stroke:var(--bg2);stroke-width:4px;stroke-linejoin:round}.sc .pt .nt{fill:#7d8396;font-size:11px}.sc .pt.z text{fill:#F3F1EC;font-weight:600}
 .wk{display:flex;gap:4px;margin:0 0 6px -10px;overflow-x:auto;scrollbar-width:none}
@@ -674,7 +674,9 @@ for ev, err := range sub.Events(ctx) {
   function axis(mx,k){var p=Math.pow(10,Math.floor(Math.log10(mx/k))),st=[1,2,2.5,5,10].map(function(m){return m*p}).filter(function(v){return v*k>=mx})[0],n=Math.ceil(mx/st-1e-9),t=[];for(var i=0;i<=n;i++)t.push(+(st*i).toPrecision(6));return t}
   function scatter(){
     var sl0=$('#pcr .wk')?$('#pcr .wk').scrollLeft:0,pts=S[wcur],VW=Math.max(280,Math.min(960,$('#pcr').clientWidth)),nar=VW<600,VH=nar?340:380,L=nar?42:46,R=nar?14:24,T=36,B=48;
-    var xt=axis(Math.max.apply(0,pts.map(function(q){return q[1]}))*1.04,nar?4:6),yt=axis(Math.max.apply(0,pts.map(function(q){return q[2]}))*1.04,5),xm=xt[xt.length-1],ym=yt[yt.length-1];
+    /* a p99 over six times the median would flatten the rest: it gets an arrow at the edge, with its value */
+    var ls=pts.map(function(q){return q[2]}).sort(function(a,b){return a-b}),md=(ls[(ls.length-1)>>1]+ls[ls.length>>1])/2,far=function(q){return q[2]>6*md},some=pts.some(far);
+    var xt=axis(Math.max.apply(0,pts.map(function(q){return q[1]}))*1.04,nar?4:6),yt=axis(Math.max.apply(0,pts.filter(function(q){return !far(q)}).map(function(q){return q[2]}))*(some?1.2:1.04),5),xm=xt[xt.length-1],ym=yt[yt.length-1];
     var X=function(v){return L+v/xm*(VW-L-R)},Y=function(v){return VH-B-v/ym*(VH-T-B)};
     var h='<div class="wk" role="group" aria-label="Workload">'+Object.keys(S).map(function(k){return '<button type="button" aria-pressed="'+(k===wcur)+'">'+k+'</button>'}).join('')+'</div>';
     h+='<svg class="sc" viewBox="0 0 '+VW+' '+VH+'" role="img" aria-label="Throughput against p99 latency for every system, '+wcur+'">';
@@ -683,17 +685,21 @@ for ev, err := range sub.Events(ctx) {
     h+='<text x="'+((L+VW-R)/2)+'" y="'+(VH-6)+'" text-anchor="middle">'+(nar?'throughput per second (more is better)':'throughput, operations per second (more is better)')+'</text>';
     h+='<text x="0" y="14">p99 latency, milliseconds (less is better)</text>';
     /* labels: beside the dot if there is room, else above it, higher up with a line to the dot */
-    var dots=pts.map(function(q){return [X(q[1]),Y(q[2])]}),boxes=[];
+    var dots=pts.map(function(q){return [X(q[1]),far(q)?T+8:Y(q[2])]}),boxes=[];
     function ov(a,b){return Math.max(0,Math.min(a[2],b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[3],b[3])-Math.max(a[1],b[1]))}
     function cost(b){var o=0;boxes.forEach(function(x){o+=ov(b,x)});dots.forEach(function(d){o+=ov(b,[d[0]-7,d[1]-7,d[0]+7,d[1]+7])});if(b[0]<L+3)o+=1e4;if(b[2]>VW)o+=1e4;if(b[1]<0||b[3]>VH-B-1)o+=1e4;return o}
     var out='';
     pts.slice().sort(function(a,b){return (b[0]==='Zeta')-(a[0]==='Zeta')||b[1]-a[1]}).forEach(function(q){
+      if(far(q)){var fx=X(q[1]),ft=fmt(q[2],1),fw=q[0].length*7+ft.length*6.2+6,fy,fl,fb=1e18;
+        for(var f=0;f<6;f++)[fx+8,fx-8-fw].forEach(function(px,n){var o=cost([px-2,T+1+f*17,px+fw+2,T+15+f*17])+f*.02+n*.01;if(o<fb){fb=o;fl=px;fy=T+1+f*17}});
+        boxes.push([fl-3,fy-1,fl+fw+3,fy+15],[fx-5,T,fx+5,fy+15]);
+        out+='<g class="pt"><title>'+q[0]+(q[3]?', '+q[3]:'')+': '+fmt(q[1])+', p99 '+ft+', off this scale</title><path class="far" d="M'+fx+' '+(fy+12)+'V'+(T+3)+'M'+(fx-2.75)+' '+(T+5.75)+'L'+fx+' '+(T+3)+'L'+(fx+2.75)+' '+(T+5.75)+'"/><text x="'+fl+'" y="'+(fy+11)+'">'+q[0]+'<tspan class="nt" dx="6">'+ft+'</tspan></text></g>';return}
       var z=q[0]==='Zeta',nt=q[3]||(NOTE[q[0]]?(nar?'in RAM':NOTE[q[0]]):''),x=X(q[1]),y=Y(q[2]),w=q[0].length*(z?7.6:7)+(nt?nt.length*6+6:0),yb=Math.min(y-7,VH-B-16),c=[[x+11,yb],[x-11-w,yb],[x-w/2,y-25]],best=1e18,k=0;
       for(var e=1;e<20;e++)c.push([x-w/2,y-25-e*8],[x-8,y-25-e*8],[x+8-w,y-25-e*8]);
       c.forEach(function(cc,n){var o=cost([cc[0]-2,cc[1],cc[0]+w+2,cc[1]+14])+n*.01;if(o<best){best=o;k=n}});
       var bx=c[k][0],by=c[k][1];boxes.push([bx-3,by-1,bx+w+3,by+15]);if(k>2){boxes.push([x-1,by+15,x+1,y]);h+='<line class="ld" x1="'+x+'" x2="'+x+'" y1="'+(by+16)+'" y2="'+y+'"/>'}
       out+='<g class="pt'+(z?' z':'')+'"><title>'+q[0]+(nt?', '+nt:'')+': '+fmt(q[1])+', p99 '+fmt(q[2],1)+'</title><circle cx="'+x+'" cy="'+y+'" r="14" fill="transparent"/><circle cx="'+x+'" cy="'+y+'" r="'+(z?7:5)+'" fill="'+(z?'#4C6FFF':'#7d8396')+'" stroke="#12151c" stroke-width="2"/><text x="'+bx+'" y="'+(by+11)+'">'+q[0]+(nt?'<tspan class="nt" dx="6">'+nt+'</tspan>':'')+'</text></g>'});
-    $('#pcr').innerHTML=h+out+'</svg>';
+    $('#pcr').innerHTML=h+out+'</svg>'+(some?'<p class="note">↑ Too slow for this scale: the arrow gives the actual p99.</p>':'');
     $$('#pcr .wk button').forEach(function(b){b.onclick=function(){wcur=b.textContent;scatter()}});$('#pcr .wk').scrollLeft=sl0}
   var lg0=$('#pclg').innerHTML;
   function view(m){if(m==='both'){press(pb,'p',m);$('#pclg').innerHTML='<span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i>others, one node each</span>';scatter()}else{$('#pclg').innerHTML=lg0;pc(m)}}
