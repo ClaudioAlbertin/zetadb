@@ -1,6 +1,6 @@
 # The client APIs, redesigned
 
-2026-12-24. **Approved** the same day (E-0224), with both recommendations
+2026-12-24. **Approved** the same day (E-0230), with both recommendations
 below. One shape for the Rust and Go client APIs before the first release
 fixes them. Builds on a review of both clients as of E-0222 and on the
 examples on the website. Everything here is **[analysis]**. None of it changes the server or the protocol.
@@ -103,7 +103,7 @@ db.txn()
     .await?;
 ```
 
-The same operations go to `WriteMany` and `Load` (now `WriteAll`, E-0230).
+The same operations go to `WriteMany` and `Load` (now `WriteAll`, E-0236).
 
 **Reads.** `Get` takes a primary key or a key of a unique index, so there is
 no `GetBy`; so does the `Require` of a transaction. Writes take a primary key

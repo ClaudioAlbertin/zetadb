@@ -297,7 +297,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     whole value is `v`, byte for byte. `v` may be as long as a value
     (§2.3). A condition that fails reports the record's current version,
     not its value.
-- **R-API-11** [PROPOSED] **Put, insert and update** (E-0224). Client
+- **R-API-11** [PROPOSED] **Put, insert and update** (E-0230). Client
   libraries offer the `put` of §3.1 as three calls, whose names say what
   becomes of a record that exists:
   - `put` replaces it whole: the value, the index keys, of which it keeps
@@ -1559,7 +1559,7 @@ tier.
 | Q-19 | Backups and point-in-time recovery: required before anyone runs critical production data on Zeta | — | Open |
 | Q-20 | Multi-tenancy, isolation, quotas and metering for managed offerings | §1.3 | Open, later; must not be ruled out |
 | Q-21 | Idempotent requests, so that a retry after a timeout never applies a write twice | §3.1 | Proposed: sessions with remembered replies, R-API-6 (E-0075) |
-| Q-22 | Licence: permissive or source-available. This affects whether cloud providers adopt Zeta. The owner decides. | — | Decided: MIT (E-0228) |
+| Q-22 | Licence: permissive or source-available. This affects whether cloud providers adopt Zeta. The owner decides. | — | Decided: MIT (E-0234) |
 | Q-23 | Online upgrades and compatibility of the on-disk and wire formats across versions | §5, §3.4 | Open |
 | Q-24 | Across regions: how standby regions replicate (per range or per node, log shipping or learners), how failover is decided, and when it ships | §6.4 | Open: R-HA-6 sets the targets |
 | Q-25 | Deferred indexes, filled in after the write is acknowledged | §2.1 | Open (idea) |

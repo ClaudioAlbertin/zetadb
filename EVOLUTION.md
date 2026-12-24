@@ -7051,7 +7051,7 @@ E-0219 says that nodes accept anything from each other. Exactly: Raft's
 messages up to protobuf's 2 GiB, and requests passed on up to what the
 highest setting allows.
 
-## E-0224 · 2026-12-24 · Decision · The client APIs are redesigned before the first release
+## E-0230 · 2026-12-24 · Decision · The client APIs are redesigned before the first release
 
 The owner approved [proposals/client-api.md](proposals/client-api.md) after
 going through it call by call. Affects R-API-11 (new), R-WIRE-6.
@@ -7071,9 +7071,9 @@ going through it call by call. Affects R-API-11 (new), R-WIRE-6.
   clients in one commit, for the form of the API alone. What a call does
   changes in both at once.
 
-## E-0225 · 2026-12-24 · Decision · The Rust client is an API over a raw layer
+## E-0231 · 2026-12-24 · Decision · The Rust client is an API over a raw layer
 
-The Rust half of E-0224. Applications now depend on `zeta-client` alone; its
+The Rust half of E-0230. Applications now depend on `zeta-client` alone; its
 types and errors are its own, without the parts of the protocol that never
 reach a caller (`NotLeader`, `SessionExpired`, `Locked`, `NotResolved`).
 Affects R-WIRE-6.
@@ -7101,7 +7101,7 @@ Affects R-WIRE-6.
 - A timeout of more than 49 days, `Duration::MAX` included, is taken as 49
   days, the most the protocol can say. It used to overflow and panic.
 
-## E-0226 · 2026-12-24 · Decision · A subscription's cursor records its key bounds
+## E-0232 · 2026-12-24 · Decision · A subscription's cursor records its key bounds
 
 Resuming a subscription with a wider range of keys than it began with was
 accepted, and never delivered the records that the first one had left out:
@@ -7114,7 +7114,7 @@ the cursor and refuse it with others. Affects R-CDC-4.
 - **Alternative: take the bounds from the cursor.** Then a resume need not
   name them, but one that named others would have to be refused all the same.
 
-## E-0227 · 2026-12-24 · Decision · Reads that need not be strong follow the live nodes
+## E-0233 · 2026-12-24 · Decision · Reads that need not be strong follow the live nodes
 
 A client sent them to its seeds alone, so with one seed address (a Kubernetes
 Service, usually) one node served them all. `prefer_zone` listed a zone's
@@ -7132,7 +7132,7 @@ supersedes the client's side of E-0155.
   that hashes highest together with what it asks for, not to a position in the
   list, which every change would have shifted.
 
-## E-0228 · 2026-12-21 · Decision · Zeta is MIT licensed
+## E-0234 · 2026-12-21 · Decision · Zeta is MIT licensed
 
 Affects: Q-22.
 
@@ -7141,7 +7141,7 @@ side: anyone may use, change and offer Zeta, cloud providers included,
 as long as the copyright notice travels with it. The text is in
 `LICENSE`, and every crate declares it through the workspace.
 
-## E-0229 · 2026-12-24 · Discovery · A pause a caller can cut short is a point in time
+## E-0235 · 2026-12-24 · Discovery · A pause a caller can cut short is a point in time
 
 Affects: R-CDC-1, R-WIRE-6.
 
@@ -7163,9 +7163,9 @@ poll. What is kept across calls is now the time of the next poll.
   each waited patiently for what it had called. A new call that waits needs
   a test in which its caller drops the future or ends the context.
 
-## E-0230 · 2026-12-24 · Decision · Bulk calls take their arguments as the others do
+## E-0236 · 2026-12-24 · Decision · Bulk calls take their arguments as the others do
 
-Affects: R-API-8, R-WIRE-6. Amends E-0225.
+Affects: R-API-8, R-WIRE-6. Amends E-0231.
 
 The bulk calls had shapes of their own. The owner chose to align them:
 
