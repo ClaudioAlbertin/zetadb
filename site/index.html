@@ -84,18 +84,26 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .vs li.n::before{content:"−";color:var(--dim)}
 .vs li b{color:var(--paper);font-weight:500}
 
-/* record table */
-.recwrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px;margin-top:36px;background:var(--bg)}
-.rec{width:100%;border-collapse:collapse;font:13px/1.5 var(--mono);min-width:640px}
-.rec caption{text-align:left;font:500 11px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--dim);padding:14px 14px 4px}
-.rec th{font:500 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--acc);text-align:left;padding:10px 14px;border-bottom:1px solid var(--line)}
-.rec td{padding:10px 14px;border-bottom:1px solid var(--line);color:var(--mute);vertical-align:top}
-.rec tr:last-child td{border-bottom:0}
-.rec td:first-child{color:var(--paper)}
-.parts{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-top:18px}
-@media(max-width:760px){.parts{grid-template-columns:1fr 1fr}}
-.parts div{font-size:14px;color:var(--mute)}
-.parts b{display:block;color:var(--paper);font-weight:500;font-size:14.5px;margin-bottom:2px}
+/* data model */
+.model{border:1px solid var(--line);border-radius:12px;margin-top:36px;background:var(--bg2);overflow:hidden}
+.model .top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 20px;padding:14px 16px 4px}
+.model .ord{font-size:13.5px;color:var(--mute)}
+.model .scroll{overflow-x:auto;background:var(--bg)}
+.rec{width:100%;border-collapse:collapse;font:13px/1.5 var(--mono);min-width:760px}
+.rec th{width:22%;font:500 14.5px var(--sans);color:var(--paper);text-align:left;vertical-align:top;padding:14px 16px 12px;border-bottom:1px solid var(--line)}
+.rec th:first-child{width:29%}.rec th:nth-child(2){width:33%}.rec th:nth-child(3){width:16%}
+.rec th small{display:block;font:400 13px/1.45 var(--sans);color:var(--mute);margin-top:2px}
+.rec td{padding:9px 16px;color:var(--mute);white-space:nowrap}
+.rec td i{font-style:normal}
+.rec tbody tr{opacity:.5}
+.rec tbody tr.on{opacity:1;background:rgba(76,111,255,.13)}
+.rec tr.on td:first-child{box-shadow:inset 2px 0 var(--acc)}
+.rec tr.on td{color:#d8dcea}
+.model[data-w="0"] tr.on td:first-child,.model[data-w="1"] tr.on td:first-child i,.model[data-w="2"] tr.on td:last-child{color:var(--acc2)}
+.how{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:8px 28px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+.how pre{font:14px/1.6 var(--mono);color:#aeb4c2;overflow-x:auto;margin:0}
+.how p{font-size:14px;line-height:1.5;color:var(--mute);min-height:42px;display:flex;align-items:center}
+@media(max-width:760px){.how{grid-template-columns:1fr}.how p{min-height:63px}.how pre{white-space:pre-wrap;font-size:12.5px;min-height:40px}}
 
 /* labs */
 .lab{background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:24px;display:flex;flex-direction:column;gap:14px}
@@ -111,19 +119,19 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .out b{color:var(--paper);font-weight:500}
 .snip{font:12.5px/1.6 var(--mono);color:#aeb4c2;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px 14px;white-space:pre;overflow-x:auto;margin:0}
 
-.ex{margin-top:30px}
-.ex .rows{position:relative;overflow:hidden;transition:max-height .5s ease}
-.ex.fold .rows::after{content:"";position:absolute;left:0;right:0;bottom:0;height:34px;background:linear-gradient(rgba(13,15,20,0),var(--bg) 90%);pointer-events:none}
-.ex h3:has(.more){cursor:pointer}
-.ex .more{width:22px;height:22px;margin:0;padding:0;border-radius:50%;border:1px solid var(--line);background:var(--bg2);color:var(--acc2);display:grid;place-items:center;cursor:pointer;transition:border-color .2s,color .2s}
-.ex .more:hover{border-color:var(--acc);color:var(--paper)}
-.ex .more svg{width:12px;height:12px;transition:transform .3s}
-.ex:not(.fold) .more svg{transform:rotate(180deg)}
-.ex h3{display:flex;align-items:center;gap:10px;font:500 12px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--acc);margin:0 0 8px}
+.exs{margin-top:28px;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.exs details{margin:0;border:0;border-radius:0}
+.exs details+details{border-top:1px solid var(--line)}
+.exs .ex summary:focus-visible{border-radius:0}
+.ex summary b{flex:0 0 160px;font-weight:600}
+.ex summary span{flex:1;min-width:0;font-weight:400;font-size:14.5px;color:var(--mute)}
+.ex .rows{padding:0 22px}
+.ex .r:first-child{border-top:0}
+@media(max-width:620px){.ex summary{flex-wrap:wrap;gap:2px 12px}.ex summary b{flex:1}.ex summary span{order:3;flex:0 0 100%}}
 .ex .r{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.7fr);gap:10px 36px;align-items:start;padding:18px 0;border-top:1px solid var(--line)}
 @media(max-width:920px){.ex .r{grid-template-columns:1fr}}
 .ex .d{font-size:14.5px;color:var(--mute)}
-.ex .d b{display:block;color:var(--paper);font-weight:500;font-size:15.5px;margin-bottom:2px}
+.ex .d b{display:block;color:var(--paper);font-weight:500;font-size:14.5px;margin-bottom:2px}
 .ex pre{font:12.5px/1.65 var(--mono);color:#aeb4c2;background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:12px 16px;overflow-x:auto;margin:0}
 [hidden]{display:none!important}
 
@@ -199,12 +207,15 @@ canvas.tr{width:100%;height:150px;display:block;background:var(--bg);border:1px 
 .list li b{color:var(--paper);font-weight:500}
 .split{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:center;margin-top:40px}
 @media(max-width:860px){.split{grid-template-columns:1fr}}
-details{margin-top:16px;border:1px solid var(--line);border-radius:12px;background:var(--bg2)}
-details summary{cursor:pointer;padding:16px 22px;font:500 15px var(--sans);list-style:none;display:flex;justify-content:space-between;gap:12px}
+details{margin-top:16px;border:1px solid var(--line);border-radius:12px;background:var(--bg);overflow:hidden}
+details summary{cursor:pointer;padding:16px 22px;font:600 15.5px var(--sans);background:var(--bg2);align-items:center;list-style:none;display:flex;justify-content:space-between;gap:12px}
 details summary::-webkit-details-marker{display:none}
 details summary::after{content:"+";color:var(--acc);font:500 18px var(--mono)}
 details[open] summary::after{content:"–"}
-details .in{padding:0 22px 22px}
+details[open] summary{border-bottom:1px solid var(--line)}
+details summary:hover{background:#171b24}
+details summary:focus-visible{outline:2px solid var(--acc);outline-offset:-2px;border-radius:12px}
+details .in{padding:20px 22px 22px}
 .scroll{overflow-x:auto}
 .tbl{border-collapse:collapse;width:100%;min-width:780px;font-size:14px}
 .tbl th{font:500 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--dim);text-align:left;padding:0 12px 10px 0}
@@ -358,24 +369,29 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 <section id="model"><div class="wrap">
   <div class="eyebrow">Data model</div>
   <h2>Keys, values and indexes. That's the whole model.</h2>
-  <p class="sub">Each value lives under a primary key in a keyspace, with a version and the index keys your code gives it.</p>
-  <div class="recwrap"><table class="rec">
-    <caption>keyspace “orders”</caption>
-    <thead><tr><th>primary key</th><th>value</th><th>version</th><th>index keys</th></tr></thead>
-    <tbody>
-      <tr><td>(c41e…9a, 0193a7…e2)</td><td class="s">{"item":"lamp","total":89}</td><td>3</td><td>status ("open")</td></tr>
-      <tr><td>(c41e…9a, 0193b1…07)</td><td class="s">{"item":"desk","total":420}</td><td>1</td><td>status ("paid")</td></tr>
-      <tr><td>(e9a2…41, 0193c0…5d)</td><td class="s">{"item":"chair","total":150}</td><td>5</td><td>status ("open")</td></tr>
-    </tbody></table></div>
-  <div class="parts">
-    <div><b>Primary key</b>A tuple of typed parts, here a user and an order UUID. Values are stored in its order.</div>
-    <div><b>Value</b>Bytes, up to 1 MiB. JSON, protobuf, anything.</div>
-    <div><b>Version</b>Bumped on every change, for “only if nobody wrote since”.</div>
-    <div><b>Index keys</b>Set by your code, updated atomically with the value.</div>
+  <p class="sub">Each value lives under a primary key in a keyspace. Find it by that key, read it with its neighbours, or come in through an index.</p>
+  <div class="model" id="dm" data-w="0">
+    <div class="top"><div class="tabs" role="group" aria-label="Way to read"><button type="button" aria-pressed="true">By key</button><button type="button" aria-pressed="false">By prefix</button><button type="button" aria-pressed="false">By index</button></div><span class="ord">keyspace “orders”, <span id="dmo">sorted by primary key</span></span></div>
+    <div class="how" aria-live="polite"><pre><code id="dmc">db.Get(ctx, "orders", zeta.Key("ada", orderID))</code></pre><p id="dmt">One key, one record.</p></div>
+    <div class="scroll"><table class="rec">
+      <thead><tr>
+        <th>Primary key<small>A tuple of typed parts, here a user and an order UUID.</small></th>
+        <th>Value<small>Any bytes: JSON, protobuf, up to 1 MiB.</small></th>
+        <th>Version<small>Changes with every write.</small></th>
+        <th>Index keys<small>Set by your code, along with the value.</small></th>
+      </tr></thead>
+      <tbody>
+      <tr class="on"><td>(<i>"ada"</i>, 0193a7…e2)</td><td>{"item":"lamp","total":89}</td><td>3</td><td>status <i>"open"</i></td></tr>
+      <tr><td>(<i>"ada"</i>, 0193b1…07)</td><td>{"item":"desk","total":420}</td><td>1</td><td>status <i>"paid"</i></td></tr>
+      <tr><td>(<i>"ada"</i>, 0193c8…4b)</td><td>{"item":"rug","total":210}</td><td>2</td><td>status <i>"open"</i></td></tr>
+      <tr><td>(<i>"ben"</i>, 0193c0…5d)</td><td>{"item":"chair","total":150}</td><td>5</td><td>status <i>"open"</i></td></tr>
+      <tr><td>(<i>"cleo"</i>, 0193b9…31)</td><td>{"item":"shelf","total":75}</td><td>1</td><td>status <i>"paid"</i></td></tr>
+      </tbody></table></div>
   </div>
 
-  <div class="ex">
-    <h3>Setting up<button type="button" class="more" aria-expanded="false" aria-label="Show how to set up" title="Show how to set up"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
+  <div class="exs">
+  <details class="ex">
+    <summary><b>Setting up</b><span>Connect, create keyspaces</span></summary>
     <div class="rows">
     <div class="r"><div class="d"><b>Connect</b>Any node will do: the client finds the others, and follows the data when it moves.</div><pre><code>db, err := zeta.Connect(ctx, "10.0.0.1:7400", "10.0.0.2:7400")</code></pre></div>
     <div class="r"><div class="d"><b>Create keyspaces</b>A keyspace is a named set of values, like a table without columns: your code decides what a value holds. Creating one names its indexes and whether it keeps a change feed, and that is all the schema there is.</div><pre><code>db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"))
@@ -386,9 +402,9 @@ db.CreateKeyspace(ctx, "orders",
     zeta.ChangeFeed(),
 )</code></pre></div>
     </div>
-  </div>
-  <div class="ex">
-    <h3>Writing<button type="button" class="more" aria-expanded="false" aria-label="Show how to write" title="Show how to write"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
+  </details>
+  <details class="ex">
+    <summary><b>Writing</b><span>Insert, update, put, increment, delete, transaction, batch</span></summary>
     <div class="rows">
     <div class="r"><div class="d"><b>Insert</b>Creates a record, and fails if it exists. The value and its index entries change together, and a unique index refuses a second account with the same email.</div><pre><code>db.Insert(ctx, "users", zeta.Key(userID), profile,
     zeta.IndexKey("email", "ada@example.com"),
@@ -425,9 +441,9 @@ for _, r := range results {
     }
 }</code></pre></div>
     </div>
-  </div>
-  <div class="ex">
-    <h3>Reading<button type="button" class="more" aria-expanded="false" aria-label="Show how to read" title="Show how to read"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
+  </details>
+  <details class="ex">
+    <summary><b>Reading</b><span>Get one or many, scan by key or index, read from any copy</span></summary>
     <div class="rows">
     <div class="r"><div class="d"><b>Get one record</b>By its primary key, here the user and the order.</div><pre><code>order, err := db.Get(ctx, "orders", zeta.Key(userID, orderID))</code></pre></div>
     <div class="r"><div class="d"><b>Get by a unique key</b>The same call, with a key from a unique index.</div><pre><code>user, err := db.Get(ctx, "users", zeta.IndexKey("email", "ada@example.com"))</code></pre></div>
@@ -450,9 +466,9 @@ for _, r := range results {
 
 stock, err := relaxed.Get(ctx, "stock", zeta.Key(itemID))</code></pre></div>
     </div>
-  </div>
-  <div class="ex">
-    <h3>Following changes<button type="button" class="more" aria-expanded="false" aria-label="Show how to follow changes" title="Show how to follow changes"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
+  </details>
+  <details class="ex">
+    <summary><b>Following changes</b><span>Subscribe to every write</span></summary>
     <div class="rows">
     <div class="r"><div class="d"><b>Subscribe to every order</b>Get every value's current state, then every change after it. At each watermark your copy, a cache, a search index or another service, matches Zeta exactly, and its saved cursor resumes the feed where it stopped.</div><pre><code>sub := db.Subscribe(ctx, []string{"orders"}, zeta.FromBeginning())
 for ev, err := range sub.Events(ctx) {
@@ -467,6 +483,7 @@ for ev, err := range sub.Events(ctx) {
     }
 }</code></pre></div>
     </div>
+  </details>
   </div>
   <p class="note">The examples use the Go client, and most leave out error handling. The guides for <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client-go.md">Go</a> and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client-rust.md">Rust</a> cover the whole API.</p>
 
@@ -628,12 +645,19 @@ for ev, err := range sub.Events(ctx) {
     return out+esc(src.slice(last))}
   $$('pre code').forEach(function(e){e.innerHTML=hl(e.textContent)});
 
-  /* folded example lists: only the first title shows, fading out */
-  var PEEK=44;
-  $$('.ex').forEach(function(ex){var rows=$('.rows',ex),b=$('.more',ex);if(!rows||!b)return;var label=b.getAttribute('aria-label');
-    function set(open){ex.classList.toggle('fold',!open);b.setAttribute('aria-expanded',open);b.setAttribute('aria-label',open?'Show less':label);b.title=b.getAttribute('aria-label');rows.style.maxHeight=(open?rows.scrollHeight:PEEK)+'px'}
-    set(false);$('h3',ex).onclick=function(){var open=ex.classList.contains('fold');set(open);if(!open)ex.scrollIntoView({block:'nearest'})};
-    addEventListener('resize',function(){set(!ex.classList.contains('fold'))})});
+  /* data model: what each way to read finds, in the order it reads it */
+  (function(){var m=$('#dm'),body=$('tbody',m),trs=[].slice.call($$('tr',body)),bs=$$('.tabs button',m);
+    var ways=[
+      {c:'db.Get(ctx, "orders", zeta.Key("ada", orderID))',t:'One key, one record.',o:'sorted by primary key',on:[0],s:[0,1,2,3,4]},
+      {c:'db.Scan(ctx, "orders", zeta.KeyPrefix("ada"))',t:'Keys that begin alike are neighbours, so all of Ada\'s orders are one short read.',o:'sorted by primary key',on:[0,1,2],s:[0,1,2,3,4]},
+      {c:'db.Scan(ctx, "orders", zeta.IndexPrefix("status", "open"))',t:'An index is a second order over the same records. Every open order is a neighbour here.',o:'sorted by index “status”',on:[0,2,3],s:[0,2,3,1,4]}];
+    function show(k){var w=ways[k];
+      m.setAttribute('data-w',k);
+      bs.forEach(function(b,i){b.setAttribute('aria-pressed',i===k)});
+      w.s.forEach(function(i){body.appendChild(trs[i])});
+      trs.forEach(function(r,i){r.classList.toggle('on',w.on.indexOf(i)>=0)});
+      $('.scroll',m).scrollLeft=k===2?999:0;$('#dmc').innerHTML=hl(w.c);$('#dmt').textContent=w.t;$('#dmo').textContent=w.o}
+    bs.forEach(function(b,i){b.onclick=function(){show(i)}});show(0)})();
 
   /* performance chart */
   var W=[['Transactions on hot records','several records each, some updated by many clients at once',18.3,2.0,8.5,387.6],['Read','one record by key',189.6,71.6,1.0,1.8],['Insert','with two indexes',33.6,24.1,5.6,23.5],['Update','one record',27.1,10.1,12.4,38.7],['Mixed','mostly reads',46.8,34.7,5.6,34.2],['Range scan','100 records by index',5.9,7.9,21.7,82.7]];
@@ -753,7 +777,7 @@ for ev, err := range sub.Events(ctx) {
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.08});
-    $$('.card,.pf,.lab,.toy,.prin div,.eng div,.mini div,.ex .r,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
+    $$('.card,.pf,.lab,.toy,.prin div,.eng div,.mini div,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
 </body>
