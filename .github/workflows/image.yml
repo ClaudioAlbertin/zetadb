@@ -9,6 +9,11 @@ name: Image
 # fits. Each is built on a runner of its own architecture, since building
 # Rust under emulation takes too long, and pushed without a tag. The tags
 # are set once both exist, so none ever lacks a platform.
+#
+# The Helm chart follows, to oci://ghcr.io/claudioalbertin/charts/zeta, once
+# the image it installs is there: version `0.0.0-main` (chart versions must
+# be semantic, so not just `main`), replaced by every push to main, and
+# `X.Y.Z` for a version tag.
 on:
   push:
     branches: [main]
@@ -74,11 +79,12 @@ jobs:
           retention-days: 1
 
   publish:
-    name: tag
+    name: tag, push the chart
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/digests
@@ -104,3 +110,16 @@ jobs:
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf "$IMAGE@sha256:%s " *)
+      # The chart's appVersion is the image tag it installs by default.
+      - name: push the chart
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            app=${GITHUB_REF_NAME#v} version=$app
+          else
+            app=main version=0.0.0-main
+          fi
+          helm package deploy/helm/zeta --version "$version" --app-version "$app" -d "$RUNNER_TEMP"
+          helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          helm push "$RUNNER_TEMP/zeta-$version.tgz" oci://ghcr.io/claudioalbertin/charts

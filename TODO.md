@@ -489,8 +489,8 @@ How to use it:
   and a node drain under load, and measure the blip against R-HA-4;
   (2) zone detection (R-K8S-3): done (E-0149), shown on the status page
   and in metrics; nothing places by zone yet; (3) done: CI publishes the
-  image to ghcr.io on pushes to main and version tags, for
-  linux/amd64 and linux/arm64;
+  image and the chart to ghcr.io on pushes to main and version tags, the
+  image for linux/amd64 and linux/arm64;
   (4) done: structured logs (E-0147); (5) done: queue depths,
   background-work time, writes paced, resolved-timestamp lag (E-0147);
   (6) a second volume for the log (T-005).

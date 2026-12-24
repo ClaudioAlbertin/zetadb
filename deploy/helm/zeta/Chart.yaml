@@ -4,3 +4,6 @@ description: Zeta, a replicated key-value database, as one StatefulSet.
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
+# Links the published package to its repository.
+sources:
+  - https://github.com/ClaudioAlbertin/zetadb

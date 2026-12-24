@@ -124,12 +124,16 @@ ranges to a peer first, so clients see no errors.
 The Helm chart in `deploy/helm/zeta` runs a cluster as one StatefulSet:
 
 ```bash
-helm install zeta deploy/helm/zeta --set image.tag=main
+helm install zeta oci://ghcr.io/claudioalbertin/charts/zeta --version 0.0.0-main
 ```
 
-The chart pulls the published image; `image.tag` defaults to the chart's
-`appVersion`, which exists once that version is released. Set
-`image.repository` to use an image of your own. On a local cluster with
+CI publishes the chart along with the image, and each chart installs the
+image it was published with: version `0.0.0-main` the latest build of
+the main branch, and `X.Y.Z` that release. Without `--version`, Helm takes
+the newest release; there is none yet. Set `image.repository` and
+`image.tag` to use an image of your own. From a clone of the repository,
+`deploy/helm/zeta` works in place of the address, with
+`--set image.tag=main`. On a local cluster with
 one machine, add
 `--set spread.zones=ScheduleAnyway,spread.nodes=ScheduleAnyway`, or the
 pods are not all scheduled.
