@@ -8408,3 +8408,34 @@ What is left is mostly messages between nodes, which is replication's to change.
 Tried and dropped: having healthy followers report their storage debt (E-0079)
 less often. It saved little, and a report or two lost would have made a leader
 forget a healthy follower and slow writes down for the sake of another.
+
+## E-0280 · 2026-12-24 · Decision · GitHub issues replace TODO.md
+
+Affects: CLAUDE.md, TODO.md (deleted), E-0274.
+
+Open work was in two places: next steps as issues, the rest in TODO.md. All of
+it is issues now, and agents open one for whatever they put off or notice, in
+Backlog, where new issues land by themselves. Parallel agents also no longer
+edit the same file.
+
+Each entry was checked against the code first. T-018 was done, as were parts of
+others. Documents, code and older entries keep the old numbers:
+
+T-003 is #57, T-004 is #58, T-005 is #59, T-006 is #60, T-007 is #61, T-008 is
+#62, T-009 is #65, T-012 is #68, T-013 is #69, T-014 is #99, T-015 is #101,
+T-019 is #70, T-021 is #33, T-023 is #100, T-024 is #66, T-025 is #67, T-026 is
+#78, T-027 is #77, T-028 is #76, T-029 is #75, T-030 is #74, T-031 is #73, T-032
+is #72, T-033 is #71, T-035 is #21, T-038 is #23, T-039 is #24, T-040 is #25,
+T-041 is #22, T-042 is #32, T-043 is #31, T-044 is #30, T-045 is #29, T-046 is
+#28, T-047 is #26, T-048 is #27, T-050 is #47, T-053 is #49, T-054 is #46, T-056
+is #53, T-058 is #52, T-059 is #50, T-060 is #51, T-061 is #20, T-062 is #64,
+T-063 is #98, T-064 is #16, T-065 is #18, T-066 is #17, T-067 is #19, T-068 is
+#54, T-069 is #55, T-071 is #15, T-072 is #12, T-073 is #35, T-074 is #44, T-075
+is #45, T-076 is #36, T-078 is #42, T-079 is #43, T-080 is #41, T-082 is #40,
+T-084 is #37, T-085 is #39, T-086 is #38, T-087 is #11, T-088 is #10, T-089 is
+#56 (on the gateway), T-090 is #9, T-092 is #97, T-094 is #96, T-096 is #90,
+T-097 is #95, T-098 is #92, T-099 is #94, T-100 is #86, T-102 is #79, T-103 is
+#80, T-105 is #85, T-106 is #81, T-107 is #14, T-108 is #13, T-109 is #84, T-110
+is #83, T-112 is #82, T-113 is #93, T-114 is #87, T-115 is #48, T-116 is #63,
+T-117 is #89, T-118 is #91, T-119 is #102, T-120 is #34, T-121 is #103, T-122 is
+#104, T-123 is #105, T-124 is #106, T-125 is #88.

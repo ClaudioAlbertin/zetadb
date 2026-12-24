@@ -230,7 +230,8 @@ is the specification, and approve a short list of high-stakes changes.
 | [SPEC.md](SPEC.md) | What Zeta is. It wins over the code and the tests. |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the code is built today. |
 | [EVOLUTION.md](EVOLUTION.md) | Why things are as they are: decisions, discoveries and dead ends. |
-| [ROADMAP.md](ROADMAP.md), [TODO.md](TODO.md) | The stages, and the concrete next steps. |
+| [ROADMAP.md](ROADMAP.md) | The stages and their status. |
+| [Issues](https://github.com/ClaudioAlbertin/zetadb/issues) | The concrete next steps, deferred work and known problems. |
 | [CLAUDE.md](CLAUDE.md) | The rules agents follow, including how to test and commit. |
 
 Building needs `protoc` and Rust, whose version is pinned in

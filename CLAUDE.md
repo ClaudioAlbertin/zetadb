@@ -15,9 +15,9 @@ Humans own the **intent** (the spec) and approve the changes listed in
 5. **[ARCHITECTURE.md](ARCHITECTURE.md)** says how the code is built today.
    Update it in the same change as any structural code change.
 6. **[ROADMAP.md](ROADMAP.md)** lists the stages and their status.
-   **[TODO.md](TODO.md)** lists the concrete next steps, deferred work and
-   issues noticed in passing. Read it at the start of a session; add to it
-   instead of dropping anything you defer or notice.
+   **[GitHub issues](https://github.com/ClaudioAlbertin/zetadb/issues)** hold
+   the concrete next steps, deferred work and problems noticed in passing.
+   Open one instead of dropping anything you defer or notice (see "Issues").
 7. **[research/](research/README.md)** records what we learned from other
    systems and from components we might adopt. It informs decisions and
    never overrides the spec.
@@ -88,6 +88,28 @@ measured.
    goes in `proposals/<name>.md` instead, listed in
    [proposals/README.md](proposals/README.md), with the same dating and
    markings.
+
+## Issues
+
+Open an issue for whatever you put off, leave out or notice and do not fix
+now, without asking.
+
+- **Search first,** closed issues too, and comment on the one that is there.
+- **One issue per item.** The title says what should be done. The text says
+  what and why, and names the requirements (R-…) and entries (E-…) it relates
+  to. One line per paragraph, never hard-wrapped. The repository is public:
+  no private data.
+- **Labels:** `needs-approval` if the owner has to decide or approve
+  something, `benchmark` if it needs measuring. Never `agent`, `needs-you` or
+  `needs-review`, which steer the board (E-0274, E-0276).
+- **Leave it in Backlog,** where new issues land. The owner decides what is
+  next.
+- **Work that finishes an issue** says `Closes #<number>` in the commit
+  message or the pull request. If something remains, open an issue for that.
+- In Claude's cloud sessions only REST works: `gh api`, not `gh issue`.
+
+A number like T-108 in code or documents is from the former TODO.md. E-0280
+lists the issue for each.
 
 ## Client libraries
 

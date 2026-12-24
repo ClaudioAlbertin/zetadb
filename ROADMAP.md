@@ -136,7 +136,7 @@ Not done, carried forward:
   as they arrive and installed in one commit (E-0077).
 - ~~A **linearizability checker** (R-VER-3)~~: done for the simulator
   (E-0074), black-box. Still to do: record histories from real clusters
-  (TODO T-024); client sessions now settle unknown outcomes (E-0075).
+  (T-024); client sessions now settle unknown outcomes (E-0075).
 - **Failover benchmark** with injected latency between zones.
 - The real-directory `Vfs` and the server loop are covered only by e2e
   tests, not by the simulator.
