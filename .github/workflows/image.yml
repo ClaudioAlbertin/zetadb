@@ -1,12 +1,14 @@
 name: Image
 
 # Builds the zeta-server image (deploy/Dockerfile) and publishes it to the
-# GitHub Container Registry as ghcr.io/<owner>/<repository>:
+# GitHub Container Registry as ghcr.io/claudioalbertin/zetadb:
 #   - every push to main: tags `main` and `sha-<short sha>`;
 #   - every version tag vX.Y.Z: tags `X.Y.Z` and `X.Y`, which the Helm
 #     chart's default (its appVersion) pulls.
-# linux/amd64 only for now: building Rust for arm64 under emulation takes
-# too long for the free runners.
+# Every tag covers linux/amd64 and linux/arm64; Docker picks the one that
+# fits. Each is built on a runner of its own architecture, since building
+# Rust under emulation takes too long, and pushed without a tag. The tags
+# are set once both exist, so none ever lacks a platform.
 on:
   push:
     branches: [main]
@@ -20,10 +22,21 @@ permissions:
   contents: read
   packages: write
 
+env:
+  # Lowercase, as image names must be; the Helm chart names it too.
+  IMAGE: ghcr.io/claudioalbertin/zetadb
+
 jobs:
-  publish:
-    name: build and push
-    runs-on: ubuntu-latest
+  build:
+    name: build ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -36,19 +49,58 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ env.IMAGE }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      # The digest is handed to the next job as the name of an empty file.
+      - env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: tag
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
           tags: |
             type=ref,event=branch
             type=sha
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      # metadata-action leaves its tags in DOCKER_METADATA_OUTPUT_JSON.
+      - working-directory: ${{ runner.temp }}/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "$IMAGE@sha256:%s " *)

@@ -13,8 +13,8 @@ yet keep data in it that exists nowhere else.
 - **One binary**, `zeta-server`, built with
   `cargo build --release -p zeta-server`, or the container image. CI
   publishes it as `ghcr.io/claudioalbertin/zetadb`: tag `main` for the
-  latest build of the main branch, and `X.Y.Z` for each release
-  (linux/amd64). To build it yourself:
+  latest build of the main branch, and `X.Y.Z` for each release,
+  each for linux/amd64 and linux/arm64. To build it yourself:
 
   ```bash
   docker build -f deploy/Dockerfile -t zeta:dev .
@@ -38,6 +38,13 @@ memory for speed is the block cache (`--cache-mb`, 256 MiB by default).
 
 ```bash
 zeta-server --listen 0.0.0.0:7400 --data /var/lib/zeta
+```
+
+Or in a container, with nothing to build:
+
+```bash
+docker run -d --name zeta -p 127.0.0.1:7400:7400 -v zeta:/data \
+  ghcr.io/claudioalbertin/zetadb:main
 ```
 
 A single node is one replica of every range. It is durable on its own
@@ -122,7 +129,10 @@ helm install zeta deploy/helm/zeta --set image.tag=main
 
 The chart pulls the published image; `image.tag` defaults to the chart's
 `appVersion`, which exists once that version is released. Set
-`image.repository` to use an image of your own.
+`image.repository` to use an image of your own. On a local cluster with
+one machine, add
+`--set spread.zones=ScheduleAnyway,spread.nodes=ScheduleAnyway`, or the
+pods are not all scheduled.
 
 Clients connect to the Service `zeta.<namespace>.svc:7400` (in general
 `<release>-zeta`, or the release's name if it contains "zeta"). For now
