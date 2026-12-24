@@ -10,7 +10,6 @@ use prost::Message;
 use zeta_core::{BatchOp, CrossOp, CrossOutcome, Error, TxnOutcome, coord};
 use zeta_proto::{self as wire, pb};
 use zeta_replica::Reply;
-use zeta_replica::membership::slot_of;
 
 use crate::ctx::Ctx;
 use crate::logs::Limiter;
@@ -60,7 +59,7 @@ pub(crate) async fn sweep_stale(ctx: Arc<Ctx>) {
         tokio::time::sleep(SWEEP_EVERY).await;
         let older_than = now_ms().saturating_sub(STALE_AFTER.as_millis() as u64);
         for (range, cursor) in cursors.iter_mut().enumerate() {
-            if ctx.leaders[range].load(Ordering::Relaxed) != ctx.id {
+            if !ctx.leads(range as u32) {
                 *cursor = None;
                 continue;
             }
@@ -234,13 +233,12 @@ async fn cross_at(
     deadline: Instant,
 ) -> Result<CrossOutcome, Error> {
     use pb::response::Result as R;
-    let leader = ctx.leaders[range as usize].load(Ordering::Relaxed);
-    if leader != ctx.id {
+    if !ctx.leads(range) {
         // The leader if known, then every other node: one that does not
         // lead the range names the leader if it knows it. A node may not
-        // know the leader of a range that has been quiet since it started.
-        let own = slot_of(ctx.id);
-        let mut tries: Vec<String> = ctx.peer_addr(slot_of(leader)).into_iter().collect();
+        // know the leader for up to a second after it started.
+        let own = ctx.cfg.id;
+        let mut tries: Vec<String> = ctx.leader_addr(range).into_iter().collect();
         for (slot, a) in &ctx.cfg.peers {
             if *slot != own && !tries.contains(a) {
                 tries.push(a.clone());

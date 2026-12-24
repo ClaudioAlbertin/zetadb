@@ -3692,7 +3692,8 @@ type TopologyResponse struct {
 	MaxRequestBytes uint64 `protobuf:"varint,4,opt,name=max_request_bytes,json=maxRequestBytes,proto3" json:"max_request_bytes,omitempty"`
 	// Whether this node leads each range. A range's requests are its
 	// leader's to refuse: too large for another node, one may still go to
-	// the leader.
+	// the leader. With a keyspace it does not know, the node first makes
+	// sure that it still leads the meta range, and says no if it cannot.
 	Leads         []bool `protobuf:"varint,5,rep,packed,name=leads,proto3" json:"leads,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -3766,7 +3767,8 @@ func (x *TopologyResponse) GetLeads() []bool {
 type Placement struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
-	// Unset: the node knows no such keyspace (yet).
+	// Unset: the node knows no such keyspace (yet). From the node that
+	// leads the meta range (`leads`), it means that there is none.
 	Range         *uint32 `protobuf:"varint,2,opt,name=range,proto3,oneof" json:"range,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -20,6 +20,7 @@ use zeta_replica::raft::prelude::Message as RaftMessage;
 
 use crate::ctx::Ctx;
 use crate::join::{MAX_PROBE_FRAME, send_probe_reply};
+use crate::leads::Announced;
 use crate::logs::{Limiter, LinkLog};
 use crate::metrics::{Dropped, Gauges, Link, Refused};
 use crate::queue::{Input, Working};
@@ -31,6 +32,7 @@ use crate::{metrics, trace};
 pub(crate) enum PeerMsg {
     Raft(u32, RaftMessage),
     Peer(u32, ipb::PeerMessage),
+    Leads(ipb::Leads),
 }
 
 pub(crate) fn node_frame(body: Body) -> ipb::NodeFrame {
@@ -152,6 +154,7 @@ pub(crate) fn spawn_peer(
     ranges: u32,
     hlc: Arc<Hlc>,
     gauges: Arc<Gauges>,
+    announced: Arc<Announced>,
 ) -> Peer {
     let (tx, mut rx) = mpsc::channel::<PeerMsg>(4096);
     let up = Arc::new(AtomicBool::new(false));
@@ -188,6 +191,8 @@ pub(crate) fn spawn_peer(
             let (mut rd, mut wr) = stream.split();
             let mut scratch = [0u8; 64];
             up.store(true, Relaxed);
+            // The peer may just have started, and know no leader.
+            announced.changed.notify_one();
             let settled = tokio::time::sleep(LinkLog::SETTLED);
             tokio::pin!(settled);
             loop {
@@ -260,6 +265,7 @@ fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
             )),
         ),
         PeerMsg::Peer(r, m) => (r, Kind::Peer(m)),
+        PeerMsg::Leads(l) => (0, Kind::Leads(l)),
     };
     let m = ipb::ReplicaMessage {
         range,
@@ -437,6 +443,10 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                         .map(|m| Input::Raft(range, m))
                         .ok(),
                     Some(Kind::Peer(p)) => Some(Input::Peer(range, p)),
+                    Some(Kind::Leads(l)) => {
+                        ctx.announced.hear(l);
+                        continue;
+                    }
                     None => None,
                 };
                 match input {
@@ -535,6 +545,7 @@ mod tests {
             1,
             Arc::new(zeta_core::hlc::Hlc::logical()),
             Arc::new(Gauges::new(1)),
+            Arc::new(Announced::new(1)),
         );
         let (first, _) = l.accept().await.unwrap();
         // It says so while it is connected (R-OBS-1).
@@ -562,6 +573,7 @@ mod tests {
             1,
             Arc::new(zeta_core::hlc::Hlc::logical()),
             Arc::new(Gauges::new(1)),
+            Arc::new(Announced::new(1)),
         );
         let mut accepted = 0;
         let end = tokio::time::Instant::now() + Duration::from_millis(1000);

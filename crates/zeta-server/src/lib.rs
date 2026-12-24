@@ -36,6 +36,7 @@ mod driver;
 mod export;
 mod forward;
 mod join;
+mod leads;
 mod logs;
 mod logwriter;
 mod metrics;
@@ -70,6 +71,7 @@ use crate::datadir::{
 };
 use crate::export::Exporter;
 use crate::join::{announce, identity};
+use crate::leads::{Announced, announce_leads};
 use crate::logs::Limiter;
 use crate::net::{accept_connections, spawn_peer};
 use crate::queue::{Admission, Input, RAFT_HEADROOM, Router};
@@ -91,11 +93,12 @@ pub struct Server {
     /// The log writer's way to wake the replica threads; it lives as long
     /// as the server.
     _wake: Arc<Vec<smpsc::SyncSender<Input>>>,
-    leaders: Arc<Vec<AtomicU64>>,
+    ctx: Arc<Ctx>,
     id: u64,
     announce: Option<tokio::task::JoinHandle<()>>,
     zone_report: Option<tokio::task::JoinHandle<()>>,
     removal_check: Option<tokio::task::JoinHandle<()>>,
+    leads: tokio::task::JoinHandle<()>,
     deletions: tokio::task::JoinHandle<()>,
     stale_sweep: tokio::task::JoinHandle<()>,
     /// `Ack::Memory`: what a graceful stop needs to leave the log durable
@@ -265,12 +268,20 @@ impl Server {
         // The clock of read gates and the pacer.
         let epoch = Instant::now();
         let gauges = Arc::new(metrics::Gauges::new(threads as usize));
+        let announced = Arc::new(Announced::new(cfg.all_ranges()));
         let mut peer_tx = BTreeMap::new();
         for (&id, a) in &cfg.peers {
             if id != cfg.id {
                 peer_tx.insert(
                     id,
-                    spawn_peer(id, a.clone(), cfg.all_ranges(), hlc.clone(), gauges.clone()),
+                    spawn_peer(
+                        id,
+                        a.clone(),
+                        cfg.all_ranges(),
+                        hlc.clone(),
+                        gauges.clone(),
+                        announced.clone(),
+                    ),
                 );
             }
         }
@@ -295,7 +306,8 @@ impl Server {
             pacer: std::sync::Mutex::new(Pacer::new()),
             epoch,
             gates,
-            leaders: leaders.clone(),
+            leaders,
+            announced,
             quorum_debt: Arc::new((0..threads).map(|_| Default::default()).collect()),
             forwarder: forward::Forwarder::new(cfg.all_ranges(), gauges.clone()),
             metrics: metrics::Metrics::default(),
@@ -318,7 +330,7 @@ impl Server {
             book: Arc::default(),
             slow_log: Limiter::every(1),
             exporter: exporter.clone(),
-            links: peer_tx.iter().map(|(s, p)| (*s, p.up.clone())).collect(),
+            peers: peer_tx.clone(),
             cfg,
         });
         driver::spawn_threads(&ctx, store, rxs, wake_queued, &peer_tx, single)?;
@@ -329,6 +341,7 @@ impl Server {
         // one removed while down hears it from nobody else.
         let removal_check =
             (!ctx.cfg.peers.is_empty()).then(|| tokio::spawn(check_removed(ctx.clone())));
+        let leads = tokio::spawn(announce_leads(ctx.clone()));
         let deletions = tokio::spawn(limit_deletions(ctx.clone()));
         let stale_sweep = tokio::spawn(sweep_stale(ctx.clone()));
         let zone_report = ctx
@@ -340,7 +353,7 @@ impl Server {
             Some(addr) => admin::listen(addr, ctx.clone()).await,
             None => None,
         };
-        let accept = tokio::spawn(accept_connections(listener, ctx));
+        let accept = tokio::spawn(accept_connections(listener, ctx.clone()));
         let (admin, admin_addr) = admin.unzip();
         let clean_stop = recovery.map(|recovery| CleanStop {
             recovery,
@@ -355,12 +368,13 @@ impl Server {
             accept,
             input,
             exporter,
-            leaders,
+            ctx,
             _wake: wake_tx,
             id,
             announce,
             zone_report,
             removal_check,
+            leads,
             deletions,
             stale_sweep,
         })
@@ -372,11 +386,14 @@ impl Server {
         self.id
     }
 
-    /// The id of a range's leader as this node knows it, 0 if none.
+    /// The number of the node leading a range as far as this node knows, 0
+    /// if it does not.
     pub fn leader_of(&self, range: u32) -> u64 {
-        self.leaders
-            .get(range as usize)
-            .map_or(0, |l| l.load(Ordering::Relaxed))
+        if range < self.ctx.cfg.all_ranges() {
+            self.ctx.leader(range)
+        } else {
+            0
+        }
     }
 
     /// Stop gracefully: hand leadership to a follower first (R-HA-4).
@@ -419,9 +436,14 @@ impl Server {
             &self.zone_report,
             &self.removal_check,
         ];
-        for task in [&self.accept, &self.deletions, &self.stale_sweep]
-            .into_iter()
-            .chain(optional.into_iter().flatten())
+        for task in [
+            &self.accept,
+            &self.leads,
+            &self.deletions,
+            &self.stale_sweep,
+        ]
+        .into_iter()
+        .chain(optional.into_iter().flatten())
         {
             task.abort();
         }

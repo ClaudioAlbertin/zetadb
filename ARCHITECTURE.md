@@ -137,7 +137,7 @@ the snapshot is fresh enough (§3.4).
 | replica threads | One per core, and no more than there are ranges. Each batches its ranges' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). |
 | log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs. With `--ack memory`, jobs count as written once queued. |
 | storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). |
-| peer tasks | One outgoing connection per peer, with a bounded queue (4096). A full queue drops messages; Raft retransmits. |
+| peer tasks | One outgoing connection per peer, with a bounded queue (4096). A full queue drops messages; Raft retransmits, and leaders announce themselves again. |
 | `Store` | Holds one `Replica` per range (§3.2). |
 | `Replica` | The raft-rs `RawNode` for one range, plus Zeta's read lease, proposal bookkeeping and apply. |
 | `RaftLog` | One range's handle on the node's segmented, CRC-checked log (`raft-*.log` on a `Vfs`). The log is the node's only fsynced write-ahead log. |
@@ -158,7 +158,7 @@ flowchart TD
   LDR --> SRV{"does this node<br/>lead the range?"}
   SRV -->|"yes"| RUN["serve it"]
   SRV -->|"no, no_forward set"| NL["answer NOT_LEADER<br/>with the leader's address"]
-  SRV -->|"no, flag not set"| FWD["forward once to the leader"]
+  SRV -->|"no, flag not set"| FWD["forward once to the leader last announced"]
   NL -->|"client retries"| LDR
 ```
 
@@ -170,12 +170,26 @@ from the client's zone are E-0155. A scan sent to any node sends all its
 pages, the first included, to one node, picked by a hash of the scan
 request, because that node holds the scan's snapshot (E-0152).
 
-On the server side (`forward.rs`, R-WIRE-2):
+On the server side, three rules say where a request goes (`leads.rs`,
+`find` in `request.rs`, R-WIRE-2, E-0256):
 
-- A node that does not lead a request's range forwards it to the leader it
-  knows of, over one multiplexed connection per peer, keeping the
-  request's deadline and origin. With no leader known it answers
-  `NotLeader`.
+1. The node leading its range runs it.
+2. Any other node forwards it, once, to the leader that last announced
+   itself.
+3. A node that does not know the keyspace first asks the meta range's
+   leader where it is, with a topology request.
+
+- Leaders announce themselves: each tells every node which ranges it
+  leads, their terms, and which directory version each range has installed.
+  It does so when it starts to lead a range, when one of them installs
+  keyspaces, when a link to a node comes up, and once a second. Of two
+  announcements for a range, the one of the later term counts, for 3
+  seconds. A node that
+  holds a replica does not use what Raft tells it for this, only to know
+  whether it leads.
+- Requests are forwarded over one multiplexed connection per peer
+  (`forward.rs`), keeping their deadline and origin. With no leader known,
+  a node answers `NotLeader`.
 - A request with `no_forward` set is redirected
   instead. The clients set it because they follow leaders
   themselves. A forwarding node sets it too, so a request is forwarded at
@@ -186,7 +200,9 @@ On the server side (`forward.rs`, R-WIRE-2):
 - A topology request returns the range count, the known leaders, which
   ranges the node leads itself, and the largest request it takes. It may
   also name up to 64 keyspaces; the answer gives each one's range as the
-  node's directory knows it.
+  node's directory knows it. The meta range's leader first makes sure
+  that its directory has every change committed, so what it does not know
+  does not exist.
 
 ## 2. Crates
 
@@ -240,6 +256,7 @@ Inside `zeta-server`, a request passes through these files in order:
 |---|---|
 | `net.rs` | frames, a connection's task, the links to the other nodes |
 | `request.rs` | a client request, from its frame to its response |
+| `leads.rs` | which node leads each range, and telling the others |
 | `forward.rs` | requests sent on to the range's leader |
 | `read.rs` | read modes, and the permission a strong read needs |
 | `cross.rs` | transactions across ranges: coordination, lock waits, recovery |
@@ -519,7 +536,7 @@ sequenceDiagram
   Note over R: each pass of its replica thread:<br/>is my catalog behind this node's<br/>replica of the directory?
   R->>R: propose InstallCatalog with what differs
   Note over R: catalog now matches the directory version
-  M-->>C: answered once the keyspace's range here has installed it
+  M-->>C: answered once the keyspace's range has installed it,<br/>here or as its leader announced
 ```
 
 - Creating an index works the same way (`define_index_at`).
@@ -1388,8 +1405,8 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   that began over 10 s ago. `zeta_range_cross_locks` reports the locks
   each replica holds.
 - **Routing steps.** Steps travel as `CrossRequest`s: run on the node if
-  it leads the range, forwarded otherwise, trying every node when none
-  names a leader. A step refused as `Overloaded` did not run, and is
+  it leads the range, forwarded otherwise, to the leader last announced
+  and then to every node until one names the leader. A step refused as `Overloaded` did not run, and is
   tried again after a pause doubling from 1 ms to 50 ms while its
   deadline allows; any other error leaves its outcome unknown.
   `zeta_cross_recoveries_total` counts the recoveries a node starts.
@@ -1735,7 +1752,7 @@ multiplexed and may complete out of order. Nodes decode every frame as
 | `NodeFrame` field | Between | Carries |
 |---|---|---|
 | `request` (1), `response` (2) | client and node, node and node (forwarding) | a request or a response; the public `Frame` has only these |
-| `replica` (3) | nodes | `ReplicaMessage`: the range (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch, a snapshot chunk, or a `PeerStatus` with storage debt) |
+| `replica` (3) | nodes | `ReplicaMessage`: the range (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch, a snapshot chunk, or a `PeerStatus` with storage debt), or `Leads`, for no range: which ranges the sender leads |
 | `hello` (4) | nodes | the first frame on a peer connection, with the sender's range count |
 | `probe` (5), `probe_reply` (6) | nodes | one start-up probe exchange, on a connection of its own |
 

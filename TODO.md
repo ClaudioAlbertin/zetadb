@@ -200,14 +200,6 @@ How to use it:
   from its peer address (needed anyway for clients outside Kubernetes,
   behind NAT or a load balancer).
 - T-061 · 2026-12-18 · The meta range (M3) is built (E-0144). Left:
-  - a node whose replica of the meta range has not yet applied a new
-    keyspace routes requests for it to the meta range's leader, which
-    answers with a redirect if it does not lead the keyspace's range.
-    The meta leader confirms with a read permit before it answers
-    `KEYSPACE_NOT_FOUND`, but a node asked not to forward does not;
-  - a cross-range transaction's coordinator splits it by its own replica
-    of the directory: a keyspace created just before, which that replica
-    has not applied yet, goes to the meta range and fails there;
   - a range's leader notices a directory change only on its loop's next
     pass, up to a tick (100 ms) later: creating a keyspace outside the
     meta range takes that long. Waking the ranges' threads when the

@@ -200,7 +200,8 @@ Still to do:
   is done: range 0 holds every keyspace's definition, but no keyspace
   (E-0250), places new ones, and the other ranges install their
   definitions through their own logs (E-0144). In progress: more nodes
-  than replicas ([proposal](proposals/replica-placement.md), T-056).
+  than replicas ([proposal](proposals/replica-placement.md), T-056). Any
+  node can already answer for a range it holds no replica of (E-0256).
   Next: splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**

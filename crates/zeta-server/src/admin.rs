@@ -202,9 +202,9 @@ pub(crate) fn readiness(ctx: &Ctx) -> Result<(), String> {
     }
     let now = ctx.started_ns();
     let settle = 2 * ctx.cfg.tuning.election_ticks as u64 * ctx.cfg.tick.as_nanos() as u64;
-    for (r, (l, s)) in ctx.leaders.iter().zip(ctx.status.iter()).enumerate() {
+    for (r, s) in ctx.status.iter().enumerate() {
         let applied = s.applied.load(Ordering::Relaxed);
-        let target = if l.load(Ordering::Acquire) == ctx.id {
+        let target = if ctx.leads(r as u32) {
             s.commit.load(Ordering::Relaxed)
         } else {
             let since = s.contact_since.load(Ordering::Relaxed);
@@ -258,7 +258,7 @@ fn status(ctx: &Ctx) -> String {
             } else {
                 ""
             };
-            let up = ctx.links.get(id).map(|up| up.load(Ordering::Relaxed));
+            let up = ctx.peers.get(id).map(|p| p.up.load(Ordering::Relaxed));
             let _ = writeln!(out, "  {id:>3}  {addr}{me}{}", link(up));
         }
         for (id, (addr, peer)) in ctx.book.snapshot() {
@@ -278,7 +278,7 @@ fn status(ctx: &Ctx) -> String {
         let leader = l.load(Ordering::Relaxed);
         let role = if leader == 0 {
             "no leader"
-        } else if leader == ctx.id {
+        } else if ctx.leads(r as u32) {
             "leader"
         } else {
             "follower"

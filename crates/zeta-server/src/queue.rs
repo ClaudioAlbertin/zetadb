@@ -270,7 +270,7 @@ impl Input {
 /// Only the leader paces: a follower forwards nothing and answers
 /// `NotLeader` without delay.
 async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<(), Error> {
-    if ctx.leaders[range as usize].load(Ordering::Relaxed) != ctx.id {
+    if !ctx.leads(range) {
         return Ok(());
     }
     // A commit waits for a quorum, so writes go no faster than the slower

@@ -369,7 +369,7 @@ async fn wait_for_leader(nodes: &BTreeMap<u64, Server>) -> u64 {
 async fn wait_for_leader_of(nodes: &BTreeMap<u64, Server>, range: u32) -> u64 {
     for _ in 0..500 {
         for (id, s) in nodes {
-            if s.leader_of(range) == s.id() {
+            if s.leader_of(range) == *id {
                 return *id;
             }
         }
@@ -1538,6 +1538,61 @@ async fn any_node_forwards_to_the_range_leader() {
                     panic!("{r:?}");
                 };
                 assert_eq!(g.record.map(|r| r.value.to_vec()), Some(v.clone()));
+            }
+        }
+    }
+    // Every node says of a keyspace that is nowhere that it does not exist,
+    // also if only a part of a transaction is about it (R-PART-6).
+    let put = |ks: &str| WriteOp::Put {
+        keyspace: ks.into(),
+        pk: tuple![2u64],
+        value: b"v".to_vec(),
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let both = zeta_core::Txn {
+        conditions: vec![],
+        ops: vec![put(&names[0]), put("nowhere")],
+    };
+    let get = pb::request::Op::Get(pb::GetRequest {
+        keyspace: "nowhere".into(),
+        pk: Some(wire::tuple_to_pb(&tuple![2u64])),
+    });
+    let stale = pb::ReadMode {
+        mode: Some(pb::read_mode::Mode::BoundedMs(600_000)),
+    };
+    for id in 1..=3u64 {
+        for (op, read) in [
+            (wire::write_op_to_pb(&put("nowhere")), None),
+            (pb::request::Op::Txn(wire::txn_to_pb(&both)), None),
+            (get.clone(), None),
+            (get.clone(), Some(stale)),
+        ] {
+            for no_forward in [false, true] {
+                let req = pb::Request {
+                    timeout_ms: 5000,
+                    op: Some(op.clone()),
+                    read,
+                    ..Default::default()
+                };
+                let mut s = tokio::net::TcpStream::connect(addr(id)).await.unwrap();
+                let r = raw_request(&mut s, &req, no_forward).await;
+                let e = match r.result {
+                    Some(pb::response::Result::Error(e)) => e,
+                    // It did nothing, and says which part is why.
+                    Some(pb::response::Result::Txn(t)) if !t.committed => {
+                        assert_eq!(t.failed.len(), 1, "{t:?}");
+                        assert_eq!(t.failed[0].index, 1, "{t:?}");
+                        t.failed[0].error.clone().unwrap()
+                    }
+                    r => panic!("node {id}: {r:?}"),
+                };
+                let e = wire::error_from_pb(e);
+                // Asked not to forward, a node may name a leader first.
+                let named = no_forward && matches!(e, Error::NotLeader { leader: Some(_) });
+                let nowhere = matches!(&e, Error::KeyspaceNotFound(k) if k == "nowhere");
+                assert!(nowhere || named, "node {id}, {op:?}: {e}");
             }
         }
     }
@@ -2897,8 +2952,76 @@ async fn nodes_are_removed_evacuated_and_admitted() {
 
     // Down when it was removed, it starts on its old data, learns of the
     // removal from the meta range's leader, and marks its data (T-070).
+    c.create_keyspace("later", &[]).await.unwrap();
+    // In a range that the meta range's leader does not lead: that one can
+    // only say where it is.
+    let at = placed(nodes[&1].addr, "later").await;
+    for i in 0.. {
+        let meta = wait_for_leader_of(&nodes, 0).await;
+        if meta != wait_for_leader_of(&nodes, at).await {
+            break;
+        }
+        assert!(i < 1000, "one node goes on leading both ranges");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let ghost = start_again(|| cfg(4)).await;
     let admin4 = ghost.admin_addr.unwrap();
+    // No leader sends to its replicas any more. It still passes on what it
+    // is asked, as the leaders announce themselves to every node: requests
+    // for a keyspace it knows and for one it never heard of, and a read that
+    // need not be strong but is fresher than what it has. Or names the
+    // leader, if asked to (R-WIRE-2).
+    {
+        use zeta_proto::{self as wire, pb};
+        for ks in ["k", "later"] {
+            let put = wire::write_op_to_pb(&WriteOp::Put {
+                keyspace: ks.into(),
+                pk: tuple![1000u64],
+                value: b"passed on".to_vec(),
+                keys: None,
+                cond: None,
+                ttl_ms: None,
+            });
+            let r = raw_call_retrying(ghost.addr, None, put).await;
+            assert!(
+                matches!(r.result, Some(pb::response::Result::Write(_))),
+                "{ks}: {r:?}"
+            );
+            let get = pb::request::Op::Get(pb::GetRequest {
+                keyspace: ks.into(),
+                pk: Some(wire::tuple_to_pb(&tuple![1000u64])),
+            });
+            // Strong; fresher than what it has; and as stale as it is, which
+            // it would serve itself if it knew the keyspace.
+            for bounded in [None, Some(1), Some(600_000)] {
+                if bounded == Some(600_000) && ks == "k" {
+                    continue; // It has this one, without the write.
+                }
+                let mode = pb::read_mode::Mode::BoundedMs(bounded.unwrap_or(0));
+                let req = pb::Request {
+                    timeout_ms: 5000,
+                    op: Some(get.clone()),
+                    read: bounded.map(|_| pb::ReadMode { mode: Some(mode) }),
+                    ..Default::default()
+                };
+                let mut s = tokio::net::TcpStream::connect(ghost.addr).await.unwrap();
+                let r = raw_request(&mut s, &req, false).await;
+                let Some(pb::response::Result::Get(g)) = r.result else {
+                    panic!("{ks}: {r:?}");
+                };
+                let value = g.record.map(|r| r.value.to_vec());
+                assert_eq!(value.as_deref(), Some(&b"passed on"[..]), "{ks}");
+            }
+            let mut s = tokio::net::TcpStream::connect(ghost.addr).await.unwrap();
+            let r = raw_call_flags(&mut s, None, get, true).await;
+            let Some(pb::response::Result::Error(e)) = r.result else {
+                panic!("{ks}: {r:?}");
+            };
+            let e = wire::error_from_pb(e);
+            let named = matches!(&e, Error::NotLeader { leader: Some(_) });
+            assert!(named, "{ks}: {e}");
+        }
+    }
     let mut told = false;
     for _ in 0..1500 {
         let (_, body) = admin_get(admin4, "/readyz").await;

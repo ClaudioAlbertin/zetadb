@@ -7,6 +7,7 @@
 //! keyspaces, sessions and clients are never one, as there is no limit to
 //! how many there are.
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -321,7 +322,9 @@ fn network(ctx: &Ctx, page: &mut Page) {
          leader of their range.",
         g.forwarded.load(relaxed),
     );
-    let mut links = ctx.links.clone();
+    let mut links: BTreeMap<u64, _> = (ctx.peers.iter())
+        .map(|(slot, p)| (*slot, p.up.clone()))
+        .collect();
     let learned = ctx.book.snapshot();
     links.extend(learned.into_iter().map(|(slot, (_, p))| (slot, p.up)));
     // A node taken out for good is not missing.
@@ -412,7 +415,7 @@ type RangeMetric<'a> = (
 /// affordable.
 fn ranges(ctx: &Ctx, page: &mut Page) {
     let wall_ms = crate::cross::now_ms();
-    let leader = |r: usize| ctx.leaders[r].load(Ordering::Relaxed);
+    let leads = |r: usize| ctx.leads(r as u32);
     let status = |r: usize, get: fn(&RangeStatus) -> &AtomicU64| {
         Some(get(&ctx.status[r]).load(Ordering::Relaxed).into())
     };
@@ -420,7 +423,7 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
     let flag = |b: bool| Some(Value::from(b));
     // Its voters, and those heard from, if this node leads it and knows.
     let led = |r: usize| {
-        if leader(r) != ctx.id {
+        if !leads(r) {
             return None;
         }
         let s = &ctx.status[r];
@@ -441,13 +444,13 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
             "zeta_range_has_leader",
             Gauge,
             "Whether this node knows a leader of the range. Without one it takes no writes.",
-            &|r| flag(leader(r) != 0),
+            &|r| flag(ctx.leaders[r].load(Ordering::Relaxed) != 0),
         ),
         (
             "zeta_range_is_leader",
             Gauge,
             "Whether this node leads the range.",
-            &|r| flag(leader(r) == ctx.id),
+            &|r| flag(leads(r)),
         ),
         (
             "zeta_range_term",

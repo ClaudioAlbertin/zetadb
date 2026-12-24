@@ -186,7 +186,7 @@ for each range on each node.
 | Metric | Says |
 |---|---|
 | `zeta_ready` | 1 if the node is ready to serve, as `/readyz` says. |
-| `zeta_range_has_leader{range}` | 1 if this node knows a leader of the range. A range without one for more than a few seconds takes no writes. |
+| `zeta_range_has_leader{range}` | 1 if this node's replica of the range follows a leader, or leads it. A range without one for more than a few seconds takes no writes. |
 | `zeta_range_is_leader{range}` | 1 on the node that leads the range. |
 | `zeta_range_voters{range}`, `zeta_range_live_voters{range}` | On the node that leads the range: how many replicas vote, and how many of them it hears from. Fewer live than voting means a replica is down or cut off; with only a bare majority left, the next failure stops the range. |
 | `zeta_range_term{range}` | Rises with each election. One that keeps rising means nodes lose touch with each other, or are held up for a second at a time. |
@@ -283,7 +283,7 @@ allows.
 | `zeta_disk_read_bytes_total{dir}`, `zeta_disk_written_bytes_total{dir}` | What was read and written. The log's counts as `log` even where both share a directory. |
 | `zeta_storage_cache_hits_total`, `zeta_storage_cache_misses_total` | Blocks and large values that reads found in the cache, and those they had to read from files. Many misses with slow reads call for more memory for the cache. |
 | `zeta_network_received_bytes_total{link}`, `zeta_network_sent_bytes_total{link}` | Bytes exchanged with `clients` and with other `nodes`. |
-| `zeta_peer_messages_dropped_total{reason}` | Replication messages dropped, which are sent again if still needed. `unreachable` is routine while a node is down. `send_queue` and `receive_queue` mean that the network, or this node, does not keep up; `clock_ahead` that another node's clock is wrong. |
+| `zeta_peer_messages_dropped_total{reason}` | Messages between nodes dropped, for replication and to say who leads, which are sent again if still needed. `unreachable` is routine while a node is down. `send_queue` and `receive_queue` mean that the network, or this node, does not keep up; `clock_ahead` that another node's clock is wrong. |
 | `zeta_forwarded_requests_total` | Requests sent on to the leader of their range, each one a trip between nodes more. The clients of this repository find the leader themselves, so few of theirs are. |
 | `process_cpu_seconds_total`, `zeta_cpus` | Processor time used, and the cores there are. A rate near their number means the processor is the limit. |
 

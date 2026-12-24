@@ -8,7 +8,7 @@ use std::time::Instant;
 use tokio::sync::Semaphore;
 use zeta_core::hlc::Hlc;
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{Db, layout};
+use zeta_core::{Db, Directory, layout};
 use zeta_proto::ipb;
 use zeta_replica::ReadGate;
 use zeta_replica::log::LogWriter as _;
@@ -17,6 +17,7 @@ use zeta_replica::membership::slot_of;
 use crate::config::Config;
 use crate::datadir::Recovery;
 use crate::export::Exporter;
+use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, spawn_peer};
 use crate::queue::{Admission, Router};
@@ -44,9 +45,11 @@ pub(crate) struct Ctx {
     /// Paces writes to what storage absorbs (R-LAT-4), from `epoch`.
     pub(crate) pacer: std::sync::Mutex<Pacer>,
     pub(crate) epoch: Instant,
-    /// Each range's leader as this node knows it, so that only the
-    /// leader paces.
+    /// The id of each range's leader as this node's replica of it knows,
+    /// 0 if none. See [`Ctx::leads`] and [`Ctx::leader`].
     pub(crate) leaders: Arc<Vec<AtomicU64>>,
+    /// What the ranges' leaders announce.
+    pub(crate) announced: Arc<Announced>,
     /// The storage debt of the followers commits wait for: the worst over
     /// the ranges this node leads, one slot per replica thread. The pacer
     /// takes the worst slot, as there is one engine and one pacer.
@@ -95,9 +98,9 @@ pub(crate) struct Ctx {
     /// cluster with, if it did.
     pub(crate) founders: Vec<u64>,
     pub(crate) book: Arc<PeerBook>,
-    /// Whether this node is connected to each peer it started with, by
-    /// slot; the rest are in `book`.
-    pub(crate) links: BTreeMap<u64, Arc<AtomicBool>>,
+    /// The link to each peer this node started with, by slot; the rest are
+    /// in `book`.
+    pub(crate) peers: BTreeMap<u64, Peer>,
     /// For the log line of a slow request.
     pub(crate) slow_log: Limiter,
     /// Sends traces to a collector, if there is one (R-OBS-6).
@@ -144,6 +147,7 @@ impl PeerBook {
                     ctx.cfg.all_ranges(),
                     ctx.hlc.clone(),
                     ctx.gauges.clone(),
+                    ctx.announced.clone(),
                 ),
             ),
         );
@@ -196,18 +200,21 @@ impl Ctx {
             .ok()
     }
 
-    /// Whether keyspace `name` is in the directory, but its range's
-    /// replica here does not hold that definition yet.
-    pub(crate) fn installing(&self, name: &str) -> bool {
-        let dir = self.dbs[layout::META_RANGE as usize].directory();
+    /// Whether keyspace `name` of directory `dir` is in place in its range:
+    /// this node's replica holds its definition, or the range's leader
+    /// announced that it does.
+    pub(crate) fn installed(&self, dir: &Directory, name: &str) -> bool {
         let Ok(def) = dir.keyspaces.get(name) else {
-            return false;
+            return true;
         };
-        let Some(db) = self.dbs.get(layout::range_of(def.id) as usize) else {
-            return false;
+        let range = layout::range_of(def.id);
+        let Some(db) = self.dbs.get(range as usize) else {
+            return true;
         };
-        db.catalog().by_name.get(name) != Some(def)
+        db.catalog().by_name.get(name) == Some(def)
+            || self.announced.installed_version(range) >= dir.version
     }
+
     /// Nanoseconds since `epoch`, the clock of the read gates and the
     /// admin endpoint.
     pub(crate) fn started_ns(&self) -> u64 {
@@ -271,7 +278,7 @@ impl Ctx {
             ipb::peer_probe_reply::State::Founding
         };
         let meta = layout::META_RANGE as usize;
-        let removed = self.leaders[meta].load(Ordering::Relaxed) == self.id
+        let removed = self.leads(layout::META_RANGE)
             && self.dbs[meta]
                 .nodes()
                 .get(&p.slot)

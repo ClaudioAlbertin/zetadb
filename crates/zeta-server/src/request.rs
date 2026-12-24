@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -60,15 +59,42 @@ async fn run_waiting(
     deadline: Instant,
     again: impl Fn() -> Result<pb::Request, Error>,
 ) -> Result<pb::Response, Error> {
-    let range = req
-        .op
-        .as_ref()
-        .and_then(|op| wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k)).ok())
-        .unwrap_or(0);
+    let range_of = |req: &pb::Request| {
+        let op = req.op.as_ref();
+        op.and_then(|op| wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k)).ok())
+            .unwrap_or(0)
+    };
+    // About a keyspace this node does not know: to where it is (R-WIRE-2).
+    if let Some(k) = req.op.as_ref().and_then(wire::request_keyspace)
+        && ctx.locate(k).is_none()
+    {
+        match find(ctx, k, deadline).await? {
+            Place::Nowhere => return Err(Error::KeyspaceNotFound(k.to_string())),
+            Place::At(leader) if no_forward => {
+                return Err(Error::NotLeader {
+                    leader: Some(leader),
+                });
+            }
+            Place::At(leader) => return ctx.forwarder.forward(&leader, req, deadline).await,
+            Place::Here => wait_located(ctx, k, deadline).await?,
+        }
+    }
+    let range = range_of(&req);
+    // The node that runs a transaction, leader or not, sends each part to
+    // its keyspace's range, so it has to know them all. One that is nowhere
+    // fails its part.
+    if let Some(pb::request::Op::Txn(t)) = &req.op
+        && (no_forward || ctx.leader_addr(range).is_none())
+    {
+        for k in wire::txn_keyspaces(t) {
+            if ctx.locate(k).is_none() && !matches!(find(ctx, k, deadline).await?, Place::Nowhere) {
+                wait_located(ctx, k, deadline).await?;
+            }
+        }
+    }
     let mut req = Some(req);
     let mut waiting = None;
     let mut unresolved = Duration::from_millis(1);
-    let mut confirmed = false;
     loop {
         let req = match req.take() {
             Some(r) => r,
@@ -87,27 +113,10 @@ async fn run_waiting(
                 trace::wait(Stage::Resolve, pause).await;
                 unresolved = (unresolved * 2).min(MAX_LOCK_PAUSE);
             }
-            Err(Error::KeyspaceNotFound(k)) if !confirmed && !ctx.installing(&k) => {
-                // Not in this node's directory. As the meta range's
-                // leader, make sure the directory here has every change
-                // committed before answering so (R-PART-6); elsewhere, the
-                // request reached this node without asking to be
-                // forwarded, and the answer stands.
-                // A node that cannot check says why, not that the keyspace
-                // does not exist.
-                confirmed = true;
-                let meta = layout::META_RANGE;
-                let leads = ctx.leaders[meta as usize].load(Ordering::Relaxed) == ctx.id;
-                if leads {
-                    read_permit(ctx, meta, deadline).await?;
-                }
-                if !leads || ctx.locate(&k).is_none() {
-                    return Err(Error::KeyspaceNotFound(k));
-                }
-            }
-            Err(Error::KeyspaceNotFound(k)) if ctx.installing(&k) => {
+            Err(Error::KeyspaceNotFound(k)) if ctx.locate(&k).is_some() => {
                 // Created, but its range has not installed it yet: that
-                // range's leader is about to (R-PART-6).
+                // range's leader is about to (R-PART-6). Or that leader's
+                // copy of the directory is behind this one.
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(unavailable(format!(
@@ -116,6 +125,14 @@ async fn run_waiting(
                 }
                 let pause = tokio::time::sleep(INSTALL_PAUSE.min(deadline - now));
                 trace::wait(Stage::Install, pause).await;
+            }
+            // A replica only knows that it does not lead.
+            Err(Error::NotLeader { leader: None }) => {
+                // The directory may have learned of the keyspace meanwhile.
+                let range = again().as_ref().map_or(range, range_of);
+                return Err(Error::NotLeader {
+                    leader: ctx.leader_addr(range),
+                });
             }
             r => return r,
         }
@@ -133,12 +150,26 @@ const MAX_PLACEMENTS: usize = 64;
 /// keyspace definition.
 const INSTALL_PAUSE: Duration = Duration::from_millis(2);
 
+/// Wait until this node's directory has a keyspace that exists.
+async fn wait_located(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), Error> {
+    while ctx.locate(name).is_none() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Error::DeadlineExceeded);
+        }
+        let pause = tokio::time::sleep(INSTALL_PAUSE.min(deadline - now));
+        trace::wait(Stage::Install, pause).await;
+    }
+    Ok(())
+}
+
 /// Wait until the range holding keyspace `name` has installed the
-/// directory's definition of it (R-PART-6). A schema change's reply waits
+/// definition of it that the directory holds now (R-PART-6). A schema change's reply waits
 /// for this, so that a request after it finds the change in place.
 async fn wait_installed(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), Error> {
+    let dir = ctx.dbs[layout::META_RANGE as usize].directory();
     loop {
-        if !ctx.installing(name) {
+        if ctx.installed(&dir, name) {
             return Ok(());
         }
         let now = Instant::now();
@@ -158,6 +189,57 @@ fn response(ts: u64, result: pb::response::Result) -> pb::Response {
         ts,
         result: Some(result),
         ..Default::default()
+    }
+}
+
+/// Where a keyspace is that this node's directory lacks.
+enum Place {
+    /// In a range the node at this address leads.
+    At(String),
+    /// In a range this node leads: its directory is about to have it.
+    Here,
+    Nowhere,
+}
+
+/// Find a keyspace this node's directory lacks. Only the meta range's
+/// leader can tell (R-PART-6): ask it, or, on that node, make sure the
+/// directory has every change committed. Whatever fails here, the request
+/// this is for has not run.
+async fn find(ctx: &Ctx, keyspace: &str, deadline: Instant) -> Result<Place, Error> {
+    let meta = layout::META_RANGE;
+    let unknown = || Error::NotLeader { leader: None };
+    if ctx.leads(meta) {
+        read_permit(ctx, meta, deadline).await?;
+        return match ctx.locate(keyspace) {
+            None => Ok(Place::Nowhere),
+            Some(r) if ctx.leads(r) => Ok(Place::Here),
+            Some(r) => ctx.leader_addr(r).map(Place::At).ok_or_else(unknown),
+        };
+    }
+    let addr = ctx.leader_addr(meta).ok_or_else(unknown)?;
+    let ask = pb::Request {
+        op: Some(pb::request::Op::Topology(pb::TopologyRequest {
+            keyspaces: vec![keyspace.to_string()],
+        })),
+        ..Default::default()
+    };
+    let answer = match ctx.forwarder.forward(&addr, ask, deadline).await {
+        Ok(a) => a,
+        Err(Error::DeadlineExceeded) => return Err(Error::DeadlineExceeded),
+        Err(_) => return Err(unknown()),
+    };
+    let t = match answer.result {
+        // Its word counts only while it leads the meta range.
+        Some(pb::response::Result::Topology(t)) if t.leads.first() == Some(&true) => t,
+        _ => return Err(unknown()),
+    };
+    let Some(range) = t.placements.first().and_then(|p| p.range) else {
+        return Ok(Place::Nowhere);
+    };
+    match t.leaders.get(range as usize) {
+        Some(a) if Some(a) == ctx.peer_addr(ctx.cfg.id).as_ref() => Ok(Place::Here),
+        Some(a) if !a.is_empty() => Ok(Place::At(a.clone())),
+        _ => Err(unknown()),
     }
 }
 
@@ -181,10 +263,7 @@ pub(crate) async fn run(
         && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
     {
         let range = wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k))?;
-        let leader = ctx.leaders[range as usize].load(Ordering::Relaxed);
-        if leader != ctx.id
-            && let Some(addr) = ctx.peer_addr(slot_of(leader))
-        {
+        if let Some(addr) = ctx.leader_addr(range) {
             return ctx.forwarder.forward(&addr, req, deadline).await;
         }
     }
@@ -225,7 +304,7 @@ pub(crate) async fn run(
         deadline,
     };
     match op {
-        Op::Topology(t) => topology(ctx, t),
+        Op::Topology(t) => topology(ctx, t, deadline).await,
         Op::Get(g) => call.get(g).await,
         Op::GetBy(g) => call.get_by(g).await,
         Op::GetMany(g) => call.get_many(g).await,
@@ -285,7 +364,7 @@ struct Call<'a> {
 
 impl Call<'_> {
     fn leads(&self) -> bool {
-        self.ctx.leaders[self.range as usize].load(Ordering::Relaxed) == self.ctx.id
+        self.ctx.leads(self.range)
     }
 
     /// The operator's limits on keys to store and on values (R-DATA-8),
@@ -304,9 +383,8 @@ impl Call<'_> {
         if runs {
             return Err(Error::LimitExceeded(over));
         }
-        let leader = self.ctx.leaders[self.range as usize].load(Ordering::Relaxed);
         Err(Error::NotLeader {
-            leader: self.ctx.peer_addr(slot_of(leader)),
+            leader: self.ctx.leader_addr(self.range),
         })
     }
 
@@ -634,24 +712,28 @@ fn record_response((record, ts): (Option<Record>, u64)) -> pb::Response {
 }
 
 /// Which node leads each range, and where the keyspaces asked about live.
-fn topology(ctx: &Ctx, t: pb::TopologyRequest) -> Result<pb::Response, Error> {
+async fn topology(
+    ctx: &Ctx,
+    t: pb::TopologyRequest,
+    deadline: Instant,
+) -> Result<pb::Response, Error> {
     if t.keyspaces.len() > MAX_PLACEMENTS {
         return Err(Error::LimitExceeded("keyspaces in a topology request"));
     }
-    let leaders = ctx
-        .leaders
-        .iter()
+    let ranges = 0..ctx.cfg.all_ranges();
+    let leaders = ranges
+        .clone()
         // Unknown, or a single node (which has no peer addresses): empty.
-        .map(|l| {
-            let slot = slot_of(l.load(Ordering::Relaxed));
-            ctx.peer_addr(slot).unwrap_or_default()
-        })
+        .map(|r| ctx.peer_addr(ctx.leader(r)).unwrap_or_default())
         .collect();
-    let leads = ctx
-        .leaders
-        .iter()
-        .map(|l| l.load(Ordering::Relaxed) == ctx.id)
-        .collect();
+    let mut leads: Vec<bool> = ranges.map(|r| ctx.leads(r)).collect();
+    // The meta range's leader says that a keyspace does not exist only once
+    // its directory has every change committed (R-PART-6). If it cannot make
+    // sure, it may no longer be that leader.
+    let meta = layout::META_RANGE as usize;
+    if leads[meta] && t.keyspaces.iter().any(|k| ctx.locate(k).is_none()) {
+        leads[meta] = read_permit(ctx, layout::META_RANGE, deadline).await.is_ok();
+    }
     let placements = t
         .keyspaces
         .into_iter()

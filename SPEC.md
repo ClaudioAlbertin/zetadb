@@ -699,6 +699,11 @@ keeps the guarantee of R-CONS-1.
     `NOT_LEADER` with the leader's address instead, so a smart client
     learns where to go. A node forwarding a request sets it, so a
     request is forwarded at most once.
+  - Every node knows where to forward, whether it holds a replica of the
+    range or not: each leader tells all nodes which ranges it leads, on
+    each change and once a second (E-0256). About a keyspace it does not
+    know, it asks the meta range's leader where that is, and forwards the
+    request there.
   - A forwarded request keeps its deadline and its origin (R-API-6). If
     the forwarding node loses its connection to the leader after sending,
     the outcome is unknown, as for any request (R-API-5). One that cannot
@@ -1113,9 +1118,10 @@ The system tolerates, with no data loss:
     has installed it, so a request after it finds it in place. A request
     for a keyspace the directory holds but its range has not installed
     yet waits for the install, up to its deadline. A request for a
-    keyspace a node's directory does not hold goes to the meta range,
-    whose leader answers `KEYSPACE_NOT_FOUND` only once its directory
-    holds every committed change and still lacks it.
+    keyspace a node's directory does not hold goes where the meta range's
+    leader says it is (R-WIRE-2). It is answered `KEYSPACE_NOT_FOUND` only
+    on that leader's word, given once its directory holds every committed
+    change and still lacks it; with no such leader, `NOT_LEADER`.
 
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 

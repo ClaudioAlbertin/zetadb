@@ -7,7 +7,6 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 use zeta_core::{BatchOp, CrossOp, Db, Error, Record, ScanPage};
 use zeta_proto::pb;
-use zeta_replica::membership::slot_of;
 
 use crate::cross::now_ms;
 use crate::ctx::Ctx;
@@ -220,7 +219,7 @@ pub(crate) fn fresh<'a>(
     let Some(mode) = mode else {
         return Ok(Fresh::Strong);
     };
-    let leader = ctx.leaders[range as usize].load(Ordering::Relaxed) == ctx.id;
+    let leader = ctx.leads(range);
     let exact = at_cursor.or(match mode {
         Mode::AsOf(t) => Some(t),
         _ => None,
@@ -288,9 +287,7 @@ pub(crate) async fn redirect(
     no_forward: bool,
     deadline: Instant,
 ) -> Result<pb::Response, Error> {
-    let leader = ctx.leaders[range as usize].load(Ordering::Relaxed);
-    let addr = ctx.peer_addr(slot_of(leader)).filter(|_| leader != ctx.id);
-    match (addr, req) {
+    match (ctx.leader_addr(range), req) {
         (Some(addr), Some(req)) if !no_forward => ctx.forwarder.forward(&addr, req, deadline).await,
         (addr, _) => Err(Error::NotLeader { leader: addr }),
     }

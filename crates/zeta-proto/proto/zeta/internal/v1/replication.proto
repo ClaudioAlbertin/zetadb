@@ -125,7 +125,26 @@ message ReplicaMessage {
     // A Raft message: an eraftpb.Message encoded by raft-rs.
     bytes raft = 3;
     PeerMessage peer = 4;
+    // For the whole node; `range` is unused.
+    Leads leads = 5;
   }
+}
+
+// Which ranges the sender leads, sent to every node on each change and
+// once a second, so that nodes without a replica of them know too.
+message Leads {
+  repeated Led ranges = 1;
+}
+
+message Led {
+  uint32 range = 1;
+  // The leading node's slot.
+  uint64 node = 2;
+  // Of two announcements for a range, the one of the later term counts.
+  uint64 term = 3;
+  // The directory version whose keyspaces the range has installed
+  // (R-PART-6).
+  uint64 catalog_version = 4;
 }
 
 // The first frame a node sends on a connection to a peer. The peer accepts

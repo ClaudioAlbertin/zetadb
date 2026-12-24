@@ -7784,3 +7784,38 @@ removal is at or below that index, so a leader that has applied as much has
 applied the removal, and if it lists the node again, somebody added it. Seed
 30000055 is a regression test. Leaders made to add the node again are still
 caught, in six of eight seeds tried.
+
+## E-0256 · 2026-12-24 · Decision · Leaders announce themselves to every node
+
+Affects: R-WIRE-2, R-PART-6, T-056. A change of the protocol between nodes.
+
+A node learned from its replica who leads a range, so a node without one could
+not pass a request on. Each leader now tells every node which ranges it leads:
+on each change, when a link comes up, and once a second. The message also says
+which directory version a range has installed, so the meta range's leader can
+answer a schema change without a replica of the keyspace's range.
+
+**One source, not two.** The first version used Raft's word where a node had a
+replica and the announcements elsewhere. It needed rules for when the two
+differ, for how long an announcement counts, and for a replica that had just
+lost its leader. Now announcements alone say where a request goes, on every
+node. What Raft says is used only to know whether this node leads. The price:
+during an election nodes go on naming the old leader until the new one
+announces itself, which it does at once.
+
+An announcement counts for three seconds, so that a leader that is gone, and
+that nobody replaces, is not named for good.
+
+**Looking a keyspace up, not passing on twice.** A node whose directory lacks
+a keyspace passed the request to the meta range's leader. That one named the
+right node, but passed nothing on. A client that does not follow leaders asked
+the same node again, in vain, for as long as it stayed behind. The first fix
+sent the request on to the node named. The review found it unsafe: `NotLeader`
+does not always mean that nothing ran. A leader that loses its range halfway
+through a `delete_range` answers so, and so may one whose write commits after
+all (T-092). Now the node asks where the keyspace is, and passes the request
+on once.
+
+Tested with a node that was removed while it was down and started again on its
+old data: no leader sends to its replicas, and its directory misses a keyspace.
+It still serves writes and reads for both, of any freshness.

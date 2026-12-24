@@ -21,6 +21,7 @@ use crate::cross::now_ms;
 use crate::ctx::{Ctx, Members, PeerBook};
 use crate::datadir::{REMOVED_FILE, Recovery, write_file};
 use crate::join::ANNOUNCE_TTL;
+use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, PeerMsg};
 use crate::queue::{Admission, Answer, Input, ReplyTx, Times};
@@ -34,6 +35,7 @@ struct Driver {
     /// did not follow a clean stop.
     recovery: Option<Arc<Recovery>>,
     leaders: Arc<Vec<AtomicU64>>,
+    announced: Arc<Announced>,
     /// Each range's replication state, published for the admin endpoint.
     status: Arc<Vec<metrics::RangeStatus>>,
     gauges: Arc<metrics::Gauges>,
@@ -174,6 +176,7 @@ impl Driver {
         Driver {
             recovery: ctx.recovery.clone(),
             leaders: ctx.leaders.clone(),
+            announced: ctx.announced.clone(),
             status: ctx.status.clone(),
             gauges: ctx.gauges.clone(),
             quorum_debt: ctx.quorum_debt.clone(),
@@ -798,9 +801,9 @@ impl Driver {
         let Driver {
             store,
             peers,
-            addrs,
             waiting,
             leaders,
+            announced,
             status,
             quorum_debt,
             thread,
@@ -821,10 +824,7 @@ impl Driver {
                     }
                 }
             };
-            // Each entry's replies leave as soon as it is applied. A
-            // `NotLeader` among them gets the leader known before this
-            // call; the ones after it, below, the leader known after.
-            let hint = addrs.get(&slot_of(x.leader_id())).cloned();
+            // Each entry's replies leave as soon as it is applied.
             // What is found committed below is known to be from here on.
             let committed = Instant::now();
             let answer = |result, taken| Answer {
@@ -837,7 +837,6 @@ impl Driver {
             };
             let mut reply = |t: Token, _: u64, r: Result<Reply, Error>| {
                 if let Some(Waiter::Write(tx, taken)) = waiting.remove(&t) {
-                    let r = r.map_err(|e| with_hint(e, &hint));
                     let _ = tx.send(answer(r, taken));
                 }
             };
@@ -850,14 +849,22 @@ impl Driver {
             // The status first, then the leader with Release: a reader
             // that sees the leader sees a status at least this new.
             let s = &status[range as usize];
-            s.term.store(x.term(), Ordering::Relaxed);
             s.commit.store(x.committed(), Ordering::Relaxed);
             s.applied.store(x.applied(), Ordering::Relaxed);
             s.last_index.store(x.last_index(), Ordering::Relaxed);
             s.lease.store(x.lease_ticks_left(), Ordering::Relaxed);
             let leader = x.leader_id();
-            let was = leaders[range as usize].swap(leader, Ordering::Release);
+            // The leader before the term: whoever finds this node leading
+            // both before and after reading the term has its own term, not
+            // a successor's.
+            let was = leaders[range as usize].swap(leader, Ordering::AcqRel);
+            s.term.store(x.term(), Ordering::Release);
             let me = x.id();
+            let catalog = x.db().catalog_version();
+            let changed = s.catalog.swap(catalog, Ordering::Relaxed) != catalog;
+            if leader != 0 && leader == me && (leader != was || changed) {
+                announced.changed.notify_one();
+            }
             if leader != was && leader != 0 && leader == me {
                 tracing::info!(range, term = x.term(), "leading a range");
             } else if leader != was && was != 0 && was == me {
@@ -876,8 +883,6 @@ impl Driver {
             {
                 debt = Some(q);
             }
-            let hint = addrs.get(&slot_of(x.leader_id())).cloned();
-            let fix = |e: Error| with_hint(e, &hint);
             let out = x.take_output();
             for m in out.messages {
                 if let Some(p) = peers.get(&slot_of(m.to)) {
@@ -891,12 +896,12 @@ impl Driver {
             }
             for (t, _, r) in out.replies {
                 if let Some(Waiter::Write(tx, taken)) = waiting.remove(&t) {
-                    let _ = tx.send(answer(r.map_err(fix), taken));
+                    let _ = tx.send(answer(r, taken));
                 }
             }
             for (t, r) in out.reads {
                 if let Some(Waiter::Read(tx)) = waiting.remove(&t) {
-                    let _ = tx.send(r.map_err(fix));
+                    let _ = tx.send(r);
                 }
             }
         }
@@ -915,15 +920,5 @@ impl Driver {
             fatal(&e);
             std::process::abort();
         }
-    }
-}
-
-/// Name the leader in a `NotLeader` error that names none, if it is known.
-fn with_hint(e: Error, hint: &Option<String>) -> Error {
-    match e {
-        Error::NotLeader { leader: None } => Error::NotLeader {
-            leader: hint.clone(),
-        },
-        e => e,
     }
 }

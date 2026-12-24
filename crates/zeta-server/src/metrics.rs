@@ -470,6 +470,9 @@ pub struct RangeStatus {
     pub applied: AtomicU64,
     pub last_index: AtomicU64,
     pub lease: AtomicU64,
+    /// The directory version whose keyspaces the replica has installed
+    /// (R-PART-6).
+    pub catalog: AtomicU64,
     /// Bytes of its entries this node's log holds, and snapshots of the
     /// range it installed since it started. Updated once a tick.
     pub log_bytes: AtomicU64,
