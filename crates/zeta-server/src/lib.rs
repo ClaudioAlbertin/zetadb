@@ -58,7 +58,6 @@ use zeta_core::{Db, Error, layout};
 use zeta_replica::ReplicaConfig;
 use zeta_replica::store::Store;
 
-use crate::config::retention_ms;
 use crate::cross::sweep_stale;
 use crate::ctx::Ctx;
 use crate::datadir::{
@@ -66,8 +65,8 @@ use crate::datadir::{
 };
 use crate::join::{announce, identity};
 use crate::net::{accept_connections, spawn_peer};
-use crate::queue::{Admission, Input, MAX_QUEUED_BYTES, RAFT_HEADROOM, Router};
-use crate::tasks::{cdc_disk_budget, check_removed, report_zone};
+use crate::queue::{Admission, Input, RAFT_HEADROOM, Router};
+use crate::tasks::{check_removed, limit_deletions, report_zone};
 
 pub use config::{Config, parse_duration, parse_size, stateful_set_peers};
 pub use zeta_replica::membership::{SLOT_BITS, slot_of};
@@ -89,7 +88,7 @@ pub struct Server {
     announce: Option<tokio::task::JoinHandle<()>>,
     zone_report: Option<tokio::task::JoinHandle<()>>,
     removal_check: Option<tokio::task::JoinHandle<()>>,
-    disk_budget: tokio::task::JoinHandle<()>,
+    deletions: tokio::task::JoinHandle<()>,
     stale_sweep: tokio::task::JoinHandle<()>,
     /// `Ack::Memory`: what a graceful stop needs to leave the log durable
     /// and say so.
@@ -269,7 +268,7 @@ impl Server {
             hlc,
             dbs,
             input: input.clone(),
-            admission: Arc::new(Admission::new(cfg.request_budget(MAX_QUEUED_BYTES))),
+            admission: Arc::new(Admission::new(cfg.request_budget(cfg.max_queued_bytes))),
             pacer: std::sync::Mutex::new(Pacer::new()),
             epoch,
             gates,
@@ -281,7 +280,9 @@ impl Server {
             status: Arc::new(ranges.iter().map(|_| Default::default()).collect()),
             caught_up: AtomicBool::new(false),
             removed: AtomicBool::new(false),
-            cdc_retention: Arc::new(AtomicU64::new(retention_ms(cfg.cdc_retention))),
+            cdc_retention: Arc::new(AtomicU64::new(cfg.retention_ms())),
+            deletion_bytes: AtomicU64::new(0),
+            deletion_age: AtomicU64::new(0),
             started: Instant::now(),
             id,
             members: Arc::default(),
@@ -300,7 +301,7 @@ impl Server {
         // one removed while down hears it from nobody else.
         let removal_check =
             (!ctx.cfg.peers.is_empty()).then(|| tokio::spawn(check_removed(ctx.clone())));
-        let disk_budget = tokio::spawn(cdc_disk_budget(ctx.clone()));
+        let deletions = tokio::spawn(limit_deletions(ctx.clone()));
         let stale_sweep = tokio::spawn(sweep_stale(ctx.clone()));
         let zone_report = ctx
             .cfg
@@ -331,7 +332,7 @@ impl Server {
             announce,
             zone_report,
             removal_check,
-            disk_budget,
+            deletions,
             stale_sweep,
         })
     }
@@ -386,7 +387,7 @@ impl Server {
             &self.zone_report,
             &self.removal_check,
         ];
-        for task in [&self.accept, &self.disk_budget, &self.stale_sweep]
+        for task in [&self.accept, &self.deletions, &self.stale_sweep]
             .into_iter()
             .chain(optional.into_iter().flatten())
         {

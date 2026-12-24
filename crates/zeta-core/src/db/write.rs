@@ -132,6 +132,7 @@ impl Db {
             touched: Vec::new(),
         };
         self.store.make_room()?;
+        let mut left = guard.purge_behind;
         let results = self.commit(ts, |w| {
             if !ops.is_empty() {
                 let locks = batch.locks > 0;
@@ -173,13 +174,18 @@ impl Db {
                     &batch.clock.to_be_bytes(),
                 )?;
             }
-            self.purge_markers(w, &cat, prev, ts)?;
+            // A batch of nothing must change nothing: only some replicas
+            // commit it.
+            if !ops.is_empty() {
+                left = self.tend_markers(w, &cat, (prev, ts), 2 * budget(&[]), left)?;
+            }
             record_applied(self.sys, w, at, ts)?;
             // Last before the commit, which is all that follows.
             self.locks.before(batch.locks);
             Ok(results)
         })?;
         guard.count(&batch.n);
+        guard.purge_behind = left;
         guard.sessions.clock = batch.clock;
         guard.locks = batch.locks;
         self.locks.after(batch.locks);
@@ -202,11 +208,14 @@ impl Db {
         self.store.make_room()?;
         let mut n = guard.counters();
         let locks = guard.locks > 0;
+        let mut left = false;
         self.commit(ts, |w| {
             expire(w, self.sys, &cat, ts, EXPIRE_WHEN_IDLE, locks, &mut n)?;
-            self.purge_markers(w, &cat, prev, ts)?;
+            let least = 2 * EXPIRE_WHEN_IDLE;
+            left = self.tend_markers(w, &cat, (prev, ts), least, guard.purge_behind)?;
             record_applied(self.sys, w, at, ts)
         })?;
+        guard.purge_behind = left;
         guard.count(&n);
         self.committed(&mut guard, at, ts);
         Ok(())

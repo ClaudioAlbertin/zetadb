@@ -66,6 +66,14 @@ pub struct LsmOptions {
     pub size_ratio: u64,
     /// Bytes of verified blocks to keep in memory.
     pub cache_bytes: usize,
+    /// How long versions are kept for reads at a timestamp that nothing
+    /// pins (R-STOR-4): one-off reads at a timestamp, and the first pages
+    /// of scans.
+    pub history_ms: u64,
+    /// How long a scan's snapshot stays pinned after its last page, and at
+    /// most in all (R-CONS-2, E-0152).
+    pub scan_idle_ms: u64,
+    pub scan_max_ms: u64,
 }
 
 impl Default for LsmOptions {
@@ -75,6 +83,9 @@ impl Default for LsmOptions {
             max_frozen: 4,
             size_ratio: 10,
             cache_bytes: 256 << 20,
+            history_ms: 30_000,
+            scan_idle_ms: 60_000,
+            scan_max_ms: 3_600_000,
         }
     }
 }
@@ -647,6 +658,10 @@ impl Lsm {
 
     pub fn memtable_bytes(&self) -> usize {
         self.opts.memtable_bytes
+    }
+
+    pub(crate) fn options(&self) -> &LsmOptions {
+        &self.opts
     }
 
     /// Freeze the active memtable as the state at `tag`, to be flushed by

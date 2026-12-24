@@ -159,6 +159,7 @@ fn config(id: u64, seed: u64, ack: zeta_replica::Ack) -> ReplicaConfig {
             max_frozen: 2,
             size_ratio: 3,
             cache_bytes: 64 << 10,
+            ..DbOptions::default()
         },
         tuning: tuning(),
         seed,

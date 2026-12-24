@@ -303,3 +303,49 @@ fn a_held_snapshot_outlives_the_history_window() {
     }
     assert!(matches!(db.at(held), Err(Error::SnapshotExpired)));
 }
+
+/// The history, and how long a scan's snapshot is held, are the ones set.
+// spec: R-CONS-2, R-K8S-4
+#[test]
+fn history_is_kept_as_long_as_set() {
+    let opts = DbOptions {
+        memtable_bytes: 16 << 10,
+        history_ms: 100_000,
+        scan_idle_ms: 5_000,
+        scan_max_ms: 8_000,
+        ..DbOptions::default()
+    };
+    let db = Db::open(Arc::new(SimVfs::new()), "state", opts).unwrap();
+    setup(&db, &mut Model::new());
+    let mut at = db.applied_index();
+    let mut write = |ms: u64| {
+        at += 1;
+        db.stamp_next(hlc::from_millis(ms));
+        let op = WriteOp::Put {
+            keyspace: "a".into(),
+            pk: tuple![1u64],
+            value: ms.to_be_bytes().to_vec(),
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        };
+        db.write_batch_at(&[op], Some(at))
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        db.checkpoint().unwrap();
+        while db.background_work().unwrap() {}
+        db.commit_ts()
+    };
+    let first = write(1_000_000);
+    write(1_099_000);
+    assert!(db.at(first).is_ok(), "within the history");
+    write(1_102_000);
+    assert!(matches!(db.at(first), Err(Error::SnapshotExpired)));
+    // A scan of eight seconds in all, each page holding for five.
+    let scan = db.commit_ts();
+    let now = |ms| hlc::from_millis(ms);
+    assert!(db.hold_snapshot(scan, now(1_102_000)));
+    assert!(db.hold_snapshot(scan, now(1_109_999)));
+    assert!(!db.hold_snapshot(scan, now(1_110_001)), "past its age");
+}

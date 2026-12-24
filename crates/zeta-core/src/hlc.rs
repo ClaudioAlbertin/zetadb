@@ -17,9 +17,10 @@ pub const LOGICAL_BITS: u32 = 16;
 /// clock cannot drag the cluster's clocks forward.
 pub const MAX_CLOCK_JUMP_MS: u64 = 500;
 
-/// The timestamp at the start of wall-clock millisecond `ms`.
+/// The timestamp at the start of wall-clock millisecond `ms`, or the last
+/// there is.
 pub fn from_millis(ms: u64) -> u64 {
-    ms << LOGICAL_BITS
+    ms.min(u64::MAX >> LOGICAL_BITS) << LOGICAL_BITS
 }
 
 /// The wall-clock millisecond of timestamp `ts`.

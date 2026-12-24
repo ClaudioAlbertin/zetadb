@@ -15,9 +15,7 @@ use crate::types::{IndexKey, Record, ScanItem, ScanPage, ScanRequest};
 
 use super::expiry::{expired, first_expiry};
 use super::ops::encode_key;
-use super::{
-    COMMIT_TS, Db, HISTORY_FLOOR, PIN_IDLE_MS, PIN_MARGIN_MS, PIN_MAX_MS, as_ref, meta_u64_in,
-};
+use super::{COMMIT_TS, Db, HISTORY_FLOOR, PIN_MARGIN_MS, as_ref, meta_u64_in};
 
 impl Db {
     /// `Locked` if a cross-range transaction holds the lock on storage key
@@ -79,15 +77,16 @@ impl Db {
     }
 
     /// Keep the history of snapshot `ts` for a scan that reads at it, for
-    /// [`PIN_IDLE_MS`] from `now` (a timestamp), and never more than
-    /// [`PIN_MAX_MS`] past `ts` (R-CONS-2, E-0152). Every range sharing
+    /// `scan_idle_ms` from `now` (a timestamp), and never more than
+    /// `scan_max_ms` past `ts` (R-CONS-2, E-0152). Every range sharing
     /// this engine keeps it. False if it cannot: the snapshot is too old
     /// already, or too many are pinned; the scan then has only the plain
     /// history window.
     pub fn hold_snapshot(&self, ts: u64, now: u64) -> bool {
+        let o = self.store.options();
         let until = now
-            .saturating_add(crate::hlc::from_millis(PIN_IDLE_MS))
-            .min(ts.saturating_add(crate::hlc::from_millis(PIN_MAX_MS)));
+            .saturating_add(crate::hlc::from_millis(o.scan_idle_ms))
+            .min(ts.saturating_add(crate::hlc::from_millis(o.scan_max_ms)));
         until > now
             && self
                 .store

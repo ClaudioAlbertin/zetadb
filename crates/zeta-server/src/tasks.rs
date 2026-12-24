@@ -1,5 +1,6 @@
 //! The node's periodic background tasks.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -7,55 +8,78 @@ use std::time::{Duration, Instant};
 use zeta_core::layout;
 use zeta_proto::{ipb, pb};
 
-use crate::config::retention_ms;
 use crate::ctx::Ctx;
 use crate::datadir::{REMOVED_FILE, write_file};
 use crate::join::probe_all;
 use crate::request::run;
 
-/// Below this share of free space on the data volume, change feeds keep
-/// delete markers for at most [`CDC_SHORT_RETENTION`] (R-CDC-5).
-const CDC_DISK_LOW: f64 = 0.10;
+/// How often a node looks at how much its change feeds' deletions take.
+const DELETIONS_CHECK_EVERY: Duration = Duration::from_secs(5);
 
-const CDC_SHORT_RETENTION: Duration = Duration::from_secs(3600);
+/// What is kept whatever the size: a consumer needs some time to read.
+const LEAST_RETENTION_MS: u64 = 60_000;
 
-/// The share of the data volume that is free, if it can be read.
-fn free_share(dir: &std::path::Path) -> Option<f64> {
-    let s = rustix::fs::statvfs(dir).ok()?;
-    (s.f_blocks > 0).then(|| s.f_bavail as f64 / s.f_blocks as f64)
+/// Keep change feeds' delete markers within `--cdc-retention-size`
+/// (R-CDC-5): while all those on this node take more, its leaders propose
+/// as short a retention as leaves the newest that fit. A node has every
+/// range, so whichever leads one finds about the same.
+pub(crate) async fn limit_deletions(ctx: Arc<Ctx>) {
+    let configured = ctx.cfg.retention_ms();
+    let mut said = false;
+    loop {
+        let c = ctx.clone();
+        // There may be a row for each minute of the retention.
+        let sizes = tokio::task::spawn_blocking(move || deletion_sizes(&c)).await;
+        let Ok(sizes) = sizes else { return };
+        let now = zeta_core::hlc::millis(ctx.hlc.peek().max(ctx.hlc.wall()));
+        let oldest = sizes.keys().next().map_or(0, |m| {
+            now.saturating_sub(m.saturating_mul(zeta_core::MINUTE_MS)) / 1000
+        });
+        ctx.deletion_age.store(oldest, Ordering::Relaxed);
+        ctx.deletion_bytes
+            .store(sizes.values().sum(), Ordering::Relaxed);
+        let fits = ctx
+            .cfg
+            .cdc_retention_bytes
+            .map_or(u64::MAX, |most| fitting_ms(&sizes, most, now));
+        // From then on it happens again whenever a minute more is over.
+        if fits < configured && !said {
+            said = true;
+            tracing::info!("change feeds have reached their size: the oldest deletions go");
+        }
+        ctx.cdc_retention
+            .store(configured.min(fits), Ordering::Relaxed);
+        tokio::time::sleep(DELETIONS_CHECK_EVERY).await;
+    }
 }
 
-/// Keep change feeds' delete markers within the disk (R-CDC-5): every ten
-/// seconds, while less than [`CDC_DISK_LOW`] of the data volume is free,
-/// this node's leaders propose a retention of at most an hour, so every
-/// replica purges older markers; the configured one otherwise.
-pub(crate) async fn cdc_disk_budget(ctx: Arc<Ctx>) {
-    let configured = retention_ms(ctx.cfg.cdc_retention);
-    let short = CDC_SHORT_RETENTION.as_millis() as u64;
-    let mut low = false;
-    loop {
-        let now_low = free_share(&ctx.cfg.data).is_some_and(|f| f < CDC_DISK_LOW);
-        if now_low != low {
-            low = now_low;
-            if low {
-                tracing::warn!(
-                    "the data volume is nearly full: change feeds keep deletions for an hour"
-                );
-            } else {
-                tracing::info!("the data volume has room again: change feed retention restored");
-            }
+/// How much the deletions of each minute take, in all of the node's ranges.
+fn deletion_sizes(ctx: &Ctx) -> BTreeMap<u64, u64> {
+    let mut sizes = BTreeMap::<u64, u64>::new();
+    for db in &ctx.dbs {
+        match db.marker_sizes() {
+            Ok(s) => s
+                .into_iter()
+                .for_each(|(m, n)| *sizes.entry(m).or_default() += n),
+            Err(e) => tracing::warn!(error = %e, "cannot tell how much deletions take"),
         }
-        let ms = if low {
-            match configured {
-                0 => short,
-                c => c.min(short),
-            }
-        } else {
-            configured
-        };
-        ctx.cdc_retention.store(ms, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_secs(10)).await;
     }
+    sizes
+}
+
+/// How long to keep deletions at time `now` so that they take at most
+/// `most` bytes: `sizes` has how much those of each minute take.
+fn fitting_ms(sizes: &BTreeMap<u64, u64>, most: u64, now: u64) -> u64 {
+    let mut total = 0u64;
+    for (minute, n) in sizes.iter().rev() {
+        total = total.saturating_add(*n);
+        if total > most {
+            // That minute goes, whole.
+            let from = (minute + 1) * zeta_core::MINUTE_MS;
+            return now.saturating_sub(from).max(LEAST_RETENTION_MS);
+        }
+    }
+    u64::MAX
 }
 
 /// How often a node asks its peers whether it was removed.
@@ -133,5 +157,25 @@ pub(crate) async fn report_zone(ctx: Arc<Ctx>, zone: String) {
             }
         }
         tokio::time::sleep(pause).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: R-CDC-5
+    #[test]
+    fn deletions_are_kept_as_long_as_they_fit() {
+        let sizes = BTreeMap::from([(10, 100), (12, 50), (13, 50)]);
+        let now = 14 * 60_000 + 500;
+        assert_eq!(fitting_ms(&sizes, 200, now), u64::MAX);
+        // The oldest minute does not fit: from the end of it on.
+        assert_eq!(fitting_ms(&sizes, 199, now), 3 * 60_000 + 500);
+        assert_eq!(fitting_ms(&sizes, 100, now), 3 * 60_000 + 500);
+        assert_eq!(fitting_ms(&sizes, 99, now), 60_000 + 500);
+        // The last minute is kept, whatever it takes.
+        assert_eq!(fitting_ms(&sizes, 10, now), 60_000);
+        assert_eq!(fitting_ms(&BTreeMap::new(), 0, now), u64::MAX);
     }
 }

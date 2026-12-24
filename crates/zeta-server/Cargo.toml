@@ -22,7 +22,6 @@ tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 ureq.workspace = true
 serde_json.workspace = true
-rustix.workspace = true
 
 # posix_fadvise for run and blob files (E-0177); already in the tree,
 # through tempfile.

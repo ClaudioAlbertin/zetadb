@@ -105,9 +105,7 @@ How to use it:
   the first cut: no test resends a batch after an unknown outcome to
   show each write applies once; no simulator runs batches or range
   deletes under faults; ingesting sorted runs that bypass
-  the log waits for a measurement. Also untested: the change feed's disk
-  budget (E-0153), which shortens only the ranges a node with a full
-  disk leads, not those it follows; and scans served by a load balancer
+  the log waits for a measurement. Also untested: scans served by a load balancer
   in front of the nodes, where the client cannot keep a scan's pages on
   one node (E-0158).
 - T-064 · 2026-12-19 · Build CDC as a state feed (E-0131,
@@ -118,18 +116,14 @@ How to use it:
   3. ~~the wire protocol, the server and the client's `subscribe`~~
      done (E-0140); a follower behind a cursor redirects to the leader,
      which waits. Left: the client polls rather than the server pushing;
-     the page budget is a fixed count of four per node, not a measure of
-     the work, and has no test; a round's common end uses the resolved
+     the page budget is a count per node (`--max-feed-reads`), not a
+     measure of the work, and has no test; a round's common end uses the resolved
      timestamps of the last round, so watermarks trail by about a round;
      cursors do not record the key bounds; and no test covers a
      subscription from `now` or a timestamp, one whose round outlives the
      history, or a follower forwarding a page;
   4. ~~retention of delete markers and `CursorExpired`~~ done (E-0141);
-     the disk budget and `--cdc-retention` are done (E-0153); left: the
-     budget follows only the leader's disk, not a follower's; a purge visits at most 1024
-     entries a second per range, so a range deleting faster than that,
-     or one keyspace with a large backlog of old live entries, falls
-     behind; untested: a purge in a commit that also re-creates or
+     retention by time, size or both is done (E-0228); untested: a purge in a commit that also re-creates or
      creates-and-deletes a record, a mid-round cursor that crosses a
      purge, several keyspaces sharing the budget, and the client's
      handling of `CursorExpired`;
@@ -694,26 +688,27 @@ How to use it:
   what is read again at commit, and transactions across ranges, which lock
   keys and would have to keep others out of a range.
 
-- T-103 · 2026-12-24 · **Other limits as settings** (R-K8S-4, E-0218,
-  E-0219). The owner wants limits chosen without a physical reason to be
-  settings, with today's values as defaults, and is to approve the list:
-  - limits applications meet: key size, index keys per record, indexes per
-    keyspace, parts of a transaction, items per `get_many` and
-    `write_many`, records and bytes per page, name length. Those checked
-    as the log is applied against what is stored (index keys per record)
-    need the leader's value in the log entry, as `cdc_retention_ms` has;
-  - node capacity: client connections, requests in progress per node and
-    connection, bytes waiting, memtable size, log kept for a follower,
-    change feed pages at once;
-  - times: the default deadline, the history window, how long a scan's
-    snapshot is held, change feed retention on a nearly full disk.
-  Election timeout and clock difference must be the same on every node, so
-  they need a design of their own. The session window stays fixed.
+- T-103 · 2026-12-24 · **Settings that must be the cluster's** (R-K8S-4,
+  E-0227). The election timeout, the clock difference allowed (500 ms) and
+  the sessions remembered per range (16,384) are chosen values too, but
+  nodes that differ in them are unsafe: they would have to be stored with
+  the cluster and changed through its log. The session window stays fixed.
 - T-106 · 2026-12-24 · **Bound what one log entry makes a node write.** A
   transaction's work is bounded (E-0226), but an entry holds up to 1024
-  single writes, each of which may rewrite a whole record: `set_ttl` on a
-  thousand records of 1 MiB is a gigabyte in one commit. The leader counts
-  only the bytes of the requests when it fills an entry.
+  single writes or transactions, and a single write may rewrite a whole
+  record: `set_ttl` on a thousand records of 1 MiB is a gigabyte in one
+  commit. A few hundred transactions close to their own bound are far more.
+  The leader counts only the bytes of the requests when it fills an entry.
+- T-107 · 2026-12-24 · **Change feed size limit: loose ends** (R-CDC-5,
+  E-0228). Two things cost more than they need to with a size and no time.
+  The purge walks past the feed entries of live records to find markers, so
+  after loading 100 million records the first purge starts late, and a
+  steady stream of deletions can go gigabytes over the size before it
+  catches up; it could skip ahead to the oldest marker instead. And the
+  sizes have a row for each minute with a deletion, all read every 5 s,
+  which after years of few deletions is hundreds of thousands. Untested: a
+  size limit reached by several ranges together, and a purge that stops at
+  its 16 MiB of keys.
 - T-105 · 2026-12-24 · **Large values in pieces.** One message holds a
   whole value, so a very large one holds up its connections and is limited
   by protobuf (E-0219). Only if someone stores such values.

@@ -58,6 +58,9 @@ fn main() {
                     });
                 cfg.cdc_retention = Some(d);
             }
+            "--cdc-retention-size" => {
+                cfg.cdc_retention_bytes = Some(size(&a, &val()) as u64);
+            }
             "--max-value-size" => {
                 cfg.max_value_bytes = zeta_server::parse_size(&val())
                     .filter(|n| (1..=zeta_core::limits::MAX_VALUE_BYTES).contains(n))
@@ -65,6 +68,16 @@ fn main() {
                         usage("bad --max-value-size: e.g. 512KiB, 16MiB; at most 1000MiB")
                     });
             }
+            "--max-connections" => cfg.max_client_conns = count(&a, &val()),
+            "--max-requests" => cfg.input_queue = count(&a, &val()),
+            "--max-requests-per-connection" => cfg.max_inflight_per_conn = count(&a, &val()),
+            "--max-waiting-size" => cfg.max_queued_bytes = size(&a, &val()),
+            "--max-feed-reads" => cfg.max_feed_reads = count(&a, &val()),
+            "--write-buffer-size" => cfg.set_write_buffer(size(&a, &val())),
+            "--follower-log-size" => cfg.tuning.max_log_bytes = size(&a, &val()) as u64,
+            "--history" => cfg.db.history_ms = millis(&a, &val()),
+            "--scan-idle-timeout" => cfg.db.scan_idle_ms = millis(&a, &val()),
+            "--scan-max-age" => cfg.db.scan_max_ms = millis(&a, &val()),
             "--changes" => {
                 cfg.changes = match val().as_str() {
                     "on" => true,
@@ -164,6 +177,28 @@ fn main() {
     }
 }
 
+/// The value of `flag`, a number of at least 1.
+fn count(flag: &str, v: &str) -> usize {
+    match v.parse::<u32>() {
+        Ok(n) if n > 0 => n as usize,
+        _ => usage(&format!("bad {flag}: a number, at least 1")),
+    }
+}
+
+/// The value of `flag`, a size of at least 1 KiB.
+fn size(flag: &str, v: &str) -> usize {
+    zeta_server::parse_size(v)
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| usage(&format!("bad {flag}: e.g. 512KiB, 64MiB, 2GiB")))
+}
+
+/// The value of `flag`, a duration, in milliseconds.
+fn millis(flag: &str, v: &str) -> u64 {
+    zeta_server::parse_duration(v)
+        .and_then(|d| d.as_millis().try_into().ok())
+        .unwrap_or_else(|| usage(&format!("bad {flag}: e.g. 30s, 5m, 1h")))
+}
+
 /// Structured logs (R-OBS-2): one JSON object per line on stderr, written
 /// by a background thread. When it falls behind, lines are dropped rather
 /// than block the thread that logs.
@@ -185,7 +220,7 @@ fn init_logs() -> tracing_appender::non_blocking::WorkerGuard {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--max-value-size SIZE] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cdc-retention-size SIZE] [--max-value-size SIZE] [--max-connections N] [--max-requests N] [--max-requests-per-connection N] [--max-waiting-size SIZE] [--max-feed-reads N] [--write-buffer-size SIZE] [--follower-log-size SIZE] [--history DURATION] [--scan-idle-timeout DURATION] [--scan-max-age DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
     );
     std::process::exit(2)
 }

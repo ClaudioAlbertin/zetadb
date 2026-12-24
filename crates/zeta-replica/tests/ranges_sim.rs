@@ -183,6 +183,7 @@ fn config(id: u64, seed: u64, clock: &Clock) -> ReplicaConfig {
             max_frozen: 2,
             size_ratio: 3,
             cache_bytes: 64 << 10,
+            ..DbOptions::default()
         },
         tuning: Tuning {
             election_ticks: 10,
@@ -1887,6 +1888,91 @@ fn an_idle_range_deletes_what_has_expired() {
                 assert_eq!(stored(&mut sim, id), 0, "{ctx}: on node {id}");
             }
         }
+    }
+}
+
+/// An idle range's leader goes on proposing until the delete markers past
+/// the retention are purged, and then stops, on every replica alike.
+// spec: R-CDC-5, R-LAT-3
+#[test]
+fn an_idle_range_purges_a_burst_of_deletions() {
+    const BURST: u64 = 7_000;
+    for seed in seeds(6) {
+        let ctx = format!("seed {seed}");
+        let mut sim = Sim::new(seed);
+        sim.faults = false;
+        sim.fresh = false;
+        sim.create_schema();
+        for _ in 0..2_000 {
+            sim.step();
+        }
+        let range = RANGES[1];
+        let leader = sim.leader(range).expect("a settled range has a leader");
+        for id in 1..=NODES {
+            let store = sim.store(id).unwrap();
+            store.replica_mut(range).unwrap().set_cdc_retention(1_000);
+        }
+        let markers = |sim: &mut Sim, id| {
+            let x = sim.store(id).unwrap().replica(range).unwrap();
+            x.db().delete_markers(KS).unwrap()
+        };
+        for delete in [false, true] {
+            let ops: Vec<_> = (0..BURST)
+                .map(|i| {
+                    let (keyspace, pk) = (KS.to_string(), tuple![1_000 + i]);
+                    let op = if delete {
+                        WriteOp::Delete {
+                            keyspace,
+                            pk,
+                            cond: None,
+                        }
+                    } else {
+                        WriteOp::Put {
+                            keyspace,
+                            pk,
+                            value: vec![],
+                            keys: None,
+                            cond: None,
+                            ttl_ms: None,
+                        }
+                    };
+                    let token = (1 << 40) + u64::from(delete) * BURST + i;
+                    (token, Prepared::new(BatchOp::Write(op), None))
+                })
+                .collect();
+            let store = sim.store(leader).unwrap();
+            store
+                .replica_mut(range)
+                .unwrap()
+                .propose(Proposal::Write(ops));
+            for _ in 0..100 {
+                sim.step();
+            }
+        }
+        let start = sim.now;
+        assert!(markers(&mut sim, leader) >= BURST, "{ctx}");
+        while markers(&mut sim, leader) > 0 {
+            sim.step();
+            assert!(sim.now < start + 3_500, "{ctx}: purged soon after");
+        }
+        for _ in 0..200 {
+            sim.step();
+        }
+        let mut applied = Vec::new();
+        for id in 1..=NODES {
+            assert_eq!(markers(&mut sim, id), 0, "{ctx}: on node {id}");
+            let x = sim.store(id).unwrap().replica(range).unwrap();
+            assert!(!x.db().purge_behind(), "{ctx}: on node {id}");
+            x.db().check_changes().unwrap();
+            applied.push(x.db().applied_index());
+        }
+        // Back to about one entry a second.
+        for _ in 0..3_000 {
+            sim.step();
+        }
+        let x = sim.store(leader).unwrap().replica(range).unwrap();
+        let more = x.db().applied_index() - applied.iter().max().unwrap();
+        assert!(more <= 5, "{ctx}: {more} entries while idle");
     }
 }
 

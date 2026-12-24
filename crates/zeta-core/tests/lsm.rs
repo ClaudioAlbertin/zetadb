@@ -46,6 +46,7 @@ fn options(rng: &mut SimRng) -> LsmOptions {
         size_ratio: rng.range(2, 5),
         // From none at all to everything, through constant eviction.
         cache_bytes: *rng.choose(&[0, 16 << 10, 256 << 10, 64 << 20]),
+        ..LsmOptions::default()
     }
 }
 
@@ -619,6 +620,7 @@ fn concurrent_readers_see_whole_commits() {
         max_frozen: 2,
         size_ratio: 2,
         cache_bytes: 32 << 10,
+        ..LsmOptions::default()
     };
     let lsm = Arc::new(Lsm::open(Arc::new(vfs), "state", opts).unwrap());
     let stop = Arc::new(AtomicBool::new(false));
@@ -1558,6 +1560,7 @@ fn scans_read_each_blob_file_once() {
             max_frozen: 2,
             size_ratio: 10,
             cache_bytes: 1 << 20,
+            ..LsmOptions::default()
         };
         let lsm = Lsm::open(vfs.clone(), "state", opts.clone()).unwrap();
         let mut model = Model::new();

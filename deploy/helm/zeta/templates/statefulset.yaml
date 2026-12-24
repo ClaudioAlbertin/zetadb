@@ -93,9 +93,17 @@ spec:
             - --cdc-retention
             - {{ . | quote }}
             {{- end }}
+            {{- with .Values.cdcRetentionSize }}
+            - --cdc-retention-size
+            - {{ . | quote }}
+            {{- end }}
             {{- with .Values.maxValueSize }}
             - --max-value-size
             - {{ . | quote }}
+            {{- end }}
+            {{- range $flag, $value := .Values.settings }}
+            - --{{ $flag }}
+            - {{ (kindIs "float64" $value | ternary (int64 $value) $value) | toString | quote }}
             {{- end }}
             - --peer-service
             - {{ $name }}-peers

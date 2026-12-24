@@ -93,6 +93,10 @@ pub const NODES_INDEX: u16 = 12;
 /// per record that does, `expires_at_ms · ks · enc(pk)`, so the earliest
 /// come first.
 pub const EXPIRY_INDEX: u16 = 13;
+/// How much the delete markers of each minute take (R-CDC-5), in a range's
+/// system keyspace: the minute of their commit timestamps (u64 BE) → bytes
+/// (u64 BE), about, before compression.
+pub const MARKER_SIZE_INDEX: u16 = 14;
 /// The range that holds the directory and the catalog of every keyspace
 /// (R-PART-6). It holds data too.
 pub const META_RANGE: u32 = 0;
@@ -207,6 +211,14 @@ pub fn deleted_key(ks: u32, pk_enc: &[u8]) -> Vec<u8> {
     let mut k = prefix(system_ks(range_of(ks)), DELETED_INDEX);
     k.extend_from_slice(&ks.to_be_bytes());
     k.extend_from_slice(pk_enc);
+    k
+}
+
+/// Where the size of range system keyspace `sys`'s delete markers of a
+/// minute is kept.
+pub fn marker_size_key(sys: u32, minute: u64) -> Vec<u8> {
+    let mut k = prefix(sys, MARKER_SIZE_INDEX);
+    k.extend_from_slice(&minute.to_be_bytes());
     k
 }
 

@@ -444,7 +444,7 @@ impl Call<'_> {
         // On a budget, so that feeds never crowd out foreground requests
         // (R-CDC-6). The permit covers the read only, not a forward.
         let read = {
-            let _permit = FeedPermit::take(&self.ctx.feed_reads)?;
+            let _permit = FeedPermit::take(&self.ctx.feed_reads, self.ctx.cfg.max_feed_reads)?;
             self.db.changes(&req)
         };
         match read {

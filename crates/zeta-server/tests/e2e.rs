@@ -524,6 +524,39 @@ async fn transactions_are_all_or_nothing() {
     assert_eq!(balance(c.get("accounts", &tuple![2u64]).await.unwrap()), 30);
 }
 
+/// With a size to keep deletions within, and no time, a node says what they
+/// take and that they are kept for as long as they fit.
+// spec: R-CDC-5, R-K8S-4
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_knows_how_much_its_deletions_take() {
+    let server = Server::start(Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        cdc_retention_bytes: Some(1 << 20),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 100).await;
+    let everything = std::ops::Bound::Unbounded;
+    c.delete_range("k", everything.clone(), everything)
+        .await
+        .unwrap();
+    let admin = server.admin_addr.unwrap();
+    let mut taken = 0;
+    for _ in 0..200 {
+        let (_, page) = admin_get(admin, "/metrics").await;
+        assert!(metric(&page, "zeta_change_feed_oldest_deletion_seconds") < 120);
+        taken = metric(&page, "zeta_change_feed_deletion_bytes");
+        if taken > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!((100 * 40..100 * 200).contains(&taken), "{taken}");
+}
+
 /// How long a client waits is for it to say: a request without a deadline is
 /// refused.
 // spec: R-API-3

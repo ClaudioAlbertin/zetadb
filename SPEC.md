@@ -538,14 +538,15 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     oracle (TiDB). Both conflict with the goals (E-0024).
 - **R-CONS-2** A multi-page scan reads from a **consistent snapshot**. The
   cursor carries the snapshot timestamp, and a snapshot stays readable for at
-  least `snapshot_retention` (default 30 s *(tbd)*). A cursor older than that
+  least `snapshot_retention` (`--history`, default 30 s *(tbd)*). A cursor older than that
   fails with `SnapshotExpired`. It never returns a mix of states.
   - [PROPOSED] **Held snapshots** (E-0152). Each page holds the scan's
-    snapshot on the node that serves it for 60 s more, so a scan runs as
-    long as its pages come less than a minute apart, up to an hour in all.
+    snapshot on the node that serves it for 60 s more
+    (`--scan-idle-timeout`), so a scan runs as long as its pages come less
+    than a minute apart, up to an hour in all (`--scan-max-age`).
     The client sends every page of a scan, the first included, to one
     node, picked from what the scan asks for. A node holds at most 4096 snapshots; a scan
-    it cannot hold, or whose node is lost, has only the 30 s window. A
+    it cannot hold, or whose node is lost, has only the history window. A
     snapshot nobody holds costs no history beyond the window.
 - **R-CONS-3** **Read modes.** Every read (`get`, `get_by`, `scan`) takes a
   read mode. Consistent reads are the default. The other modes trade freshness
@@ -750,19 +751,24 @@ version.
   cursor over several keyspaces records them and its key bounds, and is
   refused for others, which would miss what the first subscription left out.
 - **R-CDC-5** **Retention.** Live records need none. Deletions are kept as
-  markers for `cdc_retention` (default 24 h *(tbd)*), within a disk budget.
-  If a cursor is older than the oldest marker kept, the subscription fails
-  with `CursorExpired`, and the consumer subscribes again from `beginning`.
-  - [PROPOSED] (E-0141, E-0153) `cdc_retention` is a node setting,
-    `--cdc-retention`, a day if unset and at least a minute. Each log
-    entry carries the retention its leader was set to, and every replica
-    purges by the entry's value, so replicas keep the same markers even
-    while nodes differ. **Disk budget:** while less than 10% of a node's
-    data volume is free, its leaders propose a retention of at most an
-    hour, and the configured one again once there is room. Each range
-    purges older markers about once a second, a bounded number at a time. A round reads the markers as of
-    its own watermark, so it expires only once that falls out of the
-    history kept. A cursor expires once it is below how far the purge
+  markers for `cdc_retention` (default 24 h *(tbd)*), or as many as a size
+  allows. If a cursor is older than the oldest marker kept, the subscription
+  fails with `CursorExpired`, and the consumer subscribes again from
+  `beginning`.
+  - [PROPOSED] (E-0141, E-0153, E-0228) Two node settings, either or both:
+    `--cdc-retention`, how long, at least a minute, and
+    `--cdc-retention-size`, about how much all markers may take on a node,
+    before compression. Whichever keeps less applies. With neither, a day;
+    with a size alone, there is no limit in time. The oldest go first,
+    across all of a node's keyspaces, but the last minute is always kept.
+    Each log entry carries the retention its leader arrived at, and every
+    replica purges by the entry's value, so replicas keep the same markers
+    even while nodes differ. Each range purges older markers about once a
+    second, a bounded number at a time. While some are left it goes on in
+    each batch of writes, faster than batches add new ones, and an idle
+    range's leader proposes entries for it. A round reads the
+    markers as of its own watermark, so it expires only once that falls out
+    of the history kept. A cursor expires once it is below how far the purge
     has gone, whether or not a deletion it needed was purged.
   - **Switching it off** (E-0132). A change feed costs each write about as
     much as one more secondary index. `create_keyspace` takes an optional
@@ -1398,6 +1404,16 @@ The system tolerates, with no data loss:
   other setting has a safe default. Each new configuration knob needs a
   justification in EVOLUTION.md. Limits that applications run into are
   settings where raising or lowering them is safe and useful (E-0218).
+  - [PROPOSED] (E-0227) So is what a node takes on and how long it keeps
+    things, where the default is a choice and not a necessity: client
+    connections, requests at once per node and per connection, memory for
+    waiting writes, change feed pages at once, the write buffer, the log
+    kept for a follower, the history, and how long a scan may be idle and
+    last. Each node goes by its own, so they can be changed with a rolling
+    restart. A node refuses to start with values that contradict each
+    other. What must be equal on every node, or is part of the replicated
+    state, is not a setting yet: the election timeout, the clock
+    difference allowed, and the sessions remembered per range.
 - **R-K8S-5** Readiness means "caught up and able to serve". Liveness MUST NOT
   restart a node because it is slow, which would turn a latency problem into an
   availability problem.

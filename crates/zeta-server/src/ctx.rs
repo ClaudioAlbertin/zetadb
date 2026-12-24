@@ -62,8 +62,12 @@ pub(crate) struct Ctx {
     /// removed (R-REPL-4b).
     pub(crate) removed: AtomicBool,
     /// The change feed retention its leaders propose with, shortened while
-    /// the data volume is nearly full (R-CDC-5).
+    /// deletions take more than they may (R-CDC-5).
     pub(crate) cdc_retention: Arc<AtomicU64>,
+    /// About how much all deletions kept on the node take.
+    pub(crate) deletion_bytes: AtomicU64,
+    /// How many seconds ago the oldest of them was made.
+    pub(crate) deletion_age: AtomicU64,
     /// When the server started.
     pub(crate) started: Instant,
     /// This node's replica id ([`slot_of`]).

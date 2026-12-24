@@ -7105,6 +7105,56 @@ The review of E-0224 found what else the removed limits had held in check:
 - **Pages of a filtered feed** and **batches of a bulk load** did not count
   the keys, which was fine only while keys were short.
 
+## E-0227 · 2026-12-24 · Decision · A node's capacity and times are settings
+
+Approved by the owner: values chosen without a physical reason can be set,
+with the defaults they had. The tested default stays the recommendation;
+setup still needs none of them (R-K8S-4). The ones that only a node itself
+goes by came first, because nodes may then differ during a rolling restart.
+
+- **The write buffer moves two things.** A range also checkpoints after
+  64 MiB of applied writes, which would have written a larger memtable out
+  early, so both follow the setting. A smaller limit on the log still
+  writes it out early, as the log cannot be dropped before.
+- **The history is at least 10 s**: a scan's snapshot can be held only while
+  it is 5 s or more from the end of the history.
+- **Helm** passes any flag on by its name (`settings`) rather than have a
+  value for each, which would be one more list to keep in step.
+- **Left out:** the election timeout, the clock difference and the number of
+  sessions per range. Nodes that differ in the first two can elect a second
+  leader while a lease lasts or refuse each other's timestamps, and replicas
+  that differ in the third would drop different sessions. They need to be the
+  cluster's, not a node's (T-103).
+
+## E-0228 · 2026-12-24 · Decision · Change feeds keep deletions by time, size or both
+
+Replaces the rule that kept them for at most an hour while less than 10% of
+the volume was free (E-0153). Nobody could tell from it how long a consumer
+may be away, and what filled the disk was usually something else, so
+consumers lost their place without that helping. Now an operator says how
+long, how much, or both. Without a size, a flood of deletions can fill the
+disk, as any other writes can.
+
+- **By size means finding a time.** The markers lie by key and, in the feed,
+  among the entries of live records, so their size cannot be read off. Each
+  commit counts them by the minute into the range's own state; from that a
+  node finds the time from which on they fit, over all its ranges, and its
+  leaders propose that as the retention. Nothing else had to change: the
+  log entry already carried a retention, so replicas purge alike.
+- **The purge could not keep up.** It visited at most 1024 entries a second
+  per range, so with more deletions than that, markers piled up for ever,
+  whatever the retention. It now goes on in every batch of writes until
+  none are left, and an idle range's leader proposes entries for it. (A test expected the second commit in a second to purge nothing.)
+- **A batch of nothing must purge nothing.** Replicas commit one when their
+  own log calls for it, each at its own time. The first version went on with
+  the purge there too, so replicas would have kept different markers (found
+  in review; the simulator deletes too little to fall behind).
+- **Format:** the counts are a new index in each range's system keyspace.
+  Markers written before it existed are not counted.
+- **Rejected: a limit per range or keyspace**, as Kafka has per partition.
+  The disk is the node's, and a quiet keyspace would lose nothing while a
+  busy one ran out of room that was there.
+
 ## E-0230 · 2026-12-24 · Decision · The client APIs are redesigned before the first release
 
 The owner approved [proposals/client-api.md](proposals/client-api.md) after

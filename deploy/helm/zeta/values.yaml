@@ -21,9 +21,17 @@ changes: true
 # How long change feeds keep deletions, e.g. 90m, 7d; unset means a day.
 # A consumer away longer reads the whole state again.
 cdcRetention: ""
+# About how much these deletions may take on each node, e.g. 2GiB; unset
+# means no limit. With both, whichever keeps less; with only this, no limit
+# in time.
+cdcRetentionSize: ""
 # The longest value a client may write, e.g. 512KiB, 2MiB; unset means
 # 1 MiB, and 1000MiB is the most.
 maxValueSize: ""
+# Other flags of zeta-server (docs/cluster.md), by name without the dashes:
+#   max-connections: 10000
+#   history: 5m
+settings: {}
 
 image:
   # Published by CI (.github/workflows/image.yml).

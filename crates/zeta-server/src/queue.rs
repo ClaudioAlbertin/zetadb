@@ -17,12 +17,6 @@ use crate::unknown_outcome;
 /// Room in the input queue that only Raft messages can use.
 pub(crate) const RAFT_HEADROOM: usize = 4096;
 
-/// Most bytes of client requests waiting in the input queue, unless values
-/// may be so long that this holds too few ([`Config::request_budget`]).
-///
-/// [`Config::request_budget`]: crate::Config::request_budget
-pub(crate) const MAX_QUEUED_BYTES: usize = 256 << 20;
-
 /// What a write is charged against the budget for bytes besides what it
 /// carries.
 pub(crate) const WRITE_COST: usize = 64;
@@ -404,8 +398,8 @@ mod tests {
     // spec: R-LAT-2, R-LAT-4
     #[test]
     fn paced_writes_count_against_the_queued_bytes() {
-        let a = Admission::new(MAX_QUEUED_BYTES);
-        let half = MAX_QUEUED_BYTES / 2;
+        let a = Admission::new(256 << 20);
+        let half = 128 << 20;
         let one = Reserved::new(&a, half).unwrap();
         let two = Reserved::new(&a, half).unwrap();
         assert!(Reserved::new(&a, 1).is_err(), "the budget is full");

@@ -148,6 +148,8 @@ struct WriterState {
     /// As in [`Counters`] (R-API-9).
     next_expiry_ms: u64,
     expiry_passed_locked: bool,
+    /// Whether the last purge of delete markers left some (R-CDC-5).
+    purge_behind: bool,
     /// The last replicated log index applied (0 outside replication).
     applied: u64,
     /// Keys locked by cross-range transactions (R-TXN-6).
@@ -186,22 +188,16 @@ impl WriterState {
 
 const LAST_VERSION: &str = "last_version";
 const SESSION_CLOCK: &str = "session_clock";
+const PURGE_BEHIND: &str = "purge_behind";
 const APPLIED_INDEX: &str = "applied_index";
 const COMMIT_TS: &str = "commit_ts";
 /// The commit timestamp of the last snapshot installed: the range holds no
 /// history below it (R-STOR-4). Sorts after `COMMIT_TS`, so an install
 /// meets the snapshot's commit timestamp before it writes this.
 const HISTORY_FLOOR: &str = "history_floor";
-/// How long versions are kept for reads at a timestamp that nothing pins
-/// (R-STOR-4): one-off reads at a timestamp, and the first pages of scans.
-const HISTORY_MS: u64 = 30_000;
-/// How long a scan's snapshot stays pinned after its last page, and at
-/// most in all (R-CONS-2, E-0152).
-pub const PIN_IDLE_MS: u64 = 60_000;
-pub const PIN_MAX_MS: u64 = 3_600_000;
 /// A snapshot is pinned only while it is at least this far above the
 /// horizon (see [`crate::lsm::Lsm::pin`]).
-const PIN_MARGIN_MS: u64 = 5_000;
+pub const PIN_MARGIN_MS: u64 = 5_000;
 
 impl Db {
     /// How far behind the storage engine is, for write pacing (R-LAT-4).
@@ -331,6 +327,7 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
             last_version: meta_u64(LAST_VERSION)?,
             next_expiry_ms: expiry::first_expiry(&view, sys, 0)?,
             expiry_passed_locked: false,
+            purge_behind: meta_u64(PURGE_BEHIND)? != 0,
             applied: meta_u64(APPLIED_INDEX)?,
             locks,
             commit_ts: meta_u64(COMMIT_TS)?,
@@ -350,6 +347,12 @@ impl Db {
     /// counter, so this is the database's logical write clock.
     pub fn last_version(&self) -> u64 {
         self.lock_writer().last_version
+    }
+
+    /// Whether delete markers past the retention are left to purge, which
+    /// the next entry does more of (R-CDC-5).
+    pub fn purge_behind(&self) -> bool {
+        self.lock_writer().purge_behind
     }
 
     /// The commit timestamp of the last applied log entry (R-TXN-10).
@@ -404,8 +407,8 @@ impl Db {
         let Some(i) = at else { return };
         w.applied = i;
         // Keep the history reads at a timestamp need (R-STOR-4).
-        self.store
-            .advance_horizon(ts.saturating_sub(crate::hlc::from_millis(HISTORY_MS)), ts);
+        let kept = crate::hlc::from_millis(self.store.options().history_ms);
+        self.store.advance_horizon(ts.saturating_sub(kept), ts);
         if !self.shared
             && self.store.active_bytes() >= self.store.memtable_bytes()
             && i <= self.freeze_limit()
