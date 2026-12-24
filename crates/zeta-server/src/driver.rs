@@ -846,7 +846,10 @@ impl Driver {
         let now = Instant::now();
         let window = self.live_window();
         let heard = self.heard.clone();
-        let new = now.duration_since(self.led_since) < window;
+        let me = self.id;
+        // Elected just now, it may not have been noted yet.
+        let noted = self.leaders[range as usize].load(Ordering::Acquire) == me;
+        let new = !noted || now.duration_since(self.led_since) < window;
         let removing = self.removing.is_some_and(|t| self.waiting.contains_key(&t));
         let x = self.replica(range);
         let me = x.id();
