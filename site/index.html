@@ -273,20 +273,18 @@ details .in{padding:20px 22px 22px}
 
 
 /* engineering */
-.goal{display:grid;grid-template-columns:230px minmax(0,1fr);gap:20px 40px;margin-top:36px;padding-top:28px;border-top:1px solid var(--line)}
-.goal+.goal{margin-top:32px}
-.gt h3{font-size:21px;margin-bottom:6px}.gt p{font-size:15px;color:var(--mute)}
-.gi{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 36px}
-.gi b{display:block;font-weight:600;font-size:16px;line-height:1.75;margin-bottom:1px}.gi span{display:block;font-size:15px;color:var(--mute)}
-.dst{margin-top:36px;padding:26px 28px 28px;border:1px solid rgba(76,111,255,.45);border-radius:14px;background:linear-gradient(rgba(76,111,255,.1),rgba(76,111,255,.03))}
+.eng{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 32px;margin-top:36px}
+.eng h4{grid-column:1/-1;margin:0;padding-top:18px;border-top:1px solid var(--line);font:500 13px var(--mono);color:var(--acc)}
+.eng div{padding:12px 0 30px}
+.eng b{display:block;margin-bottom:4px;font-weight:600;font-size:17px;line-height:1.35}.eng span{display:block;font-size:15px;color:var(--mute)}
+.dst{margin-top:6px;padding:26px 28px 28px;border:1px solid rgba(76,111,255,.45);border-radius:14px;background:linear-gradient(rgba(76,111,255,.1),rgba(76,111,255,.03))}
 .dst h3{font-size:20px;margin-bottom:8px}
 .dst p{max-width:48em;color:var(--mute);font-size:16px}
 .dst ul{list-style:none;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 28px;margin:20px 0 0;padding:0}
 .dst li{font-size:14.5px;color:var(--mute)}
 .dst li b{display:block;font-weight:600;font-size:15.5px;margin-bottom:3px;color:var(--paper)}
-@media(max-width:860px){.goal{grid-template-columns:1fr}}
 @media(max-width:760px){.dst ul{grid-template-columns:1fr}.dst{padding:20px 18px 22px}}
-@media(max-width:560px){.gi{grid-template-columns:1fr;gap:16px}}
+@media(max-width:760px){.eng{grid-template-columns:1fr}.eng div{padding:10px 0}.eng h4:not(:first-child){margin-top:14px}.dst{margin-top:24px}}
 .stack{font:400 13px var(--mono);color:var(--dim);margin-top:28px}
 
 .more{font-size:14.5px;color:var(--mute);margin-top:24px}
@@ -599,36 +597,23 @@ for ev, err := range sub.Events(ctx) {
 
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
-  <h2>The principles behind it.</h2>
-  <div class="goal">
-    <div class="gt"><h3>Correct first</h3><p>What you're told is saved stays saved, and what you read is current.</p></div>
-    <div class="gi">
-      <div><b>Strong consistency by default</b><span>Every read sees every write confirmed before it, whichever client made it. There's nothing to switch on.</span></div>
-      <div><b>Transactions across nodes</b><span>Change any records together, wherever they live. Either all of it commits or none, with no central clock or coordinator.</span></div>
-      <div><b>Optimistic, never interactive</b><span>Read first, then send the whole transaction with the versions you saw. If one has changed, nothing is applied and you try again.</span></div>
-      <div><b>Proven consensus</b><span>Raft keeps the copies in agreement, through the same library that TiKV runs in production.</span></div>
-    </div>
-  </div>
-  <div class="goal">
-    <div class="gt"><h3>Fast, and steady</h3><p>A stable p99.9 beats a faster average.</p></div>
-    <div class="gi">
-      <div><b>Writes share the work</b><span>Writes that arrive together share one log entry and one disk sync, and nothing is logged twice. The busier it gets, the more each sync carries.</span></div>
-      <div><b>Hot records keep moving</b><span>The log holds operations, and every copy applies them in order. So many updates to one record can commit at once.</span></div>
-      <div><b>Reads ask one node</b><span>The leader of a range answers from its own copy. A lease makes sure no other node has taken over in the meantime.</span></div>
-      <div><b>Overload stays contained</b><span>Every queue, retry and background job has a limit. A full node turns requests away at once, instead of slowing down for everyone.</span></div>
-    </div>
-  </div>
-  <div class="goal">
-    <div class="gt"><h3>Simple to run</h3><p>Fewer parts to install, tune and look after.</p></div>
-    <div class="gi">
-      <div><b>One binary</b><span>Every node runs the same program, with no separate coordinator, timestamp service or failover tool.</span></div>
-      <div><b>Ready when it starts</b><span>Every setting has a safe default. On Kubernetes, one Helm chart brings up a cluster that finds its own nodes and spreads them over zones.</span></div>
-      <div><b>No schema migrations</b><span>Values are stored as you send them, so a new field needs no change in the database. A new index is there at once, and you fill it at your own pace.</span></div>
-      <div><b>Change feeds built in</b><span>The feed is updated in the same commit as the data, so the two can't drift apart. A consumer resumes where it stopped, on any node.</span></div>
-    </div>
+  <h2>Built to be relied on.</h2>
+  <div class="eng">
+    <h4>Your data</h4>
+    <div><b>Strong consistency</b><span>Every read sees every write confirmed before it, whichever client made it. That's the default.</span></div>
+    <div><b>Cross-node transactions</b><span>Change any records together, on any nodes. All of it commits or none, with no central clock or coordinator.</span></div>
+    <div><b>Proven consensus</b><span>Raft keeps the copies in agreement, through the same library that TiKV uses in production.</span></div>
+    <h4>Building on it</h4>
+    <div><b>Made for heavy writes</b><span>A transaction arrives in one request and checks versions, so it never holds a lock while a client thinks. Many commit with a single disk sync.</span></div>
+    <div><b>Simple, safe change data capture</b><span>The feed commits with the data, so the two always agree. There are no replication slots: consumers keep their own position, so one that stalls can't fill the database's disk.</span></div>
+    <div><b>No migrations</b><span>Values are stored as you send them, so a new field needs no change in the database. Indexes can be added at any time.</span></div>
+    <h4>Running it</h4>
+    <div><b>Single binary, Kubernetes native</b><span>Every node runs the same program, with nothing beside it. One Helm chart forms the cluster and spreads it over zones.</span></div>
+    <div><b>Works as installed</b><span>Start it and use it. Every setting has a safe default, so there's nothing to tune first.</span></div>
+    <div><b>Load has a ceiling</b><span>Every queue, retry and background job has a limit. A full node says so at once, instead of dragging everything down.</span></div>
   </div>
   <div class="dst">
-    <h3>Tested by deterministic simulation</h3>
+    <h3>Deterministic simulation testing</h3>
     <p>The core has no clock, threads or network of its own, so the same input always gives the same result. That lets our tests run the real code as a whole cluster inside one process, on a simulated network, disk and clock.</p>
     <ul>
       <li><b>It breaks everything</b>Crashes in the middle of a write, torn disk blocks, lost and delayed messages, split networks, drifting clocks.</li>
@@ -838,7 +823,7 @@ for ev, err := range sub.Events(ctx) {
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.08});
-    $$('.card,.pf,.lab,.mini div,.perf,.goal,.dst').forEach(function(e){e.classList.add('rv');io.observe(e)})}
+    $$('.card,.pf,.lab,.mini div,.perf,.eng div,.dst').forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
 </body>
