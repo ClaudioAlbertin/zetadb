@@ -344,8 +344,9 @@ pub(crate) async fn write(
         deadline,
         reply,
     };
+    let queued = Instant::now();
     submit_reserved(ctx, write, held)?;
-    outcome(ctx, rx, deadline).await
+    outcome(ctx, rx, queued, deadline).await
 }
 
 /// Have the replica thread run anything else that changes the state.
@@ -355,23 +356,25 @@ pub(crate) async fn ask(
     input: impl FnOnce(ReplyTx) -> Input,
 ) -> Result<Reply, Error> {
     let (reply, rx) = oneshot::channel();
+    let queued = Instant::now();
     submit(ctx, input(reply))?;
-    outcome(ctx, rx, deadline).await
+    outcome(ctx, rx, queued, deadline).await
 }
 
 /// Wait for a queued write's result, but not past the deadline. Once it
 /// was queued it may be proposed and applied at any time, so giving up on
 /// it means its outcome is unknown (R-API-5): never `DeadlineExceeded`,
-/// which promises it was not executed.
+/// which promises it was not executed. `queued` is from just before the
+/// write was handed over: a thread may take it before this task goes on,
+/// and it would seem not to have queued at all.
 async fn outcome(
     ctx: &Ctx,
     rx: oneshot::Receiver<Answer>,
+    queued: Instant,
     deadline: Instant,
 ) -> Result<Reply, Error> {
-    let queued = Instant::now();
     let result = match tokio::time::timeout_at(deadline.into(), rx).await {
         Ok(Ok(Answer { result, times: t })) => {
-            // A thread may take it before this task goes on.
             let took = |from: Instant, to: Instant| to.saturating_duration_since(from);
             trace::spent(Stage::Queue, queued, took(queued, t.taken));
             trace::spent(Stage::Commit, t.taken, took(t.taken, t.committed));
