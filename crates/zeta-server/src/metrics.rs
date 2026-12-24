@@ -265,6 +265,7 @@ impl Metrics {
              One that another node forwarded counts at both.",
         );
         let mut errors = [[0u64; CODES.len()]; OPS.len()];
+        let mut used = [false; OPS.len()];
         for (op, name) in OPS.iter().enumerate() {
             let mut took = Totals::default();
             for ops in self.ops.iter() {
@@ -274,7 +275,8 @@ impl Metrics {
                     *sum += n.load(Ordering::Relaxed);
                 }
             }
-            if took.count() > 0 {
+            used[op] = took.count() > 0;
+            if used[op] {
                 page.sample(&[("op", name)], Value::Histogram(took));
             }
         }
@@ -297,8 +299,10 @@ impl Metrics {
             MetricType::Counter,
             "Requests answered with an error, by operation and code.",
         );
-        for (op, name) in OPS.iter().enumerate() {
-            for (code, n) in CODES.iter().zip(errors[op]).filter(|(_, n)| *n > 0) {
+        // Those that have not happened too, for an operation in use: Prometheus
+        // sees no increase in a series that starts at the first error.
+        for (op, name) in OPS.iter().enumerate().filter(|(op, _)| used[*op]) {
+            for (code, n) in CODES.iter().zip(errors[op]) {
                 let labels: [(_, &dyn std::fmt::Display); 2] = [("op", name), ("code", code)];
                 page.sample(&labels, n);
             }

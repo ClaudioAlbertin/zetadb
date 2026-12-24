@@ -213,7 +213,7 @@ a node that cannot keep up.
 | Metric | Says |
 |---|---|
 | `zeta_request_duration_seconds{op}` | A histogram of the time from reading a request to its answer, by operation. A request forwarded from another node counts on both. |
-| `zeta_request_errors_total{op,code}` | Errors by operation and code. `not_leader` is routine: a client asked another node than the leader, and goes there next. |
+| `zeta_request_errors_total{op,code}` | Errors by operation and code, 0 included for operations in use. `not_leader` is routine: a client asked another node than the leader, and goes there next. |
 
 **Where does the time of a request go?**
 

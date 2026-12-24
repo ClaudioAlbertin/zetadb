@@ -2033,6 +2033,9 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
         1,
         "{metrics:?}"
     );
+    // Errors that have not happened are 0, or the first would not show.
+    let none = "\nzeta_request_errors_total{op=\"put\",code=\"storage\"} 0\n";
+    assert!(metrics.iter().any(|m| m.contains(none)), "{metrics:?}");
 
     let (code, status) = admin_get(admin, "/status").await;
     assert_eq!(code, 200);
