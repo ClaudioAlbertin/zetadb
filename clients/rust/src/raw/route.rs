@@ -4,6 +4,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use prost::Message;
 use zeta_core::{Error, Origin};
 use zeta_proto::{self as wire, pb};
@@ -17,7 +18,7 @@ impl Client {
     pub(super) async fn topology(&self) -> Result<(), Error> {
         let c = self.conn(0, None, Instant::now() + CONNECT_TIMEOUT).await?;
         let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
-        let t = match c.call(op, None, None, self.timeout).await {
+        let t = match c.call(op, None, None, Bytes::new(), self.timeout).await {
             Ok((pb::response::Result::Topology(t), _)) => t,
             Ok(_) => return Err(unavailable("unexpected response to a topology request")),
             Err(e) => {
@@ -138,7 +139,7 @@ impl Client {
         let op = pb::request::Op::Topology(pb::TopologyRequest {
             keyspaces: vec![keyspace.to_string()],
         });
-        match c.call(op, None, None, left).await {
+        match c.call(op, None, None, Bytes::new(), left).await {
             Ok((pb::response::Result::Topology(t), _)) => Ok(t),
             Ok(_) => Err(unavailable("unexpected response to a topology request")),
             Err(e) => {
@@ -446,7 +447,8 @@ impl Client {
                     if left.is_zero() {
                         return Err(gave_up(*maybe_executed));
                     }
-                    c.call(op.clone(), origin, mode, left).await
+                    c.call(op.clone(), origin, mode, self.trace.clone(), left)
+                        .await
                 }
                 Err(e) => Err(e),
             };

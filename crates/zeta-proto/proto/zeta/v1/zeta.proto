@@ -284,6 +284,11 @@ message Request {
   // leaders from the answer, and so does a node forwarding a request, so
   // a request is forwarded at most once.
   bool no_forward = 5;
+  // Names what this request is part of in the caller's own tracing: a trace
+  // id as W3C Trace Context has it, 16 bytes. Every node the request runs on
+  // logs it with the request if that is slow (R-OBS-5). Set only on the
+  // request a frame carries.
+  bytes trace = 7;
   oneof op {
     CreateKeyspaceRequest create_keyspace = 10;
     CreateIndexRequest create_index = 11;
@@ -600,6 +605,22 @@ message Error {
   optional uint32 retry_after_ms = 6;
 }
 
+// Between nodes only: the time a node took for a request, and how much of it
+// it spent in each stage (R-OBS-4), in microseconds.
+message Timing {
+  uint64 total_us = 1;
+  uint64 pacing_us = 2;
+  uint64 queue_us = 3;
+  uint64 commit_us = 4;
+  uint64 apply_us = 5;
+  uint64 read_us = 6;
+  uint64 lease_us = 7;
+  uint64 lock_us = 8;
+  uint64 resolve_us = 9;
+  uint64 install_us = 10;
+  uint64 network_us = 11;
+}
+
 message Response {
   // A read's snapshot timestamp; a write's or transaction's commit
   // timestamp, or a later one of its range; 0 if none (R-CONS-4).
@@ -607,6 +628,8 @@ message Response {
   // The id of the request answered. Set only on the response a frame
   // carries, not on those inside it.
   fixed64 id = 15;
+  // Between nodes only: how the node that answers spent its time (R-OBS-5).
+  Timing timing = 16;
   oneof result {
     Error error = 1;
     Empty ok = 2;

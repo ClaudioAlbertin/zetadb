@@ -646,12 +646,10 @@ async fn raw_call_flags(
 ) -> zeta_proto::pb::Response {
     use zeta_proto::{self as wire, pb};
     let req = pb::Request {
-        id: 0,
-        no_forward: false,
         timeout_ms: 5000,
         origin: origin.map(wire::origin_to_pb),
-        read: None,
         op: Some(op),
+        ..Default::default()
     };
     raw_request(s, &req, no_forward).await
 }
@@ -1971,8 +1969,6 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
             "\nzeta_storage_cache_hits_total ",
             "\nzeta_disk_free_bytes{dir=\"log\"} ",
             "\nzeta_storage_background_workers 3\n",
-            "\nzeta_paced_writes_total ",
-            "\nzeta_paced_seconds_total ",
             "zeta_range_resolved_lag_seconds{range=\"1\"} ",
         ] {
             assert!(m.contains(series), "{series} missing from {m}");
@@ -2017,6 +2013,12 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
     // At least the ten puts: one sent to a node that just lost its range's
     // leadership is answered `NOT_LEADER` and sent again.
     let puts = total("zeta_request_duration_seconds_count{op=\"put\"}");
+    // Each write waited for a thread, a majority and its turn to be applied
+    // (R-OBS-4), and the client's trip to the node is not among the stages.
+    for stage in ["queue", "commit", "apply"] {
+        let series = format!("zeta_request_stage_duration_seconds_count{{stage=\"{stage}\"}}");
+        assert!(total(&series) >= 10, "{stage}: {metrics:?}");
+    }
     let redirected = total("zeta_request_errors_total{op=\"put\",code=\"not_leader\"}");
     assert_eq!(puts - redirected, 10, "{metrics:?}");
     assert_eq!(
@@ -2104,9 +2106,9 @@ async fn metrics_are_well_formed_and_documented() {
 
 /// The labels metrics may have: none has a value for each key, keyspace,
 /// session or client.
-const METRIC_LABELS: [&str; 14] = [
-    "code", "dir", "le", "level", "link", "node", "op", "peer", "range", "reason", "thread",
-    "version", "work", "zone",
+const METRIC_LABELS: [&str; 15] = [
+    "code", "dir", "le", "level", "link", "node", "op", "peer", "range", "reason", "stage",
+    "thread", "version", "work", "zone",
 ];
 
 /// A node that restarts behind is not ready until it has applied what its
@@ -2292,12 +2294,10 @@ async fn raw_read(
     use zeta_proto::pb;
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     let req = pb::Request {
-        id: 0,
-        no_forward: false,
         timeout_ms: 5000,
-        origin: None,
         read: Some(pb::ReadMode { mode: Some(mode) }),
         op: Some(op),
+        ..Default::default()
     };
     raw_request(&mut s, &req, no_forward).await
 }
@@ -4377,6 +4377,148 @@ async fn a_batch_is_redirected_as_one_write_is() {
     panic!("the batch was never redirected");
 }
 
+/// The log lines of every server this process runs, as `main` writes them.
+fn logged() -> &'static std::sync::Mutex<Vec<u8>> {
+    static LINES: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+    static SET: std::sync::Once = std::sync::Once::new();
+    struct To;
+    impl std::io::Write for To {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            LINES.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    SET.call_once(|| {
+        tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .with_writer(|| To)
+            .init();
+    });
+    &LINES
+}
+
+/// A slow request can be explained from the logs alone: the node it was
+/// sent to and the one that ran it each say where its time went, under the
+/// trace id its client gave it. Here it waits for a transaction's lock. The
+/// time a node spent is told to other nodes only.
+// spec: R-OBS-5
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
+    use zeta_proto::pb;
+    logged();
+    let (peers, data) = three_peers();
+    let starts = (1..=3)
+        .map(|id| (id, node_config(id, &peers, &data)))
+        .collect();
+    let nodes = start_nodes(starts).await;
+    let c = Client::connect(nodes[&1].addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let range = placed(nodes[&1].addr, "k").await;
+    let leader = wait_for_leader_of(&nodes, range).await;
+    let put = |value: u8| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![1u64],
+        value: vec![value],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    // Prepared, and never resolved while this test runs. A write tries again
+    // and again, at the cost of a commit each time.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let prepare = CrossOp::Prepare {
+        id: 77,
+        anchor: range,
+        age: now.as_millis() as u64,
+        part: Txn {
+            conditions: vec![],
+            ops: vec![put(1)],
+        },
+        participants: vec![range],
+    };
+    let op = pb::request::Op::Cross(zeta_proto::cross_to_pb(&prepare, range));
+    let r = raw_call(nodes[&leader].addr, None, op).await;
+    assert!(
+        matches!(r.result, Some(pb::response::Result::Cross(_))),
+        "{r:?}"
+    );
+
+    // Each node logs one slow request a second, so give each its turn.
+    let lines = |trace: &str| -> Vec<String> {
+        let all = String::from_utf8(logged().lock().unwrap().clone()).unwrap();
+        all.lines()
+            .filter(|l| l.contains(trace))
+            .map(String::from)
+            .collect()
+    };
+    let follower = *nodes.keys().find(|id| **id != leader).unwrap();
+    let mut s = tokio::net::TcpStream::connect(nodes[&follower].addr)
+        .await
+        .unwrap();
+    let (mut n, mut found) = (0u8, Vec::new());
+    while found.len() < 2 {
+        assert!(n < 10, "{found:?}");
+        n += 1;
+        let req = pb::Request {
+            // Less than after which a waiter has the holder recovered.
+            timeout_ms: 150,
+            trace: vec![n; 16].into(),
+            op: Some(zeta_proto::write_op_to_pb(&put(2))),
+            ..Default::default()
+        };
+        let r = raw_request(&mut s, &req, false).await;
+        assert!(r.timing.is_none(), "{r:?}");
+        found = lines(&format!("\"trace\":\"{}\"", format!("{n:02x}").repeat(16)));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let (sent, ran): (Vec<_>, Vec<_>) = found.iter().partition(|l| l.contains("\"sent_to\""));
+    let field = |l: &str, name: &str| -> String {
+        let (_, after) = l.split_once(&format!("\"{name}\":\"")).expect(name);
+        after.split('"').next().unwrap().to_string()
+    };
+    let (sent, ran) = (sent[0], ran[0]);
+    for l in [sent, ran] {
+        assert_eq!(
+            (field(l, "op"), field(l, "keyspace")),
+            ("put".into(), "k".into())
+        );
+        assert!(l.contains(&format!("\"range\":{range},")), "{l}");
+        assert!(!field(l, "error").is_empty(), "{l}");
+    }
+    assert_eq!(field(sent, "sent_to"), peers[&leader]);
+    for stage in ["commit ", "lock "] {
+        assert!(field(ran, "stages").contains(stage), "{ran}");
+        assert!(field(sent, "there").contains(stage), "{sent}");
+        // What the other node spent is not this one's.
+        assert!(!field(sent, "stages").contains(stage), "{sent}");
+    }
+
+    // The client library sends an id too. Its first write also opens a
+    // session, which is not to take part of the time.
+    let other = WriteOp::Delete {
+        keyspace: "k".into(),
+        pk: tuple![2u64],
+        cond: None,
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    c.write(&other).await.unwrap();
+    let c = c.with_timeout(Duration::from_millis(150));
+    let r = c.with_trace_id([0xab; 16]).write(&put(3)).await;
+    assert!(r.is_err(), "{r:?}");
+    let ab = "ab".repeat(16);
+    assert!(
+        lines(&ab).iter().any(|l| l.contains("lock ")),
+        "{:?}",
+        lines(&ab)
+    );
+}
+
 /// Transactions across ranges slow down with storage as other writes do:
 /// with memtables that fill faster than they are flushed, some wait.
 // spec: R-LAT-4, R-TXN-6
@@ -4401,6 +4543,7 @@ async fn cross_range_transactions_are_paced() {
     }
     let admin = server.admin_addr.unwrap();
     // No other write runs, so any that was paced is one of these.
+    const PACED: &str = "zeta_request_stage_duration_seconds_count{stage=\"pacing\"} ";
     for round in 0..100u64 {
         let mut tasks = tokio::task::JoinSet::new();
         for i in 0..32u64 {
@@ -4424,7 +4567,7 @@ async fn cross_range_transactions_are_paced() {
             assert!(matches!(r, Ok(TxnOutcome::Committed(_))), "{r:?}");
         }
         let (_, m) = admin_get(admin, "/metrics").await;
-        if metric(&m, "zeta_paced_writes_total") > 0 {
+        if m.contains(PACED) {
             return;
         }
     }

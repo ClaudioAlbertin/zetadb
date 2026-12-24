@@ -14,6 +14,7 @@ use zeta_core::Error;
 use zeta_proto::pb::request::Op;
 
 use crate::prometheus::Page;
+use crate::trace::{STAGES, Spent};
 
 /// Operation names, the `op` label. The last is a request without a
 /// decodable operation.
@@ -96,6 +97,17 @@ const CODES: [&str; 22] = [
     "not_resolved",
     "cursor_expired",
 ];
+
+/// An error's name, as the `code` label has it. One that this build does not
+/// know is unspecified.
+pub fn code_name(code: i32) -> &'static str {
+    CODES[code_index(code)]
+}
+
+fn code_index(code: i32) -> usize {
+    let i = usize::try_from(code).ok().filter(|&i| i < CODES.len());
+    i.unwrap_or(0)
+}
 
 /// Upper bounds of the buckets of every histogram, in nanoseconds: 10 µs,
 /// about what a read from memory takes, to 10 s, in steps of 1, 2.5 and 5.
@@ -206,6 +218,7 @@ struct OpCounts {
 #[derive(Default)]
 pub struct Metrics {
     ops: Sharded<[OpCounts; OPS.len()]>,
+    stages: Sharded<[Histogram; STAGES.len()]>,
 }
 
 /// The shard this thread records into, assigned on first use.
@@ -229,12 +242,15 @@ impl Metrics {
         let c = &self.ops.here()[op.min(INVALID)];
         c.took.observe(took);
         if let Some(code) = code {
-            // A code this build does not know counts as unspecified.
-            let i = usize::try_from(code)
-                .ok()
-                .filter(|&i| i < CODES.len())
-                .unwrap_or(0);
-            c.errors[i].fetch_add(1, Ordering::Relaxed);
+            c.errors[code_index(code)].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count the stages a request, or a part of one, went through.
+    pub(crate) fn record_stages(&self, spent: &Spent) {
+        let stages = self.stages.here();
+        for (i, took) in spent.stages() {
+            stages[i].observe(took);
         }
     }
 
@@ -258,6 +274,20 @@ impl Metrics {
             }
             if took.count() > 0 {
                 page.histogram("zeta_request_duration_seconds", &[("op", name)], &took);
+            }
+        }
+        let name = "zeta_request_stage_duration_seconds";
+        page.family(
+            name,
+            "histogram",
+            "How long requests spent in each stage, each counted in those it went through \
+             (R-OBS-4). The writes of a batch and the steps of a transaction count one by one.",
+        );
+        for (i, stage) in STAGES.iter().enumerate() {
+            let mut took = Totals::default();
+            self.stages.iter().for_each(|s| took.add(&s[i]));
+            if took.count() > 0 {
+                page.histogram(name, &[("stage", stage)], &took);
             }
         }
         page.family(
@@ -361,9 +391,6 @@ pub struct Gauges {
     /// compactions, summed over the workers.
     pub flush_ns: AtomicU64,
     pub compaction_ns: AtomicU64,
-    /// Writes that write pacing delayed (R-LAT-4), and how long in all.
-    pub paced: AtomicU64,
-    pub paced_ns: AtomicU64,
     refused: [AtomicU64; REFUSED.len()],
     dropped: [AtomicU64; DROPPED.len()],
     pub traffic: Sharded<Traffic>,
@@ -382,8 +409,6 @@ impl Gauges {
             replica_busy_ns: (0..threads).map(|_| AtomicU64::new(0)).collect(),
             flush_ns: AtomicU64::new(0),
             compaction_ns: AtomicU64::new(0),
-            paced: AtomicU64::new(0),
-            paced_ns: AtomicU64::new(0),
             refused: Default::default(),
             dropped: Default::default(),
             traffic: Sharded::default(),

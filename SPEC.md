@@ -1474,6 +1474,18 @@ The system tolerates, with no data loss:
     described in docs/cluster.md.
 - **R-OBS-2** Structured logs. Logging on the hot path is rate-limited and
   never blocks.
+- **R-OBS-4** [PROPOSED] (E-0242) The time a request takes is measured by
+  **stage**, each named for what the request waits for: pacing, the queue,
+  commit, apply, the read, confirming the lease, a lock, a timestamp to be
+  resolved, a keyspace to be installed, and the network to another node. The
+  parts of a request that run side by side count one by one.
+- **R-OBS-5** [PROPOSED] (E-0242) A **slow request** is explained by the
+  logs alone, on every node it ran on. The line says which operation it was,
+  in which range, how long it took and in which stages, and, if another node
+  ran it, how that node spent its time. The lines of one request share a trace
+  id (16 bytes, as in W3C Trace Context), which the client may choose. Reads
+  that only waited for the timestamp they asked for are not slow. A malformed
+  id is ignored: a request never fails for it.
 - **R-OBS-3** A built-in endpoint for cluster and partition status. No
   external tool is required for a basic diagnosis.
 

@@ -33,7 +33,8 @@ const (
 
 // Client is a handle to a Zeta cluster. Any number of goroutines can use it
 // at once. Handles made from it with [Client.WithTimeout],
-// [Client.WithReadMode] and [Client.WithZone] share its connections and session.
+// [Client.WithReadMode], [Client.WithZone] and [Client.WithTraceID] share its
+// connections and session.
 type Client struct {
 	shared *shared
 	// timeout is nil unless WithTimeout set it.
@@ -41,6 +42,8 @@ type Client struct {
 	mode    ReadMode
 	// zone is where the client runs; empty: it did not say.
 	zone string
+	// trace is what its requests are part of, or empty.
+	trace []byte
 }
 
 // shared is what a client's handles have in common.
@@ -142,6 +145,16 @@ func (c *Client) WithTimeout(d time.Duration) *Client {
 func (c *Client) WithZone(zone string) *Client {
 	h := *c
 	h.zone = zone
+	return &h
+}
+
+// WithTraceID returns a handle whose requests carry id, the trace id of
+// whatever they are part of, as W3C Trace Context and OpenTelemetry have it. A
+// node that logs one of them as slow names it, so that the line can be found
+// from the trace, and the trace from the line.
+func (c *Client) WithTraceID(id [16]byte) *Client {
+	h := *c
+	h.trace = id[:]
 	return &h
 }
 

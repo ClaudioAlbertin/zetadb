@@ -44,6 +44,7 @@ mod queue;
 mod read;
 mod request;
 mod tasks;
+mod trace;
 pub mod vfs;
 pub mod zone;
 
@@ -302,6 +303,7 @@ impl Server {
             recovery: recovery.clone(),
             founders,
             book: Arc::default(),
+            slow_log: Limiter::default(),
             links: peer_tx.iter().map(|(s, p)| (*s, p.up.clone())).collect(),
             cfg,
         });
@@ -419,6 +421,26 @@ impl Server {
 fn fatal(e: &dyn std::fmt::Display) {
     tracing::error!(error = %e, "fatal storage error");
     std::thread::sleep(Duration::from_millis(100));
+}
+
+/// Rate-limits a log line that repeats under load to one a second, and
+/// counts those left out (R-OBS-2).
+#[derive(Default)]
+struct Limiter {
+    /// The second it last allowed one.
+    last: AtomicU64,
+    skipped: AtomicU64,
+}
+
+impl Limiter {
+    /// Whether to log now, and then how many were skipped since the last.
+    fn allow(&self) -> Option<u64> {
+        if once_per_second(&self.last) {
+            return Some(self.skipped.swap(0, Ordering::Relaxed));
+        }
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+        None
+    }
 }
 
 /// Rate-limit a log line repeated in a loop (R-OBS-2): true at most once a

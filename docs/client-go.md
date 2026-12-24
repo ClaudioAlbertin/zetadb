@@ -115,8 +115,16 @@ which holds beside the context's:
 quick := db.WithTimeout(500 * time.Millisecond)
 ```
 
-`WithTimeout`, `WithReadMode` and `WithZone` return new handles that share the original's
-connections and session; they are cheap.
+`WithTimeout`, `WithReadMode`, `WithZone` and `WithTraceID` return new handles that
+share the original's connections and session; they are cheap.
+
+`WithTraceID` ties requests to a trace of the application's. When one of them is
+slow, the nodes it ran on log where its time went, with that id (see
+[Logs](cluster.md#logs)). With OpenTelemetry, for example:
+
+```go
+traced := db.WithTraceID(trace.SpanContextFromContext(ctx).TraceID())
+```
 
 Ending a write early, by its context or its deadline, does not undo it. If
 it may already have reached a node, the call fails with `ErrUnknownOutcome`:

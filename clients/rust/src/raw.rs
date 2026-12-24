@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use prost::Message;
 use tokio::sync::Notify;
 use zeta_core::limits::MAX_BATCH_OPS;
@@ -66,6 +67,8 @@ pub struct Client {
     read_mode: ReadMode,
     /// Where the client runs, if it said ([`Client::with_zone`]).
     zone: Option<Arc<str>>,
+    /// What its requests are part of ([`Client::with_trace_id`]).
+    trace: Bytes,
 }
 
 /// How fresh a read must be (R-CONS-3). Every mode but `Strong` may be
@@ -162,6 +165,7 @@ impl Client {
             timeout: Duration::from_secs(5),
             read_mode: ReadMode::Strong,
             zone: None,
+            trace: Bytes::new(),
         };
         // Learn the ranges, and fail fast if no seed is reachable at all.
         let mut last = None;
@@ -188,6 +192,14 @@ impl Client {
     pub fn with_read_mode(&self, mode: ReadMode) -> Client {
         Client {
             read_mode: mode,
+            ..self.clone()
+        }
+    }
+
+    /// A handle whose requests carry this trace id (R-OBS-5).
+    pub fn with_trace_id(&self, id: [u8; 16]) -> Client {
+        Client {
+            trace: Bytes::copy_from_slice(&id),
             ..self.clone()
         }
     }

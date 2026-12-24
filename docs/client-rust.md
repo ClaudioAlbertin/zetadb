@@ -292,8 +292,16 @@ deadline covers the whole call, retries included:
 let quick = db.with_timeout(Duration::from_millis(500));
 ```
 
-`with_timeout`, `with_read_mode` and `with_zone` return new handles that share the
-original's connections and session; they are cheap.
+`with_timeout`, `with_read_mode`, `with_zone` and `with_trace_id` return new handles
+that share the original's connections and session; they are cheap.
+
+`with_trace_id` ties requests to a trace of the application's. When one of them
+is slow, the nodes it ran on log where its time went, with that id (see
+[Logs](cluster.md#logs)). With OpenTelemetry, for example:
+
+```rust
+let traced = db.with_trace_id(span.span_context().trace_id().to_bytes());
+```
 
 ## Keyspaces and indexes
 

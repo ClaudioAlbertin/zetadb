@@ -13,6 +13,7 @@ use zeta_replica::{Prepared, Reply};
 
 use crate::ctx::Ctx;
 use crate::metrics::Refused;
+use crate::trace::{self, Stage};
 use crate::unknown_outcome;
 
 /// Room in the input queue that only Raft messages can use.
@@ -124,7 +125,38 @@ impl Drop for Reserved<'_> {
 }
 
 /// Where a request's result goes.
-pub(crate) type ReplyTx = oneshot::Sender<Result<Reply, Error>>;
+pub(crate) type ReplyTx = oneshot::Sender<Answer>;
+
+/// A replica thread's answer to a request.
+pub(crate) struct Answer {
+    pub(crate) result: Result<Reply, Error>,
+    pub(crate) times: Times,
+}
+
+/// How far a request had come with its replica thread, and when.
+#[derive(Clone, Copy)]
+pub(crate) struct Times {
+    /// The thread took it from the queue.
+    pub(crate) taken: Instant,
+    /// The thread began the pass that found it committed, or refused it.
+    pub(crate) committed: Instant,
+    /// Its entry was applied.
+    pub(crate) applied: Instant,
+}
+
+impl Answer {
+    /// To a request refused as soon as the thread took it.
+    pub(crate) fn refused(e: Error, taken: Instant) -> Answer {
+        Answer {
+            result: Err(e),
+            times: Times {
+                taken,
+                committed: taken,
+                applied: taken,
+            },
+        }
+    }
+}
 
 /// Input for the replica thread. Everything but the node-wide ones names
 /// its range.
@@ -270,9 +302,8 @@ async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<
         }
         Some(0) => Ok(()),
         Some(w) => {
-            ctx.gauges.paced.fetch_add(1, Ordering::Relaxed);
-            ctx.gauges.paced_ns.fetch_add(w, Ordering::Relaxed);
-            tokio::time::sleep_until((now + Duration::from_nanos(w)).into()).await;
+            let turn = tokio::time::sleep_until((now + Duration::from_nanos(w)).into());
+            trace::wait(Stage::Pacing, turn).await;
             Ok(())
         }
     }
@@ -334,16 +365,31 @@ pub(crate) async fn ask(
 /// which promises it was not executed.
 async fn outcome(
     ctx: &Ctx,
-    rx: oneshot::Receiver<Result<Reply, Error>>,
+    rx: oneshot::Receiver<Answer>,
     deadline: Instant,
 ) -> Result<Reply, Error> {
-    match tokio::time::timeout_at(deadline.into(), rx).await {
+    let queued = Instant::now();
+    let result = match tokio::time::timeout_at(deadline.into(), rx).await {
+        Ok(Ok(Answer { result, times: t })) => {
+            // A thread may take it before this task goes on.
+            let took = |from: Instant, to: Instant| to.saturating_duration_since(from);
+            trace::spent(Stage::Queue, took(queued, t.taken));
+            trace::spent(Stage::Commit, took(t.taken, t.committed));
+            trace::spent(Stage::Apply, took(t.committed.max(t.taken), t.applied));
+            result
+        }
+        // What it still waited for is not known: a majority, most likely.
+        Ok(Err(_)) | Err(_) => {
+            trace::spent(Stage::Commit, queued.elapsed());
+            return Err(unknown_outcome());
+        }
+    };
+    match result {
         // The replica refuses what it cannot add to the log.
-        Ok(Ok(Err(Error::Overloaded { retry_after_ms }))) => {
+        Err(Error::Overloaded { retry_after_ms }) => {
             Err(ctx.gauges.refuse(Refused::Replication, retry_after_ms))
         }
-        Ok(Ok(r)) => r,
-        Ok(Err(_)) | Err(_) => Err(unknown_outcome()),
+        r => r,
     }
 }
 

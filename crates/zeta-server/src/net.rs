@@ -1,9 +1,10 @@
 //! Connections: frames, the links to the other nodes, and a connection's
 //! task on the serving side.
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc as smpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use protobuf::Message as _;
@@ -22,7 +23,7 @@ use crate::join::{MAX_PROBE_FRAME, send_probe_reply};
 use crate::metrics::{Dropped, Gauges, Link, Refused};
 use crate::queue::{Input, Working};
 use crate::request::execute;
-use crate::{metrics, once_per_second};
+use crate::{metrics, once_per_second, trace};
 
 /// A message to another node, for one range.
 pub(crate) enum PeerMsg {
@@ -270,8 +271,8 @@ pub(crate) async fn accept_connections(listener: TcpListener, ctx: Arc<Ctx>) {
     loop {
         tokio::select! {
             r = listener.accept() => match r {
-                Ok((stream, _)) => {
-                    conns.spawn(handle_conn(stream, ctx.clone()));
+                Ok((stream, from)) => {
+                    conns.spawn(handle_conn(stream, from, ctx.clone()));
                 }
                 Err(e) => {
                     if once_per_second(&ACCEPT_FAILED) {
@@ -292,7 +293,7 @@ pub(crate) async fn accept_connections(listener: TcpListener, ctx: Arc<Ctx>) {
 const KEEPALIVE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
+async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
     let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(
         &socket2::TcpKeepalive::new()
@@ -466,19 +467,22 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
         let resp_tx = resp_tx.clone();
         tokio::spawn(async move {
             let _working = working;
-            let start = Instant::now();
             let mut op = metrics::INVALID;
-            let id = req.id;
-            let resp = execute(&ctx, req, raw, &mut op)
-                .await
-                .unwrap_or_else(|e| error_response(&e));
+            let (id, trace_id) = (req.id, trace::id_from_wire(&req.trace));
+            let run = execute(&ctx, req, raw.clone(), &mut op);
+            let (r, done) = trace::follow(&ctx.metrics, trace_id, run).await;
+            let mut resp = r.unwrap_or_else(|e| error_response(&e));
             let code = match &resp.result {
                 Some(pb::response::Result::Error(e)) => Some(e.code),
                 _ => None,
             };
-            ctx.metrics.record(op, start.elapsed(), code);
+            ctx.metrics.record(op, done.took(), code);
+            if let Link::Nodes = link {
+                resp.timing = Some(done.timing());
+            }
             let _ = resp_tx.send((id, resp)).await;
             drop(permit);
+            trace::log_if_slow(&ctx, from, op, &raw, code, &done);
         });
     }
     drop(resp_tx);

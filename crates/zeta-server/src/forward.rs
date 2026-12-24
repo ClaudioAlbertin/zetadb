@@ -21,6 +21,7 @@ use zeta_proto::{self as wire, MAX_MESSAGE_BYTES, pb};
 
 use crate::metrics::{Gauges, Link, Refused};
 use crate::net::node_frame;
+use crate::trace;
 
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
 
@@ -194,7 +195,8 @@ impl Forwarder {
         let not_sent = || Error::NotLeader {
             leader: Some(addr.to_string()),
         };
-        let left = deadline.saturating_duration_since(Instant::now());
+        let start = Instant::now();
+        let left = deadline.saturating_duration_since(start);
         if left.is_zero() {
             return Err(Error::DeadlineExceeded);
         }
@@ -209,6 +211,8 @@ impl Forwarder {
             return Err(Error::DeadlineExceeded);
         }
         req.timeout_ms = left.as_millis().clamp(1, u32::MAX as u128) as u32;
+        // So that the logs of both nodes name it alike (R-OBS-5).
+        req.trace = trace::id_to_wire(trace::id());
         let id = c.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         match c.pending.lock().expect("pending lock").as_mut() {
@@ -241,12 +245,19 @@ impl Forwarder {
         };
         // A little slack past the deadline for the answer's trip back.
         match tokio::time::timeout(left + Duration::from_millis(250), rx).await {
-            Ok(Ok(resp)) => Ok(resp),
+            Ok(Ok(mut resp)) => {
+                // Between nodes only: not for the client.
+                let timing = resp.timing.take();
+                trace::answered_by(addr, start.elapsed(), timing.as_ref());
+                Ok(resp)
+            }
             Ok(Err(_)) => {
+                trace::answered_by(addr, start.elapsed(), None);
                 self.drop_conn(addr, &c);
                 Err(unknown())
             }
             Err(_) => {
+                trace::answered_by(addr, start.elapsed(), None);
                 if let Some(m) = c.pending.lock().expect("pending lock").as_mut() {
                     m.remove(&id);
                 }

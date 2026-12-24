@@ -262,6 +262,14 @@ its periodic work. The rest:
   the process uses. A test checks each
   metric's name and labels, and that [docs/cluster.md](docs/cluster.md)
   describes it.
+- **Request stages** (`trace.rs`, R-OBS-4, R-OBS-5): each request has a
+  timeline in a task-local value, to which whatever runs it adds the time
+  spent waiting, so that no function passes it on. Parts that run side by side
+  have their own, and the request keeps the slowest part's. A replica thread
+  answers a write with the times it took it, found it committed and applied
+  it. A node that sends a request on puts the trace id in `Request.trace`, and
+  gets the other node's stages back in `Response.timing`. A slow request is
+  logged from its timeline.
 - **Logs** (R-OBS-2): structured JSON lines on stderr, through `tracing`
   and a lossy background writer.
 - **Zone** (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or the zone label of the

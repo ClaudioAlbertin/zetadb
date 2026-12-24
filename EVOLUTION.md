@@ -7430,3 +7430,36 @@ operator: eight different limits gave one error.
 - **Bytes are counted for clients and for nodes, not by operation**: the
   size of requests by operation says little that a client does not know, and
   would need every answer measured before it is written.
+
+## E-0242 · 2026-12-24 · Decision · Requests are timed by stage, and slow ones explained
+
+Affects: R-OBS-4, R-OBS-5, R-WIRE-1. Changes the wire protocol (allowed until
+the first release).
+
+The metrics said that a request was slow, never why.
+
+- **Stages are named for what a request waits for**, not for functions, so
+  that the name says where to look. The stage is the only label: with the
+  operation too there would be ten times as many series, for a question that
+  the slow request's log line answers better.
+- **"Commit" is one stage**, though it covers this node's fsync and those of
+  the others. Telling them apart needs times from the replication code. The
+  disk metrics of each node give the same answer.
+- **The timeline is a task-local value.** Passed as an argument, it went
+  through some twenty functions. Background work has none, and records nothing.
+- **Parts that run side by side** (a batch's writes, a transaction's steps)
+  each have a timeline. Added up they would exceed the time the request
+  took, so the log line follows the slowest one.
+- **Nodes tell each other durations, not times of day**, as their clocks
+  differ. The network's share is the trip less what the other node reports.
+  Clients are not told: it costs bytes in each answer, and they have a use for
+  it only when it is slow, when the log has it.
+- **A log line instead of spans.** Exported spans need a collector, its
+  address (a setting) and a sampling rule, and cost something on each request.
+  The line costs nothing until a request is slow, and needs only the logs.
+  The trace id is the one an application's own tracing has, so an exporter
+  can be added without another change to the protocol (T-111).
+- **Slow is 100 ms, fixed.** Well above what a write takes across zones. As
+  only one line a second is written, the bound needs no tuning.
+- **Removed:** `zeta_paced_writes_total` and `zeta_paced_seconds_total`. The
+  stage `pacing` has both, and how they are spread.

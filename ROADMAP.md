@@ -294,7 +294,9 @@ Still to do:
 - **Interfaces.** Metrics, the status endpoint and the gRPC gateway (R-OBS-*,
   R-WIRE-3, R-WIRE-5). Begun (E-0108): the admin endpoint serves
   health, readiness, Prometheus metrics (including the node's zone) and
-  a status page; logs are JSON lines on stderr (R-OBS-2, E-0147). The
+  a status page; logs are JSON lines on stderr (R-OBS-2, E-0147).
+  Requests are measured by stage, and slow ones explained across nodes by a
+  trace id (R-OBS-4, R-OBS-5, E-0242); exporting traces is T-111. The
   gRPC gateway does not exist yet (T-069).
 - **Benchmarks.** The real R-PERF-1 comparison on a 3-zone cluster: against
   Postgres with a synchronous standby.

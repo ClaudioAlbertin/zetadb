@@ -80,7 +80,7 @@ Other flags:
 | `--max-key-size SIZE` | The longest key a client may store, primary or index, once encoded, e.g. `512B`, `4KiB`; 1 KiB by default, at most `65535B` (the most a record can hold). Each index entry of a record repeats its primary key, and every write of a record writes all its index keys again. Give every node the same; it can change with a rolling restart. After lowering it, records with longer keys can still be read, deleted and given another time to live, but a write that names a longer key is refused. |
 | `--max-value-size SIZE` | The longest value a client may write, or compare with in a condition, e.g. `512KiB`, `2MiB`; 1 MiB by default, at most 1000 MiB (the most a protobuf message can carry with an equally long value to compare). The largest request and the memory for waiting requests grow with it. Give every node the same. It can change at any time with a rolling restart; until every node has it, a write near the limit may be taken by one node and refused by another. Lowering it leaves longer values that are already stored readable. A large value is copied several times in memory on each node, and holds up everything behind it on its connections, heartbeats between nodes included: one that takes longer than about a second to send can make the cluster change leaders, and never get through. Clients may need a longer deadline than 5 seconds. |
 | `--peer-service SVC --cluster-size N [--pod-name NAME]` | Instead of `--id` and `--peers`, for a StatefulSet: the node's id and its peers' addresses follow from the pod's name (by default `HOSTNAME`) and the headless service. The chart sets these. |
-| `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in process memory, and each node writes and fsyncs it as soon as it can, at most about 1280 log writes behind (`zeta_log_unsynced_jobs`); from 512 behind, new writes are slowed (`zeta_paced_writes_total`). Writes are much faster. A graceful stop (SIGTERM, as in a rolling restart) writes everything to disk first, waiting up to 5 seconds, and records that in a `CLEAN` file in the data directory; it loses nothing unless the disk fails to answer in time, when the next start is treated as unclean. Acknowledged writes can be lost when a majority fails at once and at least one of those nodes stops uncleanly (a crash, an OOM kill, `kill -9`, a power loss): with three nodes, one node crashing while another is down or cut off. After an unclean stop, a node takes no part in elections until it has caught up from the leader, and reports not ready meanwhile; if no leader comes for ten election timeouts it votes again, so that a cluster most of whose nodes crashed can recover, accepting the loss. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
+| `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in process memory, and each node writes and fsyncs it as soon as it can, at most about 1280 log writes behind (`zeta_log_unsynced_bytes`); from 512 behind, new writes are slowed (the stage `pacing` of `zeta_request_stage_duration_seconds`). Writes are much faster. A graceful stop (SIGTERM, as in a rolling restart) writes everything to disk first, waiting up to 5 seconds, and records that in a `CLEAN` file in the data directory; it loses nothing unless the disk fails to answer in time, when the next start is treated as unclean. Acknowledged writes can be lost when a majority fails at once and at least one of those nodes stops uncleanly (a crash, an OOM kill, `kill -9`, a power loss): with three nodes, one node crashing while another is down or cut off. After an unclean stop, a node takes no part in elections until it has caught up from the leader, and reports not ready meanwhile; if no leader comes for ten election timeouts it votes again, so that a cluster most of whose nodes crashed can recover, accepting the loss. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
 
 What a node takes on, and how long it keeps things. The defaults suit most
 clusters; nodes may differ while you change them with a rolling restart:
@@ -214,6 +214,37 @@ a node that cannot keep up.
 | `zeta_request_duration_seconds{op}` | A histogram of the time from reading a request to its answer, by operation. A request forwarded from another node counts on both. |
 | `zeta_request_errors_total{op,code}` | Errors by operation and code. `not_leader` is routine: a client asked another node than the leader, and goes there next. |
 
+**Where does the time of a request go?**
+
+`zeta_request_stage_duration_seconds{stage}` is a histogram of the time that
+requests spent in each stage. A request counts only in the stages it went
+through. The writes of a batch, and the steps of a transaction across ranges,
+count one by one.
+
+| Stage | The request waits |
+|---|---|
+| `pacing` | until storage or a queue keeps up, as writes are slowed before they are refused. |
+| `queue` | for a replica thread to take it. |
+| `commit` | for a majority of nodes to have it on disk, this one included. |
+| `apply` | for its entry, and those before it, to be applied. |
+| `read` | for the read itself, from memory and disk. |
+| `lease` | for a majority to confirm that this node still leads. Strong reads need that only while the leader has no lease, as right after an election. |
+| `lock` | for a transaction across ranges to let go of a key. |
+| `resolve` | for the timestamp that the read asked for to be reached here. |
+| `install` | for a keyspace just created to reach its range. |
+| `network` | for the trip to another node and back, without what that node spent. |
+
+To see which stage takes the time, compare the rates of their sums:
+
+```
+sum by (stage) (rate(zeta_request_stage_duration_seconds_sum[5m]))
+```
+
+If it is `commit`, compare how long each node takes to sync its log
+(`zeta_disk_operation_duration_seconds{dir="log",op="sync"}`): if none of a
+majority is slow, the time goes to the network between them. A single slow
+request is explained in the [logs](#logs).
+
 **What does it refuse, and how close is it to that?**
 
 A node that has too much to do refuses requests with `Overloaded` rather than
@@ -243,7 +274,6 @@ allows.
 |---|---|
 | `zeta_queued_requests` | Requests waiting for a replica thread. |
 | `zeta_replica_thread_busy_seconds_total{thread}` | A replica thread runs the writes of its ranges. A rate near 1 means the thread, and so a core, is the limit. |
-| `zeta_paced_writes_total`, `zeta_paced_seconds_total` | Writes held back until storage keeps up, and for how long. |
 | `zeta_storage_debt_pressure` | How far storage is behind. From 1 on, writes are slowed so that compaction keeps up (with `--ack memory`, so that the log does too). A high value under steady load means the disk is too slow for the write rate. |
 | `zeta_storage_background_seconds_total{work}`, `zeta_storage_background_workers` | The time spent on flushes and on compactions, and the threads there are for both. Compaction runs on one thread at a time, so a rate near 1 for it means it is at its limit. |
 | `zeta_storage_write_stalls_total` | Log entries that had to wait for a flush or a compaction. Pacing should keep it at 0: one that rises means that writes stop and go. |
@@ -283,6 +313,20 @@ with `timestamp`, `level`, `message` and fields such as `range`, `node`
 or `error`. Lines that repeat in a loop are limited to one a second, and
 a node that writes faster than its log is read drops lines rather than
 slowing down.
+
+A request that takes 100 ms or more is logged as `slow request`, unless it only
+waited for the timestamp it asked for. At most one a second is logged, and
+`skipped` says how many were not. The line has the operation (`op`), the
+`keyspace` and `range`, the time it took (`ms`) and what it was spent on
+(`stages`, the names above, with `other` for the rest), the client's address
+(`from`) and the `error` it ended with, if any. For a batch or a transaction,
+`stages` follows its slowest part.
+
+A request that was sent on to another node says which (`sent_to`), how long that
+node took (`there_ms`) and on what (`there`); `stages` then has only the rest. The two nodes' lines share a `trace`
+id. An application can choose the id, so that its own traces and these lines
+lead to each other: `with_trace_id` in [Rust](client-rust.md#connecting),
+`WithTraceID` in [Go](client-go.md#connecting).
 
 ## Routine operations
 

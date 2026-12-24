@@ -22,7 +22,7 @@ use crate::ctx::{Ctx, Members, PeerBook};
 use crate::datadir::{REMOVED_FILE, Recovery, write_file};
 use crate::join::ANNOUNCE_TTL;
 use crate::net::{Peer, PeerMsg};
-use crate::queue::{Admission, Input, ReplyTx};
+use crate::queue::{Admission, Answer, Input, ReplyTx, Times};
 use crate::read::FRESH_WANTED_FOR_MS;
 use crate::request::INSTALL_RETRY;
 use crate::{fatal, metrics, once_per_second, unavailable};
@@ -93,7 +93,8 @@ struct Driver {
 type Batch = Vec<(Token, Prepared)>;
 
 enum Waiter {
-    Write(ReplyTx),
+    /// Taken from the queue at this time.
+    Write(ReplyTx, Instant),
     Read(oneshot::Sender<Result<(), Error>>),
 }
 
@@ -537,14 +538,15 @@ impl Driver {
                 deadline,
                 reply,
             } => {
-                if deadline <= Instant::now() {
-                    let _ = reply.send(Err(Error::DeadlineExceeded));
+                let now = Instant::now();
+                if deadline <= now {
+                    let _ = reply.send(Answer::refused(Error::DeadlineExceeded, now));
                     return None;
                 }
-                self.batch(range, op, bytes, reply);
+                self.batch(range, op, bytes, Waiter::Write(reply, now));
             }
             Input::CreateKeyspace(range, name, idx, changes, reply) => {
-                let t = self.token(Waiter::Write(reply));
+                let t = self.token(Waiter::Write(reply, Instant::now()));
                 let ranges = self.cfg.ranges;
                 self.propose(
                     range,
@@ -552,20 +554,20 @@ impl Driver {
                 );
             }
             Input::CreateIndex(range, ks, idx, reply) => {
-                let t = self.token(Waiter::Write(reply));
+                let t = self.token(Waiter::Write(reply, Instant::now()));
                 self.propose(range, Proposal::CreateIndex(t, ks, idx));
             }
             Input::RegisterSession(range, id, reply) => {
-                let t = self.token(Waiter::Write(reply));
+                let t = self.token(Waiter::Write(reply, Instant::now()));
                 self.propose(range, Proposal::RegisterSession(t, id));
             }
             Input::Nodes(range, req, reply) => match self.node_change(range, req) {
                 Ok(c) => {
-                    let t = self.token(Waiter::Write(reply));
+                    let t = self.token(Waiter::Write(reply, Instant::now()));
                     self.propose(range, Proposal::Nodes(t, c));
                 }
                 Err(e) => {
-                    let _ = reply.send(Err(e));
+                    let _ = reply.send(Answer::refused(e, Instant::now()));
                 }
             },
             Input::Read(range, reply) => {
@@ -733,12 +735,12 @@ impl Driver {
 
     /// Queue a write or a transaction for the range's next entry, which
     /// the pass proposes once it has drained its inputs (group commit).
-    fn batch(&mut self, range: u32, op: Prepared, bytes: usize, reply: ReplyTx) {
+    fn batch(&mut self, range: u32, op: Prepared, bytes: usize, waiter: Waiter) {
         let (batch, batch_bytes) = &self.batches[range as usize];
         if batch.len() >= self.cfg.max_batch || batch_bytes + bytes > self.cfg.max_batch_bytes {
             self.flush_batch(range);
         }
-        let t = self.token(Waiter::Write(reply));
+        let t = self.token(waiter);
         let (batch, batch_bytes) = &mut self.batches[range as usize];
         batch.push((t, op));
         *batch_bytes += bytes;
@@ -796,9 +798,20 @@ impl Driver {
             // `NotLeader` among them gets the leader known before this
             // call; the ones after it, below, the leader known after.
             let hint = addrs.get(&slot_of(x.leader_id())).cloned();
+            // What is found committed below is known to be from here on.
+            let committed = Instant::now();
+            let answer = |result, taken| Answer {
+                result,
+                times: Times {
+                    taken,
+                    committed,
+                    applied: Instant::now(),
+                },
+            };
             let mut reply = |t: Token, _: u64, r: Result<Reply, Error>| {
-                if let Some(Waiter::Write(tx)) = waiting.remove(&t) {
-                    let _ = tx.send(r.map_err(|e| with_hint(e, &hint)));
+                if let Some(Waiter::Write(tx, taken)) = waiting.remove(&t) {
+                    let r = r.map_err(|e| with_hint(e, &hint));
+                    let _ = tx.send(answer(r, taken));
                 }
             };
             if let Err(e) = x.handle_ready_with(Some(&mut send), Some(&mut reply)) {
@@ -842,8 +855,8 @@ impl Driver {
                 }
             }
             for (t, _, r) in out.replies {
-                if let Some(Waiter::Write(tx)) = waiting.remove(&t) {
-                    let _ = tx.send(r.map_err(fix));
+                if let Some(Waiter::Write(tx, taken)) = waiting.remove(&t) {
+                    let _ = tx.send(answer(r.map_err(fix), taken));
                 }
             }
             for (t, r) in out.reads {

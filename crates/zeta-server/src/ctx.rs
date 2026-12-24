@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::datadir::Recovery;
 use crate::net::{Peer, spawn_peer};
 use crate::queue::{Admission, Router};
-use crate::{forward, logwriter, metrics, vfs};
+use crate::{Limiter, forward, logwriter, metrics, vfs};
 
 pub(crate) struct Ctx {
     /// Each range's state, by range id.
@@ -96,6 +96,8 @@ pub(crate) struct Ctx {
     /// Whether this node is connected to each peer it started with, by
     /// slot; the rest are in `book`.
     pub(crate) links: BTreeMap<u64, Arc<AtomicBool>>,
+    /// For the log line of a slow request.
+    pub(crate) slow_log: Limiter,
     pub(crate) cfg: Config,
 }
 

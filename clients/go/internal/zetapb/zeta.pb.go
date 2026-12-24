@@ -2521,6 +2521,11 @@ type Request struct {
 	// leaders from the answer, and so does a node forwarding a request, so
 	// a request is forwarded at most once.
 	NoForward bool `protobuf:"varint,5,opt,name=no_forward,json=noForward,proto3" json:"no_forward,omitempty"`
+	// Names what this request is part of in the caller's own tracing: a trace
+	// id as W3C Trace Context has it, 16 bytes. Every node the request runs on
+	// logs it with the request if that is slow (R-OBS-5). Set only on the
+	// request a frame carries.
+	Trace []byte `protobuf:"bytes,7,opt,name=trace,proto3" json:"trace,omitempty"`
 	// Types that are valid to be assigned to Op:
 	//
 	//	*Request_CreateKeyspace
@@ -2611,6 +2616,13 @@ func (x *Request) GetNoForward() bool {
 		return x.NoForward
 	}
 	return false
+}
+
+func (x *Request) GetTrace() []byte {
+	if x != nil {
+		return x.Trace
+	}
+	return nil
 }
 
 func (x *Request) GetOp() isRequest_Op {
@@ -4754,6 +4766,132 @@ func (x *Error) GetRetryAfterMs() uint32 {
 	return 0
 }
 
+// Between nodes only: the time a node took for a request, and how much of it
+// it spent in each stage (R-OBS-4), in microseconds.
+type Timing struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TotalUs       uint64                 `protobuf:"varint,1,opt,name=total_us,json=totalUs,proto3" json:"total_us,omitempty"`
+	PacingUs      uint64                 `protobuf:"varint,2,opt,name=pacing_us,json=pacingUs,proto3" json:"pacing_us,omitempty"`
+	QueueUs       uint64                 `protobuf:"varint,3,opt,name=queue_us,json=queueUs,proto3" json:"queue_us,omitempty"`
+	CommitUs      uint64                 `protobuf:"varint,4,opt,name=commit_us,json=commitUs,proto3" json:"commit_us,omitempty"`
+	ApplyUs       uint64                 `protobuf:"varint,5,opt,name=apply_us,json=applyUs,proto3" json:"apply_us,omitempty"`
+	ReadUs        uint64                 `protobuf:"varint,6,opt,name=read_us,json=readUs,proto3" json:"read_us,omitempty"`
+	LeaseUs       uint64                 `protobuf:"varint,7,opt,name=lease_us,json=leaseUs,proto3" json:"lease_us,omitempty"`
+	LockUs        uint64                 `protobuf:"varint,8,opt,name=lock_us,json=lockUs,proto3" json:"lock_us,omitempty"`
+	ResolveUs     uint64                 `protobuf:"varint,9,opt,name=resolve_us,json=resolveUs,proto3" json:"resolve_us,omitempty"`
+	InstallUs     uint64                 `protobuf:"varint,10,opt,name=install_us,json=installUs,proto3" json:"install_us,omitempty"`
+	NetworkUs     uint64                 `protobuf:"varint,11,opt,name=network_us,json=networkUs,proto3" json:"network_us,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Timing) Reset() {
+	*x = Timing{}
+	mi := &file_zeta_v1_zeta_proto_msgTypes[58]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Timing) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Timing) ProtoMessage() {}
+
+func (x *Timing) ProtoReflect() protoreflect.Message {
+	mi := &file_zeta_v1_zeta_proto_msgTypes[58]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Timing.ProtoReflect.Descriptor instead.
+func (*Timing) Descriptor() ([]byte, []int) {
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{58}
+}
+
+func (x *Timing) GetTotalUs() uint64 {
+	if x != nil {
+		return x.TotalUs
+	}
+	return 0
+}
+
+func (x *Timing) GetPacingUs() uint64 {
+	if x != nil {
+		return x.PacingUs
+	}
+	return 0
+}
+
+func (x *Timing) GetQueueUs() uint64 {
+	if x != nil {
+		return x.QueueUs
+	}
+	return 0
+}
+
+func (x *Timing) GetCommitUs() uint64 {
+	if x != nil {
+		return x.CommitUs
+	}
+	return 0
+}
+
+func (x *Timing) GetApplyUs() uint64 {
+	if x != nil {
+		return x.ApplyUs
+	}
+	return 0
+}
+
+func (x *Timing) GetReadUs() uint64 {
+	if x != nil {
+		return x.ReadUs
+	}
+	return 0
+}
+
+func (x *Timing) GetLeaseUs() uint64 {
+	if x != nil {
+		return x.LeaseUs
+	}
+	return 0
+}
+
+func (x *Timing) GetLockUs() uint64 {
+	if x != nil {
+		return x.LockUs
+	}
+	return 0
+}
+
+func (x *Timing) GetResolveUs() uint64 {
+	if x != nil {
+		return x.ResolveUs
+	}
+	return 0
+}
+
+func (x *Timing) GetInstallUs() uint64 {
+	if x != nil {
+		return x.InstallUs
+	}
+	return 0
+}
+
+func (x *Timing) GetNetworkUs() uint64 {
+	if x != nil {
+		return x.NetworkUs
+	}
+	return 0
+}
+
 type Response struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// A read's snapshot timestamp; a write's or transaction's commit
@@ -4762,6 +4900,8 @@ type Response struct {
 	// The id of the request answered. Set only on the response a frame
 	// carries, not on those inside it.
 	Id uint64 `protobuf:"fixed64,15,opt,name=id,proto3" json:"id,omitempty"`
+	// Between nodes only: how the node that answers spent its time (R-OBS-5).
+	Timing *Timing `protobuf:"bytes,16,opt,name=timing,proto3" json:"timing,omitempty"`
 	// Types that are valid to be assigned to Result:
 	//
 	//	*Response_Error
@@ -4784,7 +4924,7 @@ type Response struct {
 
 func (x *Response) Reset() {
 	*x = Response{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[58]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4796,7 +4936,7 @@ func (x *Response) String() string {
 func (*Response) ProtoMessage() {}
 
 func (x *Response) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[58]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4809,7 +4949,7 @@ func (x *Response) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Response.ProtoReflect.Descriptor instead.
 func (*Response) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{58}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *Response) GetTs() uint64 {
@@ -4824,6 +4964,13 @@ func (x *Response) GetId() uint64 {
 		return x.Id
 	}
 	return 0
+}
+
+func (x *Response) GetTiming() *Timing {
+	if x != nil {
+		return x.Timing
+	}
+	return nil
 }
 
 func (x *Response) GetResult() isResponse_Result {
@@ -5046,7 +5193,7 @@ type Frame struct {
 
 func (x *Frame) Reset() {
 	*x = Frame{}
-	mi := &file_zeta_v1_zeta_proto_msgTypes[59]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5058,7 +5205,7 @@ func (x *Frame) String() string {
 func (*Frame) ProtoMessage() {}
 
 func (x *Frame) ProtoReflect() protoreflect.Message {
-	mi := &file_zeta_v1_zeta_proto_msgTypes[59]
+	mi := &file_zeta_v1_zeta_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5071,7 +5218,7 @@ func (x *Frame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Frame.ProtoReflect.Descriptor instead.
 func (*Frame) Descriptor() ([]byte, []int) {
-	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{59}
+	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *Frame) GetBody() isFrame_Body {
@@ -5284,7 +5431,7 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\n" +
 	"bounded_ms\x18\x02 \x01(\rH\x00R\tboundedMs\x12\x15\n" +
 	"\x05as_of\x18\x03 \x01(\x06H\x00R\x04asOfB\x06\n" +
-	"\x04mode\"\xe1\t\n" +
+	"\x04mode\"\xf7\t\n" +
 	"\aRequest\x12\x1d\n" +
 	"\n" +
 	"timeout_ms\x18\x01 \x01(\rR\ttimeoutMs\x12'\n" +
@@ -5292,7 +5439,8 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x04read\x18\x03 \x01(\v2\x11.zeta.v1.ReadModeR\x04read\x12\x0e\n" +
 	"\x02id\x18\x04 \x01(\x06R\x02id\x12\x1d\n" +
 	"\n" +
-	"no_forward\x18\x05 \x01(\bR\tnoForward\x12I\n" +
+	"no_forward\x18\x05 \x01(\bR\tnoForward\x12\x14\n" +
+	"\x05trace\x18\a \x01(\fR\x05trace\x12I\n" +
 	"\x0fcreate_keyspace\x18\n" +
 	" \x01(\v2\x1e.zeta.v1.CreateKeyspaceRequestH\x00R\x0ecreateKeyspace\x12@\n" +
 	"\fcreate_index\x18\v \x01(\v2\x1b.zeta.v1.CreateIndexRequestH\x00R\vcreateIndex\x12'\n" +
@@ -5444,10 +5592,27 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x0eretry_after_ms\x18\x06 \x01(\rH\x02R\fretryAfterMs\x88\x01\x01B\x12\n" +
 	"\x10_current_versionB\b\n" +
 	"\x06_valueB\x11\n" +
-	"\x0f_retry_after_msJ\x04\b\x04\x10\x05\"\xb3\x05\n" +
+	"\x0f_retry_after_msJ\x04\b\x04\x10\x05\"\xbd\x02\n" +
+	"\x06Timing\x12\x19\n" +
+	"\btotal_us\x18\x01 \x01(\x04R\atotalUs\x12\x1b\n" +
+	"\tpacing_us\x18\x02 \x01(\x04R\bpacingUs\x12\x19\n" +
+	"\bqueue_us\x18\x03 \x01(\x04R\aqueueUs\x12\x1b\n" +
+	"\tcommit_us\x18\x04 \x01(\x04R\bcommitUs\x12\x19\n" +
+	"\bapply_us\x18\x05 \x01(\x04R\aapplyUs\x12\x17\n" +
+	"\aread_us\x18\x06 \x01(\x04R\x06readUs\x12\x19\n" +
+	"\blease_us\x18\a \x01(\x04R\aleaseUs\x12\x17\n" +
+	"\alock_us\x18\b \x01(\x04R\x06lockUs\x12\x1d\n" +
+	"\n" +
+	"resolve_us\x18\t \x01(\x04R\tresolveUs\x12\x1d\n" +
+	"\n" +
+	"install_us\x18\n" +
+	" \x01(\x04R\tinstallUs\x12\x1d\n" +
+	"\n" +
+	"network_us\x18\v \x01(\x04R\tnetworkUs\"\xdc\x05\n" +
 	"\bResponse\x12\x0e\n" +
 	"\x02ts\x18\t \x01(\x06R\x02ts\x12\x0e\n" +
-	"\x02id\x18\x0f \x01(\x06R\x02id\x12&\n" +
+	"\x02id\x18\x0f \x01(\x06R\x02id\x12'\n" +
+	"\x06timing\x18\x10 \x01(\v2\x0f.zeta.v1.TimingR\x06timing\x12&\n" +
 	"\x05error\x18\x01 \x01(\v2\x0e.zeta.v1.ErrorH\x00R\x05error\x12 \n" +
 	"\x02ok\x18\x02 \x01(\v2\x0e.zeta.v1.EmptyH\x00R\x02ok\x12,\n" +
 	"\x05write\x18\x03 \x01(\v2\x14.zeta.v1.WriteResultH\x00R\x05write\x12(\n" +
@@ -5510,7 +5675,7 @@ func file_zeta_v1_zeta_proto_rawDescGZIP() []byte {
 }
 
 var file_zeta_v1_zeta_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_zeta_v1_zeta_proto_msgTypes = make([]protoimpl.MessageInfo, 60)
+var file_zeta_v1_zeta_proto_msgTypes = make([]protoimpl.MessageInfo, 61)
 var file_zeta_v1_zeta_proto_goTypes = []any{
 	(ErrorCode)(0),                 // 0: zeta.v1.ErrorCode
 	(NodesRequest_Action)(0),       // 1: zeta.v1.NodesRequest.Action
@@ -5572,8 +5737,9 @@ var file_zeta_v1_zeta_proto_goTypes = []any{
 	(*ScanItem)(nil),               // 57: zeta.v1.ScanItem
 	(*ScanResponse)(nil),           // 58: zeta.v1.ScanResponse
 	(*Error)(nil),                  // 59: zeta.v1.Error
-	(*Response)(nil),               // 60: zeta.v1.Response
-	(*Frame)(nil),                  // 61: zeta.v1.Frame
+	(*Timing)(nil),                 // 60: zeta.v1.Timing
+	(*Response)(nil),               // 61: zeta.v1.Response
+	(*Frame)(nil),                  // 62: zeta.v1.Frame
 }
 var file_zeta_v1_zeta_proto_depIdxs = []int32{
 	2,   // 0: zeta.v1.Component.null:type_name -> zeta.v1.Empty
@@ -5672,32 +5838,33 @@ var file_zeta_v1_zeta_proto_depIdxs = []int32{
 	51,  // 93: zeta.v1.TxnResponse.failed:type_name -> zeta.v1.TxnFailure
 	49,  // 94: zeta.v1.GetResponse.record:type_name -> zeta.v1.Record
 	53,  // 95: zeta.v1.GetManyResponse.records:type_name -> zeta.v1.GetResponse
-	60,  // 96: zeta.v1.WriteManyResponse.results:type_name -> zeta.v1.Response
+	61,  // 96: zeta.v1.WriteManyResponse.results:type_name -> zeta.v1.Response
 	8,   // 97: zeta.v1.DeleteRangeResponse.next:type_name -> zeta.v1.Bound
 	4,   // 98: zeta.v1.ScanItem.key:type_name -> zeta.v1.Tuple
 	49,  // 99: zeta.v1.ScanItem.record:type_name -> zeta.v1.Record
 	57,  // 100: zeta.v1.ScanResponse.items:type_name -> zeta.v1.ScanItem
 	0,   // 101: zeta.v1.Error.code:type_name -> zeta.v1.ErrorCode
-	59,  // 102: zeta.v1.Response.error:type_name -> zeta.v1.Error
-	2,   // 103: zeta.v1.Response.ok:type_name -> zeta.v1.Empty
-	50,  // 104: zeta.v1.Response.write:type_name -> zeta.v1.WriteResult
-	53,  // 105: zeta.v1.Response.get:type_name -> zeta.v1.GetResponse
-	58,  // 106: zeta.v1.Response.scan:type_name -> zeta.v1.ScanResponse
-	52,  // 107: zeta.v1.Response.txn:type_name -> zeta.v1.TxnResponse
-	42,  // 108: zeta.v1.Response.topology:type_name -> zeta.v1.TopologyResponse
-	37,  // 109: zeta.v1.Response.cross:type_name -> zeta.v1.CrossResponse
-	29,  // 110: zeta.v1.Response.changes:type_name -> zeta.v1.ChangesResponse
-	45,  // 111: zeta.v1.Response.nodes:type_name -> zeta.v1.NodesResponse
-	54,  // 112: zeta.v1.Response.get_many:type_name -> zeta.v1.GetManyResponse
-	55,  // 113: zeta.v1.Response.write_many:type_name -> zeta.v1.WriteManyResponse
-	56,  // 114: zeta.v1.Response.delete_range:type_name -> zeta.v1.DeleteRangeResponse
-	31,  // 115: zeta.v1.Frame.request:type_name -> zeta.v1.Request
-	60,  // 116: zeta.v1.Frame.response:type_name -> zeta.v1.Response
-	117, // [117:117] is the sub-list for method output_type
-	117, // [117:117] is the sub-list for method input_type
-	117, // [117:117] is the sub-list for extension type_name
-	117, // [117:117] is the sub-list for extension extendee
-	0,   // [0:117] is the sub-list for field type_name
+	60,  // 102: zeta.v1.Response.timing:type_name -> zeta.v1.Timing
+	59,  // 103: zeta.v1.Response.error:type_name -> zeta.v1.Error
+	2,   // 104: zeta.v1.Response.ok:type_name -> zeta.v1.Empty
+	50,  // 105: zeta.v1.Response.write:type_name -> zeta.v1.WriteResult
+	53,  // 106: zeta.v1.Response.get:type_name -> zeta.v1.GetResponse
+	58,  // 107: zeta.v1.Response.scan:type_name -> zeta.v1.ScanResponse
+	52,  // 108: zeta.v1.Response.txn:type_name -> zeta.v1.TxnResponse
+	42,  // 109: zeta.v1.Response.topology:type_name -> zeta.v1.TopologyResponse
+	37,  // 110: zeta.v1.Response.cross:type_name -> zeta.v1.CrossResponse
+	29,  // 111: zeta.v1.Response.changes:type_name -> zeta.v1.ChangesResponse
+	45,  // 112: zeta.v1.Response.nodes:type_name -> zeta.v1.NodesResponse
+	54,  // 113: zeta.v1.Response.get_many:type_name -> zeta.v1.GetManyResponse
+	55,  // 114: zeta.v1.Response.write_many:type_name -> zeta.v1.WriteManyResponse
+	56,  // 115: zeta.v1.Response.delete_range:type_name -> zeta.v1.DeleteRangeResponse
+	31,  // 116: zeta.v1.Frame.request:type_name -> zeta.v1.Request
+	61,  // 117: zeta.v1.Frame.response:type_name -> zeta.v1.Response
+	118, // [118:118] is the sub-list for method output_type
+	118, // [118:118] is the sub-list for method input_type
+	118, // [118:118] is the sub-list for extension type_name
+	118, // [118:118] is the sub-list for extension extendee
+	0,   // [0:118] is the sub-list for field type_name
 }
 
 func init() { file_zeta_v1_zeta_proto_init() }
@@ -5794,7 +5961,7 @@ func file_zeta_v1_zeta_proto_init() {
 	file_zeta_v1_zeta_proto_msgTypes[41].OneofWrappers = []any{}
 	file_zeta_v1_zeta_proto_msgTypes[47].OneofWrappers = []any{}
 	file_zeta_v1_zeta_proto_msgTypes[57].OneofWrappers = []any{}
-	file_zeta_v1_zeta_proto_msgTypes[58].OneofWrappers = []any{
+	file_zeta_v1_zeta_proto_msgTypes[59].OneofWrappers = []any{
 		(*Response_Error)(nil),
 		(*Response_Ok)(nil),
 		(*Response_Write)(nil),
@@ -5809,7 +5976,7 @@ func file_zeta_v1_zeta_proto_init() {
 		(*Response_WriteMany)(nil),
 		(*Response_DeleteRange)(nil),
 	}
-	file_zeta_v1_zeta_proto_msgTypes[59].OneofWrappers = []any{
+	file_zeta_v1_zeta_proto_msgTypes[60].OneofWrappers = []any{
 		(*Frame_Request)(nil),
 		(*Frame_Response)(nil),
 	}
@@ -5819,7 +5986,7 @@ func file_zeta_v1_zeta_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_zeta_v1_zeta_proto_rawDesc), len(file_zeta_v1_zeta_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   60,
+			NumMessages:   61,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

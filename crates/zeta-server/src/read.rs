@@ -13,6 +13,7 @@ use crate::cross::now_ms;
 use crate::ctx::Ctx;
 use crate::metrics::Refused;
 use crate::queue::{Input, WRITE_COST, submit, write};
+use crate::trace::{self, Stage};
 use crate::unavailable;
 
 /// How long a range is advanced more often after its leader last served a
@@ -32,13 +33,13 @@ pub(crate) async fn strong_read<T>(
     let gate = &ctx.gates[range as usize];
     let now = || Instant::now().duration_since(ctx.epoch).as_nanos() as u64;
     if let Some(ticket) = gate.open(now()) {
-        let r = f();
+        let r = trace::time(Stage::Read, &f);
         if gate.held(ticket, now()) {
             return r;
         }
     }
     read_permit(ctx, range, deadline).await?;
-    f()
+    trace::time(Stage::Read, f)
 }
 
 /// What a strong read returned, to see whether it is up to date with the
@@ -299,7 +300,8 @@ pub(crate) async fn redirect(
 pub(crate) async fn read_permit(ctx: &Ctx, range: u32, deadline: Instant) -> Result<(), Error> {
     let (tx, rx) = oneshot::channel();
     submit(ctx, Input::Read(range, tx))?;
-    match tokio::time::timeout_at(deadline.into(), rx).await {
+    let permit = tokio::time::timeout_at(deadline.into(), rx);
+    match trace::wait(Stage::Lease, permit).await {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => Err(unavailable("replica dropped the request")),
         Err(_) => Err(Error::DeadlineExceeded),

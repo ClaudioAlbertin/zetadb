@@ -311,16 +311,6 @@ fn work(ctx: &Ctx, page: &mut Page) {
         page.sample(name, &[("thread", &t)], busy);
     }
     page.counter(
-        "zeta_paced_writes_total",
-        "Writes held back until storage keeps up (R-LAT-4).",
-        g.paced.load(Ordering::Relaxed),
-    );
-    page.counter(
-        "zeta_paced_seconds_total",
-        "Time writes were held back.",
-        format_seconds(g.paced_ns.load(Ordering::Relaxed)),
-    );
-    page.counter(
         "zeta_cross_retries_total",
         "Cross-range transactions started again, as each gave way to an older one that \
          wanted the same keys (R-TXN-6).",

@@ -14,6 +14,7 @@ use zeta_replica::membership::slot_of;
 
 use crate::ctx::Ctx;
 use crate::queue::{WRITE_COST, write};
+use crate::trace::{self, Finished, Stage};
 use crate::{unavailable, unknown_outcome};
 
 /// How long a request waits on one transaction's locks before it
@@ -153,7 +154,8 @@ pub(crate) async fn wait_for_lock(
     if now >= deadline {
         return Err(Error::DeadlineExceeded);
     }
-    tokio::time::sleep(pause.min(deadline - now)).await;
+    let pause = tokio::time::sleep(pause.min(deadline - now));
+    trace::wait(Stage::Lock, pause).await;
     Ok(())
 }
 
@@ -213,7 +215,7 @@ async fn cross_retrying(
                 if Instant::now() + wait >= deadline {
                     return Err(Error::Overloaded { retry_after_ms });
                 }
-                tokio::time::sleep(wait).await;
+                trace::wait(Stage::Pacing, tokio::time::sleep(wait)).await;
                 pause = (pause * 2).min(MAX_OVERLOAD_PAUSE);
             }
             r => return r,
@@ -245,15 +247,12 @@ async fn cross_at(
         let mut i = 0;
         while i < tries.len() && Instant::now() < deadline {
             let req = pb::Request {
-                id: 0,
-                no_forward: false,
                 timeout_ms: deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis()
                     .max(1) as u32,
-                origin: None,
-                read: None,
                 op: Some(pb::request::Op::Cross(wire::cross_to_pb(op, range))),
+                ..Default::default()
             };
             let r = match ctx.forwarder.forward(&tries[i], req, deadline).await {
                 Ok(pb::Response {
@@ -348,7 +347,7 @@ enum Step {
     Recover,
 }
 
-type Steps = tokio::task::JoinSet<(Step, u32, Result<CrossOutcome, Error>)>;
+type Steps = tokio::task::JoinSet<(Step, u32, Result<CrossOutcome, Error>, Finished)>;
 
 /// Send a step after `delay`.
 fn spawn_step(
@@ -360,12 +359,16 @@ fn spawn_step(
     deadline: Instant,
 ) {
     let ctx = ctx.clone();
+    let trace_id = trace::id();
     set.spawn(async move {
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
-        let (range, r) = send_cross(ctx, range, op, deadline).await;
-        (step, range, r)
+        let run = async {
+            if !delay.is_zero() {
+                trace::wait(Stage::Lock, tokio::time::sleep(delay)).await;
+            }
+            cross_retrying(&ctx, range, op, deadline).await
+        };
+        let (r, part) = trace::follow(&ctx.metrics, trace_id, run).await;
+        (step, range, r, part)
     });
 }
 
@@ -385,9 +388,10 @@ async fn decide(
         };
         // Every step answers, and an undecided attempt always has one
         // out: none left, or one that panicked, leaves it undecided.
-        let Some(Ok((step, range, out))) = joined else {
+        let Some(Ok((step, range, out, part))) = joined else {
             return None;
         };
+        trace::part_done(part);
         let next = match step {
             Step::Prepare => a.on_prepare(range, out),
             Step::Recover => a.on_recover(range, out),
@@ -470,7 +474,7 @@ pub(crate) async fn coordinate(
             return reply.map(|o| (o, a.commit_ts().unwrap_or(0)));
         }
         ctx.gauges.cross_retries.fetch_add(1, Ordering::Relaxed);
-        tokio::time::sleep(pause).await;
+        trace::wait(Stage::Lock, tokio::time::sleep(pause)).await;
         pause = (pause * 2).min(Duration::from_millis(50));
     }
 }

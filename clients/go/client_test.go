@@ -1242,3 +1242,37 @@ func TestBatchDoesNotWaitForALookup(t *testing.T) {
 		}
 	}
 }
+
+// Every request of a handle carries its trace id, those of a batch too, and
+// the original handle's carry none.
+// spec: R-OBS-5
+func TestTraceIDIsSent(t *testing.T) {
+	var mu sync.Mutex
+	var got [][]byte
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, req.GetTrace())
+		if req.GetGet() != nil {
+			return &pb.Response{Result: &pb.Response_Get{Get: &pb.GetResponse{}}}
+		}
+		return wrote(1)
+	})
+	c := connect(t, addr)
+	id := [16]byte{1, 2, 3}
+	traced := c.WithTraceID(id).WithTimeout(time.Second)
+	if _, err := traced.Put(t.Context(), "k", Key(1), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := traced.Get(t.Context(), "k", Key(1)); err != nil && !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	if _, err := c.Put(t.Context(), "k", Key(1), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 3 || !bytes.Equal(got[0], id[:]) || !bytes.Equal(got[1], id[:]) || len(got[2]) != 0 {
+		t.Fatalf("got trace ids %v", got)
+	}
+}
