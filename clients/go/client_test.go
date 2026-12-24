@@ -7,9 +7,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"iter"
 	"math"
 	"net"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -146,7 +148,7 @@ func connect(t *testing.T, addrs ...string) *Client {
 func deletes(n int) []WriteOp {
 	ops := make([]WriteOp, n)
 	for i := range ops {
-		ops[i] = Delete{Keyspace: "k", PK: Tuple{uint64(i)}}
+		ops[i] = DeleteOp("k", Key(uint64(i)))
 	}
 	return ops
 }
@@ -222,10 +224,10 @@ func TestSchemaChangesAndLookupsAreRetried(t *testing.T) {
 	if err := c.CreateKeyspace(t.Context(), "k"); err != nil {
 		t.Error(err)
 	}
-	if err := c.CreateIndex(t.Context(), "k", IndexDef{Name: "i"}); err != nil {
+	if err := c.CreateIndex(t.Context(), "k", Index("i")); err != nil {
 		t.Error(err)
 	}
-	if _, err := c.Put(t.Context(), "late", Tuple{1}, nil); err != nil {
+	if _, err := c.Put(t.Context(), "late", Key(1), nil); err != nil {
 		t.Error(err)
 	}
 }
@@ -244,7 +246,7 @@ func TestTransactionAcrossRangesIsNotSentAgain(t *testing.T) {
 	})
 	c := connect(t, addr)
 	txn := func(other string) error {
-		_, err := c.Txn(t.Context(), Txn{Ops: []WriteOp{Delete{Keyspace: "k"}, Delete{Keyspace: other}}})
+		_, err := c.Txn(t.Context(), DeleteOp("k", Key(1)), DeleteOp(other, Key(1)))
 		return err
 	}
 	if err := txn("far"); !errors.Is(err, ErrUnknownOutcome) || calls.Load() != 1 {
@@ -267,10 +269,10 @@ func TestNodeChangesAreNotSentAgain(t *testing.T) {
 		return &pb.Response{Result: &pb.Response_Nodes{Nodes: &pb.NodesResponse{}}}
 	})
 	c := connect(t, addr)
-	if _, err := c.RemoveNodes(t.Context(), 1); !errors.Is(err, ErrUnknownOutcome) || calls.Load() != 1 {
+	if _, err := c.Admin().RemoveNodes(t.Context(), 1); !errors.Is(err, ErrUnknownOutcome) || calls.Load() != 1 {
 		t.Fatal(err, calls.Load())
 	}
-	if _, err := c.Nodes(t.Context()); err != nil || calls.Load() != 3 {
+	if _, err := c.Admin().Nodes(t.Context()); err != nil || calls.Load() != 3 {
 		t.Fatal(err, calls.Load())
 	}
 }
@@ -283,7 +285,7 @@ func TestUnsentWritesOfABatchAreKnownNotToHaveRun(t *testing.T) {
 	c := connect(t, addr).WithTimeout(500 * time.Millisecond)
 	big := make([]byte, 3<<20)
 	out, err := c.WriteMany(t.Context(), []WriteOp{
-		Put{Keyspace: "k", PK: Tuple{1}, Value: big}, Put{Keyspace: "k", PK: Tuple{2}, Value: big}})
+		PutOp("k", Key(1), big), PutOp("k", Key(2), big)})
 	if err != nil || !errors.Is(out[0].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, ErrDeadlineExceeded) {
 		t.Fatal(out, err)
 	}
@@ -303,7 +305,7 @@ func TestRetryHintDoesNotOutlastTheDeadline(t *testing.T) {
 	})
 	c := connect(t, addr).WithTimeout(200 * time.Millisecond)
 	start := time.Now()
-	if _, err := c.Put(t.Context(), "k", Tuple{1}, nil); !errors.Is(err, ErrUnknownOutcome) {
+	if _, err := c.Put(t.Context(), "k", Key(1), nil); !errors.Is(err, ErrUnknownOutcome) {
 		t.Error(err)
 	}
 	if d := time.Since(start); d > 900*time.Millisecond {
@@ -328,9 +330,9 @@ func TestRetryOverALimitMayHaveBeenApplied(t *testing.T) {
 		}
 		return r
 	})
-	c, op := connect(t, addr), Delete{Keyspace: "k"}
+	c, op := connect(t, addr), DeleteOp("k", Key(1))
 	for _, want := range []error{ErrUnknownOutcome, ErrLimitExceeded} {
-		if _, err := c.Write(t.Context(), op); !errors.Is(err, want) {
+		if _, err := c.write(t.Context(), op); !errors.Is(err, want) {
 			t.Error(err)
 		}
 	}
@@ -347,7 +349,7 @@ func TestCloseEndsReads(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { asked <- struct{}{}; return nil })
 	c := connect(t, addr)
 	go func() { <-asked; c.Close() }()
-	if _, err := c.Get(t.Context(), "k", Tuple{1}); !errors.Is(err, ErrClosed) {
+	if _, err := c.Get(t.Context(), "k", Key(1)); !errors.Is(err, ErrClosed) {
 		t.Error(err)
 	}
 }
@@ -366,7 +368,7 @@ func TestLargeBatchIsSplit(t *testing.T) {
 	})
 	ops := make([]WriteOp, 20)
 	for i := range ops {
-		ops[i] = Put{Keyspace: "k", PK: Tuple{i}, Value: make([]byte, 1<<20)}
+		ops[i] = PutOp("k", Key(i), make([]byte, 1<<20))
 	}
 	out, err := connect(t, addr).WriteMany(t.Context(), ops)
 	if err != nil {
@@ -396,7 +398,7 @@ func TestWriteIsRetriedInItsSession(t *testing.T) {
 		}
 		return wrote(9)
 	})
-	v, err := connect(t, addr).Put(t.Context(), "k", Tuple{1}, nil)
+	v, err := connect(t, addr).Put(t.Context(), "k", Key(1), nil)
 	if err != nil || v != 9 {
 		t.Fatal(v, err)
 	}
@@ -413,11 +415,11 @@ func TestHowCallsEnd(t *testing.T) {
 	addr, conns := fakeServer(t, func(*pb.Request) *pb.Response { return proto.CloneOf(answer.Load()) })
 	c := connect(t, addr)
 	put := func(ctx context.Context, c *Client) error {
-		_, err := c.Put(ctx, "k", Tuple{1}, nil)
+		_, err := c.Put(ctx, "k", Key(1), nil)
 		return err
 	}
 	get := func(ctx context.Context, c *Client) error {
-		_, err := c.Get(ctx, "k", Tuple{1})
+		_, err := c.Get(ctx, "k", Key(1))
 		return err
 	}
 	answer.Store(refused(pb.ErrorCode_OVERLOADED))
@@ -462,8 +464,10 @@ func TestHowCallsEnd(t *testing.T) {
 	if err := put(t.Context(), c); !errors.Is(err, ErrClosed) || time.Since(start) > time.Second {
 		t.Error(err)
 	}
-	if _, err := c.Subscribe(t.Context(), SubscribeRequest{Keyspaces: []string{"k"}, From: FromNow()}); !errors.Is(err, ErrClosed) {
-		t.Error(err)
+	for _, err := range c.Subscribe(t.Context(), []string{"k"}, FromNow()).Events(t.Context()) {
+		if !errors.Is(err, ErrClosed) {
+			t.Error(err)
+		}
 	}
 }
 
@@ -473,7 +477,7 @@ func TestEndlessTimeout(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		return wrote(1)
 	})
-	if _, err := connect(t, addr).WithTimeout(math.MaxInt64).Put(t.Context(), "k", Tuple{1}, nil); err != nil {
+	if _, err := connect(t, addr).WithTimeout(math.MaxInt64).Put(t.Context(), "k", Key(1), nil); err != nil {
 		t.Fatal(err)
 	}
 	if n := conns(); n != 1 {
@@ -492,18 +496,18 @@ func TestUnreachableUntilTheContextEnds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	c.shared.dropConn(c.shared.conns[addr])
-	if _, err := c.Get(ctx, "k", Tuple{1}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := c.Get(ctx, "k", Key(1)); !errors.Is(err, context.DeadlineExceeded) {
 		t.Error(err)
 	}
 	// Nor can it be asked where another keyspace is.
 	ctx, cancel = context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if _, err := c.Get(ctx, "new", Tuple{1}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := c.Get(ctx, "new", Key(1)); !errors.Is(err, context.DeadlineExceeded) {
 		t.Error(err)
 	}
 	// A write that was never sent is known not to have run.
 	// spec: R-API-5
-	_, err := c.WithTimeout(100*time.Millisecond).Put(t.Context(), "k", Tuple{1}, nil)
+	_, err := c.WithTimeout(100*time.Millisecond).Put(t.Context(), "k", Key(1), nil)
 	if !errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrDeadlineExceeded) {
 		t.Error(err)
 	}
@@ -521,15 +525,15 @@ func TestOversizedRequests(t *testing.T) {
 		return batch(results...)
 	})
 	c := connect(t, addr)
-	huge := Put{Keyspace: "k", PK: Tuple{1}, Value: make([]byte, defaultRequestBytes)}
-	out, err := c.WriteMany(t.Context(), []WriteOp{Delete{Keyspace: "k"}, huge, Delete{Keyspace: "k"}})
+	huge := PutOp("k", Key(1), make([]byte, defaultRequestBytes))
+	out, err := c.WriteMany(t.Context(), []WriteOp{DeleteOp("k", Key(1)), huge, DeleteOp("k", Key(1))})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if out[0].Err != nil || !errors.Is(out[1].Err, ErrLimitExceeded) || out[2].Err != nil {
 		t.Fatal(out[0].Err, out[1].Err, out[2].Err)
 	}
-	if _, err := c.Txn(t.Context(), Txn{Ops: []WriteOp{huge}}); !errors.Is(err, ErrLimitExceeded) {
+	if _, err := c.Txn(t.Context(), huge); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatal(err)
 	}
 }
@@ -556,7 +560,7 @@ func TestOnlyTheLeaderRefusesALargeRequest(t *testing.T) {
 	})
 	c := connect(t, follower)
 	put := func(size int) error {
-		_, err := c.Write(t.Context(), Put{Keyspace: "k", PK: Tuple{1}, Value: make([]byte, size)})
+		_, err := c.Put(t.Context(), "k", Key(1), make([]byte, size))
 		return err
 	}
 	if err := put(11 << 20); err != nil {
@@ -576,7 +580,7 @@ func TestAskingForTheRequestLimitKeepsTheDeadline(t *testing.T) {
 		func(*pb.TopologyResponse) bool { return !silent.Load() })
 	c := connect(t, addr)
 	put := func(ctx context.Context, size int) error {
-		_, err := c.Write(ctx, Put{Keyspace: "k", PK: Tuple{1}, Value: make([]byte, size)})
+		_, err := c.Put(ctx, "k", Key(1), make([]byte, size))
 		return err
 	}
 	if err := put(t.Context(), 1); err != nil {
@@ -631,7 +635,7 @@ func TestSilentConnectionIsReplaced(t *testing.T) {
 	c := connect(t, addr)
 	for range 8 {
 		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-		c.Get(ctx, "k", Tuple{1})
+		c.Get(ctx, "k", Key(1))
 		cancel()
 	}
 	if conns() < 2 {
@@ -655,7 +659,7 @@ func TestRedirectIsFollowed(t *testing.T) {
 	})
 	c := connect(t, seed)
 	for range 3 {
-		if v, err := c.Put(t.Context(), "k", Tuple{1}, nil); err != nil || v != 4 {
+		if v, err := c.Put(t.Context(), "k", Key(1), nil); err != nil || v != 4 {
 			t.Fatal(v, err)
 		}
 	}
@@ -700,7 +704,7 @@ func TestWritesWaitForTheWindow(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 5000 {
 		wg.Go(func() {
-			if _, err := c.Put(t.Context(), "k", Tuple{1}, nil); err != nil {
+			if _, err := c.Put(t.Context(), "k", Key(1), nil); err != nil {
 				t.Error(err)
 			}
 		})
@@ -708,18 +712,175 @@ func TestWritesWaitForTheWindow(t *testing.T) {
 	wg.Wait()
 }
 
-// A subscription whose servers stay busy says so once the client's timeout
-// is past, rather than waiting on them for ever.
-// spec: R-LAT-2, R-CDC-1
-func TestSubscriptionGivesUpOnBusyServers(t *testing.T) {
-	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return refused(pb.ErrorCode_OVERLOADED) })
-	c := connect(t, addr).WithTimeout(200 * time.Millisecond)
-	sub, err := c.Subscribe(t.Context(), SubscribeRequest{Keyspaces: []string{"k"}, From: FromBeginning()})
-	if err != nil {
-		t.Fatal(err)
+// A subscription waits while its servers are busy or gone, without asking all
+// the time, and ends with its context. An error that needs the caller ends it.
+// spec: R-LAT-2, R-CDC-1, R-CDC-5
+func TestSubscriptionWaitsOutErrors(t *testing.T) {
+	var calls atomic.Int32
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response {
+		switch n := calls.Add(1); {
+		case n <= 3:
+			return refused(pb.ErrorCode_OVERLOADED)
+		case n <= 6:
+			return refused(pb.ErrorCode_UNAVAILABLE)
+		case n == 7:
+			return &pb.Response{Result: &pb.Response_Changes{Changes: &pb.ChangesResponse{Watermark: new(uint64(5))}}}
+		case n == 8:
+			return refused(pb.ErrorCode_CURSOR_EXPIRED)
+		}
+		return refused(pb.ErrorCode_OVERLOADED)
+	})
+	// Too short to outlast the errors within one call.
+	c := connect(t, addr).WithTimeout(30 * time.Millisecond)
+	sub := c.Subscribe(t.Context(), []string{"k"}, FromBeginning())
+	var got []error
+	for ev, err := range sub.Events(t.Context()) {
+		if w, is := ev.(*Watermark); err == nil && (!is || w.TS != 5) {
+			t.Errorf("%+v", ev)
+		}
+		got = append(got, err)
 	}
-	if _, err := sub.Next(t.Context()); !errors.Is(err, ErrOverloaded) {
-		t.Fatal(err)
+	if len(got) != 2 || got[0] != nil || !errors.Is(got[1], ErrCursorExpired) {
+		t.Fatal(got)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	before := calls.Load()
+	for _, err := range sub.Events(ctx) {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Error(err)
+		}
+	}
+	if n := calls.Load() - before; n > 20 {
+		t.Errorf("asked busy servers %d times", n)
+	}
+}
+
+// A context with a deadline of its own replaces the default timeout, but not
+// one that was set.
+func TestWhichDeadlineCounts(t *testing.T) {
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return nil })
+	c := connect(t, addr)
+	long, cancel := context.WithTimeout(t.Context(), time.Hour)
+	defer cancel()
+	for _, d := range []struct {
+		c    *Client
+		ctx  context.Context
+		want time.Duration
+	}{
+		{c, t.Context(), defaultTimeout}, {c, long, time.Hour},
+		{c.WithTimeout(time.Minute), long, time.Minute}, {c.WithTimeout(2 * time.Hour), long, time.Hour},
+	} {
+		if got := time.Until(d.c.deadline(d.ctx)); (got - d.want).Abs() > time.Second {
+			t.Errorf("%v, want %v", got, d.want)
+		}
+	}
+}
+
+// A scan goes on through short and empty pages to its limit or its end, and a
+// page is full unless it is the last.
+// spec: R-DATA-6
+func TestScansCrossShortPages(t *testing.T) {
+	// Of ten records, one answer holds none, and the others at most two.
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		scan := req.GetScan()
+		at := 0
+		if c := scan.GetCursor(); len(c) > 0 {
+			at = int(c[0])
+		}
+		resp := &pb.ScanResponse{Cursor: []byte{byte(at), 1}}
+		if len(scan.GetCursor()) != 1 { // Every other one is empty.
+			var e encoder
+			for range min(2, scan.Limit) {
+				pk := e.tuple(Key(at))
+				resp.Items = append(resp.Items, &pb.ScanItem{Key: pk, Record: &pb.Record{Pk: pk}})
+				at++
+			}
+			resp.Cursor = []byte{byte(at)}
+			if at == 10 {
+				resp.Cursor = nil
+			}
+		}
+		return &pb.Response{Ts: 9, Result: &pb.Response_Scan{Scan: resp}}
+	})
+	c := connect(t, addr)
+	for limit, want := range map[int]int{1: 1, 4: 4, 5: 5, 10: 10, 99: 10} {
+		n := 0
+		for item, err := range c.Scan(t.Context(), "k", KeyPrefix(), Limit(limit)) {
+			if err != nil || !item.Key.Equal(Key(n)) {
+				t.Fatal(item, err)
+			}
+			n++
+		}
+		if n != want {
+			t.Errorf("limit %d: %d records", limit, n)
+		}
+		n = 0
+		for cursor := ScanCursor(nil); ; {
+			page, err := c.ScanPage(t.Context(), "k", KeyPrefix(), cursor, Limit(limit))
+			if err != nil || page.TS != 9 || page.Cursor != nil && len(page.Items) != limit {
+				t.Fatal(page, err)
+			}
+			n += len(page.Items)
+			if cursor = page.Cursor; cursor == nil {
+				break
+			}
+		}
+		if n != 10 {
+			t.Errorf("pages of %d: %d records", limit, n)
+		}
+	}
+	for range c.Scan(t.Context(), "k", KeyPrefix()) {
+		break // Leaving the loop is no error.
+	}
+}
+
+// A load says which of its writes failed, and how many it knows were applied.
+// spec: R-API-8
+func TestLoadSaysWhatFailed(t *testing.T) {
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		var results []*pb.Response
+		for _, op := range req.GetWriteMany().GetOps() {
+			if op.GetPut() != nil {
+				results = append(results, refused(pb.ErrorCode_CONDITION_FAILED))
+			} else {
+				results = append(results, wrote(1))
+			}
+		}
+		return batch(results...)
+	})
+	ops := deletes(700)
+	ops[600] = InsertOp("k", Key(1), nil)
+	n, err := connect(t, addr).Load(t.Context(), slices.Values(ops))
+	var failed *LoadError
+	if !errors.As(err, &failed) || failed.Position != 600 || !errors.Is(err, ErrAlreadyExists) || n != 699 {
+		t.Fatal(n, err)
+	}
+}
+
+// Keys are equal as the database sees them.
+// spec: R-DATA-4
+func TestTupleEqual(t *testing.T) {
+	now := time.Now()
+	same := [][2]Tuple{
+		{Key(1, "a"), Key(int64(1), "a")}, {Key(uint(2)), Key(uint64(2))}, {nil, Key()},
+		{Key([]byte("x"), nil), Key([]byte("x"), nil)}, {Key(math.NaN()), Key(math.NaN())},
+		{Key(now), Key(now.UTC().Truncate(time.Microsecond))}, {Key(UUID{1}), Key(UUID{1})},
+	}
+	for _, p := range same {
+		if !p[0].Equal(p[1]) {
+			t.Errorf("%v is not %v", p[0], p[1])
+		}
+	}
+	differ := [][2]Tuple{
+		{Key(1), Key(uint(1))}, {Key("x"), Key([]byte("x"))}, {Key([]byte("x")), Key("x")}, {Key(1), Key(1, 2)},
+		{Key(0.0), Key(math.Copysign(0, -1))}, {Key(now), Key(now.UnixMicro())}, {Key(nil), Key(false)},
+		{Key(int8(1)), Key(int8(1))}, {Key([]int{1}), Key([]int{1})}, // No keys at all.
+	}
+	for _, p := range differ {
+		if p[0].Equal(p[1]) {
+			t.Errorf("%v is %v", p[0], p[1])
+		}
 	}
 }
 
@@ -799,13 +960,44 @@ func TestBadRequestsAreRefused(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	check(c.Write(ctx, nil))
-	check(c.Write(ctx, Put{Keyspace: "k", PK: Tuple{1}, TTL: -1}))
-	check(c.PutWithTTL(ctx, "k", Tuple{1}, nil, 0))
-	check(c.SetTTL(ctx, "k", Tuple{1}, 0))
-	check(c.Txn(ctx, Txn{}))
-	check(c.Txn(ctx, Txn{Conditions: []TxnCondition{{Keyspace: "k", PK: Tuple{1}}}}))
-	check(c.Txn(ctx, Txn{Conditions: []TxnCondition{{Keyspace: "k", Cond: Exists()}}}))
-	check(c.Subscribe(ctx, SubscribeRequest{Keyspaces: []string{"k"}}))
-	check(c.Subscribe(ctx, SubscribeRequest{Keyspaces: []string{"k", "k"}, From: FromNow()}))
+	for _, ttl := range []time.Duration{0, -1, time.Microsecond, math.MinInt64} {
+		check(c.Put(ctx, "k", Key(1), nil, TTL(ttl)))
+		check(c.SetTTL(ctx, "k", Key(1), ttl))
+	}
+	check(c.Get(ctx, "k", nil))
+	check(c.Txn(ctx))
+	check(c.Txn(ctx, nil))
+	check(c.Txn(ctx, WriteOp{}))
+	check(c.Txn(ctx, Require("k", Key(1), nil)))
+	check(c.Txn(ctx, Require("k", Key(1), MatchCondition{})))
+	check(c.Txn(ctx, Require("k", nil, IfExists())))
+	check(c.DeletePrefix(ctx, "k", Key()))
+	check(c.ScanPage(ctx, "k", nil, nil))
+	check(c.ScanPage(ctx, "k", KeyPrefix(), nil, Limit(0)))
+	check(c.ScanPage(ctx, "k", IndexPrefix(""), nil)) // Not the primary key.
+	for _, scan := range []iter.Seq2[ScanItem, error]{
+		c.Scan(ctx, "k", KeyPrefix(int8(1))), c.Scan(ctx, "k", KeyPrefix(), Limit(-1))} {
+		for _, err := range scan {
+			check(nil, err)
+		}
+	}
+	for _, sub := range []*Subscription{
+		c.Subscribe(ctx, []string{"k"}, From{}), c.Subscribe(ctx, []string{"k", "k"}, FromNow()),
+		c.Subscribe(ctx, []string{"k"}, FromNow(), KeyPrefix(int8(1)))} {
+		for _, err := range sub.Events(ctx) {
+			check(nil, err)
+		}
+	}
+}
+
+// A write that cannot be sent fails alone.
+// spec: R-API-8
+func TestMalformedWriteFailsAlone(t *testing.T) {
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return batch(wrote(1), wrote(2)) })
+	out, err := connect(t, addr).WriteMany(t.Context(), []WriteOp{
+		DeleteOp("k", Key(1)), DeleteOp("k", Key(int8(1))), {}, DeleteOp("k", Key(2))})
+	if err != nil || out[0].Err != nil || out[3].Version != 2 ||
+		!errors.Is(out[1].Err, ErrInvalidArgument) || !errors.Is(out[2].Err, ErrInvalidArgument) {
+		t.Fatalf("%+v %v", out, err)
+	}
 }

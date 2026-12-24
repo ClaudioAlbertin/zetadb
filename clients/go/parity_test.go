@@ -33,22 +33,34 @@ func repo(t *testing.T, path string) string {
 
 // Every public method of the Rust client has one here, and the reverse.
 func TestSameMethodsAsRust(t *testing.T) {
-	// Where the names are not the same but for their case.
+	// Where the names are not the same but for their case. Until the Rust
+	// client has the new API too (E-0224), these are many.
 	renamed := map[string]string{
-		"Client.connect_cluster": "Connect",
-		"Client.connect":         "Connect",
-		"Client.put_with_ttl":    "Client.PutWithTTL",
-		"Client.set_ttl":         "Client.SetTTL",
-		"Client.session_ts":      "Client.SessionTS",
+		"Client.connect_cluster":      "Connect",
+		"Client.connect":              "Connect",
+		"Client.create_keyspace_with": "Client.CreateKeyspace",
+		"Client.put_with_ttl":         "Client.Put",
+		"Client.write":                "Client.WriteMany",
+		"Client.add":                  "Client.Increment",
+		"Client.get_by":               "Client.Get",
+		"Client.set_ttl":              "Client.SetTTL",
+		"Client.session_ts":           "Client.SessionTS",
+		"Client.nodes":                "Admin.Nodes",
+		"Client.remove_nodes":         "Admin.RemoveNodes",
+		"Client.admit_nodes":          "Admin.AdmitNodes",
+		"Client.evacuate_zone":        "Admin.EvacuateZone",
+		"Subscription.next":           "Subscription.Events",
 	}
-	// Rust closes a client when its last handle is dropped.
-	onlyHere := map[string]bool{"Client.Close": true}
-
+	onlyHere := map[string]bool{
+		"Client.Close": true, // Rust closes a client with its last handle.
+		"Client.Admin": true, "Client.Delete": true, "Client.AddIndexKeys": true, "Client.RemoveIndexKeys": true,
+		"Client.ScanPage": true,
+	}
 	// Subscribe covers what a page of a feed is for, with fewer types.
 	onlyRust := map[string]bool{"Client.changes": true}
 
 	have := map[string]bool{"Connect": true}
-	for _, v := range []any{&Client{}, &Subscription{}} {
+	for _, v := range []any{&Client{}, &Admin{}, &Subscription{}} {
 		ty := reflect.TypeOf(v)
 		for i := range ty.NumMethod() {
 			have[ty.Elem().Name()+"."+ty.Method(i).Name] = true

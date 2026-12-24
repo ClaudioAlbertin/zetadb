@@ -17,8 +17,8 @@ var (
 	// ErrAlreadyExists: a keyspace or index of that name exists with
 	// another definition, or the record to insert exists.
 	ErrAlreadyExists = errors.New("already exists")
-	// ErrNotFound: Update, AddKeys, RemoveKeys or SetTTL on a record that
-	// does not exist.
+	// ErrNotFound: no such record, for a Get or for a write that needs one:
+	// Update, AddIndexKeys, RemoveIndexKeys or SetTTL.
 	ErrNotFound = errors.New("record not found")
 	// ErrConditionFailed: a condition did not hold; nothing changed.
 	ErrConditionFailed = errors.New("condition failed")
@@ -43,8 +43,8 @@ var (
 	ErrClosed     = errors.New("client closed")
 	ErrStorage    = errors.New("storage error")
 	ErrCorruption = errors.New("corruption")
-	// ErrOutOfRange: an add would leave its bounds; nothing changed.
-	ErrOutOfRange = errors.New("add out of range")
+	// ErrOutOfRange: an increment would leave its bounds; nothing changed.
+	ErrOutOfRange = errors.New("increment out of range")
 	// ErrConflict: a transaction gave way to another one and did nothing;
 	// retrying is safe.
 	ErrConflict = errors.New("conflict with another transaction")
@@ -65,7 +65,8 @@ var (
 
 // Error is an error with its details. Every call fails with one, except
 // that a context canceled before it had any effect ends it with
-// [context.Canceled], and an aborted transaction with an [*AbortedError].
+// [context.Canceled], an aborted transaction with an [*AbortedError], and a
+// load with a [*LoadError].
 type Error struct {
 	// Message is the keyspace, index or limit concerned, or what went
 	// wrong.
@@ -73,7 +74,7 @@ type Error struct {
 	// CurrentVersion, for ErrConditionFailed: the record's version now, or
 	// nil if it does not exist.
 	CurrentVersion *uint64
-	// Value, for ErrOutOfRange: the number before the add.
+	// Value, for ErrOutOfRange: the number, which has not changed.
 	Value int64
 	// RetryAfter, for ErrOverloaded: about how long to wait before
 	// retrying, or 0 if the server could not tell.
@@ -113,26 +114,26 @@ func (e *Error) Unwrap() []error {
 // aborted: nothing of it was applied. errors.Is and errors.As look through
 // it at each failure.
 type AbortedError struct {
-	// Failed lists every condition that failed; if they all held, the
+	// Failed lists every requirement that failed; if they all held, the
 	// operation that failed first.
 	Failed []TxnFailure
 }
 
 // TxnFailure is a part of a transaction that failed, and why.
 type TxnFailure struct {
-	// Condition says whether Position counts the transaction's conditions,
-	// from 0; if not, it counts its operations.
-	Condition bool
-	Position  int
-	Err       error
+	// Requirement says whether Position counts the transaction's
+	// requirements, from 0; if not, it counts its operations.
+	Requirement bool
+	Position    int
+	Err         error
 }
 
 func (e *AbortedError) Error() string {
 	s := "zeta: transaction aborted"
 	for _, f := range e.Failed {
 		part := "operation"
-		if f.Condition {
-			part = "condition"
+		if f.Requirement {
+			part = "requirement"
 		}
 		s += fmt.Sprintf("; %s %d: %v", part, f.Position, f.Err)
 	}
@@ -147,6 +148,19 @@ func (e *AbortedError) Unwrap() []error {
 	}
 	return errs
 }
+
+// LoadError is what [Client.Load] fails with: the write that failed, and why.
+type LoadError struct {
+	// Position is its place among the writes given, from 0.
+	Position uint64
+	Err      error
+}
+
+func (e *LoadError) Error() string {
+	return fmt.Sprintf("%v (write %d of the load)", e.Err, e.Position)
+}
+
+func (e *LoadError) Unwrap() error { return e.Err }
 
 func unavailable(format string, args ...any) *Error {
 	return &Error{kind: ErrUnavailable, Message: fmt.Sprintf(format, args...)}

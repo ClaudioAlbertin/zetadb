@@ -114,84 +114,86 @@ func is(t *testing.T, err, want error) {
 func TestRecords(t *testing.T) {
 	t.Parallel()
 	c, ctx := start(t, 1, 3).connect(t), t.Context()
-	by := []zeta.IndexDef{{Name: "by_tenant"}, {Name: "by_email", Unique: true}}
+	by := []zeta.KeyspaceOption{zeta.Index("tenant"), zeta.UniqueIndex("email")}
 	ok(t, c.CreateKeyspace(ctx, "users", by...))
 	ok(t, c.CreateKeyspace(ctx, "users", by...))
 	is(t, c.CreateKeyspace(ctx, "users"), zeta.ErrAlreadyExists)
-	ok(t, c.CreateKeyspaceWith(ctx, "quiet", nil, new(false)))
-	ok(t, c.CreateIndex(ctx, "quiet", zeta.IndexDef{Name: "late"}))
+	ok(t, c.CreateKeyspace(ctx, "quiet", zeta.NoChangeFeed()))
+	ok(t, c.CreateIndex(ctx, "quiet", zeta.Index("late")))
 
 	// Every type of key component survives the trip.
-	pk := zeta.Tuple{nil, []byte{0, 255}, "é", int64(-1), uint64(1), 2.5, true, zeta.UUID{9}, time.Now().UTC().Truncate(time.Microsecond)}
-	keys := []zeta.IndexKey{
-		{Index: "by_email", Key: zeta.Tuple{"a@x"}}, {Index: "by_tenant", Key: zeta.Tuple{uint64(7), uint64(1)}}}
-	put := zeta.Put{Keyspace: "users", PK: pk, Value: []byte("alice"), Keys: zeta.Keys(keys...), Cond: zeta.NotExists()}
-	v := must(c.Write(ctx, put))(t).Version
-	_, err := c.Write(ctx, put)
+	pk := zeta.Key(nil, []byte{0, 255}, "é", int64(-1), uint64(1), 2.5, true, zeta.UUID{9}, time.Now().UTC().Truncate(time.Microsecond))
+	email, tenant := zeta.IndexKey("email", "a@x"), zeta.IndexKey("tenant", uint64(7), uint64(1))
+	v := must(c.Insert(ctx, "users", pk, []byte("alice"), tenant, email))(t)
+	_, err := c.Insert(ctx, "users", pk, nil)
+	is(t, err, zeta.ErrAlreadyExists)
 	var e *zeta.Error
+	_, err = c.Put(ctx, "users", pk, nil, zeta.IfVersion(v+1))
 	if !errors.As(err, &e) || !errors.Is(err, zeta.ErrConditionFailed) || e.CurrentVersion == nil || *e.CurrentVersion != v {
 		t.Fatal(err)
 	}
-	want := &zeta.Record{PK: pk, Value: []byte("alice"), Version: v, Keys: keys}
-	if r := must(c.Get(ctx, "users", pk))(t); !reflect.DeepEqual(r, want) {
-		t.Fatalf("%+v", r)
+	want := &zeta.Record{PK: pk, Value: []byte("alice"), Version: v, IndexKeys: []zeta.IndexedKey{email, tenant}}
+	for _, key := range []zeta.RecordKey{pk, email} {
+		if r := must(c.Get(ctx, "users", key))(t); !reflect.DeepEqual(r, want) {
+			t.Fatalf("%+v", r)
+		}
 	}
-	if r := must(c.GetBy(ctx, "users", "by_email", zeta.Tuple{"a@x"}))(t); !reflect.DeepEqual(r, want) {
-		t.Fatalf("%+v", r)
-	}
-	_, err = c.Write(ctx, zeta.Put{Keyspace: "users", PK: zeta.Tuple{2}, Keys: zeta.Keys(keys[0])})
+	_, err = c.Put(ctx, "users", zeta.Key(2), nil, email)
 	is(t, err, zeta.ErrUniqueViolation)
 
 	// Index keys: added, removed, left alone by an update, and cleared by a
 	// put that sets none.
-	alias := []zeta.IndexKey{{Index: "by_email", Key: zeta.Tuple{"b@x"}}}
-	must(c.Write(ctx, &zeta.AddKeys{Keyspace: "users", PK: pk, Keys: alias}))(t)
-	must(c.Write(ctx, zeta.RemoveKeys{Keyspace: "users", PK: pk, Keys: keys[:1]}))(t)
+	alias := zeta.IndexKey("email", "b@x")
+	must(c.AddIndexKeys(ctx, "users", pk, alias))(t)
+	must(c.RemoveIndexKeys(ctx, "users", pk, email))(t)
 	must(c.Update(ctx, "users", pk, []byte("al")))(t)
-	r := must(c.GetBy(ctx, "users", "by_email", zeta.Tuple{"b@x"}))(t)
-	if r == nil || string(r.Value) != "al" || len(r.Keys) != 2 {
+	r := must(c.Get(ctx, "users", alias))(t)
+	if string(r.Value) != "al" || len(r.IndexKeys) != 2 {
 		t.Fatalf("%+v", r)
 	}
-	must(c.Write(ctx, zeta.Put{Keyspace: "users", PK: pk, Keys: zeta.Keys(), Cond: zeta.VersionIs(r.Version)}))(t)
-	if r := must(c.GetBy(ctx, "users", "by_email", zeta.Tuple{"b@x"}))(t); r != nil {
-		t.Fatalf("%+v", r)
-	}
-	_, err = c.Write(ctx, zeta.AddKeys{Keyspace: "users", PK: zeta.Tuple{404}, Keys: alias})
+	must(c.Put(ctx, "users", pk, nil, zeta.IfVersion(r.Version)))(t)
+	_, err = c.Get(ctx, "users", alias)
+	is(t, err, zeta.ErrNotFound)
+	_, err = c.AddIndexKeys(ctx, "users", zeta.Key(404), alias)
 	is(t, err, zeta.ErrNotFound)
 
+	_, err = c.Delete(ctx, "users", pk, zeta.IfVersion(v))
+	is(t, err, zeta.ErrConditionFailed)
 	for _, existed := range []bool{true, false} {
-		if o := must(c.Write(ctx, zeta.Delete{Keyspace: "users", PK: pk}))(t); o.Existed != existed {
-			t.Fatalf("%+v", o)
+		if got := must(c.Delete(ctx, "users", pk))(t); got != existed {
+			t.Fatal(got)
 		}
 	}
 	_, err = c.Get(ctx, "nope", pk)
 	is(t, err, zeta.ErrKeyspaceNotFound)
 
-	// Adds.
-	n := zeta.Tuple{"n"}
-	if _, v, err := c.Add(ctx, "users", n, 5, nil, nil); err != nil || v != 5 {
-		t.Fatal(v, err)
+	// Numbers.
+	n := zeta.Key("n")
+	_, err = c.Increment(ctx, "users", n, 1, zeta.IfExists())
+	is(t, err, zeta.ErrConditionFailed)
+	if v := must(c.Increment(ctx, "users", n, 5))(t); v != 5 {
+		t.Fatal(v)
 	}
-	_, _, err = c.Add(ctx, "users", n, -6, new(int64(0)), nil)
+	_, err = c.Increment(ctx, "users", n, -6, zeta.Min(0))
 	if !errors.As(err, &e) || !errors.Is(err, zeta.ErrOutOfRange) || e.Value != 5 {
 		t.Fatal(err)
 	}
+	_, err = c.Increment(ctx, "users", n, 2, zeta.Max(6))
+	is(t, err, zeta.ErrOutOfRange)
 	if v, ok := zeta.DecodeNumber(must(c.Get(ctx, "users", n))(t).Value); !ok || v != 5 {
 		t.Fatal(v, ok)
 	}
 
 	// Expiry.
-	must(c.PutWithTTL(ctx, "users", zeta.Tuple{"s"}, nil, 300*time.Millisecond))(t)
-	r = must(c.Get(ctx, "users", zeta.Tuple{"s"}))(t)
-	if r == nil || time.Until(r.ExpiresAt) > 300*time.Millisecond {
+	s := zeta.Key("s")
+	must(c.Put(ctx, "users", s, nil, zeta.TTL(300*time.Millisecond)))(t)
+	r = must(c.Get(ctx, "users", s))(t)
+	if time.Until(r.ExpiresAt) > 300*time.Millisecond {
 		t.Fatalf("%+v", r)
 	}
 	time.Sleep(time.Until(r.ExpiresAt) + 10*time.Millisecond)
-	if r := must(c.Get(ctx, "users", zeta.Tuple{"s"}))(t); r != nil {
-		t.Fatalf("expired: %+v", r)
-	}
-	_, err = c.PutWithTTL(ctx, "users", zeta.Tuple{"s"}, nil, time.Microsecond)
-	is(t, err, zeta.ErrInvalidArgument)
+	_, err = c.Get(ctx, "users", s)
+	is(t, err, zeta.ErrNotFound)
 }
 
 // The client learns the largest request a node takes, and learns it again
@@ -204,7 +206,7 @@ func TestRequestSizeFollowsTheSetting(t *testing.T) {
 	c := cl.connect(t)
 	ok(t, c.CreateKeyspace(ctx, "k"))
 	large := make([]byte, 16<<20)
-	put := func(pk int, v []byte) zeta.Put { return zeta.Put{Keyspace: "k", PK: zeta.Tuple{pk}, Value: v} }
+	put := func(pk int, v []byte) zeta.WriteOp { return zeta.PutOp("k", zeta.Key(pk), v) }
 	restart := func(args ...string) {
 		old := cl.nodes[0]
 		old.Process.Kill()
@@ -223,11 +225,9 @@ func TestRequestSizeFollowsTheSetting(t *testing.T) {
 		t.Error("took", d)
 	}
 	restart("--max-value-size", "16MiB")
-	must(c.Write(ctx, put(2, large)))(t)
-	replace := put(2, large)
-	replace.Cond = zeta.ValueIs(large)
-	must(c.Write(ctx, replace))(t)
-	if r := must(c.Get(ctx, "k", zeta.Tuple{2}))(t); len(r.Value) != len(large) {
+	must(c.Put(ctx, "k", zeta.Key(2), large))(t)
+	must(c.Put(ctx, "k", zeta.Key(2), large, zeta.IfValue(large)))(t)
+	if r := must(c.Get(ctx, "k", zeta.Key(2)))(t); len(r.Value) != len(large) {
 		t.Error(len(r.Value))
 	}
 }
@@ -237,34 +237,46 @@ func TestRequestSizeFollowsTheSetting(t *testing.T) {
 // spec: R-API-11
 func TestPutInsertUpdate(t *testing.T) {
 	t.Parallel()
-	c, ctx, pk := start(t, 1, 1).connect(t), t.Context(), zeta.Tuple{1}
-	ok(t, c.CreateKeyspace(ctx, "k", zeta.IndexDef{Name: "email"}))
-	keyed := func() {
-		must(c.Write(ctx, zeta.Put{Keyspace: "k", PK: pk, Value: []byte("a"),
-			Keys: zeta.Keys(zeta.IndexKey{Index: "email", Key: zeta.Tuple{"a@x"}}), TTL: time.Hour}))(t)
-	}
+	c, ctx, pk := start(t, 1, 1).connect(t), t.Context(), zeta.Key(1)
+	ok(t, c.CreateKeyspace(ctx, "k", zeta.Index("email")))
+	email := zeta.IndexKey("email", "a@x")
 	check := func(value string, keys int, expires bool) {
 		t.Helper()
 		r := must(c.Get(ctx, "k", pk))(t)
-		if string(r.Value) != value || len(r.Keys) != keys || r.ExpiresAt.IsZero() == expires {
+		if string(r.Value) != value || len(r.IndexKeys) != keys || r.ExpiresAt.IsZero() == expires {
 			t.Errorf("%+v", r)
 		}
 	}
 	_, err := c.Update(ctx, "k", pk, []byte("x"))
 	is(t, err, zeta.ErrNotFound)
-	must(c.Insert(ctx, "k", pk, []byte("i")))(t)
-	check("i", 0, false)
-	keyed()
+	_, err = c.Update(ctx, "k", pk, []byte("x"), zeta.IfVersion(1))
+	is(t, err, zeta.ErrNotFound)
+	must(c.Insert(ctx, "k", pk, []byte("i"), email, zeta.TTL(time.Hour)))(t)
+	check("i", 1, true)
 	_, err = c.Insert(ctx, "k", pk, []byte("x"))
 	is(t, err, zeta.ErrAlreadyExists)
-	check("a", 1, true)
-	must(c.Update(ctx, "k", pk, []byte("u")))(t)
+	check("i", 1, true)
+	v := must(c.Update(ctx, "k", pk, []byte("u")))(t)
 	check("u", 1, false)
-	must(c.PutWithTTL(ctx, "k", pk, []byte("t"), time.Hour))(t)
-	check("t", 0, true)
-	keyed()
+	_, err = c.Update(ctx, "k", pk, []byte("x"), zeta.IfVersion(v-1))
+	is(t, err, zeta.ErrConditionFailed)
+	must(c.Update(ctx, "k", pk, []byte("v"), zeta.IfValue([]byte("u")), zeta.TTL(time.Hour)))(t)
+	check("v", 1, true)
 	must(c.Put(ctx, "k", pk, []byte("p")))(t)
 	check("p", 0, false)
+	must(c.Put(ctx, "k", pk, []byte("q"), email))(t)
+	check("q", 1, false)
+
+	// The errors have the same names in a batch and in a transaction.
+	insert, update := zeta.InsertOp("k", pk, nil), zeta.UpdateOp("k", zeta.Key(2), nil)
+	out := must(c.WriteMany(ctx, []zeta.WriteOp{insert, update}))(t)
+	is(t, out[0].Err, zeta.ErrAlreadyExists)
+	is(t, out[1].Err, zeta.ErrNotFound)
+	_, err = c.Txn(ctx, insert)
+	is(t, err, zeta.ErrAlreadyExists)
+	_, err = c.Txn(ctx, zeta.DeleteOp("k", pk), update)
+	is(t, err, zeta.ErrNotFound)
+	check("q", 1, false)
 }
 
 // Adding an index, then creating the keyspace with all of them, works on a
@@ -273,7 +285,7 @@ func TestPutInsertUpdate(t *testing.T) {
 func TestAddingAnIndexAtStartup(t *testing.T) {
 	t.Parallel()
 	c, ctx := start(t, 1, 3).connect(t), t.Context()
-	user, status := zeta.IndexDef{Name: "by_user"}, zeta.IndexDef{Name: "by_status"}
+	user, status := zeta.Index("user"), zeta.Index("status")
 	ok(t, c.CreateKeyspace(ctx, "old", user))
 	for range 2 {
 		for _, k := range []string{"old", "new"} {
@@ -293,7 +305,7 @@ func TestSetTTL(t *testing.T) {
 	t.Parallel()
 	c, ctx := start(t, 1, 3).connect(t), t.Context()
 	ok(t, c.CreateKeyspace(ctx, "k"))
-	pk := zeta.Tuple{"s"}
+	pk := zeta.Key("s")
 	version := must(c.Put(ctx, "k", pk, []byte("x")))(t)
 	// Checks when the record expires, to a minute, and that nothing else
 	// about it changed.
@@ -309,30 +321,35 @@ func TestSetTTL(t *testing.T) {
 	}
 	expires(must(c.Get(ctx, "k", pk))(t), time.Hour)
 
-	sub := must(c.Subscribe(ctx, zeta.SubscribeRequest{Keyspaces: []string{"k"}, From: zeta.FromBeginning()}))(t)
+	sub := c.Subscribe(ctx, []string{"k"}, zeta.FromBeginning())
 	reported := func() *zeta.Record {
 		t.Helper()
-		for {
-			if ch, is := must(sub.Next(ctx))(t).(*zeta.Change); is {
+		for ev, err := range sub.Events(ctx) {
+			ok(t, err)
+			if ch, is := ev.(*zeta.Change); is {
 				return ch.Record
 			}
 		}
+		return nil
 	}
 	expires(reported(), time.Hour)
 
-	set := func(ttl time.Duration) zeta.SetTTL {
-		return zeta.SetTTL{Keyspace: "k", PK: pk, TTL: ttl, Cond: zeta.VersionIs(version)}
-	}
-	missing := zeta.SetTTL{Keyspace: "k", PK: zeta.Tuple{"none"}, TTL: time.Hour}
+	set := func(ttl time.Duration) zeta.WriteOp { return zeta.SetTTLOp("k", pk, ttl, zeta.IfVersion(version)) }
+	missing := zeta.SetTTLOp("k", zeta.Key("none"), time.Hour)
 	out := must(c.WriteMany(ctx, []zeta.WriteOp{set(24 * time.Hour), missing}))(t)
 	ok(t, out[0].Err)
 	is(t, out[1].Err, zeta.ErrNotFound)
 	expires(reported(), 24*time.Hour)
 
-	o := must(c.Txn(ctx, zeta.Txn{Ops: []zeta.WriteOp{set(0)}}))(t)
+	o := must(c.Txn(ctx, set(zeta.NoTTL)))(t)
 	if o[0].Version != version {
 		t.Fatal(o)
 	}
+	expires(reported(), 0)
+
+	must(c.SetTTL(ctx, "k", pk, time.Hour))(t)
+	expires(reported(), time.Hour)
+	must(c.SetTTL(ctx, "k", pk, zeta.NoTTL))(t)
 	expires(reported(), 0)
 
 	must(c.SetTTL(ctx, "k", pk, 50*time.Millisecond))(t)
@@ -344,30 +361,29 @@ func TestSetTTL(t *testing.T) {
 // A write can depend on a record's exact value: alone, in a batch and in a
 // transaction.
 // spec: R-API-1, R-API-8, R-TXN-1
-func TestValueIs(t *testing.T) {
+func TestIfValue(t *testing.T) {
 	t.Parallel()
 	c, ctx := start(t, 1, 3).connect(t), t.Context()
 	ok(t, c.CreateKeyspace(ctx, "k"))
-	pk := zeta.Tuple{"order"}
-	put := func(value, when string) zeta.Put {
-		return zeta.Put{Keyspace: "k", PK: pk, Value: []byte(value), Cond: zeta.ValueIs([]byte(when))}
+	pk := zeta.Key("order")
+	put := func(value, when string) error {
+		_, err := c.Put(ctx, "k", pk, []byte(value), zeta.IfValue([]byte(when)))
+		return err
 	}
-	_, err := c.Write(ctx, put("open", "")) // No record has no value.
-	is(t, err, zeta.ErrConditionFailed)
+	is(t, put("open", ""), zeta.ErrConditionFailed) // No record has no value.
 	must(c.Put(ctx, "k", pk, []byte("open")))(t)
-	must(c.Write(ctx, put("paid", "open")))(t)
+	ok(t, put("paid", "open"))
 	for _, v := range []string{"open", "pai", "paid ", ""} {
-		_, err := c.Write(ctx, put("sent", v))
-		is(t, err, zeta.ErrConditionFailed)
+		is(t, put("sent", v), zeta.ErrConditionFailed)
 	}
-	out := must(c.WriteMany(ctx, []zeta.WriteOp{put("sent", "open")}))(t)
+	out := must(c.WriteMany(ctx, []zeta.WriteOp{zeta.PutOp("k", pk, nil, zeta.IfValue([]byte("open")))}))(t)
 	is(t, out[0].Err, zeta.ErrConditionFailed)
-	when := func(v string) []zeta.TxnCondition {
-		return []zeta.TxnCondition{{Keyspace: "k", PK: pk, Cond: zeta.ValueIs([]byte(v))}}
+	remove := func(when string) error {
+		_, err := c.Txn(ctx, zeta.Require("k", pk, zeta.IfValue([]byte(when))), zeta.DeleteOp("k", pk))
+		return err
 	}
-	_, err = c.Txn(ctx, zeta.Txn{Conditions: when("open"), Ops: []zeta.WriteOp{zeta.Delete{Keyspace: "k", PK: pk}}})
-	is(t, err, zeta.ErrConditionFailed)
-	must(c.Txn(ctx, zeta.Txn{Conditions: when("paid"), Ops: []zeta.WriteOp{zeta.Delete{Keyspace: "k", PK: pk}}}))(t)
+	is(t, remove("open"), zeta.ErrConditionFailed)
+	ok(t, remove("paid"))
 }
 
 // spec: R-TXN-1, R-TXN-4, R-TXN-6
@@ -376,42 +392,38 @@ func TestTransactions(t *testing.T) {
 	c, ctx := start(t, 1, 3).connect(t), t.Context()
 	ks := []string{"a", "b", "c", "d"} // Spread over the ranges.
 	for _, k := range ks {
-		ok(t, c.CreateKeyspace(ctx, k, zeta.IndexDef{Name: "u", Unique: true}))
+		ok(t, c.CreateKeyspace(ctx, k, zeta.UniqueIndex("u")))
 	}
-	var txn zeta.Txn
+	x := zeta.IndexKey("u", "x")
+	var txn []zeta.TxnPart
 	for i, k := range ks {
-		txn.Conditions = append(txn.Conditions, zeta.TxnCondition{Keyspace: k, PK: zeta.Tuple{1}, Cond: zeta.NotExists()})
-		txn.Ops = append(txn.Ops, zeta.Put{Keyspace: k, PK: zeta.Tuple{1}, Value: []byte{byte(i)},
-			Keys: zeta.Keys(zeta.IndexKey{Index: "u", Key: zeta.Tuple{"x"}})})
+		txn = append(txn, zeta.PutOp(k, zeta.Key(1), []byte{byte(i)}, x), zeta.Require(k, zeta.Key(1), zeta.IfNotExists()))
 	}
-	txn.Ops = append(txn.Ops, zeta.Add{Keyspace: "a", PK: zeta.Tuple{2}, Delta: 3})
-	out := must(c.Txn(ctx, txn))(t)
+	txn = append(txn, zeta.IncrementOp("a", zeta.Key(2), 3))
+	out := must(c.Txn(ctx, txn...))(t)
 	if len(out) != 5 || out[0].Version == 0 || out[4].Value != 3 {
 		t.Fatalf("%+v", out)
 	}
-	_, err := c.Txn(ctx, txn)
+	_, err := c.Txn(ctx, txn...)
 	var aborted *zeta.AbortedError
-	if !errors.As(err, &aborted) || len(aborted.Failed) != 4 || !aborted.Failed[3].Condition || aborted.Failed[3].Position != 3 {
+	if !errors.As(err, &aborted) || len(aborted.Failed) != 4 || !aborted.Failed[3].Requirement || aborted.Failed[3].Position != 3 {
 		t.Fatal(err)
 	}
 	is(t, err, zeta.ErrConditionFailed)
 	// By a unique key, and an operation that fails.
-	_, err = c.Txn(ctx, zeta.Txn{
-		Conditions: []zeta.TxnCondition{{Keyspace: "b", Unique: &zeta.IndexKey{Index: "u", Key: zeta.Tuple{"x"}}, Cond: zeta.Exists()}},
-		Ops: []zeta.WriteOp{
-			zeta.Delete{Keyspace: "c", PK: zeta.Tuple{1}},
-			zeta.Add{Keyspace: "a", PK: zeta.Tuple{2}, Delta: -4, Min: new(int64(0))}},
-	})
+	_, err = c.Txn(ctx, zeta.Require("b", x, zeta.IfExists()),
+		zeta.DeleteOp("c", zeta.Key(1)), zeta.IncrementOp("a", zeta.Key(2), -4, zeta.Min(0)))
 	is(t, err, zeta.ErrOutOfRange)
-	if r := must(c.Get(ctx, "c", zeta.Tuple{1}))(t); r == nil {
-		t.Fatal("an aborted transaction deleted a record")
+	if !errors.As(err, &aborted) || aborted.Failed[0].Requirement || aborted.Failed[0].Position != 1 {
+		t.Fatal(err)
 	}
+	must(c.Get(ctx, "c", zeta.Key(1)))(t) // An aborted transaction deleted nothing.
 }
 
 func rows(n int, value []byte) iter.Seq[zeta.WriteOp] {
 	return func(yield func(zeta.WriteOp) bool) {
 		for i := range n {
-			if !yield(zeta.Put{Keyspace: []string{"x", "y"}[i%2], PK: zeta.Tuple{uint64(i % 3), uint64(i)}, Value: value}) {
+			if !yield(zeta.PutOp([]string{"x", "y"}[i%2], zeta.Key(uint64(i%3), uint64(i)), value)) {
 				return
 			}
 		}
@@ -433,15 +445,15 @@ func TestBulkAndScans(t *testing.T) {
 		t.Fatal(n)
 	}
 	// A failed write ends a load.
-	_, err := c.Load(ctx, slices.Values([]zeta.WriteOp{zeta.Delete{Keyspace: "x", PK: zeta.Tuple{"z"}, Cond: zeta.Exists()}}))
-	is(t, err, zeta.ErrConditionFailed)
+	_, err := c.Load(ctx, slices.Values([]zeta.WriteOp{zeta.UpdateOp("x", zeta.Key("z"), nil)}))
+	is(t, err, zeta.ErrNotFound)
 
 	// More than one response holds: the first 20 are large.
 	var pks []zeta.Tuple
 	for i := 0; i < 1000; i++ {
-		pks = append(pks, zeta.Tuple{uint64(2 * i % 3), uint64(2 * i)})
+		pks = append(pks, zeta.Key(uint64(2*i%3), uint64(2*i)))
 	}
-	pks = append(pks[:999], zeta.Tuple{"none"})
+	pks = append(pks[:999], zeta.Key("none"))
 	got := must(c.GetMany(ctx, "x", pks))(t)
 	for i, r := range got {
 		if (i == 999) != (r == nil) || r != nil && !reflect.DeepEqual(r.PK, pks[i]) {
@@ -451,47 +463,46 @@ func TestBulkAndScans(t *testing.T) {
 	_, err = c.GetMany(ctx, "x", make([]zeta.Tuple, zeta.MaxBatchOps+1))
 	is(t, err, zeta.ErrLimitExceeded)
 
-	scan := func(c *zeta.Client, req zeta.ScanRequest) (n int) {
+	scan := func(c *zeta.Client, what zeta.Span, opts ...zeta.ScanOption) (keys []uint64) {
 		t.Helper()
-		var last uint64
-		for ts := zeta.Timestamp(0); ; {
-			page := must(c.Scan(ctx, req))(t)
-			if ts != 0 && page.TS != ts {
-				t.Fatal("pages of different snapshots")
-			}
-			ts = page.TS
-			for _, i := range page.Items {
-				k := i.Key[1].(uint64)
-				if n > 0 && (k > last) == req.Reverse {
-					t.Fatal("out of order")
-				}
-				last = k
-				n++
-			}
-			if page.Cursor == nil {
-				return n
-			}
-			req.Cursor = page.Cursor
+		for item, err := range c.Scan(ctx, "x", what, opts...) {
+			ok(t, err)
+			keys = append(keys, item.Key[1].(uint64))
 		}
+		return keys
 	}
-	req := zeta.ScanPrefix("x", "", zeta.Tuple{uint64(1)}, 300)
+	one := zeta.KeyPrefix(uint64(1))
+	var want []uint64
+	for i := uint64(4); i < 6000; i += 6 {
+		want = append(want, i)
+	}
 	modes := []zeta.ReadMode{zeta.ReadStrong(), zeta.ReadSession(), zeta.ReadBounded(time.Minute), zeta.ReadAsOf(c.SessionTS())}
 	for _, m := range modes {
-		if n := scan(c.WithReadMode(m), req); n != 1000 {
-			t.Fatal(m, n)
+		if got := scan(c.WithReadMode(m), one); !slices.Equal(got, want) {
+			t.Fatal(m, len(got))
 		}
 	}
-	req.Reverse, req.End = true, zeta.Excluded(zeta.Tuple{uint64(1), uint64(100)})
-	if n := scan(c, req); n != 16 { // 94, 88, ... 4
-		t.Fatal(n)
+	if got := scan(c, one, zeta.Limit(300)); !slices.Equal(got, want[:300]) {
+		t.Fatal(got)
+	}
+	low := zeta.KeyRange(zeta.Included(zeta.Key(uint64(1))), zeta.Excluded(zeta.Key(uint64(1), uint64(28))))
+	if got := scan(c, low, zeta.Reverse()); !slices.Equal(got, []uint64{22, 16, 10, 4}) {
+		t.Fatal(got)
+	}
+	// By page, all of one snapshot, whatever is written in between.
+	first := must(c.ScanPage(ctx, "x", one, nil, zeta.Limit(600)))(t)
+	must(c.Delete(ctx, "x", zeta.Key(uint64(1), uint64(5998))))(t)
+	second := must(c.ScanPage(ctx, "x", one, first.Cursor, zeta.Limit(600)))(t)
+	if len(first.Items) != 600 || len(second.Items) != 400 || second.Cursor != nil || first.TS != second.TS {
+		t.Fatal(len(first.Items), len(second.Items), second.Cursor, first.TS, second.TS)
 	}
 	_, err = c.WithReadMode(zeta.ReadAsOf(zeta.TimestampAt(time.Now().Add(-time.Hour)))).Get(ctx, "x", pks[0])
 	is(t, err, zeta.ErrSnapshotExpired)
 
-	if n := must(c.DeletePrefix(ctx, "x", zeta.Tuple{uint64(1)}))(t); n != 1000 {
+	if n := must(c.DeletePrefix(ctx, "x", zeta.Key(uint64(1))))(t); n != 999 {
 		t.Fatal(n)
 	}
-	if n := must(c.DeleteRange(ctx, "x", zeta.Bound{}, zeta.Bound{}))(t); n != 2000 {
+	if n := must(c.DeleteRange(ctx, "x", zeta.Unbounded(), zeta.Unbounded()))(t); n != 2000 {
 		t.Fatal(n)
 	}
 }
@@ -502,8 +513,9 @@ func follow(t *testing.T, sub *zeta.Subscription, mirror map[string]string, ts z
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	for {
-		switch e := must(sub.Next(ctx))(t).(type) {
+	for ev, err := range sub.Events(ctx) {
+		ok(t, err)
+		switch e := ev.(type) {
 		case *zeta.Change:
 			k := fmt.Sprint(e.Keyspace, e.PK)
 			if e.Record == nil {
@@ -513,10 +525,11 @@ func follow(t *testing.T, sub *zeta.Subscription, mirror map[string]string, ts z
 			}
 		case *zeta.Watermark:
 			if e.TS >= ts {
-				return e.Cursor()
+				return e.Cursor
 			}
 		}
 	}
+	return nil
 }
 
 // spec: R-CDC-1, R-CDC-2, R-CDC-3, R-CDC-4
@@ -526,8 +539,8 @@ func TestSubscription(t *testing.T) {
 	ks := []string{"b", "a"}
 	want := map[string]string{}
 	put := func(k string, i int, v string) {
-		must(c.Put(ctx, k, zeta.Tuple{i}, []byte(v)))(t)
-		want[fmt.Sprint(k, zeta.Tuple{int64(i)})] = v
+		must(c.Put(ctx, k, zeta.Key(i), []byte(v)))(t)
+		want[fmt.Sprint(k, zeta.Key(int64(i)))] = v
 	}
 	for _, k := range ks {
 		ok(t, c.CreateKeyspace(ctx, k))
@@ -535,48 +548,41 @@ func TestSubscription(t *testing.T) {
 			put(k, i, "old")
 		}
 	}
-	from := func(f zeta.From) zeta.SubscribeRequest {
-		return zeta.SubscribeRequest{Keyspaces: ks, From: f}
-	}
-	sub := must(c.Subscribe(ctx, from(zeta.FromBeginning())))(t)
+	sub := c.Subscribe(ctx, ks, zeta.FromBeginning())
 	mirror := map[string]string{}
 	cursorTS := c.SessionTS()
 	cursor := follow(t, sub, mirror, cursorTS)
 	if !reflect.DeepEqual(mirror, want) {
 		t.Fatalf("%d records, want %d", len(mirror), len(want))
 	}
-	now := must(c.Subscribe(ctx, from(zeta.FromNow())))(t)
+	now := c.Subscribe(ctx, ks, zeta.FromNow())
 	put("a", 3, "new")
-	must(c.Write(ctx, zeta.Delete{Keyspace: "b", PK: zeta.Tuple{4}}))(t)
-	delete(want, fmt.Sprint("b", zeta.Tuple{4}))
+	must(c.Delete(ctx, "b", zeta.Key(4)))(t)
+	delete(want, fmt.Sprint("b", zeta.Key(4)))
 	// Resumed from the cursor, the copy catches up.
-	sub = must(c.Subscribe(ctx, from(zeta.FromCursor([]byte(string(cursor))))))(t)
+	sub = c.Subscribe(ctx, ks, zeta.FromCursor([]byte(string(cursor))))
 	follow(t, sub, mirror, c.SessionTS())
 	if !reflect.DeepEqual(mirror, want) {
 		t.Fatal("the copy differs after a resume")
 	}
 	fresh := map[string]string{}
 	follow(t, now, fresh, c.SessionTS())
-	if !reflect.DeepEqual(fresh, map[string]string{fmt.Sprint("a", zeta.Tuple{3}): "new"}) {
+	if !reflect.DeepEqual(fresh, map[string]string{fmt.Sprint("a", zeta.Key(3)): "new"}) {
 		t.Fatal(fresh)
 	}
 	// Bounds narrow it, and a timestamp starts it after what came before.
-	one := from(zeta.FromTimestamp(cursorTS))
-	one.Start, one.End = zeta.Included(zeta.Tuple{4}), zeta.Included(zeta.Tuple{4})
-	narrow := map[string]string{fmt.Sprint("b", zeta.Tuple{4}): "old"}
-	follow(t, must(c.Subscribe(ctx, one))(t), narrow, c.SessionTS())
+	narrow := map[string]string{fmt.Sprint("b", zeta.Key(4)): "old"}
+	follow(t, c.Subscribe(ctx, ks, zeta.FromTimestamp(cursorTS), zeta.KeyPrefix(4)), narrow, c.SessionTS())
 	if len(narrow) != 0 {
 		t.Fatal(narrow)
 	}
-	// Next ends with its context, and goes on after it.
+	// The loop ends with its context, and can be started again.
 	short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
-	for {
-		if _, err := now.Next(short); err != nil {
-			is(t, err, zeta.ErrDeadlineExceeded)
-			break
-		}
+	var err error
+	for _, err = range now.Events(short) {
 	}
+	is(t, err, zeta.ErrDeadlineExceeded)
 	put("a", 5, "newer")
 	follow(t, now, fresh, c.SessionTS())
 	if len(fresh) != 2 {
@@ -595,7 +601,7 @@ func TestFailover(t *testing.T) {
 	for _, k := range ks {
 		ok(t, c.CreateKeyspace(ctx, k))
 	}
-	if n := must(c.Nodes(ctx))(t); len(n) != 3 {
+	if n := must(c.Admin().Nodes(ctx))(t); len(n) != 3 {
 		t.Fatalf("%+v", n)
 	}
 	const writers, each = 24, 100
@@ -604,13 +610,13 @@ func TestFailover(t *testing.T) {
 	for w := range writers {
 		wg.Go(func() {
 			session := c.WithReadMode(zeta.ReadSession())
-			k, own := ks[w%len(ks)], zeta.Tuple{"own", w}
+			k, own := ks[w%len(ks)], zeta.Key("own", w)
 			for i := range each {
 				if i == each/4 {
 					half <- struct{}{}
 				}
-				if _, _, err := c.Add(ctx, k, zeta.Tuple{"n"}, 1, nil, nil); err != nil {
-					t.Errorf("add: %v", err)
+				if _, err := c.Increment(ctx, k, zeta.Key("n"), 1); err != nil {
+					t.Errorf("increment: %v", err)
 					return
 				}
 				if _, err := c.Put(ctx, k, own, zeta.EncodeNumber(int64(i))); err != nil {
@@ -618,7 +624,7 @@ func TestFailover(t *testing.T) {
 					return
 				}
 				r, err := session.Get(ctx, k, own)
-				if err != nil || r == nil {
+				if err != nil {
 					t.Errorf("session read: %v %v", r, err)
 					return
 				}
@@ -635,7 +641,7 @@ func TestFailover(t *testing.T) {
 	cl.nodes[0].Process.Kill()
 	wg.Wait()
 	for _, k := range ks {
-		r := must(c.Get(ctx, k, zeta.Tuple{"n"}))(t)
+		r := must(c.Get(ctx, k, zeta.Key("n")))(t)
 		if n, _ := zeta.DecodeNumber(r.Value); n != writers/int64(len(ks))*each {
 			t.Errorf("%s counts %d, want %d", k, n, writers/len(ks)*each)
 		}

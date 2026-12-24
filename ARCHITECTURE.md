@@ -274,17 +274,22 @@ the same way (§1.2). Its only dependency is Go's protobuf library.
 
 | File | Holds | In the Rust client |
 |---|---|---|
-| `client.go` | the API | `lib.rs` |
+| `client.go`, `reads.go`, `admin.go` | the API's calls | `lib.rs` |
+| `writes.go` | the writes, their options, and their wire form | `lib.rs`, `zeta-core` |
 | `conn.go` | one multiplexed connection | `conn.rs` |
 | `route.go` | routing, redirects and retries | `route.rs` |
 | `session.go` | sessions and batches of writes | `session.rs` |
 | `subscribe.go` | change feeds; its cursors are the Rust client's | `subscribe.rs` |
-| `types.go`, `errors.go`, `convert.go` | the API's types and errors, and their wire forms | `zeta-core`, `zeta-proto` |
+| `keys.go`, `types.go`, `errors.go`, `convert.go` | the API's other types and errors, and their wire forms | `zeta-core`, `zeta-proto` |
 | `internal/zetapb` | messages generated from `zeta.proto` by `scripts/gen-go-proto.sh`, and checked in, so that users need no `protoc` | |
+
+Calls take functional options (E-0224). An option has an unexported method
+for each kind of call that takes it, so the compiler refuses it on the others.
 
 What Go makes different inside:
 
-- A call ends with its context or the client's timeout, whichever is first.
+- A call ends with its context or the client's timeout, whichever is first;
+  the default timeout is only for contexts without a deadline.
   A context that ends early does not count against the connection, unless
   that has brought no answer to anything for a second.
 - Rust closes a connection when its last user drops it. Here one that is

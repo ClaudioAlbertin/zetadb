@@ -35,47 +35,46 @@ func tour(ctx context.Context, addr string) error {
 		return err
 	}
 	defer db.Close()
-	// Every call has a deadline (5 s unless set), and ends with its context.
+	// A call ends with its context, or after 5 seconds unless set otherwise.
 	db = db.WithTimeout(2 * time.Second)
 
 	// --- Schema -----------------------------------------------------------
+	// A record has a primary key, and more keys in the indexes named here.
 	// Creating a keyspace that exists with the same definition succeeds, so
 	// startup code can simply create what it needs.
 	if err := errors.Join(
-		db.CreateKeyspace(ctx, "users", zeta.IndexDef{Name: "by_email", Unique: true}),
-		db.CreateKeyspace(ctx, "orders", zeta.IndexDef{Name: "by_user"}),
+		db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email")),
+		db.CreateKeyspace(ctx, "orders", zeta.Index("status")),
 		db.CreateKeyspace(ctx, "stock"),
 	); err != nil {
 		return err
 	}
 
-	// --- Writing a record with secondary keys -------------------------------
+	// --- Writing ------------------------------------------------------------
 	// The value is opaque bytes; the application keeps the index keys in step
 	// with it, in the same atomic write.
-	alice := zeta.Tuple{uint64(1)}
-	out, err := db.Write(ctx, zeta.Put{
-		Keyspace: "users",
-		PK:       alice,
-		Value:    []byte(`{"name":"Alice"}`),
-		Keys:     zeta.Keys(zeta.IndexKey{Index: "by_email", Key: zeta.Tuple{"alice@example.com"}}),
-		Cond:     zeta.NotExists(), // Only if new: a second run finds it there.
-	})
+	alice := zeta.Key(1)
+	version, err := db.Insert(ctx, "users", alice, []byte(`{"name":"Alice"}`),
+		zeta.IndexKey("email", "alice@example.com"))
 	switch {
 	case err == nil:
-		fmt.Println("alice created, version", out.Version)
-	case errors.Is(err, zeta.ErrConditionFailed):
+		fmt.Println("alice created, version", version)
+	case errors.Is(err, zeta.ErrAlreadyExists): // On a second run.
 		fmt.Println("alice was already there")
 	default:
 		return err
 	}
 
 	// --- Reading ------------------------------------------------------------
-	user, err := db.GetBy(ctx, "users", "by_email", zeta.Tuple{"alice@example.com"})
-	if err != nil {
-		return err
-	}
-	if user != nil { // Nil: no such record.
+	// By primary key, or by a key in a unique index.
+	user, err := db.Get(ctx, "users", zeta.IndexKey("email", "alice@example.com"))
+	switch {
+	case err == nil:
 		fmt.Printf("found %s\n", user.Value)
+	case errors.Is(err, zeta.ErrNotFound):
+		fmt.Println("no such user")
+	default:
+		return err
 	}
 
 	// --- Compare-and-set ------------------------------------------------------
@@ -85,15 +84,8 @@ func tour(ctx context.Context, addr string) error {
 		if err != nil {
 			return err
 		}
-		if user == nil {
-			break
-		}
-		_, err = db.Write(ctx, zeta.Put{
-			Keyspace: "users",
-			PK:       alice,
-			Value:    []byte(`{"name":"Alice B."}`),
-			Cond:     zeta.VersionIs(user.Version), // Keys unset: left as they are.
-		})
+		// Update keeps the index keys; Put would remove them.
+		_, err = db.Update(ctx, "users", alice, []byte(`{"name":"Alice B."}`), zeta.IfVersion(user.Version))
 		if errors.Is(err, zeta.ErrConditionFailed) {
 			continue // Lost the race: again.
 		}
@@ -103,13 +95,13 @@ func tour(ctx context.Context, addr string) error {
 		break
 	}
 
-	// --- Atomic add -------------------------------------------------------------
+	// --- Numbers ----------------------------------------------------------------
 	// Here the stock is kept from going below zero.
-	widget := zeta.Tuple{"widget"}
-	if _, _, err := db.Add(ctx, "stock", widget, 10, nil, nil); err != nil {
+	widget := zeta.Key("widget")
+	if _, err := db.Increment(ctx, "stock", widget, 10); err != nil {
 		return err
 	}
-	_, left, err := db.Add(ctx, "stock", widget, -3, new(int64(0)), nil)
+	left, err := db.Increment(ctx, "stock", widget, -3, zeta.Min(0))
 	if err != nil {
 		return err
 	}
@@ -118,19 +110,11 @@ func tour(ctx context.Context, addr string) error {
 	// --- A transaction ------------------------------------------------------------
 	// All or nothing, across keyspaces and ranges: place an order if the user
 	// exists and stock lasts.
-	_, err = db.Txn(ctx, zeta.Txn{
-		Conditions: []zeta.TxnCondition{{Keyspace: "users", PK: alice, Cond: zeta.Exists()}},
-		Ops: []zeta.WriteOp{
-			zeta.Add{Keyspace: "stock", PK: widget, Delta: -1, Min: new(int64(0))},
-			zeta.Put{
-				Keyspace: "orders",
-				PK:       zeta.Tuple{uint64(1), uint64(1001)},
-				Value:    []byte(`{"item":"widget"}`),
-				Keys:     zeta.Keys(zeta.IndexKey{Index: "by_user", Key: zeta.Tuple{uint64(1)}}),
-				Cond:     zeta.NotExists(),
-			},
-		},
-	})
+	_, err = db.Txn(ctx,
+		zeta.Require("users", alice, zeta.IfExists()),
+		zeta.IncrementOp("stock", widget, -1, zeta.Min(0)),
+		zeta.InsertOp("orders", zeta.Key(1, 1001), []byte(`{"item":"widget"}`),
+			zeta.IndexKey("status", "open")))
 	var aborted *zeta.AbortedError
 	switch {
 	case err == nil:
@@ -141,21 +125,20 @@ func tour(ctx context.Context, addr string) error {
 		return err
 	}
 
-	// --- Scanning, a page at a time -------------------------------------------------
-	// Alice's orders, through the non-unique index; prefix bounds.
-	req := zeta.ScanPrefix("orders", "by_user", zeta.Tuple{uint64(1)}, 100)
-	for {
-		page, err := db.Scan(ctx, req)
+	// --- Scanning -------------------------------------------------------------------
+	// By primary key: Alice's orders, the last first. Through an index: the
+	// open ones, of anyone.
+	for item, err := range db.Scan(ctx, "orders", zeta.KeyPrefix(1), zeta.Reverse(), zeta.Limit(10)) {
 		if err != nil {
 			return err
 		}
-		for _, item := range page.Items {
-			fmt.Println("order", item.Record.PK)
+		fmt.Println("alice's order", item.Record.PK)
+	}
+	for item, err := range db.Scan(ctx, "orders", zeta.IndexPrefix("status", "open")) {
+		if err != nil {
+			return err
 		}
-		if page.Cursor == nil {
-			break
-		}
-		req.Cursor = page.Cursor
+		fmt.Println("open order", item.Record.PK)
 	}
 
 	// --- Read modes -------------------------------------------------------------------
@@ -172,26 +155,20 @@ func tour(ctx context.Context, addr string) error {
 	// --- Change data capture ------------------------------------------------------------
 	// Every live record, then every change; a watermark says the consumer now
 	// holds the keyspaces exactly as they were at that timestamp.
-	sub, err := db.Subscribe(ctx, zeta.SubscribeRequest{
-		Keyspaces: []string{"orders", "stock"},
-		From:      zeta.FromBeginning(),
-	})
-	if err != nil {
-		return err
-	}
-	for {
-		ev, err := sub.Next(ctx)
+	sub := db.Subscribe(ctx, []string{"orders", "stock"}, zeta.FromBeginning())
+	for ev, err := range sub.Events(ctx) {
 		if err != nil {
-			return err // Calling Next again would pick up where it was.
+			return err
 		}
 		switch ev := ev.(type) {
 		case *zeta.Change:
 			fmt.Println(ev.Keyspace, ev.PK, "->", ev.Record != nil)
 		case *zeta.Watermark:
-			// Save ev.Cursor() with what was built from the events, to resume
+			// Save ev.Cursor with what was built from the events, to resume
 			// with FromCursor after a restart.
-			fmt.Printf("consistent as of %v (%d byte cursor)\n", ev.TS.Time(), len(ev.Cursor()))
+			fmt.Printf("consistent as of %v (%d byte cursor)\n", ev.TS.Time(), len(ev.Cursor))
 			return nil
 		}
 	}
+	return nil
 }

@@ -67,23 +67,22 @@ func main() {
 	defer db.Close()
 
 	// Safe to run on every start: an identical keyspace already there is fine.
-	err = db.CreateKeyspace(ctx, "users", zeta.IndexDef{Name: "by_email", Unique: true})
+	err = db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"))
 	if err != nil {
 		log.Fatal(err)
 	}
-	version, err := db.Put(ctx, "users", zeta.Tuple{uint64(1)}, []byte(`{"name":"Alice"}`))
+	version, err := db.Put(ctx, "users", zeta.Key(1), []byte(`{"name":"Alice"}`),
+		zeta.IndexKey("email", "alice@example.com"))
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("stored at version", version)
 
-	user, err := db.Get(ctx, "users", zeta.Tuple{uint64(1)})
+	user, err := db.Get(ctx, "users", zeta.IndexKey("email", "alice@example.com"))
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal(err) // zeta.ErrNotFound if there is no such user.
 	}
-	if user != nil {
-		fmt.Println(string(user.Value))
-	}
+	fmt.Println(string(user.Value))
 }
 ```
 
@@ -107,17 +106,16 @@ at once, over one connection per node. `Close` it when done. See
 [Connecting](client.md#connecting) for what it does behind the scenes, and
 for Kubernetes.
 
-Every call has a deadline, retries included: 5 seconds, unless you choose
-another.
+Every call ends with its context, retries included. If the context has no
+deadline, the call ends after 5 seconds. `WithTimeout` sets another limit,
+which holds beside the context's:
 
 ```go
 quick := db.WithTimeout(500 * time.Millisecond)
 ```
 
-The context can end a call sooner, never later: for a call that may take
-longer than 5 seconds, use `WithTimeout`. `WithTimeout` and `WithReadMode`
-return new handles that share the original's connections and session; they
-are cheap.
+`WithTimeout` and `WithReadMode` return new handles that share the original's
+connections and session; they are cheap.
 
 Ending a write early, by its context or its deadline, does not undo it. If
 it may already have reached a node, the call fails with `ErrUnknownOutcome`:
@@ -127,12 +125,12 @@ in part by `Load`, `DeleteRange` and `DeletePrefix`. See
 
 ## Keys
 
-Every key is a `Tuple` of typed components:
+`zeta.Key` makes a key from typed components. Its type is `Tuple`:
 
 ```go
-user := zeta.Tuple{uint64(1)}
-order := zeta.Tuple{uint64(42), uint64(1001)} // tenant 42, order 1001
-email := zeta.Tuple{"alice@example.com"}
+user := zeta.Key(1)
+order := zeta.Key(42, 1001) // tenant 42, order 1001
+session := zeta.Key("s-81f2")
 ```
 
 | Go type | Component |
@@ -148,145 +146,160 @@ email := zeta.Tuple{"alice@example.com"}
 | `time.Time` | timestamp, to the microsecond |
 
 Any other type fails with `ErrInvalidArgument`. Types are part of the key:
-a plain `1` is an `int`, so `Tuple{1}` and `Tuple{uint64(1)}` are different
+a plain `1` is an `int`, so `Key(1)` and `Key(uint64(1))` are different
 keys. Pick one type for each position, or a lookup will quietly find
 nothing. In keys that Zeta returns, integers are `int64` and `uint64`, and
-times are in UTC.
+times are in UTC. `a.Equal(b)` compares two keys as the database does.
 
 [The data model](client.md#the-data-model) explains how keys sort, and how
 to choose them.
 
 ## Keyspaces and indexes
 
+A record has one primary key, and any number of additional keys, each under a
+name: `email` = `ada@example.com`, `status` = `open`. Such a name, with its
+keys, is an index. The name says what the keys are, and keeps apart keys that
+look alike but mean different things. A keyspace declares its indexes:
+
 ```go
-err := db.CreateKeyspace(ctx, "orders", zeta.IndexDef{Name: "by_user"}) // non-unique
-err = db.CreateIndex(ctx, "orders", zeta.IndexDef{Name: "by_status"})
-err = db.CreateKeyspaceWith(ctx, "sessions", nil, new(false)) // no change feed
+err := db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"), zeta.Index("status"))
+err = db.CreateKeyspace(ctx, "sessions", zeta.NoChangeFeed())
+err = db.CreateIndex(ctx, "users", zeta.Index("country"))
 ```
 
+In a `UniqueIndex` only one record can have a key, so the key finds that
+record. In an `Index` any number can. A keyspace keeps a change feed unless the
+cluster's default is not to, or `NoChangeFeed()` says so; `ChangeFeed()` asks
+for one whatever the default.
+
 Creating a keyspace again succeeds only with the same indexes in the same
-order, so once `CreateIndex` has added one, the `CreateKeyspace` above fails
+order, so once `CreateIndex` has added one, the first line above fails
 with `ErrAlreadyExists`. [Keyspaces and indexes](client.md#keyspaces-and-indexes)
 shows how to add an index in a way that can run at every start: `CreateIndex`
 first, ignoring `ErrKeyspaceNotFound`, then `CreateKeyspace` with all indexes.
 
 ## Writing
 
-`Write` performs any single write, each of which is atomic, including its
-changes to indexes:
+Each write is atomic, including its changes to indexes.
 
-| Operation | What it does | `WriteOutcome` field |
+```go
+v, err := db.Insert(ctx, "users", zeta.Key(1), ada,
+	zeta.IndexKey("email", "ada@example.com"), zeta.IndexKey("status", "active"))
+v, err = db.Update(ctx, "users", zeta.Key(1), renamed, zeta.IfVersion(v))
+v, err = db.Put(ctx, "sessions", zeta.Key(token), data, zeta.TTL(time.Hour))
+existed, err := db.Delete(ctx, "users", zeta.Key(1))
+```
+
+| Call | The record exists | It does not | Index keys |
+|---|---|---|---|
+| `Put` | It is replaced whole. | It is created. | Those given, **no others**. |
+| `Insert` | `ErrAlreadyExists` | It is created. | Those given. |
+| `Update` | Its value is replaced. | `ErrNotFound` | They stay. |
+
+All three return the record's new version. The record then expires after the
+`TTL` given, or never if there is none, even if it would have before.
+
+The other writes change a part of a record:
+
+| Call | What it does | Returns |
 |---|---|---|
-| `Put` | Inserts or replaces the value. | `Version` |
-| `AddKeys`, `RemoveKeys` | Add or remove index keys of an existing record. | `Version` |
-| `Delete` | Removes the record and its index entries. | `Existed` |
-| `Add` | Adds to a value that holds a number. | `Version`, `Value` |
-| `SetTTL` | Changes when an existing record expires, and nothing else. | `Version`, the one it had |
+| `Increment` | Adds to a value that holds a number. | the sum |
+| `AddIndexKeys`, `RemoveIndexKeys` | Add or remove index keys of an existing record. | its new version |
+| `SetTTL` | Changes when an existing record expires, and nothing else. | its version, which stays |
 
 ```go
-_, err := db.Write(ctx, zeta.Put{
-	Keyspace: "users",
-	PK:       zeta.Tuple{uint64(1)},
-	Value:    []byte(`{"name":"Alice"}`),
-	Keys:     zeta.Keys(zeta.IndexKey{Index: "by_email", Key: zeta.Tuple{"alice@example.com"}}),
-	Cond:     zeta.NotExists(),
-	TTL:      time.Hour,
-})
+left, err := db.Increment(ctx, "stock", zeta.Key("widget"), -3, zeta.Min(0))
+v, err = db.AddIndexKeys(ctx, "users", zeta.Key(1), zeta.IndexKey("email", "ada@work.example"))
+v, err = db.SetTTL(ctx, "sessions", zeta.Key(token), 30*time.Minute)
+v, err = db.SetTTL(ctx, "sessions", zeta.Key(token), zeta.NoTTL) // never expires
 ```
 
-- **`Keys`** replaces the record's whole set of index keys. Unset, it leaves
-  them as they are. `zeta.Keys()` is the empty set, and so is
-  `zeta.Keys(ks...)` of an empty slice.
-- **`Cond`** is `NotExists()`, `Exists()`, `VersionIs(v)` or `ValueIs(b)`;
-  unset, none. If it does not hold, nothing changes and the call fails with
-  `ErrConditionFailed`. See
-  [conditions](client.md#conditions-insert-only-and-compare-and-set) and the
-  compare-and-set loop in the tour.
-- **`TTL`** makes the record expire, to the millisecond. Unset, it never
-  does, even if it would have before. See
+What follows the key and the value are options. A call takes only those that
+mean something for it; others do not compile.
+
+- **`IfVersion(v)`** and **`IfValue(b)`** make a write depend on the record's
+  version or its whole value. All but `Insert` take them. If the condition
+  does not hold, nothing changes and the call fails with `ErrConditionFailed`.
+  This is how to change a record that others may be changing: read it, and
+  `Update` it `IfVersion(user.Version)`; if that fails, start over. The tour
+  has the loop. `Increment` also takes `IfExists()` and `IfNotExists()`. See
+  [conditions](client.md#conditions-insert-only-and-compare-and-set).
+- **`TTL(d)`** counts from now, to the millisecond. It and `SetTTL` refuse a
+  time under a millisecond, zero and negative ones included, so that one that
+  was computed and has run out does not go unnoticed. See
   [records that expire](client.md#records-that-expire).
-
-The common cases have shorthands:
-
-```go
-version, err := db.Put(ctx, "users", pk, value)                 // replaces the record, index keys too
-version, err = db.Insert(ctx, "users", pk, value)              // ErrAlreadyExists if there is one
-version, err = db.Update(ctx, "users", pk, value)              // keeps index keys; ErrNotFound if missing
-version, err = db.PutWithTTL(ctx, "sessions", pk, value, ttl)  // ttl must be positive
-version, err = db.SetTTL(ctx, "sessions", pk, ttl)             // the same; ErrNotFound if it is gone
-version, left, err := db.Add(ctx, "stock", zeta.Tuple{"widget"}, -3, new(int64(0)), nil)
-```
-
-`SetTTL` counts from now and leaves the version as it is. `PutWithTTL` and
-`SetTTL` refuse a time to live of zero, so that one that was computed and ran
-out does not make the record permanent. To do that, write a `zeta.SetTTL` with
-no `TTL`.
-
-The last two arguments of `Add` are the least and the most the sum may be;
-`nil` is no bound. `EncodeNumber` and `DecodeNumber` convert a number to and
-from a value. See [atomic add](client.md#atomic-add).
+- **`Min(n)`** and **`Max(n)`** bound the sum of an `Increment`, which
+  otherwise fails with `ErrOutOfRange`. A missing record counts as zero.
+  `EncodeNumber` and `DecodeNumber` convert a number to and from a value. See
+  [atomic add](client.md#atomic-add).
 
 ## Reading
 
 ```go
-user, err := db.Get(ctx, "users", zeta.Tuple{uint64(1)})
-user, err = db.GetBy(ctx, "users", "by_email", zeta.Tuple{"alice@example.com"})
+user, err := db.Get(ctx, "users", zeta.Key(1))
+user, err = db.Get(ctx, "users", zeta.IndexKey("email", "ada@example.com"))
+if errors.Is(err, zeta.ErrNotFound) {
+	// There is no such record.
+}
 ```
 
-A missing record is `nil` with no error, so check for it before using the
-result. A `Record` has `PK`, `Value`, `Version`, `Keys` and `ExpiresAt` (the
-zero time: never). `GetBy` works only on a unique index.
+`Get` takes a primary key, or a key in a unique index. A `Record` has `PK`,
+`Value`, `Version`, `IndexKeys` and `ExpiresAt` (the zero time: never).
 
-A scan reads records in key order, a page at a time:
+`Scan` reads records in the order of their keys:
 
 ```go
-req := zeta.ScanPrefix("orders", "by_user", zeta.Tuple{uint64(7)}, 100) // index "": the primary key
-for {
-	page, err := db.Scan(ctx, req)
+// Tenant 42's 50 latest orders.
+for item, err := range db.Scan(ctx, "orders", zeta.KeyPrefix(42), zeta.Reverse(), zeta.Limit(50)) {
 	if err != nil {
 		return err
 	}
-	for _, item := range page.Items {
-		fmt.Println(item.Key, item.Record.PK) // the key that matched, and the record
-	}
-	if page.Cursor == nil {
-		break // Only this ends a scan: a page may be short, or empty.
-	}
-	req.Cursor = page.Cursor
+	fmt.Println(item.Record.PK, item.Record.Value)
 }
 ```
 
-For a range, fill in a `ScanRequest` with the bounds `Included(t)`,
-`Excluded(t)` or, unset, none:
+What to scan is one argument:
+
+| | Scans |
+|---|---|
+| `zeta.KeyPrefix(42)` | primary keys that begin with these components |
+| `zeta.KeyRange(start, end)` | primary keys between two bounds |
+| `zeta.IndexPrefix("status", "open")` | keys of that index that begin with these components |
+| `zeta.IndexRange("status", start, end)` | keys of that index between two bounds |
+
+A prefix is made of whole components: `"open"` is a prefix of the key
+`("open", 7)`, but not of `("opened")`. With no components, it is one of every
+key. A bound is `zeta.Included(key)`, `zeta.Excluded(key)` or
+`zeta.Unbounded()`:
 
 ```go
-// Tenant 42's orders numbered 1000 up to, but not including, 2000, newest first.
-req := zeta.ScanRequest{
-	Keyspace: "orders",
-	Start:    zeta.Included(zeta.Tuple{uint64(42), uint64(1000)}),
-	End:      zeta.Excluded(zeta.Tuple{uint64(42), uint64(2000)}),
-	Reverse:  true,
-	Limit:    50,
-}
+// Tenant 42's orders numbered 1000 up to, but not including, 2000.
+orders := zeta.KeyRange(zeta.Included(zeta.Key(42, 1000)), zeta.Excluded(zeta.Key(42, 2000)))
 ```
 
-See [Scans](client.md#scans) for how bounds act on prefixes, and how long a
-scan can pause.
+`Limit` is how many records the scan returns in all. The client fetches them a
+page at a time as the loop goes on, all from one snapshot. `item.Key` is the
+key that matched.
+
+A web page that shows "the next 50" cannot keep a loop running between
+requests. For that, `ScanPage` returns one page, with a cursor to send along
+and continue from:
+
+```go
+page, err := db.ScanPage(ctx, "orders", zeta.KeyPrefix(42), nil, zeta.Limit(50))
+next, err := db.ScanPage(ctx, "orders", zeta.KeyPrefix(42), page.Cursor, zeta.Limit(50))
+```
+
+A nil `Cursor` says that there is no more. See [Scans](client.md#scans) for how
+bounds act on prefixes, and how long a scan can pause.
 
 ## Transactions
 
 ```go
-outcomes, err := db.Txn(ctx, zeta.Txn{
-	Conditions: []zeta.TxnCondition{
-		{Keyspace: "users", PK: zeta.Tuple{uint64(1)}, Cond: zeta.Exists()},
-		{Keyspace: "users", Cond: zeta.NotExists(),
-			Unique: &zeta.IndexKey{Index: "by_email", Key: zeta.Tuple{"new@example.com"}}},
-	},
-	Ops: []zeta.WriteOp{
-		zeta.Add{Keyspace: "stock", PK: zeta.Tuple{"widget"}, Delta: -1, Min: new(int64(0))},
-		zeta.Put{Keyspace: "orders", PK: orderPK, Value: order, Cond: zeta.NotExists()},
-	},
-})
+outcomes, err := db.Txn(ctx,
+	zeta.Require("users", zeta.Key(1), zeta.IfExists()),
+	zeta.IncrementOp("stock", zeta.Key("widget"), -1, zeta.Min(0)),
+	zeta.InsertOp("orders", zeta.Key(1, id), order, zeta.IndexKey("status", "open")))
 var aborted *zeta.AbortedError
 switch {
 case err == nil: // Applied, with one outcome per operation.
@@ -298,8 +311,14 @@ default: // It did not get an answer: see Errors.
 }
 ```
 
-A condition finds its record by `PK`, or by `Unique`, a key in a unique
-index. An aborted transaction is an error, so that it cannot be missed.
+- **`Require`** names a record, by primary key or by a key in a unique index,
+  and a condition on it: `IfVersion`, `IfValue`, `IfExists` or `IfNotExists`.
+  If it does not hold, nothing is applied. The transaction need not write that
+  record.
+- **An operation** is any of the writes above, with `Op` after its name and
+  the same arguments but the context. They are applied in order.
+
+An aborted transaction is an error, so that it cannot be missed.
 `errors.Is(err, zeta.ErrOutOfRange)` and the like look at each part that
 failed. See [Transactions](client.md#transactions).
 
@@ -314,8 +333,8 @@ past := db.WithReadMode(zeta.ReadAsOf(ts))
 The default is `ReadStrong()`. [Read modes](client.md#read-modes) says what
 each guarantees.
 
-- `ts` is a `Timestamp`, a point in the database's history. `db.SessionTS()`
-  and a scan page's `TS` give one, `TimestampAt(t)` makes one of a
+- `ts` is a `Timestamp`, a point in the database's history. `db.SessionTS()`,
+  a scan page's `TS` and a feed's events give one, `TimestampAt(t)` makes one of a
   `time.Time`, and `ts.Time()` goes back.
 - `db.PreferZone(ctx, zone)` sends reads that are not strong to the nodes in
   the application's own zone, and returns how many there are.
@@ -323,33 +342,19 @@ each guarantees.
 ## Change feeds
 
 ```go
-sub, err := db.Subscribe(ctx, zeta.SubscribeRequest{
-	Keyspaces: []string{"orders", "stock"},
-	From:      zeta.FromBeginning(),
-})
-if err != nil {
-	return err
-}
-for {
-	ev, err := sub.Next(ctx)
-	switch {
-	case err == nil:
-	case errors.Is(err, zeta.ErrCursorExpired):
+sub := db.Subscribe(ctx, []string{"orders", "stock"}, zeta.FromBeginning())
+for ev, err := range sub.Events(ctx) {
+	if errors.Is(err, zeta.ErrCursorExpired) {
 		return resync() // Clear the copy, and subscribe from the beginning.
-	case errors.Is(err, zeta.ErrUnavailable), errors.Is(err, zeta.ErrDeadlineExceeded),
-		errors.Is(err, zeta.ErrOverloaded), errors.Is(err, zeta.ErrSnapshotExpired):
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		continue // The subscription is where it was.
-	default:
+	}
+	if err != nil {
 		return err
 	}
 	switch ev := ev.(type) {
 	case *zeta.Change: // ev.Record is nil once the record is deleted.
 		store.Set(ev.Keyspace, ev.PK, ev.Record)
 	case *zeta.Watermark: // The copy is exact as of ev.TS.
-		store.Commit(ev.Cursor())
+		store.Commit(ev.Cursor)
 	}
 }
 ```
@@ -358,16 +363,18 @@ for {
 
 - It starts `FromBeginning()`, `FromNow()`, `FromTimestamp(ts)` or
   `FromCursor(saved)`. A cursor resumes the same keyspaces with the same
-  bounds. The Rust client's cursors work too.
-- `Start` and `End` narrow it to a range of primary keys, as in a scan.
-- A `Cursor` is bytes that you can store: `[]byte(ev.Cursor())`, and back
+  keys. The Rust client's cursors work too.
+- A `KeyPrefix` or `KeyRange` after that narrows it to those primary keys.
+- A `Cursor` is bytes that you can store: `[]byte(ev.Cursor)`, and back
   with `zeta.FromCursor(saved)`. A `ScanCursor` is another type, so the
   compiler tells them apart.
-- `Next` waits for an event for as long as its context lasts.
+- The loop waits for events until its context ends. It also waits while no
+  node can be reached or the servers are busy. Only an error that needs you
+  ends it. `Subscribe` itself reports an error there too.
+- A loop that was left can be started again, and goes on where it was.
 - One goroutine at a time may use a `Subscription`. It needs no closing.
 
-[Change feeds](client.md#change-feeds) explains watermarks, resuming and
-what to do about each error.
+[Change feeds](client.md#change-feeds) explains watermarks and resuming.
 
 ## Bulk operations
 
@@ -375,22 +382,28 @@ what to do about each error.
 records, err := db.GetMany(ctx, "users", pks)   // up to 1000, at one snapshot; nil where missing
 results, err := db.WriteMany(ctx, ops)          // up to 1000, each with its own outcome or Err
 written, err := db.Load(ctx, seq)               // any number, from an iter.Seq[zeta.WriteOp]
-deleted, err := db.DeletePrefix(ctx, "orders", zeta.Tuple{uint64(42)})
+deleted, err := db.DeletePrefix(ctx, "orders", zeta.Key(42))
 deleted, err = db.DeleteRange(ctx, "orders", start, end)
 ```
 
-None is atomic as a whole, and writes run in no particular order, not even
-two of the same record. `WriteMany` returns an error itself only if it
-sent nothing, so look at each result's `Err` too. After an error, `Load` and
-the deletes also return how many writes they know were applied. The client's timeout
-applies to each batch of a `Load` and each step of a delete, and the context
-to the whole. `Load` works on several batches at once, so the values it is
-given must not share a buffer that is used again. See [Bulk operations](client.md#bulk-operations).
+The writes are the operations of a transaction: `zeta.PutOp(…)` and so on.
+None of these calls is atomic as a whole, and writes run in no particular
+order, not even two of the same record. In `WriteMany` each write fails alone,
+so look at each result's `Err`; the call itself fails only for more than 1000
+writes. `Load` stops at the first write that fails, with a `*LoadError` that
+says which. After an error, it and the deletes also return how many writes
+they know were applied. `DeletePrefix` refuses an empty prefix; to delete
+everything, use `DeleteRange` with `zeta.Unbounded()` twice.
+
+The client's timeout applies to each batch of a `Load` and each step of a
+delete, and the context to the whole. `Load` works on several batches at once,
+so the values it is given must not share a buffer that is used again. See
+[Bulk operations](client.md#bulk-operations).
 
 ## Managing nodes
 
-`Nodes`, `RemoveNodes`, `AdmitNodes` and `EvacuateZone` do what
-[Managing nodes](client.md#managing-nodes) describes.
+`db.Admin()` has `Nodes`, `RemoveNodes`, `AdmitNodes` and `EvacuateZone`, which
+do what [Managing nodes](client.md#managing-nodes) describes.
 
 ## Errors
 
@@ -433,15 +446,11 @@ client.
 
 ## Where it differs from the Rust client
 
-The two give the same guarantees, for the same operations but one. These are
-the differences:
+The two give the same guarantees, for the same operations. Until the Rust
+client has the API that this one has, its calls look different; what they do is
+the same. These differences stay:
 
-- An aborted transaction is an error, `*AbortedError`, not an outcome.
+- A missing record is the error `ErrNotFound`, not `None`.
 - Calls take a context, which can end them early.
-- `Load`, `DeleteRange` and `DeletePrefix` return their count with an error
-  too. In Rust an error comes without it.
 - A client is closed with `Close`, not when its last handle goes.
-- `TTL` is a `time.Duration`, and `ExpiresAt` and timestamps in keys are
-  `time.Time`.
-- There is no call for a single page of a change feed (`changes` in Rust):
-  `Subscribe` covers it.
+- `ExpiresAt` and timestamps in keys are `time.Time`.

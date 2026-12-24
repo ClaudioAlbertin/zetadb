@@ -69,7 +69,7 @@ func (e *encoder) tuple(t Tuple) *pb.Tuple {
 	return out
 }
 
-func (e *encoder) keys(keys []IndexKey) []*pb.IndexKey {
+func (e *encoder) keys(keys []IndexedKey) []*pb.IndexKey {
 	out := make([]*pb.IndexKey, len(keys))
 	for i, k := range keys {
 		out[i] = &pb.IndexKey{Index: k.Index, Key: e.tuple(k.Key)}
@@ -87,10 +87,9 @@ func (e *encoder) bound(b Bound) *pb.Bound {
 	return &pb.Bound{Kind: &pb.Bound_Unbounded{Unbounded: &pb.Empty{}}}
 }
 
-// ttl returns a time to live in milliseconds, nil if it is zero. One of less
-// than a millisecond is refused, rather than taken for none.
+// ttl returns a time to live in milliseconds; nil for [NoTTL].
 func (e *encoder) ttl(ttl time.Duration) *uint64 {
-	if ttl == 0 {
+	if ttl == NoTTL {
 		return nil
 	}
 	if ttl < time.Millisecond {
@@ -99,12 +98,12 @@ func (e *encoder) ttl(ttl time.Duration) *uint64 {
 	return new(uint64(ttl.Milliseconds()))
 }
 
-func (c Condition) encode() *pb.Condition {
+func (c condition) encode() *pb.Condition {
 	switch c.kind {
-	case condVersionIs:
+	case condVersion:
 		return &pb.Condition{Kind: &pb.Condition_VersionIs{VersionIs: c.version}}
-	case condValueIs:
-		return &pb.Condition{Kind: &pb.Condition_ValueIs{ValueIs: []byte(c.value)}}
+	case condValue:
+		return &pb.Condition{Kind: &pb.Condition_ValueIs{ValueIs: c.value}}
 	case condExists:
 		return &pb.Condition{Kind: &pb.Condition_Exists{Exists: &pb.Empty{}}}
 	case condNotExists:
@@ -113,93 +112,21 @@ func (c Condition) encode() *pb.Condition {
 	return nil
 }
 
-func indexDefsToPB(defs []IndexDef) []*pb.IndexDef {
-	out := make([]*pb.IndexDef, len(defs))
-	for i, d := range defs {
-		out[i] = &pb.IndexDef{Name: d.Name, Unique: d.Unique}
+func (e *encoder) require(r Requirement) *pb.TxnCondition {
+	if r.cond == nil || r.cond.condition().kind == condNone {
+		e.fail(invalid("a requirement without a condition"))
+		return nil
 	}
-	return out
-}
-
-// writeRequest is a write in the two forms the protocol has for it: alone,
-// and in a transaction.
-type writeRequest struct {
-	alone *pb.Request
-	inTxn *pb.TxnOp
-}
-
-func (op Put) keyspace() string        { return op.Keyspace }
-func (op AddKeys) keyspace() string    { return op.Keyspace }
-func (op RemoveKeys) keyspace() string { return op.Keyspace }
-func (op Delete) keyspace() string     { return op.Keyspace }
-func (op Add) keyspace() string        { return op.Keyspace }
-func (op SetTTL) keyspace() string     { return op.Keyspace }
-
-func (op Put) encode(e *encoder) writeRequest {
-	m := &pb.PutRequest{Keyspace: op.Keyspace, Pk: e.tuple(op.PK), Value: op.Value,
-		Cond: op.Cond.encode(), TtlMs: e.ttl(op.TTL)}
-	if op.Keys != nil {
-		m.ReplaceKeys, m.Keys = true, e.keys(*op.Keys)
+	p := &pb.TxnCondition{Keyspace: r.keyspace, Cond: r.cond.condition().encode()}
+	switch k := r.key.(type) {
+	case Tuple:
+		p.Target = &pb.TxnCondition_Pk{Pk: e.tuple(k)}
+	case IndexedKey:
+		p.Target = &pb.TxnCondition_Unique{Unique: &pb.UniqueKey{Index: k.Index, Key: e.tuple(k.Key)}}
+	default:
+		e.fail(invalid("a requirement without a key"))
 	}
-	return writeRequest{&pb.Request{Op: &pb.Request_Put{Put: m}}, &pb.TxnOp{Op: &pb.TxnOp_Put{Put: m}}}
-}
-
-func (op AddKeys) encode(e *encoder) writeRequest {
-	m := &pb.AddKeysRequest{Keyspace: op.Keyspace, Pk: e.tuple(op.PK), Keys: e.keys(op.Keys), Cond: op.Cond.encode()}
-	return writeRequest{&pb.Request{Op: &pb.Request_AddKeys{AddKeys: m}}, &pb.TxnOp{Op: &pb.TxnOp_AddKeys{AddKeys: m}}}
-}
-
-func (op RemoveKeys) encode(e *encoder) writeRequest {
-	m := &pb.RemoveKeysRequest{Keyspace: op.Keyspace, Pk: e.tuple(op.PK), Keys: e.keys(op.Keys), Cond: op.Cond.encode()}
-	return writeRequest{&pb.Request{Op: &pb.Request_RemoveKeys{RemoveKeys: m}}, &pb.TxnOp{Op: &pb.TxnOp_RemoveKeys{RemoveKeys: m}}}
-}
-
-func (op Delete) encode(e *encoder) writeRequest {
-	m := &pb.DeleteRequest{Keyspace: op.Keyspace, Pk: e.tuple(op.PK), Cond: op.Cond.encode()}
-	return writeRequest{&pb.Request{Op: &pb.Request_Delete{Delete: m}}, &pb.TxnOp{Op: &pb.TxnOp_Delete{Delete: m}}}
-}
-
-func (op Add) encode(e *encoder) writeRequest {
-	m := &pb.AddRequest{Keyspace: op.Keyspace, Pk: e.tuple(op.PK), Delta: op.Delta, Min: op.Min, Max: op.Max,
-		Cond: op.Cond.encode(), TtlMs: e.ttl(op.TTL)}
-	return writeRequest{&pb.Request{Op: &pb.Request_Add{Add: m}}, &pb.TxnOp{Op: &pb.TxnOp_Add{Add: m}}}
-}
-
-func (op SetTTL) encode(e *encoder) writeRequest {
-	m := &pb.SetTtlRequest{Keyspace: op.Keyspace, Pk: e.tuple(op.PK), TtlMs: e.ttl(op.TTL), Cond: op.Cond.encode()}
-	return writeRequest{&pb.Request{Op: &pb.Request_SetTtl{SetTtl: m}}, &pb.TxnOp{Op: &pb.TxnOp_SetTtl{SetTtl: m}}}
-}
-
-func (e *encoder) write(op WriteOp) writeRequest {
-	if op == nil {
-		e.fail(invalid("a nil write operation"))
-		return writeRequest{}
-	}
-	return op.encode(e)
-}
-
-func (e *encoder) txn(t Txn) *pb.TxnRequest {
-	out := &pb.TxnRequest{}
-	for i, c := range t.Conditions {
-		p := &pb.TxnCondition{Keyspace: c.Keyspace, Cond: c.Cond.encode()}
-		if p.Cond == nil {
-			e.fail(invalid("condition %d of the transaction checks nothing", i))
-		}
-		if (c.PK == nil) == (c.Unique == nil) {
-			e.fail(invalid("condition %d of the transaction needs either PK or Unique", i))
-		}
-		if c.Unique == nil {
-			p.Target = &pb.TxnCondition_Pk{Pk: e.tuple(c.PK)}
-		} else {
-			p.Target = &pb.TxnCondition_Unique{Unique: &pb.UniqueKey{
-				Index: c.Unique.Index, Key: e.tuple(c.Unique.Key)}}
-		}
-		out.Conditions = append(out.Conditions, p)
-	}
-	for _, op := range t.Ops {
-		out.Ops = append(out.Ops, e.write(op).inTxn)
-	}
-	return out
+	return p
 }
 
 func tupleFromPB(t *pb.Tuple) (Tuple, error) {
@@ -238,12 +165,16 @@ func outcomeFromPB(w *pb.WriteResult) WriteOutcome {
 	return WriteOutcome{Version: w.GetVersion(), Existed: w.GetExisted(), Value: w.GetValue()}
 }
 
-func txnOutcomeFromPB(t *pb.TxnResponse) ([]WriteOutcome, error) {
+// txnOutcomeFromPB takes the operations to name their failures.
+func txnOutcomeFromPB(t *pb.TxnResponse, ops []WriteOp) ([]WriteOutcome, error) {
 	if !t.GetCommitted() {
 		aborted := &AbortedError{}
 		for _, f := range t.GetFailed() {
-			aborted.Failed = append(aborted.Failed, TxnFailure{
-				Condition: f.GetIsCondition(), Position: int(f.GetIndex()), Err: errorFromPB(f.GetError())})
+			failure := TxnFailure{Requirement: f.GetIsCondition(), Position: int(f.GetIndex()), Err: errorFromPB(f.GetError())}
+			if !failure.Requirement && failure.Position < len(ops) {
+				failure.Err = ops[failure.Position].failure(failure.Err)
+			}
+			aborted.Failed = append(aborted.Failed, failure)
 		}
 		return nil, aborted
 	}
@@ -269,30 +200,10 @@ func recordFromPB(r *pb.Record) (*Record, error) {
 		if err != nil {
 			return nil, err
 		}
-		out.Keys = append(out.Keys, IndexKey{Index: k.GetIndex(), Key: key})
+		out.IndexKeys = append(out.IndexKeys, IndexedKey{Index: k.GetIndex(), Key: key})
 	}
 	if r.ExpiresAtMs != nil {
 		out.ExpiresAt = time.UnixMilli(int64(*r.ExpiresAtMs))
 	}
 	return out, nil
-}
-
-// longestValue is the length of the longest value that op carries, to write
-// or to compare.
-func longestValue(op WriteOp) int {
-	switch op := op.(type) {
-	case Put:
-		return max(len(op.Value), len(op.Cond.value))
-	case AddKeys:
-		return len(op.Cond.value)
-	case RemoveKeys:
-		return len(op.Cond.value)
-	case Delete:
-		return len(op.Cond.value)
-	case Add:
-		return len(op.Cond.value)
-	case SetTTL:
-		return len(op.Cond.value)
-	}
-	return 0
 }

@@ -121,15 +121,12 @@ func (c *Client) rangeOf(ctx context.Context, deadline time.Time, keyspace strin
 	return metaRange, nil
 }
 
-// crossesRanges reports whether a transaction's keyspaces lie in several
+// crossesRanges reports whether these keyspaces, one or more, lie in several
 // ranges, or may.
-func (c *Client) crossesRanges(ctx context.Context, deadline time.Time, txn Txn) (bool, error) {
+func (c *Client) crossesRanges(ctx context.Context, deadline time.Time, keyspaces []string) (bool, error) {
 	names := make(map[string]bool)
-	for _, cond := range txn.Conditions {
-		names[cond.Keyspace] = true
-	}
-	for _, op := range txn.Ops {
-		names[op.keyspace()] = true
+	for _, k := range keyspaces {
+		names[k] = true
 	}
 	if len(names) < 2 {
 		return false, nil
@@ -297,14 +294,22 @@ func (c *Client) pause(ctx context.Context, d time.Duration) {
 	}
 }
 
-// deadline is when a call that starts now ends: after the handle's timeout,
-// or with ctx if that is sooner.
+// deadline is when a call that starts now ends: with ctx, or after the
+// handle's timeout if that is sooner. The default timeout is for calls whose
+// context sets no deadline.
 func (c *Client) deadline(ctx context.Context) time.Time {
-	d := time.Now().Add(c.timeout)
-	if cd, ok := ctx.Deadline(); ok && cd.Before(d) {
+	cd, ok := ctx.Deadline()
+	if c.timeout == nil && ok {
 		return cd
 	}
-	return d
+	timeout := defaultTimeout
+	if c.timeout != nil {
+		timeout = *c.timeout
+	}
+	if d := time.Now().Add(timeout); !ok || d.Before(cd) {
+		return d
+	}
+	return cd
 }
 
 // readMode returns the handle's read mode as a request carries it; nil:

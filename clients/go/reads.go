@@ -1,0 +1,275 @@
+package zeta
+
+import (
+	"context"
+	"iter"
+	"time"
+
+	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
+)
+
+const (
+	// scanPage is how many records a scan asks for at a time.
+	scanPage = 256
+	// maxScanPage is the most records the protocol has in one answer.
+	maxScanPage = 1000
+	// defaultPage is how many records a ScanPage holds unless told otherwise.
+	defaultPage = 100
+)
+
+// Record is a record as reads return it.
+type Record struct {
+	PK    Tuple
+	Value []byte
+	// Version changes with the value and the index keys, but not with the
+	// expiry: see [IfVersion].
+	Version uint64
+	// IndexKeys are sorted by index name, then key.
+	IndexKeys []IndexedKey
+	// ExpiresAt is when the record is gone; the zero time: never.
+	ExpiresAt time.Time
+}
+
+// Get returns the record with a primary key, or with a key in a unique index:
+//
+//	db.Get(ctx, "users", zeta.Key(1))
+//	db.Get(ctx, "users", zeta.IndexKey("email", "ada@example.com"))
+//
+// It fails with [ErrNotFound] if there is none.
+func (c *Client) Get(ctx context.Context, keyspace string, key RecordKey) (*Record, error) {
+	var e encoder
+	var req *pb.Request
+	switch k := key.(type) {
+	case Tuple:
+		req = &pb.Request{Op: &pb.Request_Get{Get: &pb.GetRequest{Keyspace: keyspace, Pk: e.tuple(k)}}}
+	case IndexedKey:
+		req = &pb.Request{Op: &pb.Request_GetBy{GetBy: &pb.GetByRequest{Keyspace: keyspace, Index: k.Index, Key: e.tuple(k.Key)}}}
+	default:
+		return nil, invalid("a read of no key")
+	}
+	if e.err != nil {
+		return nil, e.err
+	}
+	resp, err := c.sendRead(ctx, keyspace, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.GetGet() == nil {
+		return nil, unexpectedResponse()
+	}
+	r, err := recordFromPB(resp.GetGet().GetRecord())
+	if r == nil && err == nil {
+		err = &Error{kind: ErrNotFound}
+	}
+	return r, err
+}
+
+// GetMany returns many records of one keyspace by primary key, all at one
+// snapshot, in the order of pks; nil where there is none. At most
+// [MaxBatchOps].
+func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*Record, error) {
+	if len(pks) > MaxBatchOps {
+		return nil, overLimit("batch size")
+	}
+	var e encoder
+	keys := make([]*pb.Tuple, len(pks))
+	for i, pk := range pks {
+		keys[i] = e.tuple(pk)
+	}
+	if e.err != nil {
+		return nil, e.err
+	}
+	out := make([]*Record, 0, len(pks))
+	at := c
+	for len(out) < len(pks) {
+		resp, err := at.sendRead(ctx, keyspace, &pb.Request{Op: &pb.Request_GetMany{GetMany: &pb.GetManyRequest{
+			Keyspace: keyspace, Pks: keys[len(out):]}}})
+		if err != nil {
+			return nil, err
+		}
+		if resp.GetGetMany() == nil {
+			return nil, unexpectedResponse()
+		}
+		records := resp.GetGetMany().GetRecords()
+		if len(records) == 0 || len(records) > len(pks)-len(out) {
+			return nil, unavailable("a batched read answered with the wrong count")
+		}
+		for _, g := range records {
+			r, err := recordFromPB(g.GetRecord())
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, r)
+		}
+		// The rest, once values filled a response, at the same snapshot.
+		at = c.WithReadMode(ReadAsOf(Timestamp(resp.GetTs())))
+	}
+	return out, nil
+}
+
+// ScanOption is [Reverse] or [Limit].
+type ScanOption interface{ applyScan(*scanOptions) }
+
+type scanOptions struct {
+	reverse bool
+	limit   *int
+}
+
+type scanOption func(*scanOptions)
+
+func (o scanOption) applyScan(s *scanOptions) { o(s) }
+
+// Reverse scans from the last key to the first.
+func Reverse() ScanOption { return scanOption(func(s *scanOptions) { s.reverse = true }) }
+
+// Limit ends a scan after n records.
+func Limit(n int) ScanOption { return scanOption(func(s *scanOptions) { s.limit = &n }) }
+
+// ScanItem is a record that a scan found.
+type ScanItem struct {
+	// Key is the key that matched: the index key in a scan of an index, else
+	// the primary key.
+	Key    Tuple
+	Record *Record
+}
+
+// Scan returns the records of a part of a keyspace, in the order of its keys,
+// all at one snapshot:
+//
+//	for item, err := range db.Scan(ctx, "orders", zeta.IndexPrefix("status", "open"), zeta.Limit(50)) {
+//		if err != nil {
+//			return err
+//		}
+//		fmt.Println(item.Record.PK)
+//	}
+//
+// What to scan is a [KeyPrefix], [KeyRange], [IndexPrefix] or [IndexRange].
+// Records are fetched as the loop needs them, a page at a time, each within
+// the client's timeout. An error ends the loop.
+func (c *Client) Scan(ctx context.Context, keyspace string, what Span, opts ...ScanOption) iter.Seq2[ScanItem, error] {
+	return func(yield func(ScanItem, error) bool) {
+		req, limit, err := newScan(keyspace, what, opts)
+		for left := limit; err == nil; {
+			req.Limit = scanPage
+			if limit != nil {
+				req.Limit = uint32(min(*left, scanPage))
+			}
+			var page *ScanPage
+			if page, err = c.scan(ctx, req); err != nil {
+				break
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			if left != nil {
+				left = new(*left - len(page.Items))
+			}
+			if page.Cursor == nil || left != nil && *left <= 0 {
+				return
+			}
+			req.Cursor = page.Cursor
+		}
+		yield(ScanItem{}, err)
+	}
+}
+
+// ScanCursor is where the next page of a scan starts. It can be stored, and
+// is good for as long as the scan's snapshot is kept.
+type ScanCursor []byte
+
+// ScanPage is one page of a scan.
+type ScanPage struct {
+	Items []ScanItem
+	// TS is the timestamp of the snapshot read, the same for all pages.
+	TS Timestamp
+	// Cursor continues the scan; nil once it is done.
+	Cursor ScanCursor
+}
+
+// ScanPage returns one page of a scan, for a caller that cannot keep a loop
+// over [Client.Scan] running between pages, such as a web page that shows the
+// next ones on request. Its cursor continues the scan, which must ask for the
+// same; the first page takes nil. A page holds [Limit] records, 100 unless
+// set, or fewer if it is the last.
+func (c *Client) ScanPage(ctx context.Context, keyspace string, what Span, cursor ScanCursor, opts ...ScanOption) (*ScanPage, error) {
+	req, limit, err := newScan(keyspace, what, opts)
+	if err != nil {
+		return nil, err
+	}
+	left := defaultPage
+	if limit != nil {
+		left = *limit
+	}
+	req.Cursor = cursor
+	out := &ScanPage{}
+	for {
+		req.Limit = uint32(min(left, maxScanPage))
+		page, err := c.scan(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		out.Items = append(out.Items, page.Items...)
+		out.TS, out.Cursor = page.TS, page.Cursor
+		left -= len(page.Items)
+		if page.Cursor == nil || left <= 0 {
+			return out, nil
+		}
+		req.Cursor = page.Cursor
+	}
+}
+
+// newScan returns a scan's request, without a limit, and that limit.
+func newScan(keyspace string, what Span, opts []ScanOption) (*pb.ScanRequest, *int, error) {
+	if what == nil {
+		return nil, nil, invalid("a scan of nothing")
+	}
+	var o scanOptions
+	for _, opt := range opts {
+		opt.applyScan(&o)
+	}
+	if o.limit != nil && *o.limit <= 0 {
+		return nil, nil, invalid("a scan's limit must be positive")
+	}
+	var e encoder
+	index, start, end := what.span()
+	req := &pb.ScanRequest{Keyspace: keyspace, Start: e.bound(start), End: e.bound(end), Reverse: o.reverse}
+	if index != nil {
+		if req.Index = *index; req.Index == "" { // It would mean the primary key.
+			return nil, nil, invalid("a scan of an index without a name")
+		}
+	}
+	return req, o.limit, e.err
+}
+
+// scan reads one page, which can be short, or even empty, and not the last.
+func (c *Client) scan(ctx context.Context, req *pb.ScanRequest) (*ScanPage, error) {
+	resp, err := c.sendRead(ctx, req.Keyspace, &pb.Request{Op: &pb.Request_Scan{Scan: req}})
+	if err != nil {
+		return nil, err
+	}
+	s := resp.GetScan()
+	if s == nil {
+		return nil, unexpectedResponse()
+	}
+	page := &ScanPage{TS: Timestamp(resp.GetTs())}
+	if len(s.GetCursor()) > 0 {
+		page.Cursor = s.GetCursor()
+	}
+	for _, i := range s.GetItems() {
+		key, err := tupleFromPB(i.GetKey())
+		if err != nil {
+			return nil, err
+		}
+		r, err := recordFromPB(i.GetRecord())
+		if err != nil {
+			return nil, err
+		}
+		if r == nil {
+			return nil, unavailable("malformed response: a scan item without a record")
+		}
+		page.Items = append(page.Items, ScanItem{Key: key, Record: r})
+	}
+	return page, nil
+}

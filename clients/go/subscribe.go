@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"iter"
 	"slices"
 	"time"
 
@@ -58,20 +59,16 @@ func FromTimestamp(ts Timestamp) From { return From{kind: fromTimestamp, ts: ts}
 // out.
 func FromCursor(c Cursor) From { return From{kind: fromCursor, cursor: c} }
 
-// SubscribeRequest says what to subscribe to.
-type SubscribeRequest struct {
-	// Keyspaces are one or more, each named once.
-	Keyspaces []string
-	// Start and End bound the primary keys, as in a scan.
-	Start, End Bound
-	From       From
+// SubscribeOption is a [KeyPrefix] or [KeyRange]: only the changes of records
+// with these primary keys.
+type SubscribeOption interface{ applySubscribe(*Subscription, *encoder) }
+
+func (k KeySpan) applySubscribe(s *Subscription, e *encoder) {
+	s.start, s.end = e.bound(k.start), e.bound(k.end)
 }
 
 // Event is what a subscription delivers: a [*Change] or a [*Watermark].
-type Event interface {
-	// Cursor is where to resume from just after this event.
-	Cursor() Cursor
-}
+type Event interface{ event() }
 
 // Change is a record's latest state, committed at TS.
 type Change struct {
@@ -80,23 +77,21 @@ type Change struct {
 	TS       Timestamp
 	// Record is nil once the record is deleted.
 	Record *Record
-
-	cursor Cursor
+	// Cursor is where to resume from just after this change.
+	Cursor Cursor
 }
 
 // Watermark says that once every event before it is applied, the subscribed
-// keyspaces within the bounds are exactly as the database was at TS.
+// keyspaces, within the keys subscribed to, are exactly as the database was
+// at TS.
 type Watermark struct {
 	TS Timestamp
-
-	cursor Cursor
+	// Cursor is where to resume from just after it.
+	Cursor Cursor
 }
 
-// Cursor implements [Event].
-func (c *Change) Cursor() Cursor { return c.cursor }
-
-// Cursor implements [Event].
-func (w *Watermark) Cursor() Cursor { return w.cursor }
+func (*Change) event()    {}
+func (*Watermark) event() {}
 
 // Subscription is a stream of changes and watermarks over one or more
 // keyspaces, read a page at a time from any replica. The server keeps no
@@ -107,7 +102,9 @@ func (w *Watermark) Cursor() Cursor { return w.cursor }
 // round ends at one timestamp for all of them, so that a watermark holds
 // across them all; it is delivered only when all have reached it.
 type Subscription struct {
-	client     *Client
+	client *Client
+	// err is why it could not start.
+	err        error
 	start, end *pb.Bound
 	feeds      []*feed
 	events     []Event
@@ -115,8 +112,8 @@ type Subscription struct {
 	target *uint64
 	// emitted is the last watermark delivered.
 	emitted uint64
-	// next is the next keyspace to read a page of.
-	next int
+	// turn is the next keyspace to read a page of.
+	turn int
 	// idle is the pause before the next poll, while nothing new comes.
 	idle time.Duration
 }
@@ -132,29 +129,39 @@ type feed struct {
 	done bool
 }
 
-// Subscribe subscribes to the change feeds of one or more keyspaces. ctx is
-// for this call only.
-func (c *Client) Subscribe(ctx context.Context, req SubscribeRequest) (*Subscription, error) {
-	names := slices.Clone(req.Keyspaces)
+// Subscribe subscribes to the change feeds of one or more keyspaces, each
+// named once. If it cannot, the subscription's [Subscription.Events] say so.
+// ctx is for this call only, which asks a node where [FromNow] is.
+func (c *Client) Subscribe(ctx context.Context, keyspaces []string, from From, opts ...SubscribeOption) *Subscription {
+	s := &Subscription{client: c}
+	s.err = s.begin(ctx, keyspaces, from, opts)
+	return s
+}
+
+func (s *Subscription) begin(ctx context.Context, keyspaces []string, from From, opts []SubscribeOption) error {
+	names := slices.Clone(keyspaces)
 	slices.Sort(names)
 	names = slices.Compact(names)
-	if len(names) == 0 || len(names) != len(req.Keyspaces) || len(names) > 1<<16-1 {
-		return nil, invalid("subscribe to one or more distinct keyspaces")
+	if len(names) == 0 || len(names) != len(keyspaces) || len(names) > 1<<16-1 {
+		return invalid("subscribe to one or more distinct keyspaces")
 	}
-	froms := slices.Repeat([]From{req.From}, len(names))
-	switch req.From.kind {
+	froms := slices.Repeat([]From{from}, len(names))
+	switch from.kind {
 	case fromNone:
-		return nil, invalid("a subscription needs a start")
+		return invalid("a subscription needs a start")
 	case fromCursor:
 		var err error
-		if froms, err = decodeSubscription(req.From.cursor, names); err != nil {
-			return nil, err
+		if froms, err = decodeSubscription(from.cursor, names); err != nil {
+			return err
 		}
 	}
 	var e encoder
-	s := &Subscription{client: c, start: e.bound(req.Start), end: e.bound(req.End)}
+	KeyPrefix().applySubscribe(s, &e)
+	for _, o := range opts {
+		o.applySubscribe(s, &e)
+	}
 	if e.err != nil {
-		return nil, e.err
+		return e.err
 	}
 	for i, n := range names {
 		s.feeds = append(s.feeds, &feed{keyspace: n, from: froms[i], done: true})
@@ -165,20 +172,64 @@ func (c *Client) Subscribe(ctx context.Context, req SubscribeRequest) (*Subscrip
 		if f.from.kind == fromNow {
 			page, err := s.page(ctx, f, nil)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			f.from = pageCursor(page.GetCursor())
 			f.watermark = page.Watermark
 			f.resolved = page.GetResolved()
 		}
 	}
-	return s, nil
+	return nil
 }
 
-// Next returns the next event. It waits for one, polling the feeds, until
+// Events returns the subscription's events from where it stands, as they come:
+//
+//	for ev, err := range sub.Events(ctx) {
+//		if err != nil {
+//			return err
+//		}
+//		switch ev := ev.(type) {
+//		case *zeta.Change:
+//			// ev.Record is the record now; nil: deleted.
+//		case *zeta.Watermark:
+//			// Everything up to ev.TS has come. Save ev.Cursor to resume here.
+//		}
+//	}
+//
+// While no node can be reached, or those that can are too busy, it waits. An
+// error ends the loop: that of ctx once it ends, or one that needs the caller,
+// such as [ErrCursorExpired], after which only a new subscription from the
+// beginning has everything. A loop that was left can be started again, and
+// goes on after the last event taken.
+func (s *Subscription) Events(ctx context.Context) iter.Seq2[Event, error] {
+	return func(yield func(Event, error) bool) {
+		if s.err != nil {
+			yield(nil, s.err)
+			return
+		}
+		for {
+			ev, err := s.next(ctx)
+			if ctx.Err() == nil && !s.client.shared.isClosed() && passes(err) {
+				s.client.pause(ctx, maxFeedPoll)
+				continue
+			}
+			if !yield(ev, err) || err != nil {
+				return
+			}
+		}
+	}
+}
+
+// passes reports whether an error of a read goes away by itself.
+func passes(err error) bool {
+	return errors.Is(err, ErrUnavailable) || errors.Is(err, ErrDeadlineExceeded) ||
+		errors.Is(err, ErrOverloaded) || errors.Is(err, ErrSnapshotExpired)
+}
+
+// next returns the next event. It waits for one, polling the feeds, until
 // ctx ends. After an error it can be called again: the subscription is
 // where it was.
-func (s *Subscription) Next(ctx context.Context) (Event, error) {
+func (s *Subscription) next(ctx context.Context) (Event, error) {
 	for {
 		if len(s.events) > 0 {
 			e := s.events[0]
@@ -209,11 +260,11 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 	if !slices.ContainsFunc(s.feeds, func(f *feed) bool { return !f.done }) {
 		s.startRound()
 	}
-	i := s.next
+	i := s.turn
 	for s.feeds[i].done { // A round has a keyspace left to read.
 		i = (i + 1) % len(s.feeds)
 	}
-	s.next = (i + 1) % len(s.feeds)
+	s.turn = (i + 1) % len(s.feeds)
 	f := s.feeds[i]
 	page, err := s.page(ctx, f, s.target)
 	if err != nil {
@@ -233,7 +284,7 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 			return false, err
 		}
 		events = append(events, &Change{Keyspace: f.keyspace, PK: pk, TS: Timestamp(c.GetTs()), Record: record,
-			cursor: s.cursorWith(f, pageCursor(c.GetCursor()))})
+			Cursor: s.cursorWith(f, pageCursor(c.GetCursor()))})
 		found = true
 	}
 	s.events = events
@@ -249,7 +300,7 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 			return !f.done || f.watermark == nil || *f.watermark != *w
 		}) {
 		s.emitted = *w
-		s.events = append(s.events, &Watermark{TS: Timestamp(*w), cursor: s.cursorWith(nil, From{})})
+		s.events = append(s.events, &Watermark{TS: Timestamp(*w), Cursor: s.cursorWith(nil, From{})})
 		found = true
 	}
 	return found, nil
@@ -342,7 +393,7 @@ func (s *Subscription) cursorWith(moved *feed, at From) Cursor {
 			v = be.AppendUint32(append(v, 3), uint32(len(from.cursor)))
 			v = append(v, from.cursor...)
 		default:
-			// Invariant: Subscribe replaces `now` before any event, and
+			// Invariant: begin replaces `now` before any event, and
 			// refuses no start at all.
 			panic("zeta: a cursor taken at an unfixed position")
 		}
