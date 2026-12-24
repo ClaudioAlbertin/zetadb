@@ -610,7 +610,7 @@ for ev, err := range sub.Events(ctx) {
     <h4>Running it</h4>
     <div><b>Single binary, Kubernetes native</b><span>Every node runs the same program, and there's nothing else to install. On Kubernetes, you deploy a Helm chart and the nodes find each other.</span></div>
     <div><b>No configuration needed</b><span>The defaults are meant to be used. There are settings, for example for the cache size, but you don't need to change any of them to get started.</span></div>
-    <div><b>Stable under overload</b><span>Every queue and background task has a limit. When a node can't keep up, it rejects new requests immediately to protect the ones it has already accepted.</span></div>
+    <div><b>Predictable performance</b><span>Many incidents start by accident: a missing index, a changed query plan, autovacuum at a bad time. Zeta has no query planner, every read uses a key or an index, and background work is kept within limits.</span></div>
   </div>
   <div class="dst">
     <h3>Deterministic simulation testing</h3>
