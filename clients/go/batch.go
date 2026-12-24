@@ -43,7 +43,8 @@ type BatchResult struct {
 //	results := db.Batch(ctx,
 //		zeta.GetOp("users", zeta.Key(42)),
 //		zeta.PutOp("orders", zeta.Key(42, 1), order),
-//		zeta.IncrementOp("stats", zeta.Key("orders"), 1))
+//		zeta.IncrementOp("stats", zeta.Key("orders"), 1),
+//	)
 //
 // Each does what it would do alone. None waits for another or sees its effect
 // for sure, not even one of the same record. For that, use [Client.Txn]; and

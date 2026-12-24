@@ -90,7 +90,8 @@ func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*
 			}
 		}
 		resp, err := at.sendRead(ctx, keyspace, &pb.Request{Op: &pb.Request_GetMany{GetMany: &pb.GetManyRequest{
-			Keyspace: keyspace, Pks: batch}}})
+			Keyspace: keyspace, Pks: batch,
+		}}})
 		if err != nil {
 			return nil, err
 		}

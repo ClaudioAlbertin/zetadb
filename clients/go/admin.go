@@ -66,7 +66,8 @@ func (a Admin) nodes(ctx context.Context, req *pb.NodesRequest) ([]Node, error) 
 	var out []Node
 	for _, n := range resp.GetNodes().GetNodes() {
 		out = append(out, Node{Slot: n.GetSlot(), Addr: n.GetAddr(), Zone: n.GetZone(),
-			Removed: n.GetRemoved(), Member: n.GetMember(), Live: n.GetLive()})
+			Removed: n.GetRemoved(), Member: n.GetMember(), Live: n.GetLive(),
+		})
 	}
 	return out, nil
 }

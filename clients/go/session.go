@@ -149,7 +149,8 @@ func (c *Client) register(ctx context.Context, rng uint32, deadline time.Time) e
 	x := &session{}
 	rand.Read(x.id[:]) // It never fails.
 	req := &pb.Request{Op: &pb.Request_RegisterSession{RegisterSession: &pb.RegisterSessionRequest{
-		Session: x.id[:], Range: rng}}}
+		Session: x.id[:], Range: rng,
+	}}}
 	// Registering is idempotent, so it is retried freely. Whether it
 	// happened or not, the caller's write did not.
 	_, err := c.send(ctx, req, rng, deadline, new(bool))

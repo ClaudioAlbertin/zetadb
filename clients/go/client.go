@@ -182,7 +182,8 @@ func (c *Client) CreateKeyspace(ctx context.Context, name string, opts ...Keyspa
 // [Client.AddIndexKeys].
 func (c *Client) CreateIndex(ctx context.Context, keyspace string, index IndexDef) error {
 	_, err := c.toMeta(ctx, &pb.Request{Op: &pb.Request_CreateIndex{CreateIndex: &pb.CreateIndexRequest{
-		Keyspace: keyspace, Index: index.encode()}}})
+		Keyspace: keyspace, Index: index.encode(),
+	}}})
 	return err
 }
 
@@ -274,7 +275,8 @@ func (c *Client) write(ctx context.Context, op WriteOp) (WriteOutcome, error) {
 //	_, err := db.Txn(ctx,
 //		zeta.Require("users", zeta.Key(user), zeta.IfExists()),
 //		zeta.IncrementOp("stock", zeta.Key(item), -1, zeta.Min(0)),
-//		zeta.InsertOp("orders", zeta.Key(user, id), order))
+//		zeta.InsertOp("orders", zeta.Key(user, id), order),
+//	)
 //
 // The requirements are checked before any operation, wherever they stand. Txn
 // returns each operation's outcome. An aborted transaction fails with an
@@ -419,7 +421,8 @@ func (c *Client) DeleteRange(ctx context.Context, keyspace string, keys KeySpan)
 			return deleted, err
 		}
 		resp, err := c.send(ctx, &pb.Request{Op: &pb.Request_DeleteRange{DeleteRange: &pb.DeleteRangeRequest{
-			Keyspace: keyspace, Start: from, End: to}}}, rng, deadline, new(bool))
+			Keyspace: keyspace, Start: from, End: to,
+		}}}, rng, deadline, new(bool))
 		if err != nil {
 			return deleted, err
 		}

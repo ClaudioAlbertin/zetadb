@@ -391,7 +391,8 @@ func (c *Client) pickNode(scan *pb.ScanRequest) string {
 		return nodes[s.nextSeed%uint32(len(nodes))]
 	}
 	same := &pb.ScanRequest{Keyspace: scan.Keyspace, Index: scan.Index,
-		Start: scan.Start, End: scan.End, Reverse: scan.Reverse}
+		Start: scan.Start, End: scan.End, Reverse: scan.Reverse,
+	}
 	// An error only means that the request itself will fail.
 	fields, _ := proto.MarshalOptions{Deterministic: true}.Marshal(same)
 	// The node that hashes highest with the scan.

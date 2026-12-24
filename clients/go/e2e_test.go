@@ -49,7 +49,8 @@ func start(t *testing.T, n, ranges int) *cluster {
 	}
 	for i, addr := range cl.addrs {
 		args := []string{"--listen", addr, "--data", filepath.Join(t.TempDir(), "data"),
-			"--admin", "off", "--ranges", fmt.Sprint(ranges)}
+			"--admin", "off", "--ranges", fmt.Sprint(ranges),
+		}
 		if n > 1 {
 			args = append(args, "--id", fmt.Sprint(i+1), "--peers", strings.Join(peers, ","))
 		}
@@ -415,7 +416,8 @@ func TestTransactions(t *testing.T) {
 	is(t, err, zeta.ErrConditionFailed)
 	// By a unique key, and an operation that fails.
 	_, err = c.Txn(ctx, zeta.Require("b", x, zeta.IfExists()),
-		zeta.DeleteOp("c", zeta.Key(1)), zeta.IncrementOp("a", zeta.Key(2), -4, zeta.Min(0)))
+		zeta.DeleteOp("c", zeta.Key(1)), zeta.IncrementOp("a", zeta.Key(2), -4, zeta.Min(0)),
+	)
 	is(t, err, zeta.ErrOutOfRange)
 	if !errors.As(err, &aborted) || aborted.Failed[0].Requirement || aborted.Failed[0].Position != 1 {
 		t.Fatal(err)

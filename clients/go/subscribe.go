@@ -290,7 +290,8 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 			return false, err
 		}
 		events = append(events, &Change{Keyspace: f.keyspace, PK: pk, TS: Timestamp(c.GetTs()), Record: record,
-			Cursor: s.cursorWith(f, pageCursor(c.GetCursor()))})
+			Cursor: s.cursorWith(f, pageCursor(c.GetCursor())),
+		})
 		found = true
 	}
 	s.events = events

@@ -167,7 +167,8 @@ func TestBatchedWriteEndsAsASingleOneWould(t *testing.T) {
 		switch {
 		case calls == 1 && n == 4:
 			return batch(wrote(1), refused(pb.ErrorCode_UNAVAILABLE),
-				refused(pb.ErrorCode_NOT_LEADER), refused(pb.ErrorCode_SESSION_EXPIRED))
+				refused(pb.ErrorCode_NOT_LEADER), refused(pb.ErrorCode_SESSION_EXPIRED),
+			)
 		case calls == 2 && n == 2:
 			return batch(refused(pb.ErrorCode_SESSION_EXPIRED), refused(pb.ErrorCode_SESSION_EXPIRED))
 		case calls == 3 && n == 2:
@@ -281,7 +282,8 @@ func TestUnsentWritesOfABatchAreKnownNotToHaveRun(t *testing.T) {
 	c := connect(t, addr).WithTimeout(500 * time.Millisecond)
 	big := make([]byte, 3<<20)
 	out := c.Batch(t.Context(),
-		PutOp("k", Key(1), big), PutOp("k", Key(2), big))
+		PutOp("k", Key(1), big), PutOp("k", Key(2), big),
+	)
 	if !errors.Is(out[0].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, ErrDeadlineExceeded) {
 		t.Fatal(out)
 	}
@@ -534,7 +536,8 @@ func TestOversizedRequests(t *testing.T) {
 // spec: R-DATA-8, R-WIRE-1
 func TestOnlyTheLeaderRefusesALargeRequest(t *testing.T) {
 	leader, _ := fakeNode(t, func(*pb.Request) *pb.Response { return wrote(1) },
-		func(top *pb.TopologyResponse) bool { top.MaxRequestBytes = 12 << 20; return true })
+		func(top *pb.TopologyResponse) bool { top.MaxRequestBytes = 12 << 20; return true },
+	)
 	asked := 0
 	follower, _ := fakeNode(t, func(req *pb.Request) *pb.Response {
 		t.Error("sent to the follower")
@@ -567,7 +570,8 @@ func TestOnlyTheLeaderRefusesALargeRequest(t *testing.T) {
 func TestAskingForTheRequestLimitKeepsTheDeadline(t *testing.T) {
 	var silent atomic.Bool
 	addr, _ := fakeNode(t, func(*pb.Request) *pb.Response { return wrote(1) },
-		func(*pb.TopologyResponse) bool { return !silent.Load() })
+		func(*pb.TopologyResponse) bool { return !silent.Load() },
+	)
 	c := connect(t, addr)
 	put := func(ctx context.Context, size int) error {
 		_, err := c.Put(ctx, "k", Key(1), make([]byte, size))
@@ -856,7 +860,8 @@ func TestSubscriptionCursorIsChecked(t *testing.T) {
 	names := []string{"a", "b"}
 	// Its keys are from (1), a signed integer, on.
 	good := []byte{2, 0, 2, 0, 1, 'a', 0, 0, 1, 'b', 2, 0, 0, 0, 0, 0, 0, 0, 7,
-		0, 0, 0, 6, 18, 4, 10, 2, 32, 2, 0, 0, 0, 2, 10, 0}
+		0, 0, 0, 6, 18, 4, 10, 2, 32, 2, 0, 0, 0, 2, 10, 0,
+	}
 	var e encoder
 	start, end := e.bound(Included(Key(1))), e.bound(Unbounded())
 	froms, err := decodeSubscription(good, names, start, end)
@@ -900,7 +905,8 @@ func TestSubscriptionCursorIsChecked(t *testing.T) {
 // spec: R-DATA-4
 func TestTupleRoundTrip(t *testing.T) {
 	in := Tuple{nil, []byte{0, 1}, "é", int64(math.MinInt64), uint64(math.MaxUint64), -0.5, true,
-		UUID{1, 2}, time.UnixMicro(-3).UTC()}
+		UUID{1, 2}, time.UnixMicro(-3).UTC(),
+	}
 	var e encoder
 	p := e.tuple(in)
 	if e.err != nil {
@@ -948,14 +954,16 @@ func TestBadRequestsAreRefused(t *testing.T) {
 	check(c.ScanPage(ctx, "k", KeyPrefix(), nil, Limit(0)))
 	check(c.ScanPage(ctx, "k", IndexPrefix(""), nil)) // Not the primary key.
 	for _, scan := range []iter.Seq2[ScanItem, error]{
-		c.Scan(ctx, "k", KeyPrefix(int8(1))), c.Scan(ctx, "k", KeyPrefix(), Limit(-1))} {
+		c.Scan(ctx, "k", KeyPrefix(int8(1))), c.Scan(ctx, "k", KeyPrefix(), Limit(-1)),
+	} {
 		for _, err := range scan {
 			check(nil, err)
 		}
 	}
 	for _, sub := range []*Subscription{
 		c.Subscribe(ctx, []string{"k"}, From{}), c.Subscribe(ctx, []string{"k", "k"}, FromNow()),
-		c.Subscribe(ctx, []string{"k"}, FromNow(), KeyPrefix(int8(1)))} {
+		c.Subscribe(ctx, []string{"k"}, FromNow(), KeyPrefix(int8(1))),
+	} {
 		for _, err := range sub.Events(ctx) {
 			check(nil, err)
 		}
@@ -967,7 +975,8 @@ func TestBadRequestsAreRefused(t *testing.T) {
 func TestMalformedWriteFailsAlone(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return batch(wrote(1), wrote(2)) })
 	out := connect(t, addr).Batch(t.Context(),
-		DeleteOp("k", Key(1)), DeleteOp("k", Key(int8(1))), WriteOp{}, DeleteOp("k", Key(2)))
+		DeleteOp("k", Key(1)), DeleteOp("k", Key(int8(1))), WriteOp{}, DeleteOp("k", Key(2)),
+	)
 	if out[0].Err != nil || out[3].Version != 2 ||
 		!errors.Is(out[1].Err, ErrInvalidArgument) || !errors.Is(out[2].Err, ErrInvalidArgument) {
 		t.Fatalf("%+v", out)
@@ -1178,7 +1187,8 @@ func TestBatchOfReadsAndWrites(t *testing.T) {
 		err error
 	}{{Key(1), nil}, {Key(int8(1)), ErrInvalidArgument}, {Key("long"), ErrLimitExceeded}, {nil, ErrInvalidArgument}} {
 		out := c.Batch(t.Context(), GetOp("k", Key(2)), PutOp("k", Key(2), nil), GetOp("k", bad.key), nil,
-			GetOp("k", Key(404)), GetOp("k", IndexKey("i", 1)), GetOp("far", Key(3)))
+			GetOp("k", Key(404)), GetOp("k", IndexKey("i", 1)), GetOp("far", Key(3)),
+		)
 		for i, want := range map[int]Tuple{0: Key(2), 5: Key("indexed"), 6: Key(3)} {
 			if r := out[i]; r.Err != nil || !r.Record.PK.Equal(want) {
 				t.Errorf("%v: %d: %+v", bad.key, i, r)
@@ -1218,7 +1228,8 @@ func TestBatchDoesNotWaitForALookup(t *testing.T) {
 			return !slices.ContainsFunc(top.Placements, func(p *pb.Placement) bool {
 				return strings.HasPrefix(p.GetKeyspace(), "lost")
 			})
-		})
+		},
+	)
 	c := connect(t, addr).WithTimeout(300 * time.Millisecond)
 	var ops []BatchOp
 	for i := range 20 {

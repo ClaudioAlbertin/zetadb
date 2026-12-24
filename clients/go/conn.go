@@ -306,7 +306,8 @@ func (c *conn) call(ctx context.Context, req *pb.Request, timeout time.Duration)
 	// unknown, never "not executed" (R-API-5).
 	case <-ctx.Done():
 		return nil, &callError{err: unavailable("no response before the context ended"),
-			sent: true, healthy: !c.silent()}
+			sent: true, healthy: !c.silent(),
+		}
 	case <-timer.C:
 		return nil, &callError{err: unavailable("no response within the deadline"), sent: true}
 	}

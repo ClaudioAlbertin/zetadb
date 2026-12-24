@@ -55,7 +55,8 @@ func tour(ctx context.Context, addr string) error {
 	// with it, in the same atomic write.
 	alice := zeta.Key(1)
 	version, err := db.Insert(ctx, "users", alice, []byte(`{"name":"Alice"}`),
-		zeta.IndexKey("email", "alice@example.com"))
+		zeta.IndexKey("email", "alice@example.com"),
+	)
 	switch {
 	case err == nil:
 		fmt.Println("alice created, version", version)
@@ -114,7 +115,9 @@ func tour(ctx context.Context, addr string) error {
 		zeta.Require("users", alice, zeta.IfExists()),
 		zeta.IncrementOp("stock", widget, -1, zeta.Min(0)),
 		zeta.InsertOp("orders", zeta.Key(1, 1001), []byte(`{"item":"widget"}`),
-			zeta.IndexKey("status", "open")))
+			zeta.IndexKey("status", "open"),
+		),
+	)
 	var aborted *zeta.AbortedError
 	switch {
 	case err == nil:
