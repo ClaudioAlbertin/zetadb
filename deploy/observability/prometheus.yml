@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # The cluster of compose.yaml. For your own, list the admin endpoints of its
+  # nodes here (port 8400), as Prometheus reaches them.
+  - job_name: zeta
+    static_configs:
+      - targets: [zeta1:8400, zeta2:8400, zeta3:8400]
+    relabel_configs:
+      # Name a node by its host: zeta1, not zeta1:8400.
+      - source_labels: [__address__]
+        regex: '(.+):\d+'
+        target_label: instance

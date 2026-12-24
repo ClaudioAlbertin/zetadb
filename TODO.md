@@ -699,15 +699,13 @@ How to use it:
   record: `set_ttl` on a thousand records of 1 MiB is a gigabyte in one
   commit. A few hundred transactions close to their own bound are far more.
   The leader counts only the bytes of the requests when it fills an entry.
-- T-112 · 2026-12-24 · **Observability: untested** (E-0240, E-0242). No test
+- T-112 · 2026-12-24 · **Observability: untested** (E-0240, E-0242,
+  E-0244). No test
   with a cluster has a transaction run out of time on a range that does not
   answer (`no_answer_from_range`). The metrics read from `/proc` were written
   on macOS and have not been seen on Linux. What timing each request by stage
-  costs was not measured.
-- T-111 · 2026-12-24 · **Export traces** (R-OBS-5, E-0242), if applications
-  ask for it: spans over OTLP to a collector. It needs a setting for the
-  collector's address, and a rule for which requests to sample. The trace
-  ids are there already; a parent span's id is not.
+  costs was not measured, nor what recording spans does with a collector
+  (R-OBS-6), which allocates for each request.
 - T-110 · 2026-12-24 · **Metrics for each range** (E-0239) are affordable
   while a cluster has few ranges. Before ranges split, decide what stays for
   each and what becomes a sum or a worst value for the node.
@@ -751,6 +749,16 @@ How to use it:
   - **Renewal.** By `set_ttl`, which is built (R-API-10).
   - **Waiting** for a lock: polling at first. Change feeds report an expiry
     late (R-CDC-3).
+- T-114 · 2026-12-24 · Lower what additional ranges cost, asked for by the
+  owner, so that a cluster can start with many. Idle, with every range on
+  each of three nodes, a node used about 1% of a core and 18 MB with 1
+  range, 3% and 76 MB with 12, 9% and 79 MB with 64, 27% and 85 MB with
+  256 (one run, [replica-placement.md](proposals/replica-placement.md) §6).
+  Profile first. Candidates: one heartbeat per node pair, which R-REPL-2
+  asks for and does not exist yet; idle ranges that stop ticking; one
+  message per node pair instead of an `Advance` entry per range and second
+  (E-0130); and what each replica thread allocates, which memory seems to
+  follow.
 
 ## Issues
 
@@ -772,6 +780,13 @@ How to use it:
   write would ask until its deadline (`write_many_in`). A step of
   `delete_range` that ran in part can answer `NotLeader` or `Overloaded`;
   trying again is safe, but the count returned is then too low.
+
+- T-113 · 2026-12-24 · When three nodes started together for the first time,
+  some of them lost connections a second later, and logged an outage that was
+  none (seen twice, in `deploy/observability`). Probably [not verified] they
+  had reached the listener that the others use while they found the cluster
+  (`join.rs`), which goes away; a link learns that it is dead only with its
+  first message, as it sends its hello with that.
 
 - T-099 · 2026-12-23 · Tests: the simulator does not run the server's check
   of a strong read against the clock (`current_read`, R-API-9), so only

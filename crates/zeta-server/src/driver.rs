@@ -121,7 +121,10 @@ fn storage_loop(engine: &Lsm, stop: &AtomicBool, gauges: &metrics::Gauges) {
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(e) => {
-                tracing::error!(error = %e, "storage background work failed");
+                static LOG: Limiter = Limiter::every(10);
+                if let Some(skipped) = LOG.allow() {
+                    tracing::error!(error = %e, skipped, "storage background work failed");
+                }
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
@@ -234,17 +237,15 @@ impl Driver {
                             std::process::abort();
                         }
                     })
+                    .inspect_err(
+                        |e| tracing::error!(error = %e, "could not start a storage thread"),
+                    )
             })
             .collect();
         self.run_loop(rx);
         stop.store(true, Ordering::Relaxed);
-        for worker in storage {
-            match worker {
-                Ok(h) => {
-                    let _ = h.join();
-                }
-                Err(e) => tracing::error!(error = %e, "could not start a storage thread"),
-            }
+        for worker in storage.into_iter().flatten() {
+            let _ = worker.join();
         }
     }
 

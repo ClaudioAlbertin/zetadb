@@ -22,6 +22,12 @@ tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 ureq.workspace = true
 serde_json.workspace = true
+prometheus-client.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry-http.workspace = true
+async-trait.workspace = true
 # posix_fadvise for run and blob files (E-0177), free disk space and the
 # process's processor time (R-OBS-1); already in the tree, through tempfile.
 rustix = { version = "1", features = ["fs", "process", "time"] }
@@ -32,4 +38,6 @@ rustix = { version = "1", features = ["fs", "process", "time"] }
 nix = { version = "0.32", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
+# Already in the tree: what a trace collector is sent.
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace"] }
 zeta-client.workspace = true

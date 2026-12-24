@@ -1,6 +1,6 @@
 //! End-to-end tests: a real server on a real socket, driven by the client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::IntoFuture;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1126,15 +1126,22 @@ fn three_keyspaces_in_three_ranges(ranges: u32) -> Vec<String> {
 /// The range node `addr` says keyspace `ks` lives in.
 async fn placed(addr: std::net::SocketAddr, ks: &str) -> u32 {
     use zeta_proto::pb;
-    let op = pb::request::Op::Topology(pb::TopologyRequest {
-        keyspaces: vec![ks.to_string()],
-    });
-    match raw_call(addr, None, op).await.result {
-        Some(pb::response::Result::Topology(t)) => t.placements[0]
-            .range
-            .unwrap_or_else(|| panic!("{ks} is not placed")),
-        r => panic!("{r:?}"),
+    // This node may still have to learn of the keyspace.
+    for _ in 0..500 {
+        let op = pb::request::Op::Topology(pb::TopologyRequest {
+            keyspaces: vec![ks.to_string()],
+        });
+        match raw_call(addr, None, op).await.result {
+            Some(pb::response::Result::Topology(t)) => {
+                if let Some(range) = t.placements[0].range {
+                    return range;
+                }
+            }
+            r => panic!("{r:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    panic!("{ks} is not placed")
 }
 
 async fn real_cluster_history(ranges: u32, threads: u32, keyspaces: &[&str]) {
@@ -2026,6 +2033,9 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
         1,
         "{metrics:?}"
     );
+    // Errors that have not happened are 0, or the first would not show.
+    let none = "\nzeta_request_errors_total{op=\"put\",code=\"storage\"} 0\n";
+    assert!(metrics.iter().any(|m| m.contains(none)), "{metrics:?}");
 
     let (code, status) = admin_get(admin, "/status").await;
     assert_eq!(code, 200);
@@ -2100,6 +2110,22 @@ async fn metrics_are_well_formed_and_documented() {
                 assert!(METRIC_LABELS.contains(&label), "{l}");
             }
         }
+    }
+    // The dashboard (deploy/observability) asks for none that is not there.
+    let dashboard = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/observability/grafana/dashboards/zeta.json"
+    );
+    let dashboard = std::fs::read_to_string(dashboard).unwrap();
+    let words = dashboard.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    let asked: BTreeSet<_> = words.filter(|w| w.starts_with("zeta_")).collect();
+    assert!(asked.len() > 40, "{asked:?}");
+    for name in asked {
+        let family = ["_bucket", "_sum", "_count"]
+            .iter()
+            .find_map(|part| name.strip_suffix(part))
+            .unwrap_or(name);
+        assert!(kinds.contains_key(family), "{name} does not exist");
     }
     server.kill();
 }
@@ -4436,6 +4462,7 @@ fn logged() -> &'static std::sync::Mutex<Vec<u8>> {
         tracing_subscriber::fmt()
             .json()
             .flatten_event(true)
+            .with_max_level(tracing::Level::DEBUG)
             .with_writer(|| To)
             .init();
     });
@@ -4509,7 +4536,7 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
         let req = pb::Request {
             // Less than after which a waiter has the holder recovered.
             timeout_ms: 150,
-            trace: vec![n; 16].into(),
+            trace: [vec![n; 24], vec![0]].concat().into(),
             op: Some(zeta_proto::write_op_to_pb(&put(2))),
             ..Default::default()
         };
@@ -4550,7 +4577,11 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     c.write(&other).await.unwrap();
     let c = c.with_timeout(Duration::from_millis(150));
-    let r = c.with_trace_id([0xab; 16]).write(&put(3)).await;
+    let trace = zeta_client::TraceContext {
+        trace_id: [0xab; 16],
+        ..Default::default()
+    };
+    let r = c.with_trace(trace).write(&put(3)).await;
     assert!(r.is_err(), "{r:?}");
     let ab = "ab".repeat(16);
     assert!(
@@ -4560,8 +4591,316 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
     );
 }
 
+/// A collector for traces, at an address of its own: the spans it was sent.
+/// It refuses them while `refuse` is set, and never answers while `hang` is.
+struct Collector {
+    addr: std::net::SocketAddr,
+    spans: Arc<std::sync::Mutex<Vec<opentelemetry_proto::tonic::trace::v1::Span>>>,
+    refuse: Arc<std::sync::atomic::AtomicBool>,
+    hang: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Collector {
+    async fn start() -> Collector {
+        use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+        use prost::Message;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = Collector {
+            addr: listener.local_addr().unwrap(),
+            spans: Arc::default(),
+            refuse: Arc::default(),
+            hang: Arc::default(),
+        };
+        let (spans, refuse, hang) = (c.spans.clone(), c.refuse.clone(), c.hang.clone());
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let (spans, refuse, hang) = (spans.clone(), refuse.clone(), hang.clone());
+                tokio::spawn(async move {
+                    let mut s = BufReader::new(s);
+                    loop {
+                        let (mut first, mut length) = (String::new(), 0);
+                        if s.read_line(&mut first).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        assert!(first.starts_with("POST /v1/traces "), "{first}");
+                        loop {
+                            let mut l = String::new();
+                            s.read_line(&mut l).await.unwrap();
+                            let l = l.trim().to_ascii_lowercase();
+                            if l.is_empty() {
+                                break;
+                            }
+                            if let Some(n) = l.strip_prefix("content-length:") {
+                                length = n.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        s.read_exact(&mut body).await.unwrap();
+                        if hang.load(Ordering::Relaxed) {
+                            std::future::pending::<()>().await;
+                        }
+                        let status = if refuse.load(Ordering::Relaxed) {
+                            "503 Service Unavailable"
+                        } else {
+                            let sent = ExportTraceServiceRequest::decode(&body[..]).unwrap();
+                            let new = sent.resource_spans.into_iter().flat_map(|r| r.scope_spans);
+                            spans.lock().unwrap().extend(new.flat_map(|s| s.spans));
+                            "200 OK"
+                        };
+                        let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                        s.write_all(answer.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        c
+    }
+
+    fn url(&self) -> Option<String> {
+        Some(format!("http://{}", self.addr))
+    }
+
+    /// The spans of a trace.
+    fn of(&self, trace: [u8; 16]) -> Vec<opentelemetry_proto::tonic::trace::v1::Span> {
+        let all = self.spans.lock().unwrap();
+        all.iter()
+            .filter(|s| s.trace_id == trace)
+            .cloned()
+            .collect()
+    }
+}
+
+/// A request shows up in the application's own trace, with where its time
+/// went on every node it ran on, though only the node it was sent to exports
+/// it. One the application does not record is not exported.
+// spec: R-OBS-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_part_of_the_applications_trace() {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    use zeta_proto::pb;
+    let collector = Collector::start().await;
+    let (peers, data) = three_peers();
+    let config = |id| Config {
+        trace_collector: collector.url(),
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, config(id))).collect()).await;
+    let c = Client::connect(nodes[&1].addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let range = placed(nodes[&1].addr, "k").await;
+    let leader = wait_for_leader_of(&nodes, range).await;
+    let follower = *nodes.keys().find(|id| **id != leader).unwrap();
+    let put = |trace: u8, sampled: u8| pb::Request {
+        timeout_ms: 5_000,
+        trace: [vec![trace; 24], vec![sampled]].concat().into(),
+        op: Some(zeta_proto::write_op_to_pb(&WriteOp::Put {
+            keyspace: "k".into(),
+            pk: tuple![1u64],
+            value: vec![1],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        })),
+        ..Default::default()
+    };
+    let mut s = tokio::net::TcpStream::connect(nodes[&follower].addr)
+        .await
+        .unwrap();
+    let wrote = |r: &pb::Response| matches!(r.result, Some(pb::response::Result::Write(_)));
+    // Until this node hears from the leader, it has nowhere to forward to.
+    for n in 0.. {
+        let r = raw_request(&mut s, &put(2, 0), false).await;
+        if wrote(&r) {
+            break;
+        }
+        assert!(n < 500, "{r:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let r = raw_request(&mut s, &put(1, 1), false).await;
+    assert!(wrote(&r), "{r:?}");
+    // A node that stops sends what it has first.
+    nodes.remove(&follower).unwrap().stop().await;
+    let spans = collector.of([1; 16]);
+    let find = |name: &str| {
+        let mut found = spans.iter().filter(|s| s.name == name);
+        let one = found.next().unwrap_or_else(|| panic!("no {name}"));
+        assert!(found.next().is_none(), "{name} comes twice");
+        one
+    };
+    let number = |s: &opentelemetry_proto::tonic::trace::v1::Span, key: &str| {
+        let a = s.attributes.iter().find(|a| a.key == key);
+        match a.and_then(|a| a.value.clone()).and_then(|v| v.value) {
+            Some(Value::IntValue(n)) => n as u64,
+            v => panic!("{key}: {v:?}"),
+        }
+    };
+    let (root, forward, run) = (find("put k"), find("forward"), find("run"));
+    assert_eq!(root.parent_span_id, [1; 8]);
+    assert_eq!(number(root, "zeta.node"), follower);
+    assert_eq!(number(root, "zeta.range"), u64::from(range));
+    assert_eq!(number(run, "zeta.node"), leader);
+    for (outer, inner) in [(root, forward), (forward, run), (run, find("commit"))] {
+        assert_eq!(inner.parent_span_id, outer.span_id, "{spans:?}");
+        assert!(outer.start_time_unix_nano <= inner.start_time_unix_nano);
+        assert!(outer.end_time_unix_nano + 1_000_000 >= inner.end_time_unix_nano);
+    }
+    assert!(collector.of([2; 16]).is_empty(), "not recorded");
+}
+
+/// Of requests that are part of no trace a few are exported, however many
+/// there are, and every slow one, up to a limit. Here a batch shows what each of
+/// its writes did, and a keyspace's name is not taken for one if it is too long.
+// spec: R-OBS-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_few_other_requests_are_exported() {
+    let collector = Collector::start().await;
+    let server = Server::start(Config {
+        trace_collector: collector.url(),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let start = std::time::Instant::now();
+    // Longer than the second whose share went to what came before.
+    for n in 0..25 {
+        write_range(&c, n * 20, n * 20 + 20).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let seconds = start.elapsed().as_secs() as usize + 2;
+    let traced = c.with_trace(zeta_client::TraceContext {
+        trace_id: [4; 16],
+        span_id: [4; 8],
+        sampled: true,
+    });
+    let ops: Vec<_> = (0..10)
+        .map(|n| WriteOp::Delete {
+            keyspace: "k".into(),
+            pk: tuple![n as u64],
+            cond: None,
+        })
+        .collect();
+    assert!(traced.write_many(&ops).await.iter().all(Result::is_ok));
+    let long = "k".repeat(100_000);
+    assert!(traced.get(&long, &tuple![1u64]).await.is_err());
+    server.stop().await;
+
+    let all = collector.spans.lock().unwrap().clone();
+    let puts = all.iter().filter(|s| s.name == "put k").count();
+    assert!((1..=5 * seconds).contains(&puts), "{puts} in {seconds} s");
+    assert!(all.iter().all(|s| s.name.len() < 300));
+    let batch = all.iter().find(|s| s.name.starts_with("write_many"));
+    let batch = batch.expect("the batch");
+    let within = |parent: &[u8], name: &str| {
+        let of_it = |s: &&opentelemetry_proto::tonic::trace::v1::Span| {
+            s.parent_span_id == parent && s.name == name
+        };
+        all.iter().filter(of_it).cloned().collect::<Vec<_>>()
+    };
+    let writes = within(&batch.span_id, "delete");
+    assert_eq!(writes.len(), 10);
+    for w in &writes {
+        assert_eq!(within(&w.span_id, "commit").len(), 1);
+    }
+}
+
+/// A collector that takes requests and never answers costs traces, which
+/// are counted, and no time: neither for requests nor to stop.
+// spec: R-OBS-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hanging_collector_holds_up_nothing() {
+    let collector = Collector::start().await;
+    collector.hang.store(true, Ordering::Relaxed);
+    let server = Server::start(Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        trace_collector: collector.url(),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let admin = server.admin_addr.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let traced = c.with_trace(zeta_client::TraceContext {
+        trace_id: [5; 16],
+        span_id: [5; 8],
+        sampled: true,
+    });
+    let ops: Vec<_> = (0..200)
+        .map(|n| WriteOp::Delete {
+            keyspace: "k".into(),
+            pk: tuple![n as u64],
+            cond: None,
+        })
+        .collect();
+    let dropped = "zeta_trace_spans_dropped_total{reason=\"queue_full\"}";
+    let mut n = 0;
+    while metric(&admin_get(admin, "/metrics").await.1, dropped) == 0 {
+        assert!(n < 1_000, "nothing was dropped");
+        n += 1;
+        assert!(traced.write_many(&ops).await.iter().all(Result::is_ok));
+    }
+    let start = std::time::Instant::now();
+    server.stop().await;
+    assert!(
+        start.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// Requests do not notice a collector that takes nothing. What it did not
+/// take is counted, and it is sent new traces once it works again.
+// spec: R-OBS-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_collector_holds_up_nothing() {
+    logged();
+    let collector = Collector::start().await;
+    collector.refuse.store(true, Ordering::Relaxed);
+    let server = Server::start(Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        trace_collector: collector.url(),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let admin = server.admin_addr.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let traced = c.with_trace(zeta_client::TraceContext {
+        trace_id: [3; 16],
+        span_id: [3; 8],
+        sampled: true,
+    });
+    let wait = async |series: &str| {
+        for _ in 0..500 {
+            write_range(&traced, 0, 10).await;
+            if metric(&admin_get(admin, "/metrics").await.1, series) > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{series} stayed at 0");
+    };
+    wait("zeta_trace_spans_dropped_total{reason=\"collector\"}").await;
+    assert!(collector.of([3; 16]).is_empty());
+    collector.refuse.store(false, Ordering::Relaxed);
+    wait("zeta_trace_spans_exported_total").await;
+    assert!(!collector.of([3; 16]).is_empty());
+    let url = format!("\"collector\":\"http://{}/v1/traces\"", collector.addr);
+    let all = String::from_utf8(logged().lock().unwrap().clone()).unwrap();
+    for line in ["cannot send traces", "sending traces again"] {
+        let of_it = |l: &&str| l.contains(&url) && l.contains(line);
+        assert_eq!(all.lines().filter(of_it).count(), 1, "{line}");
+    }
+    server.stop().await;
+}
+
 /// An operator learns from the logs of the others that a node went away and
-/// came back: a line for each, however often it is dialed in between.
+/// came back: a line for each, however often it is dialed in between. It is
+/// a warning only once it lasts, as a node that restarts goes away too.
 // spec: R-OBS-2
 #[tokio::test(flavor = "multi_thread")]
 async fn an_outage_of_a_node_is_logged_once() {
@@ -4598,6 +4937,10 @@ async fn an_outage_of_a_node_is_logged_once() {
     let mut again = start_nodes(vec![(3, node_config(3, &peers, &data))]).await;
     nodes.append(&mut again);
     wait_for("connected to a node", 4).await;
+    assert_eq!(lines("\"level\":\"WARN\""), 0);
+    nodes.remove(&3).unwrap().kill();
+    wait_for("cannot connect to a node", 2).await;
+    assert_eq!(lines("\"level\":\"WARN\""), 2);
 }
 
 /// Transactions across ranges slow down with storage as other writes do:

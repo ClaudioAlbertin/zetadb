@@ -1367,10 +1367,10 @@ func TestBatchDoesNotWaitForALookup(t *testing.T) {
 	}
 }
 
-// Every request of a handle carries its trace id, those of a batch too, and
+// Every request of a handle says what it is part of, those of a batch too, and
 // the original handle's carry none.
 // spec: R-OBS-5
-func TestTraceIDIsSent(t *testing.T) {
+func TestTraceIsSent(t *testing.T) {
 	var mu sync.Mutex
 	var got [][]byte
 	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
@@ -1383,8 +1383,9 @@ func TestTraceIDIsSent(t *testing.T) {
 		return wrote(1)
 	})
 	c := connect(t, addr)
-	id := [16]byte{1, 2, 3}
-	traced := c.WithTraceID(id).WithTimeout(time.Second)
+	trace := TraceContext{TraceID: [16]byte{1, 2, 3}, SpanID: [8]byte{4}, Sampled: true}
+	want := append(append(trace.TraceID[:], trace.SpanID[:]...), 1)
+	traced := c.WithTrace(trace).WithTimeout(time.Second)
 	if _, err := traced.Put(t.Context(), "k", Key(1), []byte("v")); err != nil {
 		t.Fatal(err)
 	}
@@ -1396,7 +1397,7 @@ func TestTraceIDIsSent(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(got) != 3 || !bytes.Equal(got[0], id[:]) || !bytes.Equal(got[1], id[:]) || len(got[2]) != 0 {
+	if len(got) != 3 || !bytes.Equal(got[0], want) || !bytes.Equal(got[1], want) || len(got[2]) != 0 {
 		t.Fatalf("got trace ids %v", got)
 	}
 }

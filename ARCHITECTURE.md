@@ -5,7 +5,7 @@
 > [ROADMAP.md](ROADMAP.md) says what comes next. Update this file in the
 > same change as the code it describes.
 
-**Current state (2026-12-23): stages 3, 4 and 5 in progress.**
+**Current state (2026-12-24): stages 3, 4 and 5 in progress.**
 
 - A cluster has one node or several, normally 3, and a fixed number of
   ranges. Each range is its own Raft group; all ranges on a node share
@@ -228,7 +228,7 @@ Arrows point from a crate to what it depends on.
 | `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
-| `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
+| `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone (R-REPL-4b, R-HA-5), through any node. Shipped in the server image. | zeta-client, tokio |
 | `zeta-bench` | Load generator for W1–W8 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, SQLite, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, at a fixed rate, or as a search for rated capacity within a p99 target (R-PERF-5, E-0160); `zeta-bench report` turns results into tables. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, rusqlite, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
@@ -255,8 +255,9 @@ its periodic work. The rest:
   metrics and a status page, on a port of its own.
 - **Metrics** (R-OBS-1): `metrics.rs` has what is counted as it happens:
   per-thread shards of atomic request counters, histograms with one set of
-  buckets for all, and node-wide counters. `prometheus.rs` renders the page
-  from those and from the state it can read when asked. The engine counts
+  buckets for all, and node-wide counters. `prometheus.rs` collects the page
+  from those and from the state it can read when asked, and
+  `prometheus-client` writes it out (E-0245). The engine counts
   its own work and never times it, as it has no clock; `vfs.rs` times every
   access to a file, for the data and the log apart; `process.rs` reads what
   the process uses. A test checks each
@@ -269,10 +270,17 @@ its periodic work. The rest:
   answers a write with the times it took it, found it committed and applied
   it. A node that sends a request on puts the trace id in `Request.trace`, and
   gets the other node's stages back in `Response.timing`. A slow request is
-  logged from its timeline.
+  logged from its timeline, at DEBUG.
+- **Trace export** (`export.rs`, R-OBS-6): with a collector, a timeline also
+  keeps spans, when each stage and part began and ended. The node that forwards
+  a request gets the other node's spans back in `Response.timing`. Once a
+  client's request has ended, `export.rs` decides whether to export it, and hands
+  its spans to OpenTelemetry's batch processor, whose thread sends them.
 - **Logs** (R-OBS-2): structured JSON lines on stderr, through `tracing`
   and a lossy background writer. `logs.rs` limits the lines that would
-  repeat, and says once when the link to a node goes and comes.
+  repeat, and says once when the link to a node goes and comes, with a warning
+  if it stays away. `--log-level` sets the level, for Zeta's own lines
+  below INFO only.
 - **Zone** (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or the zone label of the
   pod's Kubernetes node, read from the API server at startup.
 - **Deletions** (E-0228): a task adds up what the change feeds' deletions
@@ -1529,7 +1537,7 @@ The client's `subscribe` reads several keyspaces a page at a time (256
 entries per page), each page from the next node in turn. It polls with a
 pause doubling up to 200 ms while nothing comes. One page at most is read at a
 time, in a task of its own: a caller that gives up on an event before the page
-is here leaves it to the next call (E-0244).
+is here leaves it to the next call (E-0249).
 
 A watermark is only meaningful if every keyspace stands at it. Each
 keyspace is exact at its own watermark only, and a feed holds each
@@ -1768,6 +1776,7 @@ refuses or delays work instead of running out of memory.
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `write_many` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
+| Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |
@@ -1903,6 +1912,10 @@ has no script yet.
   and a PodDisruptionBudget of one. Each pod derives its id and peers from
   its name and the cluster size (`--peer-service`, `--cluster-size`;
   R-K8S-6, E-0108). Probes use the admin endpoint on port 8400.
+- Grafana: `deploy/observability` has a dashboard of the metrics, traces and
+  logs, and a Compose file that runs it with a cluster to look at.
+  `dashboard.py` writes the dashboard; the quick tier checks that it did, and
+  a test that every `zeta_` metric it asks for exists.
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in
   Docker).
 - Benchmarks: `scripts/bench/run.sh [targets...]`, with `MODE`

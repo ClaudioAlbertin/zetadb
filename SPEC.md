@@ -1478,19 +1478,36 @@ The system tolerates, with no data loss:
     put events in order. WARN is for what may need attention if it lasts,
     ERROR for what does. A line left out by a rate limit is counted, and an
     outage is logged when it starts and when it ends, not while it lasts.
+    What happens in every restart, such as the loss of a connection to another
+    node, is a warning only once it lasts. The level is a setting, INFO by
+    default. DEBUG explains single requests, for a cluster without a trace
+    collector (E-0248).
 - **R-OBS-4** [PROPOSED] (E-0242) The time a request takes is measured by
   **stage**, each named for what the request waits for: pacing, the queue,
   commit, apply, the read, confirming the lease, a lock, a timestamp to be
   resolved, a keyspace to be installed, and the network to another node. The
   parts of a request that run side by side count one by one.
 - **R-OBS-5** [PROPOSED] (E-0242) A **slow request** is explained by the
-  logs alone, on every node it ran on. The line says which operation it was,
+  logs alone, at level DEBUG, on every node it ran on. The line says which operation it was,
   in which range, how long it took and in which stages, and, if another node
   ran it, how that node spent its time; a range that gave no answer in
   time is named. The lines of one request share a trace
   id (16 bytes, as in W3C Trace Context), which the client may choose. Reads
   that only waited for the timestamp they asked for are not slow. A malformed
   id is ignored: a request never fails for it.
+- **R-OBS-6** [PROPOSED] (E-0244) With the address of an OpenTelemetry
+  collector, nodes **export traces** over OTLP. A request that is part of an
+  application's sampled trace appears in it, with a span for each stage of
+  R-OBS-4 and for each part, on every node it ran on. The network has none of
+  its own: it is what a span for sending the request on has beyond the other
+  node's. The request carries the
+  trace's id, its parent span and whether it is sampled, as in W3C Trace
+  Context. Of requests that are part of none, a limited number each second is
+  exported, slow ones first. The node that the client sent the request to
+  exports all of it. A trace holds a limited number of spans, and says how many
+  it left out. Exporting never holds up a request, and what is dropped is
+  counted. No key or value is exported. Recording spans allocates, which
+  R-EXEC-2 rules out otherwise: only with a collector.
 - **R-OBS-3** A built-in endpoint for cluster and partition status. No
   external tool is required for a basic diagnosis.
 

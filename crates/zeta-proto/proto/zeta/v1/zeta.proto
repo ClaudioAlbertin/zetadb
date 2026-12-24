@@ -284,11 +284,14 @@ message Request {
   // leaders from the answer, and so does a node forwarding a request, so
   // a request is forwarded at most once.
   bool no_forward = 5;
-  // Names what this request is part of in the caller's own tracing: a trace
-  // id as W3C Trace Context has it, 16 bytes. Every node the request runs on
-  // logs it with the request if that is slow (R-OBS-5). Set only on the
-  // request a frame carries.
+  // What this request is part of in the caller's own tracing, as W3C Trace
+  // Context has it: the trace id (16 bytes), the id of the span it was sent
+  // in (8 bytes) and the trace flags (1 byte, 1 if the caller records the
+  // trace). Every node the request runs on logs the trace id with the request
+  // if that is slow (R-OBS-5). Set only on the request a frame carries.
   bytes trace = 7;
+  // Between nodes only: answer with `Timing.spans` too (R-OBS-6).
+  bool want_spans = 8;
   oneof op {
     CreateKeyspaceRequest create_keyspace = 10;
     CreateIndexRequest create_index = 11;
@@ -619,6 +622,26 @@ message Timing {
   uint64 resolve_us = 9;
   uint64 install_us = 10;
   uint64 network_us = 11;
+  // If the request asked for spans: the node that answers, and what it did
+  // when, the oldest first.
+  uint64 node = 12;
+  repeated Span spans = 13;
+  // How many it left out, as there were too many.
+  uint32 left_out = 14;
+}
+
+// Something a node did for a request, and what that consisted of (R-OBS-6).
+message Span {
+  string name = 1;
+  // Since the node took the request.
+  uint64 start_us = 2;
+  uint64 took_us = 3;
+  optional uint32 range = 4;
+  // Where it sent the request, if it did.
+  string sent_to = 5;
+  // The node that ran it, if that is another one; 0 if not.
+  uint64 node = 6;
+  repeated Span within = 7;
 }
 
 message Response {

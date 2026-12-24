@@ -363,7 +363,7 @@ fn spawn_step(
     deadline: Instant,
 ) {
     let ctx = ctx.clone();
-    let trace_id = trace::id();
+    let trace = trace::current();
     set.spawn(async move {
         let run = async {
             if !delay.is_zero() {
@@ -371,7 +371,7 @@ fn spawn_step(
             }
             cross_retrying(&ctx, range, op, deadline).await
         };
-        let (r, part) = trace::follow(&ctx.metrics, trace_id, run).await;
+        let (r, part) = trace::follow(&ctx.metrics, trace, run).await;
         (step, range, r, part)
     });
 }
@@ -395,7 +395,11 @@ async fn decide(
         let Some(Ok((step, range, out, part))) = joined else {
             return None;
         };
-        trace::part_done(part);
+        let what = match step {
+            Step::Prepare => "prepare",
+            Step::Recover => "recover",
+        };
+        trace::part_done(what, Some(range), part);
         let next = match step {
             Step::Prepare => a.on_prepare(range, out),
             Step::Recover => a.on_recover(range, out),

@@ -1,0 +1,50 @@
+// Sends the logs of every container labelled zeta=node to Loki.
+discovery.docker "zeta" {
+  host = "unix:///var/run/docker.sock"
+  filter {
+    name   = "label"
+    values = ["zeta=node"]
+  }
+}
+
+discovery.relabel "zeta" {
+  targets = discovery.docker.zeta.targets
+  // As in the metrics: zeta1.
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "instance"
+  }
+}
+
+loki.source.docker "zeta" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.zeta.output
+  labels     = { job = "zeta" }
+  forward_to = [loki.process.zeta.receiver]
+}
+
+// The level is a label, as it has three values. The rest of a line is read
+// from its JSON when it is asked for.
+loki.process "zeta" {
+  // A line without a level is not from the log: a panic, or a wrong argument.
+  stage.static_labels {
+    values = { level = "ERROR" }
+  }
+  stage.json {
+    expressions = { level = "level", at = "timestamp" }
+  }
+  stage.labels {
+    values = { level = "" }
+  }
+  stage.timestamp {
+    source = "at"
+    format = "RFC3339Nano"
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

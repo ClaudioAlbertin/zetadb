@@ -35,12 +35,12 @@ func repo(t *testing.T, path string) string {
 func TestSameMethodsAsRust(t *testing.T) {
 	// Where the names are not the same but for their case.
 	renamed := map[string]string{
-		"Client.connect":       "Connect",
-		"Client.set_ttl":       "Client.SetTTL",
-		"Client.session_ts":    "Client.SessionTS",
-		"Client.with_trace_id": "Client.WithTraceID",
-		"Scan.page":            "Client.ScanPage",
-		"Subscription.next":    "Subscription.Events",
+		"Client.connect":    "Connect",
+		"Client.set_ttl":    "Client.SetTTL",
+		"Client.session_ts": "Client.SessionTS",
+		"Client.with_trace": "Client.WithTrace",
+		"Scan.page":         "Client.ScanPage",
+		"Subscription.next": "Subscription.Events",
 	}
 	onlyHere := map[string]bool{
 		"Client.Close": true, // Rust closes a client with its last handle.
@@ -176,7 +176,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"ChangeEvent":           "pk ts record cursor",
 		"ChangesResponse":       "changes watermark cursor resolved",
 		"ReadMode":              "session bounded_ms as_of",
-		"Request": "timeout_ms origin read id no_forward trace create_keyspace create_index put add_keys " +
+		"Request": "timeout_ms origin read id no_forward trace want_spans create_keyspace create_index put add_keys " +
 			"remove_keys delete get get_by scan txn register_session add topology changes nodes " +
 			"get_many write_many delete_range set_ttl cross",
 		"TopologyRequest":        "keyspaces",
@@ -201,7 +201,8 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"Response": "ts id error ok write get scan txn topology cross changes nodes get_many " +
 			"write_many delete_range timing",
 		"Timing": "total_us pacing_us queue_us commit_us apply_us read_us lease_us lock_us " +
-			"resolve_us install_us network_us", // Between nodes only.
+			"resolve_us install_us network_us node spans left_out", // Between nodes only.
+		"Span":  "name start_us took_us range sent_to node within",
 		"Tuple": "components", "UniqueKey": "index key", "Frame": "request response", "Empty": "",
 	}
 	msgs := pb.File_zeta_v1_zeta_proto.Messages()

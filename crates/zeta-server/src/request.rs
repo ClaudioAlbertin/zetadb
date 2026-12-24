@@ -716,24 +716,25 @@ async fn write_many_inner(
     }
     let mut set = tokio::task::JoinSet::new();
     let n = ops.len();
-    let trace_id = trace::id();
+    let trace = trace::current();
     for (i, op) in ops.into_iter().enumerate() {
         let ctx = ctx.clone();
         // As a request of its own: it waits for locks and installs too.
         set.spawn(async move {
+            let what = metrics::OPS[metrics::op_index(op.op.as_ref())];
             let again = op.clone();
             let run = Box::pin(run_waiting(&ctx, op, no_forward, deadline, move || {
                 Ok(again.clone())
             }));
-            let (r, part) = trace::follow(&ctx.metrics, trace_id, run).await;
-            (i, r, part)
+            let (r, part) = trace::follow(&ctx.metrics, trace, run).await;
+            (i, what, r, part)
         });
     }
     let mut out: Vec<Option<pb::Response>> = vec![None; n];
     while let Some(r) = set.join_next().await {
-        let (i, r, part) =
+        let (i, what, r, part) =
             r.map_err(|e| Error::Unavailable(format!("a batched write failed: {e}")))?;
-        trace::part_done(part);
+        trace::part_done(what, None, part);
         out[i] = Some(r.unwrap_or_else(|e| error_response(&e)));
     }
     // Invariant: every task above sent its index once.

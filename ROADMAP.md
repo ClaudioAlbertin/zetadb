@@ -296,7 +296,9 @@ Still to do:
   health, readiness, Prometheus metrics (including the node's zone) and
   a status page; logs are JSON lines on stderr (R-OBS-2, E-0147).
   Requests are measured by stage, and slow ones explained across nodes by a
-  trace id (R-OBS-4, R-OBS-5, E-0242); exporting traces is T-111. The
+  trace id (R-OBS-4, R-OBS-5, E-0242), and traces are exported to an
+  OpenTelemetry collector (R-OBS-6, E-0244). A Grafana dashboard shows
+  the main ones, with traces and logs (`deploy/observability`, E-0246). The
   gRPC gateway does not exist yet (T-069).
 - **Benchmarks.** The real R-PERF-1 comparison on a 3-zone cluster: against
   Postgres with a synchronous standby.

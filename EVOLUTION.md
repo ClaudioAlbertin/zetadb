@@ -7491,7 +7491,135 @@ that its disk hung.
 - **The level stays INFO**, without a setting: below it there is nothing
   yet that an operator would want to turn on.
 
-## E-0244 · 2026-12-24 · Discovery · A request outlives the call that waits for it, in a subscription
+## E-0244 · 2026-12-24 · Decision · Traces are exported to a collector
+
+Affects: R-OBS-5, R-OBS-6, R-WIRE-6. Continues E-0242, closes T-111.
+
+The owner asked for traces in a collector, and approved the one setting this
+needs, its address (`--trace-collector`). The stages of E-0242 were sums; a trace
+needs to say when each happened, so a request now also keeps spans, if there is a
+collector.
+
+- **The node that the client asked exports the whole trace.** Another node
+  that ran the request sends its spans back with the answer
+  (`Request.want_spans`, `Timing.spans`). So one node decides, and once it knows
+  how long the request took: with each node deciding for itself, a slow request
+  would lack the half that explains it. Nor do clocks need to agree: the
+  other node's time is placed in the middle of the trip.
+- **What is exported is fixed**, without a setting for a rate: what the
+  application samples, and of the rest up to 50 slow requests and 5 others a
+  second. An application that wants more samples more.
+- **OpenTelemetry's own crates** encode, queue, batch and send. A first version
+  wrote OTLP's JSON itself, to spare the dependencies; the owner objected, and
+  the crates turned out to add six packages, since they take the HTTP client that
+  the server already has (`ureq`). Finished spans go straight to their batch
+  processor: their tracer decides about sampling at the start of a span, and ours
+  is made at the end.
+- **The cost.** Without a collector, one check per wait. With one, a request
+  allocates for its spans even if it is not exported, as only its end tells. That
+  is on the hot path, against R-EXEC-2, so R-OBS-6 says so, and was not measured
+  (T-112).
+- **Limits.** 128 spans for a request, of which the oldest go first, as what
+  took longest ends last. 16,384 spans queued or on their way: a trace that finds
+  no room is dropped whole. The batch processor has the same limit but does not
+  say what it drops, so the server counts what is out. A keyspace's name is cut
+  at 256 characters: a client may send any, and the queue is limited in spans, not
+  in bytes.
+- **`with_trace_id` became `with_trace`**: a span needs a parent and the
+  application's sampling decision, not the id alone. `Request.trace` went from 16
+  to 25 bytes.
+
+## E-0245 · 2026-12-24 · Decision · A library writes the metrics page, but does not count
+
+Affects: R-OBS-1.
+
+The server wrote Prometheus's text format itself, about 90 lines. The owner
+asked why it did not use a library, and whether one could be used at no cost to
+requests. `prometheus-client` can: its `Collector` takes values counted elsewhere
+and writes the same format as before.
+
+- **Counting stays ours.** With `prometheus-client`, a histogram takes a lock for
+  each request, and a counter is one number that all threads write to. The
+  `prometheus` crate has shared numbers too, and a lock to find the one for a
+  label. Zeta's are split among threads, and no request waits for another.
+- **Times are floating-point numbers now**, as everywhere in Prometheus. A sum of
+  nanoseconds is exact up to 104 days, and beyond that to 16 digits.
+- **The same buckets are written differently**: `le="1e-05"` instead of
+  `le="0.00001"`. Prometheus takes both for one number, a tool that compares
+  the text does not.
+- It adds three small packages.
+
+## E-0246 · 2026-12-24 · Decision · A Grafana dashboard, written by a script
+
+Affects: R-OBS-1, R-OBS-2, R-OBS-6.
+
+The owner asked for a dashboard with all the insights into Zeta. It is in
+`deploy/observability`, with the programs behind it and a small cluster, so that
+it can be seen without setting anything up.
+
+- **A script writes it.** Grafana's own format takes thousands of lines, which
+  nobody can review. The script has a few hundred, and one place for how
+  charts look.
+- **One form for nearly everything**: lines over time, of one size, titled with
+  the terms operators know. The exception is the time of an average request,
+  stacked by what it waited for. A first
+  version chose a form for each panel (a heatmap, bars, stacked areas) and
+  described each in its title; the owner found it inconsistent and hard to
+  read.
+- **Colored numbers on top** answer "is it well?": green, orange or red, before
+  their recent course. None turns a missing answer into a 0, which would be green
+  with every node down.
+- **Throughput counts clients' requests.** One that is sent on counts on both
+  nodes, and so does each step of a transaction: the sum was up to five times
+  what clients sent.
+- **Percentiles share a chart**, and a picker chooses the one that charts split
+  further show, instead of a chart for each.
+- **A node is compared with itself, never with another.** Prometheus asks each
+  at a different moment: a chart of how far followers trail their leader showed
+  1,300 entries for a healthy cluster, which was the seconds between two
+  answers.
+- **What it showed at once**: a range without a commit reported a lag since
+  1970. It now reports none. And an error of a new kind did not show: its
+  series started at the first one, and Prometheus sees no increase in that. An
+  operation in use now reports 0 for every error, at most 22 series each.
+
+## E-0247 · 2026-12-24 · Decision · A lost connection is a warning only if it lasts
+
+Affects: R-OBS-2, E-0243.
+
+Every line was held against the rule for its level. Most kept it; what changed:
+
+- **`lost the connection to a node` is INFO.** It came at once, so each planned
+  restart of a node raised a warning on every other. `cannot connect to a node`
+  is the warning, five seconds into the outage. Before, it was left out if the
+  loss had been logged. A node that takes connections and closes them gets it
+  too, and a link that keeps breaking is logged at most every 10 s.
+- **`waiting for every peer before founding the cluster` is WARN.** With a wrong
+  address among the peers a new node waits forever, and said so as if all were
+  well. It says so again only when another number of them has answered.
+- **A storage thread that cannot be started is logged then**, not when the node
+  stops.
+- **A collector that keeps failing and working again** logs that at most every
+  10 s, and storage work that keeps failing its error likewise.
+- **`slow request` stays INFO.** It explains one request, and one alone needs
+  nobody. Whether many are slow is for the metrics to say.
+
+## E-0248 · 2026-12-24 · Decision · Slow requests are logged at DEBUG, and the level is a setting
+
+Affects: R-OBS-2, R-OBS-5, R-K8S-4. Reverses two points of E-0243 and E-0247:
+that the level has no setting, and that `slow request` is INFO.
+
+The owner asked why slow requests are logged at all when they can be traced.
+With a collector the line says less than the trace does, and of fewer requests:
+one a second, not fifty.
+
+- **It is DEBUG now**, for a cluster without a collector, where nothing else
+  explains a single slow request.
+- **`--log-level` turns it on**: `error`, `warn`, `info` (the default) or
+  `debug`. Without a setting a DEBUG line could never be read.
+- **DEBUG is Zeta's only.** The libraries stay at INFO: some log each packet.
+
+## E-0249 · 2026-12-24 · Discovery · A request outlives the call that waits for it, in a subscription
 
 Affects: R-CDC-1, R-WIRE-6. Completes E-0235.
 

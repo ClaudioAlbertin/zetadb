@@ -373,14 +373,15 @@ async fn outcome(
         Ok(Ok(Answer { result, times: t })) => {
             // A thread may take it before this task goes on.
             let took = |from: Instant, to: Instant| to.saturating_duration_since(from);
-            trace::spent(Stage::Queue, took(queued, t.taken));
-            trace::spent(Stage::Commit, took(t.taken, t.committed));
-            trace::spent(Stage::Apply, took(t.committed.max(t.taken), t.applied));
+            trace::spent(Stage::Queue, queued, took(queued, t.taken));
+            trace::spent(Stage::Commit, t.taken, took(t.taken, t.committed));
+            let committed = t.committed.max(t.taken);
+            trace::spent(Stage::Apply, committed, took(committed, t.applied));
             result
         }
         // What it still waited for is not known: a majority, most likely.
         Ok(Err(_)) | Err(_) => {
-            trace::spent(Stage::Commit, queued.elapsed());
+            trace::spent(Stage::Commit, queued, queued.elapsed());
             return Err(unknown_outcome());
         }
     };

@@ -81,6 +81,8 @@ Other flags:
 | `--max-value-size SIZE` | The longest value a client may write, or compare with in a condition, e.g. `512KiB`, `2MiB`; 1 MiB by default, at most 1000 MiB (the most a protobuf message can carry with an equally long value to compare). The largest request and the memory for waiting requests grow with it. Give every node the same. It can change at any time with a rolling restart; until every node has it, a write near the limit may be taken by one node and refused by another. Lowering it leaves longer values that are already stored readable. A large value is copied several times in memory on each node, and holds up everything behind it on its connections, heartbeats between nodes included: one that takes longer than about a second to send can make the cluster change leaders, and never get through. Clients may need a longer deadline than 5 seconds. |
 | `--peer-service SVC --cluster-size N [--pod-name NAME]` | Instead of `--id` and `--peers`, for a StatefulSet: the node's id and its peers' addresses follow from the pod's name (by default `HOSTNAME`) and the headless service. The chart sets these. |
 | `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in process memory, and each node writes and fsyncs it as soon as it can, at most about 1280 log writes behind (`zeta_log_unsynced_bytes`); from 512 behind, new writes are slowed (the stage `pacing` of `zeta_request_stage_duration_seconds`). Writes are much faster. A graceful stop (SIGTERM, as in a rolling restart) writes everything to disk first, waiting up to 5 seconds, and records that in a `CLEAN` file in the data directory; it loses nothing unless the disk fails to answer in time, when the next start is treated as unclean. Acknowledged writes can be lost when a majority fails at once and at least one of those nodes stops uncleanly (a crash, an OOM kill, `kill -9`, a power loss): with three nodes, one node crashing while another is down or cut off. After an unclean stop, a node takes no part in elections until it has caught up from the leader, and reports not ready meanwhile; if no leader comes for ten election timeouts it votes again, so that a cluster most of whose nodes crashed can recover, accepting the loss. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
+| `--trace-collector URL` | Send [traces](#traces) to the OpenTelemetry collector at this address, e.g. `http://collector:4318`; none by default. |
+| `--log-level LEVEL` | Write [log](#logs) lines of this level and above: `error`, `warn`, `info` (the default) or `debug`. |
 
 What a node takes on, and how long it keeps things. The defaults suit most
 clusters; nodes may differ while you change them with a rolling restart:
@@ -169,7 +171,7 @@ The admin endpoint (port 8400) answers plain HTTP:
 |---|---|
 | `/healthz` | 200 while the process runs. It never checks replication, so a slow or cut-off node is not restarted for it. Use it for liveness. |
 | `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and is the only voter of its slot in every range (a node that replaced a lost disk is not ready until its old self is removed), and with `--ack memory` has recovered from an unclean stop; 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
-| `/metrics` | Prometheus metrics. |
+| `/metrics` | Prometheus metrics. [deploy/observability](../deploy/observability/README.md) has a Grafana dashboard for them, the traces and the logs, and a cluster to try it with. |
 | `/status` (or `/`) | A readable summary: the node, its ranges, their leaders and progress, and its storage. |
 
 ### Metrics
@@ -189,7 +191,7 @@ for each range on each node.
 | `zeta_range_voters{range}`, `zeta_range_live_voters{range}` | On the node that leads the range: how many replicas vote, and how many of them it hears from. Fewer live than voting means a replica is down or cut off; with only a bare majority left, the next failure stops the range. |
 | `zeta_range_term{range}` | Rises with each election. One that keeps rising means nodes lose touch with each other, or are held up for a second at a time. |
 | `zeta_range_commit_index{range}`, `zeta_range_applied_index{range}`, `zeta_range_last_index{range}` | The last log entry that a majority is known to hold, that this node has applied, and that it holds. |
-| `zeta_range_resolved_lag_seconds{range}` | How far the range's resolved timestamp trails the clock, and so how stale a change feed or a follower read of it can be. Normally about a second; growing values mean the range cannot advance, for example because it has no leader. |
+| `zeta_range_resolved_lag_seconds{range}` | How far the range's resolved timestamp trails the clock, and so how stale a change feed or a follower read of it can be. Normally about a second; growing values mean the range cannot advance, for example because it has no leader. Absent until the range's first commit reached the node. |
 | `zeta_peer_connected{peer}` | 1 while this node is connected to that other node, by its id. A node that was [removed](#routine-operations) has none. |
 | `zeta_recovering_ranges` | With `--ack memory`, how many of this node's ranges are still recovering from an unclean stop. The node is not ready until it is 0; one that stays above 0 means a range cannot reach its leader. |
 | `zeta_node_info{node,zone}`, `zeta_build_info{version}` | Always 1: which node this is, and what it runs. |
@@ -212,7 +214,7 @@ a node that cannot keep up.
 | Metric | Says |
 |---|---|
 | `zeta_request_duration_seconds{op}` | A histogram of the time from reading a request to its answer, by operation. A request forwarded from another node counts on both. |
-| `zeta_request_errors_total{op,code}` | Errors by operation and code. `not_leader` is routine: a client asked another node than the leader, and goes there next. |
+| `zeta_request_errors_total{op,code}` | Errors by operation and code, 0 included for operations in use. `not_leader` is routine: a client asked another node than the leader, and goes there next. |
 
 **Where does the time of a request go?**
 
@@ -305,6 +307,8 @@ allows.
 | `zeta_cross_retries_total` | Cross-range transactions started again, as each gave way to an older one that wanted the same keys. |
 | `zeta_cross_recoveries_total` | Recoveries of cross-range transactions this node started: after a step whose outcome it could not learn, for a transaction one gave way to, or for a lock whose holder seemed gone. A steady rise means contention between such transactions on the same keys, or coordinators losing touch with ranges. |
 | `zeta_log_unsynced_bytes` | With `--ack memory`, what this node has acknowledged but not yet made durable, which an unclean stop could take from it. |
+| `zeta_trace_spans_exported_total` | Spans of [traces](#traces) sent to the collector. |
+| `zeta_trace_spans_dropped_total{reason}` | Spans dropped: `queue_full` as 16,384 waited already, `collector` as it could not be reached or refused them, which the log explains. |
 
 ### Logs
 
@@ -317,15 +321,19 @@ slowing down.
 The levels say what to do:
 
 - `ERROR`: something is broken and needs you: a failed disk, a wrong setting.
-- `WARN`: the node goes on, but look into it if it lasts: `lost the connection
-  to a node`, `cannot connect to a node`, `refusing requests` (with the `reason`,
+- `WARN`: the node goes on, but look into it if it lasts: `cannot connect to a
+  node` (for five seconds or more), `waiting for every peer before founding the
+  cluster`, `refusing requests` (with the `reason`,
   as in `zeta_refused_total`, and how many it `refused` since the last such line), `the log's disk is slow`, `a replica thread was
-  held up`, or an unclean stop.
+  held up`, `this node was removed from the cluster`, or an unclean stop.
 - `INFO`: what the node does, to put other events in order: when it starts,
-  connects to a node, starts or stops `leading a range`, installs a copy of a
+  connects to a node or has `lost the connection to a node`, as in every
+  restart, starts or stops `leading a range`, installs a copy of a
   range, changes a range's members, and stops.
+- `DEBUG`: why single requests were slow (below), for a cluster without a
+  [trace](#traces) collector. It is written only with `--log-level debug`.
 
-A request that takes 100 ms or more is logged as `slow request`. Time spent
+A request that takes 100 ms or more is logged as `slow request`, at `DEBUG`. Time spent
 waiting for a timestamp that the reader asked for does not count. At most one a second is logged, and
 `skipped` says how many were not. The line has the operation (`op`), the
 `keyspace` and `range`, the time it took (`ms`) and what it was spent on
@@ -337,9 +345,39 @@ for the same `trace` in the log of that range's leader, if it was reached.
 
 A request that was sent on to another node says which (`sent_to`), how long that
 node took (`there_ms`) and on what (`there`); `stages` then has only the rest.
-The two nodes' lines share a `trace` id. An application can choose the id, so that its own traces and these lines
-lead to each other: `with_trace_id` in [Rust](client-rust.md#connecting),
-`WithTraceID` in [Go](client-go.md#connecting-contexts-and-deadlines).
+The two nodes' lines share a `trace` id, the id of the application's own trace
+if it says what that is (below).
+
+### Traces
+
+With `--trace-collector http://collector:4318`, nodes send traces of requests to
+an OpenTelemetry collector, or to anything that takes its protocol (OTLP over
+HTTP), such as Tempo or Jaeger. Give every node the same address.
+
+A trace shows when a request waited, for how long and for what: a span for each
+stage (named as in `zeta_request_stage_duration_seconds`), for each part of a
+batch or a transaction, and, if the request was sent on to another node, a
+`forward` span with a `run` span for what that node did: the rest of `forward`
+is the network. Up to 128 spans of a request are kept, the latest ones;
+`zeta.spans_left_out` says how many were not. A transaction that ran out of time
+names a range it still waited for (`zeta.no_answer_from_range`).
+
+A request's node decides which are sent:
+
+- those that are part of an application's own sampled trace, all of them. They
+  appear within that trace: see `with_trace` in [Rust](client-rust.md#connecting) and
+  `WithTrace` in [Go](client-go.md#connecting-contexts-and-deadlines);
+- those that are part of an application's trace that is not sampled, never;
+- of all others, up to 50 slow ones (100 ms or more) and 5 more
+  each second.
+
+The collector is never waited for: if it is slow or away, traces are dropped and
+counted, and the log says so when it starts and when it ends. For a collector that wants a token, set the
+standard variable `OTEL_EXPORTER_OTLP_HEADERS`, not a password in the address.
+The Helm chart has no value for that variable: there, give the nodes a collector
+in the cluster that adds the token. The certificate of an `https` address must be signed by a public authority.
+Traces hold the names of keyspaces and the addresses of clients, but no keys
+or values.
 
 ## Routine operations
 

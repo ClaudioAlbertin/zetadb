@@ -1,0 +1,36 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 5s
+
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    url: http://tempo:3200
+    jsonData:
+      # From a trace to the log line of the same request.
+      tracesToLogsV2:
+        datasourceUid: loki
+        customQuery: true
+        query: '{job="zeta"} |= "$${__trace.traceId}"'
+        spanStartTimeShift: -1m
+        spanEndTimeShift: 1m
+
+  - name: Loki
+    uid: loki
+    type: loki
+    url: http://loki:3100
+    jsonData:
+      # From a `slow request` line to its trace.
+      derivedFields:
+        - name: trace
+          matcherRegex: '\btrace"?[=:]"?([0-9a-f]{32})'
+          datasourceUid: tempo
+          url: "$${__value.raw}"
+          urlDisplayLabel: Show the trace

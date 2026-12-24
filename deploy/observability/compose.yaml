@@ -1,0 +1,98 @@
+# Grafana with Zeta's metrics (Prometheus), traces (Tempo)
+# and logs (Loki, collected by Alloy), and a cluster of three nodes under a
+# light load to look at. README.md says how to use it, also for a cluster of
+# your own.
+#
+# All of it is kept in memory and gone once it stops.
+name: zeta-observability
+
+x-zeta: &zeta
+  image: zeta:observability
+  build:
+    context: ../..
+    dockerfile: deploy/Dockerfile
+  labels: { zeta: node }
+  profiles: [demo]
+  tmpfs: ["/data:uid=65532,gid=65532,size=1536m"]
+  restart: unless-stopped
+
+services:
+  grafana:
+    image: grafana/grafana:13.4.1
+    # Without a login, so reachable from this machine only.
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/zeta.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+    tmpfs: ["/var/lib/grafana:uid=472,gid=0,size=256m"]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=24h
+      - --storage.tsdb.retention.size=300MB
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    tmpfs: ["/prometheus:uid=65534,gid=65534,size=512m"]
+    restart: unless-stopped
+
+  tempo:
+    image: grafana/tempo:3.1.2
+    command: [-config.file=/etc/tempo.yaml]
+    volumes: ["./tempo.yaml:/etc/tempo.yaml:ro"]
+    tmpfs: ["/var/tempo:uid=10001,gid=10001,size=512m"]
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.7.11
+    command: [-config.file=/etc/loki.yaml]
+    volumes: ["./loki.yaml:/etc/loki.yaml:ro"]
+    tmpfs: ["/loki:uid=10001,gid=10001,size=256m"]
+    restart: unless-stopped
+
+  alloy:
+    image: grafana/alloy:v1.23.0
+    command:
+      - run
+      - --storage.path=/tmp/alloy
+      - --disable-reporting
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./config.alloy:/etc/alloy/config.alloy:ro
+      # To read the logs of the containers labelled zeta=node.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    tmpfs: [/tmp/alloy]
+    restart: unless-stopped
+
+  zeta1:
+    <<: *zeta
+    command: --id 1 --peers 1=zeta1:7400,2=zeta2:7400,3=zeta3:7400 --listen 0.0.0.0:7400 --admin 0.0.0.0:8400 --data /data --ranges 3 --cache-mb 64 --trace-collector http://tempo:4318 --log-level debug
+
+  zeta2:
+    <<: *zeta
+    command: --id 2 --peers 1=zeta1:7400,2=zeta2:7400,3=zeta3:7400 --listen 0.0.0.0:7400 --admin 0.0.0.0:8400 --data /data --ranges 3 --cache-mb 64 --trace-collector http://tempo:4318 --log-level debug
+
+  zeta3:
+    <<: *zeta
+    command: --id 3 --peers 1=zeta1:7400,2=zeta2:7400,3=zeta3:7400 --listen 0.0.0.0:7400 --admin 0.0.0.0:8400 --data /data --ranges 3 --cache-mb 64 --trace-collector http://tempo:4318 --log-level debug
+
+  # Each kind of request in turn, two minutes each, for two hours. Then it
+  # ends, as what it writes stays, and /data is in memory.
+  load:
+    image: zeta-bench:observability
+    build:
+      context: ../..
+      dockerfile: deploy/bench.Dockerfile
+    profiles: [demo]
+    command: --target zeta --url zeta1:7400,zeta2:7400,zeta3:7400 --rate 100 --duration 120 --warmup 1 --connections 8 --records 10000 --value-size 256 --workload w5,w7,w8,w4,w2,w7z,w5,w7,w8,w4,w2,w7z,w5,w7,w8,w4,w2,w7z,w5,w7,w8,w4,w2,w7z,w5,w7,w8,w4,w2,w7z,w5,w7,w8,w4,w2,w7z,w5,w7,w8,w4,w2,w7z,w5,w7,w8,w4,w2,w7z,w5,w7,w8,w4,w2,w7z,w5,w7,w8,w4,w2,w7z
+    depends_on: [zeta1, zeta2, zeta3]

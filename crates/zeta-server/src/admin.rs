@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use prometheus_client::encoding::prometheus_text::CONTENT_TYPE;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -116,7 +117,7 @@ async fn serve(mut stream: TcpStream, ctx: &Arc<Ctx>) -> std::io::Result<()> {
             let ctx = ctx.clone();
             let page = tokio::task::spawn_blocking(move || prometheus::render(&ctx));
             let body = page.await.map_err(std::io::Error::other)?;
-            respond(&mut stream, 200, "text/plain; version=0.0.4", &body).await
+            respond(&mut stream, 200, CONTENT_TYPE, &body).await
         }
         "/status" | "/" => {
             let body = status(ctx);

@@ -44,7 +44,7 @@ pub use error::{DeleteError, Error, TxnFailure, TxnPart};
 pub use reads::{Scan, ScanCursor, ScanItem, ScanPage};
 pub use schema::{CreateIndex, CreateKeyspace};
 pub use subscribe::{Change, Cursor, Event, Subscribe, SubscribeFrom, Subscription, Watermark};
-pub use types::{ReadMode, Record, RecordKey, Timestamp, index_key};
+pub use types::{ReadMode, Record, RecordKey, Timestamp, TraceContext, index_key};
 pub use writes::{DeleteRange, Op, Txn, Write, WriteOutcome, kind};
 #[doc(hidden)]
 pub use zeta_core::tuple;
@@ -63,7 +63,7 @@ pub type Call<T, E = Error> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>
 /// A handle to a Zeta cluster. It is cheap to clone, and any number of tasks
 /// can use it at once: clones, and handles made with [`Client::with_timeout`],
 /// [`Client::with_read_mode`], [`Client::with_zone`] and
-/// [`Client::with_trace_id`], share its connections and session. The
+/// [`Client::with_trace`], share its connections and session. The
 /// connections close with the last of them.
 ///
 /// Every call ends after the client's timeout, 5 seconds unless
@@ -114,13 +114,14 @@ impl Client {
         }
     }
 
-    /// A handle whose requests carry `id`, the trace id of whatever they are
-    /// part of, as W3C Trace Context and OpenTelemetry have it. A node that
-    /// logs one of them as slow names it, so that the line can be found from
-    /// the trace, and the trace from the line.
-    pub fn with_trace_id(&self, id: [u8; 16]) -> Client {
+    /// A handle whose requests are part of `trace`. If it is sampled and the
+    /// cluster has a trace collector, what each request spent its time on is
+    /// added to it. A node that logs one of them as slow names the trace, so
+    /// that the line can be found from the trace, and the trace from the
+    /// line.
+    pub fn with_trace(&self, trace: TraceContext) -> Client {
         Client {
-            raw: self.raw.with_trace_id(id),
+            raw: self.raw.with_trace(trace),
         }
     }
 

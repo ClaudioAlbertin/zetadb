@@ -33,7 +33,7 @@ const (
 
 // Client is a handle to a Zeta cluster. Any number of goroutines can use it
 // at once. Handles made from it with [Client.WithTimeout],
-// [Client.WithReadMode], [Client.WithZone] and [Client.WithTraceID] share its
+// [Client.WithReadMode], [Client.WithZone] and [Client.WithTrace] share its
 // connections and session.
 type Client struct {
 	shared *shared
@@ -148,13 +148,29 @@ func (c *Client) WithZone(zone string) *Client {
 	return &h
 }
 
-// WithTraceID returns a handle whose requests carry id, the trace id of
-// whatever they are part of, as W3C Trace Context and OpenTelemetry have it. A
-// node that logs one of them as slow names it, so that the line can be found
-// from the trace, and the trace from the line.
-func (c *Client) WithTraceID(id [16]byte) *Client {
+// TraceContext says where a request belongs in the application's own tracing,
+// as W3C Trace Context and OpenTelemetry have it.
+type TraceContext struct {
+	TraceID [16]byte
+	// SpanID is the span that the request is made in.
+	SpanID [8]byte
+	// Sampled says whether the application records this trace.
+	Sampled bool
+}
+
+// WithTrace returns a handle whose requests are part of trace. If it is
+// sampled and the cluster has a trace collector, what each request spent its
+// time on is added to it. A node that logs one of them as slow names the
+// trace, so that the line can be found from the trace, and the trace from the
+// line.
+func (c *Client) WithTrace(trace TraceContext) *Client {
 	h := *c
-	h.trace = id[:]
+	h.trace = append(trace.TraceID[:], trace.SpanID[:]...)
+	if trace.Sampled {
+		h.trace = append(h.trace, 1)
+	} else {
+		h.trace = append(h.trace, 0)
+	}
 	return &h
 }
 

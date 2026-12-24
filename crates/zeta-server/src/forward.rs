@@ -212,7 +212,7 @@ impl Forwarder {
         }
         req.timeout_ms = left.as_millis().clamp(1, u32::MAX as u128) as u32;
         // So that the logs of both nodes name it alike (R-OBS-5).
-        req.trace = trace::id_to_wire(trace::id());
+        trace::current().pass_on(&mut req);
         let id = c.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         match c.pending.lock().expect("pending lock").as_mut() {
@@ -248,16 +248,16 @@ impl Forwarder {
             Ok(Ok(mut resp)) => {
                 // Between nodes only: not for the client.
                 let timing = resp.timing.take();
-                trace::answered_by(addr, start.elapsed(), timing.as_ref());
+                trace::answered_by(addr, start, timing.as_ref());
                 Ok(resp)
             }
             Ok(Err(_)) => {
-                trace::answered_by(addr, start.elapsed(), None);
+                trace::answered_by(addr, start, None);
                 self.drop_conn(addr, &c);
                 Err(unknown())
             }
             Err(_) => {
-                trace::answered_by(addr, start.elapsed(), None);
+                trace::answered_by(addr, start, None);
                 if let Some(m) = c.pending.lock().expect("pending lock").as_mut() {
                     m.remove(&id);
                 }

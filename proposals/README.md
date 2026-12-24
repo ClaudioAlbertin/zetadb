@@ -24,3 +24,4 @@ replaced.
 | [forget-markers.md](forget-markers.md) | Forgetting the markers of decided cross-range transactions: participants by age, the anchor after every participant resolved; questions for the owner | 2026-12-22 |
 | [cross-range-txns.md](cross-range-txns.md) | Cross-range transactions (M5): HLC, MVCC, parallel commit with intents, wait-die, recovery; the gated changes it needs | 2026-12-18 |
 | [client-api.md](client-api.md) | One shape for the Rust and Go client APIs before the first release: put, insert and update, options and builders, scans and feeds as loops; questions for the owner | 2026-12-24 |
+| [replica-placement.md](replica-placement.md) | More nodes than replicas: a replication factor, placement kept in the meta range, moving replicas, stages; questions for the owner | 2026-12-24 |

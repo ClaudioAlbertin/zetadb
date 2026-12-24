@@ -10,6 +10,8 @@
 //! SIGTERM or SIGINT stops it gracefully, handing leadership to a peer
 //! first (R-HA-4).
 
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::prelude::*;
 use zeta_server::{Config, Server};
 
 /// jemalloc rather than the system allocator: requests are allocated on
@@ -24,6 +26,7 @@ fn main() {
         ..Config::default()
     };
     let mut admin: Option<String> = None;
+    let mut log_level = LevelFilter::INFO;
     let (mut peer_service, mut cluster_size, mut pod_name) = (None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -105,6 +108,16 @@ fn main() {
                 )
             }
             "--pod-name" => pod_name = Some(val()),
+            "--trace-collector" => cfg.trace_collector = Some(val()),
+            "--log-level" => {
+                log_level = match val().as_str() {
+                    "error" => LevelFilter::ERROR,
+                    "warn" => LevelFilter::WARN,
+                    "info" => LevelFilter::INFO,
+                    "debug" => LevelFilter::DEBUG,
+                    _ => usage("bad --log-level: error, warn, info or debug"),
+                }
+            }
             "--ack" => {
                 cfg.ack = match val().as_str() {
                     "disk" => zeta_server::Ack::Disk,
@@ -141,7 +154,7 @@ fn main() {
         cfg.id = id;
         cfg.peers = peers;
     }
-    let log = init_logs();
+    let log = init_logs(log_level);
     cfg.zone = match zeta_server::zone::detect() {
         Ok(z) => z,
         Err(e) => {
@@ -213,26 +226,32 @@ fn millis(flag: &str, v: &str) -> u64 {
 
 /// Structured logs (R-OBS-2): one JSON object per line on stderr, written
 /// by a background thread. When it falls behind, lines are dropped rather
-/// than block the thread that logs.
-fn init_logs() -> tracing_appender::non_blocking::WorkerGuard {
+/// than block the thread that logs. Of the libraries, nothing below INFO: at
+/// DEBUG they log each packet.
+fn init_logs(level: LevelFilter) -> tracing_appender::non_blocking::WorkerGuard {
     let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .lossy(true)
         .buffered_lines_limit(10_000)
         .finish(std::io::stderr());
-    tracing_subscriber::fmt()
+    let which = tracing_subscriber::filter::Targets::new()
+        .with_default(level.min(LevelFilter::INFO))
+        .with_target("zeta", level);
+    let lines = tracing_subscriber::fmt::layer()
         .json()
         .flatten_event(true)
         .with_current_span(false)
         .with_span_list(false)
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(writer)
+        .with_writer(writer);
+    tracing_subscriber::registry()
+        .with(lines)
+        .with(which)
         .init();
     guard
 }
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cdc-retention-size SIZE] [--max-key-size SIZE] [--max-value-size SIZE] [--max-connections N] [--max-requests N] [--max-requests-per-connection N] [--max-waiting-size SIZE] [--max-feed-reads N] [--write-buffer-size SIZE] [--follower-log-size SIZE] [--history DURATION] [--scan-idle-timeout DURATION] [--scan-max-age DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cdc-retention-size SIZE] [--max-key-size SIZE] [--max-value-size SIZE] [--max-connections N] [--max-requests N] [--max-requests-per-connection N] [--max-waiting-size SIZE] [--max-feed-reads N] [--write-buffer-size SIZE] [--follower-log-size SIZE] [--history DURATION] [--scan-idle-timeout DURATION] [--scan-max-age DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--trace-collector URL] [--log-level error|warn|info|debug] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
     );
     std::process::exit(2)
 }
