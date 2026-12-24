@@ -273,22 +273,20 @@ details .in{padding:20px 22px 22px}
 
 
 /* engineering */
-.prin{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px 28px;margin-top:36px}
-.prin>div{padding-top:16px;border-top:1px solid var(--line)}
-.prin b{display:block;font-weight:600;font-size:17px;margin-bottom:4px}
-.prin span{font-size:15px;color:var(--mute)}
+.goal{display:grid;grid-template-columns:230px minmax(0,1fr);gap:20px 40px;margin-top:36px;padding-top:28px;border-top:1px solid var(--line)}
+.goal+.goal{margin-top:32px}
+.gt h3{font-size:21px;margin-bottom:6px}.gt p{font-size:15px;color:var(--mute)}
+.gi{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 36px}
+.gi b{display:block;font-weight:600;font-size:16px;line-height:1.75;margin-bottom:1px}.gi span{display:block;font-size:15px;color:var(--mute)}
 .dst{margin-top:36px;padding:26px 28px 28px;border:1px solid rgba(76,111,255,.45);border-radius:14px;background:linear-gradient(rgba(76,111,255,.1),rgba(76,111,255,.03))}
 .dst h3{font-size:20px;margin-bottom:8px}
 .dst p{max-width:48em;color:var(--mute);font-size:16px}
 .dst ul{list-style:none;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 28px;margin:20px 0 0;padding:0}
 .dst li{font-size:14.5px;color:var(--mute)}
 .dst li b{display:block;font-weight:600;font-size:15.5px;margin-bottom:3px;color:var(--paper)}
-.eng{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 44px;margin-top:10px}
-.eng h4{grid-column:1/-1;font:500 13px var(--mono);color:var(--acc);margin:32px 0 12px}
-.eng div{padding:15px 0 17px;border-top:1px solid var(--line)}
-.eng b{display:block;font-weight:600;font-size:16px;margin-bottom:3px}
-.eng span{color:var(--mute);font-size:15px}
-@media(max-width:760px){.prin,.dst ul,.eng{grid-template-columns:1fr}.prin{gap:16px}.dst{padding:20px 18px 22px}}
+@media(max-width:860px){.goal{grid-template-columns:1fr}}
+@media(max-width:760px){.dst ul{grid-template-columns:1fr}.dst{padding:20px 18px 22px}}
+@media(max-width:560px){.gi{grid-template-columns:1fr;gap:16px}}
 .stack{font:400 13px var(--mono);color:var(--dim);margin-top:28px}
 
 .more{font-size:14.5px;color:var(--mute);margin-top:24px}
@@ -602,31 +600,41 @@ for ev, err := range sub.Events(ctx) {
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
   <h2>The principles behind it.</h2>
-  <div class="prin">
-    <div><b>Keep it simple</b><span>No query planner, no second log, no helper services to run. Fewer parts that can stall, fail or need tuning.</span></div>
-    <div><b>Predictable over peak</b><span>A steady p99.9 beats a faster average. Every queue, retry and background job has a limit.</span></div>
-    <div><b>Explicit over magic</b><span>You name the key, the consistency and the transaction. The server never guesses.</span></div>
+  <div class="goal">
+    <div class="gt"><h3>Correct first</h3><p>What you're told is saved stays saved, and what you read is current.</p></div>
+    <div class="gi">
+      <div><b>Strong consistency by default</b><span>Every read sees every write confirmed before it, whichever client made it. There's nothing to switch on.</span></div>
+      <div><b>Transactions across nodes</b><span>Change any records together, wherever they live. Either all of it commits or none, with no central clock or coordinator.</span></div>
+      <div><b>Optimistic, never interactive</b><span>Read first, then send the whole transaction with the versions you saw. If one has changed, nothing is applied and you try again.</span></div>
+      <div><b>Proven consensus</b><span>Raft keeps the copies in agreement, through the same library that TiKV runs in production.</span></div>
+    </div>
+  </div>
+  <div class="goal">
+    <div class="gt"><h3>Fast, and steady</h3><p>A stable p99.9 beats a faster average.</p></div>
+    <div class="gi">
+      <div><b>Writes share the work</b><span>Writes that arrive together share one log entry and one disk sync, and nothing is logged twice. The busier it gets, the more each sync carries.</span></div>
+      <div><b>Hot records keep moving</b><span>The log holds operations, and every copy applies them in order. So many updates to one record can commit at once.</span></div>
+      <div><b>Reads ask one node</b><span>The leader of a range answers from its own copy. A lease makes sure no other node has taken over in the meantime.</span></div>
+      <div><b>Overload stays contained</b><span>Every queue, retry and background job has a limit. A full node turns requests away at once, instead of slowing down for everyone.</span></div>
+    </div>
+  </div>
+  <div class="goal">
+    <div class="gt"><h3>Simple to run</h3><p>Fewer parts to install, tune and look after.</p></div>
+    <div class="gi">
+      <div><b>One binary</b><span>Every node runs the same program, with no separate coordinator, timestamp service or failover tool.</span></div>
+      <div><b>Ready when it starts</b><span>Every setting has a safe default. On Kubernetes, one Helm chart brings up a cluster that finds its own nodes and spreads them over zones.</span></div>
+      <div><b>No schema migrations</b><span>Values are stored as you send them, so a new field needs no change in the database. A new index is there at once, and you fill it at your own pace.</span></div>
+      <div><b>Change feeds built in</b><span>The feed is updated in the same commit as the data, so the two can't drift apart. A consumer resumes where it stopped, on any node.</span></div>
+    </div>
   </div>
   <div class="dst">
-    <h3>Testable by construction</h3>
-    <p>The core of Zeta is deterministic. It has no clock, threads or network of its own, so the same input always gives the same result. Our tests use that to run the real code as a whole cluster inside one process, on a simulated network, disk and clock.</p>
+    <h3>Tested by deterministic simulation</h3>
+    <p>The core has no clock, threads or network of its own, so the same input always gives the same result. That lets our tests run the real code as a whole cluster inside one process, on a simulated network, disk and clock.</p>
     <ul>
       <li><b>It breaks everything</b>Crashes in the middle of a write, torn disk blocks, lost and delayed messages, split networks, drifting clocks.</li>
       <li><b>It checks everything</b>No confirmed write lost, no stale read, every copy identical, every result as a simple reference model predicts.</li>
       <li><b>It repeats anything</b>One seed decides every event. Run it again and the same cluster fails in the same way, step for step.</li>
     </ul>
-  </div>
-  <div class="eng">
-    <h4>Replication</h4>
-    <div><b>Multi-Raft</b><span>Data is divided into ranges, each its own Raft group with its own leader. Leaders spread over the nodes, so there's no single primary.</span></div>
-    <div><b>Operations in the log</b><span>The log holds requests, not results, and every replica applies them in the same order. Transactions within a range need no locks, so hot records stay fast.</span></div>
-    <div><b>Lease reads</b><span>A leader's lease ends before any other node could be elected. Until then it serves strong reads from its own copy, with no network round trip.</span></div>
-    <div><b>No clock service</b><span>Hybrid logical clocks order transactions across ranges, without atomic clocks or a timestamp server.</span></div>
-    <h4>Storage</h4>
-    <div><b>One log</b><span>The replication log is also the write-ahead log. A write is logged once per node, and one disk sync covers many ranges.</span></div>
-    <div><b>Its own LSM engine</b><span>Large values live in separate files, so compaction moves keys and small values only. It runs on a budget, to keep it out of your latency.</span></div>
-    <div><b>Versions by commit time</b><span>Every version carries its commit timestamp, so any replica can serve a consistent snapshot of a past moment.</span></div>
-    <div><b>Feeds from an index</b><span>Each keyspace keeps an index of its changes, updated in the same commit as the data. A consumer resumes from any replica.</span></div>
   </div>
   <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/EVOLUTION.md">every decision and why</a>.</p>
   <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
@@ -830,7 +838,7 @@ for ev, err := range sub.Events(ctx) {
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.08});
-    $$('.card,.pf,.lab,.mini div,.perf,.prin>div,.dst,.eng div').forEach(function(e){e.classList.add('rv');io.observe(e)})}
+    $$('.card,.pf,.lab,.mini div,.perf,.goal,.dst').forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
 </body>
