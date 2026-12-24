@@ -589,6 +589,13 @@ How to use it:
 
 ## Later
 
+- T-116 · 2026-12-24 · An insert in a transaction that leaves an existing
+  record in place and lets the rest go on, as SQL's `ON CONFLICT DO NOTHING`
+  does (R-API-1, R-TXN-8). Today a failed insert aborts everything, so it
+  takes a second transaction without the insert. Suggested: an option of
+  insert, `SkipIfExists()` in Go and `.skip_if_exists()` in Rust. Not
+  `IfNotExists`: a condition that does not hold aborts everywhere else. A key
+  taken in a unique index would still abort. The owner put it off.
 - T-062 · 2026-12-18 · Review how long history is kept: done (E-0152),
   scans hold their snapshots on the node serving their pages. Left: a
   scan whose node is lost partway gets only the 30 s window elsewhere;
