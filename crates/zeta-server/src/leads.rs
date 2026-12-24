@@ -53,27 +53,37 @@ impl Announced {
         }
     }
 
-    /// The range's last announcement, and when it was heard.
-    fn get(&self, range: u32) -> Option<(ipb::Led, Instant)> {
+    /// What `f` makes of the range's last announcement and when it was
+    /// heard; the default if there is none.
+    fn read<T: Default>(&self, range: u32, f: impl FnOnce(&ipb::Led, Instant) -> T) -> T {
         // Invariant: no code panics while holding this lock.
-        *self.ranges[range as usize]
+        let last = self.ranges[range as usize]
             .lock()
-            .expect("announced lock poisoned")
+            .expect("announced lock poisoned");
+        last.as_ref()
+            .map(|(led, at)| f(led, *at))
+            .unwrap_or_default()
     }
 
     /// The node that last announced itself as the range's leader, if
     /// lately; else 0.
     fn leader(&self, range: u32, now: Instant) -> u64 {
-        match self.get(range) {
-            Some((led, at)) if now.duration_since(at) < ANNOUNCED_FOR => led.node,
-            _ => 0,
-        }
+        self.read(range, |led, at| {
+            let lately = now.duration_since(at) < ANNOUNCED_FOR;
+            if lately { led.node } else { 0 }
+        })
     }
 
     /// The version of the directory the range has installed, as its leader
     /// last announced; 0 if none did. It never goes back.
     pub(crate) fn installed_version(&self, range: u32) -> u64 {
-        self.get(range).map_or(0, |(led, _)| led.catalog_version)
+        self.read(range, |led, _| led.catalog_version)
+    }
+
+    /// The slots of the nodes that hold the range, as its leader last
+    /// announced; empty if none did.
+    pub(crate) fn holders(&self, range: u32) -> Vec<u64> {
+        self.read(range, |led, _| led.holders.clone())
     }
 }
 
@@ -94,6 +104,17 @@ impl Ctx {
         } else {
             self.announced.leader(range, Instant::now())
         }
+    }
+
+    /// The slots of the nodes holding the range, as this node's replica
+    /// knows them.
+    fn holding(&self, range: u32) -> Vec<u64> {
+        // Invariant: no code panics while holding this lock.
+        let members = self.status[range as usize]
+            .members
+            .lock()
+            .expect("members lock poisoned");
+        holding(&members.0, &members.1)
     }
 
     /// The address of the node leading the range, if it is known and
@@ -117,6 +138,7 @@ pub(crate) async fn announce_leads(ctx: Arc<Ctx>) {
                 node: ctx.cfg.id,
                 term: ctx.status[range as usize].term.load(Ordering::Acquire),
                 catalog_version: ctx.dbs[range as usize].catalog_version(),
+                holders: ctx.holding(range),
             })
             // Still leading: or the term may be its successor's.
             .filter(|l| ctx.leads(l.range))
@@ -137,9 +159,34 @@ pub(crate) async fn announce_leads(ctx: Arc<Ctx>) {
     }
 }
 
+/// The slots of the nodes holding a range with these replicas: its voters',
+/// but not one with a learner too, which lost its data and is copying it
+/// again.
+fn holding(voters: &[u64], learners: &[u64]) -> Vec<u64> {
+    let copying = |slot: &u64| learners.iter().any(|l| slot_of(*l) == *slot);
+    let slots = voters.iter().map(|id| slot_of(*id));
+    let mut slots: Vec<u64> = slots.filter(|s| !copying(s)).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node that lost its data holds the range once its new replica
+    /// votes, whether or not the old one is out yet.
+    // spec: R-WIRE-2
+    #[test]
+    fn a_node_copying_its_data_does_not_hold_the_range() {
+        let new = 3 | 7 << zeta_replica::membership::SLOT_BITS;
+        assert_eq!(holding(&[1, 2, 3], &[]), [1, 2, 3]);
+        assert_eq!(holding(&[1, 2, 3], &[4]), [1, 2, 3]);
+        assert_eq!(holding(&[1, 2, 3], &[new]), [1, 2]);
+        assert_eq!(holding(&[1, 2, 3, new], &[]), [1, 2, 3]);
+        assert_eq!(holding(&[1, 2, new], &[]), [1, 2, 3]);
+    }
 
     fn led(range: u32, node: u64, term: u64) -> ipb::Leads {
         ipb::Leads {
@@ -148,6 +195,7 @@ mod tests {
                 node,
                 term,
                 catalog_version: term,
+                holders: vec![node],
             }],
         }
     }
@@ -165,6 +213,7 @@ mod tests {
         assert_eq!(a.leader(1, now()), 2);
         a.hear(led(1, 3, 6));
         assert_eq!((a.leader(1, now()), a.installed_version(1)), (3, 6));
+        assert_eq!((a.holders(1), a.holders(0)), (vec![3], vec![]));
         a.hear(led(2, 3, 6));
         assert_eq!(a.leader(0, now()), 0);
         // It has not repeated it, and what is installed stays installed.

@@ -742,12 +742,18 @@ async fn topology(
             keyspace: k,
         })
         .collect();
+    let holders = (0..ctx.cfg.all_ranges())
+        .map(|r| pb::Holders {
+            slots: ctx.announced.holders(r),
+        })
+        .collect();
     let topology = pb::TopologyResponse {
         ranges: ctx.cfg.all_ranges(),
         leaders,
         placements,
         max_request_bytes: ctx.cfg.max_request_bytes() as u64,
         leads,
+        holders,
     };
     Ok(response(0, pb::response::Result::Topology(topology)))
 }

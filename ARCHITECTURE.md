@@ -154,7 +154,7 @@ flowchart TD
   REQ["client request"] --> MAP["map the keyspace to its range<br/>(cached, topology request on a miss)"]
   MAP --> KIND{"kind of request?"}
   KIND -->|"write, transaction, strong read,<br/>schema change"| LDR["send to the range's leader<br/>(the client's leader hint)"]
-  KIND -->|"session, bounded or as_of read,<br/>change feed page"| ANY["send to the next node in turn,<br/>or the next live node in the<br/>client's zone, with one"]
+  KIND -->|"session, bounded or as_of read,<br/>change feed page"| ANY["send to the next live node holding<br/>the range, in the client's zone if<br/>one there does"]
   LDR --> SRV{"does this node<br/>lead the range?"}
   SRV -->|"yes"| RUN["serve it"]
   SRV -->|"no, no_forward set"| NL["answer NOT_LEADER<br/>with the leader's address"]
@@ -165,7 +165,9 @@ flowchart TD
 A client (`zeta-client`, or the Go one, §2.1) keeps one multiplexed connection per node,
 a leader hint and a session per range, and its session timestamp
 (R-CONS-6). It follows `NOT_LEADER` redirects, retries what is safe to
-retry, and turns change feed pages into subscriptions (R-CDC-1). Reads
+retry, and turns change feed pages into subscriptions (R-CDC-1). Which
+nodes hold a range it learns from the topology answer, on connecting and
+with its list of live nodes (E-0258). Reads
 from the client's zone are E-0155. A scan sent to any node sends all its
 pages, the first included, to one node, picked by a hash of the scan
 request, because that node holds the scan's snapshot (E-0152).
@@ -180,7 +182,9 @@ On the server side, three rules say where a request goes (`leads.rs`,
    leader where it is, with a topology request.
 
 - Leaders announce themselves: each tells every node which ranges it
-  leads, their terms, and which directory version each range has installed.
+  leads, their terms, which nodes hold them (their voters, except one that
+  lost its data and is copying it), and which directory version each range
+  has installed.
   It does so when it starts to lead a range, when one of them installs
   keyspaces, when a link to a node comes up, and once a second. Of two
   announcements for a range, the one of the later term counts, for 3
@@ -198,6 +202,7 @@ On the server side, three rules say where a request goes (`leads.rs`,
   server and client, given a lookup of keyspace ranges. Schema changes
   and unknown keyspaces go to the meta range.
 - A topology request returns the range count, the known leaders, which
+  nodes hold each range (as its leader announced), which
   ranges the node leads itself, and the largest request it takes. It may
   also name up to 64 keyspaces; the answer gives each one's range as the
   node's directory knows it. The meta range's leader first makes sure
@@ -862,7 +867,8 @@ flowchart TD
   commit timestamp, a write's the range's commit timestamp after it
   applied, a cross-range transaction's its commit timestamp.
 - The client keeps the highest timestamp it has seen, over all ranges, as
-  its session timestamp. It sends non-strong reads to each node in turn
+  its session timestamp. It sends non-strong reads to the nodes holding
+  the range in turn
   and follows redirects as for any request.
 - `MAX_CLOCK_JUMP_MS` is 500 (`hlc.rs`).
 
@@ -1587,7 +1593,7 @@ read. A node reads at most four pages at once and answers others
 #### Subscriptions over several keyspaces (client `subscribe`)
 
 The client's `subscribe` reads several keyspaces a page at a time (256
-entries per page), each page from the next node in turn. It polls with a
+entries per page), each page from the next node in turn that holds the range. It polls with a
 pause doubling up to 200 ms while nothing comes. One page at most is read at a
 time, in a task of its own: a caller that gives up on an event before the page
 is here leaves it to the next call (E-0249).
@@ -1774,7 +1780,7 @@ a varint takes 8 or 9 bytes.
 | `txn` | 19 | may carry an `Origin` |
 | `register_session` | 20 | |
 | `add` | 21 | `delta`, `min`, `max` (§3.9) |
-| `topology` | 22 | range count, leaders, keyspace ranges |
+| `topology` | 22 | range count, leaders, nodes holding each range, keyspace ranges |
 | `cross` | 23 | between nodes only: a step of a cross-range transaction |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
 | `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone |

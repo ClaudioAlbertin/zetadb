@@ -145,6 +145,9 @@ message Led {
   // The directory version whose keyspaces the range has installed
   // (R-PART-6).
   uint64 catalog_version = 4;
+  // The slots of the nodes that hold the range: its voters', but not one
+  // that lost its data and is copying it again.
+  repeated uint64 holders = 5;
 }
 
 // The first frame a node sends on a connection to a peer. The peer accepts

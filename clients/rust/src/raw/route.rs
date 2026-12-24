@@ -38,6 +38,7 @@ impl Client {
             .map(|r| t.leaders.get(r).filter(|a| !a.is_empty()).cloned())
             .collect();
         *self.shared.leaders.lock().expect("client lock") = leaders;
+        self.learn_holders(t.holders);
         self.shared.ranges.store(t.ranges, Ordering::Relaxed);
         Ok(())
     }
@@ -101,7 +102,10 @@ impl Client {
     /// is tried again until the deadline, as the request itself would be.
     async fn look_up(&self, keyspace: &str, deadline: Instant) -> Result<(), Error> {
         let t = loop {
-            let e = match self.ask_placement(keyspace, deadline).await {
+            let e = match self
+                .ask_topology(vec![keyspace.to_string()], deadline)
+                .await
+            {
                 Ok(t) => break t,
                 Err(e) => e,
             };
@@ -124,9 +128,9 @@ impl Client {
         Ok(())
     }
 
-    async fn ask_placement(
+    async fn ask_topology(
         &self,
-        keyspace: &str,
+        keyspaces: Vec<String>,
         deadline: Instant,
     ) -> Result<pb::TopologyResponse, Error> {
         let c = self
@@ -136,9 +140,7 @@ impl Client {
         if left.is_zero() {
             return Err(Error::DeadlineExceeded);
         }
-        let op = pb::request::Op::Topology(pb::TopologyRequest {
-            keyspaces: vec![keyspace.to_string()],
-        });
+        let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces });
         match c.call(op, None, None, Bytes::new(), left).await {
             Ok((pb::response::Result::Topology(t), _)) => Ok(t),
             Ok(_) => Err(unavailable("unexpected response to a topology request")),
@@ -319,20 +321,22 @@ impl Client {
         spread: bool,
         deadline: Instant,
     ) -> Result<(pb::response::Result, u64), Error> {
-        let to = spread.then(|| self.pick_node(&op));
+        let to = spread.then(|| self.pick_node(&op, range));
         self.send_to(op, range, None, read, to, deadline, &mut false)
             .await
     }
 
-    /// A node for a read that any replica may serve: a live one in the
-    /// client's zone, else any live one, in turn; a seed until they have been
-    /// listed. Lists them again now and then, while there are such reads.
+    /// A node for a read that any replica of `range` may serve: a live one
+    /// holding it in the client's zone, else any live one holding it, in turn.
+    /// If none is known to hold it, any live node, which passes the read on; a
+    /// seed until they have been listed. Lists them again now and then, while
+    /// there are such reads.
     ///
     /// All pages of one scan go to one node, picked from what the scan asks
     /// for: the node that served the first page holds the snapshot's history
     /// while the scan runs (E-0152). Another node coming or going does not
     /// change which.
-    fn pick_node(&self, op: &pb::request::Op) -> String {
+    fn pick_node(&self, op: &pb::request::Op, range: u32) -> String {
         let mut nodes = self.shared.nodes.lock().expect("client lock");
         let now = Instant::now();
         if nodes.due <= now {
@@ -340,14 +344,17 @@ impl Client {
             let c = self.with_timeout(LIST_NODES_EVERY);
             tokio::spawn(async move { c.list_nodes().await });
         }
-        let near = |n: &&(String, String)| self.zone.as_deref().is_none_or(|z| n.1 == z);
-        let mut from: Vec<&String> = nodes.list.iter().filter(near).map(|n| &n.0).collect();
-        if from.is_empty() {
-            from = nodes.list.iter().map(|n| &n.0).collect();
+        let holders = nodes.holders.get(range as usize).map(|h| &h.slots);
+        // The best nodes there are: holding the range and near, only holding
+        // it, only near, any.
+        let mut kinds: [Vec<&String>; 4] = Default::default();
+        for n in &nodes.list {
+            let holds = holders.is_some_and(|h| h.contains(&n.slot));
+            let near = self.zone.as_deref().is_none_or(|z| n.zone == z);
+            kinds[usize::from(!holds) * 2 + usize::from(!near)].push(&n.addr);
         }
-        if from.is_empty() {
-            from = self.shared.seeds.iter().collect();
-        }
+        let best = kinds.into_iter().find(|k| !k.is_empty());
+        let from = best.unwrap_or_else(|| self.shared.seeds.iter().collect());
         let picked = match op {
             pb::request::Op::Scan(s) => {
                 let mut fields = s.clone();
@@ -371,17 +378,33 @@ impl Client {
         picked.expect("a node").clone()
     }
 
-    /// Learn which nodes are live. After an error, the last list stands.
+    /// Learn which nodes are live, and what they hold. After an error, what
+    /// was known stands.
     async fn list_nodes(&self) {
+        let deadline = Instant::now() + LIST_NODES_EVERY;
         let Ok(nodes) = self.nodes().await else {
             return;
         };
         let live = nodes
             .into_iter()
             .filter(|n| n.live && !n.removed && !n.addr.is_empty())
-            .map(|n| (n.addr, n.zone))
             .collect();
         self.shared.nodes.lock().expect("client lock").list = live;
+        if let Ok(t) = self.ask_topology(vec![], deadline).await {
+            self.learn_holders(t.holders);
+        }
+    }
+
+    /// Take in which nodes hold each range. Of a range the node asked could
+    /// not tell, what was known stands.
+    fn learn_holders(&self, mut holders: Vec<pb::Holders>) {
+        let mut nodes = self.shared.nodes.lock().expect("client lock");
+        for (new, old) in holders.iter_mut().zip(&mut nodes.holders) {
+            if new.slots.is_empty() {
+                std::mem::swap(new, old);
+            }
+        }
+        nodes.holders = holders;
     }
 
     #[allow(clippy::too_many_arguments)]

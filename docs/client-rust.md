@@ -795,8 +795,8 @@ history is kept for about 30 seconds, unless the operator sets another time
 
 ### Reading from your own zone
 
-Non-strong reads are spread over the cluster's live nodes. To send them to
-the nodes in the zone your application runs in instead, which is cheaper and
+Non-strong reads are spread over the live nodes that hold the data. To send
+them to those in the zone your application runs in instead, which is cheaper and
 faster in most clouds, name the zone:
 
 ```rust
@@ -805,8 +805,8 @@ let db = db.with_zone(&std::env::var("ZETA_ZONE").unwrap_or_default());
 
 The client follows the cluster: while it sends such reads, it lists the nodes
 again every 10 seconds, so a node that joins, leaves or fails is noticed
-within about that time. With an empty zone, or while no node in it is live,
-reads go to any live node. Strong reads always go to the leader.
+within about that time. With an empty zone, or while no live node in it holds
+the data, reads go to any live node that does. Strong reads always go to the leader.
 
 ### The one anomaly across ranges
 

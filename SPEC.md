@@ -568,11 +568,12 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 
   - [PROPOSED] **Nearest** (E-0155). A client sends reads in every mode
     but `strong` to the live nodes, as the meta range's leader lists them
-    (R-K8S-3), in turn. One told the zone it runs in sends them to the live
-    nodes of that zone, while there are any. It lists the nodes again every
-    10 s while it sends such reads, and uses its seeds until it has the
-    first list. A node
-    there that is not fresh enough sends the read on to the leader.
+    (R-K8S-3), that hold the range (R-WIRE-2), in turn. One told the zone it
+    runs in sends them to those in that zone, while there are any. While no
+    live node is known to hold the range, any will do. It lists the nodes
+    again every 10 s while it sends such reads, and uses its seeds until it
+    has the first list. A node that is not fresh enough, or does not hold
+    the range, sends the read on to the leader.
 
 - **R-CONS-4** **Non-strong reads are always consistent snapshots.** They are
   never torn or partially applied, even across ranges. Staleness is always
@@ -704,6 +705,11 @@ keeps the guarantee of R-CONS-1.
     each change and once a second (E-0256). About a keyspace it does not
     know, it asks the meta range's leader where that is, and forwards the
     request there.
+  - A node also tells clients which nodes hold each range, as the leaders
+    announce it (E-0258). A client sends what any replica may serve (reads
+    that need not be strong, change feeds) to a live one of those, in its
+    own zone if it can. One that knows less sends it to any live node,
+    which serves it or passes it on.
   - A forwarded request keeps its deadline and its origin (R-API-6). If
     the forwarding node loses its connection to the leader after sending,
     the outcome is unknown, as for any request (R-API-5). One that cannot

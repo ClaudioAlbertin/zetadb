@@ -47,6 +47,7 @@ func (c *Client) topology(ctx context.Context, deadline time.Time) error {
 	c.shared.mu.Lock()
 	defer c.shared.mu.Unlock()
 	c.shared.leaders = leaders
+	c.shared.learnHolders(t.GetHolders())
 	return nil
 }
 
@@ -353,19 +354,21 @@ func (c *Client) sendRead(ctx context.Context, keyspace string, req *pb.Request)
 	}
 	to := ""
 	if spread {
-		to = c.pickNode(req.GetScan())
+		to = c.pickNode(rng, req.GetScan())
 	}
 	return c.sendTo(ctx, req, rng, to, deadline, new(bool))
 }
 
-// pickNode returns a node for a read any replica may serve: a live one in the
-// client's zone, else any live one, in turn; a seed until they have been
-// listed. It lists them again now and then, while there are such reads.
+// pickNode returns a node for a read any replica of range rng may serve: a
+// live one holding it in the client's zone, else any live one holding it, in
+// turn. If none is known to hold it, any live node, which passes the read on; a
+// seed until they have been listed. It lists them again now and then, while
+// there are such reads.
 //
 // All pages of one scan go to one node, picked from what the scan asks for:
 // the node that served the first page holds the snapshot's history while the
 // scan runs (E-0152). Another node coming or going does not change which.
-func (c *Client) pickNode(scan *pb.ScanRequest) string {
+func (c *Client) pickNode(rng uint32, scan *pb.ScanRequest) string {
 	s := c.shared
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -373,18 +376,29 @@ func (c *Client) pickNode(scan *pb.ScanRequest) string {
 		s.listDue = now.Add(listNodesEvery)
 		go c.listNodes()
 	}
-	var nodes, near []string
-	for _, n := range s.live {
-		nodes = append(nodes, n.Addr)
-		if n.Zone == c.zone {
-			near = append(near, n.Addr)
-		}
+	var holders []uint64
+	if int(rng) < len(s.holders) {
+		holders = s.holders[rng].GetSlots()
 	}
-	switch {
-	case c.zone != "" && len(near) > 0:
-		nodes = near
-	case len(nodes) == 0:
-		nodes = s.seeds
+	// The best nodes there are: holding the range and near, only holding it,
+	// only near, any.
+	var kinds [4][]string
+	for _, n := range s.live {
+		kind := 0
+		if !slices.Contains(holders, n.Slot) {
+			kind += 2
+		}
+		if c.zone != "" && n.Zone != c.zone {
+			kind++
+		}
+		kinds[kind] = append(kinds[kind], n.Addr)
+	}
+	nodes := s.seeds
+	for _, k := range kinds {
+		if len(k) > 0 {
+			nodes = k
+			break
+		}
 	}
 	if scan == nil {
 		s.nextSeed++
@@ -408,8 +422,8 @@ func scanHash(fields []byte, addr string) uint64 {
 	return h.Sum64()
 }
 
-// listNodes learns which nodes are live. After an error, the last list
-// stands.
+// listNodes learns which nodes are live, and what they hold. After an error,
+// what was known stands.
 func (c *Client) listNodes() {
 	ctx, cancel := context.WithTimeout(context.Background(), listNodesEvery)
 	defer cancel()
@@ -419,8 +433,26 @@ func (c *Client) listNodes() {
 	}
 	nodes = slices.DeleteFunc(nodes, func(n Node) bool { return !n.Live || n.Removed || n.Addr == "" })
 	c.shared.mu.Lock()
-	defer c.shared.mu.Unlock()
 	c.shared.live = nodes
+	c.shared.mu.Unlock()
+	t, err := c.askTopology(ctx, time.Now().Add(listNodesEvery))
+	if err != nil {
+		return
+	}
+	c.shared.mu.Lock()
+	defer c.shared.mu.Unlock()
+	c.shared.learnHolders(t.GetHolders())
+}
+
+// learnHolders takes in which nodes hold each range. Of a range the node asked
+// could not tell, what was known stands. The caller holds the lock.
+func (s *shared) learnHolders(holders []*pb.Holders) {
+	for r := range min(len(holders), len(s.holders)) {
+		if len(holders[r].GetSlots()) == 0 {
+			holders[r] = s.holders[r]
+		}
+	}
+	s.holders = holders
 }
 
 // send sends a request to range rng's leader: see sendTo.

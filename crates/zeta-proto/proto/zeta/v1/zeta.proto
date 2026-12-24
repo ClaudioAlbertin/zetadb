@@ -421,6 +421,14 @@ message TopologyResponse {
   // the leader. With a keyspace it does not know, the node first makes
   // sure that it still leads the meta range, and says no if it cannot.
   repeated bool leads = 5;
+  // The nodes that hold each range, to which reads that need not be strong,
+  // scans and change feeds best go. Any other node passes them on.
+  repeated Holders holders = 6;
+}
+
+message Holders {
+  // As `Node.slot`; empty if unknown.
+  repeated uint64 slots = 1;
 }
 
 message Placement {

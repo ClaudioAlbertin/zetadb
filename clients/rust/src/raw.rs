@@ -96,7 +96,7 @@ struct Shared {
     /// (R-CONS-6).
     session_ts: AtomicU64,
     next_seed: AtomicUsize,
-    /// The live nodes, to which reads that need not be strong go.
+    /// The live nodes and what they hold, for reads that need not be strong.
     nodes: Mutex<LiveNodes>,
     /// The cluster's ranges, learned on connecting.
     ranges: AtomicU32,
@@ -118,8 +118,9 @@ struct Shared {
 
 /// The cluster's live nodes, as last listed; none until they have been.
 struct LiveNodes {
-    /// Each one's address and zone.
-    list: Vec<(String, String)>,
+    list: Vec<Node>,
+    /// The slots of the nodes holding each range; empty if unknown.
+    holders: Vec<pb::Holders>,
     /// When to list them again.
     due: Instant,
 }
@@ -153,6 +154,7 @@ impl Client {
                 next_seed: AtomicUsize::new(0),
                 nodes: Mutex::new(LiveNodes {
                     list: Vec::new(),
+                    holders: Vec::new(),
                     due: Instant::now(),
                 }),
                 session_ts: AtomicU64::new(0),
@@ -255,7 +257,8 @@ impl Client {
     }
 
     /// A handle whose reads in every mode but `Strong` go to the live nodes
-    /// in `zone`, while there are any (R-CONS-3); with an empty zone, to any.
+    /// in `zone` that hold the data, while there are any (R-CONS-3); with an
+    /// empty zone, to any that do.
     pub fn with_zone(&self, zone: &str) -> Client {
         Client {
             zone: (!zone.is_empty()).then(|| zone.into()),
@@ -740,6 +743,7 @@ pub(crate) mod tests {
                                 leaders: vec![addr.to_string(); 2],
                                 leads: vec![true; 2],
                                 max_request_bytes: 0,
+                                holders: vec![],
                                 placements: t
                                     .keyspaces
                                     .into_iter()
@@ -1187,24 +1191,37 @@ pub(crate) mod tests {
     }
 
     /// Reads that need not be strong go to every live node, not only to the
-    /// seeds, and with a zone to those in it. Both follow the cluster.
-    // spec: R-CONS-3
+    /// seeds, and with a zone to those in it; but to one holding the range
+    /// before any other. All follow the cluster.
+    // spec: R-CONS-3, R-WIRE-2
     #[tokio::test]
     async fn relaxed_reads_follow_the_live_nodes() {
         let list = Arc::new(Mutex::new(Vec::<pb::Node>::new()));
+        let holders = Arc::new(Mutex::new([Vec::<u64>::new(), Vec::new()]));
         let gets: [Arc<AtomicU32>; 3] = Default::default();
         let mut addrs = Vec::new();
         for (i, zone) in ["a", "b", "b"].into_iter().enumerate() {
-            let (nodes, count) = (list.clone(), gets[i].clone());
-            let addr = fake_server(move |op| match op {
-                pb::request::Op::Nodes(_) => pb::response::Result::Nodes(pb::NodesResponse {
-                    nodes: nodes.lock().unwrap().clone(),
-                }),
-                _ => {
-                    count.fetch_add(1, Ordering::Relaxed);
-                    pb::response::Result::Get(pb::GetResponse { record: None })
-                }
-            })
+            let (nodes, count, holders) = (list.clone(), gets[i].clone(), holders.clone());
+            let addr = fake_node(
+                move |op| {
+                    Some(match op {
+                        pb::request::Op::Nodes(_) => {
+                            pb::response::Result::Nodes(pb::NodesResponse {
+                                nodes: nodes.lock().unwrap().clone(),
+                            })
+                        }
+                        _ => {
+                            count.fetch_add(1, Ordering::Relaxed);
+                            pb::response::Result::Get(pb::GetResponse { record: None })
+                        }
+                    })
+                },
+                move |t| {
+                    let now = holders.lock().unwrap().clone();
+                    t.holders = now.map(|slots| pb::Holders { slots }).into();
+                    true
+                },
+            )
             .await;
             addrs.push(addr);
             list.lock().unwrap().push(pb::Node {
@@ -1217,17 +1234,18 @@ pub(crate) mod tests {
         }
         let c = Client::connect(addrs[0]).await.unwrap();
         let c = c.with_read_mode(ReadMode::Session);
-        // The nodes that 30 reads reach, once the list has come.
-        let reached = async |c: &Client| {
+        // The nodes that 30 reads of a keyspace reach, once the list has come.
+        let reached_for = async |c: &Client, ks: &str| {
             c.shared.nodes.lock().unwrap().due = Instant::now();
-            c.get("k", &tuple![1]).await.unwrap();
+            c.get(ks, &tuple![1]).await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
             gets.iter().for_each(|n| n.store(0, Ordering::Relaxed));
             for _ in 0..30 {
-                c.get("k", &tuple![1]).await.unwrap();
+                c.get(ks, &tuple![1]).await.unwrap();
             }
             [0, 1, 2].map(|i| gets[i].load(Ordering::Relaxed))
         };
+        let reached = async |c: &Client| reached_for(c, "k").await;
         assert_eq!(reached(&c).await, [10, 10, 10]);
         let near = c.with_zone("b");
         assert_eq!(reached(&near).await, [0, 15, 15]);
@@ -1238,6 +1256,33 @@ pub(crate) mod tests {
         assert_eq!(reached(&near).await, [30, 0, 0], "none near: any live one");
         list.lock().unwrap()[1].live = true;
         assert_eq!(reached(&near).await, [0, 30, 0]);
+        list.lock().unwrap()[2].removed = false;
+        *holders.lock().unwrap() = [vec![1, 3], vec![2]];
+        assert_eq!(reached(&c).await, [15, 0, 15]);
+        assert_eq!(reached(&near).await, [0, 0, 30]);
+        assert_eq!(reached_for(&c, "far").await, [0, 30, 0], "another range");
+        // Scans and change feeds too. What they answer does not matter.
+        let scan = ScanRequest::prefix("far", None, tuple![], 10);
+        let feed = ChangesRequest {
+            keyspace: "far".into(),
+            start: Bound::Unbounded,
+            end: Bound::Unbounded,
+            from: zeta_core::ChangesFrom::Beginning,
+            limit: 10,
+            upto: None,
+        };
+        for _ in 0..5 {
+            let _ = c.scan(&scan).await;
+            let _ = c.changes(&feed).await;
+        }
+        let all = [0, 1, 2].map(|i| gets[i].load(Ordering::Relaxed));
+        assert_eq!(all, [0, 40, 0], "scans and feeds");
+        *holders.lock().unwrap() = Default::default();
+        assert_eq!(reached(&c).await, [15, 0, 15], "a node that cannot tell");
+        *holders.lock().unwrap() = [vec![1], vec![2]];
+        assert_eq!(reached(&near).await, [30, 0, 0], "holding it before near");
+        list.lock().unwrap()[0].live = false;
+        assert_eq!(reached(&near).await, [0, 15, 15], "no holder: any near one");
     }
 
     /// A connection that brings no answers is given up on, though every call

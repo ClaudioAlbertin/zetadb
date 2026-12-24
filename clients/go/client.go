@@ -61,7 +61,9 @@ type shared struct {
 	// live holds the cluster's live nodes, as last listed, to which reads
 	// that need not be strong go; none until they have been. listDue is when
 	// to list them again.
-	live    []Node
+	live []Node
+	// holders are the nodes that hold each range; empty if unknown.
+	holders []*pb.Holders
 	listDue time.Time
 	// conns holds the open connections, and dials those being opened, by
 	// node address.
@@ -141,7 +143,8 @@ func (c *Client) WithTimeout(d time.Duration) *Client {
 
 // WithZone returns a handle whose reads in every mode but strong go to the
 // live nodes in zone, the zone this client runs in, which are nearest. While
-// there are none, or if the zone is empty, they go to any live node.
+// none there holds the data, or if the zone is empty, they go to any live node
+// that does.
 func (c *Client) WithZone(zone string) *Client {
 	h := *c
 	h.zone = zone

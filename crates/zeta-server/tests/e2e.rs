@@ -1472,6 +1472,25 @@ async fn raw_call_retrying(
     panic!("no leader for 2 s");
 }
 
+/// Wait until the node says that these nodes hold each range (R-WIRE-2).
+async fn wait_for_holders(addr: std::net::SocketAddr, want: &[Vec<u64>]) {
+    use zeta_proto::pb;
+    let ask = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
+    let mut holders = Vec::new();
+    for _ in 0..500 {
+        let r = raw_call(addr, None, ask.clone()).await;
+        let Some(pb::response::Result::Topology(t)) = r.result else {
+            panic!("{r:?}");
+        };
+        holders = t.holders.into_iter().map(|h| h.slots).collect();
+        if holders == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(holders, want);
+}
+
 /// A client that does not follow leaders is served by any node: each
 /// forwards a request to its range's leader once. One that asks for
 /// redirects gets them.
@@ -1595,6 +1614,10 @@ async fn any_node_forwards_to_the_range_leader() {
                 assert!(nowhere || named, "node {id}, {op:?}: {e}");
             }
         }
+    }
+    // Every node learns from the leaders which nodes hold each range.
+    for id in 1..=3 {
+        wait_for_holders(addr(id), &vec![vec![1, 2, 3]; 4]).await;
     }
     // Asking for a redirect gets one, naming the leader. Leaders move
     // until each range has its preferred one (R-PART-3), node r mod 3 + 1;
@@ -2343,6 +2366,8 @@ async fn a_node_that_lost_its_data_rejoins_as_a_new_replica() {
         "ready with replica 3 still a member:\n{status}"
     );
     assert!(ids.contains(&back.id().to_string().as_str()), "{status}");
+    // Named by its slot, as before.
+    wait_for_holders(back.addr, &vec![vec![1, 2, 3]; 3]).await;
     nodes.insert(3, back);
 
     // A restart keeps the new identity.

@@ -106,8 +106,9 @@ impl Client {
     }
 
     /// A handle whose reads in every mode but `Strong` go to the live nodes
-    /// in `zone`, the zone this client runs in, which are nearest. While
-    /// there are none, or if the zone is empty, they go to any live node.
+    /// in `zone`, the zone this client runs in, which are nearest. While none
+    /// there holds the data, or if the zone is empty, they go to any live
+    /// node that does.
     pub fn with_zone(&self, zone: &str) -> Client {
         Client {
             raw: self.raw.with_zone(zone),

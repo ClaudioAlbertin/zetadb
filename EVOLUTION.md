@@ -7862,3 +7862,22 @@ it.
 The two seeds that stalled fail without the change and are now part of the test.
 A node that counts any answer as having caught up is caught only by the unit
 test: the simulator would have to fail the leader within one round trip.
+
+## E-0258 · 2026-12-24 · Decision · Clients learn which nodes hold each range
+
+Affects: R-WIRE-2, R-CONS-3, T-056. A change of the wire protocol.
+
+Clients spread reads that need not be strong, and change feeds, over all live
+nodes, as every node held every range. Once a node holds only some, most such
+reads would take a second trip. The topology answer now names the nodes that
+hold each range, and both clients pick among those, in their own zone first.
+They ask again with their list of nodes, every 10 s while they send such reads.
+
+**The leaders say it**, with what they announce already (E-0256): their range's
+voters. Learners are left out: they are about to become voters or are catching
+up, and would pass most reads on. So is a node with a voter and a learner: it
+lost its data and is copying it. The table of placements to come says where
+replicas should be, not where they are.
+
+**Holding the range before being near.** A node nearby without the data has to
+pass the read on, perhaps to another zone, so it is a detour and not a shortcut.

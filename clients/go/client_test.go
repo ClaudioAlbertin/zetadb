@@ -985,14 +985,16 @@ func TestMalformedWriteFailsAlone(t *testing.T) {
 }
 
 // Reads that need not be strong go to every live node, not only to the seeds,
-// and with a zone to those in it. Both follow the cluster.
-// spec: R-CONS-3
+// and with a zone to those in it; but to one holding the range before any
+// other. All follow the cluster.
+// spec: R-CONS-3, R-WIRE-2
 func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	var mu sync.Mutex
 	var list []*pb.Node
+	var holders [2][]uint64
 	var gets [3]int
 	for i, zone := range []string{"a", "b", "b"} {
-		addr, _ := fakeServer(t, func(r *pb.Request) *pb.Response {
+		addr, _ := fakeNode(t, func(r *pb.Request) *pb.Response {
 			mu.Lock()
 			defer mu.Unlock()
 			if r.GetNodes() != nil {
@@ -1004,6 +1006,11 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 			}
 			gets[i]++
 			return &pb.Response{Result: &pb.Response_Get{Get: &pb.GetResponse{}}}
+		}, func(top *pb.TopologyResponse) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			top.Holders = []*pb.Holders{{Slots: slices.Clone(holders[0])}, {Slots: slices.Clone(holders[1])}}
+			return true
 		})
 		mu.Lock()
 		list = append(list, &pb.Node{Slot: uint64(i + 1), Addr: addr, Zone: zone, Live: true})
@@ -1015,14 +1022,14 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	}
 	t.Cleanup(c.Close)
 	c = c.WithReadMode(ReadSession())
-	get := func(c *Client) {
-		if _, err := c.Get(t.Context(), "k", Key(1)); !errors.Is(err, ErrNotFound) {
-			t.Error(err)
-		}
-	}
-	// The nodes that 30 reads reach, once the list has come.
-	reached := func(c *Client, want [3]int) {
+	// The nodes that 30 reads of a keyspace reach, once the list has come.
+	reachedFor := func(c *Client, ks string, want [3]int) {
 		t.Helper()
+		get := func(c *Client) {
+			if _, err := c.Get(t.Context(), ks, Key(1)); !errors.Is(err, ErrNotFound) {
+				t.Error(err)
+			}
+		}
 		c.shared.mu.Lock()
 		c.shared.listDue = time.Time{}
 		c.shared.mu.Unlock()
@@ -1040,6 +1047,10 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 			t.Errorf("reached %v, want %v", gets, want)
 		}
 	}
+	reached := func(c *Client, want [3]int) {
+		t.Helper()
+		reachedFor(c, "k", want)
+	}
 	change := func(f func()) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -1055,6 +1066,29 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	reached(near, [3]int{30, 0, 0}) // None near: any live one.
 	change(func() { list[1].Live = true })
 	reached(near, [3]int{0, 30, 0})
+	change(func() {
+		list[2].Removed = false
+		holders = [2][]uint64{{1, 3}, {2}}
+	})
+	reached(c, [3]int{15, 0, 15})
+	reached(near, [3]int{0, 0, 30})
+	reachedFor(c, "far", [3]int{0, 30, 0}) // Another range.
+	// Scans and change feeds too. What they answer does not matter.
+	for range 5 {
+		c.scan(t.Context(), &pb.ScanRequest{Keyspace: "far", Limit: 10})
+		c.page(t.Context(), &pb.ChangesRequest{Keyspace: "far", Limit: 10})
+	}
+	mu.Lock()
+	if want := [3]int{0, 40, 0}; gets != want {
+		t.Errorf("scans and feeds: reached %v, want %v", gets, want)
+	}
+	mu.Unlock()
+	change(func() { holders = [2][]uint64{} })
+	reached(c, [3]int{15, 0, 15}) // A node that cannot tell.
+	change(func() { holders = [2][]uint64{{1}, {2}} })
+	reached(near, [3]int{30, 0, 0}) // Holding it before near.
+	change(func() { list[0].Live = false })
+	reached(near, [3]int{0, 15, 15}) // No holder: any near one.
 }
 
 // Times outside of what a timestamp holds become the nearest one.

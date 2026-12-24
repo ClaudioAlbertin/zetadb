@@ -356,7 +356,8 @@ each guarantees.
   a scan page's `TS` and a feed's events give one, `TimestampAt(t)` makes one of a
   `time.Time`, and `ts.Time()` goes back.
 - `db.WithZone(zone)` returns a handle that sends reads that are not strong to
-  the nodes in the application's own zone, while any of them is live. See
+  the nodes in the application's own zone, while a live one there holds the
+  data. See
   [reading from your own zone](client-rust.md#reading-from-your-own-zone).
 
 ## Change feeds
