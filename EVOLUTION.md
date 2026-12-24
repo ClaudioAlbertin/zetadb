@@ -7131,3 +7131,12 @@ supersedes the client's side of E-0155.
 - **A scan stays on its node** when others come and go: it goes to the one
   that hashes highest together with what it asks for, not to a position in the
   list, which every change would have shifted.
+
+## E-0228 · 2026-12-21 · Decision · Zeta is MIT licensed
+
+Affects: Q-22.
+
+The owner chose the MIT licence, which answers Q-22 on the permissive
+side: anyone may use, change and offer Zeta, cloud providers included,
+as long as the copyright notice travels with it. The text is in
+`LICENSE`, and every crate declares it through the workspace.

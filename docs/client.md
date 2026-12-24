@@ -164,13 +164,17 @@ let mixed = key!["eu-west", 5u64, true, 2.5, b"raw".as_slice()];
 
 The component types are `u64`, `i64`, `f64`, `bool`, strings, bytes,
 UUIDs, timestamps and null. The macro converts `u64`, `u32`, `i64`,
-`i32`, `f64`, `bool`, `&str`, `String`, `Vec<u8>` and `&[u8]`. For the
-other three, write the `Component` yourself:
+`i32`, `f64`, `bool`, `&str`, `String`, `Vec<u8>`, `&[u8]` and
+`uuid::Uuid`. For the other two, write the `Component` yourself:
 
 ```rust
-let k = key![Component::Uuid(*id.as_bytes()), Component::Timestamp(micros_since_epoch)];
+let k = key![customer_id, Component::Timestamp(micros_since_epoch)]; // customer_id: uuid::Uuid
 let n = key![Component::Null];
 ```
+
+UUIDs sort by their bytes. A version 7 UUID starts with its creation
+time, so keys made of them sort oldest first, which makes "newest first"
+a reverse scan.
 
 Types are part of the key. A plain `1` is an `i32`, which becomes an `i64`, so
 `key![1]` and `key![1u64]` are two different keys.
@@ -971,7 +975,15 @@ time.
 ## Bulk operations
 
 Many operations in one call save round trips. None of them is atomic
-as a whole; use a transaction for that.
+as a whole; use a [transaction](#transactions) for that:
+
+| | Transaction | `write_many`, `load` |
+|---|---|---|
+| If one write fails | Nothing is applied. | It fails alone; `load` then stops. |
+| Order | As given; each write sees those before it. | None, not even for one record. |
+| Conditions | On each write, and with `require` on records it does not write. | On each write. |
+| Size | One request: 256 parts, 10 MiB. | 1000 writes, or any number with `load`; any total size. |
+| If an answer is lost | Sent again safely, but not across ranges. | Sent again safely. |
 
 ```rust
 // Up to 1000 records of one keyspace, all at one snapshot, in the order

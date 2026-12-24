@@ -72,9 +72,10 @@ How to use it:
   marks unverified; settle the p99 target per operation (10 ms is only
   the default) and whether arrivals should be Poisson; then measure every
   target's rated capacity and rewrite BENCHMARKS.md's headline around it.
-  W8 (E-0161) has no results yet: run it on every target, then write the
-  proposal on logic Zeta's transactions cannot express (server-side
-  scripts against richer operations or R-TXN-5), citing them.
+  W8 (E-0161) has its first closed-loop run (BENCHMARKS.md, 2026-12-21,
+  every target but FoundationDB): write the proposal on logic Zeta's
+  transactions cannot express (server-side scripts against richer
+  operations or R-TXN-5), citing it, and run FoundationDB's W8.
   The TiKV target drops an optimistic transaction that failed part way
   without rolling it back, which the client library turns into a panic;
   W8 rolls back, W2 and W3 do not yet.
@@ -897,6 +898,15 @@ How to use it:
   different entry, at 1439 and 1787. Both pass with the same worktree
   patch; not traced further, so that they are the same gap is likely but
   unconfirmed.
+
+- T-089 · 2026-12-21 · The replication simulation fails at
+  `ZETA_SEED=305`: `replicated_group_is_consistent_under_faults` finds
+  node 1 at 23 160 ms seeing members `[1, 2, 3]` where the others see
+  `[1, 2, 65539]`, so a membership change has not reached it. It fails
+  the same way at 7665540, before the site and docs work, and the
+  nearest membership change is 064eb9c (a leader that applies its own
+  removal steps down). Caught by the full tier; not yet investigated.
+  Consensus logic, so a fix needs the owner's approval.
 
 - T-063 · 2026-12-18 · Open points from the review of commit timestamps
   and versions (E-0123, E-0124):

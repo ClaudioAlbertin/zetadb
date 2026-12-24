@@ -8,6 +8,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+license = "MIT"
 
 [workspace.dependencies]
 zeta-core = { path = "crates/zeta-core" }
@@ -28,6 +29,9 @@ tokio-postgres = "0.7"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
 # CRC-32C with the CPU's CRC instructions where present (E-0055).
 crc32c = "0.6"
+# UUIDs as key components (`tuple![id]`); already in the tree through
+# tikv-client. No features: zeta-core only reads the bytes.
+uuid = { version = "1", default-features = false }
 # The server binary's allocator: glibc's arenas serialize frees across
 # threads (E-0106).
 tikv-jemallocator = "0.8"
