@@ -2525,6 +2525,9 @@ fn crash_after_a_write(cut_leader: bool) {
         Ok(_) => seeds(1),
         Err(_) => (seed_base()..seed_base() + 64 * scale())
             .filter(|&s| acks_memory(s))
+            // The follower catches up from a snapshot, and no entries follow
+            // (E-0257).
+            .chain([20_933_737_001_017, 675_167_468_000_641])
             .collect(),
     };
     for seed in seeds {

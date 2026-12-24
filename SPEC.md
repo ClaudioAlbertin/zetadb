@@ -976,9 +976,12 @@ Requirements, whatever the design:
     A graceful stop makes the log durable before the process exits and
     records that it did. A node that starts without that record (a
     crash, an OOM kill, a power loss) neither votes nor campaigns until
-    its leader's appends have confirmed its log through that leader's
-    commit index, or until it has heard from no leader for ten election timeouts;
-    until then it is not ready. A node's log is at most about 1280 log
+    it has caught up: it asks the leader how far the group has committed,
+    the leader answers once a majority confirmed that it still leads, and
+    the node's log has to be committed that far. When asked, the leader
+    stops counting what the node had acknowledged before (E-0257). Having heard from
+    no leader for ten election timeouts, it votes anyway;
+    until either it is not ready. A node's log is at most about 1280 log
     batches ahead of its disk (a queue of 1024 and the batch being
     written), whose bytes `zeta_log_unsynced_bytes` reports. What a failure can
     lose is the writes acknowledged but not yet on disk, when a majority

@@ -7819,3 +7819,46 @@ on once.
 Tested with a node that was removed while it was down and started again on its
 old data: no leader sends to its replicas, and its directory misses a keyspace.
 It still serves writes and reads for both, of any freshness.
+
+## E-0257 · 2026-12-24 · Decision · A node back from a crash asks its leader whether it caught up
+
+Affects: E-0185, E-0189, E-0253, R-STOR-3, R-HA-3. Human-approved. Only
+`--ack memory`.
+
+**It could stay out of votes for good.** Such a node guessed how much it had to
+hold from the commit indexes in the messages it got, and whether it held that
+from the entries in later ones. After a snapshot no entries follow if nothing is
+written, so it never knew. A group of two voters then stopped for good (T-093).
+A new leader may also not know yet how much is committed, which took another
+rule.
+
+**It asks instead.** Raft has the question already: a ReadIndex round. The
+leader answers with its commit index, once an entry of its own term is committed
+and a quorum confirmed that it still leads. The node votes again once its own
+commit index is that high, however it got there. What it derived from messages
+before is gone.
+
+**Considered.** Leaving the mode out: its speed is worth having. A fixed wait
+before voting: simpler, but a node could vote before it has caught up. Falling
+back to a state all nodes share, in place of the ten-timeout rule: once they
+vote, an election already picks a log at least as new as a majority's; the wait
+only gives a node that may hold newer entries time to come back.
+
+**The question also takes back old acknowledgements.** The review found that
+the answer alone is not enough with more than three voters. A node acknowledges
+an entry that is not committed yet, and forgets it. The leader still counts it,
+answers with an index below that entry, and commits the entry on the word of
+the node and one other. The node votes again, and a majority without the entry
+can elect a leader. The question therefore names the index the node's log is
+committed to, and the leader counts nothing above it that the node acknowledged
+before. A test with five voters fails without this.
+
+**What it does not cover.** An acknowledgement sent before the crash could reach
+the leader after the question, over the connection the crash closed, and count
+again until the node refuses the next append. The old rule let the leader send
+the entry again first, so its gap was narrower (T-118). No simulation has hit
+it.
+
+The two seeds that stalled fail without the change and are now part of the test.
+A node that counts any answer as having caught up is caught only by the unit
+test: the simulator would have to fail the leader within one round trip.

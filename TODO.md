@@ -769,12 +769,29 @@ How to use it:
   consensus, so it needs the owner. Second, the simulator restarts a node
   that gave up as forgetful, while the server writes `CLEAN` for it, so the
   simulated node votes later than a real one would.
-- T-096 · 2026-12-22 · **Needs the owner (gated)**: two possible faults in
-  consensus code, found by reading and not reproduced: `confirmed` and
-  `leader_commit` are not reset when a vote request, rather than an
-  append or heartbeat, brings the new term; `check_role` misses
+- T-096 · 2026-12-22 · **Needs the owner (gated)**: a possible fault in
+  consensus code, found by reading and not reproduced: `check_role` misses
   leadership lost and regained between two calls, which could leave reads
   unanswered.
+
+- T-118 · 2026-12-24 · `--ack memory`, left over from E-0257:
+  - An acknowledgement a node sent before it crashed may reach the leader
+    after the node, back up, asked how far to catch up. The leader then
+    counts an entry the node lacks, until the node refuses the next append.
+    If the leader fails right then, an acknowledged write can be lost. It
+    takes a leader that reads the closed connection after the new one.
+    Naming the process's start in each acknowledgement would close it.
+  - The simulator runs `Ack::Memory` with three nodes only.
+  - After a majority failed at once, so outside the mode's promise (E-0189):
+    a node may come back with entries it had committed and the others
+    lost. As the code reads, its log then never matches the leader's: it
+    refuses each append and stays behind for good, while the leader takes
+    it to hold what it says it committed. Reproduce it. Taking the
+    leader's state would delete the only copy of those writes, so what
+    should happen is the owner's to decide.
+  - A group whose nodes all crashed waits ten election timeouts before it
+    elects a leader (E-0189). It could do so once every voter is back, as nobody
+    can then hold more.
 
 - T-098 · 2026-12-22 · Overload, small gaps left by E-0208. A
   cross-range transaction whose prepare is refused by pacing until the
@@ -806,22 +823,6 @@ How to use it:
   files by topic within one test target, and the simulators' shared code in
   one place, drawing random numbers in the same order so that the
   regression seeds still reproduce.
-
-- T-093 · 2026-12-22 · **Needs the owner (gated): an `--ack memory`
-  node may never end its recovery after a snapshot** (R-STOR-3, E-0203).
-  Found by the extended tier: a stall rather than a lost write, but a
-  recovering node refuses votes, so a two-voter group stops for good. A
-  second way, a leader it no longer hears, is fixed (E-0253). `confirmed`
-  advances only on a matching append at or past `committed`
-  (`Replica::screen_forgetful`), and after the install the appends still in
-  flight are below it, so an idle leader's heartbeats never let
-  `check_recovered` finish. Seeds 20933737001017 and 675167468000641 of
-  `a_forgetful_follower_neither_loses_a_write_nor_stalls`. Proposed fix: on
-  restoring a snapshot, `confirmed = max(confirmed, index)` (raft-rs
-  restores only a current leader's), and reset `leader_commit` and
-  `confirmed` on a snapshot of a higher term; the receive path that needs no
-  data could do the same. Tried in a diagnosis worktree (branch
-  `worktree-agent-ab4d8d4c7db1f430c`, uncommitted diff): the seeds pass.
 
 - T-094 · 2026-12-22 · **Needs the owner (a test expectation):
   `a_forgetful_follower_neither_loses_a_write_nor_stalls` asserts more

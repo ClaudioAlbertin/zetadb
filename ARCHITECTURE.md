@@ -1171,9 +1171,15 @@ node that stops uncleanly forgets some. Raft assumes it never does, so
   uncovered. It answers with a rejection naming that index, so a leader
   with nothing new to send still resends.
 - A node that starts without a `CLEAN` file in its data directory
-  (`forgetful`) neither votes nor campaigns until appends have confirmed
-  its log through its leader's commit index, it is elected alone, or no
-  leader was heard from for ten election timeouts. The start removes `CLEAN`,
+  (`forgetful`) neither votes nor campaigns until it has caught up, it is
+  elected alone, or no leader was heard from for ten election timeouts.
+  To catch up it asks its leader how far the group has committed, with a
+  ReadIndex round (`MsgReadIndex`), again every 2 ticks until answered. The
+  question names the index the node's log is committed to, and the leader
+  takes back its count of what the node holds to there: an entry the node
+  acknowledged and forgot could otherwise be committed later on its word. It
+  has caught up once its own commit index reaches the answer
+  (`Replica::check_recovered`, E-0257). The start removes `CLEAN`,
   durably, before acknowledging anything; a graceful stop writes it
   again once the log is durable, if every range has recovered. Until
   then `/readyz` reports the node not ready, so a rolling restart waits.

@@ -280,6 +280,9 @@ const FETCH_MAX_RETRIES: u32 = 10;
 /// A forgetful replica with [`Ack::Memory`] votes again after
 /// this many election timeouts without hearing from a leader.
 const RECOVERY_TICKS: u64 = 10;
+/// How long a forgetful replica waits for its leader to say how far the
+/// group has committed before it asks again.
+const CATCH_UP_RETRY_TICKS: u64 = 2;
 
 /// A state pinned for a snapshot is released after this many ticks with no
 /// one fetching it.
@@ -326,6 +329,17 @@ struct Lease {
     until: u64,
 }
 
+/// How far a forgetful replica has to catch up, as the leader of `term`
+/// says ([`Replica::check_recovered`]).
+#[derive(Default)]
+struct CatchUp {
+    term: u64,
+    /// The question's context, and the tick it was last asked at.
+    asked: Option<([u8; 16], u64)>,
+    /// The answer.
+    to: Option<u64>,
+}
+
 /// A ReadIndex round: a quorum confirms that this replica still leads. It
 /// allows the reads waiting on it, and renews the lease from when it began.
 struct ReadRound {
@@ -369,17 +383,17 @@ pub struct Replica {
     /// another node holds, if it is down meanwhile: then a majority has
     /// failed at once (R-STOR-3, E-0189).
     recovering: bool,
-    /// Forgetful, and no leader has confirmed its log up to what the group
-    /// committed, nor was it elected. Unlike `recovering`, no timeout ends
-    /// it. For the simulator, which must not let another node fail
-    /// meanwhile (E-0253).
+    /// Forgetful, and not known to hold again all it acknowledged. Unlike
+    /// `recovering`, no timeout ends it. For the simulator, which must not
+    /// let another node fail meanwhile (E-0253).
     lacking: bool,
-    /// The highest commit index a leader of the current term has sent.
-    leader_commit: u64,
-    /// [`Ack::Memory`]: the last index up to which an append
-    /// from the current term's leader made this log match the leader's.
-    /// Past it, a log that forgot entries may hold another term's.
-    confirmed: u64,
+    /// While `lacking`: the question to the leader how far the group had
+    /// committed (E-0257).
+    catch_up: CatchUp,
+    /// [`Ack::Memory`]: a term, and the last index up to which an append
+    /// from its leader made this log match the leader's. Past it, a log
+    /// that forgot entries may hold another term's.
+    confirmed: (u64, u64),
     /// Ticks since this replica last heard from a leader.
     leaderless_ticks: u64,
     /// Recovery ended and [`Replica::take_recovered`] has not said so yet.
@@ -678,8 +692,8 @@ impl Replica {
             // Without a replica there is nothing it could have forgotten.
             recovering: active && matches!(cfg.ack, Ack::Memory { forgetful: true }),
             lacking: active && matches!(cfg.ack, Ack::Memory { forgetful: true }),
-            leader_commit: 0,
-            confirmed: 0,
+            catch_up: CatchUp::default(),
+            confirmed: (0, 0),
             leaderless_ticks: 0,
             just_recovered: !active && matches!(cfg.ack, Ack::Memory { forgetful: true }),
             forgotten: 0,
@@ -811,8 +825,8 @@ impl Replica {
         self.deferred_fetches.clear();
         (self.fetch, self.installing, self.fetched) = (None, None, None);
         self.written = 0;
-        self.leader_commit = 0;
-        self.confirmed = 0;
+        self.catch_up = CatchUp::default();
+        self.confirmed = (0, 0);
         self.leaderless_ticks = 0;
         self.led_ticks = 0;
         self.lease = Lease::default();
@@ -869,7 +883,7 @@ impl Replica {
     }
 
     /// Forgetful with [`Ack::Memory`], and possibly without entries it
-    /// acknowledged: no leader has confirmed its log since, nor was it
+    /// acknowledged: it has not caught up with a leader since, nor was it
     /// elected. [`Replica::recovering`] may have ended without that.
     pub fn lacking(&self) -> bool {
         self.lacking
@@ -1216,40 +1230,49 @@ impl Replica {
     ///   (a rejection below what the follower matched) probes it again
     ///   from where its log ends; raft-rs would take the rejection for a
     ///   stale one and never resend them.
+    /// - So does one that a forgetful follower asks how far to catch up: it no
+    ///   longer counts what the follower acknowledged before it stopped, which
+    ///   could commit an entry the follower lacks after it has caught up.
     /// - A follower takes a heartbeat's commit index only as far as an
     ///   append of this term has made its log match the leader's. Past
     ///   that, its log may end early, which raft-rs would take for a
     ///   corrupt log, or hold another term's entries that forgetting
     ///   uncovered, which raft-rs would commit. It tells the leader where
     ///   its log is known to match instead.
-    /// - A forgetful replica neither votes nor campaigns until it holds
-    ///   everything a leader of its term has committed: with its vote, a
-    ///   majority without those entries could elect a leader.
+    /// - A forgetful replica neither votes nor campaigns until it has caught
+    ///   up ([`Replica::check_recovered`]): with its vote, a majority
+    ///   without the entries it forgot could elect a leader.
     fn screen_forgetful(&mut self, msg: &mut Message) -> bool {
         let t = msg.get_msg_type();
-        if t == MessageType::MsgAppendResponse
-            && msg.reject
-            && msg.term == self.term()
-            && self.is_leader()
-        {
+        // What a follower says it holds: when it refuses an append, and when
+        // it asks how far to catch up. That question has no term, and names
+        // an index the follower's log is committed to, which holds for every
+        // leader. This replica's own may come back to it once it leads.
+        let holds = match t {
+            MessageType::MsgAppendResponse if msg.reject && msg.term == self.term() => {
+                Some(msg.reject_hint)
+            }
+            MessageType::MsgReadIndex if msg.from != self.id() => Some(msg.index),
+            _ => None,
+        };
+        if let Some(holds) = holds.filter(|_| self.is_leader()) {
             if let Some(pr) = self.node.raft.mut_prs().get_mut(msg.from)
-                && msg.reject_hint < pr.matched
+                && holds < pr.matched
                 && pr.state != raft::ProgressState::Snapshot
             {
-                pr.matched = msg.reject_hint;
+                pr.matched = holds;
                 pr.become_probe();
-                self.forgotten += 1;
+                // Who only asks may have lost nothing.
+                self.forgotten += u64::from(msg.reject);
             }
             return true;
         }
         if matches!(t, MessageType::MsgAppend | MessageType::MsgHeartbeat)
             && msg.term >= self.term()
         {
-            if msg.term > self.term() {
-                self.leader_commit = 0;
-                self.confirmed = 0;
+            if msg.term != self.confirmed.0 {
+                self.confirmed = (msg.term, 0);
             }
-            self.leader_commit = self.leader_commit.max(msg.commit);
             self.leaderless_ticks = 0;
             let log = &self.node.raft.raft_log;
             if t == MessageType::MsgAppend {
@@ -1258,11 +1281,11 @@ impl Replica {
                 // commit index is answered without being looked at).
                 if msg.index >= log.committed && log.match_term(msg.index, msg.log_term) {
                     let end = msg.index + msg.entries.len() as u64;
-                    self.confirmed = self.confirmed.max(end);
+                    self.confirmed.1 = self.confirmed.1.max(end);
                 }
                 return true;
             }
-            let matched = self.confirmed.max(log.committed).min(log.last_index());
+            let matched = self.confirmed.1.max(log.committed).min(log.last_index());
             if msg.commit > matched {
                 msg.commit = matched;
                 // With no new entries to send, the leader would never
@@ -1288,20 +1311,35 @@ impl Replica {
         !(self.recovering && refuses)
     }
 
-    /// Whether a forgetful replica has recovered: its leader's appends
-    /// made its log match the leader's through everything that leader has
-    /// committed, or no leader was heard from for [`RECOVERY_TICKS`] election
-    /// timeouts (most of the group's nodes may have stopped uncleanly; what
-    /// they all lost is lost, and so is what a node that is down holds
-    /// alone, E-0189), or it was elected while alone in its group.
+    /// Whether a forgetful replica holds again all it acknowledged that was
+    /// committed. It asks its leader how far the group has committed: a
+    /// ReadIndex round, which the leader answers once a quorum confirmed that
+    /// it still leads and an entry of its own term is committed. From then on
+    /// the leader does not count what it had this replica down for before
+    /// ([`Replica::screen_forgetful`]). Once this log is committed that far,
+    /// it has caught up (E-0257). Or it was
+    /// elected, or no leader was heard from for [`RECOVERY_TICKS`] election
+    /// timeouts: most of the group's nodes may have stopped uncleanly; what
+    /// they all lost is lost, and so is what a node that is down holds alone
+    /// (E-0189).
     fn check_recovered(&mut self) {
-        let following = self.leader_id() != 0 && self.leader_commit > 0;
-        let confirmed = following && self.confirmed >= self.leader_commit;
-        // A new leader may not know yet how much is committed. It does once
-        // an entry of its own term is.
-        let current = || self.node.raft.raft_log.term(self.leader_commit) == Ok(self.term());
-        if self.is_leader() || (confirmed && current()) {
+        if !self.lacking {
+            return;
+        }
+        if self.catch_up.term != self.term() {
+            self.catch_up = CatchUp {
+                term: self.term(),
+                ..CatchUp::default()
+            };
+        }
+        let committed = self.node.raft.raft_log.committed;
+        // A leader holds what its group committed: here only a node alone
+        // in its group, which campaigns at once, becomes one while
+        // recovering.
+        if self.is_leader() || self.catch_up.to.is_some_and(|to| committed >= to) {
             self.lacking = false;
+        } else if self.catch_up.to.is_none() && self.leader_id() != 0 {
+            self.ask_how_far(committed);
         }
         if !self.recovering {
             return;
@@ -1311,16 +1349,43 @@ impl Replica {
         // of this node counts once, however long: what the leader sent
         // meanwhile is still waiting to be read.
         self.leaderless_ticks += 1;
-        // A leader holds what its group committed: here only a node alone
-        // in its group, which campaigns at once, becomes one while
-        // recovering.
-        if self.is_leader()
-            || confirmed
+        if !self.lacking
             || self.leaderless_ticks >= RECOVERY_TICKS * self.tuning.election_ticks as u64
         {
             self.recovering = false;
             self.just_recovered = true;
         }
+    }
+
+    /// Ask the leader how far to catch up, unless it still has time to answer:
+    /// Raft drops a question its leader cannot answer yet. The question names
+    /// the index this log is `committed` to: up to there it is sure to match
+    /// the leader's.
+    fn ask_how_far(&mut self, committed: u64) {
+        let ctx = match self.catch_up.asked {
+            Some((_, at)) if self.ticks < at + CATCH_UP_RETRY_TICKS => return,
+            // The same context, so that a late answer to an earlier one
+            // counts.
+            Some((ctx, _)) => ctx,
+            // Never that of an earlier start, whose answer may still be on
+            // its way, nor one of the leader's own, which are shorter.
+            None => {
+                let mut ctx = [0; 16];
+                ctx[..8].copy_from_slice(&self.id().to_be_bytes());
+                ctx[8..].copy_from_slice(&self.rng.next_u64().to_be_bytes());
+                ctx
+            }
+        };
+        self.catch_up.asked = Some((ctx, self.ticks));
+        let mut ask = Message::default();
+        ask.set_msg_type(MessageType::MsgReadIndex);
+        ask.index = committed;
+        ask.entries.push(raft::prelude::Entry {
+            data: ctx.to_vec().into(),
+            ..Default::default()
+        });
+        // Raft passes it on to the leader. An error means that it is lost.
+        let _ = self.node.raft.step(ask);
     }
 
     /// True once, after a forgetful replica recovered.
@@ -2067,6 +2132,11 @@ impl Replica {
     /// A quorum answered a ReadIndex round: renew the lease, and let the
     /// round's reads run once the state has reached the index it gave.
     fn finish_read_round(&mut self, rs: raft::ReadState) {
+        let asked = self.catch_up.asked;
+        if asked.is_some_and(|(ctx, _)| ctx[..] == rs.request_ctx[..]) {
+            self.catch_up.to = Some(rs.index);
+            return;
+        }
         // Contexts are ours, 8 bytes; anything else is not ours.
         let Ok(ctx) = <[u8; 8]>::try_from(rs.request_ctx.as_slice()) else {
             return;
@@ -2763,8 +2833,8 @@ mod tests {
 
     /// A node back from an unclean stop does not take its own stall for a
     /// dead leader, does give up on one it no longer hears, and counts as
-    /// lacking entries until a leader that knows what is committed has
-    /// confirmed its log.
+    /// lacking entries until it holds what its leader, asked since, says is
+    /// committed.
     // spec: R-STOR-3, R-HA-3
     #[test]
     fn a_forgetful_replica_waits_for_a_leader_that_can_tell() {
@@ -2804,7 +2874,8 @@ mod tests {
         }
         assert!(!r.recovering() && r.lacking());
 
-        // The leader's log goes to 5, and it knows only 2 as committed.
+        // The leader has committed up to 2 entries past this log. What it
+        // sends does not say so: only its answer to the question does.
         let mut r = forgetful();
         let first = r.last_index();
         let log_term = r.node.raft.raft_log.term(first).unwrap();
@@ -2818,13 +2889,112 @@ mod tests {
             }
             m
         };
-        r.step(append(first, log_term, &[1, 1], first + 1));
+        let question = |r: &mut Replica| {
+            settle(r);
+            let sent = r.take_output().messages;
+            let mut asked = sent
+                .into_iter()
+                .filter(|m| m.get_msg_type() == MessageType::MsgReadIndex);
+            asked.next().map(|m| m.entries[0].data.to_vec())
+        };
+        let answer = |ctx: &[u8], index: u64| {
+            let mut m = from_leader(MessageType::MsgReadIndexResp);
+            m.index = index;
+            m.entries.push(raft::prelude::Entry {
+                data: ctx.to_vec().into(),
+                ..Default::default()
+            });
+            m
+        };
+        r.step(append(first, log_term, &[2], first + 1));
+        let ctx = question(&mut r).expect("asks its leader");
+        assert!(r.recovering() && r.committed() == first + 1);
+        for _ in 0..CATCH_UP_RETRY_TICKS {
+            r.tick();
+        }
+        let again = question(&mut r).expect("asks again without an answer");
+        assert_eq!(ctx, again, "a late answer would not count");
+        // One to a question from before the node stopped says too little.
+        r.step(answer(&[7; 16], first));
         settle(&mut r);
-        assert!(!r.recovering(), "confirmed past the commit index");
-        assert!(r.lacking(), "the leader may hold more that is committed");
-        r.step(append(first + 2, 1, &[1, 2], first + 4));
+        assert!(r.recovering());
+        r.step(answer(&ctx, first + 2));
         settle(&mut r);
-        assert!(!r.lacking());
+        assert!(r.recovering() && r.lacking(), "one entry is missing");
+        r.step(append(first + 1, 2, &[2], first + 2));
+        settle(&mut r);
+        assert!(!r.recovering() && !r.lacking());
+    }
+
+    /// A leader does not count what a node acknowledged before it stopped
+    /// uncleanly once that node asked how far it has to catch up. Otherwise
+    /// an entry not committed when it asked could be committed on the word
+    /// of a node that forgot it, and votes again (E-0257). Only groups of
+    /// more than three voters can get there: in one of three, an
+    /// acknowledgement of one follower commits.
+    // spec: R-STOR-3, R-HA-1
+    #[test]
+    fn a_leader_does_not_count_what_a_node_forgot() {
+        let cfg = ReplicaConfig {
+            id: 1,
+            voters: vec![1, 2, 3, 4, 5],
+            db: DbOptions::default(),
+            tuning: Tuning::default(),
+            seed: 1,
+            record_applied: false,
+            hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
+            ack: Ack::Memory { forgetful: false },
+        };
+        let mut r = Replica::open(cfg, Arc::new(SimVfs::new())).unwrap();
+        let from = |from: u64, term: u64, t: MessageType| {
+            let mut m = Message::default();
+            m.set_msg_type(t);
+            (m.from, m.to, m.term) = (from, 1, term);
+            m
+        };
+        // Everyone votes for it, whenever it asks.
+        for _ in 0..200 {
+            r.tick();
+            r.handle_ready().unwrap();
+            for m in r.take_output().messages {
+                let t = match m.get_msg_type() {
+                    MessageType::MsgRequestPreVote => MessageType::MsgRequestPreVoteResponse,
+                    MessageType::MsgRequestVote => MessageType::MsgRequestVoteResponse,
+                    _ => continue,
+                };
+                r.step(from(m.to, m.term, t));
+            }
+            r.handle_ready().unwrap();
+            if r.is_leader() {
+                break;
+            }
+        }
+        assert!(r.is_leader());
+        let term = r.term();
+        let holds = |id: u64, index: u64| {
+            let mut m = from(id, term, MessageType::MsgAppendResponse);
+            m.index = index;
+            m
+        };
+        // The leader's first entry; node 2 acknowledges it, and stops.
+        let (before, entry) = (r.committed(), r.last_index());
+        assert!(entry > before);
+        r.step(holds(2, entry));
+        // Back without it, node 2 asks how far it has to catch up.
+        let mut ask = from(2, 0, MessageType::MsgReadIndex);
+        ask.index = before;
+        ask.entries.push(raft::prelude::Entry {
+            data: vec![7; 16].into(),
+            ..Default::default()
+        });
+        r.step(ask);
+        // With node 3 only two hold the entry.
+        r.step(holds(3, entry));
+        r.handle_ready().unwrap();
+        assert_eq!(r.committed(), before, "counted what node 2 forgot");
+        r.step(holds(2, entry));
+        r.handle_ready().unwrap();
+        assert_eq!(r.committed(), entry);
     }
 
     /// A replica reopened with a fresh clock never gives out a timestamp at
