@@ -1,7 +1,9 @@
 # Proposal: more nodes than replicas
 
-Date: 2026-12-24. Status: proposal, waiting for the owner's answers to §6.
-Nothing of it is built.
+Date: 2026-12-24. Status: proposal, waiting for the owner's go-ahead.
+Nothing of it is built. On 2026-12-24 the owner suggested a meta range that
+never holds keyspaces and a default of 12 ranges; both are worked in below
+(questions 2 and 3 of §6).
 
 Today every node holds a replica of every range, so a cluster of five
 keeps five copies and adding nodes adds copies, not capacity (T-056). The
@@ -43,17 +45,29 @@ flowchart LR
   RL -->|"done"| ML
 ```
 
-- **The meta range is on every node**: five voters, or the factor if that
-  is higher, or every node if there are fewer; and a learner (a copy that
-  does not vote) everywhere else. Every node then still finds keyspaces,
-  removed nodes and placement in its own copy, as the code does now. Five,
-  because without a majority of them no schema change, removal or repair
-  works in the whole cluster. CockroachDB keeps five of its system ranges
+- **The meta range is on every node**, but not every copy votes:
+
+  | Nodes in the cluster | Voting copies |
+  |---|---|
+  | 1 | 1 |
+  | 2 | 2 |
+  | 3 or 4 | 3 |
+  | 5 or more | 5, or the factor if that is higher |
+
+  The other nodes hold a learner, a copy that does not vote. The number
+  follows as nodes join and leave. Four nodes have three voters, since a
+  fourth would not let the cluster lose any more nodes. Every node then
+  still finds keyspaces, removed nodes and placement in its own copy, as
+  the code does now. Up to five, because without a majority of them no
+  schema change, removal or repair works in the whole cluster. CockroachDB keeps five of its system ranges
   for the same reason
   ([docs](https://cockroachlabs.com/docs/v22.1/configure-replication-zones)).
-- **It takes no keyspaces if there are other ranges**, or their data would
-  be copied to every node. With one range, everything is in it, so the
-  factor has no effect: see question 3.
+- **It never holds keyspaces**, or their data would be copied to every
+  node. It comes on top of the ranges that `--ranges` asks for, so a
+  cluster of one range has that range and the meta range. Today range 0
+  does both jobs, which spares a one-range cluster a second Raft group and
+  a step on schema changes (E-0144). Keeping them apart always is one rule
+  instead of two, and the factor then works with any number of ranges.
 - **Placement is a table in the meta range**: for each range its replicas,
   the preferred leader first, and those on their way out. Its leader works
   out the next move and logs the result, not the rule, so replicas never
@@ -170,6 +184,15 @@ in a running node. A replica's id, one per node today, becomes one per range.
 
 - **Each range's leader places its own replicas**, from load that nodes
   gossip. It needs a gossip layer and a way to settle conflicting choices.
+- **Fixed groups of nodes**: every three nodes form a small cluster of
+  their own, as today, and a directory says which group has a keyspace.
+  This is the simplest alternative: no range has members of its own to
+  manage. But five nodes make one group of three and two idle ones, a
+  cluster grows only by whole groups, a lost node can be rebuilt only from
+  the two others of its group, and moving a range to a new group needs the
+  same moves as here.
+- **A placement fixed at creation** (stage 2 alone): far less code, but
+  nodes could then only be replaced, never added or removed.
 - **A separate placement service**, as TiKV has
   ([tikv.md](../research/tikv.md) §1): another thing to run.
 - **Computing placement from a hash**: nothing to store, but every change
@@ -214,27 +237,32 @@ and then kept in the cluster, so nodes cannot disagree. Changing it later
 is a command, `zeta replication 5`, built as stage 4. The alternative is to
 fix it at creation, which leaves out that stage.
 
-**2. The meta range.** Proposed: a copy on every node, five of them voting
-whatever the factor, and no keyspaces in it unless it is the only range.
-The last part changes R-PART-6, which is decided and says that it holds
-data like any range.
+**2. The meta range.** Proposed: a copy on every node, up to five of them
+voting, and never any keyspaces in it, as the owner suggested. This changes
+R-PART-6, which is decided and says that it holds data like any range.
 
-**3. Default number of ranges.** It is 1 now. With 1, every node holds
-everything whatever the factor, so the feature would do nothing until
-someone sets `ranges`. It also cannot change after creation until ranges
-split. Proposed: 32, which gives each node of a small cluster several ranges
-to hold and lead. Clusters of dozens of nodes should set more when they are
-created. The alternative is to keep 1 and warn when a cluster has more
-nodes than the factor. What idle ranges cost, three nodes each holding all
-of them, one run on a RAM disk, no clients:
+**3. Default number of ranges.** Proposed: 12 instead of 1, as the owner
+suggested, besides the meta range. It divides evenly among 2, 3, 4, 6 or 12
+nodes. With factor 3, up to 12 nodes each lead a range and up to 36 each
+hold one; nodes beyond that would stand idle, so the server warns. **The
+number is chosen when the cluster is created and cannot change later** until
+ranges split, so a cluster meant to grow past a dozen nodes should start
+with more.
+
+What idle ranges cost, three nodes each holding all of them, one run on a
+RAM disk on a machine with 10 cores, no clients:
 
 | Ranges | CPU per node, share of one core | Memory per node |
 |---|---|---|
-| 1 | 0.7% | 18 MB |
-| 16 | 3% | 77 MB |
+| 1 | 1% | 18 MB |
+| 2 | 1% | 25 MB |
+| 12 | 3% | 76 MB |
 | 32 | 4% | 77 MB |
 | 64 | 9% | 79 MB |
 | 256 | 27% | 85 MB |
+
+Memory seems to follow the replica threads, one per core and at most one
+per range, rather than the ranges themselves. Lowering both costs is T-114.
 
 **4. The moment of the swap.** With one change at a time (R-REPL-4), a
 range has four voters for a moment, between adding the new one and

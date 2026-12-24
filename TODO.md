@@ -749,6 +749,16 @@ How to use it:
   - **Renewal.** By `set_ttl`, which is built (R-API-10).
   - **Waiting** for a lock: polling at first. Change feeds report an expiry
     late (R-CDC-3).
+- T-114 · 2026-12-24 · Lower what additional ranges cost, asked for by the
+  owner, so that a cluster can start with many. Idle, with every range on
+  each of three nodes, a node used about 1% of a core and 18 MB with 1
+  range, 3% and 76 MB with 12, 9% and 79 MB with 64, 27% and 85 MB with
+  256 (one run, [replica-placement.md](proposals/replica-placement.md) §6).
+  Profile first. Candidates: one heartbeat per node pair, which R-REPL-2
+  asks for and does not exist yet; idle ranges that stop ticking; one
+  message per node pair instead of an `Advance` entry per range and second
+  (E-0130); and what each replica thread allocates, which memory seems to
+  follow.
 
 ## Issues
 
