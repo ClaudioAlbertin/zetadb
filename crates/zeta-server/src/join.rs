@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -482,10 +483,10 @@ pub(crate) async fn announce(ctx: Arc<Ctx>) {
         .filter(|(slot, _)| **slot != ctx.cfg.id)
         .map(|(_, a)| a.clone())
         .collect();
-    loop {
+    while !ctx.removed.load(Ordering::Acquire) {
         probe_all(&addrs, &ask).await;
         // This node's own leaders learn of it too.
-        ctx.probe_reply(&ask);
+        ctx.probe_reply(&ask, false);
         // Once settled, still now and then: a peer that restarts with the
         // arguments it had before the cluster grew learns the address again.
         let pause = if ctx.unsettled().is_none() { 10 } else { 1 };

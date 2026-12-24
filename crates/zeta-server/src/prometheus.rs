@@ -200,6 +200,12 @@ fn node(ctx: &Ctx, page: &mut Page) {
          the node is not ready until it is 0 (R-STOR-3).",
         ctx.recovering_ranges(),
     );
+    let meta = &ctx.dbs[layout::META_RANGE as usize];
+    page.gauge(
+        "zeta_moving_ranges",
+        "Ranges with a replica on its way to another node, as this node last heard (R-PART-7).",
+        meta.placement().moving(),
+    );
     page.gauge(
         "process_start_time_seconds",
         "When the server started, in seconds since the Unix epoch.",

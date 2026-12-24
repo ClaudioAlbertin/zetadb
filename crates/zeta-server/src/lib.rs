@@ -60,7 +60,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use zeta_core::lsm::pace::Pacer;
-use zeta_core::{Db, Error, layout};
+use zeta_core::{Db, Error};
 use zeta_replica::ReplicaConfig;
 use zeta_replica::membership::{Members, founding_members};
 use zeta_replica::store::Store;
@@ -261,12 +261,6 @@ impl Server {
             })
             .unzip();
         let dbs: Vec<Arc<Db>> = dbs;
-        // A node removed from the cluster stays out (R-REPL-4b): it comes
-        // back only with empty data, as a new replica, once admitted.
-        let meta = &dbs[layout::META_RANGE as usize];
-        if meta.nodes_out().contains(&cfg.id) {
-            return Err(removed_error(cfg.id));
-        }
         // The clock of read gates and the pacer.
         let epoch = Instant::now();
         let gauges = Arc::new(metrics::Gauges::new(threads as usize));
@@ -317,7 +311,7 @@ impl Server {
             disks,
             status: Arc::new(ranges.iter().map(|_| Default::default()).collect()),
             caught_up: AtomicBool::new(false),
-            removed: AtomicBool::new(false),
+            removed: Arc::new(AtomicBool::new(false)),
             cdc_retention: Arc::new(AtomicU64::new(cfg.retention_ms())),
             deletion_bytes: AtomicU64::new(0),
             deletion_age: AtomicU64::new(0),

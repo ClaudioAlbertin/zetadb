@@ -21,7 +21,7 @@ use zeta_replica::{MemberChange, Prepared, Proposal, Replica, Reply, Token};
 use crate::config::Config;
 use crate::cross::now_ms;
 use crate::ctx::{Ctx, Members, PeerBook};
-use crate::datadir::{REMOVED_FILE, Recovery, write_file};
+use crate::datadir::Recovery;
 use crate::join::ANNOUNCE_TTL;
 use crate::leads::Announced;
 use crate::logs::Limiter;
@@ -70,7 +70,9 @@ struct Driver {
     /// entries, in milliseconds; 0 for the default (R-CDC-5).
     cdc_retention: Arc<AtomicU64>,
     /// Whether this thread marked the data directory as removed.
-    marked_removed: bool,
+    /// Told that this node is out of the cluster for good: it says nothing to
+    /// the others any more, so none counts on it again (R-REPL-4b).
+    removed: Arc<AtomicBool>,
     /// This node's replica of the meta range, whose directory the ranges
     /// this thread leads install from (R-PART-6).
     meta: Arc<Db>,
@@ -143,7 +145,7 @@ impl Placing {
         let mut nodes = BTreeMap::new();
         let mut heard = BTreeMap::new();
         // A slot with two members is being replaced: which it will be is not
-        // certain yet.
+        // certain yet, unless the node is to go anyway.
         let mut twice = BTreeSet::new();
         for id in members {
             let slot = slot_of(id);
@@ -160,7 +162,8 @@ impl Placing {
                 live,
                 lost: now.duration_since(last) >= LOST_AFTER,
             };
-            if nodes.insert(slot, node).is_some() {
+            let removed = node.removed;
+            if nodes.insert(slot, node).is_some() && !removed {
                 twice.insert(slot);
             }
         }
@@ -299,7 +302,7 @@ impl Driver {
             cdc_retention: ctx.cdc_retention.clone(),
             heard: HashMap::new(),
             led_since: Instant::now(),
-            marked_removed: false,
+            removed: ctx.removed.clone(),
             meta: ctx.dbs[layout::META_RANGE as usize].clone(),
             nodes: Vec::new(),
             id: ctx.id,
@@ -472,20 +475,6 @@ impl Driver {
         self.nodes.sort_unstable();
         self.nodes.dedup();
         let retention = self.cdc_retention.load(Ordering::Relaxed);
-        if !self.marked_removed && removed.contains(&self.cfg.id) {
-            match write_file(&self.cfg.data, REMOVED_FILE, "removed from the cluster\n") {
-                Ok(()) => {
-                    self.marked_removed = true;
-                    tracing::warn!("this node was removed from the cluster");
-                }
-                Err(e) => {
-                    static LOG: Limiter = Limiter::every(1);
-                    if let Some(skipped) = LOG.allow() {
-                        tracing::error!(error = %e, skipped, "cannot mark the data as removed");
-                    }
-                }
-            }
-        }
         let window = self.live_window();
         // Older entries count for nothing: dropping them keeps the map to
         // the members heard from lately.
@@ -1032,6 +1021,7 @@ impl Driver {
         let Driver {
             store,
             peers,
+            removed,
             led_since,
             waiting,
             leaders,
@@ -1118,7 +1108,11 @@ impl Driver {
             {
                 debt = Some(q);
             }
-            let out = x.take_output();
+            let mut out = x.take_output();
+            if removed.load(Ordering::Acquire) {
+                out.messages.clear();
+                out.peer_messages.clear();
+            }
             for m in out.messages {
                 if let Some(p) = peers.get(&slot_of(m.to)) {
                     p.send(PeerMsg::Raft(range, m));

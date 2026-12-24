@@ -2647,6 +2647,19 @@ async fn ranges_are_on_some_of_the_nodes() {
     })
     .await;
     assert!(n.iter().any(|n| n.slot == 2 && n.member), "{n:?}");
+    let moving = async |n: &Server, ranges: &str| {
+        let line = format!("zeta_moving_ranges {ranges}\n");
+        let mut page = String::new();
+        for _ in 0..500 {
+            page = admin_get(n.admin_addr.unwrap(), "/metrics").await.1;
+            if page.contains(&line) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("not {ranges} moving: {page}");
+    };
+    moving(&nodes[&4], "2").await;
     for id in [2, 3] {
         nodes.insert(id, start_again(|| cfg(id, &five)).await);
     }
@@ -2682,6 +2695,7 @@ async fn ranges_are_on_some_of_the_nodes() {
     let even = |n: &[Node]| n.iter().filter(|n| n.replicas == 3).count() == 5;
     wait_nodes(&c, "every node has as many replicas", even).await;
     on(&nodes[&6], 3, &[1, 3, 4, 5, 6]).await;
+    moving(&nodes[&6], "0").await;
     serve(&nodes, "with a sixth node").await;
 
     // A removal can be taken back while the node still has replicas; one that
@@ -3439,7 +3453,15 @@ async fn nodes_are_removed_evacuated_and_admitted() {
     assert!(!page.contains("zeta_peer_connected{peer=\"3\"}"), "{page}");
     assert!(page.contains("zeta_peer_connected{peer=\"2\"} 1"), "{page}");
 
-    // It refuses to start with the data it has, admitted or not.
+    // Told so by the others, it marks its data and refuses to start with it
+    // from then on, admitted or not.
+    let marked = data.join("n3").join("REMOVED");
+    for _ in 0..1500 {
+        if marked.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     nodes.remove(&3).unwrap().kill();
     let refused_start = |r: Result<Server, zeta_core::Error>| match r {
         Err(e) => assert!(e.to_string().contains("removed"), "{e}"),
@@ -3464,6 +3486,77 @@ async fn nodes_are_removed_evacuated_and_admitted() {
     nodes.remove(&1).unwrap().kill();
     write_range(&c, 400, 500).await;
     check_values(&c, 500).await;
+}
+
+/// A node is removed and admitted again, sooner or later. Either it stays, and
+/// then a restart brings it back with all it has; or it is out for good, says
+/// so, and comes back only with empty data. It never holds data that it will
+/// not start on.
+// spec: R-REPL-4b, R-PART-7
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_admitted_late_is_in_or_out() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=5)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        ranges: 1,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=5).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 100).await;
+    let n = wait_nodes(&c, "all are in", |n| {
+        n.len() == 5 && n.iter().all(|n| n.member && n.live)
+    })
+    .await;
+    // One without a replica of the only range: it is out as soon as the removal
+    // applies.
+    let slot = n.iter().find(|n| n.replicas == 0).unwrap().slot;
+    let (mut stayed, mut went) = (0, 0);
+    for wait in [0, 20, 100, 2000] {
+        let id = nodes[&slot].id();
+        c.remove_nodes(&[slot]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        c.admit_nodes(&[slot]).await.unwrap();
+        let marked = data.join(format!("n{slot}")).join("REMOVED");
+        // Until it is clear which: the others keep it, or it says it is out,
+        // which it asks about every ten seconds.
+        let mut kept = 0;
+        for _ in 0..2000 {
+            let n = c.nodes().await.unwrap_or_default();
+            let member = n.iter().any(|n| n.slot == slot && n.member && n.live);
+            kept = if member { kept + 1 } else { 0 };
+            if kept == 100 || marked.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let out = marked.exists();
+        assert_eq!(out, kept < 100, "after {wait} ms");
+        let (code, body) = admin_get(nodes[&slot].admin_addr.unwrap(), "/readyz").await;
+        assert_eq!(code == 200, !out, "after {wait} ms: {body}");
+        nodes.remove(&slot).unwrap().kill();
+        if out {
+            went += 1;
+            std::fs::remove_dir_all(data.join(format!("n{slot}"))).unwrap();
+        } else {
+            stayed += 1;
+        }
+        let back = start_again(|| cfg(slot)).await;
+        assert_eq!(back.id() == id, !out, "after {wait} ms");
+        wait_ready(&back, "the admitted node").await;
+        nodes.insert(slot, back);
+        wait_nodes(&c, "it is in", |n| {
+            n.iter().any(|n| n.slot == slot && n.member && n.live)
+        })
+        .await;
+    }
+    assert!(stayed > 0 && went > 0, "{stayed} stayed, {went} went");
+    check_values(&c, 100).await;
 }
 
 /// As [`start_again`], but the start's result as it is.

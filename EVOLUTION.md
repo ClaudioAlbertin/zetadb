@@ -8149,3 +8149,36 @@ joint consensus, in which the old three and the new three each need a majority.
 
 A test loses both nodes, or the leader, at each moment of a swap. The simulation
 swaps replicas throughout.
+
+## E-0268 · 2026-12-24 · Discovery · A node taken back late could hold data it would not start on
+
+Affects: R-REPL-4b, R-K8S-5, R-PART-7. Corrects parts of E-0264.
+
+A review of E-0264 found that a removed node marked its data as soon as no range had
+a replica on it, while the operator could still take the removal back until the node
+had also left the meta range. A node admitted in between got replicas again, on data
+that it would refuse to start on. Two such nodes, and a restart, and ranges would
+have lost their majority to a file.
+
+**A node is out when the meta range is rid of it**, and marks its data only then. It
+cannot see that itself, so the meta range's leader tells it, as it already did for
+nodes that were down. It falls silent before it marks anything. If it was admitted and
+added again at that moment, the others take it for dead, and place nothing on it.
+So whichever comes first, either the node is back with all it has, or it is
+out and says so. Only the mark keeps a node from starting, no longer its own table,
+which may be older than its admission: a node stopped before it was told starts, asks,
+and is told.
+
+A founder that left the meta range is always out, admitted or not. It does not
+announce itself, so nobody would add it again.
+
+**Readiness** changed in two ways. A node waits only for the ranges that lost a
+replica with its data. Replicas that it takes over from other nodes do not count,
+since those stay until it has them: with large ranges, a rollout that adds nodes
+would otherwise have waited for all of the copying. And it does wait for a range
+whose lost replica was already placed elsewhere, but still counts there, which
+E-0264 had missed.
+
+Also from that review: a replica could be placed on a node whose removal had just
+been decided, and a removal could wait for ever for a node with two dead replicas in
+the meta range.

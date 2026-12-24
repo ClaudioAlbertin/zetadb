@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 use zeta_core::hlc::Hlc;
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{Db, Directory, Placed, PlacedReplica, layout};
+use zeta_core::{Db, Directory, PlacedReplica, layout};
 use zeta_proto::ipb;
 use zeta_replica::ReadGate;
 use zeta_replica::log::LogWriter as _;
@@ -22,6 +22,7 @@ use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, spawn_peer};
 use crate::queue::{Admission, Router};
+use crate::read::strong_read;
 use crate::{forward, logwriter, metrics, vfs};
 
 pub(crate) struct Ctx {
@@ -70,7 +71,7 @@ pub(crate) struct Ctx {
     pub(crate) caught_up: AtomicBool,
     /// This node learned from the meta range's leader that it was
     /// removed (R-REPL-4b).
-    pub(crate) removed: AtomicBool,
+    pub(crate) removed: Arc<AtomicBool>,
     /// The change feed retention its leaders propose with, shortened while
     /// deletions take more than they may (R-CDC-5).
     pub(crate) cdc_retention: Arc<AtomicU64>,
@@ -252,7 +253,8 @@ impl Ctx {
 
     /// Answer a peer's probe, noting a joining replica's id, and its
     /// address if this node did not start with it.
-    pub(crate) fn probe_reply(&self, p: &ipb::PeerProbe) -> ipb::PeerProbeReply {
+    /// It is `removed` if it [is out for good](Ctx::is_gone).
+    pub(crate) fn probe_reply(&self, p: &ipb::PeerProbe, removed: bool) -> ipb::PeerProbeReply {
         // Only a replica that joined announces itself, never one of
         // incarnation 0, which only founding creates.
         if p.joining
@@ -277,8 +279,27 @@ impl Ctx {
         } else {
             ipb::peer_probe_reply::State::Founding
         };
-        let removed = self.leads(layout::META_RANGE) && self.is_out(p.slot);
         self.founding.reply(state, self.id, removed)
+    }
+
+    /// Whether the node that asks is out of the cluster for good, as only the
+    /// meta range's leader can say, by a strong read: that range is rid of it, and either the node is still removed, or it was a founder, which
+    /// never announces itself and so could not come back. Until then admitting
+    /// it takes its removal back, data and all (R-REPL-4b).
+    pub(crate) async fn is_gone(&self, p: &ipb::PeerProbe) -> bool {
+        let meta = &self.status[layout::META_RANGE as usize];
+        let gone = || {
+            // Invariant: no code panics while holding this lock.
+            let members = meta.members.lock().expect("members lock poisoned");
+            let member = members.0.contains(&p.id) || members.1.contains(&p.id);
+            !member && (self.is_out(p.slot) || p.id == p.slot)
+        };
+        if !self.leads(layout::META_RANGE) || !gone() {
+            return false;
+        }
+        let by = Instant::now() + Duration::from_millis(500);
+        let read = strong_read(self, layout::META_RANGE, by, || Ok(gone()));
+        read.await.unwrap_or(false)
     }
 
     /// Whether node `slot` was removed and no range has a replica on it any
@@ -289,27 +310,24 @@ impl Ctx {
             .contains(&slot)
     }
 
-    /// A range this node is still to become a settled member of: a voter, or
-    /// a learner of the meta range, and the only replica of its slot, so that
-    /// it has replaced whatever replica it succeeds. Every node holds the
-    /// meta range; the table of placements says who holds any other
-    /// (R-PART-7), and names the replicas a node lost until it gave the node
-    /// others.
+    /// A range this node is still to become a settled member of. In the meta
+    /// range, which every node holds: a voter or a learner, and the only replica
+    /// of its slot, so that it has replaced whatever replica it succeeds. In
+    /// any other, only if this node lost a replica of it: the table of
+    /// placements names that one (R-PART-7) until the range has another in its
+    /// place. A replica the node is to take over from another does not count:
+    /// that one stays until this one votes.
     pub(crate) fn unsettled(&self) -> Option<u32> {
         let settled = |r: u32| self.status[r as usize].member.load(Ordering::Relaxed) == 1;
         if !settled(layout::META_RANGE) {
             return Some(layout::META_RANGE);
         }
         let table = self.dbs[layout::META_RANGE as usize].placement();
-        let mine = |p: &Placed| {
-            let here = |r: &&PlacedReplica| slot_of(r.id) == self.cfg.id;
-            p.replicas.iter().find(here).map(|r| r.node)
-        };
-        let missing = |(r, p): (&u32, &Placed)| {
-            let lacks = mine(p).is_some_and(|node| node != self.id || !settled(*r));
-            lacks.then_some(*r)
-        };
-        table.ranges.iter().find_map(missing)
+        let lost = |r: &PlacedReplica| slot_of(r.id) == self.cfg.id && r.node != self.id;
+        let mut ranges = table.ranges.iter();
+        ranges
+            .find(|(_, p)| p.all().any(lost))
+            .map(|(range, _)| *range)
     }
 
     /// Whether this node's replica is a member of the range.

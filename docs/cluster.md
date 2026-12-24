@@ -64,7 +64,7 @@ The first start needs every node: none serves until all have agreed to form
 the cluster with the same peers and settings. If one of them is gone for good
 by then, start another with its id and an empty data directory.
 
-Options fixed when the cluster is created (set them the same on every
+Options that count when the cluster is created (set them the same on every
 node):
 
 | Flag | Default | Meaning |
@@ -192,7 +192,7 @@ The admin endpoint (port 8400) answers plain HTTP:
 | Path | Answers |
 |---|---|
 | `/healthz` | 200 while the process runs. It never checks replication, so a slow or cut-off node is not restarted for it. Use it for liveness. |
-| `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and has every replica it is to have (a node that replaced a lost disk is not ready until its old self is removed from every range), and with `--ack memory` has recovered from an unclean stop; 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
+| `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and has back every replica it lost with its data (a node that replaced a lost disk is not ready until every range has a new replica for the one it lost; one that was added does not wait for the replicas it takes over), and with `--ack memory` has recovered from an unclean stop; 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
 | `/metrics` | Prometheus metrics. [deploy/observability](../deploy/observability/README.md) has a Grafana dashboard for them, the traces and the logs, and a cluster to try it with. |
 | `/status` (or `/`) | A readable summary: the node, its ranges, their leaders and progress, and its storage. Range 0, here and in the metrics, is the meta range: it holds the definitions of the keyspaces, and comes on top of `--ranges`. |
 
@@ -216,6 +216,7 @@ for each range on each node.
 | `zeta_range_resolved_lag_seconds{range}` | How far the range's resolved timestamp trails the clock, and so how stale a change feed or a follower read of it can be. Normally about a second; growing values mean the range cannot advance, for example because it has no leader. Absent until the range's first commit reached the node. |
 | `zeta_peer_connected{peer}` | 1 while this node is connected to that other node, by its id. A node that was [removed](#routine-operations) has none. |
 | `zeta_recovering_ranges` | With `--ack memory`, how many of this node's ranges are still recovering from an unclean stop. The node is not ready until it is 0; one that stays above 0 means a range cannot reach its leader. |
+| `zeta_moving_ranges` | How many ranges are still moving a replica to another node, as this node last heard. 0 but for a while after nodes come or go, or the replication factor changes; one that stays above 0 means a move that cannot finish, usually because a node is down. |
 | `zeta_node_info{node,zone}`, `zeta_build_info{version}` | Always 1: which node this is, and what it runs. |
 | `process_start_time_seconds` | When the server started. A change is a restart. |
 
@@ -429,12 +430,14 @@ Their replicas move to other nodes, one after the other, and every range keeps
 as many as it had; if there are too few nodes for that, it is on fewer.
 `zeta nodes` lists the nodes with their zones, states and replicas. While a node
 is `leaving` it still serves, and `zeta nodes admit SLOT` keeps it. Once it is
-`removed`, stop it. A node that stays at `leaving, down` with replicas left holds
-data of a range that has lost most of its nodes: bring one of them back, as only
-they have it.
+`removed`, stop it. A node that stays at `leaving` waits for one of two things.
+Either another node that is down is the only one left to take a replica over:
+bring that one back, remove it too, or add a node. Or a range has lost most of
+its nodes, and the ones that are down have data that no other has: bring one of
+them back.
 
 Zeta refuses a removal that would leave the cluster without a live majority of
-its remaining nodes. A removed node stays out: it reports not ready, and refuses
+its remaining nodes, or of those that vote in the meta range. A removed node stays out: it reports not ready, and refuses
 to start on its old data.
 To bring one back, run `zeta nodes admit SLOT`, then start it with an
 empty data directory; it joins as a new replica. On Kubernetes, the

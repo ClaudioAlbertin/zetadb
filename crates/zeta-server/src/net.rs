@@ -332,7 +332,8 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
     };
     // A probe comes alone on a connection of its own (E-0114).
     if let Body::Probe(ask) = &first.0 {
-        let _ = send_probe_reply(&mut stream, ctx.probe_reply(ask)).await;
+        let removed = ctx.is_gone(ask).await;
+        let _ = send_probe_reply(&mut stream, ctx.probe_reply(ask, removed)).await;
         return;
     }
     // A connection that opens with a request is a client's. Peers are never

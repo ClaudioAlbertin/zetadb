@@ -75,6 +75,12 @@ impl Placement {
         let all = self.ranges.values().flat_map(Placed::all);
         all.filter(on).count()
     }
+
+    /// How many ranges have yet to carry out their entry.
+    pub fn moving(&self) -> usize {
+        let moving = |p: &&Placed| p.done != p.version;
+        self.ranges.values().filter(moving).count()
+    }
 }
 
 /// What a change says of one range.
@@ -243,6 +249,7 @@ impl Db {
         }
         let mut w = self.lock_writer();
         let held = self.placement();
+        let nodes = self.nodes();
         let founds = held.version == 0;
         if change.after != held.version && (founds || !change.ranges.is_empty()) {
             return Err(Error::InvalidArgument(
@@ -276,6 +283,20 @@ impl Db {
             let placed = placed.ok_or_else(|| {
                 Error::InvalidArgument(format!("placement: range {range} is not in the table"))
             })?;
+            // A node that was removed meanwhile may be out already.
+            let new = placed
+                .replicas
+                .iter()
+                .filter(|r| r.id >> SLOT_BITS == version);
+            let slot = |r: &PlacedReplica| r.id & ((1 << SLOT_BITS) - 1);
+            if new
+                .map(slot)
+                .any(|s| nodes.get(&s).is_some_and(|n| n.removed))
+            {
+                return Err(Error::InvalidArgument(
+                    "placement: a new replica on a removed node".into(),
+                ));
+            }
             next.ranges.insert(*range, placed);
         }
         let ts = w.next_ts();

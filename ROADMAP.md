@@ -203,7 +203,8 @@ Still to do:
   than replicas ([proposal](proposals/replica-placement.md), T-056): each range
   is on `--replication-factor` nodes (E-0259), any node answers for all of them
   (E-0256, E-0258), and replicas move as nodes come and go, and spread over
-  zones (E-0263, E-0264). The factor can be changed at any time (E-0266).
+  zones (E-0263, E-0264). The factor can be changed at any time (E-0266), and a replica takes another's
+  place in one step (E-0267).
   Next: splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
@@ -292,8 +293,8 @@ Still to do:
   - Rebalancing, and leader balancing by zone and load (leaders already
     spread over nodes by a fixed preference, E-0089).
   - `zeta zone evacuate` (R-HA-5): done (E-0150), with both
-    `--surviving` and `--to` removing the zone's nodes, but for
-    rebuilding the zone's replicas elsewhere (T-056).
+    `--surviving` and `--to` removing the zone's nodes, whose replicas are
+    made again elsewhere (E-0264).
   - Graceful drains.
 - **Interfaces.** Metrics, the status endpoint and the gRPC gateway (R-OBS-*,
   R-WIRE-3, R-WIRE-5). Begun (E-0108): the admin endpoint serves

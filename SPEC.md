@@ -1252,8 +1252,8 @@ The system tolerates, with no data loss:
     late they start. A
     node that joined announces its identity and address to its peers,
     often until it is settled in the meta range, as a voter or a learner and the
-    only member of its slot, and in every range the table of placements gives
-    it (R-PART-7), and rarely afterwards. The meta range's leader adds an
+    only member of its slot, and until no range counts on a replica that it lost
+    with its data (R-PART-7), and rarely afterwards. The meta range's leader adds an
     announced replica as a learner, and makes it a voter
     once it has nearly caught up, if another of its slot votes or too few nodes
     do. Removal never depends on announcements, which may be stale: a
@@ -1269,22 +1269,24 @@ The system tolerates, with no data loss:
     removed; `zeta nodes admit SLOT...` lets them back in. A removed node's
     replicas move to other nodes first (R-PART-7), or if every other node has
     one, the range is on one node fewer. Only once no range has a replica there
-    is the node **out**: the meta range's leader takes it out of the meta range,
+    does the meta range's leader take it out of the meta range too,
     learners first, and a voter only while the voters left would hold a live
     majority (heard from within two election timeouts), and never adds or
-    promotes it again. A leader on a node that is out hands its leadership to
-    another voter first; it never removes itself. So a removal costs no range a
+    promotes it again. Then the node is **out**. A leader on such a node hands its
+    leadership to another voter first; it never removes itself. So a removal
+    costs no range a
     replica it needs: a range that has lost its majority keeps the node, live or
     not, until the majority is back. Until it is out, a node serves as before,
     and admitting it takes the removal back.
     A removal is refused unless most of the nodes left are live, and most of
     those of them that vote in the meta range; removing down to one node is
-    allowed. One removal is made at a time. A node that is out
-    is never ready, and once it learns that it is, it marks its
-    data and refuses to start on it. It learns it from the meta range, or, if
-    it was down then, from the meta range's leader, which every
-    node asks now and then (only the leader answers, so a peer with a
-    stale table cannot mark an admitted node's new data): it comes back only once admitted,
+    allowed. One removal is made at a time. A node learns that it is out from
+    the meta range's leader, which every node asks now and then. Only the leader
+    answers, and only knowing all that was committed, so a peer with a
+    stale table cannot mark an admitted node's data. The node then says nothing
+    to the others any more, marks its data, and is never ready (E-0268). One
+    stopped before that starts, asks, and is told. It
+    refuses to start on marked data: it comes back only once admitted,
     with empty data, as a new replica (R-REPL-4a).
   - **R-REPL-4c** [PROPOSED] **Deleting a replica** (E-0251). A node may
     hold no replica of a range. It then takes no part in the range's group
@@ -1534,10 +1536,12 @@ The system tolerates, with no data loss:
     that leader for at least the longest election timeout. It then stays
     caught up: falling behind under load does not make it unready, which
     would only move its load onto the others. A node that joined
-    (R-REPL-4a) is ready only once it is settled in every range it is to
-    hold: until then the replica it replaces still
-    counts towards each quorum, and a rollout that moved on to the next
-    pod could stop a range. Alive: the admin endpoint
+    (R-REPL-4a) is ready only once it is settled in the meta range, and every
+    range that had a replica on the data its node lost has another in its
+    place: until then the lost one still
+    counts towards the quorum, and a rollout that moved on to the next
+    pod could stop a range. It does not wait for replicas that it is to take
+    over from other nodes, as those stay until it has them. Alive: the admin endpoint
     answers; it never looks at replication or latency. A node replaying
     its log has no endpoint yet, so the chart's startup probe allows it
     an hour before liveness applies.

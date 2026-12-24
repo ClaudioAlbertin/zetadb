@@ -91,10 +91,9 @@ fn fitting_ms(sizes: &BTreeMap<u64, u64>, most: u64, now: u64) -> u64 {
 /// How often a node asks its peers whether it was removed.
 const REMOVAL_CHECK_EVERY: Duration = Duration::from_secs(10);
 
-/// Ask every peer, now and then, whether this node was removed from the
-/// cluster (R-REPL-4b). Only the meta range's leader says so. Told it was,
-/// the node marks its data, as it does when it applies its removal
-/// itself, and stops being ready.
+/// Ask every peer, now and then, whether this node is out of the cluster for
+/// good (R-REPL-4b). Only the meta range's leader says so. Told it is, the node
+/// says nothing to the others any more, marks its data, and stops being ready.
 pub(crate) async fn check_removed(ctx: Arc<Ctx>) {
     let ask = ipb::PeerProbe {
         slot: ctx.cfg.id,
@@ -103,14 +102,12 @@ pub(crate) async fn check_removed(ctx: Arc<Ctx>) {
         ranges: ctx.cfg.all_ranges(),
         addr: String::new(),
     };
-    let addrs: Vec<String> = ctx
-        .cfg
-        .peers
-        .iter()
-        .filter(|(slot, _)| **slot != ctx.cfg.id)
-        .map(|(_, a)| a.clone())
-        .collect();
     loop {
+        // Those that joined later may be the only ones left.
+        let mut addrs = ctx.cfg.peers.clone();
+        addrs.extend(ctx.book.snapshot().into_iter().map(|(s, (a, _))| (s, a)));
+        addrs.remove(&ctx.cfg.id);
+        let addrs: Vec<String> = addrs.into_values().collect();
         let told = probe_all(&addrs, &ask)
             .await
             .into_iter()
@@ -118,15 +115,22 @@ pub(crate) async fn check_removed(ctx: Arc<Ctx>) {
             .any(|r| r.removed);
         if told && !ctx.removed.load(Ordering::Acquire) {
             tracing::warn!("the meta range's leader says this node was removed from the cluster");
-            // The data first: once readiness says so, the node may be
-            // stopped, and it must not start on this data again.
+            // Silent first: nothing may count on data that is marked. If the
+            // node stops before that, it asks again when it starts.
+            ctx.removed.store(true, Ordering::Release);
             if let Err(e) = write_file(&ctx.cfg.data, REMOVED_FILE, "removed from the cluster\n") {
                 tracing::error!(error = %e, "cannot mark the data as removed");
             }
-            ctx.removed.store(true, Ordering::Release);
             return;
         }
-        tokio::time::sleep(REMOVAL_CHECK_EVERY).await;
+        // Sooner if it is only a matter of leaving the meta range.
+        let soon = ctx.is_out(ctx.cfg.id);
+        tokio::time::sleep(if soon {
+            Duration::from_secs(1)
+        } else {
+            REMOVAL_CHECK_EVERY
+        })
+        .await;
     }
 }
 

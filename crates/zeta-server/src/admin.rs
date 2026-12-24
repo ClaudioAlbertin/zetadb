@@ -159,10 +159,9 @@ async fn respond(stream: &mut TcpStream, code: u16, kind: &str, body: &str) -> s
 /// Once caught up, a node stays caught up: falling behind under load must
 /// not take it out of service, which would move its load to the others.
 ///
-/// A node that joined with empty data is ready only once it is settled in
-/// every range it is to hold ([`Ctx::unsettled`], E-0114): until then the
-/// dead replica it replaces still counts towards each quorum, and a rolling
-/// restart that moved on would stop the cluster.
+/// A node that joined with empty data is ready only once no range counts on
+/// a replica that its slot lost ([`Ctx::unsettled`], E-0114): until then a
+/// rolling restart that moved on would stop the cluster.
 ///
 /// With `--ack memory`, a node recovering from an unclean stop is not
 /// ready: stopping another node then is the majority failure that can
@@ -184,8 +183,8 @@ pub(crate) fn readiness(ctx: &Ctx) -> Result<(), String> {
     }
     if let Some(r) = ctx.unsettled() {
         return Err(format!(
-            "this node's replica {} is not yet the only member of its slot in range {r}",
-            ctx.id
+            "range {r} still counts on a replica from before this node lost its data, or has \
+             yet to take the node in"
         ));
     }
     let now = ctx.started_ns();

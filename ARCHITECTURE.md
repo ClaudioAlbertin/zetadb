@@ -456,7 +456,8 @@ larger one, each range is on three of them
 (`membership::founding_members`, E-0259), and a node keeps an empty
 replica object, with id 0, for each range it does not hold. A
 range's three replicas form one Raft group. Leaders are spread so that
-range `r` prefers the node at place `r mod n` of the cluster's `n` nodes:
+range `r` is founded preferring the node at place `r mod n` of the cluster's `n`
+nodes, and later the table of placements says which (§3.6):
 
 ```mermaid
 flowchart LR
@@ -1238,7 +1239,7 @@ flowchart TD
   E --> C["create its ranges, each with its first<br/>members, of incarnation 0"]
   Q -->|"one answers formed"| J["join: random incarnation, no voters"]
   Q -->|"not yet"| P
-  J --> A["probe its peers once a second with its id and address,<br/>until it is its slot's only member<br/>in every range it is to hold"]
+  J --> A["probe its peers once a second with its id and address,<br/>until it is its slot's only member<br/>in the meta range, and no range counts<br/>on a replica it lost"]
 ```
 
 While deciding, a node answers probes itself, so nodes starting together
@@ -1367,7 +1368,7 @@ stateDiagram-v2
   [*] --> Member: founded or joined
   Member --> Leaving: zeta nodes remove, or zeta zone evacuate
   Leaving --> Member: zeta nodes admit
-  Leaving --> Out: no range has a replica on it
+  Leaving --> Out: no range has a replica on it, the meta range included
   Out --> Member: zeta nodes admit, then rejoins with empty data
   note right of Leaving
     Its replicas move to other nodes.
@@ -1381,9 +1382,13 @@ And this is what the removed node itself does:
 stateDiagram-v2
   direction LR
   [*] --> Serving
-  Serving --> Marked: learns that it is out
-  Marked --> NotReady: then fails readiness
-  NotReady --> [*]: stopped
+  Serving --> Silent: told that it is out
+  Silent --> Marked: then marks its data
+  Marked --> [*]: stopped
+  note right of Silent
+    says nothing to the other nodes any more,
+    and fails readiness
+  end note
   note right of Marked
     writes REMOVED into its data directory,
     and refuses to start while the file is there
@@ -1399,20 +1404,26 @@ stateDiagram-v2
   most of those that vote there. The leader takes one removal at a
   time. The other ranges need no check: each moves its replicas elsewhere
   first, and one that cannot keeps the node.
-- **Taking a node out.** The table only says that the node is removed. It is out
-  once the table of placements has no replica on it (`Db::nodes_out`), and only
-  then does the meta range's leader remove it from the meta range, while a live
-  majority of the voters stays. A leader on such a node transfers its leadership
+- **Taking a node out.** The table only says that the node is removed. Once the
+  table of placements has no replica on it either (`Db::nodes_out`), the meta
+  range's leader removes it from the meta range, while a live majority of the
+  voters stays; then it is out. A new replica placed on a removed node is refused
+  when the change applies, as the two may cross. A leader on such a node transfers its leadership
   first.
 - **Listing.** Only a leader knows which members are live, so a node that
   does not lead the meta range forwards a `nodes` listing to its leader.
   Every node reports itself live.
-- **Learning of it.** A node learns that it is out by applying the change. The
-  node writes `REMOVED` first and fails readiness second, so a node
-  stopped once it reports removal never starts on that data again. A
-  node removed while it was down gets no more replication, so every node
-  also probes its peers on start and every 10 s (`check_removed`). Only
-  the meta range's leader sets `removed` in its reply.
+- **Learning of it.** A node cannot know by itself that the meta range is rid of
+  it, since it gets no more of its log. So every node asks its peers on start and
+  every 10 s, and every second once its own table says that no range is on it
+  (`check_removed`), those it learned of later included. Only the meta range's
+  leader answers `removed`, after a strong read (`Ctx::is_gone`, E-0268).
+  Only the mark keeps a node from starting, never its own table. The node
+  first falls silent, then writes `REMOVED`. So no data that counts is ever on
+  a node that will not start on it. Until then admitting it changes only the
+  table. A node that joined and is admitted just after it left the meta range
+  announces itself and is added again under its id; a founder does not
+  announce itself, so it is out.
 
 #### Commit timestamps (R-TXN-10, E-0123, E-0130)
 
