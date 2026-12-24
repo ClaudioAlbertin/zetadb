@@ -601,7 +601,7 @@ for ev, err := range sub.Events(ctx) {
   <div class="eng">
     <h4>Your data</h4>
     <div><b>Strong consistency</b><span>Once a write is confirmed, every read sees it, including lookups by index. If slightly older data is good enough, you can choose that per request.</span></div>
-    <div><b>Cross-node transactions</b><span>A transaction can change records on different nodes, and either all of the changes are made or none. If the node running it crashes, another one finishes or cancels it.</span></div>
+    <div><b>Transactions across any records</b><span>A transaction can change any records together, in any keyspace and on any node. You don't have to design your keys around what needs to change together.</span></div>
     <div><b>Proven consensus</b><span>Zeta uses Raft and confirms a write once a majority of nodes has it on disk. The implementation is raft-rs, which also runs in TiKV.</span></div>
     <h4>Building on it</h4>
     <div><b>Fast writes and transactions</b><span>Transactions are non-interactive: you send them as one request, so a slow client never holds locks that block others. Writes can use optimistic locking, and only go through if the record hasn't changed since you read it.</span></div>
