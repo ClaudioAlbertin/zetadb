@@ -1312,6 +1312,13 @@ The system tolerates, with no data loss:
       election timeout;
     - no lease is granted while a leadership transfer, which skips the
       election timeout, is in progress.
+  - **R-HA-2b** [PROPOSED] **The drift bound** (E-0156). Every node's
+    monotonic clock runs within **1%** of real time, so two differ by at
+    most 2% in rate; real clocks stay well under 0.1%. How far apart they
+    are does not matter. The margin of 2 ticks in R-HA-2a covers this with
+    the default election timeout of 10 ticks. Nothing measures the rate
+    yet, so a node whose clock breaks the bound goes unnoticed, and does
+    not fall back to ReadIndex as R-HA-2 requires.
   - Without a lease, the leader serves a strong read after a ReadIndex round.
     raft-rs's own `LeaseBased` mode MUST NOT be used: it serves stale reads
     (E-0036).

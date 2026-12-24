@@ -357,7 +357,7 @@ struct Node {
 }
 
 /// How fast or slow a node's clock may run against simulated time: the
-/// bounded drift that the lease margin assumes (R-HA-2, R-HA-2a).
+/// bound that the lease margin assumes (R-HA-2b).
 const MAX_DRIFT_PPM: i64 = 10_000;
 
 impl Node {
