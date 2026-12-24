@@ -7963,3 +7963,16 @@ deleted replica may have got its last entries from another leader.
 
 The simulator found it once replicas moved (seed 7), where it now also compares
 the locks of all replicas that applied the same entries, at every step.
+
+## E-0261 · 2026-12-24 · Fix · A learner that holds nothing is not caught up
+
+Affects: R-REPL-4.
+
+A learner is made a voter once it is within 64 entries of the leader's last
+index. In a range with a shorter log, one that holds nothing passed: raft-rs
+takes a member for active from the moment it is added, before it ever answered.
+The range then counted on a voter that might not exist. With its node gone and
+one of the other three voters down, it lacked a majority.
+
+It now has to hold some of the log. Found by the simulation of moving replicas,
+where a node lost its disk just then (seed 2018).

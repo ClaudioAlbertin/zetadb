@@ -1174,7 +1174,8 @@ The system tolerates, with no data loss:
   learner, making a learner a voter, or removing a member, so that no
   change moves more than one voter and none needs a joint
   configuration. A learner becomes a voter only once it has nearly
-  caught up with the leader's log. A replica whose data was lost never rejoins under its
+  caught up with the leader's log, and never while it holds nothing, however
+  short that log is. A replica whose data was lost never rejoins under its
   old identity: having forgotten its votes and its log, it could elect
   a second leader in a term or let a write that it had acknowledged be
   lost. It comes back as a new replica with a new identity, joins as a

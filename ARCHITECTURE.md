@@ -1254,8 +1254,8 @@ decide together.
   range:
   1. add an announced replica (an announcement counts for 5 s) as a learner,
      if its slot has one to replace or the range is on too few nodes;
-  2. promote a learner once it is within 64 entries of the leader's last
-     index, if its slot has a voter to replace or too few nodes vote. In the
+  2. promote a learner once it holds some of the log and is within 64
+     entries of the leader's last index, if its slot has a voter to replace or too few nodes vote. In the
      meta range, which is on every node, up to five do;
   3. remove a voter the leader no longer hears from, once another voter of
      its slot is active.

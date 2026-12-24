@@ -26,6 +26,13 @@ pub fn slot_of(id: u64) -> u64 {
 /// made a voter: it then catches up within a heartbeat or two.
 pub const CATCH_UP_ENTRIES: u64 = 64;
 
+/// Whether a learner that holds the log up to `matched` may vote: it is close
+/// to the leader's last index. One that holds nothing may not, however short
+/// the log is: raft-rs takes a member just added for active before it answered.
+pub fn caught_up(matched: u64, last: u64) -> bool {
+    matched > 0 && matched + CATCH_UP_ENTRIES >= last
+}
+
 /// How many nodes vote in the meta range at most, unless the replication
 /// factor is higher: each acknowledges every schema change.
 pub const META_VOTERS: usize = 5;
@@ -175,7 +182,7 @@ pub fn plan_member_change(
     if let Some(&id) = learners.iter().find(|&&l| {
         announced.get(&slot_of(l)).is_none_or(|a| *a == l)
             && (voting.contains(&slot_of(l)) || voting.len() < size.voters)
-            && matched(l).is_some_and(|m| m + CATCH_UP_ENTRIES >= last)
+            && matched(l).is_some_and(|m| caught_up(m, last))
     }) {
         return Some(MemberChange::Promote(id));
     }
@@ -246,6 +253,7 @@ mod tests {
         );
         assert_eq!(plan(&[1, 2, 3], &[new3], &announced, &behind), None);
         assert_eq!(plan(&[1, 2, 3], &[new3], &announced, &|_| None), None);
+        assert!(caught_up(1, 60) && !caught_up(0, 60) && !caught_up(1, 66));
         assert_eq!(
             plan(&[1, 2, 3], &[new3], &announced, &alive),
             Some(Promote(new3))
