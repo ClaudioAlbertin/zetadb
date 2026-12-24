@@ -8301,3 +8301,23 @@ caught, in six of eight seeds tried.
 This entry was E-0255 until the merge with the public main branch, which had
 one of its own; T-115 and T-116 became T-125 and T-126 for the same reason.
 Commit messages before the merge use the old numbers.
+
+## E-0274 · 2026-12-24 · Decision · The next steps are GitHub issues, and the board starts agents
+
+Affects: TODO.md, how work starts.
+
+The owner wants to plan work on a board and to start an agent from it.
+
+- **Issues, not TODO.md,** for what is next. "Later" and "Issues" stay in the
+  file until this has proved itself.
+- **The status says whose turn it is.** Todo and In review are the owner's, In
+  progress is an agent's. Moving an issue to In progress starts an agent; one
+  with a question moves it back to Todo. Statuses cannot be added, so there is no
+  "Needs you", only a label.
+- **How.** A repository's own board, since a change of an issue's status starts
+  a workflow, which a move on a project's board does not on a personal account.
+  `.github/workflows/board.yml` adds the label `agent`, for which a cloud task
+  listens. So no access token is stored. Status changes cannot start a cloud task
+  themselves, nor be limited to the owner's.
+- **Only the owner's account counts,** as the repository is public.
+- **At most two agents at once.**
