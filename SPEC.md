@@ -1193,6 +1193,16 @@ The system tolerates, with no data loss:
     node asks now and then (only the leader answers, so a peer with a
     stale table cannot mark an admitted node's new data): it comes back only once admitted,
     with empty data, as a new replica (R-REPL-4a).
+  - **R-REPL-4c** [PROPOSED] **Deleting a replica** (E-0251). A node may
+    hold no replica of a range. It then takes no part in the range's group
+    and answers no request about its records, whatever is left of them. A
+    node deletes a replica once
+    the range does without it: first, durably and at once, its log with its
+    term and vote, leaving a record of its identity; then its records, a
+    bounded part at a time. It never takes up that identity again, nor an
+    older one, so a replica that deleted its votes cannot vote again. It may
+    later take up a newer replica of the same range, which starts empty and
+    joins as any other.
 - **R-HA-2** **Leaseholder reads.** Each range has a leaseholder, normally the
   same node as the Raft leader. It serves `strong` reads (R-CONS-1)
   locally, without a consensus round. The lease relies on a bounded

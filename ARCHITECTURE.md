@@ -455,6 +455,31 @@ flowchart LR
   B2 <-.-> C2
 ```
 
+A node need not hold a replica of a range (E-0251). Its `Replica` is then an
+empty place: it has an id of 0, ignores messages and refuses requests, while
+the `Db` and `ReadGate` that other threads keep stay the same.
+
+```mermaid
+stateDiagram-v2
+  none: no replica
+  held: replica id n
+  wiping: deleted, records going
+  [*] --> none
+  [*] --> held: founded or joined
+  held --> wiping: retire: the log keeps only "n is gone"
+  wiping --> none: 16,384 keys a tick, then an empty state is installed
+  none --> held: assign(m), only if m is above every earlier id
+```
+
+`Db::set_held` says so to the threads that read: without a replica a `Db`
+answers nothing, not even while its records are still going.
+
+Which one a node holds is in the log (`KIND_REPLICA`). Once the log names
+one, the arguments the node starts with no longer matter; a place that never
+held one takes the id it is next opened with. Nothing in the server deletes a replica yet: moving them is
+the next step of the
+[placement proposal](proposals/replica-placement.md).
+
 Sharing one engine and one log has consequences the `Store` handles:
 
 - **Freezing the memtable.** The memtable is shared, so the store, not a
@@ -645,6 +670,9 @@ node (`LogStore`) shared by all Raft groups:
 - Records carry a group id. Each group reads and appends through its own
   `RaftLog` handle, and one flush makes every group's appends durable.
 - A segment is deleted once no group needs an entry in it.
+- Which replica of the group the node holds, and whether it was deleted, is
+  a record too (`KIND_REPLICA`, E-0251), restated in every segment. One that
+  names another replica than before voids all that the group wrote earlier.
 - Entries appended together go into records of at most about a segment
   each, or of one entry. No record may exceed 2 GiB: recovery takes one
   for a torn write (E-0219), so writing it is an assertion.
@@ -1143,7 +1171,8 @@ node that stops uncleanly forgets some. Raft assumes it never does, so
 Peers are configured by slot (`--id`, `--peers`, or derived from the
 StatefulSet). A replica id is the slot in its low 16 bits plus an
 incarnation above them, recorded in the data directory's `NODE` file
-(R-REPL-4a). Connections, addresses and leader hints are keyed by slot,
+(R-REPL-4a). It is the first id of the node's replicas; from then on each
+range's log says which one it holds (E-0251). Connections, addresses and leader hints are keyed by slot,
 so every replica of a slot is reached at its address. Raft messages for
 another replica of this node's own slot are dropped.
 

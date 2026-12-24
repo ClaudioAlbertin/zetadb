@@ -7674,3 +7674,30 @@ The owner asked why it is not always kept apart.
   ranges, used to open as one range, and is refused now.
 - `--follower-log-size` is per range, so its worst case grew with the default
   (T-115).
+
+## E-0251 · 2026-12-24 · Decision · The log says which replica of a range a node holds
+
+Affects: R-REPL-4, R-REPL-4c, R-STOR-3. Changes the log's format.
+
+Once ranges move, a node deletes replicas and may get the same range back. A
+replica that voted, forgot it and voted again could elect a second leader, so
+its id must never be used twice, even if a crash takes the node's copy of the
+placement back in time.
+
+- **One log record does it.** REPLICA holds a group's replica id and whether it
+  was deleted. Replay drops everything of the group before a record that names
+  another replica, so deleting one, or starting the next, is a single atomic
+  record. Every segment restates it, first of the group's records: another
+  group may keep older segments alive after the one that held it is gone.
+- **The records go afterwards, at 16,384 keys a tick**, as deletions in a new
+  run, installed like an empty snapshot. A node that stops halfway starts over.
+- **The range's commit timestamp stays.** Records that never changed come back
+  with the timestamps they had. What an install writes of its own must not lie
+  below the deletions, or they would hide it: a restart would then not know
+  which snapshot the state came from.
+- **Without a replica a `Db` answers nothing** (`Db::set_held`), from before the
+  log forgets it until another is taken up. Other threads read it at any time,
+  and what is left of its records would look like a range that lacks some.
+- **A range with no applied index has resolved nothing** (`Db::resolved_ts` is
+  0), so a new replica sends reads elsewhere until its snapshot is in.
+- Reading the install code for this turned up T-116, which waits for the owner.

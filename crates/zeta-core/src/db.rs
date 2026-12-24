@@ -50,6 +50,8 @@ pub struct Db {
     /// engine's owner decides when memtables freeze, and a snapshot
     /// replaces only this range's keys.
     shared: bool,
+    /// Whether the node holds a replica of the range ([`Db::set_held`]).
+    held: std::sync::atomic::AtomicBool,
     /// The system keyspace of the range this database holds
     /// (`layout::system_ks`); its keyspaces take the ids after it.
     sys: u32,
@@ -247,6 +249,7 @@ impl Db {
         Ok(Db {
             store,
             shared,
+            held: std::sync::atomic::AtomicBool::new(true),
             sys,
             pinned: Mutex::new(None),
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),

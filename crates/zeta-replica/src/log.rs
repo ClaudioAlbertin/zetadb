@@ -16,6 +16,9 @@
 //! CONF    := eraftpb.ConfState                      the group's members
 //! CONF_AT := index:u64le  eraftpb.ConfState    the members as of the
 //!                                  configuration change at `index`
+//! REPLICA := id:u64le  gone:u64le  the group's replica on this node, and
+//!                                  whether it was deleted; what other
+//!                                  replicas of the group wrote is void
 //! ```
 //!
 //! Records from before the log was shared have the plain kind (1 to 4) and
@@ -46,6 +49,14 @@
 //! index of the change that produced it (0 for none, and for CONF), so
 //! replay after a restart does not apply that change, or any before it,
 //! a second time (E-0113).
+//!
+//! The log holds at most one replica of a group, and REPLICA says which
+//! (E-0251). Its id is never used again once it is deleted: the record
+//! stays, restated in every segment, and only a replica with a higher id can
+//! take its place. So a replica that deleted its votes can never vote again,
+//! whatever a node is asked to open. Replaying a REPLICA record that names
+//! another replica than the one before drops all that came before it, so
+//! deleting a replica, and starting another, is one record.
 //!
 //! A group created with voters starts after an empty snapshot at index 1,
 //! term 1 ([`INIT_INDEX`]): a replica that joins it later, with an empty
@@ -88,6 +99,9 @@ const KIND_STATE: u8 = 5;
 const KIND_CONF: u8 = 6;
 /// A group's configuration and the index of the change that produced it.
 const KIND_CONF_AT: u8 = 7;
+/// Which replica of the group this node holds, and whether it was deleted:
+/// the first of a group's records that every segment restates.
+const KIND_REPLICA: u8 = 8;
 /// Added to a kind for the same record with a group id after the kind
 /// byte. The log writes only these; the plain kinds, from before the log
 /// was shared, read as group 1.
@@ -214,6 +228,10 @@ struct Closed {
 /// One Raft group's part of the log.
 #[derive(Default)]
 struct Group {
+    /// The replica this node holds, or held if `gone`; 0 for none yet, and
+    /// in a log from before REPLICA records.
+    replica: u64,
+    gone: bool,
     hard: HardState,
     /// The compaction point: entries up to here are gone.
     snap_index: u64,
@@ -296,6 +314,11 @@ impl LogStore {
             let max_index = replay_segment(&mut st, &*vfs, id, last)?;
             closed.push(Closed { id, max_index });
         }
+        for c in &mut closed {
+            // Entries of a replica that was replaced since.
+            c.max_index
+                .retain(|g, _| st.get(g).is_none_or(|r| r.since <= c.id));
+        }
         let mut groups = BTreeMap::new();
         for (g, r) in st {
             if let Some(gap) = r.gap {
@@ -307,6 +330,8 @@ impl LogStore {
             groups.insert(
                 g,
                 Group {
+                    replica: r.replica,
+                    gone: r.gone,
                     hard: r.hard,
                     snap_index: r.snap_index,
                     snap_term: r.snap_term,
@@ -433,6 +458,7 @@ impl LogStore {
     fn restate(&mut self) {
         let ids = self.groups();
         for g in ids {
+            self.push_replica(g);
             self.push_hard(g);
             self.push_conf(g);
             let (index, term, last) = {
@@ -517,6 +543,21 @@ impl LogStore {
         self.pending[start + 4..start + 8].copy_from_slice(&crc.to_le_bytes());
     }
 
+    fn push_replica(&mut self, g: u64) {
+        let (id, gone) = {
+            let gr = self.group(g);
+            (gr.replica, gr.gone)
+        };
+        if id == 0 {
+            return;
+        }
+        let start = self.begin_record(KIND_REPLICA, g);
+        for v in [id, u64::from(gone)] {
+            self.pending.extend_from_slice(&v.to_le_bytes());
+        }
+        self.end_record(start);
+    }
+
     fn push_hard(&mut self, g: u64) {
         let hard = self.group(g).hard.clone();
         let start = self.begin_record(KIND_HARD, g);
@@ -582,26 +623,38 @@ impl RaftLog {
         Self::group(log, 1, conf)
     }
 
+    /// Another handle on the same group.
+    pub fn handle(&self) -> RaftLog {
+        RaftLog {
+            log: self.log.clone(),
+            group: self.group,
+            snapshotter: self.snapshotter.clone(),
+        }
+    }
+
     /// Group `group`'s part of `log`, created empty (and durably) if the
     /// log does not hold it yet. `bootstrap` is its configuration if the log
     /// holds none: when it is created, or from before CONF records. Once
     /// the log holds one, `bootstrap` is ignored (E-0110). A new group
     /// starts at index 0.
     pub fn group(log: SharedLog, group: u64, bootstrap: ConfState) -> io::Result<RaftLog> {
-        Self::open_group(log, group, bootstrap, false)
+        Self::open_group(log, group, 0, bootstrap, false)
     }
 
-    /// [`RaftLog::group`] for a replica: a group it creates with voters
-    /// (founding it) starts after [`INIT_INDEX`]; one it creates without
-    /// (to join an existing group) starts at 0, so that it can only catch
-    /// up from a snapshot (E-0113).
-    pub fn found(log: SharedLog, group: u64, bootstrap: ConfState) -> io::Result<RaftLog> {
-        Self::open_group(log, group, bootstrap, true)
+    /// [`RaftLog::group`] for replica `id`, 0 if the node holds none of the
+    /// group: a group it creates with voters (founding it) starts after
+    /// [`INIT_INDEX`]; one it creates without (to join an existing group)
+    /// starts at 0, so that it can only catch up from a snapshot (E-0113).
+    /// Once the log holds a replica of the group, or did, `id` is ignored
+    /// like `bootstrap`: see [`RaftLog::replica`].
+    pub fn found(log: SharedLog, group: u64, id: u64, bootstrap: ConfState) -> io::Result<RaftLog> {
+        Self::open_group(log, group, id, bootstrap, true)
     }
 
     fn open_group(
         log: SharedLog,
         group: u64,
+        id: u64,
         bootstrap: ConfState,
         found: bool,
     ) -> io::Result<RaftLog> {
@@ -613,6 +666,7 @@ impl RaftLog {
                 std::collections::btree_map::Entry::Vacant(v) => {
                     let founding = found && !bootstrap.voters.is_empty();
                     let mut gr = Group {
+                        replica: id,
                         conf: Some(bootstrap),
                         ..Group::default()
                     };
@@ -623,15 +677,28 @@ impl RaftLog {
                         gr.hard.commit = INIT_INDEX;
                     }
                     v.insert(gr);
+                    l.push_replica(group);
                     l.push_hard(group);
                     l.push_conf(group);
                     l.push_compact(group);
                     l.sync()?;
                 }
                 std::collections::btree_map::Entry::Occupied(mut o) => {
-                    if o.get().conf.is_none() {
-                        o.get_mut().conf = Some(bootstrap);
+                    let gr = o.get_mut();
+                    let (named, conf) = (gr.replica != 0 || id == 0, gr.conf.is_some());
+                    if !named {
+                        gr.replica = id;
+                    }
+                    if !conf {
+                        gr.conf = Some(bootstrap);
+                    }
+                    if !named {
+                        l.push_replica(group);
+                    }
+                    if !conf {
                         l.push_conf(group);
+                    }
+                    if !(named && conf) {
                         l.sync()?;
                     }
                 }
@@ -642,6 +709,56 @@ impl RaftLog {
             group,
             snapshotter: None,
         })
+    }
+
+    /// The replica of the group this node holds, and whether it was deleted:
+    /// then it is the newest one the node held. 0 if there was none yet.
+    pub fn replica(&self) -> (u64, bool) {
+        let l = self.lock();
+        let gr = l.group(self.group);
+        (gr.replica, gr.gone)
+    }
+
+    /// Delete this node's replica of the group, durably: its entries, its
+    /// members, and its term and vote. Its id is never taken up again.
+    pub fn retire(&mut self) -> io::Result<()> {
+        let id = self.replica().0;
+        self.replace(id, true)
+    }
+
+    /// Take up a new replica of the group, durably: empty, and to join the
+    /// group with a snapshot. Its id must be higher than that of any
+    /// replica the node held.
+    pub fn assign(&mut self, id: u64) -> io::Result<()> {
+        let (held, gone) = self.replica();
+        // Invariant: the caller checked both; a node with two replicas of a
+        // group, or one that forgot its votes, could elect two leaders.
+        assert!(
+            id > held && (gone || held == 0),
+            "replica {id} cannot follow {held} (gone: {gone})"
+        );
+        self.replace(id, false)
+    }
+
+    fn replace(&mut self, replica: u64, gone: bool) -> io::Result<()> {
+        let g = self.group;
+        let mut l = self.lock();
+        *l.group_mut(g) = Group {
+            replica,
+            gone,
+            conf: Some(ConfState::default()),
+            ..Group::default()
+        };
+        // Replay starts the group afresh at this record: nothing else needs
+        // writing with it.
+        l.push_replica(g);
+        l.sync()?;
+        // Older segments hold only what the record voids.
+        for c in &mut l.closed {
+            c.max_index.remove(&g);
+        }
+        l.file_max_index.remove(&g);
+        l.remove_dead_segments()
     }
 
     /// The group's configuration: its voters and learners.
@@ -859,6 +976,10 @@ impl RaftLog {
 /// One group's state as replay rebuilds it.
 #[derive(Default)]
 struct Replay {
+    replica: u64,
+    gone: bool,
+    /// The segment this replica's records start in.
+    since: u64,
     hard: HardState,
     snap_index: u64,
     snap_term: u64,
@@ -907,11 +1028,7 @@ fn replay_segment(
             return Err(corrupt(format!("segment {id}: bad record at offset {pos}")));
         };
         pos += HEADER + body.len();
-        let (g, max) = replay_record(st, id, body)?;
-        if max > 0 {
-            let m = max_index.entry(g).or_default();
-            *m = (*m).max(max);
-        }
+        replay_record(st, id, body, &mut max_index)?;
     }
     if last {
         // After a crash of the process alone, the tail may still be only in
@@ -924,10 +1041,15 @@ fn replay_segment(
     Ok(max_index)
 }
 
-/// Apply one record; returns its group and the highest entry index it holds
-/// (0 for none). Records written before the log was shared carry no group
-/// id and belong to group 1.
-fn replay_record(st: &mut BTreeMap<u64, Replay>, id: u64, body: &[u8]) -> io::Result<(u64, u64)> {
+/// Apply one record of segment `id`, whose highest entry index for each
+/// group is `max_index` so far. Records written before the log was shared
+/// carry no group id and belong to group 1.
+fn replay_record(
+    st: &mut BTreeMap<u64, Replay>,
+    id: u64,
+    body: &[u8],
+    max_index: &mut BTreeMap<u64, u64>,
+) -> io::Result<()> {
     let bad = |what: &str| corrupt(format!("segment {id}: {what}"));
     let u64_at = |b: &mut &[u8]| -> io::Result<u64> {
         let (v, rest) = b.split_at_checked(8).ok_or_else(|| bad("short record"))?;
@@ -946,7 +1068,7 @@ fn replay_record(st: &mut BTreeMap<u64, Replay>, id: u64, body: &[u8]) -> io::Re
             r.hard.term = u64_at(&mut b)?;
             r.hard.vote = u64_at(&mut b)?;
             r.hard.commit = u64_at(&mut b)?;
-            Ok((g, 0))
+            Ok(())
         }
         KIND_COMPACT => {
             let index = u64_at(&mut b)?;
@@ -963,7 +1085,7 @@ fn replay_record(st: &mut BTreeMap<u64, Replay>, id: u64, body: &[u8]) -> io::Re
                     r.gap = None;
                 }
             }
-            Ok((g, 0))
+            Ok(())
         }
         KIND_STATE => {
             let index = u64_at(&mut b)?;
@@ -984,7 +1106,27 @@ fn replay_record(st: &mut BTreeMap<u64, Replay>, id: u64, body: &[u8]) -> io::Re
                 let keep = last.saturating_sub(r.snap_index) as usize;
                 r.entries.truncate(keep);
             }
-            Ok((g, 0))
+            Ok(())
+        }
+        KIND_REPLICA => {
+            let replica = u64_at(&mut b)?;
+            let gone = u64_at(&mut b)? != 0;
+            if r.replica == 0 && !gone {
+                // The group's first replica, or a log from before these
+                // records: what came before is its own.
+                r.replica = replica;
+            } else if (r.replica, r.gone) != (replica, gone) {
+                *r = Replay {
+                    replica,
+                    gone,
+                    since: id,
+                    conf: Some(ConfState::default()),
+                    ..Replay::default()
+                };
+                // Nor does this segment have to stay for them.
+                max_index.remove(&g);
+            }
+            Ok(())
         }
         KIND_CONF | KIND_CONF_AT => {
             let index = if kind == KIND_CONF_AT {
@@ -996,14 +1138,14 @@ fn replay_record(st: &mut BTreeMap<u64, Replay>, id: u64, body: &[u8]) -> io::Re
                 ConfState::parse_from_bytes(b).map_err(|_| bad("undecodable configuration"))?;
             r.conf = Some(conf);
             r.conf_index = index;
-            Ok((g, 0))
+            Ok(())
         }
         KIND_RESET => {
             r.entries.clear();
             r.snap_index = u64_at(&mut b)?;
             r.snap_term = u64_at(&mut b)?;
             r.gap = None;
-            Ok((g, 0))
+            Ok(())
         }
         KIND_ENTRIES => {
             let (n, mut rest) = b.split_at_checked(4).ok_or_else(|| bad("short record"))?;
@@ -1043,7 +1185,11 @@ fn replay_record(st: &mut BTreeMap<u64, Replay>, id: u64, body: &[u8]) -> io::Re
                 r.entries.truncate(keep);
                 r.entries.push_back(e);
             }
-            Ok((g, max))
+            if max > 0 {
+                let m = max_index.entry(g).or_default();
+                *m = (*m).max(max);
+            }
+            Ok(())
         }
         _ => Err(bad("unknown record kind")),
     }
@@ -1707,5 +1853,90 @@ mod tests {
         drop(groups);
         let log = LogStore::open(Arc::new(vfs), 64, Arc::new(InlineWriter::default())).unwrap();
         assert_eq!(log.lock().unwrap().groups().len(), 20);
+    }
+
+    /// A deleted replica's records count for nothing afterwards, even while
+    /// another group keeps the segments that hold them, and its id stays
+    /// known. The same for one that took its place.
+    // spec: R-STOR-3, R-REPL-4
+    #[test]
+    fn a_deleted_replica_stays_deleted() {
+        let vfs = SimVfs::new();
+        let open = |vfs: &SimVfs| {
+            let v = Arc::new(vfs.clone());
+            let log = LogStore::open(v, 256, Arc::new(InlineWriter::default())).unwrap();
+            let a = RaftLog::found(log.clone(), 1, 1, conf()).unwrap();
+            // The arguments of the first start, on every start.
+            let b = RaftLog::found(log, 2, 1, conf()).unwrap();
+            [a, b]
+        };
+        let [mut a, mut b] = open(&vfs);
+        assert_eq!(b.replica(), (1, false));
+        for i in 2..40 {
+            // Group 1 never compacts: every segment stays.
+            a.append(&[ent(i, 1, b"a")]).unwrap();
+            b.append(&[ent(i, 1, b"b")]).unwrap();
+            a.sync().unwrap();
+        }
+        b.compact(30).unwrap();
+        b.retire().unwrap();
+        let empty = |b: &RaftLog| {
+            assert_eq!((b.snap_index(), b.last(), b.conf_index()), (0, 0, 0));
+            assert_eq!(b.hard_state(), HardState::default());
+            assert_eq!(b.conf_state(), ConfState::default());
+        };
+        for _ in 0..2 {
+            [a, b] = open(&vfs);
+            assert_eq!(b.replica(), (1, true));
+            empty(&b);
+            assert_eq!(a.last(), 39);
+        }
+        let new = 1 | 5 << 16;
+        b.assign(new).unwrap();
+        [_, b] = open(&vfs);
+        assert_eq!(b.replica(), (new, false));
+        empty(&b);
+        b.set_conf_state(conf(), 20);
+        b.apply_snapshot(20, 3).unwrap();
+        for i in 21..60 {
+            b.append(&[ent(i, 3, b"c")]).unwrap();
+            b.sync().unwrap();
+        }
+        [a, b] = open(&vfs);
+        assert_eq!((b.replica(), b.last()), ((new, false), 59));
+        assert_eq!((b.snap_index(), b.term(21)), (20, Ok(3)));
+        assert_eq!(b.conf_state(), conf());
+        assert_eq!((a.last(), a.replica()), (39, (1, false)));
+    }
+
+    /// Nor does what it wrote keep a segment after a restart, not even the
+    /// one that says it was deleted.
+    // spec: R-REPL-4c, R-STOR-3
+    #[test]
+    fn a_deleted_replica_keeps_no_segment() {
+        let vfs = SimVfs::new();
+        let open = |vfs: &SimVfs| {
+            let v = Arc::new(vfs.clone());
+            let log = LogStore::open(v, 1 << 20, Arc::new(InlineWriter::default())).unwrap();
+            let a = RaftLog::found(log.clone(), 1, 1, conf()).unwrap();
+            let b = RaftLog::found(log, 2, 1, conf()).unwrap();
+            [a, b]
+        };
+        let [mut a, mut b] = open(&vfs);
+        for i in 2..10 {
+            a.append(&[ent(i, 1, b"a")]).unwrap();
+            b.append(&[ent(i, 1, b"b")]).unwrap();
+        }
+        b.retire().unwrap();
+        drop((a, b));
+        let before = vfs.list().unwrap();
+        [a, b] = open(&vfs);
+        a.compact(9).unwrap();
+        a.sync().unwrap();
+        a.set_commit(9);
+        a.sync().unwrap();
+        let left = vfs.list().unwrap();
+        assert!(before.iter().all(|s| !left.contains(s)), "{left:?}");
+        assert_eq!(b.replica(), (1, true));
     }
 }

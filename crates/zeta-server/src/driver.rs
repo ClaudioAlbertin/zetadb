@@ -50,8 +50,6 @@ struct Driver {
     /// slot is reached at its address.
     peers: BTreeMap<u64, Peer>,
     addrs: BTreeMap<u64, String>,
-    /// This node's replica id.
-    id: u64,
     members: Members,
     /// Peers learned after the start, and the book's generation last
     /// copied into `peers` and `addrs`.
@@ -185,7 +183,6 @@ impl Driver {
             store,
             peers,
             addrs: cfg.peers.clone(),
-            id: ctx.id,
             members: ctx.members.clone(),
             book: ctx.book.clone(),
             book_seen: 0,
@@ -345,7 +342,6 @@ impl Driver {
             .filter(|(_, (_, at))| now.duration_since(*at) < ANNOUNCE_TTL)
             .map(|(slot, (id, _))| (*slot, *id))
             .collect();
-        let me = self.id;
         let removed = self.meta.removed_nodes();
         let retention = self.cdc_retention.load(Ordering::Relaxed);
         if !self.marked_removed && removed.contains(&self.cfg.id) {
@@ -367,6 +363,8 @@ impl Driver {
         // the members heard from lately.
         self.heard.retain(|_, t| now.duration_since(*t) < window);
         for (range, mut x) in self.store.replicas_mut() {
+            // This node's replica of the range, 0 for none.
+            let me = x.id();
             x.set_cdc_retention(retention);
             let (voters, learners) = x.conf();
             let settled = voters.contains(&me)
@@ -526,11 +524,15 @@ impl Driver {
             self.admission.release(bytes);
         }
         match i {
-            // For a replica of this slot that no longer exists: its data
-            // was lost, and this node replaced it (E-0114).
-            Input::Raft(_, m) if m.to != self.id => {}
             Input::Raft(range, m) => {
                 use zeta_replica::raft::prelude::MessageType;
+                let mut x = self.store.replica_mut(range)?;
+                if m.to != x.id() {
+                    // For a replica of this slot that no longer exists: it
+                    // left, or its data was lost and another replaced it
+                    // (E-0114).
+                    return None;
+                }
                 // Appends carry the leader's commit index (heartbeats the
                 // part of it this node holds): readiness waits until this
                 // node has applied it (R-K8S-5).
@@ -549,9 +551,7 @@ impl Driver {
                         s.contact_since.store(now.max(1), Ordering::Relaxed);
                     }
                 }
-                if let Some(mut x) = self.store.replica_mut(range) {
-                    x.step(m);
-                }
+                x.step(m);
             }
             Input::Peer(range, m) => {
                 if let Some(mut x) = self.store.replica_mut(range) {
@@ -642,12 +642,12 @@ impl Driver {
         if req.slots.len() > zeta_core::db::MAX_NODE_CHANGE {
             return Err(Error::LimitExceeded("nodes in a request"));
         }
-        let me = self.id;
         let table = self.meta.nodes();
         let now = Instant::now();
         let window = self.live_window();
         let heard = self.heard.clone();
         let x = self.replica(range);
+        let me = x.id();
         let action = req.action();
         let remove = match action {
             Action::List => {
@@ -809,7 +809,6 @@ impl Driver {
             next_maintain,
             next_tick,
             epoch,
-            id,
             cfg,
             ..
         } = self;
@@ -858,9 +857,10 @@ impl Driver {
             s.lease.store(x.lease_ticks_left(), Ordering::Relaxed);
             let leader = x.leader_id();
             let was = leaders[range as usize].swap(leader, Ordering::Release);
-            if leader != was && leader == *id {
+            let me = x.id();
+            if leader != was && leader != 0 && leader == me {
                 tracing::info!(range, term = x.term(), "leading a range");
-            } else if leader != was && was == *id {
+            } else if leader != was && was != 0 && was == me {
                 let next = (leader != 0).then_some(leader);
                 tracing::info!(range, term = x.term(), next, "no longer leading a range");
             }

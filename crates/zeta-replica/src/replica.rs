@@ -95,6 +95,8 @@ pub struct Tuning {
     /// Most bytes of proposals not yet committed, per range; one is always
     /// let in.
     pub max_uncommitted_bytes: u64,
+    /// Keys deleted per tick of a replica that left the node, at most.
+    pub wipe_keys: usize,
 }
 
 impl Default for Tuning {
@@ -108,12 +110,16 @@ impl Default for Tuning {
             max_msg_bytes: 4 << 20,
             snapshot_chunk_bytes: 1 << 20,
             max_uncommitted_bytes: 256 << 20,
+            wipe_keys: 16 << 10,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct ReplicaConfig {
+    /// The replica's id when the group is created here, 0 if this node is
+    /// to hold no replica of it. Afterwards its log says which one the node
+    /// holds, or whether it was deleted, and this is ignored (E-0251).
     pub id: u64,
     /// Every voter, including this replica, when the group is created.
     /// Afterwards its log's configuration holds and this is ignored
@@ -330,8 +336,19 @@ struct ReadRound {
     reads: Vec<Token>,
 }
 
+/// A node's place for a replica of one group. It may hold none: then it
+/// takes no part in the group, ignores its messages, and refuses requests
+/// ([`Replica::active`], [`Replica::retire`], [`Replica::assign`]). What
+/// other threads keep of it, its [`Db`] and [`ReadGate`], stays the same
+/// throughout.
 pub struct Replica {
     node: RawNode<RaftLog>,
+    /// Whether this node holds a replica of the group.
+    active: bool,
+    /// The state a deleted replica left, on its way out.
+    wiping: Option<zeta_core::db::SnapshotStage>,
+    /// A tick passed since some of it was last deleted.
+    wipe_due: bool,
     /// Readies whose log writes are not yet durable, oldest first, with the
     /// messages that must wait for them (E-0048).
     unpersisted: VecDeque<Unpersisted>,
@@ -509,6 +526,32 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// What Raft calls the replica of a node that holds none. It gives its node
+/// a log without members, so that it does nothing; no real id is this high.
+const NO_REPLICA: u64 = u64::MAX;
+
+/// Replica `id`'s Raft node on `log`, whose state machine has applied up to
+/// `applied`.
+fn raft_node(t: &Tuning, id: u64, applied: u64, log: RaftLog) -> io::Result<RawNode<RaftLog>> {
+    let cfg = Config {
+        id,
+        election_tick: t.election_ticks,
+        heartbeat_tick: t.heartbeat_ticks,
+        min_election_tick: t.election_ticks,
+        max_election_tick: 2 * t.election_ticks,
+        applied,
+        check_quorum: true,
+        pre_vote: true,
+        read_only_option: ReadOnlyOption::Safe,
+        max_size_per_msg: t.max_msg_bytes,
+        max_inflight_msgs: 256,
+        max_uncommitted_size: t.max_uncommitted_bytes,
+        ..Config::default()
+    };
+    let logger = slog::Logger::root(slog::Discard, slog::o!());
+    RawNode::new(&cfg, log, &logger).map_err(io_err)
+}
+
 impl Replica {
     pub fn open(cfg: ReplicaConfig, vfs: Arc<dyn Vfs>) -> io::Result<Replica> {
         Self::open_with_writer(cfg, vfs.clone(), vfs, Arc::new(InlineWriter::default()))
@@ -528,7 +571,7 @@ impl Replica {
         // The voters only when the log has no configuration yet (E-0110).
         let conf = ConfState::from((cfg.voters.clone(), vec![]));
         let log = crate::log::LogStore::open(log_vfs, cfg.tuning.segment_bytes, writer)?;
-        let log = RaftLog::found(log, 1, conf)?;
+        let log = RaftLog::found(log, 1, cfg.id, conf)?;
         Self::open_parts(cfg, db, log, false)
     }
 
@@ -543,9 +586,15 @@ impl Replica {
         log: crate::log::SharedLog,
     ) -> io::Result<Replica> {
         let db = Arc::new(Db::open_range(engine, range).map_err(io_err)?);
-        // The voters only when the log has no configuration yet (E-0110).
-        let conf = ConfState::from((cfg.voters.clone(), vec![]));
-        let log = RaftLog::found(log, u64::from(range) + 1, conf)?;
+        // The voters only when the log has no configuration yet (E-0110),
+        // and only for a replica: without one the group has no members here.
+        let voters = if cfg.id == 0 {
+            Vec::new()
+        } else {
+            cfg.voters.clone()
+        };
+        let conf = ConfState::from((voters, vec![]));
+        let log = RaftLog::found(log, u64::from(range) + 1, cfg.id, conf)?;
         Self::open_parts(cfg, db, log, true)
     }
 
@@ -555,7 +604,11 @@ impl Replica {
         mut log: RaftLog,
         shared: bool,
     ) -> io::Result<Replica> {
-        if db.applied_index() == 0
+        let (id, gone) = log.replica();
+        let active = id != 0 && !gone;
+        db.set_held(active);
+        if active
+            && db.applied_index() == 0
             && log.snap_index() == INIT_INDEX
             && log.term(INIT_INDEX) == Ok(INIT_TERM)
         {
@@ -564,10 +617,13 @@ impl Replica {
             db.apply_batch_from_at(&[], &[], Some(INIT_INDEX))
                 .map_err(io_err)?;
         }
-        let applied = db.applied_index();
+        // What a deleted replica left counts for nothing: `wipe` finishes
+        // deleting it.
+        let applied = if active { db.applied_index() } else { 0 };
         // A crash after a snapshot was imported but before the log was reset:
         // finish the reset.
-        if let Some((si, st)) = db.last_snapshot().map_err(io_err)?
+        if active
+            && let Some((si, st)) = db.last_snapshot().map_err(io_err)?
             && si == applied
             && log.term(applied).ok() != Some(st)
         {
@@ -592,45 +648,37 @@ impl Replica {
         if log.hard_state().commit < applied {
             log.set_commit(applied);
         }
-        let t = &cfg.tuning;
-        let raft_cfg = Config {
-            id: cfg.id,
-            election_tick: t.election_ticks,
-            heartbeat_tick: t.heartbeat_ticks,
-            min_election_tick: t.election_ticks,
-            max_election_tick: 2 * t.election_ticks,
-            applied,
-            check_quorum: true,
-            pre_vote: true,
-            read_only_option: ReadOnlyOption::Safe,
-            max_size_per_msg: t.max_msg_bytes,
-            max_inflight_msgs: 256,
-            max_uncommitted_size: t.max_uncommitted_bytes,
-            ..Config::default()
-        };
         // Everything recovered is durable (replay synced it).
         let written = log.last();
         db.limit_freezes_to(written);
-        let logger = slog::Logger::root(slog::Discard, slog::o!());
-        let node = RawNode::new(&raft_cfg, log, &logger).map_err(io_err)?;
+        let node = raft_node(
+            &cfg.tuning,
+            if active { id } else { NO_REPLICA },
+            applied,
+            log,
+        )?;
         // Nor are commit timestamps applied before a restart (R-TXN-10).
         cfg.hlc.observe(db.commit_ts());
         let mut r = Replica {
             node,
+            active,
+            wiping: None,
+            wipe_due: true,
             unpersisted: VecDeque::new(),
             applied_ahead: 0,
             snapshots_installed: 0,
             written,
             unsynced: VecDeque::new(),
             ack: cfg.ack,
-            recovering: matches!(cfg.ack, Ack::Memory { forgetful: true }),
+            // Without a replica there is nothing it could have forgotten.
+            recovering: active && matches!(cfg.ack, Ack::Memory { forgetful: true }),
             leader_commit: 0,
             confirmed: 0,
             leaderless_ticks: 0,
-            just_recovered: false,
+            just_recovered: !active && matches!(cfg.ack, Ack::Memory { forgetful: true }),
             forgotten: 0,
             db,
-            rng: SimRng::new(cfg.seed ^ cfg.id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            rng: SimRng::new(cfg.seed ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             tuning: cfg.tuning,
             hlc: cfg.hlc.clone(),
             record_applied: cfg.record_applied,
@@ -668,12 +716,143 @@ impl Replica {
         Ok(r)
     }
 
+    /// Whether this node holds a replica of the group.
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    /// The highest id of a replica of this group that the node held, 0 if
+    /// it held none: only a higher one can be taken up.
+    pub fn last_id(&self) -> u64 {
+        self.node.store().replica().0
+    }
+
+    /// Delete this node's replica of the group: its vote and its log at
+    /// once and durably, so that it never takes part again, and its state
+    /// over the next ticks ([`Replica::wiped`]). The caller made sure that
+    /// the group does without it. After an error, the replica must not be
+    /// used on: its log says whether it was deleted once opened again. The
+    /// same goes for [`Replica::assign`].
+    pub fn retire(&mut self) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        // Invariant: a replica with an engine of its own is its node's only
+        // one, and never leaves.
+        assert!(self.shared, "only a range of a shared engine is deleted");
+        self.gate.close();
+        self.db.set_held(false);
+        self.node.mut_store().retire()?;
+        self.start_over(false)?;
+        Ok(())
+    }
+
+    /// Whether nothing is left of a deleted replica: another one can be
+    /// taken up.
+    pub fn wiped(&self) -> bool {
+        !self.active && self.wiping.is_none() && self.db.applied_index() == 0
+    }
+
+    /// Take up replica `id` of the group, empty: it takes no part until the
+    /// group's leader adds it and sends a snapshot. Refused, with `false`,
+    /// while the node holds a replica or remains of one, and if the id is
+    /// not higher than any the node held: that replica voted, and forgot it.
+    pub fn assign(&mut self, id: u64) -> io::Result<bool> {
+        if !self.wiped() || id <= self.last_id() || id == NO_REPLICA {
+            return Ok(false);
+        }
+        self.node.mut_store().assign(id)?;
+        self.start_over(true)?;
+        Ok(true)
+    }
+
+    /// Replace the Raft node with one on the log as it is now, empty, and
+    /// forget all that belonged to the one before. Messages of its that
+    /// wait for a write are dropped, as if lost.
+    fn start_over(&mut self, active: bool) -> io::Result<()> {
+        let pending: Vec<Waiting> = std::mem::take(&mut self.pending)
+            .into_values()
+            .map(|p| p.waiting)
+            .collect();
+        for w in pending {
+            self.fail(w, unknown_outcome());
+        }
+        let rounds = std::mem::take(&mut self.read_rounds);
+        let reads = std::mem::take(&mut self.new_reads)
+            .into_iter()
+            .chain(rounds.into_values().flat_map(|r| r.reads))
+            .chain(
+                std::mem::take(&mut self.reads_by_index)
+                    .into_iter()
+                    .flat_map(|(_, t)| t),
+            );
+        for t in reads {
+            self.out.reads.push((t, Err(not_leader())));
+        }
+        self.db.unpin_snapshot();
+        let log = self.node.store().handle();
+        let id = if active { log.replica().0 } else { NO_REPLICA };
+        self.node = raft_node(&self.tuning, id, 0, log)?;
+        self.active = active;
+        self.db.set_held(active);
+        self.just_recovered |= self.recovering;
+        self.recovering = false;
+        self.unpersisted.clear();
+        self.unsynced.clear();
+        self.snapshots_sent.clear();
+        self.follower_debts.clear();
+        self.deferred_fetches.clear();
+        (self.fetch, self.installing, self.fetched) = (None, None, None);
+        self.written = 0;
+        self.leader_commit = 0;
+        self.confirmed = 0;
+        self.leaderless_ticks = 0;
+        self.led_ticks = 0;
+        self.lease = Lease::default();
+        self.transfer_term = 0;
+        self.renewing = false;
+        self.was_leader = false;
+        self.advanced_at = 0;
+        self.durable_applied = 0;
+        self.applied = 0;
+        self.applied_bytes = 0;
+        self.fix_election_timeout();
+        Ok(())
+    }
+
+    /// Without a replica: delete some more of the state the last one left,
+    /// a bounded part of it per tick (R-LAT-3). It goes once the store has
+    /// flushed what the memtables hold of it ([`Replica::needs_flush`]). A
+    /// node that stops halfway starts again when it is next opened.
+    fn wipe(&mut self) -> io::Result<()> {
+        if self.db.applied_index() == 0 {
+            return Ok(());
+        }
+        let mut stage = match self.wiping.take() {
+            Some(s) => s,
+            None => self.db.begin_wipe(),
+        };
+        if (stage.is_done()
+            || self
+                .db
+                .wipe_step(&mut stage, self.tuning.wipe_keys)
+                .map_err(io_err)?)
+            && self.db.can_install(&stage).map_err(io_err)?
+        {
+            self.wiping = self.db.install_snapshot_stage(stage).map_err(io_err)?;
+        } else {
+            self.wiping = Some(stage);
+        }
+        Ok(())
+    }
+
     pub fn db(&self) -> &Arc<Db> {
         &self.db
     }
 
+    /// This replica's id, 0 if the node holds none.
     pub fn id(&self) -> u64 {
-        self.node.raft.id
+        if self.active { self.node.raft.id } else { 0 }
     }
 
     /// Forgetful with [`Ack::Memory`] and not yet holding every
@@ -807,6 +986,10 @@ impl Replica {
     pub fn tick_elapsed(&mut self, periods: u64) {
         assert!(periods >= 1, "a tick is at least one period");
         self.ticks += periods;
+        if !self.active {
+            self.wipe_due = true;
+            return;
+        }
         self.led_ticks = if self.is_leader() {
             self.led_ticks + periods
         } else {
@@ -980,6 +1163,11 @@ impl Replica {
     }
 
     pub fn step(&mut self, mut msg: Message) {
+        // For another replica of this slot: one deleted, or whose data was
+        // lost, and that this one replaced (E-0114).
+        if msg.to != self.id() {
+            return;
+        }
         let t = msg.get_msg_type();
         if self.ticks < self.tuning.election_ticks as u64
             && (t == MessageType::MsgRequestVote || t == MessageType::MsgRequestPreVote)
@@ -1183,7 +1371,7 @@ impl Replica {
     /// chunk of this replica's pinned state, or a chunk of the state this
     /// replica is fetching.
     pub fn step_peer(&mut self, m: ipb::PeerMessage) {
-        if m.to != self.node.raft.id {
+        if m.to != self.id() {
             return;
         }
         match m.kind {
@@ -1267,9 +1455,9 @@ impl Replica {
     }
 
     /// With a shared engine: whether this range waits for the engine's
-    /// memtables to be flushed, to install a snapshot.
+    /// memtables to be flushed, to install a snapshot or delete its state.
     pub fn needs_flush(&self) -> bool {
-        self.installing.is_some()
+        self.installing.is_some() || self.wiping.as_ref().is_some_and(|s| s.is_done())
     }
 
     /// Whether every entry this replica applied is durable in its log: the
@@ -1408,6 +1596,9 @@ impl Replica {
     }
 
     pub fn campaign(&mut self) {
+        if !self.active {
+            return;
+        }
         let _ = self.node.campaign();
         self.fix_election_timeout();
     }
@@ -1716,6 +1907,12 @@ impl Replica {
         mut send: Option<&mut dyn FnMut(Vec<Message>)>,
         mut reply: Option<&mut ReplySink<'_>>,
     ) -> io::Result<()> {
+        if !self.active {
+            if std::mem::take(&mut self.wipe_due) {
+                self.wipe()?;
+            }
+            return Ok(());
+        }
         self.try_install();
         self.start_read_round();
         loop {

@@ -95,9 +95,13 @@ impl Db {
                 "change feed page limit must be at least 1".into(),
             ));
         }
+        // Before the catalog, which is empty without a replica.
+        let resolved = self.resolved_ts()?;
+        if resolved == 0 {
+            return Err(Error::NotResolved { resolved });
+        }
         let cat = self.catalog();
         let ks = cat.get(&req.keyspace)?.clone();
-        let resolved = self.resolved_ts()?;
         if !ks.changes {
             return Err(Error::InvalidArgument(format!(
                 "keyspace {} keeps no change feed",

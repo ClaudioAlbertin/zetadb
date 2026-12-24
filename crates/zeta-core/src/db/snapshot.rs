@@ -133,6 +133,56 @@ impl Db {
         }
     }
 
+    /// Start deleting everything this range holds, with a shared engine:
+    /// the state to install is an empty one, at log index 0. Only the commit
+    /// timestamp stays: the range may come back to this node with the same
+    /// records, and what is written then must not lie below the deletions.
+    /// [`Db::wipe_step`] fills the stage.
+    pub fn begin_wipe(&self) -> SnapshotStage {
+        // Invariant: only ranges of a shared engine leave a node.
+        assert!(self.shared, "only a range of a shared engine is deleted");
+        let mut stage = self.begin_snapshot_stage(0, 0);
+        stage.commit_ts = stage.ts;
+        stage.overrides.push((
+            layout::meta_key(self.sys, COMMIT_TS),
+            stage.ts.to_be_bytes().to_vec(),
+        ));
+        stage.overrides.sort();
+        stage
+    }
+
+    /// Delete about `keys` more of the range's keys in `stage`
+    /// ([`Db::begin_wipe`]). Whether it is complete, to be installed as a
+    /// snapshot is.
+    pub fn wipe_step(&self, stage: &mut SnapshotStage, keys: usize) -> Result<bool> {
+        let own = stage.ts;
+        // The few keys before and between these go with them.
+        while !stage.overrides.is_empty() {
+            let (k, v) = stage.take_override();
+            self.stage_put(stage, Some(&k), own, &v)?;
+        }
+        let Some(old) = &stage.old else {
+            return Err(Error::InvalidArgument("not a stage to delete".into()));
+        };
+        let (_, hi) = self.span();
+        let from = stage.sink.last().map(<[u8]>::to_vec);
+        // Invariant: the overrides were written above.
+        let from = from.expect("the stage holds its overrides");
+        let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let sink = &mut stage.sink;
+        let mut left = keys;
+        old.scan_ts(Bound::Excluded(&from), hi, false, |k, ts, _| {
+            if left == 0 {
+                return Ok(false);
+            }
+            left -= 1;
+            self.store.sink_delete(sink, k, ts)?;
+            Ok(true)
+        })?;
+        stage.done = left > 0;
+        Ok(stage.done)
+    }
+
     /// Add a snapshot entry, committed at `ts`, to the stage's sink. With a
     /// shared engine, it first deletes this range's old keys between the
     /// previous entry and `key`, or up to the end of the range if `key` is

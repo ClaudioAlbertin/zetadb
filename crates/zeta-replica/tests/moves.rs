@@ -1,0 +1,437 @@
+//! Ranges that leave a node and come back (R-REPL-4, E-0251): deleting a
+//! replica, crashes halfway, and taking up another one of the same range.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use zeta_core::catalog::KeyspaceDef;
+use zeta_core::rng::SimRng;
+use zeta_core::vfs::SimVfs;
+use zeta_core::*;
+use zeta_replica::log::InlineWriter;
+use zeta_replica::membership::SLOT_BITS;
+use zeta_replica::raft::prelude::{Message, MessageType};
+use zeta_replica::store::Store;
+use zeta_replica::*;
+
+const RANGE: u32 = 1;
+const KS: &str = "k";
+
+fn config(id: u64) -> ReplicaConfig {
+    ReplicaConfig {
+        id,
+        voters: if id < 1 << SLOT_BITS {
+            vec![1, 2, 3]
+        } else {
+            vec![]
+        },
+        db: DbOptions {
+            memtable_bytes: 4 << 10,
+            max_frozen: 2,
+            size_ratio: 3,
+            cache_bytes: 64 << 10,
+            ..DbOptions::default()
+        },
+        tuning: Tuning {
+            checkpoint_bytes: 1 << 10,
+            max_log_bytes: 3 << 10,
+            segment_bytes: 1 << 10,
+            max_msg_bytes: 2 << 10,
+            // Deleting a replica takes many ticks.
+            wipe_keys: 16,
+            snapshot_chunk_bytes: 1 << 10,
+            ..Tuning::default()
+        },
+        seed: 7,
+        record_applied: false,
+        hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
+        ack: Ack::Disk,
+    }
+}
+
+fn open(id: u64, vfs: &SimVfs) -> Store {
+    Store::open(
+        &config(id),
+        &[0, RANGE],
+        Arc::new(vfs.clone()),
+        Arc::new(vfs.clone()),
+        Arc::new(InlineWriter::default()),
+    )
+    .unwrap()
+}
+
+struct Cluster {
+    nodes: BTreeMap<u64, (SimVfs, Store)>,
+    rng: SimRng,
+}
+
+impl Cluster {
+    fn new() -> Cluster {
+        let nodes = (1..=3).map(|n| {
+            let vfs = SimVfs::new();
+            let store = open(n, &vfs);
+            (n, (vfs, store))
+        });
+        let mut c = Cluster {
+            nodes: nodes.collect(),
+            rng: SimRng::new(7),
+        };
+        let l = c.leader();
+        let sys = zeta_core::layout::system_ks(RANGE);
+        c.at(l).propose_install(&CatalogInstall {
+            after: 0,
+            version: 1,
+            defs: vec![KeyspaceDef::new(sys + 1, KS, &[], true)],
+        });
+        c.run(5);
+        c
+    }
+
+    fn at(&mut self, n: u64) -> store::Guard<'_> {
+        let store = &mut self.nodes.get_mut(&n).unwrap().1;
+        store.replica_mut(RANGE).unwrap()
+    }
+
+    /// One tick on every node, and every message it leads to.
+    fn step(&mut self) {
+        for (_, s) in self.nodes.values_mut() {
+            for (_, mut x) in s.replicas_mut() {
+                x.tick();
+            }
+        }
+        loop {
+            let (mut raft, mut peer) = (vec![], vec![]);
+            for (_, s) in self.nodes.values_mut() {
+                for (r, mut x) in s.replicas_mut() {
+                    x.handle_ready().unwrap();
+                    let out = x.take_output();
+                    raft.extend(out.messages.into_iter().map(|m| (r, m)));
+                    peer.extend(out.peer_messages.into_iter().map(|m| (r, m)));
+                }
+                s.maintain().unwrap();
+                while s.background_work().unwrap() {}
+            }
+            if raft.is_empty() && peer.is_empty() {
+                return;
+            }
+            for (r, m) in raft {
+                if let Some((_, s)) = self.nodes.get_mut(&membership::slot_of(m.to)) {
+                    s.replica_mut(r).unwrap().step(m);
+                }
+            }
+            for (r, m) in peer {
+                if let Some((_, s)) = self.nodes.get_mut(&membership::slot_of(m.to)) {
+                    s.replica_mut(r).unwrap().step_peer(m);
+                }
+            }
+        }
+    }
+
+    fn run(&mut self, ticks: usize) {
+        for _ in 0..ticks {
+            self.step();
+        }
+    }
+
+    /// The node leading the range, once one does.
+    fn leader(&mut self) -> u64 {
+        for _ in 0..200 {
+            let ids: Vec<u64> = self.nodes.keys().copied().collect();
+            for n in ids {
+                if self.at(n).has_lease() {
+                    return n;
+                }
+            }
+            self.step();
+        }
+        panic!("no leader");
+    }
+
+    fn put(&mut self, pk: u64, v: u8) {
+        let l = self.leader();
+        self.at(l).propose(Proposal::Write(vec![(
+            1,
+            Prepared::new(
+                BatchOp::Write(WriteOp::Put {
+                    keyspace: KS.into(),
+                    pk: tuple![pk],
+                    value: vec![v; 100],
+                    keys: None,
+                    cond: None,
+                    ttl_ms: None,
+                }),
+                None,
+            ),
+        )]));
+        self.run(2);
+        assert_eq!(self.read(l, pk), Some(v), "record {pk}");
+    }
+
+    fn read(&mut self, n: u64, pk: u64) -> Option<u8> {
+        let r = self.at(n).db().get(KS, &tuple![pk]).unwrap();
+        r.map(|r| r.value[0])
+    }
+
+    /// Propose a change to the range's members until its leader has
+    /// applied it.
+    fn change(&mut self, c: MemberChange) {
+        for _ in 0..200 {
+            let l = self.leader();
+            let (voters, learners) = self.at(l).conf();
+            let done = match c {
+                MemberChange::AddLearner(id) => learners.contains(&id),
+                MemberChange::Promote(id) => voters.contains(&id),
+                MemberChange::Remove(id) => !voters.contains(&id) && !learners.contains(&id),
+            };
+            if done {
+                return;
+            }
+            if c == MemberChange::Remove(self.at(l).id()) {
+                let to = self.at(l).transfer_target().unwrap();
+                self.at(l).transfer_leader(to);
+            }
+            self.at(l).propose_conf_change(c);
+            self.run(3);
+        }
+        panic!("{c:?} never took effect");
+    }
+
+    /// Power loss on node `n`, and its restart with the arguments it had.
+    fn crash(&mut self, n: u64) {
+        let (vfs, store) = self.nodes.remove(&n).unwrap();
+        drop(store);
+        let vfs = vfs.crash(&mut self.rng);
+        let store = open(n, &vfs);
+        self.nodes.insert(n, (vfs, store));
+    }
+}
+
+/// A range leaves node 3, which deletes its replica, and comes back as
+/// another. Whenever the node crashes meanwhile, the deleted replica takes
+/// no part again, nothing stays of its state, and the new one holds every
+/// record, those that never changed included.
+// spec: R-REPL-4, R-STOR-3, R-PART-5
+#[test]
+fn a_range_leaves_a_node_and_comes_back() {
+    let new = 3 | 9 << SLOT_BITS;
+    let mut longest = 0;
+    for crash_after in 0..16 {
+        let mut c = Cluster::new();
+        for pk in 0..40 {
+            c.put(pk, 1);
+        }
+        c.change(MemberChange::Remove(3));
+        assert_eq!(c.at(3).id(), 3);
+        c.at(3).retire().unwrap();
+        let mut ticks = 0;
+        while !c.at(3).wiped() || ticks <= crash_after {
+            if ticks == crash_after {
+                c.crash(3);
+            }
+            let x = c.at(3);
+            assert!(!x.active() && x.id() == 0 && x.last_id() == 3);
+            assert_eq!(x.voters(), Vec::<u64>::new());
+            assert_answers_nothing(x.db());
+            longest = longest.max(if x.wiped() { 0 } else { ticks });
+            drop(x);
+            c.step();
+            ticks += 1;
+            assert!(ticks < 200, "crash after {crash_after}");
+        }
+        assert_eq!(c.at(3).db().resolved_ts().unwrap(), 0);
+        assert!(c.at(3).db().catalog().by_name.is_empty());
+        // The range goes on without it.
+        c.put(0, 2);
+        assert_eq!(c.at(3).db().applied_index(), 0);
+
+        // Not as a replica that voted before, nor as one older than that.
+        for old in [1, 3] {
+            assert!(!c.at(3).assign(old).unwrap());
+        }
+        assert!(c.at(3).assign(new).unwrap());
+        assert!(!c.at(3).assign(new + (1 << SLOT_BITS)).unwrap(), "one held");
+        if crash_after % 2 == 0 {
+            c.crash(3);
+        }
+        assert_eq!(c.at(3).id(), new);
+        assert!(c.at(3).active());
+        // Nor before its snapshot is in.
+        assert_answers_nothing(c.at(3).db());
+        c.change(MemberChange::AddLearner(new));
+        c.run(20);
+        c.change(MemberChange::Promote(new));
+        c.run(20);
+        for pk in 0..40 {
+            assert_eq!(c.read(3, pk), Some(1 + u8::from(pk == 0)), "record {pk}");
+        }
+        // What the state says of itself is new too: a restart relies on it.
+        let from = c.at(3).db().last_snapshot().unwrap().unwrap();
+        assert!(from.0 > 0, "installed from a snapshot at {from:?}");
+        // Compactions merge it with what was deleted.
+        for i in 0..60 {
+            c.put(100 + i % 7, 1);
+        }
+        assert_eq!(c.at(3).db().last_snapshot().unwrap(), Some(from));
+        // It counts for a majority.
+        let l = c.leader();
+        let gone = if l == 1 { 2 } else { 1 };
+        c.nodes.remove(&gone);
+        c.put(1, 3);
+        c.crash(3);
+        c.run(20);
+        assert_eq!(c.read(3, 1), Some(3));
+        assert_eq!(c.at(3).id(), new);
+    }
+    assert!(longest > 8, "crashed only outside the deletion: {longest}");
+}
+
+/// No read finds anything out from what is left of a deleted replica, not
+/// even that a record or keyspace is missing.
+fn assert_answers_nothing(db: &Db) {
+    let not_leader = |e: Error| matches!(e, Error::NotLeader { .. });
+    let unresolved = |e: Error| matches!(e, Error::NotResolved { resolved: 0 });
+    assert!(not_leader(db.get(KS, &tuple![1u64]).unwrap_err()));
+    assert!(not_leader(
+        db.get_many_ts(KS, &[tuple![1u64]], 100).unwrap_err()
+    ));
+    let scan = ScanRequest {
+        keyspace: KS.into(),
+        index: None,
+        start: std::ops::Bound::Unbounded,
+        end: std::ops::Bound::Unbounded,
+        reverse: false,
+        limit: 10,
+        cursor: None,
+    };
+    assert!(not_leader(db.scan(&scan).unwrap_err()));
+    assert_eq!(db.resolved_ts().unwrap(), 0);
+    for ts in [0, 1, u64::MAX] {
+        assert!(unresolved(db.at(ts).map(|_| ()).unwrap_err()));
+    }
+    let feed = ChangesRequest {
+        keyspace: KS.into(),
+        start: std::ops::Bound::Unbounded,
+        end: std::ops::Bound::Unbounded,
+        from: ChangesFrom::Now,
+        limit: 10,
+        upto: None,
+    };
+    assert!(unresolved(db.changes(&feed).unwrap_err()));
+}
+
+/// Storage that fails, at any point of deleting a replica and taking up
+/// another, leaves the node with one or the other, never with a replica
+/// that forgot what it did.
+// spec: R-REPL-4c, R-STOR-3
+#[test]
+fn a_failed_write_never_brings_a_deleted_replica_back() {
+    let new = 3 | 9 << SLOT_BITS;
+    let (mut undone, mut unassigned) = (0, 0);
+    for ops in 0..24 {
+        let mut c = Cluster::new();
+        for pk in 0..40 {
+            c.put(pk, 1);
+        }
+        c.change(MemberChange::Remove(3));
+        let hard = |c: &mut Cluster| {
+            let x = c.at(3);
+            (x.term(), x.last_index())
+        };
+        let before = hard(&mut c);
+
+        c.nodes[&3].0.arm_failure_all(ops);
+        let done = c.at(3).retire().is_ok();
+        c.crash(3);
+        if c.at(3).active() {
+            assert!(!done, "deleted, and back after {ops} operations");
+            assert_eq!(hard(&mut c), before);
+            undone += 1;
+            c.at(3).retire().unwrap();
+        }
+
+        // A failure somewhere in deleting its records.
+        c.nodes[&3].0.arm_failure_all(ops);
+        let s = &mut c.nodes.get_mut(&3).unwrap().1;
+        for _ in 0..40 {
+            let mut x = s.replica_mut(RANGE).unwrap();
+            x.tick();
+            let failed = x.handle_ready().is_err();
+            drop(x);
+            if failed || s.maintain().is_err() || s.background_work().is_err() {
+                break;
+            }
+        }
+        c.crash(3);
+        assert_eq!(c.at(3).id(), 0);
+        assert_eq!(c.at(3).last_id(), 3);
+        assert_answers_nothing(c.at(3).db());
+        c.run(60);
+        assert!(c.at(3).wiped(), "after {ops} operations");
+
+        c.nodes[&3].0.arm_failure_all(ops);
+        let done = c.at(3).assign(new).is_ok();
+        c.crash(3);
+        if !c.at(3).active() {
+            assert!(!done, "taken up, and gone after {ops} operations");
+            unassigned += 1;
+            assert!(c.at(3).assign(new).unwrap());
+        }
+        assert_eq!(c.at(3).id(), new);
+        c.change(MemberChange::AddLearner(new));
+        c.run(20);
+        for pk in 0..40 {
+            assert_eq!(c.read(3, pk), Some(1), "record {pk}");
+        }
+    }
+    assert!(undone > 0 && unassigned > 0, "{undone} {unassigned}");
+}
+
+/// Whoever waits on a replica that is deleted hears so: a write may have
+/// been committed, a read was not served.
+// spec: R-REPL-4c, R-API-5
+#[test]
+fn deleting_a_replica_answers_what_waits_on_it() {
+    let mut c = Cluster::new();
+    let l = c.leader();
+    let mut x = c.at(l);
+    x.propose(Proposal::Write(vec![(
+        7,
+        Prepared::new(
+            BatchOp::Write(WriteOp::Delete {
+                keyspace: KS.into(),
+                pk: tuple![1u64],
+                cond: None,
+            }),
+            None,
+        ),
+    )]));
+    x.retire().unwrap();
+    let out = x.take_output();
+    let reply = out.replies.iter().find(|r| r.0 == 7).expect("answered");
+    assert!(matches!(reply.2, Err(Error::Unavailable(_))), "{reply:?}");
+    assert!(!x.is_leader() && !x.has_lease());
+    let gate = x.read_gate();
+    assert!(gate.open(0).is_none());
+}
+
+/// What still arrives for a deleted replica reaches neither the empty
+/// place it left nor its successor.
+// spec: R-REPL-4
+#[test]
+fn messages_to_a_deleted_replica_are_dropped() {
+    let mut c = Cluster::new();
+    c.change(MemberChange::Remove(3));
+    c.at(3).retire().unwrap();
+    let vote = |to: u64| {
+        let mut m = Message::default();
+        m.set_msg_type(MessageType::MsgRequestVote);
+        (m.from, m.to, m.term, m.index, m.log_term) = (2, to, 1_000, 1_000, 1_000);
+        m
+    };
+    c.run(30);
+    c.at(3).step(vote(3));
+    assert_eq!(c.at(3).term(), 0, "no replica");
+    assert!(c.at(3).assign(3 | 1 << SLOT_BITS).unwrap());
+    c.at(3).step(vote(3));
+    assert_eq!(c.at(3).term(), 0, "its successor");
+}

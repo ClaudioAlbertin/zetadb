@@ -108,6 +108,7 @@ fn tuning() -> Tuning {
         max_uncommitted_bytes: 256 << 20,
         // Snapshots come in many chunks.
         snapshot_chunk_bytes: 4 << 10,
+        ..Tuning::default()
     }
 }
 

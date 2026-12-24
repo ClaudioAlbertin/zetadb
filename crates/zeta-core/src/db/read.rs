@@ -15,7 +15,7 @@ use crate::types::{IndexKey, Record, ScanItem, ScanPage, ScanRequest};
 
 use super::expiry::{expired, first_expiry};
 use super::ops::encode_key;
-use super::{COMMIT_TS, Db, HISTORY_FLOOR, PIN_MARGIN_MS, as_ref, meta_u64_in};
+use super::{APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, PIN_MARGIN_MS, as_ref, meta_u64_in};
 
 impl Db {
     /// `Locked` if a cross-range transaction holds the lock on storage key
@@ -111,7 +111,7 @@ impl Db {
     /// (R-CONS-4).
     pub fn get_ts(&self, keyspace: &str, pk: &Tuple) -> Result<(Option<Record>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
-        let ts = self.commit_ts_in(&view)?;
+        let ts = self.latest_ts(&view)?;
         Ok((self.get_in(&view, locks, ts, keyspace, pk)?, ts))
     }
 
@@ -126,7 +126,7 @@ impl Db {
         max_bytes: usize,
     ) -> Result<(Vec<Option<Record>>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
-        let ts = self.commit_ts_in(&view)?;
+        let ts = self.latest_ts(&view)?;
         let r = self.get_many_in(&view, locks, ts, keyspace, pks, max_bytes)?;
         Ok((r, ts))
     }
@@ -140,7 +140,7 @@ impl Db {
         key: &Tuple,
     ) -> Result<(Option<Record>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
-        let ts = self.commit_ts_in(&view)?;
+        let ts = self.latest_ts(&view)?;
         Ok((self.get_by_in(&view, locks, ts, keyspace, index, key)?, ts))
     }
 
@@ -151,7 +151,7 @@ impl Db {
         match req.cursor.as_deref() {
             None => {
                 let (view, locks) = self.locks.read(&self.store);
-                let ts = self.commit_ts_in(&view)?;
+                let ts = self.latest_ts(&view)?;
                 self.scan_in(&view, locks, ts, None, req)
             }
             Some(c) => {
@@ -172,6 +172,9 @@ impl Db {
     /// `ts` reads as empty there.
     pub fn at(&self, ts: u64) -> Result<At<'_>> {
         let now = self.store.read();
+        if self.holds_nothing(&now)? {
+            return Err(Error::NotResolved { resolved: 0 });
+        }
         let (resolved, holder) = self.resolved_in(&now)?;
         if ts > resolved {
             // Below the last commit, only an unresolved part stands in the
@@ -250,8 +253,13 @@ impl Db {
 
     /// The last commit timestamp in `view`, or just below the lowest
     /// prepare timestamp of an unresolved part: its resolve commits at or
-    /// above that. With the stored intent of that part, if one sets it.
+    /// above that. With the stored intent of that part, if one sets it. 0
+    /// if the node holds no replica of the range, or one that has nothing
+    /// yet: it must not answer that a record is missing.
     pub(super) fn resolved_in(&self, view: &ReadView) -> Result<(u64, Option<Vec<u8>>)> {
+        if self.holds_nothing(view)? {
+            return Ok((0, None));
+        }
         let mut resolved = self.commit_ts_in(view)?;
         let mut holder = None;
         let (lo, hi) = layout::prefix_range(&layout::prefix(self.sys, layout::INTENT_INDEX));
@@ -264,6 +272,33 @@ impl Db {
             Ok(true)
         })?;
         Ok((resolved, holder))
+    }
+
+    /// Say whether the node holds a replica of the range. Without one the
+    /// database answers no read, whatever is left in it: every node has a
+    /// `Db` for every range, and other threads read it at any time.
+    pub fn set_held(&self, held: bool) {
+        self.held.store(held, std::sync::atomic::Ordering::Release);
+    }
+
+    fn held(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the node holds no replica of the range, or one that has
+    /// nothing yet in `view`: a read of it would find records missing that
+    /// are not. The flag is looked at after the view was taken, so whatever
+    /// is deleted or taken up around a read, one of the two says so.
+    fn holds_nothing(&self, view: &ReadView) -> Result<bool> {
+        Ok(!self.held() || self.shared && meta_u64_in(view, self.sys, APPLIED_INDEX)? == 0)
+    }
+
+    /// The commit timestamp of the latest state, `view`, to read it.
+    fn latest_ts(&self, view: &ReadView) -> Result<u64> {
+        if self.holds_nothing(view)? {
+            return Err(Error::NotLeader { leader: None });
+        }
+        self.commit_ts_in(view)
     }
 
     fn commit_ts_in(&self, view: &ReadView) -> Result<u64> {

@@ -36,9 +36,24 @@ struct Freezes {
     /// The tag of the last freeze.
     tag: u64,
     /// Freezes not yet flushed: their tag, and each range's applied index
-    /// at the time. Bounded by the engine's frozen memtables, which
-    /// writers keep at `max_frozen` (`Lsm::make_room`).
-    queue: VecDeque<(u64, Vec<(u32, u64)>)>,
+    /// at the time, with the replica that had applied it: another may have
+    /// taken its place since. Bounded by the engine's frozen memtables,
+    /// which writers keep at `max_frozen` (`Lsm::make_room`).
+    queue: VecDeque<(u64, Vec<Applied>)>,
+}
+
+/// A range, its replica's id, and the index it had applied.
+type Applied = (u32, u64, u64);
+
+/// Tell each range's replica what became durable.
+fn set_durable(replicas: &mut BTreeMap<u32, Guard<'_>>, applied: Vec<Applied>) {
+    for (r, id, a) in applied {
+        if let Some(x) = replicas.get_mut(&r)
+            && x.id() == id
+        {
+            x.set_durable(a);
+        }
+    }
 }
 
 pub type Guard<'a> = MutexGuard<'a, Replica>;
@@ -168,11 +183,7 @@ impl Store {
         let durable = self.engine.durable_tag();
         while freezes.queue.front().is_some_and(|(t, _)| *t <= durable) {
             let (_, applied) = freezes.queue.pop_front().expect("checked above");
-            for (r, a) in applied {
-                if let Some(x) = replicas.get_mut(&r) {
-                    x.set_durable(a);
-                }
-            }
+            set_durable(&mut replicas, applied);
         }
         let full = self.engine.active_bytes() >= self.engine.memtable_bytes();
         if self.engine.frozen() > 0 && !full {
@@ -212,20 +223,17 @@ impl Store {
         // The index the range's state records, not the replica's applied
         // count: an empty entry (a new leader's) moves the latter only, and
         // the log must not be compacted past what the state records.
-        let applied: Vec<(u32, u64)> = replicas
+        let applied: Vec<Applied> = replicas
             .iter()
-            .map(|(r, x)| (*r, x.db().applied_index()))
+            .filter(|(_, x)| x.active())
+            .map(|(r, x)| (*r, x.id(), x.db().applied_index()))
             .collect();
         for x in replicas.values_mut() {
             x.note_frozen();
         }
         if self.engine.active_bytes() == 0 {
             // Nothing waits for a flush: everything applied is durable.
-            for (r, a) in applied {
-                if let Some(x) = replicas.get_mut(&r) {
-                    x.set_durable(a);
-                }
-            }
+            set_durable(&mut replicas, applied);
             return Ok(());
         }
         freezes.tag = freezes.tag.max(durable) + 1;
