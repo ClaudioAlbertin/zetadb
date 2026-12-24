@@ -1,9 +1,11 @@
 package zeta
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"hash/fnv"
+	"slices"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -15,6 +17,8 @@ import (
 // leads it, and trying again elsewhere.
 
 const (
+	// listNodesEvery is how often a client lists the live nodes, at most.
+	listNodesEvery = 10 * time.Second
 	// metaRange is the range that holds the directory of keyspaces.
 	metaRange = 0
 	// maxRanges is the most ranges a cluster can have.
@@ -344,37 +348,73 @@ func (c *Client) sendRead(ctx context.Context, keyspace string, req *pb.Request)
 	}
 	to := ""
 	if spread {
-		to = c.shared.pickNode(req.GetScan())
+		to = c.pickNode(req.GetScan())
 	}
 	return c.sendTo(ctx, req, rng, to, deadline, new(bool))
 }
 
-// pickNode returns a node for a read any replica may serve: one in the
-// client's zone, if those are known, else any seed. All pages of one scan
-// go to one node, picked from what the scan asks for: the node that served
-// the first page holds the snapshot's history while the scan runs (E-0152).
-func (s *shared) pickNode(scan *pb.ScanRequest) string {
-	var hash uint32
-	if scan != nil {
-		same := &pb.ScanRequest{Keyspace: scan.Keyspace, Index: scan.Index,
-			Start: scan.Start, End: scan.End, Reverse: scan.Reverse}
-		// An error only means that the request itself will fail.
-		b, _ := proto.MarshalOptions{Deterministic: true}.Marshal(same)
-		h := fnv.New64a()
-		h.Write(b)
-		hash = uint32(h.Sum64() >> 32)
-	}
+// pickNode returns a node for a read any replica may serve: a live one in the
+// client's zone, else any live one, in turn; a seed until they have been
+// listed. It lists them again now and then, while there are such reads.
+//
+// All pages of one scan go to one node, picked from what the scan asks for:
+// the node that served the first page holds the snapshot's history while the
+// scan runs (E-0152). Another node coming or going does not change which.
+func (c *Client) pickNode(scan *pb.ScanRequest) string {
+	s := c.shared
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	nodes := s.near
-	if len(nodes) == 0 {
+	if now := time.Now(); !now.Before(s.listDue) {
+		s.listDue = now.Add(listNodesEvery)
+		go c.listNodes()
+	}
+	var nodes, near []string
+	for _, n := range s.live {
+		nodes = append(nodes, n.Addr)
+		if n.Zone == c.zone {
+			near = append(near, n.Addr)
+		}
+	}
+	switch {
+	case c.zone != "" && len(near) > 0:
+		nodes = near
+	case len(nodes) == 0:
 		nodes = s.seeds
 	}
 	if scan == nil {
-		hash = s.nextSeed
 		s.nextSeed++
+		return nodes[s.nextSeed%uint32(len(nodes))]
 	}
-	return nodes[hash%uint32(len(nodes))]
+	same := &pb.ScanRequest{Keyspace: scan.Keyspace, Index: scan.Index,
+		Start: scan.Start, End: scan.End, Reverse: scan.Reverse}
+	// An error only means that the request itself will fail.
+	fields, _ := proto.MarshalOptions{Deterministic: true}.Marshal(same)
+	// The node that hashes highest with the scan.
+	return slices.MaxFunc(nodes, func(a, b string) int {
+		return cmp.Compare(scanHash(fields, a), scanHash(fields, b))
+	})
+}
+
+func scanHash(fields []byte, addr string) uint64 {
+	h := fnv.New64a()
+	h.Write(fields)
+	h.Write([]byte(addr))
+	return h.Sum64()
+}
+
+// listNodes learns which nodes are live. After an error, the last list
+// stands.
+func (c *Client) listNodes() {
+	ctx, cancel := context.WithTimeout(context.Background(), listNodesEvery)
+	defer cancel()
+	nodes, err := c.Admin().Nodes(ctx)
+	if err != nil {
+		return
+	}
+	nodes = slices.DeleteFunc(nodes, func(n Node) bool { return !n.Live || n.Removed || n.Addr == "" })
+	c.shared.mu.Lock()
+	defer c.shared.mu.Unlock()
+	c.shared.live = nodes
 }
 
 // send sends a request to range rng's leader: see sendTo.

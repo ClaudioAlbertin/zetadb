@@ -35,13 +35,15 @@ const (
 )
 
 // Client is a handle to a Zeta cluster. Any number of goroutines can use it
-// at once. Handles made from it with [Client.WithTimeout] and
-// [Client.WithReadMode] share its connections and session.
+// at once. Handles made from it with [Client.WithTimeout],
+// [Client.WithReadMode] and [Client.WithZone] share its connections and session.
 type Client struct {
 	shared *shared
 	// timeout is nil unless WithTimeout set it.
 	timeout *time.Duration
 	mode    ReadMode
+	// zone is where the client runs; empty: it did not say.
+	zone string
 }
 
 // shared is what a client's handles have in common.
@@ -56,9 +58,11 @@ type shared struct {
 	// mu guards the rest. It is never held while waiting.
 	mu       sync.Mutex
 	nextSeed uint32
-	// near holds the live nodes in the client's zone, to which reads in
-	// every mode but strong go (PreferZone); empty: any node.
-	near []string
+	// live holds the cluster's live nodes, as last listed, to which reads
+	// that need not be strong go; none until they have been. listDue is when
+	// to list them again.
+	live    []Node
+	listDue time.Time
 	// conns holds the open connections, and dials those being opened, by
 	// node address.
 	conns map[string]*conn
@@ -135,6 +139,15 @@ func (c *Client) WithTimeout(d time.Duration) *Client {
 	return &h
 }
 
+// WithZone returns a handle whose reads in every mode but strong go to the
+// live nodes in zone, the zone this client runs in, which are nearest. While
+// there are none, or if the zone is empty, they go to any live node.
+func (c *Client) WithZone(zone string) *Client {
+	h := *c
+	h.zone = zone
+	return &h
+}
+
 // WithReadMode returns a handle whose reads use mode. It shares this one's
 // session: what either writes or reads, the other's session reads see.
 func (c *Client) WithReadMode(mode ReadMode) *Client {
@@ -174,31 +187,6 @@ func (c *Client) CreateIndex(ctx context.Context, keyspace string, index IndexDe
 	_, err := c.toMeta(ctx, &pb.Request{Op: &pb.Request_CreateIndex{CreateIndex: &pb.CreateIndexRequest{
 		Keyspace: keyspace, Index: index.encode()}}})
 	return err
-}
-
-// PreferZone sends reads in every mode but strong to the live nodes in
-// zone, the zone this client runs in, rather than to any node. The nodes
-// are listed once, now: call it again to see nodes that joined or left
-// since. With an empty zone, or no live node in it, reads go to any node.
-// It returns how many nodes are near, and applies to every handle that
-// shares this client's connections.
-func (c *Client) PreferZone(ctx context.Context, zone string) (int, error) {
-	var near []string
-	if zone != "" {
-		nodes, err := c.Admin().Nodes(ctx)
-		if err != nil {
-			return 0, err
-		}
-		for _, n := range nodes {
-			if n.Zone == zone && n.Live && !n.Removed && n.Addr != "" {
-				near = append(near, n.Addr)
-			}
-		}
-	}
-	c.shared.mu.Lock()
-	defer c.shared.mu.Unlock()
-	c.shared.near = near
-	return len(near), nil
 }
 
 // Put writes a record as given, whether it exists or not: this value, the

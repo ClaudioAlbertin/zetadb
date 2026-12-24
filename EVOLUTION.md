@@ -7113,3 +7113,21 @@ the cursor and refuse it with others. Affects R-CDC-4.
   client has no other one of keys.
 - **Alternative: take the bounds from the cursor.** Then a resume need not
   name them, but one that named others would have to be refused all the same.
+
+## E-0227 · 2026-12-24 · Decision · Reads that need not be strong follow the live nodes
+
+A client sent them to its seeds alone, so with one seed address (a Kubernetes
+Service, usually) one node served them all. `prefer_zone` listed a zone's
+nodes once and went on asking those that had failed since. Affects R-CONS-3;
+supersedes the client's side of E-0155.
+
+- **The client lists the nodes itself**, every 10 s while it sends such reads,
+  in the background: no read waits for it, and a client that needs no list
+  asks for none. Until the first list, and if none can be had, the seeds
+  serve.
+- **The zone is a handle**, `with_zone` and `WithZone`, like the read mode it
+  goes with. The proposal had it as an option of `Connect`, which in Go takes
+  any number of seeds and so no options.
+- **A scan stays on its node** when others come and go: it goes to the one
+  that hashes highest together with what it asks for, not to a position in the
+  list, which every change would have shifted.

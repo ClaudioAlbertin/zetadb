@@ -550,10 +550,12 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   | `bounded(max_staleness)` | A consistent snapshot no older than `max_staleness`. | The nearest replica that is fresh enough. |
   | `as_of(ts)` | A consistent snapshot at exactly `ts`. | Any replica that has closed `ts`. |
 
-  - [PROPOSED] **Nearest** (E-0155). A client told the zone it runs in
-    (`prefer_zone`) sends reads in every mode but `strong` to the live
-    nodes of that zone, as the meta range's leader lists them (R-K8S-3);
-    told none, or with no live node there, to any node in turn. A node
+  - [PROPOSED] **Nearest** (E-0155). A client sends reads in every mode
+    but `strong` to the live nodes, as the meta range's leader lists them
+    (R-K8S-3), in turn. One told the zone it runs in sends them to the live
+    nodes of that zone, while there are any. It lists the nodes again every
+    10 s while it sends such reads, and uses its seeds until it has the
+    first list. A node
     there that is not fresh enough sends the read on to the leader.
 
 - **R-CONS-4** **Non-strong reads are always consistent snapshots.** They are

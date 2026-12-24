@@ -1008,3 +1008,76 @@ func TestMalformedWriteFailsAlone(t *testing.T) {
 		t.Fatalf("%+v %v", out, err)
 	}
 }
+
+// Reads that need not be strong go to every live node, not only to the seeds,
+// and with a zone to those in it. Both follow the cluster.
+// spec: R-CONS-3
+func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
+	var mu sync.Mutex
+	var list []*pb.Node
+	var gets [3]int
+	for i, zone := range []string{"a", "b", "b"} {
+		addr, _ := fakeServer(t, func(r *pb.Request) *pb.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			if r.GetNodes() != nil {
+				var nodes []*pb.Node
+				for _, n := range list {
+					nodes = append(nodes, proto.CloneOf(n))
+				}
+				return &pb.Response{Result: &pb.Response_Nodes{Nodes: &pb.NodesResponse{Nodes: nodes}}}
+			}
+			gets[i]++
+			return &pb.Response{Result: &pb.Response_Get{Get: &pb.GetResponse{}}}
+		})
+		mu.Lock()
+		list = append(list, &pb.Node{Slot: uint64(i + 1), Addr: addr, Zone: zone, Live: true})
+		mu.Unlock()
+	}
+	c, err := Connect(t.Context(), list[0].Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	c = c.WithReadMode(ReadSession())
+	get := func(c *Client) {
+		if _, err := c.Get(t.Context(), "k", Key(1)); !errors.Is(err, ErrNotFound) {
+			t.Error(err)
+		}
+	}
+	// The nodes that 30 reads reach, once the list has come.
+	reached := func(c *Client, want [3]int) {
+		t.Helper()
+		c.shared.mu.Lock()
+		c.shared.listDue = time.Time{}
+		c.shared.mu.Unlock()
+		get(c)
+		time.Sleep(100 * time.Millisecond)
+		mu.Lock()
+		gets = [3]int{}
+		mu.Unlock()
+		for range 30 {
+			get(c)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if gets != want {
+			t.Errorf("reached %v, want %v", gets, want)
+		}
+	}
+	change := func(f func()) {
+		mu.Lock()
+		defer mu.Unlock()
+		f()
+	}
+	reached(c, [3]int{10, 10, 10})
+	near := c.WithZone("b")
+	reached(near, [3]int{0, 15, 15})
+	reached(c, [3]int{10, 10, 10}) // A zone is the handle's.
+	change(func() { list[1].Live = false })
+	reached(near, [3]int{0, 0, 30})
+	change(func() { list[2].Removed = true })
+	reached(near, [3]int{30, 0, 0}) // None near: any live one.
+	change(func() { list[1].Live = true })
+	reached(near, [3]int{0, 30, 0})
+}

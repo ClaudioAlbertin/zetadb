@@ -114,7 +114,7 @@ which holds beside the context's:
 quick := db.WithTimeout(500 * time.Millisecond)
 ```
 
-`WithTimeout` and `WithReadMode` return new handles that share the original's
+`WithTimeout`, `WithReadMode` and `WithZone` return new handles that share the original's
 connections and session; they are cheap.
 
 Ending a write early, by its context or its deadline, does not undo it. If
@@ -336,8 +336,9 @@ each guarantees.
 - `ts` is a `Timestamp`, a point in the database's history. `db.SessionTS()`,
   a scan page's `TS` and a feed's events give one, `TimestampAt(t)` makes one of a
   `time.Time`, and `ts.Time()` goes back.
-- `db.PreferZone(ctx, zone)` sends reads that are not strong to the nodes in
-  the application's own zone, and returns how many there are.
+- `db.WithZone(zone)` returns a handle that sends reads that are not strong to
+  the nodes in the application's own zone, while any of them is live. See
+  [reading from your own zone](client.md#reading-from-your-own-zone).
 
 ## Change feeds
 

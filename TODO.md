@@ -145,9 +145,8 @@ How to use it:
     back, and every replica agrees on each snapshot served. Left: the
     single-range simulator and the linearizability checker still see
     strong reads only (R-VER-2);
-  - ~~nearest replica~~: done, `prefer_zone` (E-0155); left: the client
-    lists the zone's nodes only when told, and does not learn its own
-    zone;
+  - ~~nearest replica~~: done, `with_zone` (E-0155, E-0227); left: the client
+    does not learn its own zone;
   - `bounded` measures staleness by the serving node's clock, so clock
     skew shifts it;
   - the client reports a read's timestamp only for a scan page and

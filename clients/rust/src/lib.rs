@@ -60,8 +60,8 @@ macro_rules! key {
 pub type Call<T, E = Error> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
 
 /// A handle to a Zeta cluster. It is cheap to clone, and any number of tasks
-/// can use it at once: clones, and handles made with [`Client::with_timeout`]
-/// and [`Client::with_read_mode`], share its connections and session. The
+/// can use it at once: clones, and handles made with [`Client::with_timeout`],
+/// [`Client::with_read_mode`] and [`Client::with_zone`], share its connections and session. The
 /// connections close with the last of them.
 ///
 /// Every call ends after the client's timeout, 5 seconds unless
@@ -103,14 +103,13 @@ impl Client {
         self.raw.session_ts().into()
     }
 
-    /// Send reads in every mode but `Strong` to the live nodes in `zone`,
-    /// the zone this client runs in, rather than to any node. The nodes are
-    /// listed once, now: call it again to see nodes that joined or left
-    /// since. With an empty zone, or no live node in it, reads go to any
-    /// node. Returns how many nodes are near. It applies to every handle
-    /// that shares this client's connections.
-    pub async fn prefer_zone(&self, zone: &str) -> Result<usize, Error> {
-        Ok(self.raw.prefer_zone(zone).await?)
+    /// A handle whose reads in every mode but `Strong` go to the live nodes
+    /// in `zone`, the zone this client runs in, which are nearest. While
+    /// there are none, or if the zone is empty, they go to any live node.
+    pub fn with_zone(&self, zone: &str) -> Client {
+        Client {
+            raw: self.raw.with_zone(zone),
+        }
     }
 
     /// The calls that manage the cluster rather than its data.

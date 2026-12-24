@@ -62,6 +62,8 @@ pub struct Client {
     shared: Arc<Shared>,
     pub(crate) timeout: Duration,
     read_mode: ReadMode,
+    /// Where the client runs, if it said ([`Client::with_zone`]).
+    zone: Option<Arc<str>>,
 }
 
 /// How fresh a read must be (R-CONS-3). Every mode but `Strong` may be
@@ -87,9 +89,8 @@ struct Shared {
     /// (R-CONS-6).
     session_ts: AtomicU64,
     next_seed: AtomicUsize,
-    /// Live nodes in the client's zone, to which reads in every mode but
-    /// `Strong` go ([`Client::prefer_zone`]); empty for any node.
-    near: Mutex<Vec<String>>,
+    /// The live nodes, to which reads that need not be strong go.
+    nodes: Mutex<LiveNodes>,
     /// The cluster's ranges, learned on connecting.
     ranges: AtomicU32,
     /// Open connections, by node address.
@@ -106,6 +107,14 @@ struct Shared {
     registering: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
     /// A sequence number was released.
     seq_freed: Notify,
+}
+
+/// The cluster's live nodes, as last listed; none until they have been.
+struct LiveNodes {
+    /// Each one's address and zone.
+    list: Vec<(String, String)>,
+    /// When to list them again.
+    due: Instant,
 }
 
 /// About how much of a bulk write goes in one request: well below what a
@@ -135,7 +144,10 @@ impl Client {
             shared: Arc::new(Shared {
                 seeds: seeds.to_vec(),
                 next_seed: AtomicUsize::new(0),
-                near: Mutex::new(Vec::new()),
+                nodes: Mutex::new(LiveNodes {
+                    list: Vec::new(),
+                    due: Instant::now(),
+                }),
                 session_ts: AtomicU64::new(0),
                 ranges: AtomicU32::new(1),
                 conns: Mutex::new(HashMap::new()),
@@ -147,6 +159,7 @@ impl Client {
             }),
             timeout: Duration::from_secs(5),
             read_mode: ReadMode::Strong,
+            zone: None,
         };
         // Learn the ranges, and fail fast if no seed is reachable at all.
         let mut last = None;
@@ -221,27 +234,13 @@ impl Client {
         .map(|_| ())
     }
 
-    /// Send reads in every mode but `Strong` to the live nodes in `zone`,
-    /// the zone this client runs in, rather than to any node: they are
-    /// nearest (R-CONS-3). A replica there that is not fresh enough still
-    /// sends the read on to the leader. The nodes are listed once, now:
-    /// call again to see nodes that joined or left since. With no live
-    /// node in `zone`, or an empty one, reads go to any node. Returns how
-    /// many nodes are near. It applies to every clone of this client.
-    pub async fn prefer_zone(&self, zone: &str) -> Result<usize, Error> {
-        let near: Vec<String> = if zone.is_empty() {
-            Vec::new()
-        } else {
-            self.nodes()
-                .await?
-                .into_iter()
-                .filter(|n| n.zone == zone && n.live && !n.removed && !n.addr.is_empty())
-                .map(|n| n.addr)
-                .collect()
-        };
-        let n = near.len();
-        *self.shared.near.lock().expect("client lock") = near;
-        Ok(n)
+    /// A handle whose reads in every mode but `Strong` go to the live nodes
+    /// in `zone`, while there are any (R-CONS-3); with an empty zone, to any.
+    pub fn with_zone(&self, zone: &str) -> Client {
+        Client {
+            zone: (!zone.is_empty()).then(|| zone.into()),
+            ..self.clone()
+        }
     }
 
     /// The cluster's nodes, as the meta range's leader knows them
@@ -1077,5 +1076,59 @@ pub(crate) mod tests {
         assert!(matches!(out[1], Err(Error::Overloaded { .. })), "{out:?}");
         // It may have run the first time.
         assert!(matches!(out[2], Err(Error::UnknownOutcome(_))), "{out:?}");
+    }
+
+    /// Reads that need not be strong go to every live node, not only to the
+    /// seeds, and with a zone to those in it. Both follow the cluster.
+    // spec: R-CONS-3
+    #[tokio::test]
+    async fn relaxed_reads_follow_the_live_nodes() {
+        let list = Arc::new(Mutex::new(Vec::<pb::Node>::new()));
+        let gets: [Arc<AtomicU32>; 3] = Default::default();
+        let mut addrs = Vec::new();
+        for (i, zone) in ["a", "b", "b"].into_iter().enumerate() {
+            let (nodes, count) = (list.clone(), gets[i].clone());
+            let addr = fake_server(move |op| match op {
+                pb::request::Op::Nodes(_) => pb::response::Result::Nodes(pb::NodesResponse {
+                    nodes: nodes.lock().unwrap().clone(),
+                }),
+                _ => {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    pb::response::Result::Get(pb::GetResponse { record: None })
+                }
+            })
+            .await;
+            addrs.push(addr);
+            list.lock().unwrap().push(pb::Node {
+                slot: i as u64 + 1,
+                addr: addr.to_string(),
+                zone: zone.into(),
+                live: true,
+                ..Default::default()
+            });
+        }
+        let c = Client::connect(addrs[0]).await.unwrap();
+        let c = c.with_read_mode(ReadMode::Session);
+        // The nodes that 30 reads reach, once the list has come.
+        let reached = async |c: &Client| {
+            c.shared.nodes.lock().unwrap().due = Instant::now();
+            c.get("k", &tuple![1]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            gets.iter().for_each(|n| n.store(0, Ordering::Relaxed));
+            for _ in 0..30 {
+                c.get("k", &tuple![1]).await.unwrap();
+            }
+            [0, 1, 2].map(|i| gets[i].load(Ordering::Relaxed))
+        };
+        assert_eq!(reached(&c).await, [10, 10, 10]);
+        let near = c.with_zone("b");
+        assert_eq!(reached(&near).await, [0, 15, 15]);
+        assert_eq!(reached(&c).await, [10, 10, 10], "a zone is the handle's");
+        list.lock().unwrap()[1].live = false;
+        assert_eq!(reached(&near).await, [0, 0, 30]);
+        list.lock().unwrap()[2].removed = true;
+        assert_eq!(reached(&near).await, [30, 0, 0], "none near: any live one");
+        list.lock().unwrap()[1].live = true;
+        assert_eq!(reached(&near).await, [0, 30, 0]);
     }
 }

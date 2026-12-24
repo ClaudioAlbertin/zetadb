@@ -2902,20 +2902,20 @@ async fn follower_reads_go_to_the_clients_zone() {
     let c = Client::connect_cluster(&seeds).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
     write_range(&c, 0, 10).await;
-    let mut near = 0;
+    let mut known = false;
     for _ in 0..3000 {
-        near = c.prefer_zone("b").await.unwrap();
-        if near == 1 {
+        known = c
+            .nodes()
+            .await
+            .unwrap()
+            .iter()
+            .all(|n| n.live && !n.zone.is_empty());
+        if known {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(
-        near,
-        1,
-        "node 2 reported zone b and is live: {:?}",
-        c.nodes().await
-    );
+    assert!(known, "all are live, with a zone: {:?}", c.nodes().await);
     let gets = |id: u64| {
         let admin = nodes[&id].admin_addr.unwrap();
         async move {
@@ -2925,16 +2925,21 @@ async fn follower_reads_go_to_the_clients_zone() {
                 .map_or(0, |v| v.parse::<u64>().unwrap())
         }
     };
-    let before = [gets(1).await, gets(2).await, gets(3).await];
     let bounded = c.with_read_mode(zeta_client::raw::ReadMode::Bounded(Duration::from_secs(5)));
+    let bounded = bounded.with_zone("b");
+    // The first read has the nodes listed.
+    bounded.get("k", &tuple![0u64]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = [gets(1).await, gets(2).await, gets(3).await];
     for i in 0..30 {
         bounded.get("k", &tuple![i % 10]).await.unwrap();
     }
     let after = [gets(1).await, gets(2).await, gets(3).await];
     assert_eq!(after[1] - before[1], 30, "every read went to zone b");
     assert_eq!((after[0] - before[0], after[2] - before[2]), (0, 0));
-    // Nothing near: any node again.
-    assert_eq!(c.prefer_zone("z").await.unwrap(), 0);
+    // Nothing near: any node.
+    let bounded = c.with_read_mode(zeta_client::raw::ReadMode::Bounded(Duration::from_secs(5)));
+    let bounded = bounded.with_zone("z");
     for i in 0..30 {
         bounded.get("k", &tuple![i % 10]).await.unwrap();
     }

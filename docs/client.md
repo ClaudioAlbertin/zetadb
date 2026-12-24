@@ -286,7 +286,7 @@ deadline covers the whole call, retries included:
 let quick = db.with_timeout(Duration::from_millis(500));
 ```
 
-`with_timeout` and `with_read_mode` return new handles that share the
+`with_timeout`, `with_read_mode` and `with_zone` return new handles that share the
 original's connections and session; they are cheap.
 
 ## Keyspaces and indexes
@@ -741,7 +741,7 @@ unaffected.
 flowchart LR
     App["Your application"]
     Leader["Range leader"]
-    Replica["A replica<br/>(in your zone, with prefer_zone)"]
+    Replica["A replica<br/>(in your zone, with with_zone)"]
     App -- "Strong" --> Leader
     App -- "Session, Bounded, AsOf" --> Replica
     Replica -- "fresh enough: answers" --> App
@@ -770,18 +770,18 @@ an `AsOf` read further back fails with `SnapshotExpired`.
 
 ### Reading from your own zone
 
-Non-strong reads are spread over the seed nodes you connected with. To
-send them to the nodes in the zone your application runs in instead,
-which is cheaper and faster in most clouds, name the zone once:
+Non-strong reads are spread over the cluster's live nodes. To send them to
+the nodes in the zone your application runs in instead, which is cheaper and
+faster in most clouds, name the zone:
 
 ```rust
-let near = db.prefer_zone(&std::env::var("ZETA_ZONE").unwrap_or_default()).await?;
+let db = db.with_zone(&std::env::var("ZETA_ZONE").unwrap_or_default());
 ```
 
-It returns how many live nodes it found in that zone. The list is taken
-at that moment, so call it again after nodes join or leave. With an
-empty zone, or no live node in it, reads go to any node. Strong reads
-always go to the leader.
+The client follows the cluster: while it sends such reads, it lists the nodes
+again every 10 seconds, so a node that joins, leaves or fails is noticed
+within about that time. With an empty zone, or while no node in it is live,
+reads go to any live node. Strong reads always go to the leader.
 
 ### The one anomaly across ranges
 

@@ -312,41 +312,69 @@ impl Client {
         spread: bool,
         deadline: Instant,
     ) -> Result<(pb::response::Result, u64), Error> {
-        // All pages of one scan go to one node, picked from what the scan
-        // asks for, its first page included: the node that served the
-        // first page holds the snapshot's history while the scan runs
-        // (E-0152).
-        let at = match &op {
+        let to = spread.then(|| self.pick_node(&op));
+        self.send_to(op, range, None, read, to, deadline, &mut false)
+            .await
+    }
+
+    /// A node for a read that any replica may serve: a live one in the
+    /// client's zone, else any live one, in turn; a seed until they have been
+    /// listed. Lists them again now and then, while there are such reads.
+    ///
+    /// All pages of one scan go to one node, picked from what the scan asks
+    /// for: the node that served the first page holds the snapshot's history
+    /// while the scan runs (E-0152). Another node coming or going does not
+    /// change which.
+    fn pick_node(&self, op: &pb::request::Op) -> String {
+        let mut nodes = self.shared.nodes.lock().expect("client lock");
+        let now = Instant::now();
+        if nodes.due <= now {
+            nodes.due = now + LIST_NODES_EVERY;
+            let c = self.with_timeout(LIST_NODES_EVERY);
+            tokio::spawn(async move { c.list_nodes().await });
+        }
+        let near = |n: &&(String, String)| self.zone.as_deref().is_none_or(|z| n.1 == z);
+        let mut from: Vec<&String> = nodes.list.iter().filter(near).map(|n| &n.0).collect();
+        if from.is_empty() {
+            from = nodes.list.iter().map(|n| &n.0).collect();
+        }
+        if from.is_empty() {
+            from = self.shared.seeds.iter().collect();
+        }
+        let picked = match op {
             pb::request::Op::Scan(s) => {
                 let mut fields = s.clone();
                 fields.cursor = Default::default();
                 fields.limit = 0;
-                // FNV-1a: the same scan picks the same node.
-                Some(
-                    fields
-                        .encode_to_vec()
-                        .iter()
-                        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-                            (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
-                        }),
-                )
+                let fields = fields.encode_to_vec();
+                // The node that hashes highest with the scan (FNV-1a).
+                from.into_iter().max_by_key(|addr| {
+                    let bytes = fields.iter().chain(addr.as_bytes());
+                    bytes.fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                        (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+                    })
+                })
             }
-            _ => None,
+            _ => {
+                let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
+                Some(from[i % from.len()])
+            }
         };
-        let to = spread.then(|| {
-            let i = match at {
-                Some(h) => (h >> 32) as usize,
-                None => self.shared.next_seed.fetch_add(1, Ordering::Relaxed),
-            };
-            // The nearest nodes, if known (R-CONS-3); else any seed.
-            let near = self.shared.near.lock().expect("client lock");
-            match near.len() {
-                0 => self.shared.seeds[i % self.shared.seeds.len()].clone(),
-                n => near[i % n].clone(),
-            }
-        });
-        self.send_to(op, range, None, read, to, deadline, &mut false)
-            .await
+        // Invariant: there is at least one seed.
+        picked.expect("a node").clone()
+    }
+
+    /// Learn which nodes are live. After an error, the last list stands.
+    async fn list_nodes(&self) {
+        let Ok(nodes) = self.nodes().await else {
+            return;
+        };
+        let live = nodes
+            .into_iter()
+            .filter(|n| n.live && !n.removed && !n.addr.is_empty())
+            .map(|n| (n.addr, n.zone))
+            .collect();
+        self.shared.nodes.lock().expect("client lock").list = live;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -486,6 +514,9 @@ impl Client {
         }
     }
 }
+
+/// How often a client lists the live nodes, at most.
+const LIST_NODES_EVERY: Duration = Duration::from_secs(10);
 
 /// Keyspace placements a client remembers at most.
 const MAX_PLACEMENTS: usize = 1 << 16;
