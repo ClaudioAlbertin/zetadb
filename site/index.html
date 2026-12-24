@@ -567,7 +567,7 @@ for ev, err := range sub.Events(ctx) {
       <li><b>RPO: zero.</b> Losing a site loses no confirmed write.</li>
       <li><b>RTO: one to two seconds.</b> The other sites elect a new leader by themselves. Nobody gets paged.</li>
       <li><b>Current by default.</b> Reads return the latest value, also right after a failover. Only follower reads can be behind, and you choose those.</li>
-      <li><b>Corruption is never served.</b> Everything on disk is checksummed, and a bad copy is repaired from a good one.</li>
+      <li><b>Damaged data repairs itself.</b> Checksums catch corruption on disk before it reaches you, and a good copy replaces the bad one.</li>
     </ul>
   </div>
 </div></section>
