@@ -54,7 +54,7 @@ h3{font:600 18px/1.3 var(--sans);letter-spacing:-.015em;margin-bottom:6px}
 .grid{display:grid;gap:16px;margin-top:40px}
 .g2{grid-template-columns:repeat(2,1fr)}
 @media(max-width:700px){.g2{grid-template-columns:1fr}}
-.card,.pf,.lab,.toy{position:relative;isolation:isolate}
+.card,.pf,.lab{position:relative;isolation:isolate}
 .card{background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:24px}
 .card p{color:var(--mute);font-size:15px}
 .from{padding:0;overflow:hidden}
@@ -230,31 +230,38 @@ details .in{padding:20px 22px 22px}
 
 .also.a4 div{font-size:14px}
 /* reliability */
-.toy{border:1px solid var(--line);border-radius:14px;background:var(--bg2);padding:24px}
-.toy svg{width:100%;height:auto;display:block}
-.toy .hint{font:400 13px var(--sans);color:var(--dim);grid-column:1/-1}
 .rel{margin-top:40px}
-#rep{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:12px 36px;align-items:center;padding:26px 28px}
-#rep .steps{margin:0}
-@media(max-width:860px){#rep{grid-template-columns:1fr}}
+#rep .steps{margin:0;min-height:172px}
+.rp2{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:20px 40px;align-items:center;padding:18px 24px 24px}
+@media(max-width:860px){.rp2{grid-template-columns:minmax(0,1fr);padding:14px 16px 20px}#rep .steps{min-height:224px}}
+#repd svg{display:block;width:100%;height:auto}
+#repd text{font-family:Inter,system-ui,sans-serif;text-anchor:middle}
+#repd .bx{fill:var(--bg);stroke:#3a4152;stroke-width:1.5}
+#repd .lead .bx{stroke:var(--acc)}
+#repd .down .bx{stroke:var(--bad);stroke-dasharray:4 4}
+#repd .nm{fill:var(--paper);font-size:14px;font-weight:500}
+#repd .ro{fill:#8a91a1;font-size:12px}
+#repd .lead .ro{fill:var(--acc2)}#repd .down .ro{fill:var(--bad)}
+#repd .vb{fill:rgba(243,241,236,.05)}#repd .vt{fill:var(--mute);font-family:'JetBrains Mono',monospace;font-size:12.5px}
+#repd .new .vb{fill:rgba(76,111,255,.22)}#repd .new .vt{fill:var(--paper)}
+#repd .down .nm,#repd .down .vt{fill:var(--dim)}
+#repd .ln{fill:none;stroke:var(--acc);stroke-width:1.75}
+#repd .ln.b{stroke:var(--ok)}
+#repd .ln.l{stroke-dasharray:4 4}
+#repd .bd{fill:var(--acc)}#repd .bd.b{fill:var(--ok)}#repd .bd.r{fill:var(--bad)}
+#repd .bn{fill:#fff;font-size:11.5px;font-weight:600}#repd .bn.b,#repd .bn.r{fill:#0D0F14}
+#repd .ok{fill:var(--ok);font-size:12.5px}
 .rel .list{columns:2;column-gap:44px;margin-top:28px}
 .rel .list li{break-inside:avoid}
 @media(max-width:760px){.rel .list{columns:1}}
-.site .box{fill:#0D0F14;stroke:#3a4152;stroke-width:1.5;transition:all .4s}
-.site.lead .box{stroke:var(--acc);fill:rgba(76,111,255,.08)}
-.site.down .box{stroke:var(--bad);fill:rgba(255,122,122,.06)}
-.site .nm{fill:var(--paper);transition:fill .4s}.site.down .nm{fill:var(--dim)}
-.site .ro{fill:var(--dim);transition:fill .4s}.site.lead .ro{fill:var(--acc)}.site.down .ro{fill:var(--bad)}
-.site .sl{fill:none;stroke:#2c3240;stroke-dasharray:3 3;transition:all .3s}
-.site .sl.on{fill:rgba(76,111,255,.22);stroke:var(--acc);stroke-dasharray:none}
-.site .sn{fill:var(--paper);opacity:0;transition:opacity .3s}.site .sn.on{opacity:1}
-.site.down .sl.on{fill:rgba(154,160,174,.12);stroke:#5a6070}
 .steps{list-style:none;padding:0;margin:14px 0 0;counter-reset:st}
-.steps li{counter-increment:st;position:relative;padding:5px 0 5px 30px;font-size:14px;color:var(--dim);transition:color .3s}
-.steps li::before{content:counter(st);position:absolute;left:0;top:6px;width:20px;height:20px;border-radius:50%;border:1px solid var(--line);font:600 11px/18px var(--sans);text-align:center;transition:all .3s}
-.steps li.on{color:var(--paper)}
-.steps li.on::before{border-color:var(--acc);background:var(--acc);color:var(--paper)}
-.steps li.done{color:var(--mute)}
+.steps li{counter-increment:st;position:relative;padding:6px 0 6px 32px;font-size:14.5px;line-height:1.5;color:var(--mute)}
+.steps li::before{content:counter(st);position:absolute;left:0;top:7px;width:20px;height:20px;border-radius:50%;background:var(--acc);color:#fff;font:600 11.5px/20px var(--sans);text-align:center}
+.steps li.b::before{background:var(--ok);color:#0D0F14}.steps li.r::before{background:var(--bad);color:#0D0F14}
+.steps b{color:var(--paper);font-weight:500}
+
+
+
 
 /* engineering */
 .prin{display:grid;grid-template-columns:repeat(6,1fr);gap:22px 16px;margin-top:36px}
@@ -552,23 +559,9 @@ for ev, err := range sub.Events(ctx) {
   <h2>Lose a data center. Lose nothing.</h2>
   <p class="sub">Replication is synchronous: a write is confirmed only once a majority of copies, each in its own zone or region, have it on disk. Systems that confirm first and copy later can lose the latest writes when they fail over. Zeta can't.</p>
   <div class="rel">
-    <div class="toy" id="rep">
-      <div class="hint">Three copies, each in its own zone or region.</div>
-      <svg viewBox="0 0 560 262" role="img" aria-label="Animation: a write is confirmed once two of three sites have it on disk; the leader's site then fails, another takes over with the write intact, and the failed site catches up when it returns." font-family="Inter, system-ui, sans-serif" text-anchor="middle">
-        <g stroke="#2c3240" stroke-width="1.5" stroke-dasharray="2 4" fill="none"><path d="M280 54V122M280 122H100V140M280 122H460V140M280 122V140"/></g>
-        <rect x="190" y="8" width="180" height="46" rx="10" fill="#12151c" stroke="#3a4152" stroke-width="1.5"/>
-        <text x="280" y="28" fill="#F3F1EC" font-size="15">your app</text>
-        <text id="appst" x="280" y="46" fill="#6b7183" font-size="12.5"></text>
-        <g id="sites"></g>
-      </svg>
-      <ol class="steps" id="rsteps">
-        <li>Your app sends a write to the leader, in site A.</li>
-        <li>Site B has it on disk too: a majority. Only now is it confirmed.</li>
-        <li>Site C catches up.</li>
-        <li>Site A goes offline.</li>
-        <li>Site B takes over with every confirmed write, and writes carry on.</li>
-        <li>Site A comes back and catches up.</li>
-      </ol>
+    <div class="model" id="rep">
+      <div class="top"><div class="tabs" role="group" aria-label="What happens"><button type="button" aria-pressed="true">Write</button><button type="button" aria-pressed="false">Read</button><button type="button" aria-pressed="false">Nearby read</button><button type="button" aria-pressed="false">Losing a site</button></div><span class="ord">Three copies, each in its own zone or region</span></div>
+      <div class="rp2"><div id="repd"></div><ol class="steps" id="rsteps" aria-live="polite"></ol></div>
     </div>
     <ul class="list">
       <li><b>Automatic failover.</b> A new leader takes over within seconds. Nobody gets paged.</li>
@@ -707,45 +700,48 @@ for ev, err := range sub.Events(ctx) {
   pb.forEach(function(b){b.onclick=function(){view(b.dataset.p)}});pc('ops');
   addEventListener('resize',function(){if($('#pcr .sc'))scatter()});
 
-  /* replication animation */
-  (function(){
-    var NS='http://www.w3.org/2000/svg',CX=[100,280,460],svg=$('#rep svg'),G=$('#sites'),st=$$('#rsteps li'),sites=[];
-    ['A','B','C'].forEach(function(n,i){var c=CX[i],g=document.createElementNS(NS,'g');g.setAttribute('class','site');
-      g.innerHTML='<rect class="box" x="'+(c-78)+'" y="140" width="156" height="116" rx="10"/><text class="nm" x="'+c+'" y="165" font-size="15">site '+n+'</text><text class="ro" x="'+c+'" y="184" font-size="12.5"></text>'
-        +[0,1].map(function(k){var x=c-50+k*54;return '<rect class="sl" x="'+x+'" y="196" width="46" height="30" rx="5"/><text class="sn" x="'+(x+23)+'" y="216" font-size="13">#'+(k+1)+'</text>'}).join('')
-        +'<text x="'+c+'" y="245" font-size="12" fill="#6b7183">on disk</text>';
-      G.appendChild(g);sites.push(g)});
-    function role(i,t,c){sites[i].setAttribute('class','site'+(c?' '+c:''));$('.ro',sites[i]).textContent=t}
-    function fill(i,k){$$('.sl',sites[i])[k-1].classList.add('on');$$('.sn',sites[i])[k-1].classList.add('on')}
-    function app(t,ok){var e=$('#appst');e.textContent=t;e.setAttribute('fill',ok?'#6fd3a0':'#6b7183')}
-    function step(n){st.forEach(function(l,i){l.className=i===n?'on':i<n?'done':''})}
-    function sleep(ms){return new Promise(function(r){setTimeout(r,ms)})}
-    function up(i){return [[280,54],[280,122],[CX[i],122],[CX[i],140]]}
-    function down(i){return up(i).reverse()}
-    function across(i,j){return [[CX[i],140],[CX[i],122],[CX[j],122],[CX[j],140]]}
-    function dot(pts,col,ms){ms=ms||800;return new Promise(function(done){
-      if(RM){done();return}
-      var d=document.createElementNS(NS,'circle');d.setAttribute('r','6');d.setAttribute('fill',col);svg.appendChild(d);
-      var L=[0];for(var k=1;k<pts.length;k++)L.push(L[k-1]+Math.hypot(pts[k][0]-pts[k-1][0],pts[k][1]-pts[k-1][1]));
-      var T=L[L.length-1],t0=performance.now();
-      (function f(n){var u=Math.min(1,(n-t0)/ms),e=u<.5?2*u*u:1-2*(1-u)*(1-u),q=e*T,k=1;while(k<L.length-1&&L[k]<q)k++;
-        var a=pts[k-1],b=pts[k],r=(q-L[k-1])/((L[k]-L[k-1])||1);d.setAttribute('cx',a[0]+(b[0]-a[0])*r);d.setAttribute('cy',a[1]+(b[1]-a[1])*r);
-        if(u<1)requestAnimationFrame(f);else{svg.removeChild(d);done()}})(t0)})}
-    var W='#4C6FFF',C='#9AA0AE',OK='#6fd3a0';
-    async function run(){for(;;){
-      [0,1,2].forEach(function(i){role(i,i?'follower':'leader',i?'':'lead');$$('.on',sites[i]).forEach(function(e){e.classList.remove('on')})});
-      app('',0);step(-1);await sleep(1000);
-      step(0);app('sending write #1…',0);await dot(up(0),W);fill(0,1);await sleep(400);
-      step(1);var late=dot(across(0,2),C,1700);await dot(across(0,1),C);fill(1,1);await dot(down(0),OK,600);app('write #1 confirmed ✓',1);
-      await sleep(300);step(2);await late;fill(2,1);await sleep(1800);
-      step(3);role(0,'offline','down');await sleep(2000);
-      step(4);role(1,'new leader','lead');await sleep(900);app('sending write #2…',0);
-      await dot(up(1),W);fill(1,2);await dot(across(1,2),C);fill(2,2);await dot(down(1),OK,600);app('write #2 confirmed ✓',1);await sleep(1800);
-      step(5);role(0,'follower','');await sleep(500);await dot(across(1,0),C,1100);fill(0,2);await sleep(3500)}}
-    var started=false;
-    if(!('IntersectionObserver' in window)){run()}
-    else new IntersectionObserver(function(es,o){if(es[0].isIntersecting&&!started){started=true;o.disconnect();run()}},{threshold:.3}).observe(svg);
-  })();
+  /* replication: what a write, a read and the loss of a site look like */
+  (function(){var m=$('#rep'),bs=$$('.tabs button',m),cur=0;
+    /* l: leader, v: value on each site's disk, app: what the app has been told, st: [text, colour] */
+    var V=[
+      {l:0,ro:['leader','follower','follower'],v:['paid','paid','open'],app:'confirmed ✓',st:[
+        ['Your app sends a write to the <b>leader</b>: the order is now paid.'],
+        ['The leader sends it on to both other sites.'],
+        ['Site B has it on disk. With the leader, that\'s <b>two of three</b>.','b'],
+        ['Only now is the write confirmed. Site C catches up in its own time.','b']]},
+      {l:0,ro:['leader','follower','follower'],v:['paid','paid','paid'],app:'"paid" ✓',st:[
+        ['Your app asks the <b>leader</b>. This is the default.'],
+        ['It answers from its own copy, always with the <b>latest confirmed value</b>. It normally needn\'t ask the other sites.','b']]},
+      {l:0,ro:['leader','follower','nearest'],v:['paid','paid','paid'],app:'"paid" ✓',near:2,st:[
+        ['Your app allows an answer that is, say, <b>up to 5 seconds old</b>. So it can ask the copy in its own zone.'],
+        ['Site C knows how fresh its copy is, and answers <b>without a trip to another site</b>. If it were too far behind, it would pass the read on to the leader.','b']]},
+      {l:1,ro:['offline','new leader','follower'],v:['paid','paid','paid'],app:'"paid" ✓',down:0,st:[
+        ['Site A goes offline.','r'],
+        ['Site B has <b>every confirmed write</b>, and takes over within seconds.'],
+        ['Reads and writes carry on: B and C are still two of three.','b'],
+        ['When site A returns, it catches up by itself.']]}];
+    function draw(){var W=Math.max(280,Math.min(520,$('#repd').clientWidth)),s=V[cur],bw=Math.min(144,(W-28)/3),C=[bw/2+1,W/2,W-bw/2-1],T=136,H=96,B=T+H,AB=52,h='';
+      function line(d,c,at){return '<path class="ln '+(c||'')+'" d="'+d+'"'+(at===0?'':' marker-end="url(#ar'+(/b/.test(c||'')?'b':'')+')"')+'/>'}
+      function badge(x,y,n){var c=s.st[n-1][1]||'';return '<circle class="bd '+c+'" cx="'+x+'" cy="'+y+'" r="10"/><text class="bn '+c+'" x="'+x+'" y="'+(y+4)+'">'+n+'</text>'}
+      /* a request and its answer, side by side between the app and a site */
+      function call(i,a,b){var x0=W/2+(C[i]-W/2)*.28,x1=C[i],o=12,dx=x1-x0,dy=T-AB,o2='',p=function(sg,t){return [x0+sg*o+dx*t,AB+dy*t]};
+        o2+=line('M'+p(-1,0)+' L'+p(-1,.95),'')+line('M'+p(1,1)+' L'+p(1,.05),'b');
+        if(a===b){var q=p(0,.5);return o2+badge(q[0],q[1],a)}
+        var q1=p(-1,.36),q2=p(1,.62);return o2+badge(q1[0],q1[1],a)+badge(q2[0],q2[1],b)}
+      function site(i){var c='st'+(i===(s.near===undefined?s.l:s.near)?' lead':'')+(i===s.down?' down':'')+(s.v[i]==='paid'&&i!==s.down?' new':''),x=C[i];
+        return '<g class="'+c+'"><rect class="bx" x="'+(x-bw/2)+'" y="'+T+'" width="'+bw+'" height="'+H+'" rx="10"/><text class="nm" x="'+x+'" y="'+(T+23)+'">Site '+'ABC'[i]+'</text><text class="ro" x="'+x+'" y="'+(T+41)+'">'+s.ro[i]+'</text><rect class="vb" x="'+(x-bw/2+12)+'" y="'+(T+54)+'" width="'+(bw-24)+'" height="28" rx="6"/><text class="vt" x="'+x+'" y="'+(T+72)+'">"'+s.v[i]+'"</text></g>'}
+      h='<svg viewBox="0 0 '+W+' '+(B+52)+'" role="img" aria-label="'+bs[cur].textContent+': the steps are listed beside the diagram"><defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="#4C6FFF"/></marker><marker id="arb" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="#6fd3a0"/></marker></defs>';
+      h+='<rect class="bx" x="'+(W/2-80)+'" y="2" width="160" height="'+(AB-2)+'" rx="10"/><text class="nm" x="'+W/2+'" y="22">Your app</text><text class="ok" x="'+W/2+'" y="40">'+s.app+'</text>';
+      h+=[0,1,2].map(site).join('');
+      var y1=B+16,y2=B+38,a=C[0],b=C[1],c=C[2];
+      if(cur===0)h+=line('M'+(a-16)+' '+B+' V'+y2+' H'+c+' V'+(B+2),'')+line('M'+(b+16)+' '+y2+' V'+(B+2),'')+line('M'+(b-16)+' '+B+' V'+y1+' H'+(a+16)+' V'+(B+2),'b')+badge((b+c)/2,y2,2)+badge((a+b)/2,y1,3)+call(0,1,4);
+      if(cur===1)h+=call(0,1,2);
+      if(cur===2)h+=call(2,1,2);
+      if(cur===3)h+=call(1,3,3)+line('M'+(b+16)+' '+B+' V'+y1+' H'+c+' V'+(B+2),'')+line('M'+(b-16)+' '+B+' V'+y1+' H'+a+' V'+(B+2),'l')+badge((a+b)/2,y1,4)+badge(a-bw/2+14,T,1)+badge(b-bw/2+14,T,2);
+      $('#repd').innerHTML=h+'</svg>';
+      $('#rsteps').innerHTML=s.st.map(function(t){return '<li class="'+(t[1]||'')+'">'+t[0]+'</li>'}).join('')}
+    bs.forEach(function(b,i){b.onclick=function(){cur=i;bs.forEach(function(e,k){e.setAttribute('aria-pressed',k===i)});draw()}});
+    addEventListener('resize',draw);draw()})();
 
   /* latency trace */
   var cv=$('#tlc'),cx=cv.getContext('2d'),run=false,t0=performance.now(),WIN=16,PER=5.5,lab=['unindexed query','stalled client','maintenance'];
@@ -772,7 +768,7 @@ for ev, err := range sub.Events(ctx) {
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.08});
-    $$('.card,.pf,.lab,.toy,.prin div,.eng div,.mini div,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
+    $$('.card,.pf,.lab,.prin div,.eng div,.mini div,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
 </body>
