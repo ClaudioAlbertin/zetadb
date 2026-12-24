@@ -180,7 +180,9 @@ paragraph at the first release.
 
 - **quick** (≤ 5 min, functional): run after every significant change.
 - **full** (≤ 60 min, functional): run at the end of a development session,
-  and before merging a session's work.
+  and before merging a session's work. For work that goes into a pull request,
+  **CI runs it there: do not run it yourself.** Open the pull request once the
+  quick tier passes.
 - **perf** (non-functional: benchmarks, comparisons, failover under load):
   run only for a change that may affect performance, and only the
   benchmarks it may affect (`scripts/test-perf.sh` lists them). Never as
@@ -197,8 +199,8 @@ to full rather than slowing down iteration.
   all tests, those of the Go client included.
 - A change to one client library, or to what clients rely on, is in all of
   them ("Client libraries").
-- At the end of a session, the **full** tier passes:
-  `scripts/test-full.sh`. A change that may affect performance also runs
+- At the end of a session, the **full** tier passes: in CI for a pull
+  request, otherwise with `scripts/test-full.sh`. A change that may affect performance also runs
   the perf-tier benchmarks it may affect.
 - To reproduce a randomized test failure, use `ZETA_SEED=<n>`. To scale up
   the seed count, use `ZETA_TEST_SCALE=<k>`.

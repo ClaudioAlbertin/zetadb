@@ -3,14 +3,22 @@ name: Scaled tests
 # The randomized and crash tests at 20x the seeds (scripts/test-scaled.sh), the
 # part of the full tier (SPEC §10.1) that needs no Docker. The quick tier
 # already runs on every pull request and push to main, so it is not repeated.
-# Runs weekly and on demand. Benchmarks and the extended tier never run in CI.
+# Runs on pull requests, so that agents that open one need not run the full tier
+# themselves (E-0281), weekly and on demand. Benchmarks and the extended tier
+# never run in CI.
 #
 # To reproduce a failure locally: ZETA_SEED=<seed from the log> cargo test ...
 
 on:
+  pull_request:
+    paths-ignore: ["**.md", "site/**", "clients/go/**"]
   schedule:
     - cron: "23 2 * * 0"
   workflow_dispatch:
+
+concurrency:
+  group: scaled-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

@@ -8439,3 +8439,15 @@ T-097 is #95, T-098 is #92, T-099 is #94, T-100 is #86, T-102 is #79, T-103 is
 is #83, T-112 is #82, T-113 is #93, T-114 is #87, T-115 is #48, T-116 is #63,
 T-117 is #89, T-118 is #91, T-119 is #102, T-120 is #34, T-121 is #103, T-122 is
 #104, T-123 is #105, T-124 is #106, T-125 is #88.
+
+## E-0281 · 2026-12-24 · Decision · CI runs the full tier for pull requests
+
+Affects: `.github/workflows/scaled-tests.yml`, CLAUDE.md, SPEC §10.1.
+
+The board's agents ran the full tier in their cloud sessions before opening a
+pull request, which delayed it. CI runs the scaled tests on each pull request
+now, beside the quick tier, so an agent opens one once the quick tier passes.
+The spec's rule stands: the full tier passes before a merge. Work committed to `main` directly has no pull
+request, so its session still runs the full tier itself. CI's quick tier uses
+the `quick` build profile, where `scripts/test-full.sh` uses `release`; the
+scaled tests use `release` in both.
