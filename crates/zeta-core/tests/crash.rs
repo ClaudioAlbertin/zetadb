@@ -45,6 +45,7 @@ fn options() -> DbOptions {
         max_frozen: 2,
         size_ratio: 3,
         cache_bytes: 64 << 10,
+        ..DbOptions::default()
     }
 }
 

@@ -24,6 +24,10 @@ cdcRetention: ""
 # The longest value a client may write, e.g. 512KiB, 2MiB; unset means
 # 1 MiB, and 1000MiB is the most.
 maxValueSize: ""
+# Other flags of zeta-server (docs/cluster.md), by name without the dashes:
+#   max-connections: 10000
+#   history: 5m
+settings: {}
 
 image:
   # Published by CI (.github/workflows/image.yml).

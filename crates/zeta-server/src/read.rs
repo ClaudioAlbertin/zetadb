@@ -138,17 +138,14 @@ pub(crate) async fn current_read<T: Expiring>(
     strong_read(ctx, range, deadline, f).await
 }
 
-/// Change feed pages a node reads at once, at most (R-CDC-6): each reads
-/// up to a thousand entries and their records, and a feed is never
-/// urgent. Others are refused as overloaded, to retry shortly.
-const MAX_FEED_READS: u64 = 4;
-
-/// A place among the feed pages being read, given back when dropped.
+/// A place among the feed pages being read, given back when dropped. A
+/// node reads only so many at once (R-CDC-6), as a page may be large and
+/// is never urgent. Others are refused as overloaded, to retry shortly.
 pub(crate) struct FeedPermit<'a>(&'a AtomicU64);
 
 impl FeedPermit<'_> {
-    pub(crate) fn take(reads: &AtomicU64) -> Result<FeedPermit<'_>, Error> {
-        if reads.fetch_add(1, Ordering::AcqRel) >= MAX_FEED_READS {
+    pub(crate) fn take(reads: &AtomicU64, most: usize) -> Result<FeedPermit<'_>, Error> {
+        if reads.fetch_add(1, Ordering::AcqRel) >= most as u64 {
             reads.fetch_sub(1, Ordering::AcqRel);
             return Err(Error::Overloaded {
                 retry_after_ms: Some(5),

@@ -525,14 +525,15 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     oracle (TiDB). Both conflict with the goals (E-0024).
 - **R-CONS-2** A multi-page scan reads from a **consistent snapshot**. The
   cursor carries the snapshot timestamp, and a snapshot stays readable for at
-  least `snapshot_retention` (default 30 s *(tbd)*). A cursor older than that
+  least `snapshot_retention` (`--history`, default 30 s *(tbd)*). A cursor older than that
   fails with `SnapshotExpired`. It never returns a mix of states.
   - [PROPOSED] **Held snapshots** (E-0152). Each page holds the scan's
-    snapshot on the node that serves it for 60 s more, so a scan runs as
-    long as its pages come less than a minute apart, up to an hour in all.
+    snapshot on the node that serves it for 60 s more
+    (`--scan-idle-timeout`), so a scan runs as long as its pages come less
+    than a minute apart, up to an hour in all (`--scan-max-age`).
     The client sends every page of a scan, the first included, to one
     node, picked from what the scan asks for. A node holds at most 4096 snapshots; a scan
-    it cannot hold, or whose node is lost, has only the 30 s window. A
+    it cannot hold, or whose node is lost, has only the history window. A
     snapshot nobody holds costs no history beyond the window.
 - **R-CONS-3** **Read modes.** Every read (`get`, `get_by`, `scan`) takes a
   read mode. Consistent reads are the default. The other modes trade freshness
@@ -1381,6 +1382,16 @@ The system tolerates, with no data loss:
   other setting has a safe default. Each new configuration knob needs a
   justification in EVOLUTION.md. Limits that applications run into are
   settings where raising or lowering them is safe and useful (E-0218).
+  - [PROPOSED] (E-0227) So is what a node takes on and how long it keeps
+    things, where the default is a choice and not a necessity: client
+    connections, requests at once per node and per connection, memory for
+    waiting writes, change feed pages at once, the write buffer, the log
+    kept for a follower, the history, and how long a scan may be idle and
+    last. Each node goes by its own, so they can be changed with a rolling
+    restart. A node refuses to start with values that contradict each
+    other. What must be equal on every node, or is part of the replicated
+    state, is not a setting yet: the election timeout, the clock
+    difference allowed, and the sessions remembered per range.
 - **R-K8S-5** Readiness means "caught up and able to serve". Liveness MUST NOT
   restart a node because it is slow, which would turn a latency problem into an
   availability problem.

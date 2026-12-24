@@ -35,12 +35,16 @@ pub struct Config {
     pub max_batch_bytes: usize,
     pub max_inflight_per_conn: usize,
     /// Client connections served at once (R-LAT-2); peers' do not count.
-    /// Not a setting operators see; tests shrink it.
     pub max_client_conns: usize,
+    /// Most bytes of client requests waiting in the input queue or the
+    /// pacer, unless that holds too few ([`Config::request_budget`]).
+    pub max_queued_bytes: usize,
+    /// Change feed pages read at once (R-CDC-6).
+    pub max_feed_reads: usize,
     /// Raft tick. Elections take 10 to 20 ticks.
     pub tick: Duration,
-    /// Internal sizes (not configuration, R-K8S-4): tests shrink them to
-    /// exercise checkpoints and snapshots.
+    /// Internal sizes, of which only `max_log_bytes` is a setting: tests
+    /// shrink them to exercise checkpoints and snapshots.
     pub tuning: Tuning,
     /// The cluster's ranges, the same on every node and fixed when the
     /// cluster is created: a node refuses to start on data written with
@@ -94,8 +98,38 @@ impl Config {
         bytes.max(2 * self.max_request_bytes())
     }
 
+    /// Collect up to `bytes` of writes in memory before writing them out as
+    /// sorted files. A range's checkpoints would write them out earlier, so
+    /// they wait as long.
+    pub fn set_write_buffer(&mut self, bytes: usize) {
+        self.db.memtable_bytes = bytes;
+        self.tuning.checkpoint_bytes = bytes as u64;
+    }
+
     /// Refuse settings a node cannot run with.
     pub(crate) fn check(&self) -> Result<(), Error> {
+        let counts = [
+            self.input_queue,
+            self.max_inflight_per_conn,
+            self.max_client_conns,
+            self.max_feed_reads,
+        ];
+        if counts.contains(&0) {
+            return Err(Error::InvalidArgument(
+                "a node must take at least one connection, request and change feed page".into(),
+            ));
+        }
+        // A snapshot this close to the end of the history cannot be held.
+        if self.db.history_ms < 2 * zeta_core::db::PIN_MARGIN_MS {
+            return Err(Error::InvalidArgument(
+                "the history must be kept for at least 10 seconds".into(),
+            ));
+        }
+        if self.db.scan_idle_ms == 0 || self.db.scan_max_ms < self.db.scan_idle_ms {
+            return Err(Error::InvalidArgument(
+                "a scan may take at least as long as it may be idle, and not zero".into(),
+            ));
+        }
         if self
             .cdc_retention
             .is_some_and(|r| r < Duration::from_secs(60))
@@ -142,6 +176,8 @@ impl Default for Config {
             max_batch_bytes: 4 << 20,
             max_inflight_per_conn: 1024,
             max_client_conns: 4096,
+            max_queued_bytes: 256 << 20,
+            max_feed_reads: 4,
             tick: Duration::from_millis(100),
             tuning: Tuning::default(),
             ranges: 1,
@@ -212,18 +248,19 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     Some(Duration::from_secs(secs))
 }
 
-/// Parse a size such as `512KiB` or `2MiB`; `2Mi`, as Kubernetes writes
-/// it, is the same.
+/// Parse a size such as `512KiB`, `2MiB` or `1GiB`; `2Mi`, as Kubernetes
+/// writes it, is the same.
 pub fn parse_size(s: &str) -> Option<usize> {
     let s = s.strip_suffix('B').unwrap_or(s);
-    let (n, unit) = match s.strip_suffix("Ki") {
-        Some(n) => (n, 1 << 10),
-        None => (s.strip_suffix("Mi")?, 1 << 20),
+    let split = s.find(|c: char| !c.is_ascii_digit())?;
+    let (n, unit) = s.split_at(split);
+    let unit = match unit {
+        "Ki" => 1 << 10,
+        "Mi" => 1 << 20,
+        "Gi" => 1 << 30,
+        "Ti" => 1 << 40,
+        _ => return None,
     };
-    // `parse` alone would take a sign.
-    if !n.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
     n.parse::<usize>().ok()?.checked_mul(unit)
 }
 
@@ -266,6 +303,8 @@ mod tests {
         assert_eq!(parse_size("512KiB"), Some(512 << 10));
         assert_eq!(parse_size("2MiB"), Some(2 << 20));
         assert_eq!(parse_size("2Mi"), Some(2 << 20));
+        assert_eq!(parse_size("1GiB"), Some(1 << 30));
+        assert_eq!(parse_size("3Ti"), Some(3 << 40));
         for bad in [
             "", "MiB", "10", "2MB", "2M", "1.5MiB", "-1MiB", "+1MiB", "1B",
         ] {
@@ -273,5 +312,28 @@ mod tests {
         }
         assert_eq!(retention_ms(None), 0);
         assert_eq!(retention_ms(Some(Duration::from_secs(60))), 60_000);
+    }
+
+    // spec: R-K8S-4
+    #[test]
+    fn settings_that_contradict_each_other_are_refused() {
+        let with = |f: &dyn Fn(&mut Config)| {
+            let mut c = Config::default();
+            f(&mut c);
+            c.check()
+        };
+        assert_eq!(with(&|_| ()), Ok(()));
+        let refused: [&dyn Fn(&mut Config); 7] = [
+            &|c| c.max_client_conns = 0,
+            &|c| c.input_queue = 0,
+            &|c| c.max_inflight_per_conn = 0,
+            &|c| c.max_feed_reads = 0,
+            &|c| c.db.history_ms = 9_999,
+            &|c| c.db.scan_idle_ms = 0,
+            &|c| c.db.scan_max_ms = 59_999,
+        ];
+        for (i, f) in refused.iter().enumerate() {
+            assert!(with(f).is_err(), "{i}");
+        }
     }
 }

@@ -79,6 +79,25 @@ Other flags:
 | `--peer-service SVC --cluster-size N [--pod-name NAME]` | Instead of `--id` and `--peers`, for a StatefulSet: the node's id and its peers' addresses follow from the pod's name (by default `HOSTNAME`) and the headless service. The chart sets these. |
 | `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in process memory, and each node writes and fsyncs it as soon as it can, at most about 1280 log writes behind (`zeta_log_unsynced_jobs`); from 512 behind, new writes are slowed (`zeta_paced_writes_total`). Writes are much faster. A graceful stop (SIGTERM, as in a rolling restart) writes everything to disk first, waiting up to 5 seconds, and records that in a `CLEAN` file in the data directory; it loses nothing unless the disk fails to answer in time, when the next start is treated as unclean. Acknowledged writes can be lost when a majority fails at once and at least one of those nodes stops uncleanly (a crash, an OOM kill, `kill -9`, a power loss): with three nodes, one node crashing while another is down or cut off. After an unclean stop, a node takes no part in elections until it has caught up from the leader, and reports not ready meanwhile; if no leader comes for ten election timeouts it votes again, so that a cluster most of whose nodes crashed can recover, accepting the loss. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
 
+What a node takes on, and how long it keeps things. The defaults suit most
+clusters; nodes may differ while you change them with a rolling restart:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--max-connections N` | 4096 | Client connections. A client keeps one to each node it talks to. A further one is told `Overloaded` and closed. Connections between nodes do not count. |
+| `--max-requests N` | 16384 | Client requests the node works on at once; further ones fail at once with `Overloaded`. Each takes about 300 bytes of memory per CPU core, reserved at the start. |
+| `--max-requests-per-connection N` | 1024 | Requests of one connection the node works on at once; it reads no more from the connection until one is answered. |
+| `--max-waiting-size SIZE` | 256MiB | Memory for writes waiting for their turn, or room for two of the largest requests if that is more; further writes fail with `Overloaded`. |
+| `--max-feed-reads N` | 4 | Pages of change feeds read at once. Clients try again shortly. More serves more consumers, at the expense of other requests. |
+| `--write-buffer-size SIZE` | 64MiB | Writes collected in memory before they are written out as sorted files. A larger one writes less to the disk in all, takes a few times its size in memory, and makes a restart take longer. |
+| `--follower-log-size SIZE` | 1GiB | Log kept, per range, for a follower that is behind. One further behind gets a copy of the whole range instead. It is held in memory too, so with many ranges mind the total. With less than the write buffer, that is written out earlier. |
+| `--history DURATION` | 30s | How long overwritten and deleted versions are kept, for reads `AsOf` a timestamp and for scans; at least `10s`. Longer takes more disk where records are overwritten often. |
+| `--scan-idle-timeout DURATION` | 1m | How long a scan's snapshot is kept after its last page. |
+| `--scan-max-age DURATION` | 1h | How long a scan may take in all. While it runs, no version newer than its snapshot is removed from the disk. |
+
+Sizes are written `512KiB`, `64MiB`, `2GiB`, and durations `30s`, `5m`,
+`1h`, `7d`.
+
 A node learns its zone from the environment variable `ZETA_ZONE`, or
 under Kubernetes from its node's `topology.kubernetes.io/zone` label. It
 shows the zone on `/status` and as `zeta_node_zone` in its metrics.
@@ -129,6 +148,7 @@ Values:
 | `changes` | true | Change feeds on by default for new keyspaces. |
 | `cdcRetention` | unset (24h) | How long change feeds keep deletions (`--cdc-retention`). |
 | `maxValueSize` | unset (1 MiB) | The longest value, e.g. `2MiB` (`--max-value-size`). |
+| `settings` | none | Any other flag of the server by its name without the dashes, e.g. `max-connections: 10000` or `history: 5m`. |
 | `spread.zones`, `spread.nodes` | DoNotSchedule | Set to `ScheduleAnyway` on a single-zone or single-node test cluster. |
 | `resources` | none | Requests and limits for the pods. |
 
@@ -218,9 +238,9 @@ a node that writes faster than its log is read drops lines rather than
 slowing down.
 
 When a node is overloaded it refuses work with `Overloaded` rather than
-queueing it without bound: past 16,384 client requests in hand at once,
-when its write queue or pacing is full, or, for a new client connection,
-past 4096 of them. Connections from other nodes do not count. A rising rate of that error in
+queueing it without bound: past `--max-requests` client requests in hand at
+once, when its write queue or pacing is full, or, for a new client
+connection, past `--max-connections` of them. Connections from other nodes do not count. A rising rate of that error in
 `zeta_request_errors_total` means the cluster needs more capacity.
 
 ## Routine operations

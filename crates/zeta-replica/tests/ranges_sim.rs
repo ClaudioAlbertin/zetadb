@@ -183,6 +183,7 @@ fn config(id: u64, seed: u64, clock: &Clock) -> ReplicaConfig {
             max_frozen: 2,
             size_ratio: 3,
             cache_bytes: 64 << 10,
+            ..DbOptions::default()
         },
         tuning: Tuning {
             election_ticks: 10,

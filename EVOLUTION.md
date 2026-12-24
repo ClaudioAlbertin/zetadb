@@ -7104,3 +7104,24 @@ The review of E-0224 found what else the removed limits had held in check:
   one nor said what they cost: 256 MiB now, primary keys counted in.
 - **Pages of a filtered feed** and **batches of a bulk load** did not count
   the keys, which was fine only while keys were short.
+
+## E-0227 · 2026-12-24 · Decision · A node's capacity and times are settings
+
+Approved by the owner: values chosen without a physical reason can be set,
+with the defaults they had. The tested default stays the recommendation;
+setup still needs none of them (R-K8S-4). The ones that only a node itself
+goes by came first, because nodes may then differ during a rolling restart.
+
+- **The write buffer moves two things.** A range also checkpoints after
+  64 MiB of applied writes, which would have written a larger memtable out
+  early, so both follow the setting. A smaller limit on the log still
+  writes it out early, as the log cannot be dropped before.
+- **The history is at least 10 s**: a scan's snapshot can be held only while
+  it is 5 s or more from the end of the history.
+- **Helm** passes any flag on by its name (`settings`) rather than have a
+  value for each, which would be one more list to keep in step.
+- **Left out:** the election timeout, the clock difference and the number of
+  sessions per range. Nodes that differ in the first two can elect a second
+  leader while a lease lasts or refuse each other's timestamps, and replicas
+  that differ in the third would drop different sessions. They need to be the
+  cluster's, not a node's (T-103).

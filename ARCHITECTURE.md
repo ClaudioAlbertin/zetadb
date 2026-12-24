@@ -129,7 +129,7 @@ the snapshot is fresh enough (§3.4).
 
 | Part | What it does |
 |---|---|
-| network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. A node serves at most 4096 client connections. |
+| network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. A node serves at most 4096 client connections. Both are settings. |
 | input queue | A bounded queue (16384) per replica thread for writes, schema changes and Raft messages from peers. The same number bounds the client requests a node works on at once, on any path (§ limits). |
 | replica threads | One per core, and no more than there are ranges. Each batches its ranges' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). |
 | log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs. With `--ack memory`, jobs count as written once queued. |
@@ -636,7 +636,7 @@ node (`LogStore`) shared by all Raft groups:
 
 #### Checkpoints and log compaction
 
-Every 64 MiB of applied log, a checkpoint makes the state durable, and
+Every 64 MiB of applied log (or as much as `--write-buffer-size`), a checkpoint makes the state durable, and
 the log is compacted up to the newest durable index. On the leader the
 log is also kept for what followers still need, unless it exceeds 1 GiB.
 A checkpoint only freezes the memtable; a storage thread flushes it
@@ -818,7 +818,7 @@ A scan cursor holds the commit timestamp of the first page's state, then
 the last storage key visited. The first page reads the latest state,
 checking locks. Each later page reads at the cursor's timestamp, so writes
 between pages never show. The engine holds the scan's snapshot while its
-pages keep coming (`Lsm::pin`: 60 s past each page, an hour at most, at
+pages keep coming (`Lsm::pin`: 60 s past each page, an hour at most, both settings, at
 most 4096 per node). A client that spreads reads over nodes sends all
 of a scan's pages to one node (§1.2). An old cursor fails with
 `SnapshotExpired`.
@@ -894,7 +894,7 @@ flowchart TD
   horizon and the newest one at or below it (a tombstone there goes at
   the bottom level). Reads are exact at any timestamp from the horizon on,
   and `read_at` refuses older ones.
-- `Db` raises the horizon to 30 s behind each commit it applies, but never
+- `Db` raises the horizon to 30 s (`--history`) behind each commit it applies, but never
   past a snapshot a scan holds (`Lsm::pin`, E-0152). The horizon only
   grows, and the manifest (format 4) records it.
 - Range snapshots (format 2) carry each key's commit timestamp, and an
@@ -1708,24 +1708,24 @@ refuses or delays work instead of running out of memory.
 | Value size | 1 MiB (`--max-value-size`, up to 1000 MiB), checked by the node that runs the request (`Call::check_value_size`), never as the log is applied | `LimitExceeded` |
 | Request from a client | Twice the value size and 2 MiB, at least 10 MiB (`max_request_bytes`). A client asks a node for it before it sends more than 10 MiB, and remembers it with the connection; one too large for a node that does not lead the range goes on to the leader (`Conn::takes`) | connection closed |
 | Other frames | 2 GiB, the most a protobuf message can have; read into a buffer that grows as bytes arrive. An append is up to 4 MiB of entries plus one more, a snapshot chunk about 1 MiB plus one record | connection closed |
-| Requests in flight per connection | 1024 | server stops reading the socket (TCP backpressure) |
-| Client connections per node; those of other nodes do not count | 4096 | `Overloaded` to the first request, without a hint, and the connection is closed |
-| Client requests in flight per node, on any path (lease reads included) | 16384 (`input_queue`) | `Overloaded`, immediately, without a hint |
-| Replica input queue | 16384 | `Overloaded`, immediately; Raft messages are dropped |
+| Requests in flight per connection | 1024 (`--max-requests-per-connection`) | server stops reading the socket (TCP backpressure) |
+| Client connections per node; those of other nodes do not count | 4096 (`--max-connections`) | `Overloaded` to the first request, without a hint, and the connection is closed |
+| Client requests in flight per node, on any path (lease reads included) | 16384 (`--max-requests`) | `Overloaded`, immediately, without a hint |
+| Replica input queue | the same number | `Overloaded`, immediately; Raft messages are dropped |
 | Writes per proposal | 1024 ops or 4 MiB | the rest go in the next proposal |
 | Log-writer queue | 1024 jobs, at most 256 per fsync | the replica thread blocks |
 | Log acknowledged but not fsynced (`--ack memory` only) | the queue's 1024 jobs plus one batch; pacing starts at 512 | the replica thread blocks on the full queue |
-| Queued client request bytes | 256 MiB per node, or two of the largest requests if that is more, in the input queue or waiting in the pacer | `Overloaded` |
+| Queued client request bytes | 256 MiB per node (`--max-waiting-size`), or two of the largest requests if that is more, in the input queue or waiting in the pacer | `Overloaded` |
 | Peer send queue | 4096 messages | dropped; Raft retransmits |
 | Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |
 | Raft in flight | 256 appends, 256 MiB uncommitted, or two of the largest requests if that is more | proposals rejected |
-| Log size | 1 GiB | leader compacts even if a follower then needs a snapshot |
+| Log size | 1 GiB (`--follower-log-size`) | leader compacts even if a follower then needs a snapshot |
 | Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied |
 | Keys, names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 256 MiB for a record's index keys together, each with its index's name and the primary key | `LimitExceeded` |
 | One transaction's work in a range | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`); 1500 MiB written for a cross-range part, which is one stored value until decided | aborted at the condition or operation reached, `LimitExceeded` |
 | Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over | page ends; cursor returned |
-| Held scan snapshots | 4096 per node; each 60 s past its last page, an hour at most | a scan not held has the 30 s history window |
-| Change feed pages read at once | 4 per node; a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the client after 5 ms |
+| Held scan snapshots | 4096 per node; each 60 s past its last page (`--scan-idle-timeout`), an hour at most (`--scan-max-age`) | a scan not held has the 30 s history window (`--history`) |
+| Change feed pages read at once | 4 per node (`--max-feed-reads`); a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the client after 5 ms |
 | Deleting expired records (R-API-9) | 16 records per entry plus one per operation in it, 1000 for an entry with none; 4 MiB of records read, keys included | the rest wait for the next entries |
 | Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |

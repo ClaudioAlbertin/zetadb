@@ -192,16 +192,9 @@ const COMMIT_TS: &str = "commit_ts";
 /// history below it (R-STOR-4). Sorts after `COMMIT_TS`, so an install
 /// meets the snapshot's commit timestamp before it writes this.
 const HISTORY_FLOOR: &str = "history_floor";
-/// How long versions are kept for reads at a timestamp that nothing pins
-/// (R-STOR-4): one-off reads at a timestamp, and the first pages of scans.
-const HISTORY_MS: u64 = 30_000;
-/// How long a scan's snapshot stays pinned after its last page, and at
-/// most in all (R-CONS-2, E-0152).
-pub const PIN_IDLE_MS: u64 = 60_000;
-pub const PIN_MAX_MS: u64 = 3_600_000;
 /// A snapshot is pinned only while it is at least this far above the
 /// horizon (see [`crate::lsm::Lsm::pin`]).
-const PIN_MARGIN_MS: u64 = 5_000;
+pub const PIN_MARGIN_MS: u64 = 5_000;
 
 impl Db {
     /// How far behind the storage engine is, for write pacing (R-LAT-4).
@@ -404,8 +397,8 @@ impl Db {
         let Some(i) = at else { return };
         w.applied = i;
         // Keep the history reads at a timestamp need (R-STOR-4).
-        self.store
-            .advance_horizon(ts.saturating_sub(crate::hlc::from_millis(HISTORY_MS)), ts);
+        let kept = crate::hlc::from_millis(self.store.options().history_ms);
+        self.store.advance_horizon(ts.saturating_sub(kept), ts);
         if !self.shared
             && self.store.active_bytes() >= self.store.memtable_bytes()
             && i <= self.freeze_limit()

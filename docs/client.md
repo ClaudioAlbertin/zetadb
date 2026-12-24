@@ -637,7 +637,8 @@ A few details:
 - The node serving the pages keeps that snapshot while they come less
   than a minute apart, for up to an hour in all. A scan left idle
   longer, or whose node is lost partway, fails with `SnapshotExpired`;
-  start it again from the beginning.
+  start it again from the beginning. The operator can change both times
+  ([settings](cluster.md)).
 
 ## Transactions
 
@@ -787,8 +788,8 @@ tracks the latest one it has seen; `db.session_ts()` returns it. A scan
 page reports its snapshot in `page.ts`. Either can go into `AsOf`.
 Timestamps are 64 bits: wall-clock milliseconds in the high 48 bits and
 a counter in the low 16, so `zeta_core::hlc::from_millis(ms)` turns a
-wall-clock time into one. Recent history is kept for about 30 seconds;
-an `AsOf` read further back fails with `SnapshotExpired`.
+wall-clock time into one. Recent history is kept for about 30 seconds, unless
+the operator sets another time ([`--history`](cluster.md)); an `AsOf` read further back fails with `SnapshotExpired`.
 
 ### Reading from your own zone
 
@@ -1035,7 +1036,7 @@ let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
   deadline each.
 - `get_many` asks for 1000 records at a time, each time with the handle's
   timeout. All come from the first answer's snapshot, so one that takes
-  longer than the history is kept (30 seconds) fails with
+  longer than the history is kept (30 seconds by default) fails with
   `SnapshotExpired`.
 - `load` stops at the first write that fails and returns its error. The
   writes before it, and some after it, may have been applied. On
@@ -1081,7 +1082,7 @@ a few groups:
 | `Unavailable` | The cluster could not be reached in time. For a write, it was not applied. | Retry. |
 | `UnknownOutcome` | A write was sent and no answer came: it may or may not have been applied. | See [unknown outcomes](#retries-sessions-and-unknown-outcomes): read to find out, or retry with a condition. |
 | `Conflict` | A cross-range transaction gave way to another one and did nothing. Rare. | Retry; it is safe. |
-| `SnapshotExpired` | A scan continued after sitting idle over a minute (or after an hour, or on another node), or an `AsOf` read further back than history is kept. | Start the scan again; read at a later timestamp. |
+| `SnapshotExpired` | A scan continued after sitting idle over a minute, after an hour in all (both by default), or on another node, or an `AsOf` read further back than history is kept. | Start the scan again; read at a later timestamp. |
 | `CursorExpired` | A change feed cursor older than the deletions kept. | Clear the copy and subscribe from `Beginning`. |
 | `Storage`, `Corruption` | A fault on the server. | Report it; the cluster should fail over. |
 
@@ -1106,7 +1107,7 @@ nothing is ever truncated.
 | Index keys per record, all indexes together | 65,535, and 256 MiB, each counted with its index's name and the primary key |
 | Conditions and operations in a transaction | as many as fit in a request; it may write 512 MiB besides the values it carries, and read 2 GiB |
 | Keyspace and index names | 65,535 bytes |
-| Client connections per node (a client keeps one to each) | 4096 |
+| Client connections per node (a client keeps one to each) | 4096; the operator can set it |
 
 Most of these are what the storage format can hold, not advice. Every key
 is stored again in each index entry of its record, and a write to a record
