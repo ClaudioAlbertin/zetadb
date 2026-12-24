@@ -256,7 +256,7 @@ details .in{padding:20px 22px 22px}
 .does dd{font-size:14.5px;color:var(--mute);min-height:1.65em}
 @media(max-width:860px){.si{flex-direction:column;align-items:flex-start;gap:8px}}
 @media(max-width:620px){.say{padding:16px 16px 0}.say b{min-height:2.7em}.sis{gap:8px;padding:12px 16px 14px}.si{padding:12px 6px 8px;align-items:center;text-align:center}.si button{padding:6px 0;width:100%;font-size:12px;white-space:nowrap}.does{padding:4px 16px}.does div{grid-template-columns:1fr}.does dd{padding-left:24px;min-height:3.3em}}
-.rel .list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 36px;margin-top:22px}
+.rel .list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 44px;margin-top:22px}
 @media(max-width:760px){.rel .list{grid-template-columns:1fr}}
 
 
@@ -564,9 +564,10 @@ for ev, err := range sub.Events(ctx) {
       <dl class="does"><div><dt>Writes</dt><dd></dd></div><div><dt>Reads</dt><dd></dd></div><div><dt>Follower reads</dt><dd></dd></div></dl>
     </div>
     <ul class="list">
+      <li><b>RPO: zero.</b> Losing a site loses no confirmed write.</li>
+      <li><b>RTO: one to two seconds.</b> The other sites elect a new leader by themselves. Nobody gets paged.</li>
       <li><b>Current by default.</b> Reads return the latest value, also right after a failover. Only follower reads can be behind, and you choose those.</li>
       <li><b>Corruption is never served.</b> Everything on disk is checksummed, and a bad copy is repaired from a good one.</li>
-      <li><b>Tested by breaking it.</b> Whole clusters run in a simulator that crashes machines, cuts networks and skews clocks at random. <a href="#engineering" style="color:var(--paper)">More below</a>.</li>
     </ul>
   </div>
 </div></section>
@@ -720,7 +721,7 @@ for ev, err := range sub.Events(ctx) {
       $('span',say).textContent=off.length===0?'Each site is its own zone or region.':off.length===1?'When it returns, it catches up by itself.':'Bring '+(off.length===2?'one':'two')+' back and it carries on.';
       var t=[
         off.length===0?'A write is confirmed once two of the three sites have it on disk.':ok?'A write is confirmed once both remaining sites have it on disk.':'Paused. A write needs two sites to have it on disk.',
-        ok?L+(moved?' took over within seconds, and':', the leader,')+' answers with the latest value.':on.length?'Paused. One site can\'t know if its value is the latest.':'Paused until two sites are back.',
+        ok?L+(moved?' took over in a second or two, and':', the leader,')+' answers with the latest value.':on.length?'Paused. One site can\'t know if its value is the latest.':'Paused until two sites are back.',
         ok?(off.length?'Either site':'Any site')+' answers, at most as far behind as you allow.':on.length?'Site '+names(on)+' answers until its copy is older than you allow.':'Paused until a site is back.'];
       t.forEach(function(x,i){dd[i].textContent=x;dd[i].parentNode.className=ok||(i===2&&on.length)?'':'no'})}
     /* while nobody interacts: one site down, back, two down, back, and so on; it holds under the pointer or the keyboard focus, and for a while after a click */
