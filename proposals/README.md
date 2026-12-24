@@ -26,3 +26,4 @@ replaced.
 | [client-api.md](client-api.md) | One shape for the Rust and Go client APIs before the first release: put, insert and update, options and builders, scans and feeds as loops; questions for the owner | 2026-12-24 |
 | [replica-placement.md](replica-placement.md) | More nodes than replicas: a replication factor, placement kept in the meta range, moving replicas, stages; questions for the owner | 2026-12-24 |
 | [waiting-writes.md](waiting-writes.md) | Writes and transactions that wait until their conditions hold, instead of failing and being tried again: a list in the leader's memory, locks and read-decide-write built on it; a question for the owner | 2026-12-24 |
+| [scan-filters.md](scan-filters.md) | Filters on scans: a further span that a record must also be in; what it costs, skipping within an index later; a question for the owner | 2026-12-24 |

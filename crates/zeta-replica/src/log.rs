@@ -73,6 +73,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use protobuf::Message as _;
@@ -274,6 +276,50 @@ impl Group {
     }
 }
 
+/// What a group's log holds, to be read without the lock of the node's log:
+/// a replica asks on every pass, and with many ranges their threads would
+/// spend most of an idle node's time on that lock (E-0279). Only the replica
+/// that owns the group changes it, so it always reads what it last wrote.
+#[derive(Default)]
+struct Bounds {
+    snap_index: AtomicU64,
+    last: AtomicU64,
+    entry_bytes: AtomicU64,
+}
+
+impl Bounds {
+    fn publish(&self, g: &Group) {
+        self.snap_index.store(g.snap_index, Ordering::Release);
+        self.last.store(g.last(), Ordering::Release);
+        self.entry_bytes.store(g.entry_bytes, Ordering::Release);
+    }
+}
+
+/// A group being changed: its [`Bounds`] follow when this is dropped.
+struct GroupMut<'a> {
+    group: &'a mut Group,
+    bounds: &'a Bounds,
+}
+
+impl Deref for GroupMut<'_> {
+    type Target = Group;
+    fn deref(&self) -> &Group {
+        self.group
+    }
+}
+
+impl DerefMut for GroupMut<'_> {
+    fn deref_mut(&mut self) -> &mut Group {
+        self.group
+    }
+}
+
+impl Drop for GroupMut<'_> {
+    fn drop(&mut self) {
+        self.bounds.publish(self.group);
+    }
+}
+
 /// The node's log, shared by every Raft group on it (R-STOR-5): one series
 /// of segments, so one fsync makes every group's appends durable. Each
 /// group reads and writes its part through a [`RaftLog`].
@@ -288,9 +334,13 @@ pub struct LogStore {
     file_max_index: BTreeMap<u64, u64>,
     segment_bytes: u64,
     closed: Vec<Closed>,
+    /// The length of `closed`, to be read without the lock.
+    closed_count: Arc<AtomicU64>,
     /// Encoded records not yet written.
     pending: Vec<u8>,
     groups: BTreeMap<u64, Group>,
+    /// Of the groups that have a [`RaftLog`].
+    bounds: BTreeMap<u64, Arc<Bounds>>,
     writer: Arc<dyn LogWriter>,
     /// The number of the last job submitted.
     submitted: u64,
@@ -358,9 +408,11 @@ impl LogStore {
             zeroed_to: 0,
             file_max_index: BTreeMap::new(),
             segment_bytes,
+            closed_count: Arc::new(AtomicU64::new(closed.len() as u64)),
             closed,
             pending: Vec::with_capacity(1 << 20),
             groups,
+            bounds: BTreeMap::new(),
             submitted: writer.completed()?,
             compacted_in: None,
             writer,
@@ -383,9 +435,13 @@ impl LogStore {
         self.groups.get(&g).expect("the group exists")
     }
 
-    fn group_mut(&mut self, g: u64) -> &mut Group {
-        // Invariant: a RaftLog exists only for a group it created.
-        self.groups.get_mut(&g).expect("the group exists")
+    fn group_mut(&mut self, g: u64) -> GroupMut<'_> {
+        // Invariant: a RaftLog exists only for a group it created, and with
+        // it the group's bounds.
+        GroupMut {
+            group: self.groups.get_mut(&g).expect("the group exists"),
+            bounds: self.bounds.get(&g).expect("the group has bounds"),
+        }
     }
 
     /// Start making everything appended so far, by any group, durable.
@@ -443,11 +499,17 @@ impl LogStore {
         self.writer.wait_all()
     }
 
+    fn count_closed(&self) {
+        let n = self.closed.len() as u64;
+        self.closed_count.store(n, Ordering::Release);
+    }
+
     fn rotate(&mut self) -> io::Result<()> {
         self.closed.push(Closed {
             id: self.file_id,
             max_index: std::mem::take(&mut self.file_max_index),
         });
+        self.count_closed();
         self.file_id += 1;
         self.file = self.vfs.open(&segment_name(self.file_id))?;
         self.file_len = 0;
@@ -486,7 +548,7 @@ impl LogStore {
         let Some(oldest) = self.closed.first() else {
             return false;
         };
-        if (self.closed.len() as u64).saturating_mul(self.segment_bytes) <= limit {
+        if self.closed.len() as u64 <= limit / self.segment_bytes {
             return false;
         }
         let snap = self.groups.get(&g).map_or(u64::MAX, |gr| gr.snap_index);
@@ -524,6 +586,7 @@ impl LogStore {
             }
         }
         if self.closed.len() != before {
+            self.count_closed();
             self.vfs.sync_dir()?;
         }
         Ok(())
@@ -608,6 +671,10 @@ impl LogStore {
 pub struct RaftLog {
     log: SharedLog,
     group: u64,
+    bounds: Arc<Bounds>,
+    /// Of the node's log: its closed segments, and the size of one.
+    closed_count: Arc<AtomicU64>,
+    segment_bytes: u64,
     snapshotter: Option<Snapshotter>,
 }
 
@@ -635,6 +702,9 @@ impl RaftLog {
         RaftLog {
             log: self.log.clone(),
             group: self.group,
+            bounds: self.bounds.clone(),
+            closed_count: self.closed_count.clone(),
+            segment_bytes: self.segment_bytes,
             snapshotter: self.snapshotter.clone(),
         }
     }
@@ -665,7 +735,7 @@ impl RaftLog {
         bootstrap: ConfState,
         found: bool,
     ) -> io::Result<RaftLog> {
-        {
+        let (bounds, closed_count, segment_bytes) = {
             // Invariant (every lock of the log): a panic while holding it
             // stops the replica thread, which owns every handle.
             let mut l = log.lock().expect("log lock poisoned");
@@ -710,10 +780,16 @@ impl RaftLog {
                     }
                 }
             }
-        }
+            let bounds = l.bounds.entry(group).or_default().clone();
+            bounds.publish(l.group(group));
+            (bounds, l.closed_count.clone(), l.segment_bytes)
+        };
         Ok(RaftLog {
             log,
             group,
+            bounds,
+            closed_count,
+            segment_bytes,
             snapshotter: None,
         })
     }
@@ -806,10 +882,11 @@ impl RaftLog {
     /// the two are then applied again.
     pub fn set_conf_state(&mut self, conf: ConfState, index: u64, placed: u64) {
         let mut l = self.lock();
-        let gr = l.group_mut(self.group);
+        let mut gr = l.group_mut(self.group);
         gr.conf = Some(conf);
         gr.conf_index = index;
         gr.conf_placed = placed;
+        drop(gr);
         l.push_conf(self.group);
     }
 
@@ -827,12 +904,13 @@ impl RaftLog {
     pub fn apply_snapshot(&mut self, index: u64, term: u64) -> io::Result<()> {
         let g = self.group;
         let mut l = self.lock();
-        let gr = l.group_mut(g);
+        let mut gr = l.group_mut(g);
         gr.entries.clear();
         gr.entry_bytes = 0;
         gr.snap_index = index;
         gr.snap_term = term;
         gr.hard.commit = gr.hard.commit.max(index);
+        drop(gr);
         let start = l.begin_record(KIND_RESET, g);
         for v in [index, term] {
             l.pending.extend_from_slice(&v.to_le_bytes());
@@ -858,7 +936,7 @@ impl RaftLog {
     }
 
     pub fn last(&self) -> u64 {
-        self.lock().group(self.group).last()
+        self.bounds.last.load(Ordering::Acquire)
     }
 
     /// The last change of the members that another one follows, 0 if none. It
@@ -880,13 +958,13 @@ impl RaftLog {
     }
 
     pub fn snap_index(&self) -> u64 {
-        self.lock().group(self.group).snap_index
+        self.bounds.snap_index.load(Ordering::Acquire)
     }
 
     /// Bytes of entry payload this group holds (in memory and in live
     /// segments).
     pub fn entry_bytes(&self) -> u64 {
-        self.lock().group(self.group).entry_bytes
+        self.bounds.entry_bytes.load(Ordering::Acquire)
     }
 
     /// Append `ents`, replacing any existing entries at or after the first
@@ -898,7 +976,7 @@ impl RaftLog {
         let g = self.group;
         let at = first.index;
         let mut l = self.lock();
-        let gr = l.group_mut(g);
+        let mut gr = l.group_mut(g);
         // Invariant: Raft never rewrites committed entries, and we compact
         // only applied (so committed) entries.
         assert!(
@@ -911,6 +989,7 @@ impl RaftLog {
             let e = gr.entries.pop_back().expect("last() >= at > snap_index");
             gr.entry_bytes -= e.data.len() as u64;
         }
+        drop(gr);
         for (i, e) in ents.iter().enumerate() {
             assert_eq!(e.index, at + i as u64, "entries must be contiguous");
         }
@@ -937,12 +1016,13 @@ impl RaftLog {
             }
             l.end_record(start);
         }
-        let gr = l.group_mut(g);
+        let mut gr = l.group_mut(g);
         for e in ents {
             gr.entry_bytes += e.data.len() as u64;
             gr.entries.push_back(e.clone());
         }
         let last = gr.last();
+        drop(gr);
         let m = l.file_max_index.entry(g).or_default();
         *m = (*m).max(last);
         Ok(())
@@ -985,7 +1065,7 @@ impl RaftLog {
     pub fn compact(&mut self, index: u64) -> io::Result<()> {
         let g = self.group;
         let mut l = self.lock();
-        let gr = l.group_mut(g);
+        let mut gr = l.group_mut(g);
         if index <= gr.snap_index {
             return Ok(());
         }
@@ -996,6 +1076,7 @@ impl RaftLog {
             gr.entry_bytes -= e.data.len() as u64;
             gr.snap_index += 1;
         }
+        drop(gr);
         l.push_compact(g);
         // No fsync of its own: the record goes with the writer's next one,
         // shared with every other range's appends and compactions (T-030),
@@ -1012,7 +1093,9 @@ impl RaftLog {
     /// Whether this group keeps the shared log's oldest segment alive
     /// while the log holds more than `limit` bytes of closed segments.
     pub fn pins_oldest_segment(&self, limit: u64) -> bool {
-        self.lock().pins_oldest(self.group, limit)
+        // Asked on every pass, and nearly always the log is short.
+        self.closed_count.load(Ordering::Acquire) > limit / self.segment_bytes
+            && self.lock().pins_oldest(self.group, limit)
     }
 }
 
@@ -1437,6 +1520,20 @@ mod tests {
         assert_eq!(open(&vfs).conf_state(), other);
     }
 
+    /// What a group's handle reads without the lock is what the log holds.
+    fn bounds_match(log: &RaftLog) {
+        let l = log.lock();
+        let g = l.group(log.group);
+        let bytes: usize = g.entries.iter().map(|e| e.data.len()).sum();
+        assert_eq!(log.snap_index(), g.snap_index);
+        assert_eq!(log.last(), g.last());
+        assert_eq!(log.entry_bytes(), bytes as u64);
+        assert_eq!(
+            log.closed_count.load(Ordering::Acquire),
+            l.closed.len() as u64
+        );
+    }
+
     /// A log written before configurations were recorded adopts the one it
     /// is next opened with, and keeps it.
     #[test]
@@ -1810,10 +1907,14 @@ mod tests {
                             allowed = vec![shadow.clone()];
                         }
                     }
+                    for log in &logs {
+                        bounds_match(log);
+                    }
                 }
                 vfs = vfs.crash(&mut rng);
                 drop(logs);
                 logs = open_groups(&vfs, 2048).unwrap();
+                logs.iter().for_each(bounds_match);
                 let matches = |a: &[Vec<u64>; 2]| {
                     logs.iter().zip(a).all(|(got, a)| {
                         got.last() == a.len() as u64

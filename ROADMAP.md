@@ -136,7 +136,7 @@ Not done, carried forward:
   as they arrive and installed in one commit (E-0077).
 - ~~A **linearizability checker** (R-VER-3)~~: done for the simulator
   (E-0074), black-box. Still to do: record histories from real clusters
-  (TODO T-024); client sessions now settle unknown outcomes (E-0075).
+  (T-024); client sessions now settle unknown outcomes (E-0075).
 - **Failover benchmark** with injected latency between zones.
 - The real-directory `Vfs` and the server loop are covered only by e2e
   tests, not by the simulator.
@@ -226,7 +226,7 @@ Still to do:
   busiest node during transfers, and the ranges simulation over Raft
   running transfers with coordinators that crash (E-0121), and a checker
   of what clients see across ranges, beyond balances and outcomes
-  (E-0279).
+  (E-0282).
 - **Simpler alternative.** Compare against one Raft group for the whole
   keyspace, to show the ranges pay for themselves (T-058).
 - **Benchmarks.** W6, and how throughput scales with node count.
@@ -254,8 +254,8 @@ Still to do:
   range's commit timestamp moving (E-0130), and snapshots that scans
   hold while their pages keep coming (E-0152). Clocks are skewed and
   drift in the simulators (E-0156). An R-CONS-1 checker allows the
-  R-CONS-7 anomaly and runs in the range simulator (E-0279). Still to do:
-  two weaknesses found on the way (T-127, T-128).
+  R-CONS-7 anomaly and runs in the range simulator (E-0282). Still to do:
+  two weaknesses found on the way (#116, #117).
 
 - **Snapshots and follower reads.**
   - ~~Closed timestamps~~: done, the resolved timestamp serves (E-0130).

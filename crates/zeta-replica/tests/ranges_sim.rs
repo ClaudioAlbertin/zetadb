@@ -2538,7 +2538,7 @@ fn ranges_that_move_stay_consistent_under_faults() {
 }
 
 /// What clients see across ranges has one order, but for the anomaly that
-/// R-CONS-7 permits, which some runs have (E-0279).
+/// R-CONS-7 permits, which some runs have (E-0282).
 // spec: R-CONS-1, R-CONS-4, R-CONS-7, R-TXN-7, R-VER-3
 #[test]
 fn what_clients_see_across_ranges_has_one_order() {

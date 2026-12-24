@@ -18,17 +18,19 @@ FDB_VERSION=${FDB_VERSION:-7.4.11}
 TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
 PLATFORM=${PLATFORM:-}
 OUT=target/linux${PLATFORM:+-${PLATFORM#linux/}}
-PLAT=(${PLATFORM:+--platform "$PLATFORM"})
+# Always named: without it, Docker uses whatever platform it last pulled an
+# image for, which after a build for remote servers is the wrong one.
+PLAT=(--platform "${PLATFORM:-linux/$(docker version --format '{{.Server.Arch}}')}")
 
 mkdir -p "$OUT/release"
 if [[ ! -f $OUT/release/libfdb_c.so || "$(cat "$OUT/release/libfdb_c.version" 2>/dev/null)" != "$FDB_VERSION" ]]; then
-  cid=$(docker create ${PLAT[@]+"${PLAT[@]}"} "foundationdb/foundationdb:${FDB_VERSION}")
+  cid=$(docker create "${PLAT[@]}" "foundationdb/foundationdb:${FDB_VERSION}")
   docker cp "$cid:/usr/lib/libfdb_c.so" "$OUT/release/libfdb_c.so"
   docker rm "$cid" >/dev/null
   echo "$FDB_VERSION" > "$OUT/release/libfdb_c.version"
 fi
 
-docker run --rm ${PLAT[@]+"${PLAT[@]}"} \
+docker run --rm "${PLAT[@]}" \
   -v "$PWD":/src -w /src \
   -v zeta-cargo-registry:/usr/local/cargo/registry \
   -e CARGO_TARGET_DIR="/src/$OUT" \

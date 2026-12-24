@@ -137,8 +137,8 @@ the snapshot is fresh enough (§3.4).
 | network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. A node serves at most 4096 client connections. Both are settings. |
 | input queue | A bounded queue (16384) per replica thread for writes, schema changes and Raft messages from peers. The same number bounds the client requests a node works on at once, on any path (§ limits). |
 | replica threads | One per core, and no more than there are ranges. Each batches its ranges' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). |
-| log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs. With `--ack memory`, jobs count as written once queued. |
-| storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). |
+| log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs, then wakes the replica threads that wait for one of them, and thread 0, which maintains the store (`Wakers`, E-0279). With `--ack memory`, jobs count as written once queued. |
+| storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). Without work they sleep until a freeze, or another one's work, wakes them, at most 100 ms. |
 | peer tasks | One outgoing connection per peer, with a bounded queue (4096). A full queue drops messages; Raft retransmits, and leaders announce themselves again. |
 | `Store` | Holds one `Replica` per range (§3.2). |
 | `Replica` | The raft-rs `RawNode` for one range, plus Zeta's read lease, proposal bookkeeping and apply. |
@@ -689,7 +689,8 @@ results and read permits to waiting requests).
   (`Lsm::write_disjoint`): ranges own disjoint keys, and each is applied
   by one thread.
 - Thread 0 alone maintains the store (freezes and checkpoints), every
-  5 ms or when the memtable is full, with every range locked. No range
+  5 ms or when the memtable is full, with every range locked. Whether there
+  is anything to do it finds out by locking one range at a time. No range
   applies while the memtable freezes, so the applied indexes a freeze
   records are exact.
 - Each thread publishes the quorum debt of the ranges it leads in its own
@@ -704,6 +705,9 @@ node (`LogStore`) shared by all Raft groups:
 
 - Records carry a group id. Each group reads and appends through its own
   `RaftLog` handle, and one flush makes every group's appends durable.
+- What a replica asks on every pass (its last index, its compaction point,
+  its log's size, whether the log is past its limit) its handle reads
+  without the store's lock (`Bounds`, E-0279).
 - A segment is deleted once no group needs an entry in it.
 - Which replica of the group the node holds, and whether it was deleted, is
   a record too (`KIND_REPLICA`, E-0251), restated in every segment. One that
@@ -2043,7 +2047,7 @@ flowchart LR
   conditions on a few cells in each range, and read all of them in one
   snapshot, on three nodes and on five. Messages carry the sender's clock
   here, as the server's do (R-TXN-7). The serializability checker finds one
-  order for all they saw, but for the R-CONS-7 anomaly (E-0279).
+  order for all they saw, but for the R-CONS-7 anomaly (E-0282).
 - Expiry (R-API-9): a third of the puts have a time to live. Each such
   expiry is one more possible operation in the key's history, not before
   its time, and once clients stop none may remain. Clients also change

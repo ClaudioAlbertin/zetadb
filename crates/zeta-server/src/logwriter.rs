@@ -8,7 +8,7 @@
 //! bound, [`QUEUE`], bounds how far the disk can fall behind.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as smpsc;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -40,9 +40,39 @@ pub struct ThreadWriter {
 struct Shared {
     state: Mutex<State>,
     cv: Condvar,
+    /// `State::done`, and whether a write failed, to be read without the
+    /// lock: every replica thread asks on every pass. Sequentially
+    /// consistent, as [`Awaited`] needs.
+    done: AtomicU64,
+    failed: AtomicBool,
     /// Set when the writer is dropped: queued jobs are abandoned, as in a
     /// crash (nothing waits for them any more).
     stop: AtomicBool,
+}
+
+/// The log job a replica thread waits for, by which the writer knows whom to
+/// wake. The thread names the job and then asks whether it is durable; the
+/// writer publishes that a job is durable and then looks at what is awaited.
+/// One of the two therefore sees the other, and no wake-up is lost.
+pub struct Awaited(AtomicU64);
+
+impl Awaited {
+    const NOTHING: u64 = u64::MAX;
+
+    pub fn set(&self, job: Option<u64>) {
+        self.0.store(job.unwrap_or(Self::NOTHING), Ordering::SeqCst);
+    }
+
+    /// Whether the thread waits for a job up to `done`.
+    pub fn reached(&self, done: u64) -> bool {
+        self.0.load(Ordering::SeqCst) <= done
+    }
+}
+
+impl Default for Awaited {
+    fn default() -> Awaited {
+        Awaited(AtomicU64::new(Self::NOTHING))
+    }
 }
 
 #[derive(Default)]
@@ -91,12 +121,13 @@ impl ThreadWriter {
         st.submitted_bytes.saturating_sub(st.done_bytes)
     }
 
-    /// Start the thread. `wake` is called after each batch is durable.
+    /// Start the thread. `wake` is called after each batch is durable, with
+    /// the number of its last job, or with `u64::MAX` when writing failed.
     /// With `in_memory`, jobs count as written as soon as they are
     /// submitted (`Ack::Memory`).
     pub fn spawn(
         in_memory: bool,
-        wake: impl Fn() + Send + Sync + 'static,
+        wake: impl Fn(u64) + Send + Sync + 'static,
     ) -> io::Result<Arc<ThreadWriter>> {
         let (tx, rx) = smpsc::sync_channel::<LogJob>(QUEUE);
         let shared = Arc::new(Shared::default());
@@ -127,7 +158,7 @@ impl ThreadWriter {
     }
 }
 
-fn run(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: &dyn Fn()) {
+fn run(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: &dyn Fn(u64)) {
     let mut batch = Vec::with_capacity(MAX_BATCH);
     let slow = Limiter::every(10);
     while let Ok(first) = rx.recv() {
@@ -163,12 +194,16 @@ fn run(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: &dyn Fn()) {
                 Ok(()) => {
                     st.done = last;
                     st.done_bytes += bytes;
+                    shared.done.store(last, Ordering::SeqCst);
                 }
-                Err(e) => st.failed = Some(e.to_string()),
+                Err(e) => {
+                    st.failed = Some(e.to_string());
+                    shared.failed.store(true, Ordering::SeqCst);
+                }
             }
         }
         shared.cv.notify_all();
-        wake();
+        wake(if failed { u64::MAX } else { last });
         if failed {
             // Nothing after a failed write may land: the log is unusable.
             return;
@@ -227,6 +262,9 @@ impl LogWriter for ThreadWriter {
     }
 
     fn completed(&self) -> io::Result<u64> {
+        if !self.shared.failed.load(Ordering::SeqCst) {
+            return Ok(self.shared.done.load(Ordering::SeqCst));
+        }
         let st = self.lock();
         match &st.failed {
             Some(e) => Err(io::Error::other(e.clone())),
@@ -293,7 +331,7 @@ mod tests {
         let vfs = SimVfs::new();
         let file = vfs.open("log").unwrap();
         vfs.sync_dir().unwrap();
-        let w = ThreadWriter::spawn(false, || {}).unwrap();
+        let w = ThreadWriter::spawn(false, |_| {}).unwrap();
         for i in 0..100u64 {
             w.submit(job(&file, i + 1, i * 4, &(i as u32).to_le_bytes()))
                 .unwrap();
@@ -319,7 +357,7 @@ mod tests {
         let vfs = SimVfs::new();
         let file = vfs.open("log").unwrap();
         vfs.sync_dir().unwrap();
-        let w = ThreadWriter::spawn(true, || {}).unwrap();
+        let w = ThreadWriter::spawn(true, |_| {}).unwrap();
         for i in 0..100u64 {
             w.submit(job(&file, i + 1, i * 4, &(i as u32).to_le_bytes()))
                 .unwrap();
@@ -335,7 +373,7 @@ mod tests {
         assert!(w.lag().0 <= 100);
         std::thread::sleep(2 * PEAK_WINDOW);
         assert_eq!(w.lag(), (0, QUEUE as u64));
-        assert_eq!(ThreadWriter::spawn(false, || {}).unwrap().lag(), (0, 0));
+        assert_eq!(ThreadWriter::spawn(false, |_| {}).unwrap().lag(), (0, 0));
         let file = vfs
             .crash(&mut zeta_core::rng::SimRng::new(1))
             .open("log")
@@ -349,11 +387,49 @@ mod tests {
         drop(w);
     }
 
+    /// A thread that names the job it waits for, then asks whether it is
+    /// durable, and sleeps only if it is not, always finds out: without the
+    /// writer's wake-up it would sleep until the timeout here, as a replica
+    /// thread would until its next tick.
+    #[test]
+    fn a_thread_that_waits_for_a_job_is_woken() {
+        let vfs = SimVfs::new();
+        let file = vfs.open("log").unwrap();
+        let (waits, others) = (Arc::new(Awaited::default()), Awaited::default());
+        let (tx, rx) = smpsc::channel();
+        let seen = waits.clone();
+        let w = ThreadWriter::spawn(false, move |done| {
+            assert!(
+                !others.reached(done),
+                "woke a thread that waits for nothing"
+            );
+            if seen.reached(done) {
+                let _ = tx.send(());
+            }
+        })
+        .unwrap();
+        for i in 1..=5000u64 {
+            w.submit(job(&file, i, i, b"x")).unwrap();
+            waits.set(Some(i));
+            while w.completed().unwrap() < i {
+                rx.recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("a wake-up was lost");
+            }
+            waits.set(None);
+        }
+    }
+
     #[test]
     fn a_failure_stops_everything_after_it() {
         let vfs = SimVfs::new();
         let file = vfs.open("log").unwrap();
-        let w = ThreadWriter::spawn(false, || {}).unwrap();
+        // It wakes every thread, those that wait for nothing too.
+        let (idle, woken) = (Awaited::default(), Arc::new(AtomicBool::new(false)));
+        let w = {
+            let woken = woken.clone();
+            let wake = move |done| woken.store(idle.reached(done), Ordering::SeqCst);
+            ThreadWriter::spawn(false, wake).unwrap()
+        };
         w.submit(job(&file, 1, 0, b"ok")).unwrap();
         w.wait_all().unwrap();
         vfs.arm_failure(0);
@@ -361,13 +437,15 @@ mod tests {
         assert!(w.wait_all().is_err());
         assert!(w.completed().is_err());
         assert!(w.submit(job(&file, 3, 4, b"no")).is_err());
+        drop(w);
+        assert!(woken.load(Ordering::SeqCst));
     }
 
     #[test]
     fn dropping_the_writer_joins_its_thread() {
         let vfs = SimVfs::new();
         let file = vfs.open("log").unwrap();
-        let w = ThreadWriter::spawn(false, || {}).unwrap();
+        let w = ThreadWriter::spawn(false, |_| {}).unwrap();
         for i in 0..50u64 {
             w.submit(job(&file, i + 1, i, b"x")).unwrap();
         }

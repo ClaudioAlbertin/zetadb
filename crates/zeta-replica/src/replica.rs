@@ -2507,6 +2507,10 @@ impl Replica {
     /// or installed a snapshot; [`Replica::persisted`], which bounds what
     /// the state machine may make durable, still waits for the fsync.
     fn poll_persisted(&mut self) -> io::Result<()> {
+        // Asking takes the log's lock, which all of the node's ranges share.
+        if self.awaited_job().is_none() {
+            return Ok(());
+        }
         let writer = self.node.store().writer();
         let done = writer.completed()?;
         let written = match self.ack {
@@ -2536,6 +2540,13 @@ impl Replica {
             self.node.on_persist_ready(n);
         }
         Ok(())
+    }
+
+    /// The first log job this replica waits for to become durable, if any.
+    pub fn awaited_job(&self) -> Option<u64> {
+        let unpersisted = self.unpersisted.front().map(|u| u.job);
+        let unsynced = self.unsynced.front().map(|&(job, _)| job);
+        unpersisted.into_iter().chain(unsynced).min()
     }
 
     /// Entries after `index` are being replaced: neither what is durable
