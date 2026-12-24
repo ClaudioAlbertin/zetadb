@@ -107,7 +107,7 @@
    },
    "targets": [
     {
-     "expr": "clamp_min(sum(rate(zeta_request_duration_seconds_count{job=\"$job\",instance=~\"$node\"}[$__rate_interval])) - sum(rate(zeta_forwarded_requests_total{job=\"$job\",instance=~\"$node\"}[$__rate_interval])) - sum(rate(zeta_refused_total{job=\"$job\",instance=~\"$node\",reason=~\"connections|requests\"}[$__rate_interval])), 0)",
+     "expr": "(clamp_min(sum(rate(zeta_request_duration_seconds_count{job=\"$job\",instance=~\"$node\"}[$__rate_interval])) - sum(rate(zeta_forwarded_requests_total{job=\"$job\",instance=~\"$node\"}[$__rate_interval])) - sum(rate(zeta_refused_total{job=\"$job\",instance=~\"$node\",reason=~\"connections|requests\"}[$__rate_interval])), 0)) or on () vector(-1)",
      "refId": "A",
      "datasource": {
       "type": "prometheus",
@@ -120,6 +120,17 @@
      "unit": "suffix:/s",
      "min": 0,
      "noValue": "\u2013",
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "\u2013",
+         "color": "#3a3f47"
+        }
+       }
+      }
+     ],
      "color": {
       "mode": "thresholds"
      },
@@ -169,7 +180,7 @@
    },
    "targets": [
     {
-     "expr": "histogram_quantile(0.99, sum by (le) (rate(zeta_request_duration_seconds_bucket{job=\"$job\",instance=~\"$node\"}[$__rate_interval])))",
+     "expr": "(histogram_quantile(0.99, sum by (le) (rate(zeta_request_duration_seconds_bucket{job=\"$job\",instance=~\"$node\"}[$__rate_interval])))) or on () vector(-1)",
      "refId": "A",
      "datasource": {
       "type": "prometheus",
@@ -182,6 +193,17 @@
      "unit": "s",
      "min": 0,
      "noValue": "\u2013",
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "\u2013",
+         "color": "#3a3f47"
+        }
+       }
+      }
+     ],
      "color": {
       "mode": "thresholds"
      },
@@ -231,7 +253,7 @@
    },
    "targets": [
     {
-     "expr": "sum(rate(zeta_request_errors_total{job=\"$job\",instance=~\"$node\",code!~\"already_exists|not_found|condition_failed|unique_violation|conflict|not_leader|not_resolved\"}[$__rate_interval]))",
+     "expr": "(sum(rate(zeta_request_errors_total{job=\"$job\",instance=~\"$node\",code!~\"already_exists|not_found|condition_failed|unique_violation|conflict|not_leader|not_resolved\"}[$__rate_interval]))) or on () vector(-1)",
      "refId": "A",
      "datasource": {
       "type": "prometheus",
@@ -244,6 +266,17 @@
      "unit": "suffix:/s",
      "min": 0,
      "noValue": "\u2013",
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "\u2013",
+         "color": "#3a3f47"
+        }
+       }
+      }
+     ],
      "color": {
       "mode": "thresholds"
      },
@@ -301,7 +334,7 @@
    },
    "targets": [
     {
-     "expr": "sum(rate(zeta_refused_total{job=\"$job\",instance=~\"$node\"}[$__rate_interval]))",
+     "expr": "(sum(rate(zeta_refused_total{job=\"$job\",instance=~\"$node\"}[$__rate_interval]))) or on () vector(-1)",
      "refId": "A",
      "datasource": {
       "type": "prometheus",
@@ -314,6 +347,17 @@
      "unit": "suffix:/s",
      "min": 0,
      "noValue": "\u2013",
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "\u2013",
+         "color": "#3a3f47"
+        }
+       }
+      }
+     ],
      "color": {
       "mode": "thresholds"
      },
@@ -371,7 +415,7 @@
    },
    "targets": [
     {
-     "expr": "count(up{job=\"$job\",instance=~\"$node\"}) - (sum(zeta_ready{job=\"$job\",instance=~\"$node\"}) or vector(0))",
+     "expr": "(count(up{job=\"$job\",instance=~\"$node\"}) - (sum(zeta_ready{job=\"$job\",instance=~\"$node\"}) or vector(0))) or on () vector(-1)",
      "refId": "A",
      "datasource": {
       "type": "prometheus",
@@ -384,6 +428,17 @@
      "unit": "short",
      "min": 0,
      "noValue": "\u2013",
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "\u2013",
+         "color": "#3a3f47"
+        }
+       }
+      }
+     ],
      "color": {
       "mode": "thresholds"
      },
@@ -441,7 +496,7 @@
    },
    "targets": [
     {
-     "expr": "sum(1 - max by (range) (zeta_range_has_leader{job=\"$job\"}))",
+     "expr": "(sum(1 - max by (range) (zeta_range_has_leader{job=\"$job\"}))) or on () vector(-1)",
      "refId": "A",
      "datasource": {
       "type": "prometheus",
@@ -454,6 +509,17 @@
      "unit": "short",
      "min": 0,
      "noValue": "\u2013",
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "\u2013",
+         "color": "#3a3f47"
+        }
+       }
+      }
+     ],
      "color": {
       "mode": "thresholds"
      },
@@ -507,7 +573,7 @@
    },
    "targets": [
     {
-     "expr": "sum(zeta_range_voters{job=\"$job\",instance=~\"$node\"} - zeta_range_live_voters{job=\"$job\",instance=~\"$node\"})",
+     "expr": "(sum(zeta_range_voters{job=\"$job\",instance=~\"$node\"} - zeta_range_live_voters{job=\"$job\",instance=~\"$node\"})) or on () vector(-1)",
      "refId": "A",
      "datasource": {
       "type": "prometheus",
@@ -520,6 +586,17 @@
      "unit": "short",
      "min": 0,
      "noValue": "\u2013",
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "\u2013",
+         "color": "#3a3f47"
+        }
+       }
+      }
+     ],
      "color": {
       "mode": "thresholds"
      },
@@ -573,7 +650,7 @@
    },
    "targets": [
     {
-     "expr": "max(1 - zeta_disk_free_bytes{job=\"$job\",instance=~\"$node\"} / zeta_disk_size_bytes{job=\"$job\",instance=~\"$node\"})",
+     "expr": "(max(1 - zeta_disk_free_bytes{job=\"$job\",instance=~\"$node\"} / zeta_disk_size_bytes{job=\"$job\",instance=~\"$node\"})) or on () vector(-1)",
      "refId": "A",
      "datasource": {
       "type": "prometheus",
@@ -586,6 +663,17 @@
      "unit": "percentunit",
      "min": 0,
      "noValue": "\u2013",
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "\u2013",
+         "color": "#3a3f47"
+        }
+       }
+      }
+     ],
      "color": {
       "mode": "thresholds"
      },

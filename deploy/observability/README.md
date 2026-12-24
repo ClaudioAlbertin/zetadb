@@ -24,7 +24,7 @@ Then open <http://localhost:3000>. The load changes every two minutes and ends
 after two hours; the same command with `--force-recreate` starts over.
 
 The numbers on top that say whether Zeta is well are green while it is; one
-without an answer from any node shows none. **Node** at the top limits the charts
+without an answer from any node is gray. **Node** at the top limits the charts
 and logs to some nodes, though not the traces, and **Percentile** chooses the one
 that latencies split by operation, stage or disk show.
 

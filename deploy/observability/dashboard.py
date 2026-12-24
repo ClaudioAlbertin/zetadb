@@ -42,6 +42,7 @@ GRAY = "#8a8f98"
 # The background of a number: dark enough for white text.
 GOOD, WARNING, CRITICAL = "#12705d", "#b4540f", "#b3261e"
 BLUE, VIOLET = "#2360ad", "#6148b8"
+UNKNOWN = "#3a3f47"
 RATE = "suffix:/s"
 PERCENTILES = (("p50", 0.5), ("p90", 0.9), ("p99", 0.99), ("p99.9", 0.999))
 # An order, so shades of one color.
@@ -116,7 +117,8 @@ def row(title):
 def number(title, expr, unit="short", steps=None, color=None):
     """A number before its recent course. `steps` are the values from which it
     is a warning and critical; if the first is the larger, from which on down.
-    One that is neither good nor bad has a `color` instead."""
+    One that is neither good nor bad has a `color` instead. Without an answer
+    from any node it is unknown: Grafana would show the last one it had."""
     if steps is None:
         colors = [(color, None)]
     elif None not in steps and steps[0] > steps[1]:
@@ -129,7 +131,7 @@ def number(title, expr, unit="short", steps=None, color=None):
         title,
         "",
         PROMETHEUS,
-        [{"expr": expr}],
+        [{"expr": f"({expr}) or on () vector(-1)"}],
         6,
         4,
         fieldConfig={
@@ -137,6 +139,9 @@ def number(title, expr, unit="short", steps=None, color=None):
                 "unit": unit,
                 "min": 0,
                 "noValue": "–",
+                "mappings": [
+                    {"type": "value", "options": {"-1": {"text": "–", "color": UNKNOWN}}}
+                ],
                 "color": {"mode": "thresholds"},
                 "thresholds": {
                     "mode": "absolute",
