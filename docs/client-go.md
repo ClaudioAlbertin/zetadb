@@ -446,9 +446,8 @@ client.
 
 ## Where it differs from the Rust client
 
-The two give the same guarantees, for the same operations. Until the Rust
-client has the API that this one has, its calls look different; what they do is
-the same. These differences stay:
+The two have the same operations, under the same names, with the same
+guarantees. Options are arguments here, and methods in Rust. Beyond that:
 
 - A missing record is the error `ErrNotFound`, not `None`.
 - Calls take a context, which can end them early.

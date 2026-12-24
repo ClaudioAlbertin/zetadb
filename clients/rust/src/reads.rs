@@ -1,0 +1,279 @@
+//! Gets and scans.
+
+use std::collections::VecDeque;
+use std::ops::{Bound, RangeBounds};
+
+use zeta_core::{IndexKey, ScanRequest, Tuple};
+
+use crate::{Client, Error, Record, RecordKey, Timestamp};
+
+/// How many records a scan asks for at a time.
+const SCAN_PAGE: usize = 256;
+/// The most records the protocol has in one answer.
+const MAX_SCAN_PAGE: usize = 1000;
+/// How many records a page holds unless told otherwise.
+const DEFAULT_PAGE: usize = 100;
+
+impl Client {
+    /// The record with a primary key, or with a key in a unique index; `None`
+    /// if there is none.
+    ///
+    /// ```no_run
+    /// # use zeta_client::*;
+    /// # async fn f(db: Client) -> Result<(), Error> {
+    /// let user = db.get("users", key![1]).await?;
+    /// let user = db.get("users", index_key("email", key!["ada@example.com"])).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn get(
+        &self,
+        keyspace: &str,
+        key: impl Into<RecordKey>,
+    ) -> Result<Option<Record>, Error> {
+        let r = match key.into() {
+            RecordKey::Primary(pk) => self.raw.get(keyspace, &pk).await?,
+            RecordKey::Index(IndexKey { index, key }) => {
+                self.raw.get_by(keyspace, &index, &key).await?
+            }
+        };
+        Ok(r.map(Record::from))
+    }
+
+    /// Many records of one keyspace by primary key, all at one snapshot, in
+    /// the order of `pks`; `None` where there is none. At most
+    /// [`MAX_BATCH_OPS`](crate::MAX_BATCH_OPS).
+    pub async fn get_many(
+        &self,
+        keyspace: &str,
+        pks: &[Tuple],
+    ) -> Result<Vec<Option<Record>>, Error> {
+        let records = self.raw.get_many(keyspace, pks).await?;
+        Ok(records.into_iter().map(|r| r.map(Record::from)).collect())
+    }
+
+    /// Read the records of `keyspace` in the order of their keys, all at one
+    /// snapshot: every one, by primary key, unless told otherwise.
+    ///
+    /// ```no_run
+    /// # use zeta_client::*;
+    /// # async fn f(db: Client) -> Result<(), Error> {
+    /// let mut open = db.scan("orders").index_prefix("status", key!["open"]).limit(50);
+    /// while let Some(item) = open.next().await? {
+    ///     println!("{}", item.record.pk);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Records are fetched as they are asked for, a page at a time, each
+    /// within the client's timeout.
+    pub fn scan(&self, keyspace: impl Into<String>) -> Scan {
+        Scan {
+            client: self.clone(),
+            req: ScanRequest {
+                keyspace: keyspace.into(),
+                index: None,
+                start: Bound::Unbounded,
+                end: Bound::Unbounded,
+                reverse: false,
+                limit: 0,
+                cursor: None,
+            },
+            limit: None,
+            at: At::default(),
+        }
+    }
+}
+
+/// A scan: see [`Client::scan`]. What it reads is set before its first
+/// record; to change it later starts it anew.
+#[must_use = "a scan reads nothing until `next` or `page` is called"]
+pub struct Scan {
+    client: Client,
+    /// Without limit and cursor.
+    req: ScanRequest,
+    limit: Option<usize>,
+    at: At,
+}
+
+/// Where a scan is.
+#[derive(Default)]
+struct At {
+    cursor: Option<Vec<u8>>,
+    items: VecDeque<ScanItem>,
+    /// How many records were fetched.
+    taken: usize,
+    done: bool,
+}
+
+/// A record that a scan found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanItem {
+    /// The key that matched: the index key in a scan of an index, else the
+    /// primary key.
+    pub key: Tuple,
+    pub record: Record,
+}
+
+/// Where the next page of a scan starts. It can be stored, as bytes, and is
+/// good for as long as the scan's snapshot is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanCursor(Vec<u8>);
+
+impl ScanCursor {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for ScanCursor {
+    fn from(b: Vec<u8>) -> ScanCursor {
+        ScanCursor(b)
+    }
+}
+
+/// One page of a scan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanPage {
+    pub items: Vec<ScanItem>,
+    /// The timestamp of the snapshot read, the same for all pages.
+    pub ts: Timestamp,
+    /// Continues the scan; `None` once it is done.
+    pub cursor: Option<ScanCursor>,
+}
+
+impl Scan {
+    fn over(mut self, index: Option<String>, range: impl RangeBounds<Tuple>) -> Self {
+        self.req.index = index;
+        self.req.start = range.start_bound().cloned();
+        self.req.end = range.end_bound().cloned();
+        self.at = At::default();
+        self
+    }
+
+    /// Primary keys that begin with these components. A prefix is made of
+    /// whole components: `key!["open"]` is one of `key!["open", 7]`, but not
+    /// of `key!["opened"]`. An empty one is one of every key.
+    pub fn key_prefix(self, prefix: Tuple) -> Self {
+        self.over(None, with_prefix(prefix))
+    }
+
+    /// Primary keys within a range, such as `key![42, 1000]..key![42, 2000]`.
+    /// An end that is shorter than the keys acts on prefixes: `..=key![42]`
+    /// includes `key![42, 7]`.
+    pub fn key_range(self, range: impl RangeBounds<Tuple>) -> Self {
+        self.over(None, range)
+    }
+
+    /// Keys of an index that begin with these components, as in
+    /// [`Scan::key_prefix`].
+    pub fn index_prefix(self, index: impl Into<String>, prefix: Tuple) -> Self {
+        self.over(Some(index.into()), with_prefix(prefix))
+    }
+
+    /// Keys of an index within a range, as in [`Scan::key_range`].
+    pub fn index_range(self, index: impl Into<String>, range: impl RangeBounds<Tuple>) -> Self {
+        self.over(Some(index.into()), range)
+    }
+
+    /// From the last key to the first.
+    pub fn reverse(mut self) -> Self {
+        self.req.reverse = true;
+        self.at = At::default();
+        self
+    }
+
+    /// End after `n` records.
+    pub fn limit(mut self, n: usize) -> Self {
+        self.limit = Some(n);
+        self.at = At::default();
+        self
+    }
+
+    /// The next record; `None` after the last. After an error it can be
+    /// called again, and goes on where it was.
+    pub async fn next(&mut self) -> Result<Option<ScanItem>, Error> {
+        self.check()?;
+        loop {
+            if let Some(item) = self.at.items.pop_front() {
+                return Ok(Some(item));
+            }
+            if self.at.done {
+                return Ok(None);
+            }
+            let left = self.limit.map_or(SCAN_PAGE, |l| l - self.at.taken);
+            let page = self.fetch(left.min(SCAN_PAGE), &self.at.cursor).await?;
+            self.at.taken += page.items.len();
+            self.at.items = page.items.into();
+            self.at.cursor = page.cursor.map(|c| c.0);
+            self.at.done =
+                self.at.cursor.is_none() || self.limit.is_some_and(|l| l <= self.at.taken);
+        }
+    }
+
+    /// One page, for a caller that cannot keep a scan between pages, such as
+    /// a web page that shows the next ones on request. `cursor` is the last
+    /// page's, of a scan that asked for the same, and `None` for the first
+    /// page. A page holds [`Scan::limit`] records, 100 unless set, or fewer
+    /// if it is the last.
+    pub async fn page(&self, cursor: Option<ScanCursor>) -> Result<ScanPage, Error> {
+        self.check()?;
+        let limit = self.limit.unwrap_or(DEFAULT_PAGE);
+        let mut cursor = cursor.map(|c| c.0);
+        let mut items = Vec::new();
+        loop {
+            let left = limit - items.len();
+            let page = self.fetch(left.min(MAX_SCAN_PAGE), &cursor).await?;
+            items.extend(page.items);
+            if page.cursor.is_none() || items.len() >= limit {
+                return Ok(ScanPage { items, ..page });
+            }
+            cursor = page.cursor.map(|c| c.0);
+        }
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        let bad = |m: &str| Err(Error::InvalidArgument(m.into()));
+        if self.limit == Some(0) {
+            return bad("a scan's limit must be positive");
+        }
+        // It would mean the primary key.
+        if self.req.index.as_deref() == Some("") {
+            return bad("a scan of an index without a name");
+        }
+        Ok(())
+    }
+
+    /// At most `limit` records after `cursor`: maybe fewer, or even none,
+    /// and yet not the last.
+    async fn fetch(&self, limit: usize, cursor: &Option<Vec<u8>>) -> Result<ScanPage, Error> {
+        let page = self
+            .client
+            .raw
+            .scan(&ScanRequest {
+                limit: limit as u32,
+                cursor: cursor.clone(),
+                ..self.req.clone()
+            })
+            .await?;
+        if page.items.len() > limit {
+            return Err(Error::Unavailable("a scan answered with too much".into()));
+        }
+        let item = |i: zeta_core::ScanItem| ScanItem {
+            key: i.key,
+            record: i.record.into(),
+        };
+        Ok(ScanPage {
+            items: page.items.into_iter().map(item).collect(),
+            ts: page.ts.into(),
+            cursor: page.cursor.map(ScanCursor),
+        })
+    }
+}
+
+/// The keys that begin with `prefix`.
+pub(crate) fn with_prefix(prefix: Tuple) -> (Bound<Tuple>, Bound<Tuple>) {
+    if prefix.0.is_empty() {
+        return (Bound::Unbounded, Bound::Unbounded);
+    }
+    (Bound::Included(prefix.clone()), Bound::Included(prefix))
+}

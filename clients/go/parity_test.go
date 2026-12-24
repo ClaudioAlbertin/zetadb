@@ -33,31 +33,17 @@ func repo(t *testing.T, path string) string {
 
 // Every public method of the Rust client has one here, and the reverse.
 func TestSameMethodsAsRust(t *testing.T) {
-	// Where the names are not the same but for their case. Until the Rust
-	// client has the new API too (E-0224), these are many.
+	// Where the names are not the same but for their case.
 	renamed := map[string]string{
-		"Client.connect_cluster":      "Connect",
-		"Client.connect":              "Connect",
-		"Client.create_keyspace_with": "Client.CreateKeyspace",
-		"Client.put_with_ttl":         "Client.Put",
-		"Client.write":                "Client.WriteMany",
-		"Client.add":                  "Client.Increment",
-		"Client.get_by":               "Client.Get",
-		"Client.set_ttl":              "Client.SetTTL",
-		"Client.session_ts":           "Client.SessionTS",
-		"Client.nodes":                "Admin.Nodes",
-		"Client.remove_nodes":         "Admin.RemoveNodes",
-		"Client.admit_nodes":          "Admin.AdmitNodes",
-		"Client.evacuate_zone":        "Admin.EvacuateZone",
-		"Subscription.next":           "Subscription.Events",
+		"Client.connect":    "Connect",
+		"Client.set_ttl":    "Client.SetTTL",
+		"Client.session_ts": "Client.SessionTS",
+		"Scan.page":         "Client.ScanPage",
+		"Subscription.next": "Subscription.Events",
 	}
 	onlyHere := map[string]bool{
 		"Client.Close": true, // Rust closes a client with its last handle.
-		"Client.Admin": true, "Client.Delete": true, "Client.AddIndexKeys": true, "Client.RemoveIndexKeys": true,
-		"Client.ScanPage": true,
 	}
-	// Subscribe covers what a page of a feed is for, with fewer types.
-	onlyRust := map[string]bool{"Client.changes": true}
 
 	have := map[string]bool{"Connect": true}
 	for _, v := range []any{&Client{}, &Admin{}, &Subscription{}} {
@@ -66,7 +52,8 @@ func TestSameMethodsAsRust(t *testing.T) {
 			have[ty.Elem().Name()+"."+ty.Method(i).Name] = true
 		}
 	}
-	item := regexp.MustCompile(`(?m)^impl (\w+) \{|^    pub (?:async )?fn (\w+)`)
+	// The writes of `Client` are listed in a macro: `put: Put (…`.
+	item := regexp.MustCompile(`(?m)^impl (\w+) \{|^    pub (?:async )?fn (\w+)|^    (\w+): [A-Z]\w+ \(`)
 	used := map[string]bool{}
 	files, err := filepath.Glob("../../clients/rust/src/*.rs")
 	if err != nil {
@@ -75,28 +62,32 @@ func TestSameMethodsAsRust(t *testing.T) {
 	found := 0
 	repo(t, "clients/rust/src/lib.rs")
 	for _, f := range files {
+		if filepath.Base(f) == "raw.rs" {
+			continue // Beneath the API.
+		}
 		ty := ""
 		for _, m := range item.FindAllStringSubmatch(repo(t, strings.TrimPrefix(f, "../../")), -1) {
 			if m[1] != "" {
 				ty = m[1]
 				continue
 			}
-			if ty != "Client" && ty != "Subscription" {
+			ty, method := ty, m[2]
+			if m[3] != "" {
+				ty, method = "Client", m[3]
+			}
+			if ty != "Client" && ty != "Admin" && ty != "Subscription" && ty+"."+method != "Scan.page" {
 				continue
 			}
 			found++
-			if onlyRust[ty+"."+m[2]] {
-				continue
-			}
-			name, ok := renamed[ty+"."+m[2]]
+			name, ok := renamed[ty+"."+method]
 			if !ok {
 				name = ty + "."
-				for part := range strings.SplitSeq(m[2], "_") {
+				for part := range strings.SplitSeq(method, "_") {
 					name += strings.ToUpper(part[:1]) + part[1:]
 				}
 			}
 			if !have[name] {
-				t.Errorf("the Rust client's %s.%s has no counterpart %s here", ty, m[2], name)
+				t.Errorf("the Rust client's %s.%s has no counterpart %s here", ty, method, name)
 			}
 			used[name] = true
 		}

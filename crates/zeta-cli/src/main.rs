@@ -104,7 +104,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let c = match Client::connect_cluster(&servers).await {
+    let c = match Client::connect(&servers).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
@@ -114,6 +114,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let c = c.admin();
     let r = match cmd {
         Command::List => c.nodes().await,
         Command::Remove(s) => c.remove_nodes(&s).await,

@@ -384,6 +384,6 @@ Still to do:
   `research/tigerbeetle.md`.
 
 - **Go client.** Done, in `clients/go` (E-0221): everything the Rust client
-  does, but for reading a single page of a feed, and kept in step with it
-  (R-WIRE-6). Left: tagging releases, once
+  does, and kept in step with it (R-WIRE-6). Left: tagging releases, once
   Zeta has any.
+- **Client APIs.** Redesigned in both languages (E-0224, E-0225).

@@ -1,11 +1,13 @@
 //! End-to-end tests: a real server on a real socket, driven by the client.
 
 use std::collections::BTreeMap;
+use std::future::IntoFuture;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use zeta_client::Client;
+// Most tests check what the protocol means, with the client in its terms.
+use zeta_client::raw::Client;
 use zeta_core::*;
 use zeta_server::{Config, Server};
 
@@ -2162,7 +2164,7 @@ async fn raw_read(
 // spec: R-CONS-3, R-CONS-4, R-CONS-5, R-CONS-6
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_in_every_mode() {
-    use zeta_client::ReadMode;
+    use zeta_client::raw::ReadMode;
     use zeta_proto::{self as wire, pb};
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=3)
@@ -2342,7 +2344,7 @@ async fn reads_in_every_mode() {
 // spec: R-CDC-1, R-CDC-2, R-CDC-3, R-CDC-4, R-CDC-6
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscription_holds_the_state_at_each_watermark() {
-    use zeta_client::{Event, SubscribeFrom};
+    use zeta_client::{Change, Event, SubscribeFrom};
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
@@ -2401,12 +2403,8 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
     }
     let keyspaces: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     let subscribe = |from| {
-        c.subscribe(
-            &keyspaces,
-            std::ops::Bound::Unbounded,
-            std::ops::Bound::Unbounded,
-            from,
-        )
+        let sub = c.api().subscribe(keyspaces.iter().copied(), from);
+        sub.into_future()
     };
     let mut sub = subscribe(SubscribeFrom::Beginning).await.unwrap();
     let mut state: BTreeMap<(String, Tuple), i64> = BTreeMap::new();
@@ -2424,13 +2422,13 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
             .expect("an event within 10 s")
             .unwrap()
         {
-            Event::Change {
+            Event::Change(Change {
                 keyspace,
                 pk,
                 record,
                 cursor,
                 ..
-            } => {
+            }) => {
                 match record {
                     Some(r) => state.insert((keyspace, pk), decode_number(&r.value).unwrap()),
                     None => state.remove(&(keyspace, pk)),
@@ -2443,7 +2441,8 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
                     sub = subscribe(SubscribeFrom::Cursor(cursor)).await.unwrap();
                 }
             }
-            Event::Watermark { ts, .. } => {
+            Event::Watermark(w) => {
+                let ts = u64::from(w.ts);
                 assert!(watermarks.last().is_none_or(|w| ts > *w));
                 assert_eq!(state.len(), 3 * ACCOUNTS as usize, "at {ts}");
                 assert_eq!(
@@ -2464,13 +2463,13 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
     let last = c.session_ts();
     let w = loop {
         match sub.next().await.unwrap() {
-            Event::Watermark { ts, .. } if ts >= last => break ts,
-            Event::Change {
+            Event::Watermark(w) if u64::from(w.ts) >= last => break u64::from(w.ts),
+            Event::Change(Change {
                 keyspace,
                 pk,
                 record,
                 ..
-            } => {
+            }) => {
                 match record {
                     Some(r) => state.insert((keyspace, pk), decode_number(&r.value).unwrap()),
                     None => state.remove(&(keyspace, pk)),
@@ -2481,7 +2480,7 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
     };
     for ((ks, pk), v) in &state {
         let then = c
-            .with_read_mode(zeta_client::ReadMode::AsOf(w))
+            .with_read_mode(zeta_client::raw::ReadMode::AsOf(w))
             .get(ks, pk)
             .await
             .unwrap()
@@ -2658,7 +2657,7 @@ async fn nodes_are_removed_evacuated_and_admitted() {
     let c = Client::connect_cluster(&seeds).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
     write_range(&c, 0, 200).await;
-    let wait = |what: &'static str, f: fn(&[zeta_client::Node]) -> bool| {
+    let wait = |what: &'static str, f: fn(&[zeta_client::raw::Node]) -> bool| {
         let c = c.clone();
         async move {
             for _ in 0..3000 {
@@ -2682,7 +2681,7 @@ async fn nodes_are_removed_evacuated_and_admitted() {
         ["a", "a", "b", "c"]
     );
 
-    let refused = |r: Result<Vec<zeta_client::Node>, zeta_core::Error>, what: &str| {
+    let refused = |r: Result<Vec<zeta_client::raw::Node>, zeta_core::Error>, what: &str| {
         let e = r.expect_err("refused");
         assert!(e.to_string().contains(what), "{e}");
     };
@@ -2870,7 +2869,9 @@ async fn bounded_reads_at_the_leader_keep_an_idle_range_fresher() {
         idle > 0.7,
         "idle, the range trails by up to a second: {idle}"
     );
-    let bounded = c.with_read_mode(zeta_client::ReadMode::Bounded(Duration::from_millis(50)));
+    let bounded = c.with_read_mode(zeta_client::raw::ReadMode::Bounded(Duration::from_millis(
+        50,
+    )));
     for _ in 0..5 {
         bounded.get("k", &tuple![0u64]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2925,7 +2926,7 @@ async fn follower_reads_go_to_the_clients_zone() {
         }
     };
     let before = [gets(1).await, gets(2).await, gets(3).await];
-    let bounded = c.with_read_mode(zeta_client::ReadMode::Bounded(Duration::from_secs(5)));
+    let bounded = c.with_read_mode(zeta_client::raw::ReadMode::Bounded(Duration::from_secs(5)));
     for i in 0..30 {
         bounded.get("k", &tuple![i % 10]).await.unwrap();
     }
@@ -2981,8 +2982,8 @@ async fn get_many_reads_records_in_order() {
     write_range(&c, 0, 20).await;
     let pks: Vec<Tuple> = (0..25u64).rev().map(|i| tuple![i]).collect();
     for mode in [
-        zeta_client::ReadMode::Strong,
-        zeta_client::ReadMode::Bounded(Duration::from_secs(5)),
+        zeta_client::raw::ReadMode::Strong,
+        zeta_client::raw::ReadMode::Bounded(Duration::from_secs(5)),
     ] {
         let got = c.with_read_mode(mode).get_many("k", &pks).await.unwrap();
         let want: Vec<Option<Vec<u8>>> = (0..25u64)
@@ -3070,6 +3071,7 @@ async fn batched_writes_load_and_range_deletes() {
 
     // A load of 5000 records, in five groups, each with a unique key.
     let n = c
+        .api()
         .load((0..5000u64).map(|i| WriteOp::Put {
             keyspace: "a".into(),
             pk: tuple![i % 5, i],
@@ -3109,7 +3111,10 @@ async fn batched_writes_load_and_range_deletes() {
     assert_eq!(count(Unbounded, Unbounded).await, 5001);
     // Group 3 holds 1000 records: more than one step's worth with the
     // records around it.
-    assert_eq!(c.delete_prefix("a", &tuple![3u64]).await.unwrap(), 1000);
+    assert_eq!(
+        c.api().delete_prefix("a", tuple![3u64]).await.unwrap(),
+        1000
+    );
     assert_eq!(
         count(Included(tuple![3u64]), Included(tuple![3u64])).await,
         0
@@ -3169,7 +3174,7 @@ async fn a_range_delete_step_ending_on_a_prefix_misses_nothing() {
         .chain([put(tuple![1u64])])
         .chain((0..5u64).map(|j| put(tuple![1u64, j])))
         .chain([put(tuple![2u64])]);
-    assert_eq!(c.load(ops).await.unwrap(), 1006);
+    assert_eq!(c.api().load(ops).await.unwrap(), 1006);
     use std::ops::Bound::Unbounded;
     assert_eq!(
         c.delete_range("v", Unbounded, Unbounded).await.unwrap(),
@@ -3281,7 +3286,11 @@ async fn bulk_writes_of_any_total_size_go_through() {
         ttl_ms: None,
     };
     // Twice the largest request, in small values and in large ones.
-    let n = c.load((0..1600).map(|i| put(i, 10 << 10))).await.unwrap();
+    let n = c
+        .api()
+        .load((0..1600).map(|i| put(i, 10 << 10)))
+        .await
+        .unwrap();
     assert_eq!(n, 1600);
     let large: Vec<WriteOp> = (0..16).map(|i| put(i, 1 << 20)).collect();
     for r in c.write_many(&large).await.unwrap() {
@@ -3320,7 +3329,7 @@ async fn bulk_writes_of_any_total_size_go_through() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pages_of_large_records_fit_in_a_response() {
     use std::ops::Bound;
-    use zeta_client::{Event, SubscribeFrom};
+    use zeta_client::{Change, Event, SubscribeFrom};
     let (_server, c) = start().await;
     let by = |name: &str| IndexDef {
         name: name.into(),
@@ -3346,7 +3355,7 @@ async fn pages_of_large_records_fit_in_a_response() {
     let ops = (0..256)
         .map(|i| put(i, 100 << 10, 0))
         .chain((256..576).map(|i| put(i, 1, 64)));
-    assert_eq!(c.load(ops).await.unwrap(), 576);
+    assert_eq!(c.api().load(ops).await.unwrap(), 576);
     let timely = |f| tokio::time::timeout(Duration::from_secs(4), f);
 
     let pks: Vec<Tuple> = (0..576u64).map(|i| tuple![i]).collect();
@@ -3376,16 +3385,12 @@ async fn pages_of_large_records_fit_in_a_response() {
     assert_eq!(seen, 576);
 
     let mut sub = c
-        .subscribe(
-            &["k"],
-            Bound::Unbounded,
-            Bound::Unbounded,
-            SubscribeFrom::Beginning,
-        )
+        .api()
+        .subscribe(["k"], SubscribeFrom::Beginning)
         .await
         .unwrap();
     let mut seen = 0;
-    while let Event::Change { record, .. } =
+    while let Event::Change(Change { record, .. }) =
         tokio::time::timeout(Duration::from_secs(4), sub.next())
             .await
             .expect("a feed goes on")
@@ -4340,7 +4345,7 @@ fn now_ms() -> u64 {
 // spec: R-CONS-4, R-CONS-6, R-TXN-6
 #[tokio::test(flavor = "multi_thread")]
 async fn session_reads_see_a_cross_range_transaction() {
-    use zeta_client::ReadMode;
+    use zeta_client::raw::ReadMode;
     use zeta_proto::pb;
     let (nodes, peers, names, c) = read_cluster().await;
     let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
@@ -4812,7 +4817,7 @@ async fn reads_in_every_mode_recover_a_locked_cross_range_transaction() {
 // spec: R-API-9, R-CDC-2
 #[tokio::test(flavor = "multi_thread")]
 async fn records_expire() {
-    use zeta_client::{Event, SubscribeFrom};
+    use zeta_client::{Change, Event, SubscribeFrom};
     // Long enough for a slow machine to read the records back in.
     const TTL: Duration = Duration::from_millis(2_000);
     let server = Server::start(Config {
@@ -4864,12 +4869,8 @@ async fn records_expire() {
     assert_eq!(kept.expires_at_ms, None);
     // A consumer that holds all four hears of each deletion.
     let mut sub = c
-        .subscribe(
-            &[ks, &names[1]],
-            std::ops::Bound::Unbounded,
-            std::ops::Bound::Unbounded,
-            SubscribeFrom::Beginning,
-        )
+        .api()
+        .subscribe([ks, names[1].as_str()], SubscribeFrom::Beginning)
         .await
         .unwrap();
     let mut live = std::collections::BTreeSet::new();
@@ -4879,12 +4880,12 @@ async fn records_expire() {
             .await
             .expect("the deletions arrive")
             .unwrap();
-        if let Event::Change {
+        if let Event::Change(Change {
             keyspace,
             pk,
             record,
             ..
-        } = e
+        }) = e
         {
             match record {
                 Some(_) => assert!(live.insert((keyspace, pk))),
@@ -4934,6 +4935,7 @@ async fn records_expire() {
 #[tokio::test(flavor = "multi_thread")]
 async fn put_insert_and_update() {
     let (_server, c) = start().await;
+    let db = c.api();
     let index = IndexDef::new("email", false);
     c.create_keyspace("k", &[index]).await.unwrap();
     let pk = || tuple![1u64];
@@ -4951,14 +4953,20 @@ async fn put_insert_and_update() {
         let value = String::from_utf8(r.value).unwrap();
         (value, r.keys.len(), r.expires_at_ms.is_some())
     };
-    assert_eq!(c.update("k", pk(), "x").await, Err(Error::NotFound));
-    c.insert("k", pk(), "i").await.unwrap();
+    assert_eq!(
+        db.update("k", pk(), "x").await,
+        Err(zeta_client::Error::NotFound)
+    );
+    db.insert("k", pk(), "i").await.unwrap();
     assert_eq!(record().await, ("i".into(), 0, false));
     c.write(&keyed).await.unwrap();
-    let r = c.insert("k", pk(), "x").await;
-    assert!(matches!(r, Err(Error::AlreadyExists(_))), "{r:?}");
+    let r = db.insert("k", pk(), "x").await;
+    assert!(
+        matches!(r, Err(zeta_client::Error::AlreadyExists(_))),
+        "{r:?}"
+    );
     assert_eq!(record().await, ("a".into(), 1, true));
-    c.update("k", pk(), "u").await.unwrap();
+    db.update("k", pk(), "u").await.unwrap();
     assert_eq!(record().await, ("u".into(), 1, false));
     let hour = Duration::from_secs(3600);
     c.put_with_ttl("k", pk(), "t", hour).await.unwrap();
@@ -5092,7 +5100,7 @@ async fn a_write_can_depend_on_a_value() {
 // spec: R-API-10, R-API-8, R-TXN-1, R-CDC-2
 #[tokio::test(flavor = "multi_thread")]
 async fn a_time_to_live_changes_on_its_own() {
-    use zeta_client::{Event, SubscribeFrom};
+    use zeta_client::{Change, Event, SubscribeFrom};
     const HOUR: Duration = Duration::from_secs(3600);
     let server = Server::start(Config {
         ranges: 4,
@@ -5109,12 +5117,8 @@ async fn a_time_to_live_changes_on_its_own() {
     let pk = || tuple!["s"];
     let version = c.put(ks, pk(), b"x".as_slice()).await.unwrap();
     let mut sub = c
-        .subscribe(
-            &[ks],
-            std::ops::Bound::Unbounded,
-            std::ops::Bound::Unbounded,
-            SubscribeFrom::Beginning,
-        )
+        .api()
+        .subscribe([ks], SubscribeFrom::Beginning)
         .await
         .unwrap();
     // The next state of the record that the feed reports.
@@ -5123,10 +5127,10 @@ async fn a_time_to_live_changes_on_its_own() {
             .await
             .expect("the change arrives")
             .unwrap();
-        if let Event::Change { record, .. } = e {
+        if let Event::Change(Change { record, .. }) = e {
             let r = record.expect("a put");
             assert_eq!((r.version, &r.value[..]), (version, &b"x"[..]));
-            return r.expires_at_ms;
+            return r.expires_at;
         }
     };
     assert_eq!(reported().await, None);
@@ -5321,5 +5325,172 @@ async fn later_pages_find_nothing_that_expired_before_the_first() {
             assert_eq!(got.iter().flatten().count(), 6);
             assert_eq!(got[6], None);
         }
+    }
+}
+
+/// The public Rust API: each write and its options, transactions with their
+/// failures, bulk calls, and scans by record and by page.
+// spec: R-API-1, R-API-2, R-API-7, R-API-8, R-API-11, R-TXN-1, R-DATA-4
+#[tokio::test(flavor = "multi_thread")]
+async fn the_public_api() {
+    use zeta_client::{
+        Client, Error, Op, ScanCursor, TxnFailure, TxnPart, WriteOutcome, index_key, key,
+    };
+    let server = Server::start(single_node_config()).await.unwrap();
+    let db = Client::connect([server.addr]).await.unwrap();
+    for _ in 0..2 {
+        let users = db.create_keyspace("users").unique_index("email");
+        users.index("status").change_feed(true).await.unwrap();
+    }
+    db.create_keyspace("stock").await.unwrap();
+    db.create_index("stock", "sku").unique().await.unwrap();
+
+    // Writes.
+    let ada = || index_key("email", key!["ada@x"]);
+    let v = db
+        .insert("users", key![1], "Ada")
+        .index_key("email", key!["ada@x"])
+        .index_key("status", key!["open", 1])
+        .await
+        .unwrap();
+    let r = db.get("users", ada()).await.unwrap().unwrap();
+    assert_eq!((r.pk, r.version, r.index_keys.len()), (key![1], v, 2));
+    assert_eq!(r.expires_at, None);
+    let again = db.insert("users", key![1], "x").await;
+    assert!(matches!(again, Err(Error::AlreadyExists(_))), "{again:?}");
+    assert_eq!(db.update("users", key![9], "x").await, Err(Error::NotFound));
+    let stale = db.update("users", key![1], "x").if_version(v + 1).await;
+    let failed = Error::ConditionFailed {
+        current_version: Some(v),
+    };
+    assert_eq!(stale, Err(failed));
+    let v2 = db.update("users", key![1], "Ada L").if_value("Ada").await;
+    assert!(v2.unwrap() > v);
+    db.remove_index_keys("users", key![1])
+        .index_key("status", key!["open", 1])
+        .await
+        .unwrap();
+    db.add_index_keys("users", key![1])
+        .index_key("status", key!["done", 1])
+        .await
+        .unwrap();
+    let hour = Duration::from_secs(3600);
+    db.set_ttl("users", key![1], hour).await.unwrap();
+    let r = db.get("users", ada()).await.unwrap().unwrap();
+    assert!(r.expires_at.unwrap() > std::time::SystemTime::now());
+    db.set_ttl("users", key![1], None).await.unwrap();
+    let r = db.get("users", key![1]).await.unwrap().unwrap();
+    assert_eq!((r.expires_at, r.index_keys.len()), (None, 2));
+    let none = db.put("users", key![2], "x").ttl(Duration::ZERO).await;
+    assert!(matches!(none, Err(Error::InvalidArgument(_))), "{none:?}");
+    db.put("users", key![2], "x").ttl(Duration::MAX).await.ok();
+    let patient = db.with_timeout(Duration::MAX);
+    assert!(!patient.delete("users", key![3]).await.unwrap());
+
+    // Numbers.
+    assert_eq!(db.increment("stock", key!["w"], 5).await, Ok(5));
+    let less = db.increment("stock", key!["w"], -6).min(0).await;
+    assert_eq!(less, Err(Error::OutOfRange { value: 5 }));
+    let more = db.increment("stock", key!["w"], 6).max(10).await;
+    assert_eq!(more, Err(Error::OutOfRange { value: 5 }));
+    let new = db.increment("stock", key!["n"], 1).if_exists().await;
+    assert!(matches!(new, Err(Error::ConditionFailed { .. })), "{new:?}");
+
+    // Transactions.
+    let done = db
+        .txn()
+        .require("users", ada(), Condition::Exists)
+        .op(Op::increment("stock", key!["w"], -2).min(0))
+        .op(Op::delete("stock", key!["none"]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        done[0],
+        WriteOutcome::Incremented { value: 3, .. }
+    ));
+    assert_eq!(done[1], WriteOutcome::Deleted { existed: false });
+    let refused = db
+        .txn()
+        .op(Op::delete("stock", key!["w"]))
+        .op(Op::insert("users", key![1], "x"))
+        .await;
+    let Err(Error::Aborted(failed)) = refused else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(failed[0].part, TxnPart::Op(1));
+    assert!(matches!(failed[0].error, Error::AlreadyExists(_)));
+    let refused = db
+        .txn()
+        .require("users", key![7], Condition::Exists)
+        .op(Op::update("users", key![8], "x"))
+        .await;
+    let missing = TxnFailure {
+        part: TxnPart::Requirement(0),
+        error: Error::ConditionFailed {
+            current_version: None,
+        },
+    };
+    assert_eq!(refused, Err(Error::Aborted(vec![missing])));
+
+    // In bulk.
+    db.create_keyspace("n").index("mod").await.unwrap();
+    let ops = (0..2500).map(|i| Op::insert("n", key![i % 5, i], "").index_key("mod", key![i % 2]));
+    assert_eq!(db.load(ops).await, Ok(2500));
+    let ops = (2500..5000).map(|i| match i {
+        3700 => Op::from(Op::insert("n", key![0, 0], "")),
+        i => Op::put("n", key![7, i], "").into(),
+    });
+    let e = db.load(ops).await.unwrap_err();
+    assert_eq!(e.position, 3700 - 2500);
+    assert!(matches!(e.error, Error::AlreadyExists(_)), "{e}");
+    assert_eq!(
+        e.written, 2499,
+        "its batch, and those in flight, go through"
+    );
+    let many = [
+        Op::from(Op::update("n", key![99], "")),
+        Op::delete("n", key![0, 0]).into(),
+    ];
+    let many = db.write_many(many).await.unwrap();
+    assert_eq!(many[0], Err(Error::NotFound));
+    assert_eq!(many[1], Ok(WriteOutcome::Deleted { existed: true }));
+    assert_eq!(db.delete_prefix("n", key![7]).await, Ok(2499));
+    let e = db.delete_prefix("n", key![]).await.unwrap_err();
+    assert!(matches!(e.error, Error::InvalidArgument(_)));
+    assert_eq!(db.delete_range("n", ..key![1]).await, Ok(499));
+
+    // Scans.
+    let mut found = Vec::new();
+    let mut scan = db.scan("n").key_range(key![1]..=key![2]).reverse();
+    while let Some(item) = scan.next().await.unwrap() {
+        found.push(item.key);
+    }
+    assert_eq!(found.len(), 1000);
+    assert_eq!(found[0], key![2, 2497]);
+    assert_eq!(scan.next().await, Ok(None), "it stays done");
+    let mut odd = db.scan("n").index_prefix("mod", key![1]).limit(300);
+    let mut n = 0;
+    while let Some(item) = odd.next().await.unwrap() {
+        assert_eq!(item.key, key![1]);
+        n += 1;
+    }
+    assert_eq!(n, 300);
+    // Pages, their cursor stored in between.
+    let pages = db.scan("n").key_prefix(key![3]).limit(200);
+    let (mut sizes, mut cursor) = (Vec::new(), None);
+    loop {
+        let page = pages.page(cursor).await.unwrap();
+        sizes.push(page.items.len());
+        let Some(c) = page.cursor else { break };
+        cursor = Some(ScanCursor::from(c.as_bytes().to_vec()));
+    }
+    assert_eq!(sizes, [200, 200, 100]);
+    let first = db.scan("n").page(None).await.unwrap();
+    assert_eq!(first.items.len(), 100);
+    let then = db.with_read_mode(zeta_client::ReadMode::AsOf(first.ts));
+    assert!(then.get("n", key![1, 1]).await.unwrap().is_some());
+    for bad in [db.scan("n").limit(0), db.scan("n").index_prefix("", key![])] {
+        let e = bad.page(None).await;
+        assert!(matches!(e, Err(Error::InvalidArgument(_))), "{e:?}");
     }
 }

@@ -132,6 +132,23 @@ impl PartialEq for Component {
 }
 impl Eq for Component {}
 
+/// Equal components hash alike: of floats, those with the same bits are
+/// equal.
+impl std::hash::Hash for Component {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.tag().hash(h);
+        match self {
+            Component::Null | Component::Bool(_) => {}
+            Component::Bytes(b) => b.hash(h),
+            Component::String(s) => s.hash(h),
+            Component::I64(v) | Component::Timestamp(v) => v.hash(h),
+            Component::U64(v) => v.hash(h),
+            Component::F64(v) => v.to_bits().hash(h),
+            Component::Uuid(u) => u.hash(h),
+        }
+    }
+}
+
 impl PartialOrd for Component {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -200,7 +217,7 @@ component_from!(Vec<u8>, v => Component::Bytes(v));
 component_from!(&[u8], v => Component::Bytes(v.to_vec()));
 
 /// A key: an ordered list of components.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tuple(pub Vec<Component>);
 
 /// Build a tuple from values convertible into components: `tuple![1u64, "a"]`.
@@ -422,6 +439,22 @@ mod tests {
                 assert!(eb.starts_with(&ea));
             }
         }
+    }
+
+    #[test]
+    fn equal_keys_hash_alike() {
+        let set: std::collections::HashSet<Tuple> = [
+            tuple![1u64],
+            tuple![1i64],
+            tuple![1.0],
+            tuple![1u64],
+            tuple!["a", 2.5],
+        ]
+        .into();
+        assert_eq!(set.len(), 4, "a type is part of a key");
+        assert!(set.contains(&tuple!["a", 2.5]));
+        // Zeros of either sign are different keys, as they are when encoded.
+        assert!(tuple![0.0] != tuple![-0.0]);
     }
 
     #[test]

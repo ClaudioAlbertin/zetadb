@@ -19,11 +19,7 @@
 
 use std::time::Duration;
 
-use zeta_client::Client;
-use zeta_core::{
-    Condition, IndexDef, IndexKey, ScanRequest, Txn, TxnOutcome, TxnPart, WriteOp, decode_number,
-    encode_number, tuple,
-};
+use zeta_client::{Client, Error, Op as Write, TxnPart, decode_number, encode_number, key};
 
 use super::{Ledger, Shop, Target, kv};
 use crate::cli::Config;
@@ -61,19 +57,13 @@ impl Target for Zeta {
     const LEDGER: bool = true;
 
     async fn setup(cfg: &Config) {
-        let c = Client::connect_cluster(&addrs(cfg))
-            .await
-            .expect("connect to zeta");
+        let c = Client::connect(addrs(cfg)).await.expect("connect to zeta");
         for t in 0..cfg.keyspaces {
-            c.create_keyspace(
-                &ks(cfg.keyspaces, t),
-                &[
-                    IndexDef::new("by_tenant", false),
-                    IndexDef::new("by_ext", true),
-                ],
-            )
-            .await
-            .expect("create keyspace");
+            c.create_keyspace(ks(cfg.keyspaces, t))
+                .index("by_tenant")
+                .unique_index("by_ext")
+                .await
+                .expect("create keyspace");
         }
         for name in [
             ACCOUNTS,
@@ -84,7 +74,7 @@ impl Target for Zeta {
             ORDERS,
             LINES,
         ] {
-            c.create_keyspace(name, &[]).await.expect("create keyspace");
+            c.create_keyspace(name).await.expect("create keyspace");
         }
     }
 
@@ -92,7 +82,7 @@ impl Target for Zeta {
         let mut clients = Vec::new();
         for _ in 0..cfg.connections {
             clients.push(
-                Client::connect_cluster(&addrs(cfg))
+                Client::connect(addrs(cfg))
                     .await
                     .expect("connect to zeta")
                     .with_timeout(Duration::from_secs(10)),
@@ -109,34 +99,24 @@ impl Target for Zeta {
         let space = |tenant| ks(self.keyspaces, tenant);
         match *op {
             Op::Read(id) => c
-                .get(&space(id / PER_TENANT), &tuple![id])
+                .get(&space(id / PER_TENANT), key![id])
                 .await
                 .map(|r| assert!(r.is_some(), "missing {id}")),
             Op::Insert(id) => c
-                .write(&WriteOp::Put {
-                    keyspace: space(id / PER_TENANT),
-                    pk: tuple![id],
-                    value,
-                    keys: Some(vec![
-                        IndexKey::new("by_tenant", tuple![id / PER_TENANT]),
-                        IndexKey::new("by_ext", tuple![format!("ext-{id}")]),
-                    ]),
-                    cond: Some(Condition::NotExists),
-                    ttl_ms: None,
-                })
+                .insert(space(id / PER_TENANT), key![id], value)
+                .index_key("by_tenant", key![id / PER_TENANT])
+                .index_key("by_ext", key![format!("ext-{id}")])
                 .await
                 .map(|_| ()),
             Op::Update(id) => c
-                .put(&space(id / PER_TENANT), tuple![id], value)
+                .update(space(id / PER_TENANT), key![id], value)
                 .await
                 .map(|_| ()),
             Op::Scan(t) => c
-                .scan(&ScanRequest::prefix(
-                    space(t),
-                    Some("by_tenant"),
-                    tuple![t],
-                    100,
-                ))
+                .scan(space(t))
+                .index_prefix("by_tenant", key![t])
+                .limit(100)
+                .page(None)
                 .await
                 .map(|_| ()),
             Op::Transfer {
@@ -168,24 +148,12 @@ impl Target for Zeta {
                     if from >= records {
                         break;
                     }
-                    let ops = (from..(from + PER_TXN).min(records))
-                        .map(|id| WriteOp::Put {
-                            keyspace: ACCOUNTS.into(),
-                            pk: tuple![id],
-                            value: encode_number(OPENING_BALANCE as i64).to_vec(),
-                            keys: None,
-                            cond: Some(Condition::NotExists),
-                            ttl_ms: None,
-                        })
-                        .collect();
-                    let txn = Txn {
-                        conditions: vec![],
-                        ops,
-                    };
-                    match c.txn(&txn).await.expect("load accounts") {
-                        TxnOutcome::Committed(_) => {}
-                        TxnOutcome::Aborted(f) => panic!("loading accounts failed: {f:?}"),
+                    let mut txn = c.txn();
+                    for id in from..(from + PER_TXN).min(records) {
+                        let balance = encode_number(OPENING_BALANCE as i64);
+                        txn = txn.op(Write::insert(ACCOUNTS, key![id], balance));
                     }
+                    txn.await.expect("load accounts");
                 }
             }));
         }
@@ -211,14 +179,7 @@ impl Target for Zeta {
     }
 
     async fn open_shop(&self) {
-        let put = |ks: &str, pk: u64, value: Vec<u8>| WriteOp::Put {
-            keyspace: ks.into(),
-            pk: tuple![pk],
-            value,
-            keys: None,
-            cond: Some(Condition::NotExists),
-            ttl_ms: None,
-        };
+        let put = |ks: &str, pk: u64, value: Vec<u8>| Write::insert(ks, key![pk], value);
         let int = |n: u64| encode_number(n as i64).to_vec();
         let ops = (0..ITEMS)
             .flat_map(|i| {
@@ -250,29 +211,15 @@ impl Target for Zeta {
     }
 }
 
-/// Every record of keyspace `ks`, in pages, to `f` with its value.
+/// Every record of keyspace `ks`, to `f` with its value.
 async fn each(c: &Client, ks: &str, mut f: impl FnMut(&[u8])) {
-    let mut req = ScanRequest {
-        keyspace: ks.into(),
-        index: None,
-        start: std::ops::Bound::Unbounded,
-        end: std::ops::Bound::Unbounded,
-        reverse: false,
-        limit: 1000,
-        cursor: None,
-    };
-    loop {
-        let page = c
-            .scan(&req)
-            .await
-            .unwrap_or_else(|e| panic!("scan {ks}: {e}"));
-        for item in &page.items {
-            f(&item.record.value);
-        }
-        match page.cursor {
-            Some(cur) => req.cursor = Some(cur),
-            None => break,
-        }
+    let mut all = c.scan(ks);
+    while let Some(item) = all
+        .next()
+        .await
+        .unwrap_or_else(|e| panic!("scan {ks}: {e}"))
+    {
+        f(&item.record.value);
     }
 }
 
@@ -285,71 +232,43 @@ fn number(v: &[u8]) -> u128 {
 /// A W8 order: read the prices, then one transaction of checked adds and
 /// puts (R-API-7, R-TXN-8).
 async fn order(c: &Client, id: u64, customer: u64, lines: &[(u64, u64)]) -> Result<(), String> {
-    let pks: Vec<_> = lines.iter().map(|&(i, _)| tuple![i]).collect();
+    let pks: Vec<_> = lines.iter().map(|&(i, _)| key![i]).collect();
     let prices = c
         .get_many(ITEMS_KS, &pks)
         .await
         .map_err(|e| e.to_string())?;
-    let mut ops = Vec::with_capacity(2 * lines.len() + 2);
+    let mut txn = c.txn();
     let mut total = 0u64;
     for (&(item, qty), p) in lines.iter().zip(prices) {
         // Invariant: open_shop listed every item, and prices never change.
         let unit = decode_number(&p.expect("every item is listed").value).expect("a price") as u64;
         total += unit * qty;
-        ops.push(WriteOp::Add {
-            keyspace: STOCK.into(),
-            pk: tuple![item],
-            delta: -(qty as i64),
-            min: Some(0),
-            max: None,
-            cond: None,
-            ttl_ms: None,
-        });
-        ops.push(WriteOp::Put {
-            keyspace: LINES.into(),
-            pk: tuple![id, item],
-            value: kv::nums(&[qty, unit]),
-            keys: None,
-            cond: Some(Condition::NotExists),
-            ttl_ms: None,
-        });
+        txn = txn
+            .op(Write::increment(STOCK, key![item], -(qty as i64)).min(0))
+            .op(Write::insert(LINES, key![id, item], kv::nums(&[qty, unit])));
     }
-    ops.push(WriteOp::Add {
-        keyspace: CUSTOMERS_KS.into(),
-        pk: tuple![customer],
-        delta: -(total as i64),
-        min: Some(0),
-        max: None,
-        cond: None,
-        ttl_ms: None,
-    });
-    ops.push(WriteOp::Put {
-        keyspace: ORDERS.into(),
-        pk: tuple![id],
-        value: kv::nums(&[customer, total]),
-        keys: None,
-        cond: Some(Condition::NotExists),
-        ttl_ms: None,
-    });
-    let txn = Txn {
-        conditions: vec![],
-        ops,
-    };
+    let txn = txn
+        .op(Write::increment(CUSTOMERS_KS, key![customer], -(total as i64)).min(0))
+        .op(Write::insert(
+            ORDERS,
+            key![id],
+            kv::nums(&[customer, total]),
+        ));
     // A resend after an unknown outcome cannot apply the order twice: the
     // order's put requires it not to exist, so a second application aborts.
-    match c.txn(&txn).await.map_err(|e| e.to_string())? {
-        TxnOutcome::Committed(_) => Ok(()),
+    match txn.await {
+        Ok(_) => Ok(()),
         // Declined, for want of stock or credit or both: every failed part
         // is a checked add that would have gone below zero.
-        TxnOutcome::Aborted(failed)
+        Err(Error::Aborted(failed))
             if !failed.is_empty()
                 && failed.iter().all(|f| {
-                    matches!(f, (TxnPart::Op(_), zeta_core::Error::OutOfRange { .. }))
+                    matches!(f.part, TxnPart::Op(_)) && matches!(f.error, Error::OutOfRange { .. })
                 }) =>
         {
             Ok(())
         }
-        TxnOutcome::Aborted(failed) => Err(format!("order {id} failed: {failed:?}")),
+        Err(e) => Err(format!("order {id} failed: {e}")),
     }
 }
 
@@ -360,45 +279,24 @@ async fn order(c: &Client, id: u64, customer: u64, lines: &[(u64, u64)]) -> Resu
 /// account never conflict and nothing is retried: one round trip.
 async fn transfer(c: &Client, id: u64, debit: u64, credit: u64, amount: u64) -> Result<(), String> {
     let delta = amount as i64;
-    let add = |pk: u64, delta: i64, min: Option<i64>| WriteOp::Add {
-        keyspace: ACCOUNTS.into(),
-        pk: tuple![pk],
-        delta,
-        min,
-        max: None,
-        cond: None,
-        ttl_ms: None,
-    };
     let record: Vec<u8> = [debit, credit, amount]
         .iter()
         .flat_map(|v| v.to_be_bytes())
         .collect();
-    let txn = Txn {
-        conditions: vec![],
-        ops: vec![
-            add(debit, -delta, Some(0)),
-            add(credit, delta, None),
-            WriteOp::Put {
-                keyspace: TRANSFERS.into(),
-                pk: tuple![id],
-                value: record,
-                keys: None,
-                cond: Some(Condition::NotExists),
-                ttl_ms: None,
-            },
-        ],
-    };
-    match c.txn(&txn).await.map_err(|e| e.to_string())? {
-        TxnOutcome::Committed(_) => Ok(()),
+    let txn = c
+        .txn()
+        .op(Write::increment(ACCOUNTS, key![debit], -delta).min(0))
+        .op(Write::increment(ACCOUNTS, key![credit], delta))
+        .op(Write::insert(TRANSFERS, key![id], record));
+    match txn.await {
+        Ok(_) => Ok(()),
         // Insufficient funds.
-        TxnOutcome::Aborted(failed)
-            if matches!(
-                failed.as_slice(),
-                [(TxnPart::Op(0), zeta_core::Error::OutOfRange { .. })]
-            ) =>
+        Err(Error::Aborted(failed))
+            if matches!(failed.as_slice(), [f] if f.part == TxnPart::Op(0)
+                && matches!(f.error, Error::OutOfRange { .. })) =>
         {
             Ok(())
         }
-        TxnOutcome::Aborted(failed) => Err(format!("transfer {id} failed: {failed:?}")),
+        Err(e) => Err(format!("transfer {id} failed: {e}")),
     }
 }

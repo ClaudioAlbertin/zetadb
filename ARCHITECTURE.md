@@ -227,7 +227,7 @@ Arrows point from a crate to what it depends on.
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix (`statvfs`; Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
-| `zeta-client` | Rust client (the API in `lib.rs`, connections in `conn.rs`, routing and retries in `route.rs`, sessions in `session.rs`, change feeds in `subscribe.rs`): multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads from the client's zone (`prefer_zone`, E-0155); bulk `get_many`, `write_many`, `load`, `delete_range` (R-API-8). | zeta-core, zeta-proto, tokio |
+| `zeta-client` | Rust client, in two layers (E-0225). The API, with types of its own and calls as builders: `lib.rs`, `writes.rs`, `reads.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads from the client's zone (`prefer_zone`, E-0155); bulk `get_many`, `write_many`, `load`, `delete_range` (R-API-8). | zeta-core, zeta-proto, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone (R-REPL-4b, R-HA-5), through any node. Shipped in the server image. | zeta-client, tokio |
 | `zeta-bench` | Load generator for W1–W8 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, SQLite, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, at a fixed rate, or as a search for rated capacity within a p99 target (R-PERF-5, E-0160); `zeta-bench report` turns results into tables. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, rusqlite, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
 
@@ -274,13 +274,13 @@ the same way (§1.2). Its only dependency is Go's protobuf library.
 
 | File | Holds | In the Rust client |
 |---|---|---|
-| `client.go`, `reads.go`, `admin.go` | the API's calls | `lib.rs` |
-| `writes.go` | the writes, their options, and their wire form | `lib.rs`, `zeta-core` |
-| `conn.go` | one multiplexed connection | `conn.rs` |
-| `route.go` | routing, redirects and retries | `route.rs` |
-| `session.go` | sessions and batches of writes | `session.rs` |
+| `client.go`, `reads.go`, `admin.go` | the API's calls | `lib.rs`, `schema.rs`, `reads.rs`, `admin.rs`, `raw.rs` |
+| `writes.go` | the writes, their options, and their wire form | `writes.rs`, `zeta-core` |
+| `conn.go` | one multiplexed connection | `raw/conn.rs` |
+| `route.go` | routing, redirects and retries | `raw/route.rs` |
+| `session.go` | sessions and batches of writes | `raw/session.rs`, `raw.rs` |
 | `subscribe.go` | change feeds; its cursors are the Rust client's | `subscribe.rs` |
-| `keys.go`, `types.go`, `errors.go`, `convert.go` | the API's other types and errors, and their wire forms | `zeta-core`, `zeta-proto` |
+| `keys.go`, `types.go`, `errors.go`, `convert.go` | the API's other types and errors, and their wire forms | `types.rs`, `error.rs`, `zeta-core`, `zeta-proto` |
 | `internal/zetapb` | messages generated from `zeta.proto` by `scripts/gen-go-proto.sh`, and checked in, so that users need no `protoc` | |
 
 Calls take functional options (E-0224). An option has an unexported method

@@ -491,10 +491,10 @@ impl Client {
 const MAX_PLACEMENTS: usize = 1 << 16;
 
 /// Pause before retrying when no leader is known or a node is unreachable.
-pub(super) const RETRY_PAUSE: Duration = Duration::from_millis(20);
+pub(crate) const RETRY_PAUSE: Duration = Duration::from_millis(20);
 
 /// The longest pause a server's retry hint makes the client take.
-pub(super) const MAX_RETRY_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const MAX_RETRY_WAIT: Duration = Duration::from_secs(1);
 
 /// The error of a write that may have been applied, once its deadline is
 /// past.
@@ -515,7 +515,7 @@ pub(super) fn expired_unanswered() -> Error {
 }
 
 /// The error of a write answered with something that is no answer to it.
-pub(super) fn unexpected() -> Error {
+pub(crate) fn unexpected() -> Error {
     Error::UnknownOutcome("unexpected response".into())
 }
 

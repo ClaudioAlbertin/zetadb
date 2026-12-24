@@ -62,20 +62,23 @@ cargo run --release -p zeta-server -- --data /tmp/zeta-tour
 Then this program creates a keyspace, stores a user and reads it back:
 
 ```rust
-use zeta_client::{Client, tuple};
-use zeta_core::{Error, IndexDef};
+use zeta_client::{Client, Error, index_key, key};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    let db = Client::connect_cluster(&["127.0.0.1:7400".to_string()]).await?;
+    let db = Client::connect(["127.0.0.1:7400"]).await?;
 
     // Safe to run on every start: an identical keyspace already there is fine.
-    db.create_keyspace("users", &[IndexDef::new("by_email", true)]).await?;
+    db.create_keyspace("users").unique_index("email").await?;
 
-    let version = db.put("users", tuple![1u64], r#"{"name":"Alice"}"#).await?;
+    let version = db
+        .put("users", key![1], r#"{"name":"Alice"}"#)
+        .index_key("email", key!["alice@example.com"])
+        .await?;
     println!("stored at version {version}");
 
-    if let Some(user) = db.get("users", &tuple![1u64]).await? {
+    let user = db.get("users", index_key("email", key!["alice@example.com"])).await?;
+    if let Some(user) = user {
         println!("{}", String::from_utf8_lossy(&user.value));
     }
     Ok(())
@@ -93,27 +96,27 @@ cargo run -p zeta-client --example tour
 
 ## Setting up
 
-The client is async and runs on Tokio. The request types (`WriteOp`,
-`Txn`, `ScanRequest`, `IndexDef` and the rest) and `Error` come from the
-`zeta-core` crate, so an application depends on both. Neither is
-published yet; take them from this repository:
+The client is async and runs on Tokio. It is not published yet; take it from
+this repository:
 
 ```toml
 [dependencies]
 zeta-client = { git = "<this repository>" }
-zeta-core = { git = "<this repository>" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
-The snippets below leave out their imports. Between them they use:
+Everything an application needs is in `zeta_client`. The snippets below leave
+out their imports. Between them they use:
 
 ```rust
-use std::ops::Bound;
-use std::time::Duration;
-use zeta_client::{Client, Event, ReadMode, SubscribeFrom, decode_number, encode_number, tuple};
-use zeta_core::{Component, Condition, Error, IndexDef, IndexKey, Record, ScanRequest,
-                Target, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome};
+use std::time::{Duration, SystemTime};
+use zeta_client::{Client, Component, Condition, Error, Event, Op, ReadMode, Record,
+                  SubscribeFrom, Timestamp, TxnPart, index_key, key};
 ```
+
+A call with options is a builder: the options are methods, and awaiting it runs
+it. A builder that is never awaited does nothing, and the compiler warns about
+it.
 
 ## The data model
 
@@ -126,8 +129,8 @@ keyspace "users"
 ┌──────────────┬────────────────────────┬─────────┬───────────────────────────────────┐
 │ primary key  │ value (bytes)          │ version │ index keys                        │
 ├──────────────┼────────────────────────┼─────────┼───────────────────────────────────┤
-│ (1)          │ {"name":"Alice"}       │ 3       │ by_email: ("alice@example.com")   │
-│ (2)          │ {"name":"Bob"}         │ 1       │ by_email: ("bob@example.com")     │
+│ (1)          │ {"name":"Alice"}       │ 3       │ email: ("alice@example.com")      │
+│ (2)          │ {"name":"Bob"}         │ 1       │ email: ("bob@example.com")        │
 └──────────────┴────────────────────────┴─────────┴───────────────────────────────────┘
 ```
 
@@ -139,26 +142,24 @@ keyspace "users"
   the record, whether to its value or to its index keys. A change of its
   time to live alone leaves it as it is. You never set it; you read it
   and hand it back in a condition.
-- The index keys place the record in the keyspace's secondary indexes.
-  A record can have several keys in the same index, for example one per
-  tag.
-
+- The index keys are additional keys of the record, each under the name of an
+  index. A record can have several in the same index, for example one per tag.
 - The expiry, if you gave the record a time to live, is when it is gone
   (see [Records that expire](#records-that-expire)).
 
 A read returns a `Record` with these fields: `pk`, `value`, `version`,
-`keys` and `expires_at_ms`.
+`index_keys` and `expires_at`.
 
 ### Keys are tuples
 
 Every key, primary or secondary, is a tuple of one or more typed
-components. You build one with the `tuple!` macro:
+components. You build one with the `key!` macro; its type is `Tuple`:
 
 ```rust
-let user  = tuple![1u64];                          // one u64
-let order = tuple![42u64, 1001u64];                // tenant 42, order 1001
-let email = tuple!["alice@example.com"];           // one string
-let mixed = tuple!["eu-west", -5i64, true, 2.5f64, b"raw".as_slice()];
+let user  = key![1];                       // one i64
+let order = key![42, 1001];                // tenant 42, order 1001
+let email = key!["alice@example.com"];     // one string
+let mixed = key!["eu-west", 5u64, true, 2.5, b"raw".as_slice()];
 ```
 
 The component types are `u64`, `i64`, `f64`, `bool`, strings, bytes,
@@ -167,12 +168,12 @@ UUIDs, timestamps and null. The macro converts `u64`, `u32`, `i64`,
 other three, write the `Component` yourself:
 
 ```rust
-let k = tuple![Component::Uuid(*id.as_bytes()), Component::Timestamp(micros_since_epoch)];
-let n = tuple![Component::Null];
+let k = key![Component::Uuid(*id.as_bytes()), Component::Timestamp(micros_since_epoch)];
+let n = key![Component::Null];
 ```
 
-Types are part of the key. `tuple![1u64]` and `tuple![1i64]` are two
-different keys, and a plain `1` is an `i32`, which becomes an `i64`.
+Types are part of the key. A plain `1` is an `i32`, which becomes an `i64`, so
+`key![1]` and `key![1u64]` are two different keys.
 Pick one type for each position and use it everywhere, or a lookup will
 quietly find nothing.
 
@@ -198,7 +199,7 @@ type, in the order null, bytes, string, i64, u64, f64, bool, uuid,
 timestamp.
 
 This order is what makes tuples useful. Everything that shares a prefix
-sits together, so `tuple![tenant, order_id]` keeps each tenant's orders
+sits together, so `key![tenant, order_id]` keeps each tenant's orders
 in one contiguous run, in order, and one scan can fetch them. When you
 design a key, put first what you will look up by, and then what you
 will range over: `(tenant, created_at)` lets you ask for "tenant 42's
@@ -206,13 +207,16 @@ orders from last week", while `(created_at, tenant)` does not.
 
 ### Secondary indexes
 
-A keyspace can have up to 32 secondary indexes. Each one is another
-sorted order over the same records.
+A record has one primary key, and any number of additional keys, each under a
+name: `email` = `ada@example.com`, `status` = `open`. Such a name, with its
+keys, is an index: another sorted order over the same records. The name says
+what the keys are, and keeps apart keys that look alike but mean different
+things. A keyspace can have up to 32 indexes.
 
 - A unique index allows each key once in the whole keyspace, such as an
   email address. A write that would give a second record the same key
-  fails with `UniqueViolation`. You can fetch a record by a unique key
-  with `get_by`.
+  fails with `UniqueViolation`. `get` finds a record by a key in a
+  unique index.
 - A non-unique index allows any number of records per key, such as
   "orders by user". Its entries sort by index key, then by primary key.
   You read it with a scan.
@@ -221,18 +225,10 @@ Because Zeta never looks inside values, it cannot work out index keys
 for you. Your application states them, in the same write as the value:
 
 ```rust
-db.write(&WriteOp::Put {
-    keyspace: "orders".into(),
-    pk: tuple![42u64, 1001u64],
-    value: order_json,
-    keys: Some(vec![
-        IndexKey::new("by_user", tuple![7u64]),
-        IndexKey::new("by_status", tuple!["open", 1001u64]),
-    ]),
-    cond: None,
-    ttl_ms: None,
-})
-.await?;
+db.put("orders", key![42, 1001], order_json)
+    .index_key("user", key![7])
+    .index_key("status", key!["open", 1001])
+    .await?;
 ```
 
 The record and its index entries change in one atomic step, even when
@@ -248,7 +244,7 @@ flowchart LR
         R1["record (42, 1001)<br/>value, version"]
         R2["record (42, 1002)<br/>value, version"]
     end
-    subgraph by_user["index by_user (non-unique)"]
+    subgraph user["index user (non-unique)"]
         E1["(7) → (42, 1001)"]
         E2["(7) → (42, 1002)"]
     end
@@ -259,12 +255,11 @@ flowchart LR
 ## Connecting
 
 ```rust
-let seeds = vec!["10.0.0.1:7400".to_string(), "10.0.0.2:7400".to_string()];
-let db = Client::connect_cluster(&seeds).await?;
+let db = Client::connect(["10.0.0.1:7400", "10.0.0.2:7400"]).await?;
 ```
 
-The seeds are any of the cluster's nodes; one reachable seed is enough.
-`Client::connect(addr)` takes a single `SocketAddr` instead.
+The seeds are any of the cluster's nodes, by address or host name; one
+reachable seed is enough.
 
 On Kubernetes, the chart's client Service is enough:
 `<release>-zeta.<namespace>.svc:7400`, or `<release>.<namespace>.svc:7400`
@@ -297,10 +292,13 @@ original's connections and session; they are cheap.
 ## Keyspaces and indexes
 
 ```rust
-db.create_keyspace("users", &[IndexDef::new("by_email", true)]).await?;   // unique
-db.create_keyspace("orders", &[IndexDef::new("by_user", false)]).await?;  // non-unique
-db.create_keyspace("stock", &[]).await?;                                   // no indexes
+db.create_keyspace("users").unique_index("email").await?;
+db.create_keyspace("orders").index("user").await?;
+db.create_keyspace("stock").await?; // no indexes
 ```
+
+In a `unique_index` only one record can have a key, so the key finds that
+record. In an `index` any number can.
 
 Creating a keyspace that already exists with the same definition
 succeeds, so an application can simply create what it needs at startup.
@@ -310,7 +308,7 @@ choice) fails with `AlreadyExists`.
 `create_index` adds an index to an existing keyspace:
 
 ```rust
-db.create_index("orders", &IndexDef::new("by_status", false)).await?;
+db.create_index("orders", "status").await?; // .unique() before .await for a unique one
 ```
 
 Repeating it is fine, but it changes the keyspace's definition: the
@@ -321,16 +319,15 @@ new one last (the order counts). That works on a new database and on an
 old one, however often it runs:
 
 ```rust
-match db.create_index("orders", &IndexDef::new("by_status", false)).await {
+match db.create_index("orders", "status").await {
     Ok(()) | Err(Error::KeyspaceNotFound(_)) => {} // a new database: created below
     Err(e) => return Err(e),
 }
-db.create_keyspace("orders", &[IndexDef::new("by_user", false), IndexDef::new("by_status", false)])
-    .await?;
+db.create_keyspace("orders").index("user").index("status").await?;
 ```
 
 A new index starts empty. Records already in the keyspace are not in it
-until you give them keys in it, with `AddKeys` (below). This is quick,
+until you give them keys in it, with `add_index_keys` (below). This is quick,
 since it changes no value, and you can do it in the background with
 `load`.
 
@@ -339,98 +336,88 @@ costs each write about as much as one more index; a keyspace that
 nobody will subscribe to can skip it:
 
 ```rust
-db.create_keyspace_with("sessions", &[], Some(false)).await?;
+db.create_keyspace("sessions").change_feed(false).await?;
 ```
 
-`None` takes the cluster's default, which is on. The choice is fixed
-when the keyspace is created.
+Without `change_feed`, the cluster's default decides, which is on. The choice
+is fixed when the keyspace is created.
 
 ## Writing
 
 Every write is atomic: the record and all its index entries change
-together, or nothing changes. `db.write(&WriteOp)` performs any single
-write and returns a `WriteOutcome`:
-
-| Operation | What it does | Outcome |
-|---|---|---|
-| `WriteOp::Put` | Inserts or replaces the value. `keys: Some(..)` replaces the record's whole set of index keys; `None` leaves them as they are (none, for a new record). | `Written { version }` |
-| `WriteOp::AddKeys` | Adds index keys to an existing record, without touching its value. | `Written { version }` |
-| `WriteOp::RemoveKeys` | Removes index keys from an existing record. | `Written { version }` |
-| `WriteOp::Delete` | Removes the record and all its index entries. Deleting a missing record succeeds. | `Deleted { existed }` |
-| `WriteOp::Add` | Adds to a value that holds a number (see [Atomic add](#atomic-add)). | `Added { version, value }` |
-| `WriteOp::SetTtl` | Changes when an existing record expires, and nothing else (see [Records that expire](#records-that-expire)). | `Written { version }`, the version it had |
-
-`AddKeys`, `RemoveKeys` and `SetTtl` fail with `NotFound` if the record
-does not exist.
+together, or nothing changes.
 
 ```rust
-db.write(&WriteOp::Put {
-    keyspace: "users".into(),
-    pk: tuple![1u64],
-    value: br#"{"name":"Alice"}"#.to_vec(),
-    keys: Some(vec![IndexKey::new("by_email", tuple!["alice@example.com"])]),
-    cond: Some(Condition::NotExists),
-    ttl_ms: None,
-})
-.await?;
-
-// Make Alice findable by a second, external id, without rewriting her value.
-db.write(&WriteOp::AddKeys {
-    keyspace: "users".into(),
-    pk: tuple![1u64],
-    keys: vec![IndexKey::new("by_external_id", tuple!["crm-8812"])],
-    cond: None,
-})
-.await?;
-
-db.write(&WriteOp::Delete { keyspace: "users".into(), pk: tuple![2u64], cond: None }).await?;
+let v = db
+    .insert("users", key![1], ada)
+    .index_key("email", key!["ada@example.com"])
+    .index_key("status", key!["active"])
+    .await?;
+let v = db.update("users", key![1], renamed).if_version(v).await?;
+db.put("sessions", key![token], data).ttl(Duration::from_secs(3600)).await?;
+let existed = db.delete("users", key![1]).await?;
 ```
 
-For the common cases there are shorthands. Each returns the new version:
+| Call | The record exists | It does not | Index keys |
+|---|---|---|---|
+| `put` | It is replaced whole. | It is created. | Those given, **no others**. |
+| `insert` | `Error::AlreadyExists` | It is created. | Those given. |
+| `update` | Its value is replaced. | `Error::NotFound` | They stay. |
 
-| Call | The record exists | It does not |
+All three return the record's new version. The record then expires after the
+`ttl` given, or never if there is none, even if it would have before.
+`delete` removes the record and all its index entries, and returns whether
+there was one.
+
+The other writes change a part of a record:
+
+| Call | What it does | Returns |
 |---|---|---|
-| `db.put(keyspace, pk, value)` | It is replaced whole. **Its index keys are removed.** | It is created. |
-| `db.insert(keyspace, pk, value)` | `Error::AlreadyExists` | It is created. |
-| `db.update(keyspace, pk, value)` | Its value is replaced, and its index keys stay. | `Error::NotFound` |
+| `increment` | Adds to a value that holds a number (see [Atomic add](#atomic-add)). | the sum |
+| `add_index_keys`, `remove_index_keys` | Add or remove index keys of an existing record, without touching its value. | its new version |
+| `set_ttl` | Changes when an existing record expires, and nothing else (see [Records that expire](#records-that-expire)). | its version, which stays |
 
-After each of them the record never expires;
-`put_with_ttl` is a `put` with a time to live.
+The last three fail with `NotFound` if the record does not exist.
+
+```rust
+// Make Ada findable by a second address, without rewriting her value.
+db.add_index_keys("users", key![1]).index_key("email", key!["ada@work.example"]).await?;
+```
+
+A write has only the options that mean something for it; others do not
+compile:
+
+| Option | For |
+|---|---|
+| `index_key(index, key)`, once per key | `put`, `insert`, `add_index_keys`, `remove_index_keys` |
+| `ttl(duration)` | `put`, `insert`, `update`, `increment` |
+| `if_version(v)`, `if_value(bytes)` | all but `insert` |
+| `min(n)`, `max(n)`, `if_exists()`, `if_not_exists()` | `increment` |
 
 ### Conditions: insert-only and compare-and-set
 
-Every write can carry a condition, checked against the record as it is
-when the write applies:
+`insert` creates a record without overwriting one, and `update` changes one
+without creating it. Two more conditions, checked against the record as it is
+when the write applies, make a write depend on what the record holds:
 
 | Condition | Holds when |
 |---|---|
-| `Condition::NotExists` | There is no such record. Use it to insert without overwriting. |
-| `Condition::Exists` | The record exists. Use it to update without creating. |
-| `Condition::VersionIs(v)` | The record exists and its version is still `v`. |
-| `Condition::ValueIs(v)` | The record exists and its whole value is `v`, byte for byte. Use it when you know the value to expect, and need no read first. |
+| `if_version(v)` | The record exists and its version is still `v`. |
+| `if_value(v)` | The record exists and its whole value is `v`, byte for byte. Use it when you know the value to expect, and need no read first. |
 
 If the condition does not hold, nothing is written and the call returns
 `Error::ConditionFailed { current_version }`, with the record's version
-now (`None` if it does not exist).
+now (`None` if it does not exist). A write takes one condition: the last one
+it is given.
 
 Reading a record, then writing it back on condition that its version
 has not moved, is a compare-and-set. It is how you update a record
 safely when several clients may change it at once, with no locks:
 
 ```rust
-let alice = tuple![1u64];
-loop {
-    let Some(user) = db.get("users", &alice).await? else { break };
+while let Some(user) = db.get("users", key![1]).await? {
     let renamed = rename(&user.value); // your own logic
-    let r = db.write(&WriteOp::Put {
-        keyspace: "users".into(),
-        pk: alice.clone(),
-        value: renamed,
-        keys: None, // keep the index keys
-        cond: Some(Condition::VersionIs(user.version)),
-        ttl_ms: None,
-    }).await;
-    match r {
+    match db.update("users", key![1], renamed).if_version(user.version).await {
         Ok(_) => break,
         Err(Error::ConditionFailed { .. }) => continue, // someone else wrote first: read again
         Err(e) => return Err(e),
@@ -438,53 +425,41 @@ loop {
 }
 ```
 
-When you know what the value should be, `ValueIs` saves the read:
+When you know what the value should be, `if_value` saves the read:
 
 ```rust
 // Mark the order paid, only if it is still open.
-db.write(&WriteOp::Put {
-    keyspace: "order_status".into(),
-    pk: tuple![1001u64],
-    value: b"paid".to_vec(),
-    keys: None,
-    cond: Some(Condition::ValueIs(b"open".to_vec())),
-    ttl_ms: None,
-})
-.await?;
+db.update("order_status", key![1001], "paid").if_value("open").await?;
 ```
 
 It asks what the value is now, not whether it changed: a value that was
-changed and changed back passes, as it would not with `VersionIs`.
+changed and changed back passes, as it would not with `if_version`.
 
 ### Atomic add
 
 Counters, balances and stock levels change often and from many clients
 at once. A compare-and-set loop on such a record keeps losing races.
-`add` avoids the read entirely: the server adds to the number in place.
+`increment` avoids the read entirely: the server adds to the number in place.
 
 ```rust
-// add(keyspace, pk, delta, min, max) returns (version, new value)
-db.add("stock", tuple!["widget"], 10, None, None).await?;
-let (_, left) = db.add("stock", tuple!["widget"], -3, Some(0), None).await?;
+db.increment("stock", key!["widget"], 10).await?;
+let left = db.increment("stock", key!["widget"], -3).min(0).await?;
 println!("widgets left: {left}"); // 7
 ```
 
 - The value must be a signed 64-bit integer stored as eight bytes,
   little-endian. `encode_number(n)` and `decode_number(&bytes)` convert
   for you; `db.put(ks, pk, encode_number(100))` sets a number outright.
-- A missing record counts as zero, so the first `add` creates it (with
+- A missing record counts as zero, so the first increment creates it (with
   no index keys).
 - `min` and `max` are optional inclusive bounds. If the result would
-  fall outside them, the add fails with `Error::OutOfRange { value }`,
-  carrying the value it found, and changes nothing. `Some(0)` as the
-  minimum is how you keep stock or a balance from going negative.
-- An add on a value that is not eight bytes fails with
+  fall outside them, the increment fails with `Error::OutOfRange { value }`,
+  carrying the value it found, and changes nothing. `min(0)` is how you keep stock or a balance from going negative.
+- An increment of a value that is not eight bytes fails with
   `Error::InvalidArgument`, and changes nothing.
 
 Keep a number in a record of its own, for example
-`tuple![account, "balance"]`, beside the records that describe it.
-`WriteOp::Add` does the same inside `write`, `write_many` and
-transactions, where it can also carry a condition.
+`key![account, "balance"]`, beside the records that describe it.
 
 ### Records that expire
 
@@ -492,18 +467,20 @@ Give a record a time to live and it is gone once that has passed.
 Sessions, locks, caches and idempotency keys need no cleanup job then.
 
 ```rust
-db.put_with_ttl("sessions", tuple!["s-81f2"], session_json, Duration::from_secs(1800)).await?;
+db.put("sessions", key!["s-81f2"], session_json).ttl(Duration::from_secs(1800)).await?;
 
-let s = db.get("sessions", &tuple!["s-81f2"]).await?.unwrap();
-println!("until {:?} (ms since 1970)", s.expires_at_ms); // Some(..); None: never
+if let Some(s) = db.get("sessions", key!["s-81f2"]).await? {
+    println!("until {:?}", s.expires_at); // Some(SystemTime); None: never
+}
 ```
 
-`put_with_ttl` is the shorthand. In a `WriteOp::Put`, set `ttl_ms`, for
-example together with index keys, a condition, or in a transaction.
+The time counts from now, to the millisecond. One under a millisecond is
+refused, so that a time that was computed and has run out does not go
+unnoticed.
 
 - **Gone means gone.** From its expiry on, no read, scan or index lookup
   returns the record, its unique keys are free, a condition such as
-  `NotExists` holds again, and an `Add` starts from zero.
+  `NotExists` holds again, and an increment starts from zero.
 - **Timing.** The time is the cluster's: that of the leader's clock for a
   strong read or a write, which is as exact as the nodes' clocks agree.
   A read that is not strong goes by the time of the snapshot it reads, so
@@ -523,117 +500,117 @@ example together with index keys, a condition, or in a transaction.
 
   ```rust
   // Keep the session for another half hour.
-  db.set_ttl("sessions", tuple!["s-81f2"], Some(Duration::from_secs(1800))).await?;
+  db.set_ttl("sessions", key!["s-81f2"], Duration::from_secs(1800)).await?;
   // Keep it for good.
-  db.set_ttl("sessions", tuple!["s-81f2"], None).await?;
+  db.set_ttl("sessions", key!["s-81f2"], None).await?;
   ```
 
   A record that is missing or has expired is `NotFound`: nothing brings
   it back. The version stays as it is, so extending a record's life fails
-  nobody's `VersionIs` condition, and such a condition does not notice it
-  either. `WriteOp::SetTtl` does the same with a condition, in
-  `write_many` or in a transaction. On disk the whole record is written
+  nobody's `if_version`, and such a condition does not notice it
+  either. On disk the whole record is written
   again, so extend a large record's life now and then rather than on
   every use.
-- **Every `put` sets the expiry anew.** A `put` without a time to live
-  makes the record permanent. `AddKeys` and `RemoveKeys` leave the expiry
-  alone.
-- **`Add` starts a window.** With `ttl_ms`, an `Add` that creates the
+- **Writing the value sets the expiry anew.** A `put` or `update` without a
+  time to live makes the record permanent. Changes to index keys leave the
+  expiry alone.
+- **An increment starts a window.** With `ttl`, one that creates the
   record sets its expiry, and later ones do not extend it. That is a
   counter per time window, as for limiting requests:
 
 ```rust
 // At most 100 requests a minute: fails with OutOfRange past that.
-db.write(&WriteOp::Add {
-    keyspace: "limits".into(),
-    pk: tuple!["user-7"],
-    delta: 1,
-    min: None,
-    max: Some(100),
-    cond: None,
-    ttl_ms: Some(60_000),
-})
-.await?;
+db.increment("limits", key!["user-7"], 1)
+    .max(100)
+    .ttl(Duration::from_secs(60))
+    .await?;
 ```
 
-- **Locks.** A `Put` with `NotExists` and a time to live is a lock that
+- **Locks.** An `insert` with a time to live is a lock that
   frees itself if its holder dies. Count the time from before you sent
   the write, and stop work before it runs out. To keep the lock longer,
-  send a `SetTtl`, and to release it a `Delete`, each on condition that
-  its version is still yours.
+  use `set_ttl`, and to release it `delete`, each with `if_version` and the
+  version that is yours.
 
 ## Reading
 
 ### By key
 
 ```rust
-let user: Option<Record> = db.get("users", &tuple![1u64]).await?;
-let same = db.get_by("users", "by_email", &tuple!["alice@example.com"]).await?;
+let user: Option<Record> = db.get("users", key![1]).await?;
+let same = db.get("users", index_key("email", key!["ada@example.com"])).await?;
 ```
 
-A missing record is `Ok(None)`, not an error. `get_by` works only on a
-unique index; on a non-unique one it fails with `InvalidArgument`. For
+A missing record is `Ok(None)`, not an error. An `index_key` must be of a
+unique index; for a non-unique one it fails with `InvalidArgument`. For
 those, and for anything else that may match several records, scan.
 
 ### Scans
 
 A scan returns records in key order, either by primary key or through
-an index, between two bounds, one page at a time.
-
-The easiest way to build one is by prefix. This fetches every order of
-user 7 through the `by_user` index, 100 per page:
+an index, all from one snapshot. This reads user 7's orders:
 
 ```rust
-let mut req = ScanRequest::prefix("orders", Some("by_user"), tuple![7u64], 100);
-loop {
-    let page = db.scan(&req).await?;
-    for item in &page.items {
-        // item.key: the key that matched (here the index key)
-        // item.record: the whole record, with its primary key in item.record.pk
-    }
-    match page.cursor {
-        Some(c) => req.cursor = Some(c),
-        None => break,
-    }
+let mut orders = db.scan("orders").index_prefix("user", key![7]);
+while let Some(item) = orders.next().await? {
+    // item.key: the key that matched (here the index key)
+    // item.record: the whole record, with its primary key in item.record.pk
 }
 ```
 
-Pass `None` as the index to scan by primary key. For a range, fill in a
-`ScanRequest` yourself:
+What to scan is one of these; with none of them, it is the whole keyspace:
+
+| | Scans |
+|---|---|
+| `key_prefix(key![42])` | primary keys that begin with these components |
+| `key_range(start..end)` | primary keys within a range |
+| `index_prefix("status", key!["open"])` | keys of that index that begin with these components |
+| `index_range("status", start..end)` | keys of that index within a range |
+
+A prefix is made of whole components: `key!["open"]` is a prefix of
+`key!["open", 7]`, but not of `key!["opened"]`. A range is any of Rust's, such
+as `a..b`, `a..=b`, `a..`, or a pair of `Bound`s. `reverse()` goes from the
+last key to the first, and `limit(n)` ends the scan after `n` records:
 
 ```rust
-// Tenant 42's orders numbered 1000 up to, but not including, 2000, newest first.
-let req = ScanRequest {
-    keyspace: "orders".into(),
-    index: None,
-    start: Bound::Included(tuple![42u64, 1000u64]),
-    end: Bound::Excluded(tuple![42u64, 2000u64]),
-    reverse: true,
-    limit: 50,
-    cursor: None,
-};
+// Tenant 42's orders numbered 1000 up to, but not including, 2000: the last 50.
+let orders = db.scan("orders").key_range(key![42, 1000]..key![42, 2000]).reverse().limit(50);
 ```
+
+A web page that shows "the next 50" cannot keep a scan between requests. For
+that, `page` returns one page, with a cursor to send along and continue from:
+
+```rust
+let orders = db.scan("orders").key_prefix(key![42]).limit(50);
+let first = orders.page(None).await?;
+let next = orders.page(first.cursor).await?;
+```
+
+A `cursor` of `None` says that there is no more. `cursor.as_bytes()` gives the
+bytes to store, and `ScanCursor::from(bytes)` takes them back. The scan that
+continues must ask for the same as the one that began.
 
 Bounds can be shorter than the keys they bound, and then they act on
 prefixes:
 
 | Bound | Admits |
 |---|---|
-| `start: Included(t)` | every key at or after `t`, including keys that extend `t` |
-| `start: Excluded(t)` | every key after `t` and after all keys that extend `t` |
-| `end: Included(t)` | every key at or before `t`, and every key that extends `t` |
-| `end: Excluded(t)` | every key before `t` (so no key that extends `t`) |
-| `Unbounded` | no limit on that side |
+| from `Included(t)`: `t..` | every key at or after `t`, including keys that extend `t` |
+| from `Excluded(t)` | every key after `t` and after all keys that extend `t` |
+| to `Included(t)`: `..=t` | every key at or before `t`, and every key that extends `t` |
+| to `Excluded(t)`: `..t` | every key before `t` (so no key that extends `t`) |
+| `Unbounded`: `..` | no limit on that side |
 
-So `start: Included((42))`, `end: Included((42))` is "everything that
-starts with 42", which is exactly what `ScanRequest::prefix` builds.
+So `key![42]..=key![42]` is "everything that starts with 42", which is exactly
+what `key_prefix(key![42])` means.
 
 A few details:
 
-- `limit` is the most records per page, from 1 to 1000. A page also
-  stops at 4 MiB or after 1000 expired records, and may hold fewer
-  records than the limit, or none; only a missing `cursor` means the scan
-  is done.
+- `next` fetches records a page at a time, as they are asked for. After an
+  error it can be called again, and goes on where it was. The client's timeout
+  is for each fetch, not for the scan.
+- A page from `page` holds `limit` records, 100 if unset, and fewer only if it
+  is the last.
 - Scanning a non-unique index returns one item per index entry, in
   order of index key, then primary key. A record with several keys in
   the range appears once for each.
@@ -652,79 +629,73 @@ A single write is already atomic. Reach for a transaction when several
 records must change together: an order placed and stock taken, money
 moved between two accounts, a record and a lookup record kept in step.
 
-A transaction is a list of conditions and a list of writes, sent as one
-request. If every condition holds, the writes are applied in order, all
+A transaction is a list of requirements and a list of writes, sent as one
+request. If every requirement holds, the writes are applied in order, all
 together or not at all. It may span any keyspaces, including ones in
 different ranges.
 
 ```rust
-let order = Txn {
-    conditions: vec![TxnCondition {
-        keyspace: "users".into(),
-        target: Target::Pk(tuple![1u64]),
-        cond: Condition::Exists,
-    }],
-    ops: vec![
-        WriteOp::Add { keyspace: "stock".into(), pk: tuple!["widget"],
-                       delta: -1, min: Some(0), max: None, cond: None, ttl_ms: None },
-        WriteOp::Put { keyspace: "orders".into(), pk: tuple![1u64, 1001u64],
-                       value: order_json,
-                       keys: Some(vec![IndexKey::new("by_user", tuple![1u64])]),
-                       cond: Some(Condition::NotExists), ttl_ms: None },
-    ],
-};
-match db.txn(&order).await? {
-    TxnOutcome::Committed(outcomes) => { /* one WriteOutcome per op, in order */ }
-    TxnOutcome::Aborted(failed) => {
-        for (part, err) in failed {
-            match part {
-                TxnPart::Condition(i) => println!("condition {i} failed: {err}"),
-                TxnPart::Op(i) => println!("operation {i} failed: {err}"),
+let order = db
+    .txn()
+    .require("users", key![1], Condition::Exists)
+    .op(Op::increment("stock", key!["widget"], -1).min(0))
+    .op(Op::insert("orders", key![1, 1001], order_json).index_key("user", key![1]))
+    .await;
+match order {
+    Ok(outcomes) => { /* one WriteOutcome per op, in order */ }
+    Err(Error::Aborted(failed)) => {
+        for f in failed {
+            match f.part {
+                TxnPart::Requirement(i) => println!("requirement {i} failed: {}", f.error),
+                TxnPart::Op(i) => println!("operation {i} failed: {}", f.error),
             }
         }
     }
+    Err(e) => return Err(e), // it did not get an answer: see Errors
 }
 ```
 
+- **`require`** names a record, by primary key or by an `index_key` in a unique
+  index, and a `Condition` on it: `VersionIs(v)`, `ValueIs(bytes)`, `Exists` or
+  `NotExists`. The transaction need not write that record.
+- **`op`** takes any of the [writes](#writing), made with `Op` in place of `db`
+  and with the same options. They are applied in the order they are added.
+
 How it decides:
 
-1. All conditions are checked first, against the state before the
+1. All requirements are checked first, against the state before the
    transaction. If any fails, the transaction aborts and lists every
-   failed condition, each as `ConditionFailed` with the record's current
+   failed one, each as `ConditionFailed` with the record's current
    version.
 2. Otherwise the operations run in order, each seeing the effects of
    those before it, each with its own condition. If one fails (its
-   condition, a unique index, an add out of bounds), the transaction
+   condition, a unique index, an increment out of bounds), the transaction
    aborts and names that operation and its error.
 3. Otherwise everything is applied, and you get one outcome per
    operation.
 
-An abort is a normal `Ok` result, not an error: nothing was applied,
-and the result tells you why. A transaction of conditions alone is
+An abort is an error, `Error::Aborted`, so that it cannot be missed: nothing
+was applied, and it tells you why. A transaction of requirements alone is
 allowed, and checks several records at one moment. An empty transaction
 is refused.
 
 Transactions are not interactive. You cannot read inside one and decide
 what to write. Instead, read first, then send the transaction with
-conditions saying that what you read has not changed, usually
+requirements saying that what you read has not changed, usually
 `VersionIs` on each record you based a decision on. If one has changed,
 the transaction aborts and you read again, as in the compare-and-set
 loop above. A version does not cover the record's time to live. Nothing
 is locked while your application thinks.
 
-A condition can also find its record by a unique index key instead of
-the primary key:
+A requirement can also find its record by a key in a unique index:
 
 ```rust
-TxnCondition {
-    keyspace: "users".into(),
-    target: Target::Unique { index: "by_email".into(), key: tuple!["alice@example.com"] },
-    cond: Condition::NotExists, // the email is still free
-}
+// The email is still free.
+.require("users", index_key("email", key!["ada@example.com"]), Condition::NotExists)
 ```
 
-A transfer between two accounts needs no read at all: two `Add`
-operations, the debit with `min: Some(0)`. Concurrent transfers on the
+A transfer between two accounts needs no read at all: two increments, the
+debit with `min(0)`. Concurrent transfers on the
 same account then never conflict.
 
 Cost: a transaction within one range costs about as much as a single
@@ -757,13 +728,13 @@ You pick a mode per handle:
 
 ```rust
 let session = db.with_read_mode(ReadMode::Session);
-let user = session.get("users", &alice).await?;
+let user = session.get("users", key![1]).await?;
 
 let relaxed = db.with_read_mode(ReadMode::Bounded(Duration::from_secs(5)));
-let level = relaxed.get("stock", &tuple!["widget"]).await?;
+let level = relaxed.get("stock", key!["widget"]).await?;
 ```
 
-The mode applies to `get`, `get_by`, `scan` and `get_many`. Writes are
+The mode applies to `get`, `scan` and `get_many`. Writes are
 unaffected.
 
 ```mermaid
@@ -785,16 +756,16 @@ for `AsOf`, waits briefly), all within the call's deadline.
 
 "This client" in `Session` mode means the `Client` you connected and
 every handle cloned from it: what any of them writes or reads, the
-others' `Session` reads see. A separate `connect_cluster` call starts a
+others' `Session` reads see. A separate `connect` call starts a
 separate session. If two processes must see each other's writes, use
 strong reads.
 
 Each response carries the timestamp it was served at, and the client
 tracks the latest one it has seen; `db.session_ts()` returns it. A scan
 page reports its snapshot in `page.ts`. Either can go into `AsOf`.
-Timestamps are 64 bits: wall-clock milliseconds in the high 48 bits and
-a counter in the low 16, so `zeta_core::hlc::from_millis(ms)` turns a
-wall-clock time into one. Recent history is kept for about 30 seconds;
+A `Timestamp` is a wall-clock time in milliseconds with a counter within the
+millisecond: `Timestamp::at(system_time)` makes one of a `SystemTime`, and
+`ts.time()` goes back. To store one, convert it to and from a `u64`. Recent history is kept for about 30 seconds;
 an `AsOf` read further back fails with `SnapshotExpired`.
 
 ### Reading from your own zone
@@ -829,7 +800,7 @@ ties them together, and the anomaly cannot happen.
 
 Networks lose messages. When a write is sent and no answer comes back,
 the write may have been applied or not, and blindly sending it again
-could apply it twice: two orders, or an `add` counted twice.
+could apply it twice: two orders, or an increment counted twice.
 
 The client handles this for you within a call. Each `Client` opens a
 session with the cluster, and every write and transaction it sends
@@ -873,11 +844,11 @@ again.
 
 After an `UnknownOutcome`, your own retry is a new request, which the
 server cannot match to the old one. Make it safe with a condition: an
-insert with `NotExists` fails harmlessly if the first attempt landed,
-and an update with `VersionIs` does the same. Or read the record to find
-out. A `set_ttl` can simply be sent again. Be careful with `add` here,
-which is not naturally repeatable: read the record, or put the add in a
-transaction with a condition that only the first attempt could satisfy.
+`insert` fails harmlessly if the first attempt landed,
+and an `update` with `if_version` does the same. Or read the record to find
+out. A `set_ttl` can simply be sent again. Be careful with `increment`
+here, which is not naturally repeatable: read the record, or put it in a
+transaction with a requirement that only the first attempt could satisfy.
 
 ## Change feeds
 
@@ -893,28 +864,21 @@ record between two watermarks may arrive as one event with the final
 state.
 
 ```rust
-let mut sub = db
-    .subscribe(&["orders", "stock"], Bound::Unbounded, Bound::Unbounded,
-               SubscribeFrom::Beginning)
-    .await?;
+let mut sub = db.subscribe(["orders", "stock"], SubscribeFrom::Beginning).await?;
 loop {
     match sub.next().await {
-        Ok(Event::Change { keyspace, pk, record, .. }) => match record {
-            Some(r) => my_store.upsert(&keyspace, &pk, &r),
-            None => my_store.delete(&keyspace, &pk),
+        Ok(Event::Change(c)) => match c.record {
+            Some(r) => my_store.upsert(&c.keyspace, &c.pk, &r),
+            None => my_store.delete(&c.keyspace, &c.pk),
         },
-        Ok(Event::Watermark { ts, cursor }) => {
-            // my_store now matches Zeta exactly as of ts.
-            my_store.commit_with_cursor(&cursor);
+        Ok(Event::Watermark(w)) => {
+            // my_store now matches Zeta exactly as of w.ts.
+            my_store.commit_with_cursor(w.cursor.as_bytes());
         }
         Err(Error::CursorExpired) => {
             my_store.clear();
-            sub = db.subscribe(&["orders", "stock"], Bound::Unbounded, Bound::Unbounded,
-                               SubscribeFrom::Beginning).await?;
+            sub = db.subscribe(["orders", "stock"], SubscribeFrom::Beginning).await?;
         }
-        // next() resumes where it was.
-        Err(Error::Unavailable(_) | Error::DeadlineExceeded | Error::Overloaded { .. }
-            | Error::SnapshotExpired) => continue,
         Err(e) => return Err(e), // a bad request: the keyspace, the cursor
     }
 }
@@ -929,14 +893,13 @@ flowchart TD
     Apply --> Next
     Next -- "Watermark" --> Save["your copy is exact as of ts:<br/>save the cursor with it"]
     Save --> Next
-    Next -- "Unavailable, DeadlineExceeded,<br/>Overloaded or SnapshotExpired" --> Next
     Next -- "CursorExpired" --> Reset["clear your copy,<br/>subscribe from Beginning"]
     Reset --> Next
 ```
 
 ### Watermarks
 
-From time to time a `Watermark { ts, cursor }` arrives. Once you have
+From time to time a `Watermark` arrives, with a timestamp `ts`. Once you have
 applied every event before it, your copy holds the subscribed keyspaces
 exactly as they were at timestamp `ts`, consistent across all of them,
 even when a transaction wrote to several. Between watermarks your copy
@@ -944,11 +907,11 @@ may be part way through a change; at a watermark it is exact.
 
 The delete of an [expired record](#records-that-expire) arrives some time
 after its expiry. Until then your copy still holds the record. If that
-matters, leave out the records whose `expires_at_ms` is at or before the
-watermark's time in milliseconds, which is `ts >> 16`.
+matters, leave out the records whose `expires_at` is at or before the
+watermark's time, which is `w.ts.time()`.
 
 A change of a record's time to live arrives as a `Change` with the
-version you already have and a new `expires_at_ms`. So do not skip a
+version you already have and a new `expires_at`. So do not skip a
 change because its version is not new.
 
 With `SubscribeFrom::Beginning`, the full current state arrives before
@@ -961,25 +924,24 @@ the first watermark. Until it arrives, your copy is incomplete.
 | `Beginning` | Every live record, then every change. For building a copy from nothing. |
 | `Now` | Only changes from now on. A watermark comes at once, marking the start; you hold nothing yet. |
 | `Timestamp(ts)` | Every record whose state changed after `ts`, at its latest state, then every change. |
-| `Cursor(bytes)` | Picks up just after the event or watermark that gave the cursor. |
+| `Cursor(cursor)` | Picks up just after the event or watermark that gave the cursor. |
 
-`start` and `end` narrow the feed to a range of primary keys, with the
-same prefix rules as a scan. To follow one tenant:
+`key_prefix` and `key_range` narrow the feed to some primary keys, with the
+same rules as in a scan. To follow one tenant:
 
 ```rust
-let t = tuple![42u64];
-let sub = db.subscribe(&["orders"], Bound::Included(t.clone()), Bound::Included(t),
-                       SubscribeFrom::Now).await?;
+let sub = db.subscribe(["orders"], SubscribeFrom::Now).key_prefix(key![42]).await?;
 ```
 
 ### Resuming after a restart
 
-Every event has a cursor (`event.cursor()`). Store it together with
+Every event has a `cursor`, which is bytes that you can store:
+`cursor.as_bytes()`, and back with `Cursor::from(bytes)`. Store it together with
 what the events built, in one transaction of your own store; saving it
 at each watermark is the simplest. On restart, subscribe with
-`SubscribeFrom::Cursor(saved)`, the same keyspaces and the same key
-bounds. A cursor does not record the bounds, and other bounds would
-miss what the first ones left out.
+`SubscribeFrom::Cursor(saved)`, the same keyspaces and the same primary
+keys. A cursor does not record the keys, and others would miss what the
+first left out.
 
 Delivery is at least once: after a resume, you may see some events
 again. That is harmless when you apply events as "set this record to
@@ -987,11 +949,10 @@ this state", which is why events carry state and not diffs.
 
 ### Errors and expiry
 
-- `next()` waits out overload by itself, for up to the client's timeout.
-  After `Overloaded`, `Unavailable`, `DeadlineExceeded` or
-  `SnapshotExpired`, call it again: the subscription is still where it
-  was.
-- Other errors are permanent: a keyspace that does not exist or keeps
+- `next()` waits for an event however long it takes, also while no node can be
+  reached or the servers are busy. To wait less, put it in
+  `tokio::time::timeout`: ending it early loses nothing.
+- The errors it returns need you: a keyspace that does not exist or keeps
   no change feed (`InvalidArgument`), or a cursor taken for other
   keyspaces.
 - Deletions are remembered for a day by default (the cluster may keep
@@ -1005,8 +966,7 @@ this state", which is why events carry state and not diffs.
 The server keeps no state per subscriber. The client reads the feed a
 page at a time from any replica and polls, waiting up to 200 ms between
 polls while nothing changes, so a change arrives within about that
-time. For full control, `db.changes(&ChangesRequest)` reads one page of
-one keyspace's feed directly; `subscribe` is built on it.
+time.
 
 ## Bulk operations
 
@@ -1016,69 +976,79 @@ as a whole; use a transaction for that.
 ```rust
 // Up to 1000 records of one keyspace, all at one snapshot, in the order
 // asked; None where a record is missing. Uses the handle's read mode.
-let users = db.get_many("users", &[tuple![1u64], tuple![2u64]]).await?;
+let users = db.get_many("users", &[key![1], key![2]]).await?;
 
 // Up to 1000 single writes, in any keyspaces, each with its own result.
-let results = db.write_many(&ops).await?;
+let results = db.write_many(ops).await?;
 for r in results {
     r?; // a failed condition fails that write alone
 }
 
 // Any number of writes: batches of 1000, a few at once.
-let written = db.load(rows.into_iter().map(|r| WriteOp::Put { /* ... */ })).await?;
+let written = db.load(rows.map(|r| Op::put("orders", r.key, r.value))).await?;
 
 // Every order of tenant 42.
-let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
+let deleted = db.delete_prefix("orders", key![42]).await?;
 ```
 
+The writes are those of a transaction: `Op::put(…)` and so on. To mix kinds in
+one list, turn each into an `Op`: `Op::from(Op::delete("orders", key![1]))`.
+
 - `write_many` returns `Ok` with one `Result` per write, each with the
-  meaning it has for a single write. The outer error is for a call that
-  sent no write (a batch over 1000, no node to ask where a keyspace is).
+  meaning it has for a single write. The outer error is only for a batch over
+  1000, of which none was sent.
   Each write in a batch is applied at most once, like a single write,
   even when the client sends the batch again. The writes run in no
   particular order, not even two of the same record. A batch may be of
   any total size: the client splits it into several requests, which
   share the call's deadline.
-- `load` stops at the first write that fails and returns its error. The
-  writes before it, and some after it, may have been applied. On
+- `load` stops at the first write that fails, with a `LoadError`: the
+  `position` of the write, its `error`, and how many are known to be
+  `written`. Those are the writes before it and maybe some after it. On
   success it returns how many it wrote. Loaded records go through the
   same path as any write: indexes and change feeds see them as usual.
-- `delete_range(keyspace, start, end)` takes the bounds of a scan;
-  `delete_prefix` is the prefix case. They delete in steps of up to
+- `delete_range(keyspace, range)` takes a range as a scan does;
+  `delete_prefix` is the prefix case, and refuses an empty prefix, which would
+  delete everything (`delete_range` with `..` does). They delete in steps of up to
   1000 records, so other writes are not held up, and return how many
-  they deleted (too few if a step had to be tried again). Neither is
+  they deleted (too few if a step had to be tried again), also in the
+  `DeleteError` they fail with. Neither is
   atomic: a record written into the range while it runs may survive, and
   a reader may see part of the deletion.
 
 ## Managing nodes
 
+`db.admin()` manages the cluster rather than its data:
+
 | Call | What it does |
 |---|---|
-| `db.nodes()` | Lists the cluster's nodes: `slot`, `addr`, `zone`, and whether each is `removed`, a `member` and `live`. |
-| `db.remove_nodes(&[slot])` | Takes nodes out for good. Their copies of the data move elsewhere, one change at a time. Refused if the nodes left would not hold a live majority. |
-| `db.admit_nodes(&[slot])` | Lets removed nodes back in. They return with empty data, as new replicas. |
-| `db.evacuate_zone(zone)` | Removes every node of a zone. |
+| `nodes()` | Lists the cluster's nodes: `slot`, `addr`, `zone`, and whether each is `removed`, a `member` and `live`. |
+| `remove_nodes(&[slot])` | Takes nodes out for good. Their copies of the data move elsewhere, one change at a time. Refused if the nodes left would not hold a live majority. |
+| `admit_nodes(&[slot])` | Lets removed nodes back in. They return with empty data, as new replicas. |
+| `evacuate_zone(zone)` | Removes every node of a zone. |
 
 Each returns the list of nodes after the change. A change is not sent
 again once it may have been made: if its answer is lost, it fails with
-`UnknownOutcome`, and `db.nodes()` shows what happened. The `zeta` command
+`UnknownOutcome`, and `nodes()` shows what happened. The `zeta` command
 does the same from a shell; see [running a Zeta cluster](cluster.md).
 
 ## Errors
 
-Every call returns `Result<_, zeta_core::Error>`. The errors fall into
-a few groups:
+Calls fail with `zeta_client::Error`. (`load` and the range deletes have errors
+of their own, which hold one; `?` turns them into it.) They fall into a few
+groups:
 
 | Error | Meaning | What to do |
 |---|---|---|
 | `ConditionFailed { current_version }` | A condition did not hold. Nothing changed. | Application logic: read again and retry, or report a conflict. |
 | `UniqueViolation { index }` | The write would give a second record the same key in a unique index. Nothing changed. | Application logic, e.g. "email already taken". |
-| `OutOfRange { value }` | An `add` would leave its bounds. Carries the value before it. Nothing changed. | Application logic, e.g. "out of stock". |
-| `NotFound` | `update`, `AddKeys`, `RemoveKeys` or `SetTtl` on a record that does not exist, or has expired. | Application logic. |
+| `Aborted(failed)` | A transaction did nothing, because of the parts listed. | Look at each part's `error`. |
+| `OutOfRange { value }` | An `increment` would leave its bounds. Carries the value before it. Nothing changed. | Application logic, e.g. "out of stock". |
+| `NotFound` | `update`, `add_index_keys`, `remove_index_keys` or `set_ttl` on a record that does not exist, or has expired. | Application logic. |
 | `KeyspaceNotFound`, `IndexNotFound` | No keyspace or index of that name. | Create it, or fix the name. |
 | `InvalidArgument`, `LimitExceeded(name)` | A malformed request, or one over a [limit](#limits), named in the error. | Fix the request. |
 | `AlreadyExists` | A keyspace or index of that name exists with another definition, or `insert` found a record. | Fix the schema; for a record, application logic. |
-| `Overloaded { retry_after_ms }` | The node is shedding load; the request did not run. A node with too many requests in hand, or too many client connections, gives no `retry_after_ms`; pacing does. | Back off, for `retry_after_ms` if given, and retry. |
+| `Overloaded { retry_after }` | The node is shedding load; the request did not run. A node with too many requests in hand, or too many client connections, gives no `retry_after`; pacing does. | Back off, for `retry_after` if given, and retry. |
 | `DeadlineExceeded` | The deadline passed. For a write, it was not applied. | Retry, perhaps with a longer deadline. |
 | `Unavailable` | The cluster could not be reached in time. For a write, it was not applied. | Retry. |
 | `UnknownOutcome` | A write was sent and no answer came: it may or may not have been applied. | See [unknown outcomes](#retries-sessions-and-unknown-outcomes): read to find out, or retry with a condition. |
@@ -1087,7 +1057,7 @@ a few groups:
 | `CursorExpired` | A change feed cursor older than the deletions kept. | Clear the copy and subscribe from `Beginning`. |
 | `Storage`, `Corruption` | A fault on the server. | Report it; the cluster should fail over. |
 
-The first four are answers, not failures: the database did what you
+The first five are answers, not failures: the database did what you
 asked and said no. Failovers, redirects, expired sessions and lost
 answers within the deadline are handled by the client and never reach
 your code. Overload does reach it: the client sends an overloaded

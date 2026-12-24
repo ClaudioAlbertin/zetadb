@@ -1,46 +1,91 @@
 //! Following a change feed (R-CDC-1).
 
 use std::collections::VecDeque;
-use std::ops::Bound;
+use std::future::IntoFuture;
+use std::ops::{Bound, RangeBounds};
 use std::time::{Duration, Instant};
 
-use zeta_core::{ChangesFrom, ChangesPage, ChangesRequest, Error, Record, Tuple};
+use zeta_core::{ChangesFrom, ChangesPage, ChangesRequest, Error as Core, Tuple};
 
-use super::Client;
-use super::route::{MAX_RETRY_WAIT, RETRY_PAUSE};
+use crate::raw::{MAX_RETRY_WAIT, RETRY_PAUSE};
+use crate::reads::with_prefix;
+use crate::{Call, Client, Error, Record, Timestamp};
 
 impl Client {
-    /// Subscribe to the change feeds of `keyspaces`, within primary-key
-    /// bounds `start` and `end` (R-CDC-1). See [`Subscription`]. A cursor
-    /// resumes the same keyspaces with the same bounds: it does not record
-    /// them, and other bounds would miss what the first left out.
-    /// `Now` starts with a watermark at once, which only marks the
-    /// position: the consumer holds nothing yet.
-    pub async fn subscribe(
+    /// Subscribe to the change feeds of one or more keyspaces, each named
+    /// once:
+    ///
+    /// ```no_run
+    /// # use zeta_client::*;
+    /// # async fn f(db: Client) -> Result<(), Error> {
+    /// let mut sub = db.subscribe(["orders"], SubscribeFrom::Beginning).await?;
+    /// loop {
+    ///     match sub.next().await? {
+    ///         Event::Change(c) => println!("{} is now {:?}", c.pk, c.record),
+    ///         Event::Watermark(w) => println!("complete as of {}", w.ts),
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    pub fn subscribe(
         &self,
-        keyspaces: &[&str],
-        start: Bound<Tuple>,
-        end: Bound<Tuple>,
+        keyspaces: impl IntoIterator<Item = impl Into<String>>,
         from: SubscribeFrom,
-    ) -> Result<Subscription, Error> {
-        let mut names: Vec<String> = keyspaces.iter().map(|k| k.to_string()).collect();
+    ) -> Subscribe {
+        Subscribe {
+            client: self.clone(),
+            keyspaces: keyspaces.into_iter().map(Into::into).collect(),
+            from,
+            start: Bound::Unbounded,
+            end: Bound::Unbounded,
+        }
+    }
+}
+
+/// A subscription to begin: see [`Client::subscribe`].
+#[must_use = "a subscription begins when this is awaited"]
+pub struct Subscribe {
+    client: Client,
+    keyspaces: Vec<String>,
+    from: SubscribeFrom,
+    start: Bound<Tuple>,
+    end: Bound<Tuple>,
+}
+
+impl Subscribe {
+    /// Only records whose primary keys begin with these components.
+    pub fn key_prefix(self, prefix: Tuple) -> Self {
+        self.key_range(with_prefix(prefix))
+    }
+
+    /// Only records whose primary keys lie within a range, as in
+    /// [`Scan::key_range`](crate::Scan::key_range).
+    pub fn key_range(mut self, range: impl RangeBounds<Tuple>) -> Self {
+        self.start = range.start_bound().cloned();
+        self.end = range.end_bound().cloned();
+        self
+    }
+
+    async fn begin(self) -> Result<Subscription, Error> {
+        let mut names = self.keyspaces;
+        let given = names.len();
         names.sort();
         names.dedup();
-        if names.is_empty() || names.len() != keyspaces.len() || names.len() > u16::MAX as usize {
+        if names.is_empty() || names.len() != given || names.len() > u16::MAX as usize {
             return Err(Error::InvalidArgument(
                 "subscribe to one or more distinct keyspaces".into(),
             ));
         }
-        let froms = match from {
+        let froms = match self.from {
             SubscribeFrom::Beginning => vec![ChangesFrom::Beginning; names.len()],
-            SubscribeFrom::Timestamp(t) => vec![ChangesFrom::Timestamp(t); names.len()],
+            SubscribeFrom::Timestamp(t) => vec![ChangesFrom::Timestamp(t.into()); names.len()],
             SubscribeFrom::Now => vec![ChangesFrom::Now; names.len()],
-            SubscribeFrom::Cursor(c) => decode_subscription(&c, &names)?,
+            SubscribeFrom::Cursor(c) => decode_subscription(&c.0, &names)?,
         };
         let mut sub = Subscription {
-            client: self.clone(),
-            start,
-            end,
+            client: self.client,
+            start: self.start,
+            end: self.end,
             feeds: names
                 .into_iter()
                 .zip(froms)
@@ -72,45 +117,74 @@ impl Client {
     }
 }
 
-/// Where a subscription starts (R-CDC-1).
+impl IntoFuture for Subscribe {
+    type Output = Result<Subscription, Error>;
+    type IntoFuture = Call<Subscription>;
+
+    fn into_future(self) -> Call<Subscription> {
+        Box::pin(self.begin())
+    }
+}
+
+/// Where a subscription starts.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SubscribeFrom {
     /// Every live record, then every change after them.
     Beginning,
-    /// Changes from now on.
+    /// Only changes from now on. It starts with a watermark at once, which
+    /// only marks the position: the consumer holds nothing yet.
     Now,
-    /// Every record that changed after this commit timestamp.
-    Timestamp(u64),
-    /// Just after the event or watermark that gave this cursor, for the
-    /// same keyspaces (R-CDC-4).
-    Cursor(Vec<u8>),
+    /// Every record that changed after this, then every change after them.
+    Timestamp(Timestamp),
+    /// Just after the event that gave the cursor. The subscription must be
+    /// for the same keyspaces and primary keys: a cursor does not record the
+    /// keys, and others would miss what the first left out.
+    Cursor(Cursor),
+}
+
+/// A position in a subscription, to resume from. It is opaque, and can be
+/// stored, as bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor(Vec<u8>);
+
+impl Cursor {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for Cursor {
+    fn from(b: Vec<u8>) -> Cursor {
+        Cursor(b)
+    }
 }
 
 /// What a subscription delivers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// A record's latest state, committed at `ts`; `record` is `None`
-    /// once deleted (R-CDC-2).
-    Change {
-        keyspace: String,
-        pk: Tuple,
-        ts: u64,
-        record: Option<Record>,
-        cursor: Vec<u8>,
-    },
-    /// Once every event before it is applied, the subscribed keyspaces
-    /// within the bounds are exactly as the database was at `ts`
-    /// (R-CDC-3).
-    Watermark { ts: u64, cursor: Vec<u8> },
+    Change(Change),
+    Watermark(Watermark),
 }
 
-impl Event {
-    /// Where to resume from just after this event (R-CDC-4).
-    pub fn cursor(&self) -> &[u8] {
-        match self {
-            Event::Change { cursor, .. } | Event::Watermark { cursor, .. } => cursor,
-        }
-    }
+/// A record's latest state, committed at `ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub keyspace: String,
+    pub pk: Tuple,
+    pub ts: Timestamp,
+    /// `None` once the record is deleted.
+    pub record: Option<Record>,
+    /// Where to resume from just after this change.
+    pub cursor: Cursor,
+}
+
+/// Once every event before it is applied, the subscribed keyspaces, within
+/// the keys subscribed to, are exactly as the database was at `ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Watermark {
+    pub ts: Timestamp,
+    /// Where to resume from just after it.
+    pub cursor: Cursor,
 }
 
 /// Feed entries a page visits at most.
@@ -120,11 +194,10 @@ const FEED_PAGE: u32 = 256;
 const MAX_FEED_POLL: Duration = Duration::from_millis(200);
 
 /// The format of a subscription's cursor.
-pub(super) const SUBSCRIPTION_CURSOR: u8 = 1;
+const SUBSCRIPTION_CURSOR: u8 = 1;
 
-/// A stream of change events and watermarks over one or more keyspaces
-/// (R-CDC-1..4), read a page at a time from any replica, one keyspace
-/// after another. The server keeps no state for it (R-CDC-7): its
+/// A stream of changes and watermarks over one or more keyspaces, read a
+/// page at a time from any replica. The server keeps no state for it: its
 /// position is the cursor of the last event taken.
 ///
 /// Each keyspace's feed advances in rounds. With several keyspaces, every
@@ -135,7 +208,7 @@ pub struct Subscription {
     client: Client,
     start: Bound<Tuple>,
     end: Bound<Tuple>,
-    pub(super) feeds: Vec<Feed>,
+    feeds: Vec<Feed>,
     events: VecDeque<Event>,
     /// Where the current round ends, for every keyspace.
     target: Option<u64>,
@@ -147,20 +220,22 @@ pub struct Subscription {
     idle: Duration,
 }
 
-pub(super) struct Feed {
+struct Feed {
     keyspace: String,
-    pub(super) from: ChangesFrom,
+    from: ChangesFrom,
     /// The watermark of its last round.
-    pub(super) watermark: Option<u64>,
+    watermark: Option<u64>,
     /// The resolved timestamp last reported for its range.
-    pub(super) resolved: u64,
+    resolved: u64,
     /// Whether it finished the current round.
     done: bool,
 }
 
 impl Subscription {
-    /// The next event; waits for one, polling the feeds. After an error
-    /// it can be called again: the subscription is where it was.
+    /// The next event. It waits for one, also while no node can be reached,
+    /// or those that can are too busy. An error is one that needs the caller,
+    /// such as [`Error::CursorExpired`], after which only a new subscription
+    /// from the beginning has everything. Dropping the future loses nothing.
     pub async fn next(&mut self) -> Result<Event, Error> {
         loop {
             if let Some(e) = self.events.pop_front() {
@@ -169,11 +244,17 @@ impl Subscription {
             if !self.idle.is_zero() {
                 tokio::time::sleep(self.idle).await;
             }
-            let found = self.step().await?;
-            self.idle = if found {
-                Duration::ZERO
-            } else {
-                (self.idle * 2).clamp(Duration::from_millis(5), MAX_FEED_POLL)
+            self.idle = match self.step().await {
+                Ok(true) => Duration::ZERO,
+                Ok(false) => (self.idle * 2).clamp(Duration::from_millis(5), MAX_FEED_POLL),
+                // These go away by themselves.
+                Err(
+                    Error::Unavailable(_)
+                    | Error::DeadlineExceeded
+                    | Error::Overloaded { .. }
+                    | Error::SnapshotExpired,
+                ) => MAX_FEED_POLL,
+                Err(e) => return Err(e),
             };
         }
     }
@@ -199,13 +280,13 @@ impl Subscription {
             .is_none_or(|w| self.feeds[i].watermark != Some(w));
         for c in page.changes {
             let cursor = self.cursor_with(i, &ChangesFrom::Cursor(c.cursor));
-            self.events.push_back(Event::Change {
+            self.events.push_back(Event::Change(Change {
                 keyspace: self.feeds[i].keyspace.clone(),
                 pk: c.pk,
-                ts: c.ts,
-                record: c.record,
+                ts: c.ts.into(),
+                record: c.record.map(Record::from),
                 cursor,
-            });
+            }));
             found = true;
         }
         let f = &mut self.feeds[i];
@@ -222,7 +303,9 @@ impl Subscription {
         {
             self.emitted = w;
             let cursor = self.cursor_with(0, &self.feeds[0].from.clone());
-            self.events.push_back(Event::Watermark { ts: w, cursor });
+            let ts = w.into();
+            self.events
+                .push_back(Event::Watermark(Watermark { ts, cursor }));
             found = true;
         }
         Ok(found)
@@ -253,7 +336,7 @@ impl Subscription {
 
     /// One page of keyspace `i`, retried while the servers are busy, for
     /// as long as the client lets a request take.
-    pub(super) async fn page(&self, i: usize, upto: Option<u64>) -> Result<ChangesPage, Error> {
+    async fn page(&self, i: usize, upto: Option<u64>) -> Result<ChangesPage, Error> {
         let req = ChangesRequest {
             keyspace: self.feeds[i].keyspace.clone(),
             start: self.start.clone(),
@@ -262,26 +345,26 @@ impl Subscription {
             limit: FEED_PAGE,
             upto,
         };
-        let deadline = Instant::now() + self.client.timeout;
+        let deadline = Instant::now() + self.client.raw.timeout;
         loop {
-            let r = self.client.changes(&req).await;
+            let r = self.client.raw.changes(&req).await;
             let wait = match &r {
                 // The history moved on as the round continued: again.
-                Err(Error::SnapshotExpired) => RETRY_PAUSE,
-                Err(Error::Overloaded { retry_after_ms }) => retry_after_ms
+                Err(Core::SnapshotExpired) => RETRY_PAUSE,
+                Err(Core::Overloaded { retry_after_ms }) => retry_after_ms
                     .map_or(RETRY_PAUSE, |ms| Duration::from_millis(ms.into()))
                     .min(MAX_RETRY_WAIT),
-                _ => return r,
+                _ => return Ok(r?),
             };
             if Instant::now() + wait >= deadline {
-                return r;
+                return Ok(r?);
             }
             tokio::time::sleep(wait).await;
         }
     }
 
     /// The subscription's cursor, with keyspace `i` at `at`.
-    fn cursor_with(&self, i: usize, at: &ChangesFrom) -> Vec<u8> {
+    fn cursor_with(&self, i: usize, at: &ChangesFrom) -> Cursor {
         let mut v = vec![SUBSCRIPTION_CURSOR];
         v.extend_from_slice(&(self.feeds.len() as u16).to_be_bytes());
         for (k, f) in self.feeds.iter().enumerate() {
@@ -290,7 +373,7 @@ impl Subscription {
             v.extend_from_slice(f.keyspace.as_bytes());
             match from {
                 ChangesFrom::Beginning => v.push(0),
-                // Invariant: `subscribe` replaces `now` before any event.
+                // Invariant: `begin` replaces `now` before any event.
                 ChangesFrom::Now => unreachable!("no cursor is taken at now"),
                 ChangesFrom::Timestamp(t) => {
                     v.push(2);
@@ -303,13 +386,13 @@ impl Subscription {
                 }
             }
         }
-        v
+        Cursor(v)
     }
 }
 
 /// Each keyspace's position in a subscription cursor, in the order of
 /// `names` (sorted), which must be the keyspaces it was taken for.
-pub(super) fn decode_subscription(c: &[u8], names: &[String]) -> Result<Vec<ChangesFrom>, Error> {
+fn decode_subscription(c: &[u8], names: &[String]) -> Result<Vec<ChangesFrom>, Error> {
     let bad = || Error::InvalidArgument("bad subscription cursor".into());
     let mut r = c;
     let mut take = |n: usize| -> Result<&[u8], Error> {
@@ -390,5 +473,35 @@ mod tests {
             bad[6] = tag;
             assert!(decode_subscription(&bad, &names).is_err());
         }
+    }
+
+    /// A subscription waits while its servers are busy, however long, and
+    /// goes on once they are not.
+    // spec: R-LAT-2, R-CDC-1
+    #[tokio::test]
+    async fn a_subscription_waits_for_busy_servers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use zeta_proto::{self as wire, pb};
+        let busy = std::sync::Arc::new(AtomicBool::new(true));
+        let state = busy.clone();
+        let addr = crate::raw::tests::fake_server(move |_| {
+            let e = match state.load(Ordering::Relaxed) {
+                true => Core::Overloaded {
+                    retry_after_ms: None,
+                },
+                false => Core::CursorExpired,
+            };
+            pb::response::Result::Error(wire::error_to_pb(&e))
+        })
+        .await;
+        let c = Client::connect([addr]).await.unwrap();
+        let c = c.with_timeout(Duration::from_millis(100));
+        let sub = c.subscribe(["k"], SubscribeFrom::Beginning).await;
+        let mut sub = sub.unwrap();
+        let waited = tokio::time::timeout(Duration::from_millis(500), sub.next()).await;
+        assert!(waited.is_err(), "{waited:?}");
+        busy.store(false, Ordering::Relaxed);
+        let r = tokio::time::timeout(Duration::from_secs(10), sub.next()).await;
+        assert_eq!(r.unwrap(), Err(Error::CursorExpired));
     }
 }

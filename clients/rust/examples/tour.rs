@@ -6,77 +6,53 @@
 //! cargo run -p zeta-client --example tour
 //! ```
 
-use std::ops::Bound;
 use std::time::Duration;
 
-use zeta_client::{Client, Event, ReadMode, SubscribeFrom};
-use zeta_core::{
-    Condition, Error, IndexDef, IndexKey, ScanRequest, Target, Txn, TxnCondition, TxnOutcome,
-    WriteOp, WriteOutcome, tuple,
-};
+use zeta_client::{Client, Condition, Error, Event, Op, ReadMode, SubscribeFrom, index_key, key};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     // --- Connecting -------------------------------------------------------
-    // Any nodes of the cluster; the client finds each range's leader.
-    let seeds = vec!["127.0.0.1:7400".to_string()];
-    let db = Client::connect_cluster(&seeds).await?;
+    // Any nodes of the cluster; the client finds the others.
+    let db = Client::connect(["127.0.0.1:7400"]).await?;
     // Every call has a deadline (5 s unless set).
     let db = db.with_timeout(Duration::from_secs(2));
 
-    // --- Schema -----------------------------------------------------------
-    // A keyspace and its indexes. Creating one that exists with the same
-    // definition succeeds, so startup code can simply create what it needs.
-    db.create_keyspace("users", &[IndexDef::new("by_email", true)])
-        .await?;
-    db.create_keyspace("orders", &[IndexDef::new("by_user", false)])
-        .await?;
-    db.create_keyspace("stock", &[]).await?;
+    // --- Keyspaces and indexes --------------------------------------------
+    // Creating one that exists with the same definition succeeds, so startup
+    // code can simply create what it needs.
+    db.create_keyspace("users").unique_index("email").await?;
+    db.create_keyspace("orders").index("user").await?;
+    db.create_keyspace("stock").await?;
 
-    // --- Writing a record with secondary keys ---------------------------
-    // The value is opaque bytes; the application keeps the index keys in
-    // step with it, in the same atomic write.
-    let alice = tuple![1u64];
-    let out = db
-        .write(&WriteOp::Put {
-            keyspace: "users".into(),
-            pk: alice.clone(),
-            value: br#"{"name":"Alice"}"#.to_vec(),
-            keys: Some(vec![IndexKey::new("by_email", tuple!["alice@example.com"])]),
-            // Only if new: a second run finds it there.
-            cond: Some(Condition::NotExists),
-            ttl_ms: None,
-        })
+    // --- Writing a record with index keys ----------------------------------
+    // The value is opaque bytes; the application says which index keys it
+    // has, in the same atomic write.
+    let alice = key![1];
+    let created = db
+        .insert("users", alice.clone(), r#"{"name":"Alice"}"#)
+        .index_key("email", key!["alice@example.com"])
         .await;
-    match out {
-        Ok(WriteOutcome::Written { version }) => println!("alice created, version {version}"),
-        Err(Error::ConditionFailed { .. }) => println!("alice was already there"),
-        other => println!("unexpected: {other:?}"),
+    match created {
+        Ok(version) => println!("alice created, version {version}"),
+        Err(Error::AlreadyExists(_)) => println!("alice was already there"),
+        Err(e) => return Err(e),
     }
 
-    // --- Reading ----------------------------------------------------------
+    // --- Reading ------------------------------------------------------------
     let by_pk = db.get("users", &alice).await?;
     let by_email = db
-        .get_by("users", "by_email", &tuple!["alice@example.com"])
+        .get("users", index_key("email", key!["alice@example.com"]))
         .await?;
     assert_eq!(by_pk, by_email);
 
-    // --- Compare-and-set ----------------------------------------------------
+    // --- Compare-and-set ------------------------------------------------------
     // Read, change, write back only if nobody wrote in between.
-    loop {
-        let Some(user) = db.get("users", &alice).await? else {
-            break;
-        };
-        let renamed = br#"{"name":"Alice B."}"#.to_vec();
+    while let Some(user) = db.get("users", &alice).await? {
+        let renamed = r#"{"name":"Alice B."}"#;
         let r = db
-            .write(&WriteOp::Put {
-                keyspace: "users".into(),
-                pk: alice.clone(),
-                value: renamed,
-                keys: None, // leave the index keys as they are
-                cond: Some(Condition::VersionIs(user.version)),
-                ttl_ms: None,
-            })
+            .update("users", alice.clone(), renamed)
+            .if_version(user.version)
             .await;
         match r {
             Ok(_) => break,
@@ -85,99 +61,58 @@ async fn main() -> Result<(), Error> {
         }
     }
 
-    // --- Atomic add ---------------------------------------------------------
-    // A value that is a 64-bit integer can be added to atomically, with no
-    // read first; a missing record counts as zero. Here the stock is kept
-    // from going below zero.
-    db.add("stock", tuple!["widget"], 10, None, None).await?;
-    let (_, left) = db.add("stock", tuple!["widget"], -3, Some(0), None).await?;
+    // --- Incrementing -----------------------------------------------------------
+    // With no read first; a missing record counts as zero. Here the stock is
+    // kept from going below zero.
+    db.increment("stock", key!["widget"], 10).await?;
+    let left = db.increment("stock", key!["widget"], -3).min(0).await?;
     println!("widgets left: {left}");
 
-    // --- A transaction --------------------------------------------------------
-    // All or nothing, across keyspaces and ranges: place an order if the
-    // user exists and stock lasts.
-    let order = Txn {
-        conditions: vec![TxnCondition {
-            keyspace: "users".into(),
-            target: Target::Pk(alice.clone()),
-            cond: Condition::Exists,
-        }],
-        ops: vec![
-            WriteOp::Add {
-                keyspace: "stock".into(),
-                pk: tuple!["widget"],
-                delta: -1,
-                min: Some(0),
-                max: None,
-                cond: None,
-                ttl_ms: None,
-            },
-            WriteOp::Put {
-                keyspace: "orders".into(),
-                pk: tuple![1u64, 1001u64],
-                value: br#"{"item":"widget"}"#.to_vec(),
-                keys: Some(vec![IndexKey::new("by_user", tuple![1u64])]),
-                cond: Some(Condition::NotExists),
-                ttl_ms: None,
-            },
-        ],
-    };
-    match db.txn(&order).await? {
-        TxnOutcome::Committed(_) => println!("order placed"),
-        TxnOutcome::Aborted(why) => println!("order refused: {why:?}"),
+    // --- A transaction ------------------------------------------------------------
+    // All or nothing, across keyspaces and ranges: place an order if the user
+    // exists and stock lasts.
+    let order = db
+        .txn()
+        .require("users", &alice, Condition::Exists)
+        .op(Op::increment("stock", key!["widget"], -1).min(0))
+        .op(Op::insert("orders", key![1, 1001], r#"{"item":"widget"}"#).index_key("user", key![1]))
+        .await;
+    match order {
+        Ok(_) => println!("order placed"),
+        Err(e @ Error::Aborted(_)) => println!("order refused: {e}"),
+        Err(e) => return Err(e),
     }
 
-    // --- Scanning, a page at a time -------------------------------------------
-    // Alice's orders, through the non-unique index; prefix bounds.
-    let mut req = ScanRequest::prefix("orders", Some("by_user"), tuple![1u64], 100);
-    loop {
-        let page = db.scan(&req).await?;
-        for item in &page.items {
-            println!("order {:?}", item.record.pk);
-        }
-        match page.cursor {
-            Some(c) => req.cursor = Some(c),
-            None => break,
-        }
+    // --- Scanning -------------------------------------------------------------------
+    // Alice's orders, through the index.
+    let mut orders = db.scan("orders").index_prefix("user", key![1]);
+    while let Some(item) = orders.next().await? {
+        println!("order {}", item.record.pk);
     }
 
-    // --- Read modes -------------------------------------------------------------
+    // --- Read modes -------------------------------------------------------------------
     // Strong by default. Other modes may be served by any replica.
     let session = db.with_read_mode(ReadMode::Session); // sees this client's writes
-    let _ = session.get("users", &alice).await?;
+    session.get("users", &alice).await?;
     let stale_ok = db.with_read_mode(ReadMode::Bounded(Duration::from_secs(5)));
-    let _ = stale_ok.get("stock", &tuple!["widget"]).await?;
+    stale_ok.get("stock", key!["widget"]).await?;
 
-    // --- Change data capture ------------------------------------------------------
-    // Every live record, then every change; a watermark says the consumer
-    // now holds the keyspaces exactly as they were at that timestamp.
+    // --- Change feeds -------------------------------------------------------------------
+    // Every live record, then every change; a watermark says the consumer now
+    // holds the keyspaces exactly as they were at that timestamp.
     let mut sub = db
-        .subscribe(
-            &["orders", "stock"],
-            Bound::Unbounded,
-            Bound::Unbounded,
-            SubscribeFrom::Beginning,
-        )
+        .subscribe(["orders", "stock"], SubscribeFrom::Beginning)
         .await?;
     loop {
-        match sub.next().await {
-            Ok(Event::Change {
-                keyspace,
-                pk,
-                record,
-                ..
-            }) => println!("{keyspace} {pk:?} -> {}", record.is_some()),
-            Ok(Event::Watermark { ts, cursor }) => {
-                // Save `cursor` with what was built from the events, to
-                // resume with SubscribeFrom::Cursor(cursor) after a restart.
-                println!("consistent as of {ts} ({} byte cursor)", cursor.len());
+        match sub.next().await? {
+            Event::Change(c) => println!("{} {} -> {}", c.keyspace, c.pk, c.record.is_some()),
+            Event::Watermark(w) => {
+                // Save `w.cursor.as_bytes()` with what was built from the
+                // events, to resume with SubscribeFrom::Cursor after a
+                // restart.
+                println!("consistent as of {}", w.ts);
                 break;
             }
-            // Older than the deletions kept (a day): start again from the
-            // beginning.
-            Err(Error::CursorExpired) => break,
-            // Anything else: calling next() again picks up where it was.
-            Err(e) => return Err(e),
         }
     }
     Ok(())

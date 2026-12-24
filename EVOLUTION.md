@@ -7070,3 +7070,33 @@ going through it call by call. Affects R-API-11 (new), R-WIRE-6.
 - **Go first, then Rust.** An exception to the rule that a change reaches both
   clients in one commit, for the form of the API alone. What a call does
   changes in both at once.
+
+## E-0225 · 2026-12-24 · Decision · The Rust client is an API over a raw layer
+
+The Rust half of E-0224. Applications now depend on `zeta-client` alone; its
+types and errors are its own, without the parts of the protocol that never
+reach a caller (`NotLeader`, `SessionExpired`, `Locked`, `NotResolved`).
+Affects R-WIRE-6.
+
+- **Two layers.** The client in the protocol's own terms stays as
+  `zeta_client::raw`, hidden from the documentation and not part of the API.
+  The server's end-to-end tests check what requests mean, field by field, and
+  would check less through an API that cannot express a malformed one.
+- **One generic write.** `db.put(..)` and `Op::put(..)` are the same type, on
+  a client or on its own, so a write has the same options alone, in a
+  transaction and in a batch. Which options it has depends on its kind, a type
+  parameter.
+- **An aborted transaction is an error**, in both languages. As a value, it was
+  a success that a caller had to look into.
+- **`subscribe` starts from a `SubscribeFrom`.** The proposal's `From` would
+  shadow the trait of that name.
+- **Feeds wait out what passes by itself**, in both: no node in reach, busy
+  servers, a snapshot that has expired. Every consumer had to write that loop,
+  and got it wrong by giving up. An error from a feed now needs the consumer.
+- **No expiry is `None` in Rust** and `NoTTL`, the longest duration, in Go.
+  Zero stays refused in both, so that a time to live that was computed and has
+  run out is not taken for "for ever".
+- **A write whose keyspace cannot be looked up fails alone** in `write_many`,
+  like any other of its writes, now in Rust as in Go.
+- A timeout of more than 49 days, `Duration::MAX` included, is taken as 49
+  days, the most the protocol can say. It used to overflow and panic.
