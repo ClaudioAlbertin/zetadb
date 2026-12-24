@@ -2104,8 +2104,9 @@ async fn metrics_are_well_formed_and_documented() {
 
 /// The labels metrics may have: none has a value for each key, keyspace,
 /// session or client.
-const METRIC_LABELS: [&str; 11] = [
-    "code", "dir", "le", "level", "node", "op", "range", "thread", "version", "work", "zone",
+const METRIC_LABELS: [&str; 14] = [
+    "code", "dir", "le", "level", "link", "node", "op", "peer", "range", "reason", "thread",
+    "version", "work", "zone",
 ];
 
 /// A node that restarts behind is not ready until it has applied what its
@@ -4156,6 +4157,7 @@ async fn malformed_frames_close_the_connection() {
 async fn requests_past_the_node_limit_are_refused_at_once() {
     let server = Server::start(Config {
         input_queue: 4,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
         ..single_node_config()
     })
     .await
@@ -4189,6 +4191,12 @@ async fn requests_past_the_node_limit_are_refused_at_once() {
     }
     assert!(served > 0, "nothing served");
     assert!(refused > 0, "nothing refused past a limit of 4");
+    // The metrics say how many, and why (R-OBS-1).
+    let (_, page) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
+    let counted = metric(&page, "zeta_refused_total{reason=\"requests\"}");
+    assert!(counted >= refused, "{counted} of {refused}");
+    assert_eq!(metric(&page, "zeta_max_requests"), 4);
+    assert_eq!(metric(&page, "zeta_refused_total{reason=\"queue\"}"), 0);
     // Every refused and served request gave its place back: one at a
     // time, the node serves again.
     for _ in 0..20 {
@@ -4204,6 +4212,7 @@ async fn connections_past_the_limit_are_refused() {
     use zeta_proto::pb;
     let server = Server::start(Config {
         max_client_conns: 2,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
         ..single_node_config()
     })
     .await
@@ -4224,6 +4233,14 @@ async fn connections_past_the_limit_are_refused() {
     };
     let e = zeta_proto::error_from_pb(e);
     assert!(matches!(e, Error::Overloaded { .. }), "{e:?}");
+    let (_, page) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
+    for (series, n) in [
+        ("zeta_refused_total{reason=\"connections\"}", 1),
+        ("zeta_client_connections", 2),
+        ("zeta_client_max_connections", 2),
+    ] {
+        assert_eq!(metric(&page, series), n, "{series}");
+    }
     // Those within the limit are still served.
     raw_call_on(&mut open[0], None, ask()).await;
     drop(open.pop());
@@ -4249,22 +4266,24 @@ async fn peers_are_served_past_the_client_connection_limit() {
         .map(|id| {
             let cfg = Config {
                 max_client_conns: 1,
+                admin: Some("127.0.0.1:0".parse().unwrap()),
                 ..node_config(id, &peers, &data)
             };
             (id, cfg)
         })
         .collect();
-    let nodes = start_nodes(starts).await;
+    let mut nodes = start_nodes(starts).await;
     let leader = wait_for_leader(&nodes).await;
     let mut held = tokio::net::TcpStream::connect(nodes[&leader].addr)
         .await
         .unwrap();
     let ask = || pb::request::Op::Topology(pb::TopologyRequest::default());
     raw_call_on(&mut held, None, ask()).await;
-    let follower = nodes.keys().find(|id| **id != leader).unwrap();
-    let mut s = tokio::net::TcpStream::connect(nodes[follower].addr)
+    let follower = *nodes.keys().find(|id| **id != leader).unwrap();
+    let mut s = tokio::net::TcpStream::connect(nodes[&follower].addr)
         .await
         .unwrap();
+    let mut forwarded = false;
     for _ in 0..500 {
         let create = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
             name: "k".into(),
@@ -4272,7 +4291,8 @@ async fn peers_are_served_past_the_client_connection_limit() {
         });
         let r = raw_call_on(&mut s, None, create).await;
         let Some(pb::response::Result::Error(e)) = r.result else {
-            return;
+            forwarded = true;
+            break;
         };
         // Until this node hears from the leader, it has nowhere to forward
         // to.
@@ -4280,7 +4300,33 @@ async fn peers_are_served_past_the_client_connection_limit() {
         assert!(matches!(e, Error::NotLeader { .. }), "{e:?}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the request was never forwarded");
+    assert!(forwarded, "the request was never forwarded");
+
+    // The metrics tell links to nodes from those to clients, and say which
+    // node is out of reach (R-OBS-1).
+    let admin = nodes[&follower].admin_addr.unwrap();
+    let (_, page) = admin_get(admin, "/metrics").await;
+    for series in [
+        "zeta_forwarded_requests_total",
+        "zeta_network_sent_bytes_total{link=\"nodes\"}",
+        "zeta_network_received_bytes_total{link=\"nodes\"}",
+        "zeta_network_sent_bytes_total{link=\"clients\"}",
+        "zeta_network_received_bytes_total{link=\"clients\"}",
+    ] {
+        assert!(metric(&page, series) > 0, "{series}");
+    }
+    let to_leader = format!("zeta_peer_connected{{peer=\"{leader}\"}}");
+    assert_eq!(metric(&page, &to_leader), 1);
+    nodes.remove(&leader).unwrap().kill();
+    for _ in 0..500 {
+        let (_, page) = admin_get(admin, "/metrics").await;
+        let dropped = "zeta_peer_messages_dropped_total{reason=\"unreachable\"}";
+        if metric(&page, &to_leader) == 0 && metric(&page, dropped) > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the lost node still counts as connected");
 }
 
 /// A batch sent to a node that cannot lead any of it is redirected as a

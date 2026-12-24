@@ -7409,3 +7409,24 @@ Affects: R-OBS-1. Continues E-0239.
   compaction read. No one would act on them.
 
 Memory and open files come from `/proc`, so they are missing on macOS.
+
+## E-0241 · 2026-12-24 · Decision · A refusal says which limit it met
+
+Affects: R-OBS-1, R-LAT-2. Continues E-0240.
+
+A client learns only that a node is overloaded, and until now so did the
+operator: eight different limits gave one error.
+
+- **Every refusal goes through one function** (`Gauges::refuse`), which takes
+  the reason and makes the error, so that a new limit cannot forget to count.
+- **Each limit an operator can set is next to its use**, on the page itself:
+  an alert on "90% of the limit" needs no copy of the settings.
+- **A connection at its own limit is counted too.** It refuses nothing, it
+  only stops reading, so a client with too few connections looked like a slow
+  server.
+- **Dropped messages between nodes are counted by reason, not by node.** The
+  messages carry no sender, and whether a node can be reached is a metric of
+  its own (`zeta_peer_connected`), with one series for each node.
+- **Bytes are counted for clients and for nodes, not by operation**: the
+  size of requests by operation says little that a client does not know, and
+  would need every answer measured before it is written.

@@ -12,6 +12,7 @@ use zeta_replica::raft::prelude::Message as RaftMessage;
 use zeta_replica::{Prepared, Reply};
 
 use crate::ctx::Ctx;
+use crate::metrics::Refused;
 use crate::unknown_outcome;
 
 /// Room in the input queue that only Raft messages can use.
@@ -46,7 +47,7 @@ impl Drop for Working {
 
 /// Admission control for client requests into the input queue.
 pub(crate) struct Admission {
-    max_bytes: usize,
+    pub(crate) max_bytes: usize,
     pub(crate) count: std::sync::atomic::AtomicUsize,
     pub(crate) bytes: std::sync::atomic::AtomicUsize,
 }
@@ -60,14 +61,18 @@ impl Admission {
         }
     }
 
-    fn admit(&self, max_count: usize, bytes: usize) -> bool {
+    fn admit(&self, max_count: usize, bytes: usize) -> Result<(), Refused> {
         let c = self.count.fetch_add(1, Ordering::AcqRel);
         let b = self.bytes.fetch_add(bytes, Ordering::AcqRel);
-        if c >= max_count || b + bytes > self.max_bytes {
-            self.release(bytes);
-            return false;
-        }
-        true
+        let full = if c >= max_count {
+            Refused::Queue
+        } else if b + bytes > self.max_bytes {
+            Refused::WaitingBytes
+        } else {
+            return Ok(());
+        };
+        self.release(bytes);
+        Err(full)
     }
 
     pub(crate) fn release(&self, bytes: usize) {
@@ -104,14 +109,11 @@ struct Reserved<'a> {
 }
 
 impl<'a> Reserved<'a> {
-    fn new(admission: &'a Admission, bytes: usize) -> Result<Reserved<'a>, Error> {
-        if admission.reserve(bytes) {
-            Ok(Reserved { admission, bytes })
-        } else {
-            Err(Error::Overloaded {
-                retry_after_ms: None,
-            })
-        }
+    fn new(admission: &'a Admission, bytes: usize) -> Option<Reserved<'a>> {
+        // Built only if reserved: dropping one gives its bytes back.
+        admission
+            .reserve(bytes)
+            .then(|| Reserved { admission, bytes })
     }
 }
 
@@ -262,9 +264,10 @@ async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<
     };
     match wait {
         // The hint: when the writes admitted so far will have gone.
-        None => Err(Error::Overloaded {
-            retry_after_ms: Some(backlog.div_ceil(1_000_000).clamp(1, u32::MAX as u64) as u32),
-        }),
+        None => {
+            let ms = backlog.div_ceil(1_000_000).clamp(1, u32::MAX as u64) as u32;
+            Err(ctx.gauges.refuse(Refused::Pacing, Some(ms)))
+        }
         Some(0) => Ok(()),
         Some(w) => {
             ctx.gauges.paced.fetch_add(1, Ordering::Relaxed);
@@ -296,7 +299,8 @@ pub(crate) async fn write(
     bytes: usize,
     deadline: Instant,
 ) -> Result<Reply, Error> {
-    let held = Reserved::new(&ctx.admission, bytes)?;
+    let held = Reserved::new(&ctx.admission, bytes)
+        .ok_or_else(|| ctx.gauges.refuse(Refused::WaitingBytes, None))?;
     if is_paced(&op) {
         pace(ctx, range, bytes, deadline).await?;
     }
@@ -310,7 +314,7 @@ pub(crate) async fn write(
         reply,
     };
     submit_reserved(ctx, write, held)?;
-    outcome(rx, deadline).await
+    outcome(ctx, rx, deadline).await
 }
 
 /// Have the replica thread run anything else that changes the state.
@@ -321,7 +325,7 @@ pub(crate) async fn ask(
 ) -> Result<Reply, Error> {
     let (reply, rx) = oneshot::channel();
     submit(ctx, input(reply))?;
-    outcome(rx, deadline).await
+    outcome(ctx, rx, deadline).await
 }
 
 /// Wait for a queued write's result, but not past the deadline. Once it
@@ -329,10 +333,15 @@ pub(crate) async fn ask(
 /// it means its outcome is unknown (R-API-5): never `DeadlineExceeded`,
 /// which promises it was not executed.
 async fn outcome(
+    ctx: &Ctx,
     rx: oneshot::Receiver<Result<Reply, Error>>,
     deadline: Instant,
 ) -> Result<Reply, Error> {
     match tokio::time::timeout_at(deadline.into(), rx).await {
+        // The replica refuses what it cannot add to the log.
+        Ok(Ok(Err(Error::Overloaded { retry_after_ms }))) => {
+            Err(ctx.gauges.refuse(Refused::Replication, retry_after_ms))
+        }
         Ok(Ok(r)) => r,
         Ok(Err(_)) | Err(_) => Err(unknown_outcome()),
     }
@@ -343,11 +352,9 @@ pub(crate) fn submit(ctx: &Ctx, i: Input) -> Result<(), Error> {
     let bytes = i
         .admitted_bytes()
         .expect("only client requests are submitted");
-    if !ctx.admission.admit(ctx.cfg.input_queue, bytes) {
-        return Err(Error::Overloaded {
-            retry_after_ms: None,
-        });
-    }
+    ctx.admission
+        .admit(ctx.cfg.input_queue, bytes)
+        .map_err(|full| ctx.gauges.refuse(full, None))?;
     send_admitted(ctx, i, bytes)
 }
 
@@ -355,9 +362,7 @@ pub(crate) fn submit(ctx: &Ctx, i: Input) -> Result<(), Error> {
 fn submit_reserved(ctx: &Ctx, i: Input, r: Reserved<'_>) -> Result<(), Error> {
     debug_assert_eq!(i.admitted_bytes(), Some(r.bytes));
     if !ctx.admission.admit_reserved(ctx.cfg.input_queue) {
-        return Err(Error::Overloaded {
-            retry_after_ms: None,
-        });
+        return Err(ctx.gauges.refuse(Refused::Queue, None));
     }
     // Queued or not, `send_admitted` owns the bytes now.
     std::mem::forget(r);
@@ -375,9 +380,7 @@ fn send_admitted(ctx: &Ctx, i: Input, bytes: usize) -> Result<(), Error> {
         match e {
             // Cannot happen while admission holds (Raft has its own room),
             // but overload is the honest answer if it does.
-            smpsc::TrySendError::Full(_) => Error::Overloaded {
-                retry_after_ms: None,
-            },
+            smpsc::TrySendError::Full(_) => ctx.gauges.refuse(Refused::Queue, None),
             // The node is stopping: nothing was executed, so retrying
             // elsewhere is safe.
             smpsc::TrySendError::Disconnected(_) => Error::NotLeader { leader: None },
@@ -399,8 +402,11 @@ mod tests {
         let half = 128 << 20;
         let one = Reserved::new(&a, half).unwrap();
         let two = Reserved::new(&a, half).unwrap();
-        assert!(Reserved::new(&a, 1).is_err(), "the budget is full");
-        assert!(!a.admit(10, 1), "nor can a read get in");
+        assert!(Reserved::new(&a, 1).is_none(), "the budget is full");
+        let read = a.admit(10, 1);
+        assert!(matches!(read, Err(Refused::WaitingBytes)), "nor a read");
+        let full = a.admit(0, 1);
+        assert!(matches!(full, Err(Refused::Queue)), "no place at all");
         assert_eq!(a.count.load(Ordering::Relaxed), 0, "no queue places held");
         drop(one);
         // The other is queued, and the replica thread takes it.

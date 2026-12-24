@@ -258,10 +258,14 @@ impl Server {
         founders.sort_unstable();
         // The clock of read gates and the pacer.
         let epoch = Instant::now();
+        let gauges = Arc::new(metrics::Gauges::new(threads as usize));
         let mut peer_tx = BTreeMap::new();
         for (&id, a) in &cfg.peers {
             if id != cfg.id {
-                peer_tx.insert(id, spawn_peer(a.clone(), cfg.ranges, hlc.clone()));
+                peer_tx.insert(
+                    id,
+                    spawn_peer(a.clone(), cfg.ranges, hlc.clone(), gauges.clone()),
+                );
             }
         }
         let leaders: Arc<Vec<_>> = Arc::new(ranges.iter().map(|_| AtomicU64::new(0)).collect());
@@ -279,9 +283,9 @@ impl Server {
             gates,
             leaders: leaders.clone(),
             quorum_debt: Arc::new((0..threads).map(|_| Default::default()).collect()),
-            forwarder: forward::Forwarder::new(cfg.ranges),
+            forwarder: forward::Forwarder::new(cfg.ranges, gauges.clone()),
             metrics: metrics::Metrics::default(),
-            gauges: Arc::new(metrics::Gauges::new(threads as usize)),
+            gauges: gauges.clone(),
             disks,
             status: Arc::new(ranges.iter().map(|_| Default::default()).collect()),
             caught_up: AtomicBool::new(false),
@@ -298,6 +302,7 @@ impl Server {
             recovery: recovery.clone(),
             founders,
             book: Arc::default(),
+            links: peer_tx.iter().map(|(s, p)| (*s, p.up.clone())).collect(),
             cfg,
         });
         driver::spawn_threads(&ctx, store, rxs, wake_queued, &peer_tx, single)?;

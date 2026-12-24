@@ -469,6 +469,7 @@ pub(crate) async fn coordinate(
         if !retry || Instant::now() + pause >= deadline {
             return reply.map(|o| (o, a.commit_ts().unwrap_or(0)));
         }
+        ctx.gauges.cross_retries.fetch_add(1, Ordering::Relaxed);
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_millis(50));
     }

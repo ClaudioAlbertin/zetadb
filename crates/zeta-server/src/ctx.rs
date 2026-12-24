@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 use zeta_core::hlc::Hlc;
 use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{Db, layout};
@@ -16,7 +16,7 @@ use zeta_replica::membership::slot_of;
 
 use crate::config::Config;
 use crate::datadir::Recovery;
-use crate::net::{PeerMsg, spawn_peer};
+use crate::net::{Peer, spawn_peer};
 use crate::queue::{Admission, Router};
 use crate::{forward, logwriter, metrics, vfs};
 
@@ -93,6 +93,9 @@ pub(crate) struct Ctx {
     /// cluster with, if it did.
     pub(crate) founders: Vec<u64>,
     pub(crate) book: Arc<PeerBook>,
+    /// Whether this node is connected to each peer it started with, by
+    /// slot; the rest are in `book`.
+    pub(crate) links: BTreeMap<u64, Arc<AtomicBool>>,
     pub(crate) cfg: Config,
 }
 
@@ -110,13 +113,13 @@ pub(crate) struct PeerBook {
     /// Bumped on each addition: replica threads copy the book only when
     /// it changed.
     pub(crate) generation: AtomicU64,
-    peers: std::sync::Mutex<BTreeMap<u64, (String, mpsc::Sender<PeerMsg>)>>,
+    peers: std::sync::Mutex<BTreeMap<u64, (String, Peer)>>,
 }
 
 impl PeerBook {
     /// Connect to a slot's address, unless it is known already. Runs on
     /// the server's runtime.
-    fn learn(&self, slot: u64, addr: &str, ranges: u32, hlc: &Arc<Hlc>) {
+    fn learn(&self, slot: u64, addr: &str, ctx: &Ctx) {
         // Invariant: no code panics while holding this lock.
         let mut peers = self.peers.lock().expect("peer book lock poisoned");
         match peers.get(&slot) {
@@ -129,7 +132,12 @@ impl PeerBook {
             slot,
             (
                 addr.to_string(),
-                spawn_peer(addr.to_string(), ranges, hlc.clone()),
+                spawn_peer(
+                    addr.to_string(),
+                    ctx.cfg.ranges,
+                    ctx.hlc.clone(),
+                    ctx.gauges.clone(),
+                ),
             ),
         );
         self.generation.fetch_add(1, Ordering::Release);
@@ -141,7 +149,7 @@ impl PeerBook {
         peers.get(&slot).map(|(a, _)| a.clone())
     }
 
-    pub(crate) fn snapshot(&self) -> BTreeMap<u64, (String, mpsc::Sender<PeerMsg>)> {
+    pub(crate) fn snapshot(&self) -> BTreeMap<u64, (String, Peer)> {
         // Invariant: no code panics while holding this lock.
         self.peers.lock().expect("peer book lock poisoned").clone()
     }
@@ -242,7 +250,7 @@ impl Ctx {
         {
             if p.slot != self.cfg.id && !p.addr.is_empty() && !self.cfg.peers.contains_key(&p.slot)
             {
-                self.book.learn(p.slot, &p.addr, self.cfg.ranges, &self.hlc);
+                self.book.learn(p.slot, &p.addr, self);
             }
             // Invariant: no code panics while holding this lock.
             self.members

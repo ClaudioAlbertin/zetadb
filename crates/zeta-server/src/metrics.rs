@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use zeta_core::Error;
 use zeta_proto::pb::request::Op;
 
 use crate::prometheus::Page;
@@ -273,6 +274,83 @@ impl Metrics {
     }
 }
 
+/// Why a request was refused with `Overloaded` (R-LAT-2), or a write was.
+#[derive(Clone, Copy)]
+pub enum Refused {
+    /// The node has its most client connections.
+    Connections,
+    /// It has its most requests in hand.
+    Requests,
+    /// The replica threads' queues are full.
+    Queue,
+    /// Writes waiting take their most memory.
+    WaitingBytes,
+    /// Storage is so far behind that the write would wait too long.
+    Pacing,
+    /// Its most change feed pages are being read.
+    FeedReads,
+    /// Too much waits to be sent to the range's leader.
+    Forwarding,
+    /// Too much is in the log that a majority does not hold yet.
+    Replication,
+}
+
+/// The `reason` label of each [`Refused`], in its order.
+pub const REFUSED: [&str; 8] = [
+    "connections",
+    "requests",
+    "queue",
+    "waiting_bytes",
+    "pacing",
+    "feed_reads",
+    "forwarding",
+    "replication",
+];
+
+/// Why a Raft message to or from another node was dropped. Raft sends
+/// again what it still needs.
+#[derive(Clone, Copy)]
+pub enum Dropped {
+    /// The node it was for could not be reached.
+    Unreachable,
+    /// Too much waits to be sent to that node.
+    SendQueue,
+    /// Too much waits for this node's replica thread.
+    ReceiveQueue,
+    /// The sender's clock is too far ahead (R-TXN-7).
+    ClockAhead,
+}
+
+/// The `reason` label of each [`Dropped`], in its order.
+pub const DROPPED: [&str; 4] = ["unreachable", "send_queue", "receive_queue", "clock_ahead"];
+
+/// Whom bytes are exchanged with, the `link` label.
+#[derive(Clone, Copy)]
+pub enum Link {
+    Clients,
+    Nodes,
+}
+
+/// The `link` label of each [`Link`], in its order.
+pub const LINKS: [&str; 2] = ["clients", "nodes"];
+
+/// Bytes read from and written to connections, by [`Link`].
+#[derive(Debug, Default)]
+pub struct Traffic {
+    pub received: [AtomicU64; LINKS.len()],
+    pub sent: [AtomicU64; LINKS.len()],
+}
+
+impl Sharded<Traffic> {
+    pub fn received(&self, link: Link, bytes: usize) {
+        self.here().received[link as usize].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn sent(&self, link: Link, bytes: usize) {
+        self.here().sent[link as usize].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
 /// Node-wide gauges and counters that the replica, storage and network
 /// threads update with relaxed atomic stores (R-OBS-1).
 pub struct Gauges {
@@ -286,6 +364,16 @@ pub struct Gauges {
     /// Writes that write pacing delayed (R-LAT-4), and how long in all.
     pub paced: AtomicU64,
     pub paced_ns: AtomicU64,
+    refused: [AtomicU64; REFUSED.len()],
+    dropped: [AtomicU64; DROPPED.len()],
+    pub traffic: Sharded<Traffic>,
+    /// Requests sent on to the leader of their range.
+    pub forwarded: AtomicU64,
+    /// Times a connection was not read further until one of its requests
+    /// was answered.
+    pub conn_waits: AtomicU64,
+    /// Attempts at cross-range transactions started again.
+    pub cross_retries: AtomicU64,
 }
 
 impl Gauges {
@@ -296,7 +384,35 @@ impl Gauges {
             compaction_ns: AtomicU64::new(0),
             paced: AtomicU64::new(0),
             paced_ns: AtomicU64::new(0),
+            refused: Default::default(),
+            dropped: Default::default(),
+            traffic: Sharded::default(),
+            forwarded: AtomicU64::new(0),
+            conn_waits: AtomicU64::new(0),
+            cross_retries: AtomicU64::new(0),
         }
+    }
+
+    /// Refuse a request: counted, and the error to answer it with.
+    pub fn refuse(&self, why: Refused, retry_after_ms: Option<u32>) -> Error {
+        self.refused[why as usize].fetch_add(1, Ordering::Relaxed);
+        Error::Overloaded { retry_after_ms }
+    }
+
+    pub fn dropped(&self, why: Dropped) {
+        self.dropped[why as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many were refused, by reason.
+    pub fn refusals(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        let counts = self.refused.iter().map(|n| n.load(Ordering::Relaxed));
+        REFUSED.into_iter().zip(counts)
+    }
+
+    /// How many messages were dropped, by reason.
+    pub fn drops(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        let counts = self.dropped.iter().map(|n| n.load(Ordering::Relaxed));
+        DROPPED.into_iter().zip(counts)
     }
 }
 

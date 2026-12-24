@@ -19,6 +19,7 @@ use zeta_core::Error;
 use zeta_proto::ipb::{self, node_frame::Body};
 use zeta_proto::{self as wire, MAX_MESSAGE_BYTES, pb};
 
+use crate::metrics::{Gauges, Link, Refused};
 use crate::net::node_frame;
 
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
@@ -51,7 +52,7 @@ impl Conn {
         Arc::ptr_eq(&self.pending, &other.pending)
     }
 
-    async fn open(addr: &str, ranges: u32) -> Result<Conn, Error> {
+    async fn open(addr: &str, ranges: u32, gauges: Arc<Gauges>) -> Result<Conn, Error> {
         // A connect timeout, and on Linux a dead-peer timeout (E-0111).
         let stream = crate::net::dial_peer(addr)
             .await
@@ -59,6 +60,7 @@ impl Conn {
         let (rd, mut wr) = stream.into_split();
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (frames, mut rx) = mpsc::channel::<BytesMut>(QUEUE);
+        let sent = gauges.clone();
         let writer = tokio::spawn(async move {
             let mut buf = BytesMut::with_capacity(64 << 10);
             // As a peer: a connection that opens with a request counts as
@@ -78,6 +80,7 @@ impl Conn {
                 if wr.write_all(&buf).await.is_err() {
                     return;
                 }
+                sent.traffic.sent(Link::Nodes, buf.len());
                 wire::clear_buffer(&mut buf, 1 << 20);
             }
         })
@@ -92,6 +95,7 @@ impl Conn {
                 else {
                     break;
                 };
+                gauges.traffic.received(Link::Nodes, body.len());
                 let Ok(pb::Frame {
                     body: Some(pb::frame::Body::Response(resp)),
                 }) = pb::Frame::decode(body)
@@ -127,13 +131,15 @@ impl Conn {
 pub struct Forwarder {
     /// This node's range count, which a hello names.
     ranges: u32,
+    gauges: Arc<Gauges>,
     conns: Mutex<HashMap<String, Conn>>,
 }
 
 impl Forwarder {
-    pub fn new(ranges: u32) -> Forwarder {
+    pub fn new(ranges: u32, gauges: Arc<Gauges>) -> Forwarder {
         Forwarder {
             ranges,
+            gauges,
             conns: Mutex::default(),
         }
     }
@@ -148,7 +154,7 @@ impl Forwarder {
         {
             return Ok(c.clone());
         }
-        let c = Conn::open(addr, self.ranges).await?;
+        let c = Conn::open(addr, self.ranges, self.gauges.clone()).await?;
         let mut conns = self.conns.lock().expect("forward lock");
         // Another request may have connected meanwhile: keep one.
         Ok(match conns.get(addr) {
@@ -219,15 +225,14 @@ impl Forwarder {
                 m.remove(&id);
             }
             return Err(match e {
-                mpsc::error::TrySendError::Full(_) => Error::Overloaded {
-                    retry_after_ms: None,
-                },
+                mpsc::error::TrySendError::Full(_) => self.gauges.refuse(Refused::Forwarding, None),
                 mpsc::error::TrySendError::Closed(_) => {
                     self.drop_conn(addr, &c);
                     not_sent()
                 }
             });
         }
+        self.gauges.forwarded.fetch_add(1, Ordering::Relaxed);
         let unknown = || {
             Error::Unavailable(
                 "lost the leader after forwarding; the request may or may not have been executed"
@@ -284,7 +289,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(10)).await;
             drop(s);
         });
-        let f = Forwarder::new(1);
+        let f = Forwarder::new(1, Arc::new(Gauges::new(1)));
         let deadline = Instant::now() + Duration::from_millis(100);
         let r = f.forward(&addr, get(), deadline).await;
         assert!(matches!(r, Err(Error::Unavailable(_))), "{r:?}");
@@ -328,7 +333,7 @@ mod tests {
             wr.write_all(&out).await.unwrap();
             tokio::time::sleep(Duration::from_secs(1)).await;
         });
-        let f = Forwarder::new(1);
+        let f = Forwarder::new(1, Arc::new(Gauges::new(1)));
         let deadline = Instant::now() + Duration::from_millis(500);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let r = f.forward(&addr, get(), deadline).await.unwrap();

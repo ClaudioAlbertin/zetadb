@@ -8,13 +8,13 @@
 //! how many there are.
 
 use std::fmt::{Display, Write as _};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zeta_core::hlc;
 
 use crate::admin::readiness;
 use crate::ctx::Ctx;
-use crate::metrics::{BOUNDS_NS, RangeStatus, Totals};
+use crate::metrics::{BOUNDS_NS, LINKS, RangeStatus, Totals, Traffic};
 use crate::process;
 use crate::vfs::Disk;
 
@@ -108,7 +108,9 @@ pub(crate) fn render(ctx: &Ctx) -> String {
     let mut page = Page::new();
     node(ctx, &mut page);
     ctx.metrics.render(&mut page);
+    limits(ctx, &mut page);
     work(ctx, &mut page);
+    network(ctx, &mut page);
     ranges(ctx, &mut page);
     disks(ctx, &mut page);
     storage(ctx, &mut page);
@@ -169,17 +171,132 @@ fn node(ctx: &Ctx, page: &mut Page) {
     }
 }
 
+/// What the node refuses, and how close it is to refusing (R-LAT-2).
+fn limits(ctx: &Ctx, page: &mut Page) {
+    let g = &ctx.gauges;
+    let name = "zeta_refused_total";
+    page.family(
+        name,
+        "counter",
+        "Requests this node refused as overloaded, and steps of larger ones, by which limit \
+         it had reached.",
+    );
+    for (reason, n) in g.refusals() {
+        page.sample(name, &[("reason", &reason)], n);
+    }
+    let conns = ctx.cfg.max_client_conns;
+    page.gauge(
+        "zeta_client_connections",
+        "Connections from clients.",
+        conns.saturating_sub(ctx.client_conns.available_permits()),
+    );
+    page.gauge(
+        "zeta_client_max_connections",
+        "How many there may be (--max-connections).",
+        conns,
+    );
+    page.gauge(
+        "zeta_requests",
+        "Requests being worked on, those that other nodes forwarded included.",
+        ctx.requests.load(Ordering::Relaxed),
+    );
+    page.gauge(
+        "zeta_max_requests",
+        "How many there may be (--max-requests).",
+        ctx.cfg.input_queue,
+    );
+    page.gauge(
+        "zeta_waiting_bytes",
+        "Bytes of requests waiting for a replica thread, and of writes held back until \
+         storage keeps up.",
+        ctx.admission.bytes.load(Ordering::Relaxed),
+    );
+    page.gauge(
+        "zeta_waiting_max_bytes",
+        "How many there may be (--max-waiting-size).",
+        ctx.admission.max_bytes,
+    );
+    page.gauge(
+        "zeta_feed_reads",
+        "Change feed pages being read.",
+        ctx.feed_reads.load(Ordering::Relaxed),
+    );
+    page.gauge(
+        "zeta_feed_max_reads",
+        "How many there may be (--max-feed-reads).",
+        ctx.cfg.max_feed_reads,
+    );
+    page.counter(
+        "zeta_connection_waits_total",
+        "Times a connection had its most requests in hand (--max-requests-per-connection), \
+         and was not read further until one was answered.",
+        g.conn_waits.load(Ordering::Relaxed),
+    );
+}
+
+/// The links to clients and to the other nodes.
+fn network(ctx: &Ctx, page: &mut Page) {
+    let g = &ctx.gauges;
+    let relaxed = Ordering::Relaxed;
+    let sum = |get: fn(&Traffic) -> &[AtomicU64; 2]| {
+        let mut n = [0; 2];
+        for t in g.traffic.iter() {
+            for (n, x) in n.iter_mut().zip(get(t)) {
+                *n += x.load(relaxed);
+            }
+        }
+        LINKS.into_iter().zip(n)
+    };
+    let name = "zeta_network_received_bytes_total";
+    page.family(
+        name,
+        "counter",
+        "Bytes received from clients and from nodes.",
+    );
+    for (link, n) in sum(|t| &t.received) {
+        page.sample(name, &[("link", &link)], n);
+    }
+    let name = "zeta_network_sent_bytes_total";
+    page.family(name, "counter", "Bytes sent to clients and to nodes.");
+    for (link, n) in sum(|t| &t.sent) {
+        page.sample(name, &[("link", &link)], n);
+    }
+    page.counter(
+        "zeta_forwarded_requests_total",
+        "Requests, and steps of cross-range transactions, that this node sent on to the \
+         leader of their range.",
+        g.forwarded.load(relaxed),
+    );
+    let mut links = ctx.links.clone();
+    let learned = ctx.book.snapshot();
+    links.extend(learned.into_iter().map(|(slot, (_, p))| (slot, p.up)));
+    let name = "zeta_peer_connected";
+    page.family(
+        name,
+        "gauge",
+        "Whether this node is connected to each of the others.",
+    );
+    for (slot, up) in links {
+        page.sample(name, &[("peer", &slot)], u8::from(up.load(relaxed)));
+    }
+    let name = "zeta_peer_messages_dropped_total";
+    page.family(
+        name,
+        "counter",
+        "Replication messages to and from other nodes that were dropped. What is still \
+         needed is sent again.",
+    );
+    for (reason, n) in g.drops() {
+        page.sample(name, &[("reason", &reason)], n);
+    }
+}
+
 /// What the node is working on.
 fn work(ctx: &Ctx, page: &mut Page) {
     page.gauge(
         "zeta_queued_requests",
         "Requests waiting for a replica thread to take them.",
         ctx.admission.count.load(Ordering::Relaxed),
-    );
-    page.gauge(
-        "zeta_waiting_bytes",
-        "Bytes of those requests, and of writes held back until storage keeps up.",
-        ctx.admission.bytes.load(Ordering::Relaxed),
     );
     let g = &ctx.gauges;
     page.family(
@@ -202,6 +319,12 @@ fn work(ctx: &Ctx, page: &mut Page) {
         "zeta_paced_seconds_total",
         "Time writes were held back.",
         format_seconds(g.paced_ns.load(Ordering::Relaxed)),
+    );
+    page.counter(
+        "zeta_cross_retries_total",
+        "Cross-range transactions started again, as each gave way to an older one that \
+         wanted the same keys (R-TXN-6).",
+        g.cross_retries.load(Ordering::Relaxed),
     );
     page.counter(
         "zeta_cross_recoveries_total",
@@ -227,7 +350,7 @@ type RangeMetric<'a> = (
 fn ranges(ctx: &Ctx, page: &mut Page) {
     let wall_ms = crate::cross::now_ms();
     let leader = |r: usize| ctx.leaders[r].load(Ordering::Relaxed);
-    let status = |r: usize, get: fn(&RangeStatus) -> &std::sync::atomic::AtomicU64| {
+    let status = |r: usize, get: fn(&RangeStatus) -> &AtomicU64| {
         Some(get(&ctx.status[r]).load(Ordering::Relaxed).to_string())
     };
     let lag = |at_ms: u64| Some(millis(wall_ms.saturating_sub(at_ms)));

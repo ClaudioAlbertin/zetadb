@@ -11,6 +11,7 @@ use zeta_replica::membership::slot_of;
 
 use crate::cross::now_ms;
 use crate::ctx::Ctx;
+use crate::metrics::Refused;
 use crate::queue::{Input, WRITE_COST, submit, write};
 use crate::unavailable;
 
@@ -144,12 +145,11 @@ pub(crate) async fn current_read<T: Expiring>(
 pub(crate) struct FeedPermit<'a>(&'a AtomicU64);
 
 impl FeedPermit<'_> {
-    pub(crate) fn take(reads: &AtomicU64, most: usize) -> Result<FeedPermit<'_>, Error> {
-        if reads.fetch_add(1, Ordering::AcqRel) >= most as u64 {
+    pub(crate) fn take(ctx: &Ctx) -> Result<FeedPermit<'_>, Error> {
+        let reads = &ctx.feed_reads;
+        if reads.fetch_add(1, Ordering::AcqRel) >= ctx.cfg.max_feed_reads as u64 {
             reads.fetch_sub(1, Ordering::AcqRel);
-            return Err(Error::Overloaded {
-                retry_after_ms: Some(5),
-            });
+            return Err(ctx.gauges.refuse(Refused::FeedReads, Some(5)));
         }
         Ok(FeedPermit(reads))
     }

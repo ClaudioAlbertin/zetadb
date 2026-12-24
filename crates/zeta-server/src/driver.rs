@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc as smpsc};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use zeta_core::lsm::pace::Debt;
 use zeta_core::lsm::{Lsm, Work};
 use zeta_core::{Db, Error, NodeChange, layout};
@@ -21,7 +21,7 @@ use crate::cross::now_ms;
 use crate::ctx::{Ctx, Members, PeerBook};
 use crate::datadir::{REMOVED_FILE, Recovery, write_file};
 use crate::join::ANNOUNCE_TTL;
-use crate::net::PeerMsg;
+use crate::net::{Peer, PeerMsg};
 use crate::queue::{Admission, Input, ReplyTx};
 use crate::read::FRESH_WANTED_FOR_MS;
 use crate::request::INSTALL_RETRY;
@@ -47,7 +47,7 @@ struct Driver {
     store: Store,
     /// Connections and addresses by slot ([`slot_of`]): every replica of a
     /// slot is reached at its address.
-    peers: BTreeMap<u64, mpsc::Sender<PeerMsg>>,
+    peers: BTreeMap<u64, Peer>,
     addrs: BTreeMap<u64, String>,
     /// This node's replica id.
     id: u64,
@@ -132,7 +132,7 @@ pub(crate) fn spawn_threads(
     store: Store,
     inputs: Vec<smpsc::Receiver<Input>>,
     wake_queued: Vec<Arc<AtomicBool>>,
-    peers: &BTreeMap<u64, mpsc::Sender<PeerMsg>>,
+    peers: &BTreeMap<u64, Peer>,
     single: bool,
 ) -> Result<(), Error> {
     let threads = inputs.len();
@@ -161,7 +161,7 @@ impl Driver {
         ctx: &Ctx,
         store: Store,
         wake_queued: Arc<AtomicBool>,
-        peers: BTreeMap<u64, mpsc::Sender<PeerMsg>>,
+        peers: BTreeMap<u64, Peer>,
         single: bool,
         (thread, threads): (usize, usize),
     ) -> Driver {
@@ -787,8 +787,8 @@ impl Driver {
         for (range, mut x) in store.replicas_mut() {
             let mut send = |msgs: Vec<RaftMessage>| {
                 for m in msgs {
-                    if let Some(tx) = peers.get(&slot_of(m.to)) {
-                        let _ = tx.try_send(PeerMsg::Raft(range, m));
+                    if let Some(p) = peers.get(&slot_of(m.to)) {
+                        p.send(PeerMsg::Raft(range, m));
                     }
                 }
             };
@@ -832,13 +832,13 @@ impl Driver {
             let fix = |e: Error| with_hint(e, &hint);
             let out = x.take_output();
             for m in out.messages {
-                if let Some(tx) = peers.get(&slot_of(m.to)) {
-                    let _ = tx.try_send(PeerMsg::Raft(range, m));
+                if let Some(p) = peers.get(&slot_of(m.to)) {
+                    p.send(PeerMsg::Raft(range, m));
                 }
             }
             for m in out.peer_messages {
-                if let Some(tx) = peers.get(&slot_of(m.to)) {
-                    let _ = tx.try_send(PeerMsg::Peer(range, m));
+                if let Some(p) = peers.get(&slot_of(m.to)) {
+                    p.send(PeerMsg::Peer(range, m));
                 }
             }
             for (t, _, r) in out.replies {

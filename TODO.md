@@ -924,8 +924,7 @@ How to use it:
     (phase 3, with reads at a timestamp);
   - the peer-frame clock check compares against an HLC that already
     observed other nodes' time, so one node far ahead can make healthy
-    nodes refuse each other; a node that refuses everything still sends.
-    Dropped frames have no metric;
+    nodes refuse each other; a node that refuses everything still sends;
   - per-commit meta keys (applied index, commit timestamp) keep a
     version per commit for the history window, so their runs grow with
     the write rate and old reads of them scan linearly;
