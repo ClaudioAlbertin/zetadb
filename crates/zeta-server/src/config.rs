@@ -50,9 +50,10 @@ pub struct Config {
     /// Internal sizes, of which only `max_log_bytes` is a setting: tests
     /// shrink them to exercise checkpoints and snapshots.
     pub tuning: Tuning,
-    /// The cluster's ranges, the same on every node and fixed when the
-    /// cluster is created: a node refuses to start on data written with
-    /// another count. Provisional: splits (M4) replace it.
+    /// The ranges keyspaces are spread over, besides the meta range: the
+    /// same on every node and fixed when the cluster is created. A node
+    /// refuses to start on data written with another count. Provisional:
+    /// splits (M4) replace it.
     pub ranges: u32,
     /// Replica threads: 0 (the default) for one per core, up to one per
     /// range (R-PERF-4). Not a setting operators see; tests fix it.
@@ -128,6 +129,12 @@ impl Config {
         }
     }
 
+    /// Every range of the cluster: the meta range (range 0, R-PART-6) and
+    /// those that keyspaces are spread over.
+    pub(crate) fn all_ranges(&self) -> u32 {
+        self.ranges + 1
+    }
+
     /// Refuse settings a node cannot run with.
     pub(crate) fn check(&self) -> Result<(), Error> {
         let counts = [
@@ -171,10 +178,10 @@ impl Config {
                 MAX_VALUE_BYTES >> 20
             )));
         }
-        if self.ranges == 0 || self.ranges > layout::MAX_RANGES {
+        if self.ranges == 0 || self.ranges >= layout::MAX_RANGES {
             return Err(Error::InvalidArgument(format!(
                 "a cluster has 1 to {} ranges",
-                layout::MAX_RANGES
+                layout::MAX_RANGES - 1
             )));
         }
         if let Some(c) = &self.trace_collector
@@ -214,7 +221,7 @@ impl Default for Config {
             max_feed_reads: 4,
             tick: Duration::from_millis(100),
             tuning: Tuning::default(),
-            ranges: 1,
+            ranges: 12,
             replica_threads: 0,
             admin: None,
             changes: true,
@@ -356,7 +363,7 @@ mod tests {
         assert_eq!(retention(None, Some(1)), u64::MAX);
     }
 
-    // spec: R-K8S-4
+    // spec: R-K8S-4, R-PART-5
     #[test]
     fn settings_that_contradict_each_other_are_refused() {
         let with = |f: &dyn Fn(&mut Config)| {
@@ -365,7 +372,12 @@ mod tests {
             c.check()
         };
         assert_eq!(with(&|_| ()), Ok(()));
-        let refused: [&dyn Fn(&mut Config); 7] = [
+        // The meta range comes on top (R-PART-5, R-PART-6).
+        assert_eq!(Config::default().ranges, 12);
+        assert_eq!(with(&|c| c.ranges = layout::MAX_RANGES - 1), Ok(()));
+        let refused: [&dyn Fn(&mut Config); 9] = [
+            &|c| c.ranges = 0,
+            &|c| c.ranges = layout::MAX_RANGES,
             &|c| c.max_client_conns = 0,
             &|c| c.input_queue = 0,
             &|c| c.max_inflight_per_conn = 0,

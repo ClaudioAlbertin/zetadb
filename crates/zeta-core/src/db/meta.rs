@@ -111,9 +111,11 @@ impl Db {
     }
 
     /// In the meta range: define keyspace `name`, as the command at log
-    /// index `at` (R-PART-6). It goes to whichever of ranges `0..ranges`
+    /// index `at` (R-PART-6). It goes to whichever of the `ranges` ranges
     /// holds the fewest keyspaces, lowest first, with the next id of that
-    /// range's block. Idempotent for the same definition; another one with
+    /// range's block, and never to the meta range, unless there is no other:
+    /// no cluster has fewer than two, but a database on its own is one
+    /// range. Idempotent for the same definition; another one with
     /// the name is `AlreadyExists`. Returns the definition.
     pub fn define_keyspace_at(
         &self,
@@ -145,7 +147,7 @@ impl Db {
             }
         }
         // A range whose block of ids is used up takes no more.
-        let (_, id) = (0..ranges)
+        let (_, id) = (u32::from(ranges > 1)..ranges)
             .filter_map(|r| Some((r, next_id(&dir.keyspaces, r).ok()?)))
             .min_by_key(|(r, _)| (count[*r as usize], *r))
             .ok_or(Error::LimitExceeded("keyspaces per range"))?;

@@ -5,7 +5,7 @@
 //! peers from the pod's name instead (R-K8S-2); the Helm chart sets them.
 //! The admin endpoint (R-WIRE-3) listens on the client port plus 1000
 //! unless `--admin ADDR` or `--admin off` says otherwise. With `--ranges` the
-//! cluster is created with that many ranges (default 1); every node must
+//! cluster is created with that many ranges (default 12); every node must
 //! be given the same count, and it cannot change afterwards (R-PART-5).
 //! SIGTERM or SIGINT stops it gracefully, handing leadership to a peer
 //! first (R-HA-4).

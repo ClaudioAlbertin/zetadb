@@ -1,8 +1,9 @@
 # Zeta.
 #
 # zeta1    one node.
-# zeta3    three nodes, one Raft group: a write is acknowledged once two of
-#          the three have it fsynced.
+# zeta3    three nodes: a write is acknowledged once two of the three have
+#          it fsynced. This and the other plain targets keep every keyspace
+#          in one range (`--ranges 1`), as the results in BENCHMARKS.md do.
 # zeta3r   (on request) three nodes with the records over 12 keyspaces, run
 #          once per range count in RANGES (default "1 6"); the leaders of
 #          several ranges spread over the nodes (R-PART-5). Only the range
@@ -35,21 +36,21 @@ start_zeta() { # nodes, extra server flags...
 
 run_zeta1() {
   echo "== Zeta, 1 node"
-  start_zeta 1
+  start_zeta 1 --ranges 1
   run_bench zeta zeta-1node --url zeta-n1:7400
   stop zeta-n1
 }
 
 run_zeta3() {
   echo "== Zeta, 3 nodes"
-  start_zeta 3
+  start_zeta 3 --ranges 1
   run_bench zeta zeta-3node --url "$ZETA3"
   stop zeta-n1 zeta-n2 zeta-n3
 }
 
 run_zeta3mem() {
   echo "== Zeta, 3 nodes, --ack memory"
-  start_zeta 3 --ack memory
+  start_zeta 3 --ranges 1 --ack memory
   run_bench zeta zeta-3node-ack-memory --url "$ZETA3"
   stop zeta-n1 zeta-n2 zeta-n3
 }

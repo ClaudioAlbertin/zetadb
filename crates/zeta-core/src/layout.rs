@@ -98,7 +98,7 @@ pub const EXPIRY_INDEX: u16 = 13;
 /// (u64 BE), about, before compression.
 pub const MARKER_SIZE_INDEX: u16 = 14;
 /// The range that holds the directory and the catalog of every keyspace
-/// (R-PART-6). It holds data too.
+/// (R-PART-6). In a cluster it holds no keyspace itself (E-0250).
 pub const META_RANGE: u32 = 0;
 pub const PRIMARY_INDEX: u16 = 0;
 pub const CHANGE_LIVE: u8 = 0;

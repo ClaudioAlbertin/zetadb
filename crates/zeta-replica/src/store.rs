@@ -15,10 +15,6 @@
 //! applied entries are durable in the log, and records each range's
 //! applied index with the freeze. Once that freeze is flushed, each range
 //! may compact its log up to the index recorded for it.
-//!
-//! A node with range 0 alone runs it as a standalone replica instead,
-//! which freezes its own engine by the one-range rule: the same files, and
-//! exactly the behaviour of a node from before ranges.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -55,8 +51,6 @@ fn lock(m: &Mutex<Replica>) -> Guard<'_> {
 pub struct Store {
     engine: Arc<Lsm>,
     writer: Arc<dyn LogWriter>,
-    /// Range 0 alone, as a standalone replica: `maintain` has nothing to do.
-    solo: bool,
     /// Every range of the node, each behind a lock: each is driven by one
     /// thread, and the thread that maintains locks them all to freeze.
     replicas: Arc<BTreeMap<u32, Mutex<Replica>>>,
@@ -77,20 +71,6 @@ impl Store {
         log_vfs: Arc<dyn Vfs>,
         writer: Arc<dyn LogWriter>,
     ) -> io::Result<Store> {
-        if ranges == [0] {
-            let x = Replica::open_with_writer(cfg.clone(), vfs, log_vfs, writer.clone())?;
-            return Ok(Store {
-                writer,
-                solo: true,
-                engine: x.db().engine().clone(),
-                replicas: Arc::new(BTreeMap::from([(0, Mutex::new(x))])),
-                own: vec![0],
-                freezes: Arc::new(Mutex::new(Freezes {
-                    tag: 0,
-                    queue: VecDeque::new(),
-                })),
-            });
-        }
         let engine = Arc::new(Lsm::open(vfs.clone(), "state", cfg.db.clone()).map_err(io_err)?);
         let log: SharedLog = LogStore::open(log_vfs, cfg.tuning.segment_bytes, writer.clone())?;
         let mut replicas = BTreeMap::new();
@@ -104,7 +84,6 @@ impl Store {
         }
         Ok(Store {
             writer,
-            solo: false,
             freezes: Arc::new(Mutex::new(Freezes {
                 tag: engine.durable_tag(),
                 queue: VecDeque::new(),
@@ -123,7 +102,6 @@ impl Store {
             .map(|i| Store {
                 engine: self.engine.clone(),
                 writer: self.writer.clone(),
-                solo: self.solo,
                 replicas: self.replicas.clone(),
                 own: self
                     .own
@@ -179,9 +157,6 @@ impl Store {
     /// and tell each range what became durable. Call after every pass over
     /// the ranges.
     pub fn maintain(&mut self) -> io::Result<()> {
-        if self.solo {
-            return Ok(());
-        }
         // Every range is locked, so that none applies while the memtable
         // freezes: the applied indexes recorded with a freeze must be
         // exactly what it holds, and `Lsm::write_disjoint` requires that

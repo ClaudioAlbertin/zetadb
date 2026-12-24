@@ -3675,9 +3675,9 @@ func (x *TopologyRequest) GetKeyspaces() []string {
 
 type TopologyResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The cluster's ranges, fixed when it was created. A keyspace lives
-	// wholly in one range, which the meta range (range 0) chose when the
-	// keyspace was created (R-PART-6). A request about a keyspace goes to
+	// The cluster's ranges, the meta range (range 0) included, fixed when
+	// it was created. A keyspace lives wholly in one of the others, which
+	// the meta range chose when the keyspace was created (R-PART-6). A request about a keyspace goes to
 	// its range's leader; a transaction to its anchor's (R-TXN-6). A
 	// schema change goes to the meta range.
 	Ranges uint32 `protobuf:"varint,1,opt,name=ranges,proto3" json:"ranges,omitempty"`

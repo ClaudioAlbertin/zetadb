@@ -7650,3 +7650,27 @@ in a task of its own, which the next call takes the answer of.
   time with the option set. The real server sets it, and so does the fake one
   now. The tests for this entry have a server that takes 100 ms, so they do
   not depend on the platform.
+
+## E-0250 · 2026-12-24 · Decision · The meta range holds no keyspaces, and there are 12 others
+
+Affects: R-PART-5, R-PART-6. Changes E-0144, by the owner's decision.
+
+Placing replicas on some nodes only (proposals/replica-placement.md) puts a
+copy of the meta range on every node, so keyspaces in it would be copied to
+every node too. The first draft kept them out unless there was no other range.
+The owner asked why it is not always kept apart.
+
+- **It always is now.** `--ranges` counts the ranges for keyspaces, and the
+  meta range comes on top. What sharing saved a one-range cluster was a second
+  Raft group and one step on a schema change. One rule replaces two, and a
+  replication factor works with any number of ranges.
+- **12 ranges by default, not 1.** One range would leave all but its replicas'
+  nodes idle. 12 divides evenly among 2, 3, 4, 6 and 12 nodes. Idle, they cost
+  a node about 3% of a core and 76 MB (T-114).
+- **The store's one-range mode is gone.** It ran range 0 as a standalone
+  replica with its own freeze rule. No server has a single range any more.
+- Pre-release, so older data is not converted: its `RANGES` counted range 0
+  too. Start with empty directories. Data without a `RANGES` file, from before
+  ranges, used to open as one range, and is refused now.
+- `--follower-log-size` is per range, so its worst case grew with the default
+  (T-115).

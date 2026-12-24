@@ -141,7 +141,7 @@ impl PeerBook {
                 spawn_peer(
                     slot,
                     addr.to_string(),
-                    ctx.cfg.ranges,
+                    ctx.cfg.all_ranges(),
                     ctx.hlc.clone(),
                     ctx.gauges.clone(),
                 ),
@@ -253,7 +253,7 @@ impl Ctx {
             && p.slot == slot_of(p.slot)
             && slot_of(p.id) == p.slot
             && p.id != p.slot
-            && p.ranges == self.cfg.ranges
+            && p.ranges == self.cfg.all_ranges()
         {
             if p.slot != self.cfg.id && !p.addr.is_empty() && !self.cfg.peers.contains_key(&p.slot)
             {

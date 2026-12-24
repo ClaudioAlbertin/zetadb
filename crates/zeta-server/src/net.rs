@@ -397,7 +397,7 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
         let req = match frame {
             Body::Request(req) => req,
             Body::Hello(hello) => {
-                if hello.ranges != ctx.cfg.ranges {
+                if hello.ranges != ctx.cfg.all_ranges() {
                     // A configuration error, which no retry repairs: refuse
                     // the peer rather than let the two place keyspaces
                     // differently.
@@ -405,7 +405,9 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                     static LOG: Limiter = Limiter::every(10);
                     if let Some(skipped) = LOG.allow() {
                         tracing::error!(
-                            peer_ranges = hello.ranges,
+                            // As `--ranges` counts them: without the
+                            // meta range.
+                            peer_ranges = hello.ranges.saturating_sub(1),
                             ranges = ctx.cfg.ranges,
                             skipped,
                             "a peer has another range count: every node of a cluster needs the same --ranges"
@@ -419,7 +421,7 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
             Body::Replica(m) => {
                 let range = m.range;
                 // Only after a matching hello, so every range number is ours.
-                if !hello_ok || range >= ctx.cfg.ranges {
+                if !hello_ok || range >= ctx.cfg.all_ranges() {
                     break;
                 }
                 // One whose clock is too far ahead is dropped, as a lost

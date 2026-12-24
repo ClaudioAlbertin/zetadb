@@ -156,7 +156,7 @@ impl Server {
             0 => cores,
             n => n,
         }
-        .clamp(1, cfg.ranges.max(1));
+        .clamp(1, cfg.all_ranges().max(1));
         let (txs, rxs): (Vec<_>, Vec<_>) = (0..threads)
             .map(|_| smpsc::sync_channel(cfg.input_queue + RAFT_HEADROOM))
             .unzip();
@@ -191,7 +191,7 @@ impl Server {
             }
         })
         .map_err(unavailable)?;
-        let ranges: Vec<u32> = (0..cfg.ranges).collect();
+        let ranges: Vec<u32> = (0..cfg.all_ranges()).collect();
         // The node's clock for commit timestamps (R-TXN-7): the system
         // clock, in milliseconds.
         let hlc = Arc::new(zeta_core::hlc::Hlc::new(Arc::new(|| {
@@ -237,7 +237,7 @@ impl Server {
         }
         let single = stored == [id] && cfg.peers.len() <= 1;
         let formed = id != slot_of(id)
-            || (0..cfg.ranges).any(|r| {
+            || (0..cfg.all_ranges()).any(|r| {
                 store
                     .replica(r)
                     // Invariant: the store opened every range asked for.
@@ -270,7 +270,7 @@ impl Server {
             if id != cfg.id {
                 peer_tx.insert(
                     id,
-                    spawn_peer(id, a.clone(), cfg.ranges, hlc.clone(), gauges.clone()),
+                    spawn_peer(id, a.clone(), cfg.all_ranges(), hlc.clone(), gauges.clone()),
                 );
             }
         }
@@ -297,7 +297,7 @@ impl Server {
             gates,
             leaders: leaders.clone(),
             quorum_debt: Arc::new((0..threads).map(|_| Default::default()).collect()),
-            forwarder: forward::Forwarder::new(cfg.ranges, gauges.clone()),
+            forwarder: forward::Forwarder::new(cfg.all_ranges(), gauges.clone()),
             metrics: metrics::Metrics::default(),
             gauges: gauges.clone(),
             disks,

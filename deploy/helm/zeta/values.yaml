@@ -11,9 +11,10 @@ storage:
 # learn its address) but not shrink.
 replicas: 3
 
-# Ranges the keyspace is split into, fixed when the cluster is created
-# (provisional, until ranges split by themselves).
-ranges: 1
+# Ranges that keyspaces are spread over, fixed when the cluster is created
+# (provisional, until ranges split by themselves). Zeta's own meta range,
+# range 0 in the metrics, comes on top.
+ranges: 12
 
 # Whether a keyspace created without saying keeps a change feed (CDC,
 # SPEC R-CDC-5). A keyspace can still choose for itself when created.

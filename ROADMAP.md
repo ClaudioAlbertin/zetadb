@@ -197,9 +197,11 @@ Still to do:
   cluster, and the client routes each request to its keyspace's range
   leader (E-0084): M2 is done, short of its benchmark. Any node now
   forwards a request to its range's leader (E-0087). The meta range (M3)
-  is done: range 0 holds every keyspace's definition, places new
-  keyspaces, and the other ranges install their definitions through
-  their own logs (E-0144). Next: splits (M4).
+  is done: range 0 holds every keyspace's definition, but no keyspace
+  (E-0250), places new ones, and the other ranges install their
+  definitions through their own logs (E-0144). In progress: more nodes
+  than replicas ([proposal](proposals/replica-placement.md), T-056).
+  Next: splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
   - Cross-range parallel commit, ordered by locks (R-TXN-6, E-0117):

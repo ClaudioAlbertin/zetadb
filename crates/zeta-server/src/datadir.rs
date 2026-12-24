@@ -119,17 +119,25 @@ pub(crate) fn pair_log_dir(cfg: &Config) -> Result<(), Error> {
 
 /// Refuse to start on data written with another number of ranges: the
 /// keyspaces would map to other ranges. The count is kept in the data
-/// directory's `RANGES` file; data from before ranges has one.
+/// directory's `RANGES` file, written before any data is.
 pub(crate) fn check_ranges(cfg: &Config) -> Result<(), Error> {
     let path = cfg.data.join("RANGES");
     let existing = match std::fs::read_to_string(&path) {
         Ok(s) => Some(s.trim().parse::<u32>().map_err(|_| {
             Error::Corruption(format!("{} does not hold a range count", path.display()))
         })?),
-        // Data from before ranges, if any log segment or engine file is
-        // there. Anything else (`lost+found` on a fresh volume, a
-        // `RANGES.tmp` from a crash during the first start) is not.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => has_data(cfg).then_some(1),
+        // Data, if any log segment or engine file is there. Anything else
+        // (`lost+found` on a fresh volume, a `RANGES.tmp` from a crash
+        // during the first start) is not.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if has_data(cfg) {
+                return Err(Error::Corruption(format!(
+                    "{} holds data but no RANGES file, which says how many ranges it has",
+                    cfg.data.display()
+                )));
+            }
+            None
+        }
         Err(e) => return Err(unavailable(e)),
     };
     match existing {
@@ -138,8 +146,8 @@ pub(crate) fn check_ranges(cfg: &Config) -> Result<(), Error> {
             cfg.data.display(),
             cfg.ranges
         ))),
-        Some(_) if path.exists() => Ok(()),
-        _ => {
+        Some(_) => Ok(()),
+        None => {
             use std::io::Write;
             std::fs::create_dir_all(&cfg.data).map_err(unavailable)?;
             let tmp = cfg.data.join("RANGES.tmp");
@@ -204,7 +212,11 @@ pub(crate) fn forgetful(cfg: &Config) -> Result<(bool, Arc<Recovery>), Error> {
         Err(e) => return Err(unavailable(e)),
     };
     let forgetful = has_data(cfg) && !was_clean;
-    let recovering = if forgetful { u64::from(cfg.ranges) } else { 0 };
+    let recovering = if forgetful {
+        u64::from(cfg.all_ranges())
+    } else {
+        0
+    };
     if forgetful {
         tracing::warn!(
             "this node did not stop cleanly, so it may lack writes it acknowledged: \

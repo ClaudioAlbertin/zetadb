@@ -762,6 +762,12 @@ How to use it:
 
 ## Issues
 
+- T-115 · 2026-12-24 · `--follower-log-size` is per range (1 GiB) and held
+  in memory. With 12 ranges by default, a node whose ranges are all busy
+  while a follower is down may hold 12 GiB, where one range held 1. Make
+  it a budget of the node, shared by its ranges, or keep the entries on
+  disk only.
+
 - T-096 · 2026-12-22 · **Needs the owner (gated)**: two possible faults in
   consensus code, found by reading and not reproduced: `confirmed` and
   `leader_commit` are not reset when a vote request, rather than an

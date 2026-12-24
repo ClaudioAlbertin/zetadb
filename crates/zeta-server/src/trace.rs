@@ -576,7 +576,7 @@ pub(crate) fn target(ctx: &Ctx, raw: &Bytes) -> (Option<String>, Option<u32>) {
                 keyspace.replace(Some(k.chars().take(256).collect()));
                 ctx.locate(k)
             };
-            wire::request_range(op, ctx.cfg.ranges, locate).ok()
+            wire::request_range(op, ctx.cfg.all_ranges(), locate).ok()
         }),
         _ => None,
     };

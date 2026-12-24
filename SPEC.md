@@ -1062,8 +1062,9 @@ The system tolerates, with no data loss:
   benchmarks.
 - **R-PART-5** [PROPOSED] **Fixed ranges, until splits exist** (step M2 of
   `proposals/multi-raft.md`, E-0084). Until R-PART-2:
-  - **Count.** A cluster has a fixed number of ranges, set when it is
-    created (default 1). Every node holds a replica of every range, each
+  - **Count.** A cluster has a fixed number of ranges for keyspaces, set
+    when it is created (default 12), and the meta range beside them
+    (R-PART-6). Every node holds a replica of every range, each
     range its own Raft group. A node refuses to start on data written with
     another count.
   - **Placement.** A keyspace lives wholly in one range, which the meta
@@ -1091,16 +1092,16 @@ The system tolerates, with no data loss:
     A leader that has held a range for three election timeouts hands it
     to the preferred node once that node is active and has the whole
     log. Zones are not considered yet.
-- **R-PART-6** [DECIDED by the owner, 2026-12-19] **The meta range**
-  (step M3 of `proposals/multi-raft.md`, E-0144). Range 0 is the meta
-  range. It holds data like any range, and also the **directory**: every
+- **R-PART-6** [DECIDED by the owner, 2026-12-19, changed 2026-12-24]
+  **The meta range** (step M3 of `proposals/multi-raft.md`, E-0144,
+  E-0250). Range 0 is the meta range. It holds the **directory**: every
   keyspace's definition (its id, indexes and change-feed setting) and so
-  the range it lives in. There is one meta range, and it never splits.
+  the range it lives in. It never holds a keyspace itself. There is one
+  meta range, and it never splits.
   - **Schema changes** go to the meta range, and nowhere else. Creating
     a keyspace places it in the range that holds the fewest keyspaces,
     the lowest-numbered on a tie, and gives it the next id of that
-    range's block. A change to a keyspace of the meta range takes effect
-    there in the same commit.
+    range's block.
   - **Installing.** Every other range installs the definitions of its own
     keyspaces from the directory, as a command in its own log, so that
     its replicas apply writes against the same definitions in the same

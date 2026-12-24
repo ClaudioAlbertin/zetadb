@@ -5,7 +5,7 @@
 # Installs a three-node cluster in a throwaway namespace and runs the W7
 # ledger workload against it while, one after another:
 #   1. the StatefulSet restarts every pod (a rolling restart);
-#   2. the pod leading range 0 is deleted;
+#   2. the pod leading range 1, which holds a keyspace, is deleted;
 #   3. a pod loses its volume (its claim is deleted) and rejoins as a new
 #      replica (R-REPL-4a);
 #   4. the cluster grows from three nodes to four.
@@ -101,9 +101,9 @@ say "   done"
 sleep 10
 bench_running
 
-say "2. deleting the pod that leads range 0"
-leader=$(status zeta-0 | awk '/^range  leader/ {t = 1; next} t && $1 == "0" {print $2; exit}')
-[[ -n "$leader" && "$leader" != 0 ]] || fail "no leader of range 0 known"
+say "2. deleting the pod that leads range 1"
+leader=$(status zeta-0 | awk '/^range  leader/ {t = 1; next} t && $1 == "1" {print $2; exit}')
+[[ -n "$leader" && "$leader" != 0 ]] || fail "no leader of range 1 known"
 victim=zeta-$(( (leader & 0xFFFF) - 1 ))
 since=$(date +%s)
 k delete pod "$victim" --wait=false >/dev/null

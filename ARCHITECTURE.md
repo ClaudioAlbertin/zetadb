@@ -33,8 +33,9 @@
 - Writes are durable on a majority's disks by default. A node-wide
   `--ack memory` setting acknowledges them from a majority's
   process memory instead (E-0185, E-0189, provisional).
-- Range 0 is the meta range: it holds every keyspace's definition and
-  places a new keyspace in the range with the fewest.
+- Range 0 is the meta range: it holds every keyspace's definition, but no
+  keyspace, and places a new one in the range with the fewest. A cluster
+  has 12 ranges beside it unless told otherwise.
 - Applications use it from Rust or Go, through clients that offer the same
   (§2.1).
 - The `zeta` command removes nodes for good, admits them again and
@@ -389,17 +390,18 @@ after it. So all of a range's keys form one contiguous span
 ```text
 keyspace id (u32):   [ range r (16 bits) | keyspace within range (16 bits) ]
 
-range 0   ids 0x0000_0000 .. 0x0000_FFFF   sys = 0,        keyspaces from 1
+range 0   ids 0x0000_0000 .. 0x0000_FFFF   sys = 0         the meta range: no keyspaces
 range 1   ids 0x0001_0000 .. 0x0001_FFFF   sys = 1 << 16,  keyspaces after it
 range r   ids  r << 16    .. (r+1) << 16   sys = r << 16
 ```
 
-Range 0 is `sys = 0` with keyspaces from 1, which is the layout from
-before ranges existed: older data is range 0, unchanged.
+A `Db` on its own, as the core and single-group tests open it, is range 0
+with keyspaces from 1.
 
 A cluster's range count is fixed when it is created (`--ranges`, default
-1, kept as `Config::ranges` in the data directory's `RANGES` file
-(next to `NODE` and, with `--ack memory` after a graceful stop, `CLEAN`);
+12, kept as `Config::ranges` in the data directory's `RANGES` file. It
+leaves out the meta range, which `Config::all_ranges` counts. The file is
+next to `NODE` and, with `--ack memory` after a graceful stop, `CLEAN`;
 R-PART-5, E-0084). Each range is a `Db` opened with `Db::open_range` on
 the shared engine.
 
@@ -469,9 +471,6 @@ Sharing one engine and one log has consequences the `Store` handles:
   (E-0081). Once fetched, the snapshot waits until the store has flushed
   the range's keys, then goes to Raft. Entries committed during the pause
   are applied afterwards from the log, unless the snapshot covers them.
-- **One range only.** A node with range 0 alone runs it as a standalone
-  replica, which freezes its own engine: the files and behaviour of a
-  node from before ranges.
 
 In the server, the replica threads' inputs carry their range. Each range
 has its own write batch, leader, read permits and quorum debt (the
@@ -480,8 +479,8 @@ share one pacer, as they share the engine.
 
 #### The meta range (R-PART-6, E-0144)
 
-Range 0 holds the directory: every keyspace's definition, whose id names
-its range, and a version raised by each change (`zeta-core/src/db/meta.rs`).
+Range 0 holds the directory and no keyspaces (E-0250): every keyspace's
+definition, whose id names its range, and a version raised by each change (`zeta-core/src/db/meta.rs`).
 Other ranges keep a catalog: a copy of the definitions of their own
 keyspaces.
 
@@ -503,7 +502,7 @@ sequenceDiagram
   it with `install_catalog_at`, one install in flight per range. Every
   range records the directory version its catalog matches and how many
   installs it applied.
-- The meta range installs its own keyspaces in the directory's commit.
+- The meta range's own catalog stays empty.
 - The server routes by its replica of the directory (`Ctx::locate`). It
   holds a request for a keyspace that is in the directory but not yet in
   its range.
@@ -635,7 +634,7 @@ results and read permits to waiting requests).
   records are exact.
 - Each thread publishes the quorum debt of the ranges it leads in its own
   slot; the pacer takes the worst.
-- With one thread (one core, or one range) this is the single replica
+- With one thread (one core) this is the single replica
   thread Zeta started with.
 
 #### The Raft log (`log.rs`, E-0034, E-0078)

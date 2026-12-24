@@ -198,7 +198,7 @@ impl Driver {
             single,
             waiting: HashMap::new(),
             next_token: 1,
-            batches: (0..cfg.ranges).map(|_| (Vec::new(), 0)).collect(),
+            batches: (0..cfg.all_ranges()).map(|_| (Vec::new(), 0)).collect(),
             thread,
             maintains: thread == 0,
             // Maintaining stops every thread, so with several it waits
@@ -574,7 +574,7 @@ impl Driver {
             }
             Input::CreateKeyspace(range, name, idx, changes, reply) => {
                 let t = self.token(Waiter::Write(reply, Instant::now()));
-                let ranges = self.cfg.ranges;
+                let ranges = self.cfg.all_ranges();
                 self.propose(
                     range,
                     Proposal::CreateKeyspace(t, name, idx, changes, ranges),

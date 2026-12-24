@@ -474,9 +474,9 @@ When the context ends a call:
 `errors.Is(err, context.Canceled)`, or `context.DeadlineExceeded` when it was
 the context's deadline that passed, holds in all four.
 
-As in Rust, a transaction across ranges is given at most 8 seconds, and is
-not sent again once it may have run: it then fails with `ErrUnknownOutcome`.
-Read before trying again.
+As in Rust, a transaction across ranges, which one over several keyspaces
+usually is, is given at most 8 seconds, and is not sent again once it may
+have run: it then fails with `ErrUnknownOutcome`. Read before trying again.
 
 After `Close`, calls fail with `ErrClosed`.
 

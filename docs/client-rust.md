@@ -725,7 +725,8 @@ Cost: a transaction within one range costs about as much as a single
 write. One across ranges takes an extra round of messages between the
 ranges, and is given at most 8 seconds, whatever its deadline: past that,
 it ends with [`UnknownOutcome`](#retries-sessions-and-unknown-outcomes).
-Keyspaces are placed in ranges by the cluster; you do not choose.
+Keyspaces are placed in ranges by the cluster; you do not choose. With the
+default of 12 ranges, two keyspaces are usually in different ones.
 
 ## Read modes
 

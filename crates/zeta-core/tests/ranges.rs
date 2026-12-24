@@ -323,7 +323,7 @@ fn the_meta_range_places_keyspaces_and_ranges_install_them() {
     let vfs = SimVfs::new();
     let store = engine(&vfs);
     let meta = Db::open_range(store.clone(), layout::META_RANGE).unwrap();
-    let other = Db::open_range(store.clone(), 1).unwrap();
+    let other = Db::open_range(store.clone(), 2).unwrap();
     let idx = [IndexDef {
         name: "by_x".into(),
         unique: false,
@@ -331,41 +331,40 @@ fn the_meta_range_places_keyspaces_and_ranges_install_them() {
     // Only the meta range takes schema changes.
     assert!(
         other
-            .define_keyspace_at("a", &[], true, 2, Some(1))
+            .define_keyspace_at("a", &[], true, 3, Some(1))
             .is_err()
     );
-    // Fewest keyspaces first, lowest range on a tie.
+    // Fewest keyspaces first, lowest range on a tie, never the meta range.
     let a = meta
-        .define_keyspace_at("a", &idx, true, 2, Some(1))
+        .define_keyspace_at("a", &idx, true, 3, Some(1))
         .unwrap();
     let b = meta
-        .define_keyspace_at("b", &[], false, 2, Some(2))
+        .define_keyspace_at("b", &[], false, 3, Some(2))
         .unwrap();
-    let c = meta.define_keyspace_at("c", &[], true, 2, Some(3)).unwrap();
-    assert_eq!(layout::range_of(a.id), 0);
-    assert_eq!(layout::range_of(b.id), 1);
-    assert_eq!(layout::range_of(c.id), 0);
+    let c = meta.define_keyspace_at("c", &[], true, 3, Some(3)).unwrap();
+    assert_eq!(layout::range_of(a.id), 1);
+    assert_eq!(layout::range_of(b.id), 2);
+    assert_eq!(layout::range_of(c.id), 1);
     assert_ne!(a.id, c.id);
     // Idempotent for the same definition, refused for another.
     assert_eq!(
-        meta.define_keyspace_at("b", &[], false, 2, Some(4))
+        meta.define_keyspace_at("b", &[], false, 3, Some(4))
             .unwrap(),
         b
     );
     assert!(matches!(
-        meta.define_keyspace_at("b", &idx, false, 2, Some(5)),
+        meta.define_keyspace_at("b", &idx, false, 3, Some(5)),
         Err(Error::AlreadyExists(_))
     ));
     let dir = meta.directory();
     assert_eq!(dir.version, 3);
-    assert_eq!(dir.locate("b").unwrap(), 1);
-    // The meta range's own keyspaces are in its catalog at once.
-    assert!(meta.catalog().get("a").is_ok() && meta.catalog().get("c").is_ok());
-    assert!(meta.catalog().get("b").is_err());
+    assert_eq!(dir.locate("b").unwrap(), 2);
+    // The meta range holds none of them itself, and never lags.
+    assert!(meta.catalog().by_name.is_empty());
     assert_eq!(meta.catalog_version(), 3);
     assert!(meta.catalog_behind(&dir).unwrap().is_none());
 
-    // Range 1 is behind until it installs what is its own.
+    // Range 2 is behind until it installs what is its own.
     let i = other.catalog_behind(&dir).unwrap().unwrap();
     assert_eq!(
         (i.after, i.version, i.defs.clone()),
@@ -397,7 +396,7 @@ fn the_meta_range_places_keyspaces_and_ranges_install_them() {
         &model.apply(&put)
     ));
 
-    // An index added later reaches range 1 as a new version.
+    // An index added later reaches range 2 as a new version.
     let b2 = meta.define_index_at("b", &idx[0], Some(6)).unwrap();
     assert_eq!(b2.indexes.len(), 1);
     let dir = meta.directory();
@@ -427,9 +426,9 @@ fn the_meta_range_places_keyspaces_and_ranges_install_them() {
     drop((meta, other));
     let store = engine(&vfs);
     let meta = Db::open_range(store.clone(), layout::META_RANGE).unwrap();
-    let other = Db::open_range(store.clone(), 1).unwrap();
+    let other = Db::open_range(store.clone(), 2).unwrap();
     assert_eq!(meta.directory().version, 4);
-    assert_eq!(meta.directory().locate("a").unwrap(), 0);
+    assert_eq!(meta.directory().locate("a").unwrap(), 1);
     assert_eq!(other.catalog_version(), 4);
     assert_eq!(other.catalog_installs(), 3);
     assert_eq!(other.catalog().get("b").unwrap().as_ref(), &b2);

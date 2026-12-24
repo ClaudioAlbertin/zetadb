@@ -124,7 +124,7 @@ async fn probe_until_decided(cfg: &Config, listener: &TcpListener) -> Start {
         slot: cfg.id,
         id: 0,
         joining: false,
-        ranges: cfg.ranges,
+        ranges: cfg.all_ranges(),
         addr: String::new(),
     };
     let addrs: Vec<String> = cfg
@@ -260,7 +260,7 @@ pub(crate) async fn announce(ctx: Arc<Ctx>) {
         slot: ctx.cfg.id,
         id: ctx.id,
         joining: true,
-        ranges: ctx.cfg.ranges,
+        ranges: ctx.cfg.all_ranges(),
         addr: ctx.cfg.peers.get(&ctx.cfg.id).cloned().unwrap_or_default(),
     };
     let addrs: Vec<String> = ctx

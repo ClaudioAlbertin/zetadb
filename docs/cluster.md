@@ -65,7 +65,7 @@ node):
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--ranges N` | 1 | How many ranges keyspaces are spread over, each with its own leader. Each new keyspace goes whole to the range holding the fewest. More ranges let more nodes lead writes at once. It cannot change after the cluster is created, until ranges split by themselves (planned). |
+| `--ranges N` | 12 | How many ranges keyspaces are spread over, each with its own leader. Each new keyspace goes whole to the range holding the fewest. More ranges let more nodes lead writes at once. It cannot change after the cluster is created, until ranges split by themselves (planned). |
 | `--changes on\|off` | on | Whether a keyspace created without saying keeps a change feed. |
 | `--cdc-retention DURATION` | 24h | How long change feeds keep deletions, e.g. `90m`, `7d`; at least `1m`. A consumer away longer gets `CursorExpired` and reads the whole state again. |
 | `--cdc-retention-size SIZE` | none | About how much the deletions kept may take on each node, before compression, e.g. `10GiB`; the oldest go first. A deletion takes about twice its key and 60 bytes. With both settings, whichever keeps less applies; with this one alone, there is no limit in time. The last minute is always kept, and a node can be over the size for a while: the clean-up passes the feed's entries for live records too, so the first one after a large load takes longest. `zeta_change_feed_deletion_bytes` shows what they take, and `zeta_change_feed_oldest_deletion_seconds` how far back they go. |
@@ -96,7 +96,7 @@ clusters; nodes may differ while you change them with a rolling restart:
 | `--max-waiting-size SIZE` | 256MiB | Memory for writes waiting for their turn, or room for two of the largest requests if that is more; further writes fail with `Overloaded`. |
 | `--max-feed-reads N` | 4 | Pages of change feeds read at once. Clients try again shortly. More serves more consumers, at the expense of other requests. |
 | `--write-buffer-size SIZE` | 64MiB | Writes collected in memory before they are written out as sorted files. A larger one writes less to the disk in all, takes a few times its size in memory, and makes a restart take longer. |
-| `--follower-log-size SIZE` | 1GiB | Log kept, per range, for a follower that is behind. One further behind gets a copy of the whole range instead. It is held in memory too, so with many ranges mind the total. With less than the write buffer, that is written out earlier. |
+| `--follower-log-size SIZE` | 1GiB | Log kept, per range, for a follower that is behind. One further behind gets a copy of the whole range instead. It is held in memory too: while a follower is down, a node whose ranges are all busy may come to hold this much for each, 12 GiB with the defaults. With less than the write buffer, that is written out earlier. |
 | `--history DURATION` | 30s | How long overwritten and deleted versions are kept, for reads `AsOf` a timestamp and for scans; at least `10s`. Longer takes more disk where records are overwritten often. |
 | `--scan-idle-timeout DURATION` | 1m | How long a scan's snapshot is kept after its last page. |
 | `--scan-max-age DURATION` | 1h | How long a scan may take in all. While it runs, no version newer than its snapshot is removed from the disk. |
@@ -150,7 +150,7 @@ Values:
 |---|---|---|
 | `replicas` | 3 | Nodes. Can grow, never shrink (the chart refuses). |
 | `storage.size`, `storage.className` | 10Gi, the cluster default | Each node's volume. |
-| `ranges` | 1 | Fixed at creation; the chart refuses a change. |
+| `ranges` | 12 | Fixed at creation; the chart refuses a change. |
 | `changes` | true | Change feeds on by default for new keyspaces. |
 | `cdcRetention` | unset (24h) | How long change feeds keep deletions (`--cdc-retention`). |
 | `cdcRetentionSize` | unset (no limit) | How much they may take on each node (`--cdc-retention-size`). |
@@ -172,7 +172,7 @@ The admin endpoint (port 8400) answers plain HTTP:
 | `/healthz` | 200 while the process runs. It never checks replication, so a slow or cut-off node is not restarted for it. Use it for liveness. |
 | `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and is the only voter of its slot in every range (a node that replaced a lost disk is not ready until its old self is removed), and with `--ack memory` has recovered from an unclean stop; 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
 | `/metrics` | Prometheus metrics. [deploy/observability](../deploy/observability/README.md) has a Grafana dashboard for them, the traces and the logs, and a cluster to try it with. |
-| `/status` (or `/`) | A readable summary: the node, its ranges, their leaders and progress, and its storage. |
+| `/status` (or `/`) | A readable summary: the node, its ranges, their leaders and progress, and its storage. Range 0, here and in the metrics, is the meta range: it holds the definitions of the keyspaces, and comes on top of `--ranges`. |
 
 ### Metrics
 

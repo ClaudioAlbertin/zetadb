@@ -1,9 +1,8 @@
 # Proposal: more nodes than replicas
 
-Date: 2026-12-24. Status: proposal, waiting for the owner's go-ahead.
-Nothing of it is built. On 2026-12-24 the owner suggested a meta range that
-never holds keyspaces and a default of 12 ranges; both are worked in below
-(questions 2 and 3 of §6).
+Date: 2026-12-24. Status: approved by the owner on 2026-12-24 with the
+answers of §6, after two changes of theirs: a meta range that never holds
+keyspaces, and 12 ranges by default. Being built, stage by stage (§5).
 
 Today every node holds a replica of every range, so a cluster of five
 keeps five copies and adding nodes adds copies, not capacity (T-056). The
@@ -229,7 +228,7 @@ after a removal with `--ack memory` (T-091), which already waits for the
 owner; and simulator cases for the open raft-rs panics on removing members
 (T-007).
 
-## 6. Questions for the owner
+## 6. Questions for the owner, answered as proposed
 
 **1. Setting the factor.** Proposed: `--replication-factor`, 3 by default,
 in the chart `replicationFactor`. It is used when the cluster is created

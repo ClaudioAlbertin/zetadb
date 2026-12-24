@@ -47,6 +47,8 @@ use zeta_replica::store::Store;
 use zeta_replica::*;
 
 const NODES: u64 = 3;
+/// Range 0 holds keyspaces here like the others, unlike a cluster's meta
+/// range (R-PART-6): to this crate it is a range like any.
 const RANGES: [u32; 3] = [0, 1, 5];
 /// A range with no clients: its few entries (each new leader's) must not
 /// keep the shared log's segments on disk (T-028).

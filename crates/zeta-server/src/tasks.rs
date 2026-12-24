@@ -100,7 +100,7 @@ pub(crate) async fn check_removed(ctx: Arc<Ctx>) {
         slot: ctx.cfg.id,
         id: ctx.id,
         joining: false,
-        ranges: ctx.cfg.ranges,
+        ranges: ctx.cfg.all_ranges(),
         addr: String::new(),
     };
     let addrs: Vec<String> = ctx

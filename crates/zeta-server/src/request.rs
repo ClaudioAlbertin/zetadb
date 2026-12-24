@@ -63,7 +63,7 @@ async fn run_waiting(
     let range = req
         .op
         .as_ref()
-        .and_then(|op| wire::request_range(op, ctx.cfg.ranges, |k| ctx.locate(k)).ok())
+        .and_then(|op| wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k)).ok())
         .unwrap_or(0);
     let mut req = Some(req);
     let mut waiting = None;
@@ -180,7 +180,7 @@ pub(crate) async fn run(
         && !feed
         && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
     {
-        let range = wire::request_range(op, ctx.cfg.ranges, |k| ctx.locate(k))?;
+        let range = wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k))?;
         let leader = ctx.leaders[range as usize].load(Ordering::Relaxed);
         if leader != ctx.id
             && let Some(addr) = ctx.peer_addr(slot_of(leader))
@@ -214,7 +214,7 @@ pub(crate) async fn run(
             "only writes and transactions carry an origin".into(),
         ));
     }
-    let range = wire::request_range(&op, ctx.cfg.ranges, |k| ctx.locate(k))?;
+    let range = wire::request_range(&op, ctx.cfg.all_ranges(), |k| ctx.locate(k))?;
     let call = Call {
         ctx,
         db: &ctx.dbs[range as usize],
@@ -661,7 +661,7 @@ fn topology(ctx: &Ctx, t: pb::TopologyRequest) -> Result<pb::Response, Error> {
         })
         .collect();
     let topology = pb::TopologyResponse {
-        ranges: ctx.cfg.ranges,
+        ranges: ctx.cfg.all_ranges(),
         leaders,
         placements,
         max_request_bytes: ctx.cfg.max_request_bytes() as u64,
