@@ -2892,6 +2892,18 @@ async fn nodes_are_removed_evacuated_and_admitted() {
     assert!(body.contains("removed"), "{body}");
     // Two voters left, both live.
     write_range(&c, 300, 400).await;
+    // The others no longer count it among the nodes to reach (R-OBS-1).
+    let admin = nodes[&1].admin_addr.unwrap();
+    let mut page = String::new();
+    for _ in 0..500 {
+        page = admin_get(admin, "/metrics").await.1;
+        if !page.contains("zeta_peer_connected{peer=\"3\"}") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!page.contains("zeta_peer_connected{peer=\"3\"}"), "{page}");
+    assert!(page.contains("zeta_peer_connected{peer=\"2\"} 1"), "{page}");
 
     // It refuses to start with the data it has, admitted or not.
     nodes.remove(&3).unwrap().kill();
@@ -4334,7 +4346,18 @@ async fn peers_are_served_past_the_client_connection_limit() {
         assert!(metric(&page, series) > 0, "{series}");
     }
     let to_leader = format!("zeta_peer_connected{{peer=\"{leader}\"}}");
-    assert_eq!(metric(&page, &to_leader), 1);
+    // Its own link to the leader may still wait to be dialed again: the nodes
+    // did not all listen when it first was.
+    let mut up = false;
+    for _ in 0..500 {
+        let (_, page) = admin_get(admin, "/metrics").await;
+        up = metric(&page, &to_leader) == 1;
+        if up {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(up, "never connected to the leader");
     nodes.remove(&leader).unwrap().kill();
     for _ in 0..500 {
         let (_, page) = admin_get(admin, "/metrics").await;

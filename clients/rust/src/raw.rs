@@ -685,6 +685,14 @@ pub(crate) mod tests {
     /// changes, or returns false for no answer at all.
     async fn fake_node(
         mut answer: impl FnMut(pb::request::Op) -> Option<pb::response::Result> + Send + 'static,
+        edit: impl FnMut(&mut pb::TopologyResponse) -> bool + Send + 'static,
+    ) -> std::net::SocketAddr {
+        fake_node_seeing(move |op, _| answer(op), edit).await
+    }
+
+    /// As `fake_node`, but `answer` is also given the request's trace id.
+    async fn fake_node_seeing(
+        mut answer: impl FnMut(pb::request::Op, Bytes) -> Option<pb::response::Result> + Send + 'static,
         mut edit: impl FnMut(&mut pb::TopologyResponse) -> bool + Send + 'static,
     ) -> std::net::SocketAddr {
         use pb::request::Op;
@@ -738,7 +746,7 @@ pub(crate) mod tests {
                             pb::response::Result::Topology(t)
                         }
                         Op::RegisterSession(_) => pb::response::Result::Ok(pb::Empty {}),
-                        op => match answer(op) {
+                        op => match answer(op, req.trace) {
                             Some(r) => r,
                             None => continue,
                         },
@@ -754,6 +762,46 @@ pub(crate) mod tests {
             }
         });
         addr
+    }
+
+    /// Every request of a handle carries its trace id, and the original
+    /// handle's carry none.
+    // spec: R-OBS-5
+    #[tokio::test]
+    async fn a_trace_id_is_sent() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let seen = got.clone();
+        let answer = move |op, trace| {
+            seen.lock().unwrap().push(trace);
+            Some(match op {
+                pb::request::Op::Get(_) => {
+                    pb::response::Result::Get(pb::GetResponse { record: None })
+                }
+                _ => pb::response::Result::Write(pb::WriteResult::default()),
+            })
+        };
+        let addr = fake_node_seeing(answer, |_| true).await;
+        let c = Client::connect(addr).await.unwrap();
+        let traced = c
+            .with_trace_id([7; 16])
+            .with_timeout(Duration::from_secs(1));
+        let op = WriteOp::Delete {
+            keyspace: "k".into(),
+            pk: tuple![1u64],
+            cond: None,
+        };
+        traced.write(&op).await.unwrap();
+        assert_eq!(traced.get("k", &tuple![1u64]).await, Ok(None));
+        c.write(&op).await.unwrap();
+        let got = got.lock().unwrap();
+        assert_eq!(
+            got[..],
+            [
+                Bytes::from(vec![7; 16]),
+                Bytes::from(vec![7; 16]),
+                Bytes::new()
+            ]
+        );
     }
 
     /// A node checks limits before it looks for a remembered reply, and may

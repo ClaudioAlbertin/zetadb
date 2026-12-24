@@ -7449,7 +7449,11 @@ The metrics said that a request was slow, never why.
   through some twenty functions. Background work has none, and records nothing.
 - **Parts that run side by side** (a batch's writes, a transaction's steps)
   each have a timeline. Added up they would exceed the time the request
-  took, so the log line follows the slowest one.
+  took, so the log line follows those that the answer waited for: the slowest
+  of the ones that overlap, then what came after it.
+- **A step still out at the deadline is only named by its range.** What it
+  waits for is known to its own task, which may be stuck; that range's leader
+  logs the rest under the same trace id.
 - **Nodes tell each other durations, not times of day**, as their clocks
   differ. The network's share is the trip less what the other node reports.
   Clients are not told: it costs bytes in each answer, and they have a use for

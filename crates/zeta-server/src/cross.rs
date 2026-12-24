@@ -456,12 +456,17 @@ pub(crate) async fn coordinate(
         }
         let Some((reply, retry)) = decide(ctx, &mut a, &mut set, &mut waiting, deadline).await
         else {
+            let unsure = a.unsure(now_ms());
+            // Its line cannot say what that range does, but names it.
+            if let Some((range, _)) = unsure.first() {
+                trace::unanswered(*range);
+            }
             let ctx2 = ctx.clone();
             spawn_background(async move {
                 let late = Instant::now() + RESOLVE_TIMEOUT;
                 // The steps in flight end at the old deadline: ask again.
                 set.abort_all();
-                for r in a.unsure(now_ms()) {
+                for r in unsure {
                     spawn_step(&mut set, &ctx2, Step::Recover, r, Duration::ZERO, late);
                 }
                 if decide(&ctx2, &mut a, &mut set, &mut None, late)

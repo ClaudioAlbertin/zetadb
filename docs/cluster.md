@@ -190,7 +190,7 @@ for each range on each node.
 | `zeta_range_term{range}` | Rises with each election. One that keeps rising means nodes lose touch with each other, or are held up for a second at a time. |
 | `zeta_range_commit_index{range}`, `zeta_range_applied_index{range}`, `zeta_range_last_index{range}` | The last log entry that a majority is known to hold, that this node has applied, and that it holds. |
 | `zeta_range_resolved_lag_seconds{range}` | How far the range's resolved timestamp trails the clock, and so how stale a change feed or a follower read of it can be. Normally about a second; growing values mean the range cannot advance, for example because it has no leader. |
-| `zeta_peer_connected{peer}` | 1 while this node is connected to that other node, by its id. |
+| `zeta_peer_connected{peer}` | 1 while this node is connected to that other node, by its id. A node that was [removed](#routine-operations) has none. |
 | `zeta_recovering_ranges` | With `--ack memory`, how many of this node's ranges are still recovering from an unclean stop. The node is not ready until it is 0; one that stays above 0 means a range cannot reach its leader. |
 | `zeta_node_info{node,zone}`, `zeta_build_info{version}` | Always 1: which node this is, and what it runs. |
 | `process_start_time_seconds` | When the server started. A change is a restart. |
@@ -331,7 +331,9 @@ waited for the timestamp it asked for. At most one a second is logged, and
 `keyspace` and `range`, the time it took (`ms`) and what it was spent on
 (`stages`, the names above, with `other` for the rest), the client's address
 (`from`) and the `error` it ended with, if any. For a batch or a transaction,
-`stages` follows its slowest part.
+`stages` follows the parts that its answer waited for. A transaction that ran out
+of time names a range it still waited for (`no_answer_from_range`); that range's
+leader logs the same `trace`.
 
 A request that was sent on to another node says which (`sent_to`), how long that
 node took (`there_ms`) and on what (`there`); `stages` then has only the rest. The two nodes' lines share a `trace`

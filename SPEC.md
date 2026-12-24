@@ -975,7 +975,7 @@ Requirements, whatever the design:
     commit index, or until ten election timeouts pass with no leader;
     until then it is not ready. A node's log is at most about 1280 log
     batches ahead of its disk (a queue of 1024 and the batch being
-    written), reported as `zeta_log_unsynced_bytes`. What a failure can
+    written), whose bytes `zeta_log_unsynced_bytes` reports. What a failure can
     lose is the writes acknowledged but not yet on disk, when a majority
     fails at once, counting nodes that are down, stalled or cut off while
     another recovers: in a three-node group, one node stopping uncleanly
@@ -1486,7 +1486,8 @@ The system tolerates, with no data loss:
 - **R-OBS-5** [PROPOSED] (E-0242) A **slow request** is explained by the
   logs alone, on every node it ran on. The line says which operation it was,
   in which range, how long it took and in which stages, and, if another node
-  ran it, how that node spent its time. The lines of one request share a trace
+  ran it, how that node spent its time; a range that gave no answer in
+  time is named. The lines of one request share a trace
   id (16 bytes, as in W3C Trace Context), which the client may choose. Reads
   that only waited for the timestamp they asked for are not slow. A malformed
   id is ignored: a request never fails for it.

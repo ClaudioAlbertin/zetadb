@@ -5,8 +5,8 @@
 //! A request's timeline belongs to its task (it is a task-local value), so
 //! that what runs the request adds to it without being handed it. Work that
 //! runs side by side, such as the writes of a batch, has a timeline for each
-//! part, and the request keeps the slowest part's: that is the one its
-//! answer waited for. Outside a request, as in the background steps of a
+//! part. The request keeps those its answer waited for: the slowest of the
+//! parts that overlap, and what came after it. Outside a request, as in the background steps of a
 //! transaction, there is no timeline, and nothing is recorded.
 //!
 //! None of it allocates or locks, but for a request sent on to another node
@@ -168,9 +168,41 @@ pub(crate) struct Finished {
     /// Those and its slowest part's.
     path: Spent,
     there: Option<There>,
+    /// The range that gave no answer in time, if one did not.
+    unanswered: Option<u32>,
+    began: Instant,
+    ended: Instant,
 }
 
 impl Finished {
+    /// How long it took, but for waiting until the timestamp it asked for was
+    /// resolved, here or where it was sent on to.
+    fn busy(&self) -> Duration {
+        let there = self.there.as_ref();
+        let asked = there.map_or(Duration::ZERO, |t| t.spent.of(Stage::Resolve));
+        let here = self.path.of(Stage::Resolve);
+        self.took.saturating_sub(here + asked)
+    }
+
+    /// This part, then `next`, which began once it had ended.
+    fn then(self, next: Finished) -> Finished {
+        let took = |t: &Option<There>| t.as_ref().map(|t| t.took);
+        let there = if took(&next.there) > took(&self.there) {
+            next.there
+        } else {
+            self.there
+        };
+        Finished {
+            took: self.took + next.took,
+            spent: self.spent.with(&next.spent),
+            path: self.path.with(&next.path),
+            there,
+            unanswered: next.unanswered.or(self.unanswered),
+            ended: next.ended,
+            ..self
+        }
+    }
+
     /// For the node that sent it here.
     pub(crate) fn timing(&self) -> pb::Timing {
         self.path.to_wire(self.took)
@@ -187,22 +219,32 @@ struct Timeline {
     spent: Cell<Spent>,
     slowest: RefCell<Option<Finished>>,
     there: RefCell<Option<There>>,
+    unanswered: Cell<Option<u32>>,
 }
 
 impl Timeline {
-    fn finish(&self, took: Duration) -> Finished {
+    fn finish(&self, began: Instant) -> Finished {
+        let ended = Instant::now();
         let spent = self.spent.get();
         let there = self.there.take();
-        let (path, there) = match self.slowest.take() {
-            Some(part) => (spent.with(&part.path), there.or(part.there)),
-            None => (spent, there),
+        let unanswered = self.unanswered.get();
+        let (path, there, unanswered) = match self.slowest.take() {
+            Some(part) => (
+                spent.with(&part.path),
+                there.or(part.there),
+                unanswered.or(part.unanswered),
+            ),
+            None => (spent, there, unanswered),
         };
         Finished {
             id: self.id.get(),
-            took,
+            took: ended - began,
             spent,
             path,
             there,
+            unanswered,
+            began,
+            ended,
         }
     }
 }
@@ -224,23 +266,27 @@ pub(crate) async fn follow<T>(
         spent: Cell::default(),
         slowest: RefCell::default(),
         there: RefCell::default(),
+        unanswered: Cell::default(),
     };
     let run = async {
         let r = f.await;
-        (r, TIMELINE.with(|t| t.finish(start.elapsed())))
+        (r, TIMELINE.with(|t| t.finish(start)))
     };
     let (r, done) = TIMELINE.scope(timeline, run).await;
     metrics.record_stages(&done.spent);
     (r, done)
 }
 
-/// A part of the request at hand has ended: keep it if it is the slowest.
+/// A part of the request at hand has ended: keep it if the request waited
+/// for it, as the slowest so far or as one that came after the slowest.
 pub(crate) fn part_done(part: Finished) {
     let _ = TIMELINE.try_with(|t| {
         let mut slowest = t.slowest.borrow_mut();
-        if slowest.as_ref().is_none_or(|s| s.took < part.took) {
-            *slowest = Some(part);
-        }
+        *slowest = Some(match slowest.take() {
+            Some(s) if s.ended <= part.began => s.then(part),
+            Some(s) if s.took >= part.took => s,
+            _ => part,
+        });
     });
 }
 
@@ -279,6 +325,11 @@ pub(crate) fn answered_by(addr: &str, took: Duration, timing: Option<&pb::Timing
     };
     spent(Stage::Network, took.saturating_sub(there.took));
     let _ = TIMELINE.try_with(|t| t.there.replace(Some(there)));
+}
+
+/// The deadline of the request at hand passed while it waited for `range`.
+pub(crate) fn unanswered(range: u32) {
+    let _ = TIMELINE.try_with(|t| t.unanswered.set(Some(range)));
 }
 
 /// The trace id of the request at hand, which is given one if it has none;
@@ -332,7 +383,7 @@ pub(crate) fn log_if_slow(
     code: Option<i32>,
     r: &Finished,
 ) {
-    if r.took.saturating_sub(r.path.of(Stage::Resolve)) < SLOW {
+    if r.busy() < SLOW {
         return;
     }
     let Some(skipped) = ctx.slow_log.allow() else {
@@ -365,6 +416,7 @@ pub(crate) fn log_if_slow(
         sent_to = there.map(|t| t.addr.as_str()),
         there_ms = there.map(|t| ms(t.took)),
         there = there.map(|t| t.spent.describe(t.took)),
+        no_answer_from_range = r.unanswered,
         error = code.map(metrics::code_name),
         trace,
         from = %from,
@@ -396,16 +448,17 @@ mod tests {
                             ..Default::default()
                         }),
                     );
-                    tokio::time::sleep(30 * MS).await;
                 }
+                tokio::time::sleep(if n == 2 { 30 * MS } else { 5 * MS }).await;
                 assert_eq!(id(), 7);
             })
         };
         let (_, r) = follow(&m, 7, async {
             spent(Stage::Pacing, MS);
             spent(Stage::Pacing, MS);
-            for n in 1..=3 {
-                part_done(part(n).await.1);
+            let (a, b, c) = tokio::join!(part(1), part(2), part(3));
+            for (_, p) in [a, b, c] {
+                part_done(p);
             }
         })
         .await;
@@ -427,6 +480,51 @@ mod tests {
         assert_eq!(Spent::from_wire(&r.timing()), r.path);
         assert_eq!(id(), 0, "outside a request there is none");
         spent(Stage::Read, MS);
+    }
+
+    /// Of a transaction's steps, those that its answer waited for are
+    /// followed: the slowest of the first, then the one it led to.
+    // spec: R-OBS-5
+    #[tokio::test]
+    async fn parts_that_follow_each_other_add_up() {
+        let m = Metrics::default();
+        let part = |stage: Stage, ms: u32| {
+            follow(&m, 7, async move {
+                spent(stage, ms * MS);
+                tokio::time::sleep(ms * MS).await;
+            })
+        };
+        let (_, r) = follow(&m, 7, async {
+            let ((_, a), (_, b)) = tokio::join!(part(Stage::Queue, 5), part(Stage::Commit, 30));
+            part_done(a);
+            part_done(b);
+            part_done(part(Stage::Lock, 10).await.1);
+            unanswered(3);
+        })
+        .await;
+        let all: Vec<_> = r.path.stages().map(|(i, d)| (STAGES[i], d)).collect();
+        assert_eq!(all, [("commit", 30 * MS), ("lock", 10 * MS)]);
+        assert_eq!(r.unanswered, Some(3));
+    }
+
+    /// A read that waits for its timestamp is not slow, wherever it waits.
+    // spec: R-OBS-5, R-CONS-5
+    #[tokio::test]
+    async fn waiting_for_a_timestamp_is_not_slow_on_any_node() {
+        let m = Metrics::default();
+        let timing = pb::Timing {
+            total_us: 40_000,
+            resolve_us: 39_000,
+            ..Default::default()
+        };
+        let (_, r) = follow(&m, 7, async {
+            tokio::time::sleep(41 * MS).await;
+            answered_by("b:1", 41 * MS, Some(&timing));
+        })
+        .await;
+        assert!(r.took >= 41 * MS && r.busy() == r.took - 39 * MS);
+        let (_, r) = follow(&m, 7, wait(Stage::Resolve, tokio::time::sleep(20 * MS))).await;
+        assert!(r.busy() < 10 * MS, "{r:?}");
     }
 
     // spec: R-OBS-5

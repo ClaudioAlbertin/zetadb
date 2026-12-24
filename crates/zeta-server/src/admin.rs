@@ -81,7 +81,7 @@ fn spawn(listener: TcpListener, ctx: Arc<Ctx>) -> tokio::task::JoinHandle<()> {
     })
 }
 
-async fn serve(mut stream: TcpStream, ctx: &Ctx) -> std::io::Result<()> {
+async fn serve(mut stream: TcpStream, ctx: &Arc<Ctx>) -> std::io::Result<()> {
     let mut head = Vec::with_capacity(1024);
     let mut buf = [0u8; 1024];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") && !head.windows(2).any(|w| w == b"\n\n") {
@@ -112,7 +112,10 @@ async fn serve(mut stream: TcpStream, ctx: &Ctx) -> std::io::Result<()> {
             Err(why) => respond(&mut stream, 503, "text/plain", &format!("{why}\n")).await,
         },
         "/metrics" => {
-            let body = prometheus::render(ctx);
+            // It asks the file system, which may hang with the disk.
+            let ctx = ctx.clone();
+            let page = tokio::task::spawn_blocking(move || prometheus::render(&ctx));
+            let body = page.await.map_err(std::io::Error::other)?;
             respond(&mut stream, 200, "text/plain; version=0.0.4", &body).await
         }
         "/status" | "/" => {

@@ -574,8 +574,8 @@ The numbered points below give the details.
      thread.
    - With `--ack memory` (E-0185, E-0189), the writer reports each job
      as written once it is queued, at most 1024 jobs (plus the batch
-     being written and one job waiting to be queued) ahead of the disk (the `zeta_log_unsynced_bytes`
-     metric), and the replica counts it as persisted then, unless it
+     being written and one job waiting to be queued) ahead of the disk (the bytes in them:
+     `zeta_log_unsynced_bytes`), and the replica counts it as persisted then, unless it
      changed the term or vote or installed a snapshot. A graceful stop
      waits up to 5 s for the queue to be durable and then leaves a `CLEAN`
      file; past that it leaves none, and the next start is forgetful. The freeze rule still uses the synced log. How Raft copes

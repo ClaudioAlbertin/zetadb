@@ -10,7 +10,7 @@
 use std::fmt::{Display, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zeta_core::hlc;
+use zeta_core::{hlc, layout};
 
 use crate::admin::readiness;
 use crate::ctx::Ctx;
@@ -270,6 +270,9 @@ fn network(ctx: &Ctx, page: &mut Page) {
     let mut links = ctx.links.clone();
     let learned = ctx.book.snapshot();
     links.extend(learned.into_iter().map(|(slot, (_, p))| (slot, p.up)));
+    // A node taken out for good is not missing.
+    let removed = ctx.dbs[layout::META_RANGE as usize].removed_nodes();
+    links.retain(|slot, _| !removed.contains(slot));
     let name = "zeta_peer_connected";
     page.family(
         name,
