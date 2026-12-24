@@ -8491,5 +8491,21 @@ one per transaction for the room. So R-EXEC-2 is not met yet.
   itself, requests that are not writes to records (creating a keyspace, say),
   and Raft messages to and from the other nodes.
 
-**Not measured.** What this gains with jemalloc is unknown until W2 and W7 are
-run against the version before it.
+**Measured: no gain found.** One node with one range, 64 connections and 1 KiB
+values, on a shared cloud machine: 2 CPUs for the server, 2 for the load. Eight
+pairs of 6 s runs for each row, against the version before, in alternating
+order. The change is the median over the pairs, with its 95% interval:
+
+| | before, ops/s | after, ops/s | change in ops/s | change in CPU per op |
+|---|---|---|---|---|
+| W2, 1 in flight | 47.0k | 45.3k | -0.8% (-9.8 to +4.3) | +0.4% (-5.1 to +8.7) |
+| W7, 1 in flight | 35.8k | 36.8k | +1.4% (-3.4 to +11.4) | -1.6% (-7.6 to +3.3) |
+| W2, 16 in flight | 60.4k | 60.0k | +0.7% (-1.2 to +3.7) | -0.5% (-3.4 to +1.3) |
+| W7, 16 in flight | 41.8k | 40.9k | -2.0% (-6.3 to +2.1) | +1.9% (-2.5 to +7.0) |
+| W2, 16 in flight, data in memory | 62.3k | 60.6k | -0.8% (-4.8 to +2.6) | +1.0% (-2.7 to +4.1) |
+| W7, 16 in flight, data in memory | 44.9k | 42.9k | -3.3% (-8.1 to +1.2) | +1.5% (-2.3 to +8.9) |
+
+The replica thread's own CPU time per write fell in one row (W2, 16 in flight:
+-4.8%, -6.2 to -2.2), but not clearly in the same test with the data in memory.
+The same build varied by 20% and more between runs, so an effect of a few
+percent either way could be hidden. More cores and three nodes were not tried.
