@@ -200,20 +200,8 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .pf p{font-size:14.5px;color:var(--mute)}
 .note{font-size:13.5px;color:var(--dim);margin-top:16px;max-width:52em}
 .note a{color:var(--mute)}
-.lat{position:relative;height:190px;border-bottom:1px solid #2c3240}
-.latw{position:absolute;inset:0 14px 0 0;overflow:hidden;-webkit-mask-image:linear-gradient(90deg,transparent,#000 14%);mask-image:linear-gradient(90deg,transparent,#000 14%)}
-.latt{position:absolute;inset:0 auto 0 0;width:200%;will-change:transform}
-.lat .hd{position:absolute;right:10px;top:-4px;width:8px;height:8px;border-radius:50%;background:#C3C7D1;color:rgba(195,199,209,.45)}
-.lat .hd.z{background:var(--acc);color:rgba(76,111,255,.6)}
-.lat .hd::after{content:"";position:absolute;inset:0;border-radius:50%;animation:now 1.6s ease-out infinite}
-@keyframes now{from{box-shadow:0 0 0 0 currentColor}to{box-shadow:0 0 0 9px transparent}}
-@media(prefers-reduced-motion:reduce){.lat .hd::after{animation:none}}
-.lat svg{position:absolute;inset:0;width:100%;height:100%;display:block}
-.lat path{fill:none;stroke-width:2;stroke-linejoin:round;vector-effect:non-scaling-stroke}
-.lat .ty{stroke:#9AA0AE}.lat .ze{stroke:var(--acc)}.lat .ar{fill:url(#latg)}
-.lat b{position:absolute;top:8px;transform:translateX(-50%);width:max-content;max-width:78px;text-align:center;font:500 12.5px/1.3 var(--sans);color:var(--paper)}
-@media(max-width:480px){.lat b{max-width:64px}}
-.latx{display:flex;justify-content:flex-end;font:400 12px var(--sans);color:var(--dim);margin-top:-8px}
+.lat{position:relative;height:200px;border:1px solid var(--line);border-radius:8px;background:repeating-linear-gradient(#1a1e28 0 1px,transparent 1px 4px),var(--bg);overflow:hidden}
+.lat canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 .list{list-style:none;padding:0;margin-top:4px}
 .list li{color:var(--mute);padding:9px 0 9px 22px;position:relative}
 .list li::before{content:"";position:absolute;left:0;top:21px;width:10px;height:2px;background:var(--acc)}
@@ -285,34 +273,33 @@ details .in{padding:20px 22px 22px}
 
 
 /* engineering */
-#node{margin-top:36px}
-#node .tabs{padding:16px 20px;border-bottom:1px solid var(--line)}
-.nb{display:grid;grid-template-columns:minmax(0,1.32fr) minmax(0,1fr)}
-.nd{padding:22px 20px;background:var(--bg);display:flex;flex-direction:column;gap:10px;justify-content:center}
-.nd .env{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:10px}
-.nd .mid{display:grid;grid-template-columns:minmax(0,1fr) 104px;gap:10px}
-.nd .core{position:relative;border:1px solid #2c3240;border-radius:10px;padding:14px 12px 12px;display:flex;flex-direction:column;gap:12px}
-.nd .ct{position:absolute;top:-9px;left:12px;padding:0 6px;background:var(--bg);font:500 11.5px/18px var(--mono);font-style:normal;color:var(--mute);transition:color .35s}
-.nd .lay small{display:block;font:400 11.5px/1 var(--mono);color:var(--dim);margin-bottom:6px}
-.nd .g3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-.nd .g3.j{gap:0}.nd .j .c{border-radius:0;min-height:38px}.nd .j .c+.c{border-left:0}.nd .j .c:first-child{border-radius:7px 0 0 7px}.nd .j .c:last-child{border-radius:0 7px 7px 0}.nd .j b{display:none}
-.nd .prs{display:grid;gap:10px}.nd .lay .g3:not(.j) .c{min-height:68px}
-.nd .c{border:1px solid var(--line);border-radius:7px;background:var(--bg2);padding:7px 9px;min-height:54px;min-width:0;display:flex;flex-direction:column;justify-content:center;transition:border-color .35s,background-color .35s}
-.nd .env .c{min-height:38px;flex-direction:row;align-items:center;justify-content:space-between;gap:8px}
-.nd .c b{font:500 13px/1.35 var(--sans);color:#b4b9c5;transition:color .35s}.nd .c.on b,.nd .c.on span{color:var(--paper)}
-.nd .c span{font:400 11.5px/1.45 var(--mono);color:var(--mute)}
-.nd .c em{display:inline-block;font-style:normal;border:1px solid rgba(76,111,255,.55);border-radius:4px;padding:0 5px;margin:2px 3px 0 0;color:var(--paper)}
-.nd .c.on{border-color:var(--acc);background:#171d33}
-.nd .core{transition:border-color .35s}.nd .core.on{border-color:var(--acc);border-style:dashed}.nd .core.on .ct{color:#8ea3ff}.nd .core.dead{border-color:rgba(224,112,112,.6);border-style:dashed}.nd .core.dead .ct{color:var(--bad)}.nd .core.dead .lay{opacity:.45}.nd .lay{transition:opacity .35s}
-.sts{display:grid;border-left:1px solid var(--line)}
-.sts ol{grid-area:1/1;list-style:none;margin:0;padding:12px;display:flex;flex-direction:column;justify-content:center;gap:4px;counter-reset:n}
-.sts ol.hid{visibility:hidden}
-.sts button{display:block;width:100%;text-align:left;background:none;border:0;border-left:2px solid transparent;border-radius:0 8px 8px 0;padding:11px 14px;cursor:pointer;font:400 14.5px/1.55 var(--sans);color:var(--mute);transition:background-color .35s,border-color .35s}
-.sts b{display:block;font-weight:600;font-size:15.5px;color:var(--paper)}.sts b i{font:500 13px var(--mono);color:var(--dim);margin-right:9px}.sts .on b i{color:#8ea3ff}
-.sts .on button{border-left-color:var(--acc);background:rgba(76,111,255,.08)}
-.sts button:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
-@media(max-width:860px){.nb{grid-template-columns:1fr}.sts{border-left:0;border-bottom:1px solid var(--line);order:-1}.sts ol{justify-content:flex-start;gap:0;min-height:292px;padding:8px}.sts li button{padding:9px 12px}.sts li:not(.on) span{display:none}.nd{padding:20px 14px 16px}}
-@media(max-width:480px){#node .tabs{padding:12px;gap:6px}#node .tabs button{padding:7px 9px;font-size:13px}.nd .env .c{flex-direction:column;align-items:flex-start;justify-content:center;gap:0;min-height:50px}.nd .mid{grid-template-columns:1fr}.nd .prs{grid-template-columns:1fr 1fr}.nd .c{padding:6px 7px}.nd .c span{font-size:11px}.nd .core{padding:14px 9px 9px}.nd .lay .g3:not(.j) .c{min-height:86px}.nd .j .c{min-height:56px}.nd .prs .c{min-height:72px}.nd .env .c{min-height:70px}.nd .env:last-child .c{min-height:52px}.nd .c em{padding:0 3px;margin-right:2px}}
+.diff{margin-top:36px}
+.dr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);gap:28px 52px;align-items:center;padding:38px 0;border-top:1px solid var(--line)}
+.dr h3{font-size:21px;margin-bottom:10px}
+.dt p{color:var(--mute);font-size:16px}
+.dt small{display:block;margin-top:14px;font:400 13.5px/1.55 var(--sans);color:var(--dim)}
+.dt small b{display:block;font:500 12px/1.7 var(--mono);color:var(--acc)}
+.dv{display:grid;gap:12px}
+.dv>div{border:1px solid var(--line);border-radius:12px;background:var(--bg2);padding:14px 18px 16px}
+.dv .ze{border-color:rgba(76,111,255,.5);background:linear-gradient(rgba(76,111,255,.1),rgba(76,111,255,.04))}
+.dv h4{margin:0 0 10px;font:500 13.5px/1.3 var(--sans);color:var(--mute)}.dv .ze h4{color:var(--paper)}
+.dv em{flex:none;width:42px;font:400 13px/24px var(--sans);color:var(--mute)}
+.ln{display:flex;align-items:center}.ln+.ln{margin-top:5px}
+.ln p{position:relative;flex:1;height:24px}
+.ln i{position:absolute;top:0;bottom:0;border-radius:5px;font:500 12px/24px var(--sans);text-align:center;overflow:hidden;white-space:nowrap}
+.ln .w{background:#4a5163;color:var(--paper)}.ln .z{background:var(--acc);color:#fff}
+.ln .q{color:var(--dim);background:repeating-linear-gradient(135deg,#1d222d 0 5px,transparent 5px 10px)}
+.fl,.ev{display:flex;align-items:center;min-height:32px}.fl+.fl,.ev+.ev{margin-top:8px}
+.fl span,.ev span{flex:none;font:500 13px/1.2 var(--sans);padding:7px 11px;border:1px solid #353c4b;border-radius:7px;background:var(--bg);color:var(--paper)}
+.fl u{flex:1;min-width:16px;height:1px;margin:0 9px;background:#5b6377;position:relative;text-decoration:none}
+.fl u::after{content:"";position:absolute;right:0;top:-3px;width:6px;height:6px;border:solid #5b6377;border-width:1px 1px 0 0;transform:rotate(45deg)}
+.fl u.x{background:repeating-linear-gradient(90deg,#8b5059 0 4px,transparent 4px 8px)}.fl u.x::after{border-color:#8b5059}
+.fl u.x::before{content:"✕";position:absolute;left:50%;top:-9px;transform:translateX(-50%);padding:0 5px;background:var(--bg2);color:var(--bad);font:600 13px/18px var(--sans)}
+.fl .zz{background:var(--acc);border-color:var(--acc);color:#fff}.fl u.z{background:var(--acc)}.fl u.z::after{border-color:var(--acc)}
+.dv span.ok::after{content:" ✓";color:var(--ok)}.dv .fl .no{color:var(--dim)}.dv .fl .no::after{content:" out of date";color:var(--bad);font-weight:400}
+.ev{gap:7px}.dv .ev em{width:72px}.dv .ev .no{border-color:rgba(224,112,112,.55);color:var(--bad)}.dv .ev .dim{border-style:dashed;color:var(--dim)}
+@media(max-width:860px){.dr{grid-template-columns:1fr;padding:30px 0}}
+@media(max-width:480px){.dv>div{padding:12px 13px 14px}.dv h4{margin-bottom:8px}.fl span,.ev span{padding:7px 8px;font-size:12.5px}.fl u{margin:0 6px;min-width:12px}.ev{gap:5px}.dv .ev em{width:64px;font-size:12px}}
 .stack{font:400 13px var(--mono);color:var(--dim);margin-top:28px}
 
 .more{font-size:14.5px;color:var(--mute);margin-top:24px}
@@ -340,6 +327,8 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   #pcr.go .pt{animation:show .45s ease-out backwards;transform-box:fill-box;transform-origin:50% 50%}
   .si,.si svg,.ks,.ks li,.does>div{transition:opacity .4s,background-color .4s,border-color .4s,color .4s}
   .si .le{transition:fill .4s}.si .fr{transition:stroke .4s}
+  .dr.rv .ln i{transform:scaleX(0);transform-origin:0 50%}
+  .dr.rv.in .ln i{transform:none;transition:transform .5s ease-out calc(.35s + var(--d))}
   .ks .ld{animation:lead .9s ease-out}
   .si.bad .le{animation:flick .9s steps(1) infinite}.si.bad .le:nth-of-type(2){animation-delay:-.35s}.si.bad .le:nth-of-type(3){animation-delay:-.6s}
   .si.sync .le{animation:soft 1s ease-in-out infinite alternate}.ks .el{animation:soft .6s ease-in-out infinite alternate}
@@ -589,13 +578,7 @@ for ev, err := range sub.Events(ctx) {
   <div class="split">
     <div class="lab" id="tl">
       <h3>Latency over time</h3>
-      <div class="lat" role="img" aria-label="Illustration: a typical database's latency jumps during an unindexed query, a stalled client and maintenance, while Zeta's stays flat.">
-        <div class="latw"><div class="latt"><svg viewBox="0 0 800 200" preserveAspectRatio="none" aria-hidden="true">
-          <defs><linearGradient id="latg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9AA0AE" stop-opacity=".26"/><stop offset="1" stop-color="#9AA0AE" stop-opacity="0"/></linearGradient></defs>
-          <path class="ar" d="M0 158.0L2 157.3L4 156.7L6 156.3L8 156.1L10 156.2L12 156.4L14 156.8L16 157.2L18 157.6L20 157.8L22 157.9L24 157.9L26 157.8L28 157.6L30 157.6L32 157.6L34 157.9L36 158.3L38 158.7L40 159.3L42 159.7L44 156.0L46 145.6L48 130.7L50 113.2L52 95.3L54 79.7L56 68.8L58 65.1L60 65.8L62 66.7L64 67.4L66 67.7L68 67.4L70 66.6L72 65.7L74 64.8L76 64.2L78 64.0L80 64.1L82 64.3L84 64.5L86 64.4L88 64.3L90 64.3L92 64.7L94 65.6L96 70.9L98 82.8L100 98.4L102 115.4L104 131.5L106 145.2L108 154.7L110 158.0L112 157.5L114 157.2L116 157.0L118 157.1L120 157.2L122 157.4L124 157.6L126 157.6L128 157.5L130 157.3L132 157.0L134 156.8L136 156.6L138 156.5L140 156.7L142 157.1L144 157.6L146 158.3L148 159.0L150 159.6L152 160.0L154 160.1L156 160.0L158 159.7L160 159.3L162 158.7L164 158.3L166 157.9L168 157.6L170 157.2L172 156.5L174 155.6L176 154.3L178 152.7L180 150.7L182 148.3L184 145.6L186 142.6L188 139.4L190 136.2L192 132.9L194 129.7L196 126.6L198 123.4L200 120.2L202 116.7L204 113.0L206 109.0L208 104.6L210 99.7L212 94.5L214 89.1L216 83.4L218 77.6L220 71.8L222 66.0L224 60.1L226 54.2L228 70.6L230 106.4L232 142.1L234 158.1L236 157.7L238 157.3L240 156.7L242 156.3L244 156.0L246 155.9L248 156.0L250 156.4L252 157.0L254 157.7L256 158.4L258 158.9L260 159.3L262 159.5L264 159.4L266 159.2L268 159.0L270 158.7L272 158.5L274 158.4L276 158.4L278 158.6L280 158.8L282 158.9L284 159.0L286 158.8L288 158.5L290 158.0L292 157.4L294 156.8L296 156.3L298 155.9L300 155.8L302 155.9L304 156.3L306 156.8L308 157.4L310 158.0L312 158.3L314 158.4L316 157.8L318 156.2L320 153.0L322 147.4L324 138.6L326 126.0L328 110.3L330 92.9L332 76.9L334 65.5L336 61.4L338 65.7L340 77.2L342 93.1L344 110.1L346 125.3L348 137.1L350 145.3L352 150.3L354 153.2L356 154.8L358 155.8L360 156.6L362 157.2L364 157.7L366 158.1L368 158.3L370 158.4L372 158.4L374 158.2L376 158.1L378 158.1L380 158.2L382 158.4L384 158.8L386 159.2L388 159.6L390 159.8L392 159.9L394 159.7L396 159.3L398 158.7L400 158.0L402 157.3L404 156.7L406 156.3L408 156.1L410 156.2L412 156.4L414 156.8L416 157.2L418 157.6L420 157.8L422 157.9L424 157.9L426 157.8L428 157.6L430 157.6L432 157.6L434 157.9L436 158.3L438 158.7L440 159.3L442 159.7L444 156.0L446 145.6L448 130.7L450 113.2L452 95.3L454 79.7L456 68.8L458 65.1L460 65.8L462 66.7L464 67.4L466 67.7L468 67.4L470 66.6L472 65.7L474 64.8L476 64.2L478 64.0L480 64.1L482 64.3L484 64.5L486 64.4L488 64.3L490 64.3L492 64.7L494 65.6L496 70.9L498 82.8L500 98.4L502 115.4L504 131.5L506 145.2L508 154.7L510 158.0L512 157.5L514 157.2L516 157.0L518 157.1L520 157.2L522 157.4L524 157.6L526 157.6L528 157.5L530 157.3L532 157.0L534 156.8L536 156.6L538 156.5L540 156.7L542 157.1L544 157.6L546 158.3L548 159.0L550 159.6L552 160.0L554 160.1L556 160.0L558 159.7L560 159.3L562 158.7L564 158.3L566 157.9L568 157.6L570 157.2L572 156.5L574 155.6L576 154.3L578 152.7L580 150.7L582 148.3L584 145.6L586 142.6L588 139.4L590 136.2L592 132.9L594 129.7L596 126.6L598 123.4L600 120.2L602 116.7L604 113.0L606 109.0L608 104.6L610 99.7L612 94.5L614 89.1L616 83.4L618 77.6L620 71.8L622 66.0L624 60.1L626 54.2L628 70.6L630 106.4L632 142.1L634 158.1L636 157.7L638 157.3L640 156.7L642 156.3L644 156.0L646 155.9L648 156.0L650 156.4L652 157.0L654 157.7L656 158.4L658 158.9L660 159.3L662 159.5L664 159.4L666 159.2L668 159.0L670 158.7L672 158.5L674 158.4L676 158.4L678 158.6L680 158.8L682 158.9L684 159.0L686 158.8L688 158.5L690 158.0L692 157.4L694 156.8L696 156.3L698 155.9L700 155.8L702 155.9L704 156.3L706 156.8L708 157.4L710 158.0L712 158.3L714 158.4L716 157.8L718 156.2L720 153.0L722 147.4L724 138.6L726 126.0L728 110.3L730 92.9L732 76.9L734 65.5L736 61.4L738 65.7L740 77.2L742 93.1L744 110.1L746 125.3L748 137.1L750 145.3L752 150.3L754 153.2L756 154.8L758 155.8L760 156.6L762 157.2L764 157.7L766 158.1L768 158.3L770 158.4L772 158.4L774 158.2L776 158.1L778 158.1L780 158.2L782 158.4L784 158.8L786 159.2L788 159.6L790 159.8L792 159.9L794 159.7L796 159.3L798 158.7L800 158.0V188H0Z"/><path class="ty" d="M0 158.0L2 157.3L4 156.7L6 156.3L8 156.1L10 156.2L12 156.4L14 156.8L16 157.2L18 157.6L20 157.8L22 157.9L24 157.9L26 157.8L28 157.6L30 157.6L32 157.6L34 157.9L36 158.3L38 158.7L40 159.3L42 159.7L44 156.0L46 145.6L48 130.7L50 113.2L52 95.3L54 79.7L56 68.8L58 65.1L60 65.8L62 66.7L64 67.4L66 67.7L68 67.4L70 66.6L72 65.7L74 64.8L76 64.2L78 64.0L80 64.1L82 64.3L84 64.5L86 64.4L88 64.3L90 64.3L92 64.7L94 65.6L96 70.9L98 82.8L100 98.4L102 115.4L104 131.5L106 145.2L108 154.7L110 158.0L112 157.5L114 157.2L116 157.0L118 157.1L120 157.2L122 157.4L124 157.6L126 157.6L128 157.5L130 157.3L132 157.0L134 156.8L136 156.6L138 156.5L140 156.7L142 157.1L144 157.6L146 158.3L148 159.0L150 159.6L152 160.0L154 160.1L156 160.0L158 159.7L160 159.3L162 158.7L164 158.3L166 157.9L168 157.6L170 157.2L172 156.5L174 155.6L176 154.3L178 152.7L180 150.7L182 148.3L184 145.6L186 142.6L188 139.4L190 136.2L192 132.9L194 129.7L196 126.6L198 123.4L200 120.2L202 116.7L204 113.0L206 109.0L208 104.6L210 99.7L212 94.5L214 89.1L216 83.4L218 77.6L220 71.8L222 66.0L224 60.1L226 54.2L228 70.6L230 106.4L232 142.1L234 158.1L236 157.7L238 157.3L240 156.7L242 156.3L244 156.0L246 155.9L248 156.0L250 156.4L252 157.0L254 157.7L256 158.4L258 158.9L260 159.3L262 159.5L264 159.4L266 159.2L268 159.0L270 158.7L272 158.5L274 158.4L276 158.4L278 158.6L280 158.8L282 158.9L284 159.0L286 158.8L288 158.5L290 158.0L292 157.4L294 156.8L296 156.3L298 155.9L300 155.8L302 155.9L304 156.3L306 156.8L308 157.4L310 158.0L312 158.3L314 158.4L316 157.8L318 156.2L320 153.0L322 147.4L324 138.6L326 126.0L328 110.3L330 92.9L332 76.9L334 65.5L336 61.4L338 65.7L340 77.2L342 93.1L344 110.1L346 125.3L348 137.1L350 145.3L352 150.3L354 153.2L356 154.8L358 155.8L360 156.6L362 157.2L364 157.7L366 158.1L368 158.3L370 158.4L372 158.4L374 158.2L376 158.1L378 158.1L380 158.2L382 158.4L384 158.8L386 159.2L388 159.6L390 159.8L392 159.9L394 159.7L396 159.3L398 158.7L400 158.0L402 157.3L404 156.7L406 156.3L408 156.1L410 156.2L412 156.4L414 156.8L416 157.2L418 157.6L420 157.8L422 157.9L424 157.9L426 157.8L428 157.6L430 157.6L432 157.6L434 157.9L436 158.3L438 158.7L440 159.3L442 159.7L444 156.0L446 145.6L448 130.7L450 113.2L452 95.3L454 79.7L456 68.8L458 65.1L460 65.8L462 66.7L464 67.4L466 67.7L468 67.4L470 66.6L472 65.7L474 64.8L476 64.2L478 64.0L480 64.1L482 64.3L484 64.5L486 64.4L488 64.3L490 64.3L492 64.7L494 65.6L496 70.9L498 82.8L500 98.4L502 115.4L504 131.5L506 145.2L508 154.7L510 158.0L512 157.5L514 157.2L516 157.0L518 157.1L520 157.2L522 157.4L524 157.6L526 157.6L528 157.5L530 157.3L532 157.0L534 156.8L536 156.6L538 156.5L540 156.7L542 157.1L544 157.6L546 158.3L548 159.0L550 159.6L552 160.0L554 160.1L556 160.0L558 159.7L560 159.3L562 158.7L564 158.3L566 157.9L568 157.6L570 157.2L572 156.5L574 155.6L576 154.3L578 152.7L580 150.7L582 148.3L584 145.6L586 142.6L588 139.4L590 136.2L592 132.9L594 129.7L596 126.6L598 123.4L600 120.2L602 116.7L604 113.0L606 109.0L608 104.6L610 99.7L612 94.5L614 89.1L616 83.4L618 77.6L620 71.8L622 66.0L624 60.1L626 54.2L628 70.6L630 106.4L632 142.1L634 158.1L636 157.7L638 157.3L640 156.7L642 156.3L644 156.0L646 155.9L648 156.0L650 156.4L652 157.0L654 157.7L656 158.4L658 158.9L660 159.3L662 159.5L664 159.4L666 159.2L668 159.0L670 158.7L672 158.5L674 158.4L676 158.4L678 158.6L680 158.8L682 158.9L684 159.0L686 158.8L688 158.5L690 158.0L692 157.4L694 156.8L696 156.3L698 155.9L700 155.8L702 155.9L704 156.3L706 156.8L708 157.4L710 158.0L712 158.3L714 158.4L716 157.8L718 156.2L720 153.0L722 147.4L724 138.6L726 126.0L728 110.3L730 92.9L732 76.9L734 65.5L736 61.4L738 65.7L740 77.2L742 93.1L744 110.1L746 125.3L748 137.1L750 145.3L752 150.3L754 153.2L756 154.8L758 155.8L760 156.6L762 157.2L764 157.7L766 158.1L768 158.3L770 158.4L772 158.4L774 158.2L776 158.1L778 158.1L780 158.2L782 158.4L784 158.8L786 159.2L788 159.6L790 159.8L792 159.9L794 159.7L796 159.3L798 158.7L800 158.0"/><path class="ze" d="M0 171.0L2 171.0L4 170.9L6 170.9L8 171.0L10 171.2L12 171.4L14 171.7L16 172.0L18 172.1L20 172.2L22 172.1L24 171.9L26 171.5L28 171.1L30 170.7L32 170.4L34 170.1L36 170.0L38 170.0L40 170.2L42 170.3L44 170.5L46 170.7L48 170.8L50 170.8L52 170.8L54 170.7L56 170.6L58 170.6L60 170.6L62 170.8L64 171.0L66 171.4L68 171.7L70 172.0L72 172.2L74 172.3L76 172.2L78 172.0L80 171.7L82 171.3L84 170.9L86 170.6L88 170.4L90 170.3L92 170.3L94 170.4L96 170.5L98 170.6L100 170.7L102 170.7L104 170.7L106 170.5L108 170.4L110 170.3L112 170.3L114 170.3L116 170.5L118 170.8L120 171.2L122 171.6L124 171.9L126 172.2L128 172.3L130 172.2L132 172.1L134 171.8L136 171.4L138 171.1L140 170.8L142 170.7L144 170.6L146 170.6L148 170.7L150 170.8L152 170.8L154 170.8L156 170.7L158 170.6L160 170.4L162 170.2L164 170.0L166 170.0L168 170.1L170 170.3L172 170.6L174 171.0L176 171.5L178 171.8L180 172.1L182 172.2L184 172.1L186 172.0L188 171.8L190 171.5L192 171.2L194 171.0L196 170.9L198 170.9L200 171.0L202 171.0L204 171.1L206 171.1L208 171.0L210 170.8L212 170.6L214 170.3L216 170.0L218 169.9L220 169.8L222 169.9L224 170.1L226 170.5L228 170.9L230 171.3L232 171.6L234 171.9L236 172.0L238 172.0L240 171.8L242 171.7L244 171.5L246 171.3L248 171.2L250 171.2L252 171.2L254 171.3L256 171.4L258 171.4L260 171.4L262 171.2L264 171.0L266 170.6L268 170.3L270 170.0L272 169.8L274 169.7L276 169.8L278 170.0L280 170.3L282 170.7L284 171.1L286 171.4L288 171.6L290 171.7L292 171.7L294 171.6L296 171.5L298 171.4L300 171.3L302 171.3L304 171.3L306 171.5L308 171.6L310 171.7L312 171.7L314 171.7L316 171.5L318 171.2L320 170.8L322 170.4L324 170.1L326 169.8L328 169.7L330 169.8L332 169.9L334 170.2L336 170.6L338 170.9L340 171.2L342 171.3L344 171.4L346 171.4L348 171.3L350 171.2L352 171.2L354 171.2L356 171.3L358 171.4L360 171.6L362 171.8L364 172.0L366 172.0L368 171.9L370 171.7L372 171.4L374 171.0L376 170.5L378 170.2L380 169.9L382 169.8L384 169.9L386 170.0L388 170.2L390 170.5L392 170.8L394 171.0L396 171.1L398 171.1L400 171.0L402 171.0L404 170.9L406 170.9L408 171.0L410 171.2L412 171.4L414 171.7L416 172.0L418 172.1L420 172.2L422 172.1L424 171.9L426 171.5L428 171.1L430 170.7L432 170.4L434 170.1L436 170.0L438 170.0L440 170.2L442 170.3L444 170.5L446 170.7L448 170.8L450 170.8L452 170.8L454 170.7L456 170.6L458 170.6L460 170.6L462 170.8L464 171.0L466 171.4L468 171.7L470 172.0L472 172.2L474 172.3L476 172.2L478 172.0L480 171.7L482 171.3L484 170.9L486 170.6L488 170.4L490 170.3L492 170.3L494 170.4L496 170.5L498 170.6L500 170.7L502 170.7L504 170.7L506 170.5L508 170.4L510 170.3L512 170.3L514 170.3L516 170.5L518 170.8L520 171.2L522 171.6L524 171.9L526 172.2L528 172.3L530 172.2L532 172.1L534 171.8L536 171.4L538 171.1L540 170.8L542 170.7L544 170.6L546 170.6L548 170.7L550 170.8L552 170.8L554 170.8L556 170.7L558 170.6L560 170.4L562 170.2L564 170.0L566 170.0L568 170.1L570 170.3L572 170.6L574 171.0L576 171.5L578 171.8L580 172.1L582 172.2L584 172.1L586 172.0L588 171.8L590 171.5L592 171.2L594 171.0L596 170.9L598 170.9L600 171.0L602 171.0L604 171.1L606 171.1L608 171.0L610 170.8L612 170.6L614 170.3L616 170.0L618 169.9L620 169.8L622 169.9L624 170.1L626 170.5L628 170.9L630 171.3L632 171.6L634 171.9L636 172.0L638 172.0L640 171.8L642 171.7L644 171.5L646 171.3L648 171.2L650 171.2L652 171.2L654 171.3L656 171.4L658 171.4L660 171.4L662 171.2L664 171.0L666 170.6L668 170.3L670 170.0L672 169.8L674 169.7L676 169.8L678 170.0L680 170.3L682 170.7L684 171.1L686 171.4L688 171.6L690 171.7L692 171.7L694 171.6L696 171.5L698 171.4L700 171.3L702 171.3L704 171.3L706 171.5L708 171.6L710 171.7L712 171.7L714 171.7L716 171.5L718 171.2L720 170.8L722 170.4L724 170.1L726 169.8L728 169.7L730 169.8L732 169.9L734 170.2L736 170.6L738 170.9L740 171.2L742 171.3L744 171.4L746 171.4L748 171.3L750 171.2L752 171.2L754 171.2L756 171.3L758 171.4L760 171.6L762 171.8L764 172.0L766 172.0L768 171.9L770 171.7L772 171.4L774 171.0L776 170.5L778 170.2L780 169.9L782 169.8L784 169.9L786 170.0L788 170.2L790 170.5L792 170.8L794 171.0L796 171.1L798 171.1L800 171.0"/>
-        </svg><b style="left:9.5%">unindexed query</b><b style="left:27.5%">stalled client</b><b style="left:42%">maintenance</b><b style="left:59.5%">unindexed query</b><b style="left:77.5%">stalled client</b><b style="left:92%">maintenance</b></div></div><i class="hd"></i><i class="hd z"></i>
-      </div>
-      <div class="latx"><span>now</span></div>
+      <div class="lat" role="img" aria-label="Illustration: a typical database's latency jumps during an unindexed query, a stalled client and maintenance, while Zeta's stays flat."><canvas></canvas></div>
       <div class="lg"><span><i style="background:#9AA0AE"></i>a typical database</span><span><i style="background:#4C6FFF"></i>Zeta</span></div>
       <div class="cap" style="font-size:12.5px;color:var(--dim);margin:0">An illustration, not measured data.</div>
     </div>
@@ -629,29 +612,19 @@ for ev, err := range sub.Events(ctx) {
 
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
-  <h2>Inside a node.</h2>
-  <p class="sub">Data is divided into ranges, each its own Raft group with its own leader. All the ranges on a node share one log and one storage engine, so a single disk sync can make writes to many ranges durable.</p>
-  <div class="model" id="node">
-    <div class="tabs" role="group" aria-label="Follow"><button type="button" aria-pressed="true">Write</button><button type="button" aria-pressed="false">Read</button><button type="button" aria-pressed="false">Transaction</button><button type="button" aria-pressed="false">Simulation</button></div>
-    <div class="nb">
-      <div class="nd" aria-hidden="true">
-        <div class="env"><div class="c" data-p="net"><b>network</b><span>requests</span></div><div class="c" data-p="clk"><b>clock</b><span>time</span></div></div>
-        <div class="mid">
-          <div class="core"><i class="ct"></i>
-            <div class="lay"><small>Raft groups</small><div class="g3"><div class="c" data-p="r0"><b>range 1</b><span></span></div><div class="c" data-p="r1"><b>range 2</b><span></span></div><div class="c" data-p="r2"><b>range 3</b><span></span></div></div></div>
-            <div class="lay"><small>shared log</small><div class="g3 j"><div class="c" data-p="l0"><b></b><span></span></div><div class="c" data-p="l1"><b></b><span></span></div><div class="c" data-p="l2"><b></b><span></span></div></div></div>
-            <div class="lay"><small>storage engine</small><div class="g3"><div class="c" data-p="mem"><b>memtable</b><span></span></div><div class="c" data-p="run"><b>sorted runs</b><span>small values</span></div><div class="c" data-p="blob"><b>blob files</b><span>large values</span></div></div></div>
-          </div>
-          <div class="prs"><div class="c" data-p="n1"><b>node 2</b><span></span></div><div class="c" data-p="n2"><b>node 3</b><span></span></div></div>
-        </div>
-        <div class="env"><div class="c" data-p="dsk"><b>local disk</b><span></span></div></div>
-      </div>
-      <div class="sts">
-        <ol><li><button type="button"><b><i>1</i>One entry per range</b><span>A range's leader packs the writes that are waiting into one Raft entry, up to 1,024 at a time. Three increments of the same counter fit in one.</span></button></li><li><button type="button"><b><i>2</i>Commit on the fastest majority</b><span>All nodes write their logs in parallel, one sync for all ranges. Here nodes 2 and 3 finish first, so the write commits while the leader's own disk is still busy.</span></button></li><li><button type="button"><b><i>3</i>Compute on apply</b><span>The log holds operations, and every replica works out each “+1” itself, in log order. That keeps hot records fast. The engine recovers from this same log, so it has no write-ahead log of its own.</span></button></li></ol>
-        <ol class="hid"><li><button type="button"><b><i>1</i>Straight to the engine</b><span>A strong read runs on the request's own task, against a snapshot of the engine. It normally passes by the log and the threads that write.</span></button></li><li><button type="button"><b><i>2</i>Check the lease twice</b><span>The leader holds a lease that ends before another node can be elected. It checks the lease before and after the read, so the answer is current without asking another node.</span></button></li><li><button type="button"><b><i>3</i>Or read from any replica</b><span>Each replica knows the timestamp up to which its copy is complete. A read that accepts slightly older data can go to any replica that has reached it.</span></button></li></ol>
-        <ol class="hid"><li><button type="button"><b><i>1</i>One range, one entry</b><span>Within a range, conditions and writes travel as a single log entry. Every replica checks and applies them together, in one consensus round and without locks.</span></button></li><li><button type="button"><b><i>2</i>Several ranges, prepared in parallel</b><span>Each range locks its keys and replicates its part. Once every part is prepared, the client has its answer. Hybrid logical clocks set the commit timestamp, so there is no timestamp server.</span></button></li><li><button type="button"><b><i>3</i>Any node can finish it</b><span>Every part is in a replicated log. If the node running the transaction dies, another one reads the parts and completes or aborts it.</span></button></li></ol>
-        <ol class="hid"><li><button type="button"><b><i>1</i>A deterministic core</b><span>Raft, the log, transactions and the storage engine have no threads, clocks or sockets of their own. Time, messages and disk access are handed to them.</span></button></li><li><button type="button"><b><i>2</i>A whole cluster in one process</b><span>Tests run that same code on a simulated network, disk and clock. Nodes crash, disk writes tear, networks split and clocks drift.</span></button></li><li><button type="button"><b><i>3</i>Check it, then replay it</b><span>Every client history must be linearizable and match a reference model. One seed determines every event, so any simulated run can be replayed exactly.</span></button></li></ol>
-        </div>
+  <h2>Three things we do differently.</h2>
+  <div class="diff">
+    <div class="dr">
+      <div class="dt"><h3>Everyone can update the same record</h3><p>Usually, an update locks the record until it's saved, and everyone else waits in line. With Zeta you send the change itself, like “take one if any are left”. Zeta puts the changes in order and saves them together, so nobody waits for a lock.</p><small><b>Under the hood</b>The replicated log holds operations, and every replica applies them in the same order.</small></div>
+      <div class="dv" aria-hidden="true"><div class="us"><h4>Usually</h4><div class="ln"><em>Ada</em><p><i class="w" style="left:0%;width:32%;--d:0s">buy</i></p></div><div class="ln"><em>Ben</em><p><i class="q" style="left:0%;width:32%;--d:0s">waiting</i><i class="w" style="left:33%;width:32%;--d:0.5s">buy</i></p></div><div class="ln"><em>Cleo</em><p><i class="q" style="left:0%;width:65%;--d:0s">waiting</i><i class="w" style="left:66%;width:32%;--d:1s">buy</i></p></div></div><div class="ze"><h4>Zeta</h4><div class="ln"><em>Ada</em><p><i class="z" style="left:0%;width:32%;--d:0s">buy</i></p></div><div class="ln"><em>Ben</em><p><i class="z" style="left:0%;width:32%;--d:0s">buy</i></p></div><div class="ln"><em>Cleo</em><p><i class="z" style="left:0%;width:32%;--d:0s">buy</i></p></div></div></div>
+    </div>
+    <div class="dr">
+      <div class="dt"><h3>Your cache and search index stay right</h3><p>Usually, saving data and telling other systems about it are two steps, and the second can fail. In Zeta, every save also updates a feed of changes, in the same commit. A copy built from it can fall behind, but it picks up where it left off.</p><small><b>Under the hood</b>The feed is an index ordered by commit time. Any replica can serve it.</small></div>
+      <div class="dv" aria-hidden="true"><div class="us"><h4>Usually</h4><div class="fl"><span class="">your app</span><u class=""></u><span class="ok">database</span></div><div class="fl"><span class="">your app</span><u class="x"></u><span class="no">search index</span></div></div><div class="ze"><h4>Zeta</h4><div class="fl"><span class="">your app</span><u class=""></u><span class="zz">Zeta</span><u class="z"></u><span class="ok">search index</span></div></div></div>
+    </div>
+    <div class="dr">
+      <div class="dt"><h3>Rare failures happen on demand</h3><p>The worst database bugs need bad luck, like a crash just as the network splits. We run whole Zeta clusters in a simulator that creates that bad luck constantly and checks that no data is lost. Any run can be repeated exactly.</p><small><b>Under the hood</b>Clock, disk and network are simulated around the real code, and one random seed decides everything.</small></div>
+      <div class="dv" aria-hidden="true"><div class="us"><h4>Usually</h4><div class="ev"><em>first run</em><span class="">crash</span><span class="">network split</span><span class="no">bug</span></div><div class="ev"><em>try again</em><span class="">crash</span><span class="dim">no bug?</span></div></div><div class="ze"><h4>Zeta</h4><div class="ev"><em>seed 8231</em><span class="">crash</span><span class="">network split</span><span class="no">bug</span></div><div class="ev"><em>seed 8231</em><span class="">crash</span><span class="">network split</span><span class="no">bug</span></div></div></div>
     </div>
   </div>
   <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a> and the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">benchmarks</a>.</p>
@@ -763,7 +736,7 @@ for ev, err := range sub.Events(ctx) {
   if(!RM&&'IntersectionObserver' in window){var pr=$('#pcr');pr.classList.add('wait');
     new IntersectionObserver(function(es,o){if(es[es.length-1].isIntersecting){pr.classList.remove('wait');pr.classList.add('go');o.disconnect()}},{threshold:.2}).observe(pr)}
 
-  /* reliability: which sites are up decides what works. A change plays out in stages: a site gets unstable, goes offline, and another takes over;
+  /* reliability: which sites are up decides what works. A change plays out in stages: a site gets unstable (not after a click, which takes it offline at once), goes offline, and another takes over;
      on its return it catches up, then leads again. up is what was asked for, vis what each site shows, lead who leads each keyspace (-1: nobody yet) */
   (function(){var m=$('#rep'),el=[].slice.call($$('.si',m)),dd=$$('.does dd',m),ks=['users','orders','events'],up=[1,1,1],vis=['on','on','on'],lead=[0,1,2],timer=0;
     var RO={on:'online',bad:'unstable',off:'offline',sync:'catching up'};
@@ -791,14 +764,15 @@ for ev, err := range sub.Events(ctx) {
       t.forEach(function(x,i){dd[i].textContent=x;dd[i].parentNode.className=ok||(i===2&&on.length)?'':'no'})}
     /* each keyspace has a preferred site, and gets it back when the site returns */
     function settle(){vis=up.map(function(u){return u?'on':'off'});lead=ks.map(function(_,k){return [k,(k+1)%3,(k+2)%3].filter(function(i){return up[i]})[0]});draw()}
-    function go(){clearTimeout(timer);
+    function go(now){clearTimeout(timer);
       if(RM)return settle();
-      vis=vis.map(function(v,i){return up[i]?(v==='off'||v==='sync'?'sync':'on'):v==='off'?'off':'bad'});draw();
+      vis=vis.map(function(v,i){return up[i]?(v==='off'||v==='sync'?'sync':'on'):v==='off'?'off':'bad'});if(now&&vis.indexOf('bad')>=0)return fail();draw();
       if(vis.indexOf('bad')<0){timer=setTimeout(settle,1900);return}
-      timer=setTimeout(function(){vis=vis.map(function(v){return v==='bad'?'off':v});lead=lead.map(function(l){return l<0||vis[l]!=='on'?-1:l});draw();timer=setTimeout(settle,1700)},1700)}
+      timer=setTimeout(fail,1700)}
+    function fail(){vis=vis.map(function(v){return v==='bad'?'off':v});lead=lead.map(function(l){return l<0||vis[l]!=='on'?-1:l});draw();timer=setTimeout(settle,1700)}
     /* while nobody interacts: one site down, back, two down, back, and so on; it holds for a moment after the pointer moves over it, for longer after a click, and under the keyboard focus */
     var tour=[[1,1,1],[0,1,1],[1,1,1],[1,0,0]],k=0,hold=0,seen=false,next=0,say0=$('.say',m);
-    el.forEach(function(e,i){$('button',e).onclick=function(){hold=Date.now()+12000;say0.setAttribute('aria-live','polite');up[i]=up[i]?0:1;go()}});
+    el.forEach(function(e,i){$('button',e).onclick=function(){hold=Date.now()+12000;say0.setAttribute('aria-live','polite');up[i]=up[i]?0:1;go(true)}});
     m.addEventListener('pointermove',function(e){if(e.pointerType==='mouse')hold=Math.max(hold,Date.now()+3000)});
     settle();
     if(!RM&&'IntersectionObserver' in window){
@@ -806,15 +780,35 @@ for ev, err := range sub.Events(ctx) {
       setInterval(function(){var n=Date.now();if(!seen||document.hidden||n<hold||n<next||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
         next=n+7200;say0.removeAttribute('aria-live');k=(k+1)%tour.length;up=tour[k].slice();go()},300)}})();
 
-  /* latency over time: the window slides over two equal periods, so the newest value enters at the right edge, under the dots */
-  (function(){var m=$('.lat'),w=$('.latw',m),tr=$('.latt',m),hd=$$('.hd',m),lb=[].slice.call($$('b',m)),run=false,at=0,last=0,PER=18000;
-    var ys=['.ty','.ze'].map(function(c){return $(c,m).getAttribute('d').slice(1).split('L').map(function(p){return +p.split(' ')[1]})}),N=(ys[0].length-1)/2;
-    function draw(){var f=at/PER,W=w.clientWidth,H=m.clientHeight,p=f*N,i=Math.floor(p),r=p-i;
-      tr.style.transform='translateX('+(-f*W)+'px)';
-      hd.forEach(function(e,k){e.style.transform='translateY('+(ys[k][i]*(1-r)+ys[k][i+1]*r)/200*H+'px)'});
-      /* a cause is named once its peak has been drawn */
-      lb.forEach(function(e){var x=parseFloat(e.style.left)/50*W-f*W;e.style.opacity=Math.max(0,Math.min(1,(W-x-e.offsetWidth/2-2)/24))})}
-    function step(t){if(!run)return;at=(at+Math.min(100,t-last))%PER;last=t;draw();requestAnimationFrame(step)}
+  /* latency over time, drawn live: the newest value is the dot at the right edge */
+  (function(){var m=$('.lat'),cv=$('canvas',m),cx=cv.getContext('2d'),run=false,T=13.6,last=0,WIN=16,PER=5.5,DT=.035,lab=['unindexed query','stalled client','maintenance'],at=[1.2,1.5,.35];
+    function n1(t){return Math.sin(t*7.1)*.5+Math.sin(t*13.7+1)*.3+Math.sin(t*29.3+2)*.2}
+    function sm(x){x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)}
+    function typ(t){var c=Math.floor(t/PER),p=t-c*PER,k=(c%3+3)%3,v=26+4.5*n1(t);
+      if(k===0&&p<2.4)v+=40*sm(p/.25)*sm((2.4-p)/.25)+9*n1(t*1.7);      /* a scan hogs the machine for a while */
+      else if(k===1&&p<2)v+=56*Math.pow(p/2,1.6)*sm((2-p)/.08)+3*n1(t*2); /* requests pile up behind held locks */
+      else if(k===2&&p<.7){var s=Math.sin(Math.PI*p/.7);v+=54*s*s}       /* a burst of maintenance */
+      return v}
+    function zt(t){return 10+2.2*n1(t+9)}
+    function draw(){var dpr=devicePixelRatio||1,W=m.clientWidth,H=m.clientHeight,R=W-16,g;
+      if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr)}
+      cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,W,H);
+      function X(t){return R-(T-t)/WIN*R}function Y(v){return H-8-v/100*(H-28)}
+      /* sampled at fixed times, so the lines slide instead of shimmering */
+      function path(f){cx.beginPath();cx.moveTo(X(T-WIN-DT),Y(f(T-WIN-DT)));for(var i=Math.ceil((T-WIN)/DT);i*DT<T;i++)cx.lineTo(X(i*DT),Y(f(i*DT)));cx.lineTo(R,Y(f(T)))}
+      cx.lineJoin='round';
+      path(typ);cx.lineTo(R,H);cx.lineTo(0,H);cx.closePath();g=cx.createLinearGradient(0,Y(85),0,Y(30));g.addColorStop(0,'rgba(255,110,110,.24)');g.addColorStop(1,'rgba(255,110,110,0)');cx.fillStyle=g;cx.fill();
+      path(typ);g=cx.createLinearGradient(0,Y(72),0,Y(36));g.addColorStop(0,'#ff7a7a');g.addColorStop(1,'#9AA0AE');cx.strokeStyle=g;cx.lineWidth=1.75;cx.stroke();
+      path(zt);cx.save();cx.shadowColor='rgba(76,111,255,.9)';cx.shadowBlur=9*dpr;cx.strokeStyle='#5d7dff';cx.lineWidth=2;cx.stroke();cx.restore();
+      var ph=RM?0:T%1.6/1.6,hot=typ(T)>54;
+      [[typ,hot?'255,122,122':'195,199,209'],[zt,'93,125,255']].forEach(function(d){var y=Y(d[0](T));
+        cx.fillStyle='rgba('+d[1]+','+.4*(1-ph)+')';cx.beginPath();cx.arc(R,y,4+8*ph,0,7);cx.fill();cx.fillStyle='rgb('+d[1]+')';cx.beginPath();cx.arc(R,y,3.5,0,7);cx.fill()});
+      /* a cause is named once its peak is drawn, and fades before it would be cut off */
+      cx.font='500 12px Inter, system-ui, sans-serif';cx.fillStyle='#ff8a8a';cx.textAlign='center';
+      for(var c=Math.floor((T-WIN)/PER);c<=Math.floor(T/PER);c++){var k=(c%3+3)%3,x=X(c*PER+at[k]),ls=W<400?lab[k].split(' '):[lab[k]],hw=Math.max.apply(0,ls.map(function(l){return cx.measureText(l).width}))/2;
+        cx.globalAlpha=Math.max(0,Math.min(1,(W-6-x-hw)/20,(x-hw-4)/20));ls.forEach(function(l,i){cx.fillText(l,x,18+i*14)})}
+      cx.globalAlpha=1}
+    function step(t){if(!run)return;T+=Math.min(100,t-last)/1000;last=t;draw();requestAnimationFrame(step)}
     draw();addEventListener('resize',draw);
     if(!RM&&'IntersectionObserver' in window)new IntersectionObserver(function(es){var on=es[es.length-1].isIntersecting;if(on&&!run){run=true;last=performance.now();requestAnimationFrame(step)}else if(!on)run=false},{threshold:.1}).observe(m)})();
 
@@ -826,43 +820,10 @@ for ev, err := range sub.Events(ctx) {
       var me=an=d.animate([{height:from+'px'},{height:to+'px'}],{duration:open?180:140,easing:'cubic-bezier(.2,.7,.2,1)',fill:'forwards'});
       me.open=open;me.onfinish=function(){d.open=open;an=null;me.cancel()}})});
 
-  /* inside a node: each tab is a path in three steps, each step lights the parts it uses */
-  (function(){var m=$('#node'),tb=[].slice.call($$('.tabs button',m)),ol=[].slice.call($$('.sts ol',m)),core=$('.core',m),c={},t=0,k=0,hold=0,next=0,seen=false;
-    [].forEach.call($$('[data-p]',m),function(e){c[e.dataset.p]=e});
-    function ch(l){return l.map(function(x){return '<em>'+x+'</em>'}).join('')}
-    var D={net:'',clk:'',r0:'led here',r1:'led by node 2',r2:'led by node 3',l0:'range 1',l1:'range 2',l2:'range 3',mem:'views = 40',run:'small values',blob:'large values',n1:'',n2:'',dsk:'',core:'node 1'};
-    var inc=ch(['+1','+1','+1']),logs={l0:inc,l1:ch(['put','del']),l2:ch(['put'])};
-    function mix(a,b){for(var x in b)if(a[x]==null)a[x]=b[x];return a}
-    var S=[
-      [{on:'net r0',net:'3 × add 1 to views',r0:inc},
-       mix({on:'r0 l0 l1 l2 n1 n2 dsk',r0:'committed ✓',n1:'on disk ✓',n2:'on disk ✓',dsk:'still syncing…'},logs),
-       mix({on:'mem n1 n2',r0:'applied ✓',n1:'views = 43',n2:'views = 43',dsk:'synced ✓',mem:'views 40 → 43'},logs)],
-      [{on:'net mem run blob',net:'get views',mem:'views = 43'},
-       {on:'clk r0 mem',net:'get views',clk:'before ✓ after ✓',r0:'holds the lease',mem:'views = 43'},
-       {on:'net n1',net:'read as of 12:04:06',mem:'views = 43',n1:'complete to 12:04:07 ✓',n2:'complete to 12:04:05'}],
-      [{on:'r0 l0 mem',r0:ch(['check','write']),l0:ch(['check','write']),mem:'both, or neither'},
-       {on:'net r0 r1 l0 l1',net:'client has its answer ✓',r0:'part A prepared ✓',r1:'part B prepared ✓',l0:ch(['part A']),l1:ch(['part B'])},
-       {on:'n1 n2',core:'node 1, offline',l0:ch(['part A']),l1:ch(['part B']),n1:'finishes A and B',n2:'has the same log'}],
-      [{on:'core',core:'deterministic core'},
-       {on:'core net clk dsk n1 n2',core:'deterministic core',net:'simulated, split',clk:'simulated, drifting',dsk:'simulated, torn write',n1:'crashed',n2:'cut off'},
-       {on:'core net r0 r1 r2',core:'deterministic core',net:'seed 8231',dsk:'replay: same run ✓',r0:'linearizable ✓',r1:'matches model ✓',r2:'replicas agree ✓'}]];
-    function draw(){var st=S[t][k],on=st.on.split(' ');
-      Object.keys(c).forEach(function(p){c[p].classList.toggle('on',on.indexOf(p)>=0);var h=st[p]==null?D[p]:st[p],e=$('span',c[p]);if(e.innerHTML!==h)e.innerHTML=h});
-      $('.ct',m).textContent=st.core||D.core;core.classList.toggle('dead',st.core==='node 1, offline');
-      core.classList.toggle('on',on.indexOf('core')>=0);
-      tb.forEach(function(b,i){b.setAttribute('aria-pressed',i===t)});
-      ol.forEach(function(l,i){l.className=i===t?'':'hid';[].forEach.call(l.children,function(li,j){li.className=i===t&&j===k?'on':''})})}
-    tb.forEach(function(b,i){b.onclick=function(){t=i;k=0;next=Date.now()+7000;hold=0;draw()}});
-    ol.forEach(function(l){[].forEach.call(l.children,function(li,j){$('button',li).onclick=function(){k=j;hold=Date.now()+30000;draw()}})});
-    draw();
-    if(!RM&&'IntersectionObserver' in window){
-      new IntersectionObserver(function(es){var was=seen;seen=es[es.length-1].isIntersecting;if(seen&&!was)next=Date.now()+7000},{threshold:.4}).observe(m);
-      setInterval(function(){var n=Date.now();if(!seen||document.hidden||n<hold||n<next||m.querySelector(':focus-visible'))return;next=n+7000;k=(k+1)%3;draw()},300)}})();
-
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.08});
-    $$('.card,.pf,.lab,.mini div,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
+    $$('.card,.pf,.lab,.mini div,.perf,.dr').forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
 </body>
