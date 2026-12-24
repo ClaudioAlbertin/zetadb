@@ -7544,6 +7544,9 @@ and writes the same format as before.
   label. Zeta's are split among threads, and no request waits for another.
 - **Times are floating-point numbers now**, as everywhere in Prometheus. A sum of
   nanoseconds is exact up to 104 days, and beyond that to 16 digits.
+- **The same buckets are written differently**: `le="1e-05"` instead of
+  `le="0.00001"`. Prometheus takes both for one number, a tool that compares
+  the text does not.
 - It adds three small packages.
 
 ## E-0247 · 2026-12-24 · Decision · A lost connection is a warning only if it lasts

@@ -1496,7 +1496,9 @@ The system tolerates, with no data loss:
 - **R-OBS-6** [PROPOSED] (E-0244) With the address of an OpenTelemetry
   collector, nodes **export traces** over OTLP. A request that is part of an
   application's sampled trace appears in it, with a span for each stage of
-  R-OBS-4 and for each part, on every node it ran on. The request carries the
+  R-OBS-4 and for each part, on every node it ran on. The network has none of
+  its own: it is what a span for sending the request on has beyond the other
+  node's. The request carries the
   trace's id, its parent span and whether it is sampled, as in W3C Trace
   Context. Of requests that are part of none, a limited number each second is
   exported, slow ones first. The node that the client sent the request to

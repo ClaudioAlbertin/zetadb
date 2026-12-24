@@ -371,7 +371,7 @@ A request's node decides which are sent:
   each second.
 
 The collector is never waited for: if it is slow or away, traces are dropped and
-counted, and the log says so once. For a collector that wants a token, set the
+counted, and the log says so when it starts and when it ends. For a collector that wants a token, set the
 standard variable `OTEL_EXPORTER_OTLP_HEADERS`, not a password in the address.
 The Helm chart has no value for that variable: there, give the nodes a collector
 in the cluster that adds the token. The certificate of an `https` address must be signed by a public authority.
