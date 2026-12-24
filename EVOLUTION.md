@@ -7667,3 +7667,21 @@ which makes a handle. The owner asked for a way per call.
   many calls, and the last are rare: they use the handle's.
 - **Go stays as it is.** One difference remains: a context cannot outlast what
   `WithTimeout` set, while the option in Rust replaces what `with_timeout` set.
+
+## E-0255 · 2026-12-24 · Discovery · A wait is timed from before the request is handed over
+
+Affects: R-OBS-4.
+
+A test of the metrics failed now and then on CI: fewer writes had gone
+through the queue than had been written. The task that sends a request to a
+replica thread took the time only after sending it. On a busy machine the
+thread took the request before the task ran again, the wait came out as zero,
+and a stage that took no time does not count. So the metric left out some of
+the shortest waits, and the longer ones weighed more than they should.
+
+The time is now taken before the request is queued, together with the
+channel for its answer, so that the two cannot be put in the wrong order. The
+wait for a lease had the same fault, and lost only the time in between.
+
+With two worker threads at low priority, ten at a time, the test failed in 5
+of 228 runs before, each time in this stage, and in none of 255 after.

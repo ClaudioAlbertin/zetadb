@@ -158,6 +158,43 @@ impl Answer {
     }
 }
 
+/// The task's end of a request to a replica thread. It is made before the
+/// request is queued, so that its wait counts from then: the thread can take
+/// the request before the task runs again.
+struct Waiting {
+    rx: oneshot::Receiver<Answer>,
+    queued: Instant,
+}
+
+impl Waiting {
+    fn new() -> (ReplyTx, Waiting) {
+        let (reply, rx) = oneshot::channel();
+        let queued = Instant::now();
+        (reply, Waiting { rx, queued })
+    }
+
+    /// The answer, and what the request waited for until then; None if there
+    /// is none by the deadline.
+    async fn answer(self, deadline: Instant) -> Option<Result<Reply, Error>> {
+        let queued = self.queued;
+        match tokio::time::timeout_at(deadline.into(), self.rx).await {
+            Ok(Ok(Answer { result, times: t })) => {
+                let took = |from: Instant, to: Instant| to.saturating_duration_since(from);
+                trace::spent(Stage::Queue, queued, took(queued, t.taken));
+                trace::spent(Stage::Commit, t.taken, took(t.taken, t.committed));
+                let committed = t.committed.max(t.taken);
+                trace::spent(Stage::Apply, committed, took(committed, t.applied));
+                Some(result)
+            }
+            // What it still waited for is not known: a majority, most likely.
+            Ok(Err(_)) | Err(_) => {
+                trace::spent(Stage::Commit, queued, queued.elapsed());
+                None
+            }
+        }
+    }
+}
+
 /// Input for the replica thread. Everything but the node-wide ones names
 /// its range.
 pub(crate) enum Input {
@@ -335,17 +372,18 @@ pub(crate) async fn write(
     if is_paced(&op) {
         pace(ctx, range, bytes, deadline).await?;
     }
-    let (reply, rx) = oneshot::channel();
+    // Encoded here, on this task, not on the replica thread.
+    let op = Prepared::new(op, origin);
+    let (reply, waiting) = Waiting::new();
     let write = Input::Write {
         range,
-        // Encoded here, on this task, not on the replica thread.
-        op: Prepared::new(op, origin),
+        op,
         bytes,
         deadline,
         reply,
     };
     submit_reserved(ctx, write, held)?;
-    outcome(ctx, rx, deadline).await
+    outcome(ctx, waiting, deadline).await
 }
 
 /// Have the replica thread run anything else that changes the state.
@@ -354,37 +392,18 @@ pub(crate) async fn ask(
     deadline: Instant,
     input: impl FnOnce(ReplyTx) -> Input,
 ) -> Result<Reply, Error> {
-    let (reply, rx) = oneshot::channel();
+    let (reply, waiting) = Waiting::new();
     submit(ctx, input(reply))?;
-    outcome(ctx, rx, deadline).await
+    outcome(ctx, waiting, deadline).await
 }
 
 /// Wait for a queued write's result, but not past the deadline. Once it
 /// was queued it may be proposed and applied at any time, so giving up on
 /// it means its outcome is unknown (R-API-5): never `DeadlineExceeded`,
 /// which promises it was not executed.
-async fn outcome(
-    ctx: &Ctx,
-    rx: oneshot::Receiver<Answer>,
-    deadline: Instant,
-) -> Result<Reply, Error> {
-    let queued = Instant::now();
-    let result = match tokio::time::timeout_at(deadline.into(), rx).await {
-        Ok(Ok(Answer { result, times: t })) => {
-            // A thread may take it before this task goes on.
-            let took = |from: Instant, to: Instant| to.saturating_duration_since(from);
-            trace::spent(Stage::Queue, queued, took(queued, t.taken));
-            trace::spent(Stage::Commit, t.taken, took(t.taken, t.committed));
-            let committed = t.committed.max(t.taken);
-            trace::spent(Stage::Apply, committed, took(committed, t.applied));
-            result
-        }
-        // What it still waited for is not known: a majority, most likely.
-        Ok(Err(_)) | Err(_) => {
-            trace::spent(Stage::Commit, queued, queued.elapsed());
-            return Err(unknown_outcome());
-        }
-    };
+async fn outcome(ctx: &Ctx, waiting: Waiting, deadline: Instant) -> Result<Reply, Error> {
+    let answer = waiting.answer(deadline).await;
+    let result = answer.ok_or_else(unknown_outcome)?;
     match result {
         // The replica refuses what it cannot add to the log.
         Err(Error::Overloaded { retry_after_ms }) => {
@@ -462,5 +481,39 @@ mod tests {
         a.release(half);
         assert_eq!(a.bytes.load(Ordering::Relaxed), 0);
         assert_eq!(a.count.load(Ordering::Relaxed), 0);
+    }
+
+    /// A request went through the queue also if the replica thread took it, or
+    /// even answered it, before the task that sent it ran again.
+    // spec: R-OBS-4
+    #[tokio::test]
+    async fn a_request_taken_at_once_counts_as_queued() {
+        const MS: Duration = Duration::from_millis(1);
+        let (reply, waiting) = Waiting::new();
+        std::thread::sleep(MS);
+        let taken = Instant::now();
+        let answer = Answer {
+            result: Err(Error::DeadlineExceeded),
+            times: Times {
+                taken,
+                committed: taken + MS,
+                applied: taken + 2 * MS,
+            },
+        };
+        assert!(reply.send(answer).is_ok());
+        let metrics = crate::metrics::Metrics::default();
+        let wait = waiting.answer(Instant::now() + 1000 * MS);
+        let (r, done) = trace::follow(&metrics, trace::Trace::default(), wait).await;
+        assert_eq!(r.unwrap().err(), Some(Error::DeadlineExceeded));
+        let stages: Vec<_> = done.spent.stages().collect();
+        let [(queue, waited), rest @ ..] = &stages[..] else {
+            panic!("no stages")
+        };
+        assert_eq!(*queue, Stage::Queue as usize);
+        assert!(*waited >= MS, "{waited:?}");
+        assert_eq!(
+            rest,
+            [(Stage::Commit as usize, MS), (Stage::Apply as usize, MS)]
+        );
     }
 }

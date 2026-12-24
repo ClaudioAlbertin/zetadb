@@ -299,9 +299,12 @@ pub(crate) async fn redirect(
 /// Wait for a strong-read permit from the leader (R-HA-2).
 pub(crate) async fn read_permit(ctx: &Ctx, range: u32, deadline: Instant) -> Result<(), Error> {
     let (tx, rx) = oneshot::channel();
+    // From before it is queued: the thread can answer before this task goes on.
+    let start = Instant::now();
     submit(ctx, Input::Read(range, tx))?;
-    let permit = tokio::time::timeout_at(deadline.into(), rx);
-    match trace::wait(Stage::Lease, permit).await {
+    let permit = tokio::time::timeout_at(deadline.into(), rx).await;
+    trace::spent(Stage::Lease, start, start.elapsed());
+    match permit {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => Err(unavailable("replica dropped the request")),
         Err(_) => Err(Error::DeadlineExceeded),
