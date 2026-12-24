@@ -8003,3 +8003,40 @@ was planned against and does nothing if another came first.
 the log and in snapshots. A leader whose copy of the table is old would otherwise
 undo what its predecessor did. Where the members are right already, a change that
 changes nothing records the version: raft-rs takes one that names node 0 for that.
+
+## E-0263 · 2026-12-24 · Decision · How replicas move
+
+Affects: R-PART-7, R-REPL-4, R-HA-5, T-056, T-007.
+
+Three small functions decide everything, and each looks only at the state before
+it: what the table says next (`plan_placement`), what a range's leader changes
+next (`plan_move`), what a node does with its replica (`plan_replica`). There is
+no plan spanning several steps that a new leader would have to take over. The
+server and the simulator run the same ones.
+
+**A range reports the version it carried out** once its members are the ones named
+and a majority of them committed the change that says so. Only then does the
+table drop the replicas that were leaving, and only then do their nodes delete
+them. A voter that still believed in the old members could otherwise elect a
+leader with the vote of a replica that is gone.
+
+**One change of the table at a time per range.** A range is left alone until it
+reports, unless it cannot get there: the simulator found three ways.
+- A new replica on a node that is lost never catches up. It goes elsewhere.
+- Any replica of the entry whose node lost its data meanwhile has to be replaced
+  within the same move, or the leader never has the majority it needs to go on.
+- A node still holding a replica that is leaving cannot take up another of the
+  same range. The table refuses that, and the planner picks another node, or
+  makes do with one replica fewer until the move is done.
+
+**One replica at a time.** A node takes up one replica and gives up one at a time,
+so that moves for balance do not slow it down much. One that lost its data gets
+all of its replicas back at once, as before: until then its ranges lack a replica.
+
+**Balance goes by the number of replicas**, not by their size or load: nobody has
+measured that it matters, and with many ranges it evens out.
+
+The simulation moves replicas on six nodes while nodes are drained, crash, are cut
+off and lose their disks, and checks what the others do: linearizable registers,
+atomic transactions, change feeds, equal replicas. It also found E-0260 and
+E-0261.

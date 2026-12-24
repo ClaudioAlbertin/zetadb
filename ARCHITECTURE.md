@@ -1277,8 +1277,57 @@ the configuration, and snapshots carry it (`Replica::conf_placed`). A leader
 refuses to change the members by an older one. `Replica::conf_settled` says
 whether the last change can still be undone.
 
-Nothing proposes changes to the table yet: the server's ranges stay where they
-are.
+#### Moving replicas (R-PART-7, E-0263)
+
+Three pure functions in `zeta_replica::placement` decide what happens next, each
+from the state alone. No plan spans several steps, so a new leader has nothing
+to take over.
+
+```mermaid
+flowchart LR
+  T["table of placements<br/>(meta range)"]
+  L["range's leader<br/>plan_move"]
+  N["each node<br/>plan_replica"]
+  M["meta range's leader<br/>plan_placement"]
+  T -->|"replicas to have"| L
+  T -->|"replicas named"| N
+  L -->|"the version carried out"| M
+  M -->|"PlacementChange"| T
+```
+
+- **A node** takes up the replica that the table gives it, empty, and deletes the
+  one it has once the table no longer names it.
+- **A range's leader** adds the replicas its members lack, one at a time, as
+  learners; makes each a voter once it is caught up; and only once all vote
+  removes the others, handing over first if it is one of them. Then it records the
+  version, if no change did, and reports the version as carried out
+  (`carried`) when that cannot be undone any more.
+- **The meta range's leader** proposes at most one change of the table at a time:
+  the first that applies of the rules in `plan_placement`. It drops the replicas
+  that were leaving once the range carried out the change, replaces those whose
+  node was removed or lost its data, brings ranges to the replication factor, and
+  then evens out zones, replicas per node, and preferred leaders.
+
+`follow` runs the first two, one step per range and tick. When a replica of range
+`r` moves from node 1 to node 4:
+
+```mermaid
+sequenceDiagram
+  participant M as meta range's leader
+  participant L as r's leader (node 2)
+  participant D as node 4
+  participant A as node 1
+  M->>M: table: r on 2, 3, 4, leaving 1
+  D->>D: take up the new replica
+  L->>D: add as a learner, send a snapshot
+  L->>L: make it a voter
+  L->>L: remove node 1's replica
+  L->>M: carried out
+  M->>M: table: r on 2, 3, 4
+  A->>A: delete its replica
+```
+
+The server does not run this yet: its ranges stay where they are.
 
 #### Leader placement and hand-off (R-PART-3, R-HA-4)
 
@@ -1942,8 +1991,11 @@ flowchart LR
 **Range simulation** (`ranges_sim.rs`, E-0082). Three nodes, each a
 `Store` of three ranges.
 
-- Setup: three nodes with every range, and again five nodes with three
-  replicas of each. The same keyspace name in each range, installed by a hand-made
+- Setup: three nodes with every range, five nodes with three replicas of
+  each, and six nodes whose replicas move: nodes are drained and brought back,
+  and lose their disks, while the functions of the server place and move the
+  replicas (E-0263). At every step, replicas that applied the same entries hold
+  as many locks. The same keyspace name in each range, installed by a hand-made
   `InstallCatalog` (the ranges are not numbered 0..n, so the directory's
   placement does not apply). Small logs, so lagging ranges install
   snapshots of their own span. Node clocks up to 250 ms apart. Each node

@@ -5,6 +5,7 @@
 
 pub mod log;
 pub mod membership;
+pub mod placement;
 pub mod replica;
 pub mod store;
 
