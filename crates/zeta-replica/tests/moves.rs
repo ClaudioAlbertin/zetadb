@@ -702,6 +702,61 @@ fn members_follow_no_older_placement() {
     assert_eq!(follows(&mut c, 4), (9, (members.0, vec![spare])));
 }
 
+/// A follower gets both halves of a swap in one append, and a power loss keeps
+/// them but not the commit index that came along, which is written after them.
+/// Cut off with the voter that is out, it does not become a second leader by the
+/// members from before: a change that another one follows is committed.
+// spec: R-REPL-3, R-REPL-4, R-STOR-3
+#[test]
+fn halves_of_a_swap_without_their_commit_index_elect_no_second_leader() {
+    let new = 4 | 9 << SLOT_BITS;
+    let mut c = Cluster::with_spare(4);
+    c.put(1, 1);
+    if c.leader() != 1 {
+        let l = c.leader();
+        c.at(l).transfer_leader(1);
+        c.run(3);
+    }
+    assert!(c.at(4).assign(new).unwrap());
+    c.change(MemberChange::AddLearner(new));
+    c.run(10);
+    assert!(c.at(1).is_leader());
+    // Node 2 is behind while the others carry the swap out.
+    let known = c.at(2).committed();
+    c.network = Box::new(|m| m.to != 2);
+    assert!(c.at(1).propose_conf_change(MemberChange::Swap(new, 3), 0));
+    c.run(6);
+    assert_eq!(c.at(1).conf(), (vec![1, 2, new], vec![]));
+    let end = c.at(1).last_index();
+    c.network = Box::new(move |m| {
+        if m.to == 2 {
+            m.commit = m.commit.min(known);
+        }
+        true
+    });
+    c.run(6);
+    assert_eq!(c.at(2).last_index(), end);
+    assert_eq!(c.at(2).committed(), known);
+    c.crash(2);
+    c.network = Box::new(|m| {
+        (membership::slot_of(m.to) % 3 == 1) == (membership::slot_of(m.from) % 3 == 1)
+    });
+    for v in 2..5 {
+        c.put(1, v);
+    }
+    for _ in 0..200 {
+        c.run(1);
+        assert!(!c.at(2).is_leader() && !c.at(3).is_leader());
+    }
+    c.network = Box::new(|_| true);
+    c.run(100);
+    c.put(1, 5);
+    c.run(5);
+    let l = c.leader();
+    assert_eq!(c.read(l, 1), Some(5));
+    assert_eq!(c.at(2).conf(), (vec![1, 2, new], vec![]));
+}
+
 /// A new voter takes the place of another in one step. Whichever moment that
 /// has reached, the range goes on without the nodes of both, which one zone
 /// may hold; and if instead the leader is lost, or restarts, the next one

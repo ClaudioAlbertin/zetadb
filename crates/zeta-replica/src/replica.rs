@@ -676,9 +676,12 @@ impl Replica {
             log.last()
         );
         // The commit index is persisted lazily; anything applied was
-        // committed.
-        if log.hard_state().commit < applied {
-            log.set_commit(applied);
+        // committed. So was a change of the members that another one follows:
+        // without knowing, this replica might stand for election by members
+        // from before it.
+        let committed = applied.max(log.followed_conf_change());
+        if log.hard_state().commit < committed {
+            log.set_commit(committed);
         }
         // Everything recovered is durable (replay synced it).
         let written = log.last();
@@ -1055,6 +1058,9 @@ impl Replica {
             // No campaign while it may lack committed entries.
             self.node.raft.election_elapsed = 0;
         }
+        if self.members_outdated() {
+            self.node.raft.election_elapsed = 0;
+        }
         self.node.tick();
         self.fix_election_timeout();
         self.drop_lost();
@@ -1238,6 +1244,9 @@ impl Replica {
         if t == MessageType::MsgSnapshot {
             self.receive_snapshot(msg);
             return;
+        }
+        if t == MessageType::MsgTimeoutNow && self.members_outdated() {
+            return; // The transfer fails, and the leader stays.
         }
         // Errors here are messages from unknown peers or stale ones; Raft
         // tolerates losing them.
@@ -1713,8 +1722,17 @@ impl Replica {
         self.shared && (self.fetch.is_some() || self.installing.is_some())
     }
 
+    /// Whether a change of the members is committed, as this replica knows, but
+    /// not applied: while paused it applies nothing, though raft-rs takes it to
+    /// have. By members from before that change it must neither stand for
+    /// election nor start another change (E-0269).
+    fn members_outdated(&self) -> bool {
+        let known = self.node.raft.raft_log.applied;
+        self.applied < known && self.node.store().changes_members(self.applied, known)
+    }
+
     pub fn campaign(&mut self) {
-        if !self.active {
+        if !self.active || self.members_outdated() {
             return;
         }
         let _ = self.node.campaign();
@@ -1866,7 +1884,7 @@ impl Replica {
         if placed > 0 {
             cc.context = placed.to_le_bytes().to_vec().into();
         }
-        self.node.propose_conf_change(Vec::new(), cc).is_ok()
+        !self.members_outdated() && self.node.propose_conf_change(Vec::new(), cc).is_ok()
     }
 
     /// Whether the group is in the middle of a swap of two voters.

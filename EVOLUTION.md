@@ -8182,3 +8182,35 @@ E-0264 had missed.
 Also from that review: a replica could be placed on a node whose removal had just
 been decided, and a removal could wait for ever for a node with two dead replicas in
 the meta range.
+
+## E-0269 · 2026-12-24 · Fix · A replica could stand for election by outdated members
+
+Affects: R-REPL-3, R-REPL-4, R-STOR-3. Implements the log's recovery.
+
+raft-rs takes up a change of a group's members when it is committed, not when it
+is in the log. That is safe because a leader proposes a change only after it
+applied the one before, and because whoever receives the second also receives a commit
+index that covers the first; raft-rs then does not campaign before it has
+applied that. But the log writes the commit index after the entries. A power loss
+that tears the write between the two leaves a follower with both changes and the old
+commit index. After a restart it stood for election by the members from before both.
+Cut off together with a voter that the changes had removed, it won, next to the
+leader that the new members had, and both took writes.
+
+This is as old as membership changes, but it used to need two changes that happened to
+arrive in one append. The halves of a swap (E-0267) follow each other within
+a tick, so one follower that lags is enough. A review of the swap found it.
+
+**On opening its log, a replica takes every membership change that another one follows
+as committed**, which follows from the rule for leaders above. Writing the commit
+index before the entries would not do: a tear would then leave a commit index
+that covers older entries, which the lost ones were to replace.
+
+**A paused replica** broke the same rule in another way. While it fetches a snapshot
+it applies nothing, but raft-rs takes every entry handed out as applied. So such a
+replica could stand for election by members it knew to be outdated, and as leader
+start another change on top. The simulator found one that ended a swap a second
+time, which no replica could apply (seed 65035). Now a replica that knows of
+a committed change it has not applied neither stands for election nor starts a change
+(`Replica::members_outdated`). The pause ends by itself, with the snapshot or once
+nobody answers for it.

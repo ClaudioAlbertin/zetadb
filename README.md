@@ -12,9 +12,11 @@ managed cloud service.
 
 **Status: early development, not ready for use.** A cluster runs on one
 node or several, with a fixed set of ranges, each replicated on three of
-them or as many as you choose, and spread again as nodes come and go, transactions across ranges, four read modes served by any
+them or as many as you choose, and spread again as nodes come and go,
+transactions across ranges, four read modes served by any
 fresh-enough replica, change feeds, a Helm chart, and commands to remove
-nodes, evacuate a zone and change the number of replicas. Ranges do not yet split, and there are no backups. See [ROADMAP.md](ROADMAP.md).
+nodes, evacuate a zone and change the number of replicas. Ranges do not yet
+split, and there are no backups. See [ROADMAP.md](ROADMAP.md).
 
 To use it: the guides to [the Rust client](docs/client-rust.md) and [the Go
 client](docs/client-go.md), and [running a Zeta cluster](docs/cluster.md). The

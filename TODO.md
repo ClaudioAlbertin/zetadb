@@ -921,13 +921,3 @@ How to use it:
   ranges have the most deletions can stay above its size. Each node could
   announce the retention that would fit, and leaders take the shortest of
   their range's nodes.
-- T-120 · 2026-12-24 · A power loss that tears a log write can leave a follower with
-  two membership changes of a range in its log, but not with the commit index
-  that came along, which says that the first is final. The log writes that one
-  after the entries. The follower may then stand for election by the old
-  membership. With a partition at the same time, a second leader is possible, and
-  a lost write. It needs the tear between those two records, and is as old as
-  membership changes, but the two halves of a swap (E-0267) follow each other
-  closely. Fix: on opening the log, count every membership change
-  that another one follows as committed, since a leader proposes one only after it
-  has applied the one before. A change to consensus, so the owner's to approve.

@@ -146,7 +146,9 @@ fn seed_base() -> u64 {
 /// Seeds that once found a bug, run with every scale (R-VER-6). 89: a
 /// leader kept proposals a later leader had truncated, and with them
 /// never advanced its idle range's commit timestamp.
-const REGRESSIONS: &[u64] = &[89];
+/// 65035: a replica that had paused for a snapshot was elected by members it
+/// knew to be outdated, and ended a swap a second time (E-0269).
+const REGRESSIONS: &[u64] = &[89, 65035];
 
 /// The simulated wall clock, in milliseconds, before each node's skew.
 type Clock = Arc<AtomicU64>;

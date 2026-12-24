@@ -76,7 +76,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use protobuf::Message as _;
-use raft::prelude::{ConfState, Entry, HardState};
+use raft::prelude::{ConfState, Entry, EntryType, HardState};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 use zeta_core::vfs::{Vfs, VfsFile};
 
@@ -859,6 +859,24 @@ impl RaftLog {
 
     pub fn last(&self) -> u64 {
         self.lock().group(self.group).last()
+    }
+
+    /// The last change of the members that another one follows, 0 if none. It
+    /// is committed, whatever the commit index says: a leader proposes a change
+    /// only once it has applied the one before (E-0269).
+    pub fn followed_conf_change(&self) -> u64 {
+        let l = self.lock();
+        let changes = l.group(self.group).entries.iter().rev();
+        let mut changes = changes.filter(|e| e.get_entry_type() != EntryType::EntryNormal);
+        changes.nth(1).map_or(0, |e| e.index)
+    }
+
+    /// Whether an entry after `applied`, up to `to`, changes the members.
+    pub fn changes_members(&self, applied: u64, to: u64) -> bool {
+        let l = self.lock();
+        let gr = l.group(self.group);
+        let (from, to) = (applied.max(gr.snap_index) + 1, to.min(gr.last()));
+        (from..=to).any(|i| gr.entry(i).get_entry_type() != EntryType::EntryNormal)
     }
 
     pub fn snap_index(&self) -> u64 {

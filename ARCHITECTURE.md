@@ -1260,6 +1260,11 @@ decide together.
      longer hears from, or promote it if too few nodes vote: up to five do;
   3. remove a voter the leader no longer hears from, if another voter of
      its slot is active.
+- On opening its log, a replica takes each membership change that another one
+  follows as committed (`RaftLog::followed_conf_change`): the commit index that
+  said so is written after the entries, and a power loss may have torn it off
+  (E-0269). While a replica that is paused has yet to apply a committed change
+  (`Replica::members_outdated`), it does not campaign or change members.
 - The status page lists each range's voters and learners.
 
 #### The table of placements (R-PART-7, E-0262)
