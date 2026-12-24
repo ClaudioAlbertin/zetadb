@@ -682,9 +682,10 @@ node (`LogStore`) shared by all Raft groups:
 - Each group's configuration (its voters) is a record in the log too,
   restated in every segment. It is written when the group is created and
   read back on every start, so a node's arguments never change who votes
-  (R-REPL-3, E-0110). It changes only through Raft configuration changes,
-  one member at a time (`Replica::propose_conf_change`, R-REPL-4, E-0113),
-  each recorded with its index once applied and synced at once.
+  (R-REPL-3, E-0110). It changes through Raft configuration changes, one
+  member at a time (`Replica::propose_conf_change`, R-REPL-4, E-0113), each
+  recorded with its index once applied and synced at once, and with a
+  snapshot, which carries the sender's (E-0252).
 - A group founded with voters starts after an empty snapshot at index 1,
   so a replica that joins later catches up from a snapshot.
 - Segments live in the data directory, or in `--log-dir` if given: a
@@ -723,8 +724,9 @@ sequenceDiagram
   F->>L: SnapshotFetch (after = last key)
   Note over L,F: one chunk in flight at a time
   L->>F: SnapshotChunk (done)
+  Note over F: step MsgSnapshot into Raft,<br/>write its members to the log, durably
   Note over F: install: one manifest commit<br/>swaps the runs in as level 1
-  Note over F: step MsgSnapshot into Raft,<br/>reset the log to the snapshot
+  Note over F: reset the log to the snapshot
 ```
 
 - **Leader side.** The leader pins a read view at its applied index: no

@@ -779,12 +779,15 @@ impl RaftLog {
     }
 
     /// Record a new configuration, as of the configuration change at
-    /// `index` (or a snapshot's). Not durable until a flush.
+    /// `index` (or a snapshot's). Not durable until a flush. The index may
+    /// be lower than before: a snapshot's configuration can be older than
+    /// one this replica was given early (E-0252), and the changes between
+    /// the two are then applied again.
     pub fn set_conf_state(&mut self, conf: ConfState, index: u64) {
         let mut l = self.lock();
         let gr = l.group_mut(self.group);
         gr.conf = Some(conf);
-        gr.conf_index = gr.conf_index.max(index);
+        gr.conf_index = index;
         l.push_conf(self.group);
     }
 

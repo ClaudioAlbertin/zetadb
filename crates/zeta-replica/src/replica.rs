@@ -2080,6 +2080,18 @@ impl Replica {
             "Raft restored a snapshot at {index} (term {term}) that was not fetched"
         );
         let stage = stage.expect("checked just above");
+        // The snapshot's configuration is the group's as of its index. It is
+        // durable before the state: a crash in between leaves the log to be
+        // reset at the next start, and the state does not say who the
+        // members are. Without them this replica, made a voter later, would
+        // take itself for the only one (E-0252). Known early, it does no
+        // harm: every change in it is committed, and its index says which
+        // changes it holds, so replay of this log skips just those.
+        let conf = s.get_metadata().get_conf_state().clone();
+        // Checked when the message arrived (receive_snapshot).
+        let conf_index = snapshot_conf_index(s.get_data()).unwrap_or(0).max(index);
+        self.node.mut_store().set_conf_state(conf, conf_index);
+        self.node.mut_store().sync()?;
         let back = self.db.install_snapshot_stage(stage).map_err(io_err)?;
         // Invariant: a whole-engine install never waits for a
         // flush, and a shared-engine range hands a snapshot to Raft
@@ -2091,12 +2103,6 @@ impl Replica {
         self.hlc.observe(self.db.commit_ts());
         self.durable_applied = self.durable_applied.max(index);
         self.snapshots_installed += 1;
-        // The snapshot's configuration is the group's as of its
-        // index; the reset below makes it durable with it.
-        let conf = s.get_metadata().get_conf_state().clone();
-        // Checked when the message arrived (receive_snapshot).
-        let conf_index = snapshot_conf_index(s.get_data()).unwrap_or(0).max(index);
-        self.node.mut_store().set_conf_state(conf, conf_index);
         self.node.mut_store().apply_snapshot(index, term)?;
         // The log now durably holds nothing past the snapshot.
         self.truncate_written(index);

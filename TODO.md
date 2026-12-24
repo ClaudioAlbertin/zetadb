@@ -767,19 +767,6 @@ How to use it:
   while a follower is down may hold 12 GiB, where one range held 1. Make
   it a budget of the node, shared by its ranges, or keep the entries on
   disk only.
-- T-116 · 2026-12-24 · **Needs the owner (gated).** A replica that joins a
-  range can come to lead alone. If its node crashes while it installs its
-  first snapshot, after the state is durable and before the log is, the
-  next start resets the log but does not know the members the snapshot
-  named (`Replica::open_parts`). Made a voter later, the replica takes
-  itself for the only one: cut off from the others, it would elect itself.
-  Or the node aborts at every start, if the change that added it follows
-  the snapshot. This can happen today when a node is added or replaced,
-  and moving replicas makes it far more frequent. Reproduced by failing
-  each I/O operation of the install in turn. Proposed fix: write the
-  members to the log, durably, before the state is installed. With it the
-  test passes at every point.
-
 - T-096 · 2026-12-22 · **Needs the owner (gated)**: two possible faults in
   consensus code, found by reading and not reproduced: `confirmed` and
   `leader_commit` are not reset when a vote request, rather than an

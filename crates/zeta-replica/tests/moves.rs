@@ -63,18 +63,37 @@ fn open(id: u64, vfs: &SimVfs) -> Store {
 struct Cluster {
     nodes: BTreeMap<u64, (SimVfs, Store)>,
     rng: SimRng,
+    /// Crash this node while it installs a snapshot, after so many I/O
+    /// operations.
+    crash_installing: Option<(u64, u64)>,
+    /// The last chunk of a snapshot has arrived somewhere.
+    fetched: bool,
+    /// Whether that install went through before the crash.
+    installed: bool,
+    /// Changes or drops (`false`) a Raft message on its way.
+    network: Box<dyn Fn(&mut Message) -> bool>,
 }
 
 impl Cluster {
     fn new() -> Cluster {
-        let nodes = (1..=3).map(|n| {
+        Cluster::with_spare(3)
+    }
+
+    /// `n` nodes, of which the first three founded the range, and the rest
+    /// hold no replica of it.
+    fn with_spare(n: u64) -> Cluster {
+        let nodes = (1..=n).map(|n| {
             let vfs = SimVfs::new();
-            let store = open(n, &vfs);
+            let store = open(if n <= 3 { n } else { 0 }, &vfs);
             (n, (vfs, store))
         });
         let mut c = Cluster {
             nodes: nodes.collect(),
             rng: SimRng::new(7),
+            crash_installing: None,
+            fetched: false,
+            installed: false,
+            network: Box::new(|_| true),
         };
         let l = c.leader();
         let sys = zeta_core::layout::system_ks(RANGE);
@@ -101,7 +120,19 @@ impl Cluster {
         }
         loop {
             let (mut raft, mut peer) = (vec![], vec![]);
-            for (_, s) in self.nodes.values_mut() {
+            for (n, (vfs, s)) in &mut self.nodes {
+                if let Some((node, ops)) = self.crash_installing
+                    && node == *n
+                    && self.fetched
+                {
+                    self.crash_installing = None;
+                    let id = s.replica(RANGE).unwrap().id();
+                    vfs.arm_failure_all(ops);
+                    // Whether it fails or not, nothing it sends leaves.
+                    self.installed = s.replica(RANGE).unwrap().handle_ready().is_ok();
+                    *vfs = vfs.crash(&mut self.rng);
+                    *s = open(id, vfs);
+                }
                 for (r, mut x) in s.replicas_mut() {
                     x.handle_ready().unwrap();
                     let out = x.take_output();
@@ -114,12 +145,17 @@ impl Cluster {
             if raft.is_empty() && peer.is_empty() {
                 return;
             }
-            for (r, m) in raft {
+            for (r, mut m) in raft {
+                if r == RANGE && !(self.network)(&mut m) {
+                    continue;
+                }
                 if let Some((_, s)) = self.nodes.get_mut(&membership::slot_of(m.to)) {
                     s.replica_mut(r).unwrap().step(m);
                 }
             }
             for (r, m) in peer {
+                use zeta_proto::ipb::peer_message::Kind;
+                self.fetched |= matches!(&m.kind, Some(Kind::Chunk(c)) if c.done);
                 if let Some((_, s)) = self.nodes.get_mut(&membership::slot_of(m.to)) {
                     s.replica_mut(r).unwrap().step_peer(m);
                 }
@@ -434,4 +470,129 @@ fn messages_to_a_deleted_replica_are_dropped() {
     assert!(c.at(3).assign(3 | 1 << SLOT_BITS).unwrap());
     c.at(3).step(vote(3));
     assert_eq!(c.at(3).term(), 0, "its successor");
+}
+
+/// A node that crashes anywhere in installing a snapshot still learns the
+/// group's members from it: else the replica, made a voter later, would take
+/// itself for the only one, and lead alone. Or, if the change that added it
+/// comes after the snapshot, stop at every start.
+// spec: R-REPL-4, R-HA-1, R-VER-6
+#[test]
+fn a_crash_while_installing_a_snapshot_keeps_the_members() {
+    let new = 3 | 9 << SLOT_BITS;
+    for write_after in [true, false] {
+        let (mut early, mut installed) = (0, 0);
+        for ops in 0..24 {
+            let mut c = Cluster::new();
+            for pk in 0..20 {
+                c.put(pk, 1);
+            }
+            c.change(MemberChange::Remove(3));
+            c.at(3).retire().unwrap();
+            c.run(60);
+            c.change(MemberChange::AddLearner(new));
+            if write_after {
+                // So that the snapshot is of a later index.
+                c.put(0, 2);
+            }
+            assert!(c.at(3).assign(new).unwrap());
+            c.fetched = false;
+            c.crash_installing = Some((3, ops));
+            for _ in 0..100 {
+                if c.crash_installing.is_none() {
+                    break;
+                }
+                c.step();
+            }
+            assert_eq!(c.crash_installing, None, "no snapshot came");
+            let x = c.at(3);
+            early += u32::from(!x.voters().is_empty() && x.db().applied_index() == 0);
+            drop(x);
+            installed += u32::from(c.installed);
+            c.run(20);
+            c.change(MemberChange::Promote(new));
+            c.run(20);
+            c.crash(3);
+            c.run(20);
+            assert_eq!(c.at(3).conf().0, vec![1, 2, new], "after {ops} operations");
+            assert_eq!(c.read(3, 0), Some(1 + u8::from(write_after)));
+        }
+        assert!(early > 0, "never crashed with the members and no state");
+        assert!(installed > 0, "never got to the end of the install");
+    }
+}
+
+/// A replica that crashed with a snapshot's members and without its state
+/// may next get a snapshot from a leader that has not applied the last of
+/// those changes. It must then apply that change when it comes, not take it
+/// for one its older members hold.
+// spec: R-REPL-4, R-HA-1, R-VER-6
+#[test]
+fn members_known_early_do_not_hide_a_later_change() {
+    let new = 4 | 9 << SLOT_BITS;
+    let ghost = 5 | 1 << SLOT_BITS;
+    let mut ran = 0;
+    for ops in 0..24 {
+        let mut c = Cluster::with_spare(4);
+        c.change(MemberChange::AddLearner(new));
+        c.run(5);
+        // The leader commits and applies a change; the other two voters hold
+        // it, but do not hear that it is committed.
+        let l = c.leader();
+        let before = c.at(l).last_index();
+        c.network = Box::new(move |m| {
+            if membership::slot_of(m.from) == l && membership::slot_of(m.to) != 4 {
+                m.commit = m.commit.min(before);
+            }
+            true
+        });
+        c.at(l).propose_conf_change(MemberChange::AddLearner(ghost));
+        c.step();
+        assert!(c.at(l).conf().1.contains(&ghost));
+        let others: Vec<u64> = (1..=3).filter(|n| *n != l).collect();
+        for &n in &others {
+            assert!(!c.at(n).conf().1.contains(&ghost));
+            assert!(c.at(n).last_index() > before);
+        }
+        // The new replica crashes with that leader's members only.
+        c.fetched = false;
+        c.crash_installing = Some((4, ops));
+        assert!(c.at(4).assign(new).unwrap());
+        for _ in 0..100 {
+            if c.crash_installing.is_none() {
+                break;
+            }
+            c.step();
+        }
+        assert_eq!(c.crash_installing, None, "no snapshot came");
+        let x = c.at(4);
+        let early = x.conf().1.contains(&ghost) && x.db().applied_index() == 0;
+        drop(x);
+        if !early {
+            continue;
+        }
+        ran += 1;
+        // The next leader cannot commit yet, so its snapshot is older.
+        c.nodes.remove(&l);
+        c.network = Box::new(|m| {
+            m.get_msg_type() != MessageType::MsgAppendResponse || membership::slot_of(m.from) == 4
+        });
+        for _ in 0..200 {
+            if c.at(4).db().applied_index() > 0 {
+                break;
+            }
+            c.step();
+        }
+        assert!(c.at(4).db().applied_index() > 0, "no second snapshot");
+        assert!(!c.at(4).conf().1.contains(&ghost), "it was not older");
+        c.network = Box::new(|_| true);
+        c.run(30);
+        let b = c.leader();
+        let conf = c.at(b).conf();
+        assert!(conf.1.contains(&ghost));
+        assert_eq!(c.at(4).conf(), conf, "after {ops} operations");
+        c.crash(4);
+        assert_eq!(c.at(4).conf(), conf);
+    }
+    assert!(ran > 0, "never crashed with the members and no state");
 }

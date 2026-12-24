@@ -7701,3 +7701,33 @@ placement back in time.
 - **A range with no applied index has resolved nothing** (`Db::resolved_ts` is
   0), so a new replica sends reads elsewhere until its snapshot is in.
 - Reading the install code for this turned up T-116, which waits for the owner.
+
+## E-0252 · 2026-12-24 · Fix · A snapshot's members are durable before its state
+
+Affects: R-REPL-4, R-HA-1. Human-approved.
+
+Installing a snapshot made the state durable first and the log after it, the
+members with it. A crash in between was meant to be harmless: the next start
+finds the state ahead of the log and resets the log to the snapshot. But only
+the log says who the members are, and a joining replica's names nobody. The
+group still counted the replica as its learner, and once promoted it, the
+replica applied its own addition to an empty configuration and took itself for
+the only voter. Cut off from the others it would have elected itself. If the
+change that added it followed the snapshot, the node aborted at every start
+instead ("removed all voters").
+
+The members now go to the log, and to disk, before the state, with the index
+of the last change they hold. A crash after that leaves a replica whose members
+are ahead of its log. That is safe: they are committed, and replay skips just
+the changes they hold.
+
+**The index has to go down again.** The log kept the higher of two indexes when
+it recorded members. A replica that crashed as above could next get a snapshot
+from a new leader that had not applied the last change yet: older members,
+labelled with the newer index, and the change itself was then skipped for good.
+Such a label was possible before, but only if the sender's members were ahead
+of its state. The index is now always that of the members it is stored with.
+
+The tests cut an install short after each number of I/O operations per file,
+and check that some cut fell between the members and the state. The simulator
+never found it: its nodes crash between steps, never within an install.
