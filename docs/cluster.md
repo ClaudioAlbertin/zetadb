@@ -325,21 +325,21 @@ The levels say what to do:
   connects to a node, starts or stops `leading a range`, installs a copy of a
   range, changes a range's members, and stops.
 
-A request that takes 100 ms or more is logged as `slow request`, unless it only
-waited for the timestamp it asked for. At most one a second is logged, and
+A request that takes 100 ms or more is logged as `slow request`. Time spent
+waiting for a timestamp that the reader asked for does not count. At most one a second is logged, and
 `skipped` says how many were not. The line has the operation (`op`), the
 `keyspace` and `range`, the time it took (`ms`) and what it was spent on
 (`stages`, the names above, with `other` for the rest), the client's address
 (`from`) and the `error` it ended with, if any. For a batch or a transaction,
 `stages` follows the parts that its answer waited for. A transaction that ran out
-of time names a range it still waited for (`no_answer_from_range`); that range's
-leader logs the same `trace`.
+of time names a range it still waited for (`no_answer_from_range`): look
+for the same `trace` in the log of that range's leader, if it was reached.
 
 A request that was sent on to another node says which (`sent_to`), how long that
-node took (`there_ms`) and on what (`there`); `stages` then has only the rest. The two nodes' lines share a `trace`
-id. An application can choose the id, so that its own traces and these lines
+node took (`there_ms`) and on what (`there`); `stages` then has only the rest.
+The two nodes' lines share a `trace` id. An application can choose the id, so that its own traces and these lines
 lead to each other: `with_trace_id` in [Rust](client-rust.md#connecting),
-`WithTraceID` in [Go](client-go.md#connecting).
+`WithTraceID` in [Go](client-go.md#connecting-contexts-and-deadlines).
 
 ## Routine operations
 

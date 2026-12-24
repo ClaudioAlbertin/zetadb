@@ -260,8 +260,8 @@ its periodic work. The rest:
   its own work and never times it, as it has no clock; `vfs.rs` times every
   access to a file, for the data and the log apart; `process.rs` reads what
   the process uses. A test checks each
-  metric's name and labels, and that [docs/cluster.md](docs/cluster.md)
-  describes it.
+  metric's name, that its labels are among those allowed, and that
+  [docs/cluster.md](docs/cluster.md) mentions it.
 - **Request stages** (`trace.rs`, R-OBS-4, R-OBS-5): each request has a
   timeline in a task-local value, to which whatever runs it adds the time
   spent waiting, so that no function passes it on. Parts that run side by side
