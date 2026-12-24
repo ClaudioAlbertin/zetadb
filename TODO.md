@@ -777,6 +777,13 @@ How to use it:
 
 ## Issues
 
+- T-117 · 2026-12-24 · Tests that fail now and then on CI's runners, and not
+  here: `the_admin_endpoint_reports_health_readiness_and_metrics` (e2e.rs,
+  fewer than 10 writes counted in a request stage; run 51640191854, whose
+  Rust code had passed half an hour before) and
+  `impatient_calls_get_the_events` (the Rust client's subscribe.rs; runs
+  51606289793 and 51493900846). Find out whether the test or the code is at
+  fault before changing either.
 - T-096 · 2026-12-22 · **Needs the owner (gated)**: two possible faults in
   consensus code, found by reading and not reproduced: `confirmed` and
   `leader_commit` are not reset when a vote request, rather than an
