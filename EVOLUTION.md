@@ -8369,3 +8369,42 @@ own. What bounds them now is the usage limit of the owner's plan, which they
 share with all other sessions, and Claude's own limits on starts per hour and on
 tasks at the same time. Past those, a start is dropped and the issue stays in
 "In progress" with no agent.
+
+## E-0279 · 2026-12-24 · Discovery · An idle node spent its time waiting for its own locks
+
+Affects: replica threads, the log writer, the storage threads.
+
+The owner asked for less CPU use when idle, so that a cluster can start with
+many ranges (T-114). The guess was heartbeats. The profile said otherwise: with
+256 ranges a node had only about 1,800 wake-ups a second, but each made a replica
+thread ask every one of its replicas for the state of the log, under the one
+lock that all of the node's ranges share. After each fsync the log writer woke
+all ten threads at once, which then queued for that lock.
+
+- **A thread is woken only for a log write it waits for.** It names the job, then
+  asks whether that is durable; the writer publishes the job, then looks at who
+  waits. One of the two sees the other, so no wake-up is lost. Two things had
+  come to rely on every thread waking all the time, and would have waited for
+  the next tick, up to 100 ms: maintenance, so thread 0, which does it, is
+  still woken after every fsync; and installing a schema change in the ranges
+  of other threads, so thread 0 wakes them once it has applied one.
+- **A replica reads its log's bounds without the lock.** The guard through which
+  a group is changed publishes them, so no change can miss it.
+- **Maintenance first looks whether there is anything to do,** one range at a
+  time, before it stops them all.
+- **Storage threads sleep until woken,** rather than look every 5 ms. That was up to
+  a third of an idle node's CPU time with the default 12 ranges.
+
+CPU time of an idle node, three on one Mac with 10 replica threads, data on a RAM
+disk, every range on every node, the two builds side by side:
+
+| Ranges | Before | After |
+|---|---|---|
+| 12 | 2.6% of a core | 1.9% |
+| 64 | 8% | 4% |
+| 256 | 32% | 9% |
+
+What is left is mostly messages between nodes, which is replication's to change.
+Tried and dropped: having healthy followers report their storage debt (E-0079)
+less often. It saved little, and a report or two lost would have made a leader
+forget a healthy follower and slow writes down for the sake of another.

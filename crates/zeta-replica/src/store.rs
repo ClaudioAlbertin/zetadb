@@ -177,6 +177,11 @@ impl Store {
             .count()
     }
 
+    /// The writer of the log that all of the node's ranges share.
+    pub fn log_writer(&self) -> &Arc<dyn LogWriter> {
+        &self.writer
+    }
+
     pub fn engine(&self) -> &Arc<Lsm> {
         &self.engine
     }
@@ -186,10 +191,28 @@ impl Store {
         self.engine.background_work().map_err(io_err)
     }
 
+    /// Whether [`Store::maintain`] may have something to do. Locks one range
+    /// at a time, while maintaining stops them all.
+    fn needs_maintenance(&self) -> bool {
+        let durable = self.engine.durable_tag();
+        let freezes = self.freezes.lock().expect("freeze lock poisoned");
+        let flushed = freezes.queue.front().is_some_and(|(t, _)| *t <= durable);
+        drop(freezes);
+        flushed
+            || self.engine.active_bytes() >= self.engine.memtable_bytes()
+            || self.replicas.values().any(|m| {
+                let x = lock(m);
+                x.wants_checkpoint() || x.needs_flush()
+            })
+    }
+
     /// Freeze the engine when the rule allows and something calls for it,
     /// and tell each range what became durable. Call after every pass over
     /// the ranges.
     pub fn maintain(&mut self) -> io::Result<()> {
+        if !self.needs_maintenance() {
+            return Ok(());
+        }
         // Every range is locked, so that none applies while the memtable
         // freezes: the applied indexes recorded with a freeze must be
         // exactly what it holds, and `Lsm::write_disjoint` requires that

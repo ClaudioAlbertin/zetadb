@@ -53,7 +53,7 @@ pub mod zone;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, mpsc as smpsc};
 use std::time::{Duration, Instant};
 
@@ -75,7 +75,7 @@ use crate::join::{Identity, announce, identity};
 use crate::leads::{Announced, announce_leads};
 use crate::logs::Limiter;
 use crate::net::{accept_connections, spawn_peer};
-use crate::queue::{Admission, Input, RAFT_HEADROOM, Router};
+use crate::queue::{Admission, Input, RAFT_HEADROOM, Router, Wakers};
 use crate::tasks::{check_removed, limit_deletions, report_zone};
 
 pub use config::{Config, parse_duration, parse_size, stateful_set_peers};
@@ -91,8 +91,8 @@ pub struct Server {
     accept: tokio::task::JoinHandle<()>,
     input: Router,
     exporter: Option<Arc<Exporter>>,
-    /// The log writer's way to wake the replica threads; it lives as long
-    /// as the server.
+    /// The way to wake the replica threads ([`Wakers`]); it lives as long as
+    /// the server.
     _wake: Arc<Vec<smpsc::SyncSender<Input>>>,
     ctx: Arc<Ctx>,
     id: u64,
@@ -167,15 +167,8 @@ impl Server {
             .map(|_| smpsc::sync_channel(cfg.input_queue + RAFT_HEADROOM))
             .unzip();
         let input = Router(txs);
-        // The writer wakes the replica threads through their input queues,
-        // at most one wake-up queued at a time each. It holds the senders
-        // weakly, so the queues still disconnect once the server is gone.
         let wake_tx = Arc::new(input.0.clone());
-        let wake = Arc::downgrade(&wake_tx);
-        let wake_queued: Vec<Arc<AtomicBool>> = (0..threads)
-            .map(|_| Arc::new(AtomicBool::new(false)))
-            .collect();
-        let queued = wake_queued.clone();
+        let wakers = Arc::new(Wakers::new(&wake_tx));
         let (ack, recovery) = match cfg.ack {
             Ack::Disk => (Ack::Disk, None),
             Ack::Memory { .. } => {
@@ -185,18 +178,9 @@ impl Server {
         };
         let in_memory = ack != Ack::Disk;
         let data_dir = cfg.data.clone();
-        let writer = logwriter::ThreadWriter::spawn(in_memory, move || {
-            let Some(txs) = wake.upgrade() else {
-                return;
-            };
-            for (tx, queued) in txs.iter().zip(&queued) {
-                // A full queue means the replica thread runs anyway.
-                if !queued.swap(true, Ordering::AcqRel) && tx.try_send(Input::Persisted).is_err() {
-                    queued.store(false, Ordering::Release);
-                }
-            }
-        })
-        .map_err(unavailable)?;
+        let wake = wakers.clone();
+        let writer = logwriter::ThreadWriter::spawn(in_memory, move |done| wake.durable(done))
+            .map_err(unavailable)?;
         let ranges: Vec<_> = (0..cfg.all_ranges()).map(|r| (r, founded(r))).collect();
         // The node's clock for commit timestamps (R-TXN-7): the system
         // clock, in milliseconds.
@@ -329,7 +313,7 @@ impl Server {
             peers: peer_tx.clone(),
             cfg,
         });
-        driver::spawn_threads(&ctx, store, rxs, wake_queued, &peer_tx, single)?;
+        driver::spawn_threads(&ctx, store, rxs, &wakers, &peer_tx, single)?;
         // A joining node keeps telling its peers it is there until it is
         // settled in every range it is to hold (E-0114).
         let announce = (id != slot_of(id)).then(|| tokio::spawn(announce(ctx.clone())));

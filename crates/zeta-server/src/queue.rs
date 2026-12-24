@@ -1,8 +1,8 @@
 //! The replica threads' input queues, and what a request goes through to
 //! enter one: admission (R-LAT-2) and, for writes, pacing (R-LAT-4).
 
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, mpsc as smpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak, mpsc as smpsc};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -12,6 +12,7 @@ use zeta_replica::raft::prelude::Message as RaftMessage;
 use zeta_replica::{Prepared, Reply};
 
 use crate::ctx::Ctx;
+use crate::logwriter::Awaited;
 use crate::metrics::Refused;
 use crate::trace::{self, Stage};
 use crate::unknown_outcome;
@@ -220,7 +221,8 @@ pub(crate) enum Input {
     Shutdown(smpsc::Sender<()>),
     /// Stop at once, as in a crash.
     Kill,
-    /// Log writes became durable.
+    /// A wake-up ([`Wakers`]): log writes became durable, or there is a schema
+    /// change to install.
     Persisted,
 }
 
@@ -265,6 +267,62 @@ impl Router {
             let _ = tx.send(copy);
         }
         self.0[0].send(i)
+    }
+}
+
+/// Wakes the replica threads through their input queues, with at most one
+/// wake-up queued at a time each. Holds the queues weakly, so that they still
+/// disconnect once the server is gone.
+pub(crate) struct Wakers {
+    queues: Weak<Vec<smpsc::SyncSender<Input>>>,
+    /// For each thread, whether a wake-up is queued, and the log write it
+    /// waits for.
+    threads: Vec<(AtomicBool, Awaited)>,
+}
+
+impl Wakers {
+    pub(crate) fn new(queues: &Arc<Vec<smpsc::SyncSender<Input>>>) -> Wakers {
+        Wakers {
+            queues: Arc::downgrade(queues),
+            threads: queues.iter().map(|_| Default::default()).collect(),
+        }
+    }
+
+    /// Log writes up to `done` are durable: wake the threads that wait for one
+    /// of them (E-0279), and thread 0, since maintaining the store waits for
+    /// every range's log.
+    pub(crate) fn durable(&self, done: u64) {
+        self.wake(|i, awaited| i == 0 || awaited.reached(done));
+    }
+
+    pub(crate) fn wake_all(&self) {
+        self.wake(|_, _| true);
+    }
+
+    fn wake(&self, which: impl Fn(usize, &Awaited) -> bool) {
+        let Some(queues) = self.queues.upgrade() else {
+            return;
+        };
+        for (i, (tx, (queued, awaited))) in queues.iter().zip(&self.threads).enumerate() {
+            // A full queue means the thread runs anyway.
+            if which(i, awaited)
+                && !queued.swap(true, Ordering::AcqRel)
+                && tx.try_send(Input::Persisted).is_err()
+            {
+                queued.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// The thread took its wake-up from the queue.
+    pub(crate) fn woken(&self, thread: usize) {
+        self.threads[thread].0.store(false, Ordering::Release);
+    }
+
+    /// The first log write the thread waits for, if any. It must ask after
+    /// this whether that is durable already ([`Awaited`]).
+    pub(crate) fn wait_for(&self, thread: usize, job: Option<u64>) {
+        self.threads[thread].1.set(job);
     }
 }
 
@@ -481,6 +539,49 @@ mod tests {
         a.release(half);
         assert_eq!(a.bytes.load(Ordering::Relaxed), 0);
         assert_eq!(a.count.load(Ordering::Relaxed), 0);
+    }
+
+    /// A log write that became durable wakes the threads that wait for it and
+    /// the one that maintains the store; a schema change wakes them all; and
+    /// none has more than one wake-up queued.
+    #[test]
+    fn only_the_threads_concerned_are_woken() {
+        let (txs, rxs): (Vec<_>, Vec<_>) = (0..4).map(|_| smpsc::sync_channel(9)).unzip();
+        let txs = Arc::new(txs);
+        let w = Wakers::new(&txs);
+        let woken = || -> Vec<usize> {
+            let mut got = Vec::new();
+            for (i, rx) in rxs.iter().enumerate() {
+                for _ in rx.try_iter() {
+                    w.woken(i);
+                    got.push(i);
+                }
+            }
+            got
+        };
+        w.wait_for(1, Some(7));
+        w.wait_for(2, Some(8));
+        w.durable(6);
+        assert_eq!(woken(), [0]);
+        w.durable(7);
+        w.durable(7);
+        assert_eq!(woken(), [0, 1]);
+        w.wait_for(1, None);
+        w.durable(8);
+        assert_eq!(woken(), [0, 2]);
+        w.wake_all();
+        w.wake_all();
+        assert_eq!(woken(), [0, 1, 2, 3]);
+        // The log failed: no thread may miss it.
+        w.durable(u64::MAX);
+        assert_eq!(woken(), [0, 1, 2, 3]);
+        // They do not keep the queues of a server that is gone open.
+        drop(txs);
+        w.wake_all();
+        assert!(matches!(
+            rxs[0].try_recv(),
+            Err(smpsc::TryRecvError::Disconnected)
+        ));
     }
 
     /// A request went through the queue also if the replica thread took it, or

@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc as smpsc};
+use std::sync::{Arc, OnceLock, mpsc as smpsc};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -26,7 +27,7 @@ use crate::join::ANNOUNCE_TTL;
 use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, PeerMsg};
-use crate::queue::{Admission, Answer, Input, ReplyTx, Times};
+use crate::queue::{Admission, Answer, Input, ReplyTx, Times, Wakers};
 use crate::read::FRESH_WANTED_FOR_MS;
 use crate::request::INSTALL_RETRY;
 use crate::{fatal, metrics, unavailable};
@@ -44,8 +45,16 @@ struct Driver {
     quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
     /// This thread's number, its slot in `quorum_debt`.
     thread: usize,
-    /// A wake-up from the log writer is queued.
-    wake_queued: Arc<AtomicBool>,
+    wakers: Arc<Wakers>,
+    /// The first log write one of this thread's ranges waits for, as of the
+    /// last pass.
+    first_job: Option<u64>,
+    /// The version of the directory of schemas last seen by thread 0, which
+    /// applies it.
+    directory_seen: u64,
+    /// The threads that flush and compact, to wake after a freeze. Only the
+    /// thread that maintains the store has them.
+    storage: Vec<Thread>,
     admission: Arc<Admission>,
     /// When the next tick period ends.
     next_tick: Instant,
@@ -213,11 +222,20 @@ enum Waiter {
 /// Threads running the storage engine's background work: two can flush
 /// while the third compacts (E-0059).
 pub(crate) const STORAGE_WORKERS: usize = 3;
+/// How long a storage thread without work sleeps unless woken. A freeze wakes
+/// it, and so does another one's flush or merge; only what the last reader of
+/// a replaced run leaves behind waits this long.
+const STORAGE_IDLE: Duration = Duration::from_millis(100);
 
 /// Runs the storage engine's background work (flushes, merges) until
 /// `stop`, off the replica thread so it never delays apply (E-0042).
-fn storage_loop(engine: &Lsm, stop: &AtomicBool, gauges: &metrics::Gauges) {
-    while !stop.load(Ordering::Relaxed) {
+fn storage_loop(
+    engine: &Lsm,
+    stop: &AtomicBool,
+    gauges: &metrics::Gauges,
+    all: &OnceLock<Vec<Thread>>,
+) {
+    while !stop.load(Ordering::Acquire) {
         let began = Instant::now();
         match engine.background_step() {
             Ok(Some(work)) => {
@@ -227,8 +245,10 @@ fn storage_loop(engine: &Lsm, stop: &AtomicBool, gauges: &metrics::Gauges) {
                 };
                 let ns = began.elapsed().as_nanos() as u64;
                 spent.fetch_add(ns, Ordering::Relaxed);
+                // It may have made work for the others.
+                all.get().into_iter().flatten().for_each(Thread::unpark);
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => std::thread::park_timeout(STORAGE_IDLE),
             Err(e) => {
                 static LOG: Limiter = Limiter::every(10);
                 if let Some(skipped) = LOG.allow() {
@@ -247,14 +267,21 @@ pub(crate) fn spawn_threads(
     ctx: &Ctx,
     store: Store,
     inputs: Vec<smpsc::Receiver<Input>>,
-    wake_queued: Vec<Arc<AtomicBool>>,
+    wakers: &Arc<Wakers>,
     peers: &BTreeMap<u64, Peer>,
     single: bool,
 ) -> Result<(), Error> {
     let threads = inputs.len();
     let stores = store.split(threads as u32);
-    for (i, ((store, input), wake)) in stores.into_iter().zip(inputs).zip(wake_queued).enumerate() {
-        let driver = Driver::new(ctx, store, wake, peers.clone(), single, (i, threads));
+    for (i, (store, input)) in stores.into_iter().zip(inputs).enumerate() {
+        let driver = Driver::new(
+            ctx,
+            store,
+            wakers.clone(),
+            peers.clone(),
+            single,
+            (i, threads),
+        );
         let rt = tokio::runtime::Handle::current();
         std::thread::Builder::new()
             .name(format!("zeta-replica-{i}"))
@@ -276,7 +303,7 @@ impl Driver {
     fn new(
         ctx: &Ctx,
         store: Store,
-        wake_queued: Arc<AtomicBool>,
+        wakers: Arc<Wakers>,
         peers: BTreeMap<u64, Peer>,
         single: bool,
         (thread, threads): (usize, usize),
@@ -289,7 +316,10 @@ impl Driver {
             status: ctx.status.clone(),
             gauges: ctx.gauges.clone(),
             quorum_debt: ctx.quorum_debt.clone(),
-            wake_queued,
+            wakers,
+            first_job: None,
+            directory_seen: 0,
+            storage: Vec::new(),
             admission: ctx.admission.clone(),
             next_tick: Instant::now() + cfg.tick,
             store,
@@ -331,20 +361,23 @@ impl Driver {
         }
     }
 
-    pub(crate) fn run(self, rx: smpsc::Receiver<Input>) {
+    pub(crate) fn run(mut self, rx: smpsc::Receiver<Input>) {
         let stop = Arc::new(AtomicBool::new(false));
         // Several workers, so a flush never waits behind a long compaction
         // (E-0054, E-0059).
+        let all: Arc<OnceLock<Vec<Thread>>> = Arc::default();
         let storage: Vec<_> = (0..STORAGE_WORKERS)
             .map(|i| {
                 let engine = self.store.engine().clone();
                 let stop = stop.clone();
                 let gauges = self.gauges.clone();
+                let all = all.clone();
                 std::thread::Builder::new()
                     .name(format!("zeta-storage-{i}"))
                     .spawn(move || {
-                        let run =
-                            std::panic::AssertUnwindSafe(|| storage_loop(&engine, &stop, &gauges));
+                        let run = std::panic::AssertUnwindSafe(|| {
+                            storage_loop(&engine, &stop, &gauges, &all)
+                        });
                         if std::panic::catch_unwind(run).is_err() {
                             // A failed assertion in the storage engine is
                             // fatal to the node (R-IMPL-3); the message is
@@ -357,8 +390,13 @@ impl Driver {
                     )
             })
             .collect();
+        let threads = storage.iter().flatten();
+        let threads: Vec<Thread> = threads.map(|w| w.thread().clone()).collect();
+        self.storage = threads.clone();
+        let _ = all.set(threads.clone());
         self.run_loop(rx);
-        stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
+        threads.iter().for_each(Thread::unpark);
         for worker in storage.into_iter().flatten() {
             let _ = worker.join();
         }
@@ -373,7 +411,11 @@ impl Driver {
         }
         let mut shutdown: Option<(smpsc::Sender<()>, Instant)> = None;
         loop {
-            let wait = self.next_tick.saturating_duration_since(Instant::now());
+            let wait = if self.log_is_ready() {
+                Duration::ZERO
+            } else {
+                self.next_tick.saturating_duration_since(Instant::now())
+            };
             let got = rx.recv_timeout(wait);
             let began = Instant::now();
             // Account for all the time that passed (including any stall in
@@ -411,6 +453,7 @@ impl Driver {
                 self.install_catalogs();
             }
             self.ready();
+            self.spread_directory();
             let took = began.elapsed();
             self.gauges.replica_busy_ns[self.thread]
                 .fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
@@ -666,6 +709,35 @@ impl Driver {
         }
     }
 
+    /// Once this thread has applied a schema change to the directory, wake the
+    /// others, which install it in the ranges they lead.
+    fn spread_directory(&mut self) {
+        if self.thread != 0 {
+            return;
+        }
+        let version = self.meta.directory().version;
+        if version != self.directory_seen {
+            self.directory_seen = version;
+            self.wakers.wake_all();
+        }
+    }
+
+    /// Tell the log writer which write this thread waits for, and return
+    /// whether that is durable already: the writer may have looked just before.
+    fn log_is_ready(&self) -> bool {
+        let first = self.first_job;
+        self.wakers.wait_for(self.thread, first);
+        match self.store.log_writer().completed() {
+            Ok(done) => first.is_some_and(|job| job <= done),
+            Err(e) => {
+                // Invariant: nothing continues on a log that failed, whether or
+                // not one of this thread's ranges waits for it.
+                fatal(&e);
+                std::process::abort();
+            }
+        }
+    }
+
     /// Tell the replica about every tick period that has ended.
     fn catch_up_clock(&mut self) {
         let now = Instant::now();
@@ -787,7 +859,7 @@ impl Driver {
             }
             Input::Kill => unreachable!("handled by the loop"),
             // Handled by the ready that follows every input.
-            Input::Persisted => self.wake_queued.store(false, Ordering::Release),
+            Input::Persisted => self.wakers.woken(self.thread),
             Input::Shutdown(ack) => {
                 self.hand_off();
                 return Some(ack);
@@ -1034,6 +1106,8 @@ impl Driver {
             status,
             quorum_debt,
             thread,
+            storage,
+            first_job,
             maintains,
             maintain_every,
             next_maintain,
@@ -1043,6 +1117,7 @@ impl Driver {
             ..
         } = self;
         let mut debt: Option<Debt> = None;
+        *first_job = None;
         for (range, mut x) in store.replicas_mut() {
             let mut send = |msgs: Vec<RaftMessage>| {
                 for m in msgs {
@@ -1113,6 +1188,7 @@ impl Driver {
             {
                 debt = Some(q);
             }
+            *first_job = (*first_job).into_iter().chain(x.awaited_job()).min();
             let mut out = x.take_output();
             if removed.load(Ordering::Acquire) {
                 out.messages.clear();
@@ -1153,6 +1229,9 @@ impl Driver {
             // Invariant: as above, a failed log or engine is fatal.
             fatal(&e);
             std::process::abort();
+        }
+        if store.engine().frozen() > 0 {
+            storage.iter().for_each(Thread::unpark);
         }
     }
 }

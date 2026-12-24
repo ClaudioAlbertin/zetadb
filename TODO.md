@@ -212,16 +212,17 @@ T-085 is #39, T-086 is #38, T-087 is #11, T-088 is #10, T-089 (on the gateway) i
     also shows that data in Zeta needs no fencing token: the transaction
     that writes it requires the lock's version. A token is only for what
     lies outside Zeta.
-- T-114 · 2026-12-24 · Lower what additional ranges cost, asked for by the
-  owner, so that a cluster can start with many. Idle, with every range on
-  each of three nodes, a node used about 1% of a core and 18 MB with 1
-  range, 3% and 76 MB with 12, 9% and 79 MB with 64, 27% and 85 MB with
-  256 (one run, [replica-placement.md](proposals/replica-placement.md) §6).
-  Profile first. Candidates: one heartbeat per node pair, which R-REPL-2
-  asks for and does not exist yet; idle ranges that stop ticking; one
-  message per node pair instead of an `Advance` entry per range and second
-  (E-0130); and what each replica thread allocates, which memory seems to
-  follow.
+- T-114 · 2026-12-24 · Lower what additional ranges cost further, asked for
+  by the owner, so that a cluster can start with many. After E-0279 an idle
+  node of three, with every range on each, uses about 2% of a core with 12
+  ranges, 4% with 64 and 9% with 256. What is left is mostly messages: with 256
+  ranges a node gets some 1,400 heartbeats and as many answers a second, and
+  every range writes an `Advance` entry a second (E-0130), synced on every
+  node. Fewer of either changes replication and needs the owner's approval:
+  one heartbeat per node pair, which R-REPL-2 asks for and does not exist yet;
+  idle ranges that stop ticking; one message per node pair instead of the
+  entries. Memory follows the replica threads, not the ranges: 75 MB with 12,
+  86 MB with 256.
 
 ## Issues
 
