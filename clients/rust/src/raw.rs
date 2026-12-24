@@ -671,7 +671,7 @@ pub(crate) mod tests {
 
     /// A fake server that may give no answer, and whose topology `edit`
     /// changes, or returns false for no answer at all.
-    async fn fake_node(
+    pub(crate) async fn fake_node(
         mut answer: impl FnMut(pb::request::Op) -> Option<pb::response::Result> + Send + 'static,
         mut edit: impl FnMut(&mut pb::TopologyResponse) -> bool + Send + 'static,
     ) -> std::net::SocketAddr {
@@ -682,6 +682,9 @@ pub(crate) mod tests {
         tokio::spawn(async move {
             // One connection at a time: the client keeps one per node.
             while let Ok((mut s, _)) = listener.accept().await {
+                // As the real server; without it, Linux holds answers back for
+                // some 40 ms.
+                s.set_nodelay(true).unwrap();
                 loop {
                     let mut prefix = wire::FramePrefix::default();
                     let len = loop {

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"iter"
+	"runtime"
 	"slices"
 	"time"
 
@@ -110,6 +111,13 @@ type Subscription struct {
 	start, end *pb.Bound
 	feeds      []*feed
 	events     []Event
+	// reading brings the page being read, if any: of keyspace turn, or the
+	// first after it not done. It outlives a loop that ends, for the next one
+	// to take.
+	reading chan pageRead
+	// life is the context of those reads. It ends once the subscription is
+	// no longer reachable.
+	life context.Context
 	// target is where the current round ends, for every keyspace.
 	target *uint64
 	// emitted is the last watermark delivered.
@@ -121,6 +129,12 @@ type Subscription struct {
 	// nextPoll is when to poll again. A point in time, not a pause: a caller
 	// whose loops end early would start a pause over each time.
 	nextPoll time.Time
+}
+
+// pageRead is the outcome of reading a page.
+type pageRead struct {
+	page *pb.ChangesResponse
+	err  error
 }
 
 type feed struct {
@@ -138,7 +152,9 @@ type feed struct {
 // named once. If it cannot, the subscription's [Subscription.Events] say so.
 // ctx is for this call only, which asks a node where [FromNow] is.
 func (c *Client) Subscribe(ctx context.Context, keyspaces []string, from From, opts ...SubscribeOption) *Subscription {
-	s := &Subscription{client: c}
+	life, end := context.WithCancel(context.Background())
+	s := &Subscription{client: c, life: life}
+	runtime.AddCleanup(s, func(end context.CancelFunc) { end() }, end)
 	s.err = s.begin(ctx, keyspaces, from, opts)
 	return s
 }
@@ -175,7 +191,7 @@ func (s *Subscription) begin(ctx context.Context, keyspaces []string, from From,
 	// point in time, not "now" again.
 	for _, f := range s.feeds {
 		if f.from.kind == fromNow {
-			page, err := s.page(ctx, f, nil)
+			page, err := s.client.page(ctx, s.pageRequest(f, nil))
 			if err != nil {
 				return err
 			}
@@ -205,7 +221,8 @@ func (s *Subscription) begin(ctx context.Context, keyspaces []string, from From,
 // error ends the loop: that of ctx once it ends, or one that needs the caller,
 // such as [ErrCursorExpired], after which only a new subscription from the
 // beginning has everything. A loop that was left can be started again, and
-// goes on after the last event taken.
+// goes on after the last event taken, and with the request the last loop waited
+// for.
 func (s *Subscription) Events(ctx context.Context) iter.Seq2[Event, error] {
 	return func(yield func(Event, error) bool) {
 		if s.err != nil {
@@ -270,12 +287,33 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 	for s.feeds[i].done { // A round has a keyspace left to read.
 		i = (i + 1) % len(s.feeds)
 	}
-	s.turn = (i + 1) % len(s.feeds)
 	f := s.feeds[i]
-	page, err := s.page(ctx, f, s.target)
-	if err != nil {
-		return false, err
+	if s.reading == nil {
+		// It must not hold on to s, which would then stay reachable.
+		client, life, req, reading := s.client, s.life, s.pageRequest(f, s.target), make(chan pageRead, 1)
+		go func() {
+			page, err := client.page(life, req)
+			reading <- pageRead{page, err}
+		}()
+		s.reading = reading
 	}
+	// Nothing changes before the page is here: a loop that ends meanwhile
+	// leaves the next one to find the same keyspace.
+	var read pageRead
+	select {
+	case read = <-s.reading:
+	case <-ctx.Done():
+		return false, s.client.notRun(ctx)
+	}
+	s.reading = nil
+	s.turn = (i + 1) % len(s.feeds)
+	if passes(read.err) && (ctx.Err() != nil || s.client.shared.isClosed()) {
+		return false, s.client.notRun(ctx) // That is why the loop ends.
+	}
+	if read.err != nil {
+		return false, read.err
+	}
+	page := read.page
 	// Idle only when a round ends where the last one did: a page that moved
 	// through entries, even ones the bounds left out, is progress.
 	found := page.Watermark == nil || f.watermark == nil || *f.watermark != *page.Watermark
@@ -339,9 +377,8 @@ func (s *Subscription) startRound() {
 	}
 }
 
-// page reads one page of f, from any replica, retrying while the servers are
-// busy, for as long as the client lets a request take.
-func (s *Subscription) page(ctx context.Context, f *feed, upto *uint64) (*pb.ChangesResponse, error) {
+// pageRequest asks for the next page of f.
+func (s *Subscription) pageRequest(f *feed, upto *uint64) *pb.ChangesRequest {
 	req := &pb.ChangesRequest{Keyspace: f.keyspace, Start: s.start, End: s.end, Limit: feedPage, Upto: upto}
 	switch f.from.kind {
 	case fromBeginning:
@@ -353,9 +390,15 @@ func (s *Subscription) page(ctx context.Context, f *feed, upto *uint64) (*pb.Cha
 	case fromCursor:
 		req.From = &pb.ChangesRequest_Cursor{Cursor: f.from.cursor}
 	}
-	deadline := s.client.deadline(ctx)
+	return req
+}
+
+// page reads one page of a feed, from any replica, retrying while the servers
+// are busy, for as long as the client lets a request take.
+func (c *Client) page(ctx context.Context, req *pb.ChangesRequest) (*pb.ChangesResponse, error) {
+	deadline := c.deadline(ctx)
 	for {
-		resp, err := s.client.sendRead(ctx, f.keyspace, &pb.Request{Op: &pb.Request_Changes{Changes: req}})
+		resp, err := c.sendRead(ctx, req.Keyspace, &pb.Request{Op: &pb.Request_Changes{Changes: req}})
 		wait := retryPause
 		var e *Error
 		switch {
@@ -371,7 +414,7 @@ func (s *Subscription) page(ctx context.Context, f *feed, upto *uint64) (*pb.Cha
 		if time.Until(deadline) <= wait {
 			return nil, err
 		}
-		s.client.pause(ctx, wait)
+		c.pause(ctx, wait)
 	}
 }
 

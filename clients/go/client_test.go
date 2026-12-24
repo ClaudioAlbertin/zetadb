@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1115,6 +1116,129 @@ func TestImpatientLoopsGetTheEvents(t *testing.T) {
 	}
 	if n := polls.Load(); n >= 30 {
 		t.Errorf("%d polls: it still pauses between them", n)
+	}
+}
+
+// Loops over feeds that end sooner than the server answers still get what
+// comes, each page for the keyspace it was asked for: a loop goes on with the
+// page the last one asked for, and none asks for another meanwhile.
+// spec: R-CDC-1, R-CDC-3
+func TestImpatientLoopsGetSlowAnswers(t *testing.T) {
+	var e encoder
+	var polls atomic.Int32
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		page := req.GetChanges()
+		if page == nil { // The client also lists the nodes.
+			return refused(pb.ErrorCode_UNAVAILABLE)
+		}
+		n := uint64(polls.Add(1))
+		time.Sleep(100 * time.Millisecond)
+		watermark := uint64(1)
+		if page.Upto != nil {
+			watermark = *page.Upto
+		}
+		return &pb.Response{Result: &pb.Response_Changes{Changes: &pb.ChangesResponse{
+			Changes:   []*pb.ChangeEvent{{Pk: e.tuple(Key(page.Keyspace)), Ts: n}},
+			Watermark: &watermark,
+			Resolved:  n + 1,
+		}}}
+	})
+	sub := connect(t, addr).Subscribe(t.Context(), []string{"a", "b"}, FromBeginning())
+	begun := time.Now()
+	var got []string
+	for len(got) < 6 && time.Since(begun) < 10*time.Second {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		for ev, err := range sub.Events(ctx) {
+			if err != nil {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+				break
+			}
+			switch ev := ev.(type) {
+			case *Change:
+				if !reflect.DeepEqual(ev.PK, Key(ev.Keyspace)) {
+					t.Fatalf("a change of %v in %s", ev.PK, ev.Keyspace)
+				}
+				got = append(got, fmt.Sprint(ev.Keyspace, " ", uint64(ev.TS)))
+			case *Watermark:
+				got = append(got, fmt.Sprint("to ", uint64(ev.TS)))
+			}
+			if len(got) == 6 {
+				break
+			}
+		}
+		cancel()
+	}
+	if want := []string{"a 1", "b 2", "to 1", "a 3", "b 4", "to 2"}; !slices.Equal(got, want) {
+		t.Fatal(got)
+	}
+	if n := polls.Load(); n != 4 {
+		t.Errorf("%d polls for 4 pages", n)
+	}
+}
+
+// A loop that ends with its context or the client says so, whatever became of
+// the page it waited for.
+// spec: R-CDC-1
+func TestAnEndedLoopSaysWhy(t *testing.T) {
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return nil }) // No answer.
+	c := connect(t, addr)
+	sub := c.Subscribe(t.Context(), []string{"k"}, FromBeginning())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 20 { // Both are ready, and either may be seen first.
+		sub.reading = make(chan pageRead, 1)
+		sub.reading <- pageRead{err: unavailable("no node")}
+		if _, err := sub.step(ctx); err != context.Canceled {
+			t.Fatal(err)
+		}
+	}
+	sub.reading = nil
+	for sub.reading == nil {
+		waitBriefly(t, sub)
+	}
+	c.Close()
+	for _, err := range sub.Events(t.Context()) {
+		if !errors.Is(err, ErrClosed) {
+			t.Fatal(err)
+		}
+	}
+}
+
+// waitBriefly loops over a subscription that brings nothing for 20 ms.
+func waitBriefly(t *testing.T, sub *Subscription) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	for _, err := range sub.Events(ctx) {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The page being read ends with its subscription, once nothing refers to it.
+// spec: R-CDC-1
+func TestAPageEndsWithItsSubscription(t *testing.T) {
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return nil }) // No answer.
+	// The page itself could wait for much longer than this test.
+	c := connect(t, addr).WithTimeout(time.Hour)
+	life := func() context.Context {
+		sub := c.Subscribe(t.Context(), []string{"k"}, FromBeginning())
+		for sub.reading == nil {
+			waitBriefly(t, sub)
+		}
+		if sub.life.Err() != nil {
+			t.Fatal("the page did not outlive the loop")
+		}
+		return sub.life
+	}()
+	for begun := time.Now(); life.Err() == nil; time.Sleep(time.Millisecond) {
+		if time.Since(begun) > 10*time.Second {
+			t.Fatal("the page is still being read")
+		}
+		runtime.GC()
 	}
 }
 

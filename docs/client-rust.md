@@ -960,8 +960,10 @@ this state", which is why events carry state and not diffs.
 
 - `next()` waits for an event however long it takes, also while no node can be
   reached or the servers are busy. To wait less, put it in
-  `tokio::time::timeout`: ending it early loses no event. Allow it longer than
-  a request takes, as one that is cut short brings nothing.
+  `tokio::time::timeout`, as short as you like: ending it early loses no event.
+  The request it waited for goes on, and the next call takes its answer. That
+  request ends after the client's timeout, or when the `Subscription` is
+  dropped.
 - The errors it returns need you: a keyspace that does not exist or keeps
   no change feed (`InvalidArgument`), or a cursor taken for other
   keyspaces or primary keys.

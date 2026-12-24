@@ -1512,7 +1512,9 @@ read. A node reads at most four pages at once and answers others
 
 The client's `subscribe` reads several keyspaces a page at a time (256
 entries per page), each page from the next node in turn. It polls with a
-pause doubling up to 200 ms while nothing comes.
+pause doubling up to 200 ms while nothing comes. One page at most is read at a
+time, in a task of its own: a caller that gives up on an event before the page
+is here leaves it to the next call (E-0239).
 
 A watermark is only meaningful if every keyspace stands at it. Each
 keyspace is exact at its own watermark only, and a feed holds each

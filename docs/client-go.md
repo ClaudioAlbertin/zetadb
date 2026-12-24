@@ -377,7 +377,10 @@ for ev, err := range sub.Events(ctx) {
   node can be reached or the servers are busy. Only an error that needs you
   ends it. The loop also reports what was wrong with the call to
   `Subscribe`, which returns no error itself.
-- A loop that was left can be started again, and goes on where it was.
+- A loop that was left can be started again, and goes on where it was. A
+  request it waited for goes on meanwhile, so its context can end as soon as
+  you like. That request ends by itself after the client's timeout, 5 seconds
+  if unset, or once the `Subscription` is garbage collected.
 - One goroutine at a time may use a `Subscription`. It needs no closing.
 
 [Change feeds](client-rust.md#change-feeds) explains watermarks and resuming.

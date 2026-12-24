@@ -6,6 +6,7 @@ use std::ops::{Bound, RangeBounds};
 use std::time::{Duration, Instant};
 
 use prost::Message;
+use tokio::task::JoinSet;
 use zeta_core::{ChangesFrom, ChangesPage, ChangesRequest, Error as Core, Tuple};
 use zeta_proto::{self as wire, pb};
 
@@ -102,6 +103,7 @@ impl Subscribe {
                 })
                 .collect(),
             events: VecDeque::new(),
+            reading: JoinSet::new(),
             target: None,
             emitted: 0,
             next: 0,
@@ -215,6 +217,10 @@ pub struct Subscription {
     end: Bound<Tuple>,
     feeds: Vec<Feed>,
     events: VecDeque<Event>,
+    /// The page being read, if any: of keyspace `next`, or the first after it
+    /// not done. It outlives a call of `next` that is dropped, for the next
+    /// call to take, and ends with the subscription.
+    reading: JoinSet<Result<ChangesPage, Error>>,
     /// Where the current round ends, for every keyspace.
     target: Option<u64>,
     /// The last watermark delivered.
@@ -243,7 +249,8 @@ impl Subscription {
     /// The next event. It waits for one, also while no node can be reached,
     /// or those that can are too busy. An error is one that needs the caller,
     /// such as [`Error::CursorExpired`], after which only a new subscription
-    /// from the beginning has everything. Dropping the future loses nothing.
+    /// from the beginning has everything. Dropping the future loses nothing:
+    /// the next call goes on with the request this one waited for.
     pub async fn next(&mut self) -> Result<Event, Error> {
         loop {
             if let Some(e) = self.events.pop_front() {
@@ -278,9 +285,19 @@ impl Subscription {
             .map(|k| (self.next + k) % n)
             .find(|&k| !self.feeds[k].done)
             .expect("a round has a keyspace left to read");
+        if self.reading.is_empty() {
+            self.reading.spawn(self.page(i, self.target));
+        }
+        // Nothing changes before the page is here: a call that is dropped
+        // meanwhile leaves the next one to find the same keyspace.
+        let page = match self.reading.join_next().await {
+            Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Some(Ok(page)) => page,
+            // Canceled with the runtime that ran it: read it again.
+            _ => Err(Error::Unavailable("the runtime ended".into())),
+        };
         self.next = (i + 1) % n;
-        let target = self.target;
-        let page = self.page(i, target).await?;
+        let page = page?;
         // Idle only when a round ends where the last one did: a page that
         // moved through entries, even ones the bounds left out, is
         // progress.
@@ -345,7 +362,12 @@ impl Subscription {
 
     /// One page of keyspace `i`, retried while the servers are busy, for
     /// as long as the client lets a request take.
-    async fn page(&self, i: usize, upto: Option<u64>) -> Result<ChangesPage, Error> {
+    fn page(
+        &self,
+        i: usize,
+        upto: Option<u64>,
+    ) -> impl Future<Output = Result<ChangesPage, Error>> + Send + use<> {
+        let client = self.client.raw.clone();
         let req = ChangesRequest {
             keyspace: self.feeds[i].keyspace.clone(),
             start: self.start.clone(),
@@ -354,21 +376,23 @@ impl Subscription {
             limit: FEED_PAGE,
             upto,
         };
-        let deadline = Instant::now() + self.client.raw.timeout;
-        loop {
-            let r = self.client.raw.changes(&req).await;
-            let wait = match &r {
-                // The history moved on as the round continued: again.
-                Err(Core::SnapshotExpired) => RETRY_PAUSE,
-                Err(Core::Overloaded { retry_after_ms }) => retry_after_ms
-                    .map_or(RETRY_PAUSE, |ms| Duration::from_millis(ms.into()))
-                    .min(MAX_RETRY_WAIT),
-                _ => return Ok(r?),
-            };
-            if Instant::now() + wait >= deadline {
-                return Ok(r?);
+        async move {
+            let deadline = Instant::now() + client.timeout;
+            loop {
+                let r = client.changes(&req).await;
+                let wait = match &r {
+                    // The history moved on as the round continued: again.
+                    Err(Core::SnapshotExpired) => RETRY_PAUSE,
+                    Err(Core::Overloaded { retry_after_ms }) => retry_after_ms
+                        .map_or(RETRY_PAUSE, |ms| Duration::from_millis(ms.into()))
+                        .min(MAX_RETRY_WAIT),
+                    _ => return Ok(r?),
+                };
+                if Instant::now() + wait >= deadline {
+                    return Ok(r?);
+                }
+                tokio::time::sleep(wait).await;
             }
-            tokio::time::sleep(wait).await;
         }
     }
 
@@ -580,5 +604,82 @@ mod tests {
         assert_eq!(got, [5, 6]);
         let n = polls.load(Ordering::Relaxed);
         assert!(n < 30, "{n} polls: it still pauses between them");
+    }
+
+    /// A caller that gives up on `next` sooner than the server answers still
+    /// gets what comes, each page for the keyspace it was asked for: a call
+    /// goes on with the page the last one asked for, and none asks for another
+    /// meanwhile.
+    // spec: R-CDC-1, R-CDC-3
+    #[tokio::test(flavor = "multi_thread")]
+    async fn impatient_calls_get_slow_answers() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let polls = Arc::new(AtomicU64::new(0));
+        let seen = polls.clone();
+        let addr = crate::raw::tests::fake_server(move |op| {
+            // The client also lists the nodes.
+            let pb::request::Op::Changes(page) = op else {
+                let e = Core::Unavailable("not a feed".into());
+                return pb::response::Result::Error(wire::error_to_pb(&e));
+            };
+            let n = seen.fetch_add(1, Ordering::Relaxed) + 1;
+            std::thread::sleep(Duration::from_millis(100));
+            pb::response::Result::Changes(pb::ChangesResponse {
+                changes: vec![pb::ChangeEvent {
+                    pk: Some(wire::tuple_to_pb(&crate::key![page.keyspace])),
+                    ts: n,
+                    ..Default::default()
+                }],
+                watermark: Some(page.upto.unwrap_or(1)),
+                resolved: n + 1,
+                ..Default::default()
+            })
+        })
+        .await;
+        let c = Client::connect([addr]).await.unwrap();
+        let sub = c.subscribe(["a", "b"], SubscribeFrom::Beginning).await;
+        let mut sub = sub.unwrap();
+        let begun = Instant::now();
+        let mut got = Vec::new();
+        while got.len() < 6 && begun.elapsed() < Duration::from_secs(10) {
+            let next = tokio::time::timeout(Duration::from_millis(20), sub.next());
+            if let Ok(e) = next.await {
+                got.push(match e.unwrap() {
+                    Event::Change(c) => {
+                        assert_eq!(c.pk, crate::key![c.keyspace.clone()]);
+                        format!("{} {}", c.keyspace, u64::from(c.ts))
+                    }
+                    Event::Watermark(w) => format!("to {}", u64::from(w.ts)),
+                });
+            }
+        }
+        assert_eq!(got, ["a 1", "b 2", "to 1", "a 3", "b 4", "to 2"]);
+        assert_eq!(polls.load(Ordering::Relaxed), 4);
+    }
+
+    /// The page being read ends with its subscription.
+    // spec: R-CDC-1
+    #[tokio::test]
+    async fn a_page_ends_with_its_subscription() {
+        let addr = crate::raw::tests::fake_node(|_| None, |_| true).await;
+        let c = Client::connect([addr]).await.unwrap();
+        // The page itself could wait for much longer than this test.
+        let c = c.with_timeout(Duration::from_secs(3600));
+        let sub = c.subscribe(["k"], SubscribeFrom::Beginning).await;
+        let mut sub = sub.unwrap();
+        let next = tokio::time::timeout(Duration::from_millis(20), sub.next()).await;
+        assert!(next.is_err(), "{next:?}");
+        assert_eq!(sub.reading.len(), 1, "the page outlives the call");
+        let tasks = tokio::runtime::Handle::current().metrics();
+        let before = tasks.num_alive_tasks();
+        drop(sub);
+        let ended = async {
+            while tasks.num_alive_tasks() >= before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let r = tokio::time::timeout(Duration::from_secs(10), ended).await;
+        r.expect("the page is still being read");
     }
 }

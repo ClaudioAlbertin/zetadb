@@ -7343,3 +7343,35 @@ the change feed, and in block indexes that stay in memory.
   message can carry.
 - **Sizes can be given in bytes** (`65535B`), as the most is not a whole
   number of KiB.
+
+## E-0239 · 2026-12-24 · Discovery · A request outlives the call that waits for it, in a subscription
+
+Affects: R-CDC-1, R-WIRE-6. Completes E-0235.
+
+E-0235 kept the pause between polls across calls that end early, but not the
+request. A caller that gave up sooner than the server answered dropped the
+request with its call, and the next call began another: it lost nothing and
+never got anything. Both clients had this. A subscription now reads its page
+in a task of its own, which the next call takes the answer of.
+
+- **At most one page at a time**, and nothing in the subscription changes
+  before that page is taken, so a call can end at any point.
+- **It ends with the subscription**, or after the client's timeout. In Rust,
+  dropping the subscription aborts the task. In Go, which has nothing to
+  close, a cleanup cancels it once the subscription is garbage collected.
+- **Not a future kept in the subscription** (Rust). It needs no task, but
+  moves only while someone waits on it, so its retries and its deadline would
+  depend on how often the caller calls, and Go has no such thing.
+- **Go's page no longer ends with the loop's context**, nor has its deadline:
+  a loop that ends reports its context's error, never that no node could be
+  reached.
+- **A silent node is left later.** A connection counts as silent once a call
+  on it ends early after a second (E-0235), and a page no longer ends early.
+  So a caller that gives up early now waits for the client's timeout before a
+  page is asked of another node, as a patient one always has.
+- **Why only CI saw it.** The test for E-0235 gives up after 20 ms. The Rust
+  tests' fake server did not set `TCP_NODELAY`, and on Linux its answers then
+  took longer than that: the test failed there each time, and passed each
+  time with the option set. The real server sets it, and so does the fake one
+  now. The tests for this entry have a server that takes 100 ms, so they do
+  not depend on the platform.
