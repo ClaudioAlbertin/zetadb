@@ -8358,3 +8358,14 @@ a shell that leaves a helper behind and becomes the server; the helper kills
 it once a pipe from the test process closes. That needs no list of process ids
 and no check for reused ones. macOS has no equivalent of Linux's parent-death
 signal, so a shell is still involved.
+
+## E-0278 · 2026-12-24 · Decision · No limit on how many agents the board starts
+
+Affects: `.github/workflows/board.yml`, E-0274.
+
+The board started at most two agents at once. The owner had this removed: agents
+run in the cloud, not on the owner's machine, and each works on a branch of its
+own. What bounds them now is the usage limit of the owner's plan, which they
+share with all other sessions, and Claude's own limits on starts per hour and on
+tasks at the same time. Past those, a start is dropped and the issue stays in
+"In progress" with no agent.

@@ -36,32 +36,9 @@ jobs:
       github.event.sender.login == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    env:
-      # Agents at work at once, at most.
-      LIMIT: 2
     steps:
-      - name: Start an agent, or put the issue back if enough are at work
+      - name: Start an agent
         run: |
-          state=$(gh api graphql -f owner="$OWNER" -f name="${GH_REPO#*/}" -f query='
-            query($owner: String!, $name: String!) {
-              repository(owner: $owner, name: $name) {
-                planningStatuses(first: 20) { nodes { id name } }
-                issues(first: 100, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
-                  nodes { number status { name } }
-                }
-              }
-            }' --jq '.data.repository')
-          others=$(jq --argjson n "$NUMBER" \
-            '[.issues.nodes[] | select(.number != $n and .status.name == "In progress")] | length' <<<"$state")
-          if (( others >= LIMIT )); then
-            todo=$(jq -r '.planningStatuses.nodes[] | select(.name == "Todo") | .id' <<<"$state")
-            gh api graphql -f issue="$ISSUE_ID" -f status="$todo" -f query='
-              mutation($issue: ID!, $status: ID!) {
-                setIssueStatus(input: {issueId: $issue, statusId: $status}) { issue { number } }
-              }' --silent
-            gh issue comment "$NUMBER" --body "@$OWNER $others other issues are in progress, and $LIMIT is the limit, so this one is back in Todo. Move it to In progress again once one of them is done."
-            exit
-          fi
           # Removed first: adding a label an issue already has starts nothing.
           gh issue edit "$NUMBER" --remove-label needs-you --remove-label needs-review --remove-label agent
           gh issue edit "$NUMBER" --add-label agent
