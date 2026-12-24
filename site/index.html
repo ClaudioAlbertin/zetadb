@@ -579,22 +579,22 @@ for ev, err := range sub.Events(ctx) {
     <div><b>Keep it simple</b><span>No query planner, no coordinator service, no clock servers. Fewer parts mean fewer stalls, fewer bugs and less to tune.</span></div>
     <div><b>Predictable over peak</b><span>A steady p99.9 beats a faster average. Every queue has a limit, so overload is refused instead of piling up.</span></div>
     <div><b>Explicit over magic</b><span>Clients name the key, the consistency and the transaction. The server never guesses.</span></div>
-    <div class="dst"><b>Tested in a simulated cluster</b>
-      <p>The worst bugs need bad timing, like a crash just as the network splits. On real machines that can take years to happen. So the tests run Zeta's real code as a whole cluster inside one program, where the clock, the disks and the network are simulated and can fail at any moment.</p>
+    <div class="dst"><b>Deterministic simulation testing</b>
+      <p>The worst bugs need bad timing, like a crash just as the network splits. To find them, the tests run a whole cluster of Zeta's real code in one process, on a simulated clock, disk and network. A single random seed decides every delay and every fault, so the same seed always gives exactly the same run.</p>
       <ul>
-        <li><b>Break it on purpose</b>Crashes in the middle of a write, lost messages, network splits and drifting clocks, in random combinations.</li>
-        <li><b>Check what's left</b>No confirmed write is lost, no read is stale, and all copies are identical.</li>
-        <li><b>Replay any failure</b>Each run is generated from one number. The same number gives exactly the same run, so even a rare bug can be repeated until it's fixed.</li>
+        <li><b>Inject faults</b>Crashes, torn writes, failed I/O, lost, duplicated and delayed messages, network partitions, clock skew.</li>
+        <li><b>Check the guarantees</b>Client histories must be linearizable, results must match a reference model, and all replicas must converge.</li>
+        <li><b>Replay the seed</b>A failing seed reproduces its bug step for step. Once the bug is fixed, the seed stays in the test suite.</li>
       </ul></div>
   </div>
 
   <div class="eng">
-    <div><b>Many Raft groups, one log</b><span>Each range replicates and elects its leader on its own. All of a node's ranges share one log, so a single disk sync covers writes to all of them.</span></div>
-    <div><b>Reads from a lease</b><span>A leader confirms once that it still leads, then answers strong reads alone for a while. The lease always ends before another node can take over.</span></div>
-    <div><b>Order without a clock service</b><span>Hybrid logical clocks make transactions across ranges serializable, with no atomic clocks and no central timestamp server.</span></div>
-    <div><b>Copies that know their age</b><span>Closed timestamps tell each follower how current it is, so it knows by itself which reads it may answer.</span></div>
-    <div><b>Versions instead of read locks</b><span>Each version keeps its commit time, so a long scan reads one snapshot and never holds up a write.</span></div>
-    <div><b>Its own storage engine</b><span>An LSM tree with 1.2 to 2.2 times RocksDB's write rate in our tests. Large values live in separate files, so compaction rarely copies them.</span></div>
+    <div><b>Transactions as one log entry</b><span>A transaction arrives whole and, within a range, commits as a single log entry. It takes no locks, even on records many clients update at once. Across ranges, it's a two-phase commit.</span></div>
+    <div><b>Many Raft groups, one log</b><span>Each range replicates and elects its leader on its own. All of a node's ranges share one log, which is also the write-ahead log, so one disk sync covers many writes.</span></div>
+    <div><b>Strong reads from a lease</b><span>A leader confirms with a majority that it still leads, then answers reads alone for a while. The lease always ends before another node can take over.</span></div>
+    <div><b>Snapshots from any copy</b><span>Hybrid logical clocks order commits across ranges without a clock service. Closed timestamps tell a follower how far it's complete, so it can serve a consistent past state.</span></div>
+    <div><b>Its own LSM engine</b><span>1.2 to 2.2 times RocksDB's write rate in our tests. Large values live in separate blob files, so compaction rarely copies them.</span></div>
+    <div><b>Change feeds as an index</b><span>Each record has one feed entry, moved in the same commit as the record. There's no queue to fall out of step, and a consumer's copy is exact at every watermark.</span></div>
   </div>
   <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
   <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/EVOLUTION.md">every decision and why</a>.</p>
