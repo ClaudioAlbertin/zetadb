@@ -426,8 +426,16 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 
   <div class="exs">
   <details class="ex">
-    <summary><b>Setting up</b><span>Connect, create keyspaces</span></summary>
+    <summary><b>Setting up</b><span>Install, connect, create keyspaces</span></summary>
     <div class="rows">
+    <div class="r"><div class="d"><b>Run a single node</b>One container and a volume for its data, enough for development and tests. Clients connect to localhost:7400.</div><pre><code class="sh">docker run -d --name zeta \
+    -p 127.0.0.1:7400:7400 -v zeta:/data \
+    ghcr.io/claudioalbertin/zetadb:main</code></pre></div>
+    <div class="r"><div class="d"><b>Run a cluster on Kubernetes</b>The Helm chart starts three nodes, each with its own volume. The spread settings let them share one machine, for a local cluster; leave them out in production. Apps in the same namespace connect to zeta:7400.</div><pre><code class="sh">git clone https://github.com/ClaudioAlbertin/zetadb
+
+helm install zeta zetadb/deploy/helm/zeta \
+    --set image.tag=main \
+    --set spread.zones=ScheduleAnyway,spread.nodes=ScheduleAnyway</code></pre></div>
     <div class="r"><div class="d"><b>Connect</b>Any node will do: the client finds the others, and follows the data when it moves.</div><pre><code>db, err := zeta.Connect(ctx, "10.0.0.1:7400", "10.0.0.2:7400")</code></pre></div>
     <div class="r"><div class="d"><b>Create keyspaces</b>A keyspace is a named set of values, like a table without columns: your code decides what a value holds. Creating one names its indexes and whether it keeps a change feed, and that is all the schema there is.</div><pre><code>db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"))
 db.CreateKeyspace(ctx, "carts")
@@ -666,7 +674,7 @@ for ev, err := range sub.Events(ctx) {
   function hl(src){var out='',last=0,m;TOK.lastIndex=0;
     while((m=TOK.exec(src))){out+=esc(src.slice(last,m.index));var c=m[1]?'c':m[2]?'s':m[3]?'y':m[4]?'m':m[5]?'t':'n';out+='<span class="'+c+'">'+esc(m[0])+'</span>';last=TOK.lastIndex}
     return out+esc(src.slice(last))}
-  $$('pre code').forEach(function(e){e.innerHTML=hl(e.textContent)});
+  $$('pre code:not(.sh)').forEach(function(e){e.innerHTML=hl(e.textContent)});
 
   /* data model: what each way to read finds, in the order it reads it */
   (function(){var m=$('#dm'),body=$('tbody',m),trs=[].slice.call($$('tr',body)),bs=$$('.tabs button',m);
