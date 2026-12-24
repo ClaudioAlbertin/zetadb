@@ -130,7 +130,14 @@ type Span interface {
 
 // KeySpan is the records whose primary keys lie within bounds: see
 // [KeyPrefix] and [KeyRange].
-type KeySpan struct{ start, end Bound }
+type KeySpan struct {
+	start, end Bound
+	// isRange says that KeyRange made it, so that having no bounds is meant.
+	isRange bool
+}
+
+// everyKey reports whether it has no bounds.
+func (s KeySpan) everyKey() bool { return s.start.kind == boundNone && s.end.kind == boundNone }
 
 // IndexSpan is the keys of one index that lie within bounds: see
 // [IndexPrefix] and [IndexRange].
@@ -147,11 +154,11 @@ func (s IndexSpan) span() (*string, Bound, Bound) { return &s.index, s.start, s.
 // ("open", 7), but not of ("opened").
 func KeyPrefix(components ...any) KeySpan {
 	start, end := prefix(components)
-	return KeySpan{start, end}
+	return KeySpan{start: start, end: end}
 }
 
 // KeyRange is every primary key from start to end.
-func KeyRange(start, end Bound) KeySpan { return KeySpan{start, end} }
+func KeyRange(start, end Bound) KeySpan { return KeySpan{start, end, true} }
 
 // IndexPrefix is every key of an index that begins with these components; with
 // none, every one. A prefix is made of whole components, as in [KeyPrefix].

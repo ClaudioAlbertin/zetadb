@@ -405,7 +405,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     idempotent within the client's session (R-API-6). The client sends one
     request per range, or several where one would be too large
     (R-WIRE-1).
-  - **Bulk load** is `write_many` in large batches, several in flight at
+  - **Bulk load** (`write_all` in the clients) is `write_many` in large batches, several in flight at
     once, through the Raft log like any write. Replication, secondary
     indexes and change feeds (§3.5) treat loaded records like any others.
     Nothing bypasses the log until a measurement shows the log is the

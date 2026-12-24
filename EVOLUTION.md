@@ -7162,3 +7162,28 @@ poll. What is kept across calls is now the time of the next poll.
 - **A caller that gives up early is a case of its own.** No test had one:
   each waited patiently for what it had called. A new call that waits needs
   a test in which its caller drops the future or ends the context.
+
+## E-0230 · 2026-12-24 · Decision · Bulk calls take their arguments as the others do
+
+Affects: R-API-8, R-WIRE-6. Amends E-0225.
+
+The bulk calls had shapes of their own. The owner chose to align them:
+
+- **`write_many` is called like a transaction**: a call for each operation in
+  Rust, `ops` for a list, and one argument each in Go. What tells the two
+  apart is what they promise, not how they are called.
+- **`load` is `write_all`**, since it is `write_many` for any number of
+  writes, and not only for a first import.
+- **`delete_range` takes a key prefix or a key range**, the same as `scan`,
+  so what a scan shows is what a delete with the same argument removes.
+  `delete_prefix` is gone. An empty prefix, or none, is still refused; a range
+  without ends deletes everything, as it cannot be written by accident.
+
+Rejected:
+
+- **One call for reads and writes in bulk.** They differ in snapshot, in who
+  serves them, in how they fail and in what they return, and the client would
+  have to send them apart.
+- **`Get` and `Put` that take many values.** A put of many looks atomic and
+  is not, and a get of one would return a list.
+- **`delete_many`, a list of keys.** `write_many` does it, with conditions.

@@ -37,7 +37,7 @@ var (
 	ErrUnavailable = errors.New("unavailable")
 	// ErrUnknownOutcome: a write may or may not have been applied: it was
 	// sent, and no answer came. After any other error it was not, except in
-	// part by Load, DeleteRange and DeletePrefix.
+	// part by WriteAll and DeleteRange.
 	ErrUnknownOutcome = errors.New("outcome unknown: the write may or may not have been applied")
 	// ErrClosed: the client was closed before the call had any effect.
 	ErrClosed     = errors.New("client closed")
@@ -66,7 +66,7 @@ var (
 // Error is an error with its details. Every call fails with one, except
 // that a context canceled before it had any effect ends it with
 // [context.Canceled], an aborted transaction with an [*AbortedError], and a
-// load with a [*LoadError].
+// [Client.WriteAll] with a [*WriteAllError].
 type Error struct {
 	// Message is the keyspace, index or limit concerned, or what went
 	// wrong.
@@ -149,18 +149,18 @@ func (e *AbortedError) Unwrap() []error {
 	return errs
 }
 
-// LoadError is what [Client.Load] fails with: the write that failed, and why.
-type LoadError struct {
+// WriteAllError is what [Client.WriteAll] fails with: the write that failed, and why.
+type WriteAllError struct {
 	// Position is its place among the writes given, from 0.
 	Position uint64
 	Err      error
 }
 
-func (e *LoadError) Error() string {
-	return fmt.Sprintf("%v (write %d of the load)", e.Err, e.Position)
+func (e *WriteAllError) Error() string {
+	return fmt.Sprintf("%v (write %d)", e.Err, e.Position)
 }
 
-func (e *LoadError) Unwrap() error { return e.Err }
+func (e *WriteAllError) Unwrap() error { return e.Err }
 
 func unavailable(format string, args ...any) *Error {
 	return &Error{kind: ErrUnavailable, Message: fmt.Sprintf(format, args...)}

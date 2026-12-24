@@ -189,7 +189,7 @@ impl Target for Zeta {
                 ]
             })
             .chain((0..CUSTOMERS).map(|i| put(CUSTOMERS_KS, i, int(OPENING_CREDIT))));
-        self.clients[0].load(ops).await.expect("open the shop");
+        self.clients[0].write_all(ops).await.expect("open the shop");
     }
 
     async fn shop(&self) -> Shop {

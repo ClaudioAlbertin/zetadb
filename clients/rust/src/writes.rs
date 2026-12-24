@@ -2,16 +2,18 @@
 
 use std::future::IntoFuture;
 use std::marker::PhantomData;
+use std::ops::{Bound, RangeBounds};
 use std::time::Duration;
 
 use zeta_core::limits::MAX_BATCH_OPS;
 use zeta_core::{self as core, Condition, IndexKey, Tuple, WriteOp};
 
 use crate::raw::{self, BATCH_BYTES};
-use crate::{Call, Client, DeleteError, Error, LoadError, RecordKey, TxnFailure, TxnPart};
+use crate::reads::with_prefix;
+use crate::{Call, Client, DeleteError, Error, RecordKey, TxnFailure, TxnPart, WriteAllError};
 
-/// Batches of a [`Client::load`] in flight at once.
-const LOAD_IN_FLIGHT: usize = 4;
+/// Batches of a [`Client::write_all`] in flight at once.
+const BATCHES_IN_FLIGHT: usize = 4;
 
 /// The kinds of [`Write`], and what each takes. A write has a method only if
 /// its kind takes that option.
@@ -109,7 +111,7 @@ impl Names {
 /// One write, to which its options are added. From a [`Client`], such as
 /// `db.put(..)`, it runs when it is awaited. From [`Op`], such as
 /// `Op::put(..)`, it goes into a [`Txn`], [`Client::write_many`] or
-/// [`Client::load`]. It is atomic, including its changes to indexes.
+/// [`Client::write_all`]. It is atomic, including its changes to indexes.
 #[must_use = "a write does nothing until it is awaited, or given to a transaction or batch"]
 pub struct Write<K, On = ()> {
     op: WriteOp,
@@ -477,22 +479,34 @@ impl Client {
     }
 
     /// Many single writes, in any keyspaces, each with its own result in the
-    /// order of `ops`. They run in no particular order, not even two of the
-    /// same record, and are not atomic as a group: use [`Client::txn`] for
-    /// either. Each is applied at most once. At most [`MAX_BATCH_OPS`].
+    /// order they are added:
+    ///
+    /// ```no_run
+    /// # use zeta_client::*;
+    /// # async fn f(db: Client) -> Result<(), Error> {
+    /// let results = db
+    ///     .write_many()
+    ///     .op(Op::put("orders", key![42, 1], "paid"))
+    ///     .op(Op::delete("carts", key![42]))
+    ///     .await?;
+    /// for r in results {
+    ///     r?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// They run in no particular order, not even two of the same record, and
+    /// are not atomic as a group: use [`Client::txn`] for either. Each is
+    /// applied at most once. At most [`MAX_BATCH_OPS`].
     ///
     /// An error in place of the list means that there were too many, and none
     /// of them was sent.
-    pub async fn write_many(
-        &self,
-        ops: impl IntoIterator<Item = impl Into<Op>>,
-    ) -> Result<Vec<Result<WriteOutcome, Error>>, Error> {
-        let (ops, names): (Vec<_>, Vec<_>) = ops
-            .into_iter()
-            .map(|op| op.into())
-            .map(|Op { op, names }| (op, names))
-            .unzip();
-        self.write_batch(ops, names).await
+    pub fn write_many(&self) -> WriteMany {
+        WriteMany {
+            client: self.clone(),
+            ops: Vec::new(),
+            names: Vec::new(),
+        }
     }
 
     async fn write_batch(
@@ -512,10 +526,10 @@ impl Client {
     /// with the client's timeout. Returns how many. It stops at the first
     /// write that fails; the writes before it, and some after, may have been
     /// applied.
-    pub async fn load(
+    pub async fn write_all(
         &self,
         ops: impl IntoIterator<Item = impl Into<Op>>,
-    ) -> Result<u64, LoadError> {
+    ) -> Result<u64, WriteAllError> {
         // Without the keys, as `write_many` splits what is too large.
         let size = |op: &Op| op.op.longest_value() + 128;
         let mut ops = ops.into_iter().map(Into::<Op>::into).peekable();
@@ -523,7 +537,7 @@ impl Client {
         let (mut taken, mut written) = (0u64, 0u64);
         let mut failed: Option<(u64, Error)> = None;
         loop {
-            while failed.is_none() && flight.len() < LOAD_IN_FLIGHT {
+            while failed.is_none() && flight.len() < BATCHES_IN_FLIGHT {
                 let (mut batch, mut names) = (Vec::new(), Vec::new());
                 let mut bytes = 0;
                 while batch.len() < MAX_BATCH_OPS
@@ -546,7 +560,7 @@ impl Client {
             let Some(done) = flight.join_next().await else {
                 return match failed {
                     None => Ok(written),
-                    Some((position, error)) => Err(LoadError {
+                    Some((position, error)) => Err(WriteAllError {
                         position,
                         error,
                         written,
@@ -558,7 +572,7 @@ impl Client {
                 Ok((first, Err(e))) => (first, vec![Err(e)]),
                 // Its task was canceled with the runtime, or it panicked.
                 Err(e) => {
-                    let e = Error::UnknownOutcome(format!("a load batch failed: {e}"));
+                    let e = Error::UnknownOutcome(format!("a batch failed: {e}"));
                     (0, vec![Err(e)])
                 }
             };
@@ -572,37 +586,108 @@ impl Client {
         }
     }
 
-    /// Delete every record of `keyspace` whose primary key lies within
-    /// `range`, such as `key![42]..key![43]`, in steps of at most
-    /// [`MAX_BATCH_OPS`] records, each with the client's timeout. An end that
-    /// is shorter than the keys acts on prefixes: `..=key![42]` includes
-    /// `key![42, 7]`. Not atomic: a record written into the range behind the
-    /// steps survives. Returns how many it deleted, too few if a step had to
-    /// be tried again.
-    pub async fn delete_range(
-        &self,
-        keyspace: &str,
-        range: impl std::ops::RangeBounds<Tuple>,
-    ) -> Result<u64, DeleteError> {
-        let (start, end) = (range.start_bound().cloned(), range.end_bound().cloned());
-        let done = self.raw.delete_range(keyspace, start, end).await;
-        done.map_err(|(deleted, e)| DeleteError {
-            error: e.into(),
-            deleted,
-        })
+    /// Delete the records of a part of a keyspace, as named by
+    /// [`DeleteRange::key_prefix`] or [`DeleteRange::key_range`]:
+    ///
+    /// ```no_run
+    /// # use zeta_client::*;
+    /// # async fn f(db: Client) -> Result<(), DeleteError> {
+    /// let deleted = db.delete_range("orders").key_prefix(key![42]).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// It deletes in steps of at most [`MAX_BATCH_OPS`] records, each with
+    /// the client's timeout. Not atomic: a record written into the range
+    /// behind the steps survives. Returns how many it deleted, too few if a
+    /// step had to be tried again.
+    pub fn delete_range(&self, keyspace: impl Into<String>) -> DeleteRange {
+        DeleteRange {
+            raw: self.raw.clone(),
+            keyspace: keyspace.into(),
+            range: None,
+        }
+    }
+}
+
+/// Many single writes: see [`Client::write_many`].
+#[must_use = "writes do nothing until they are awaited"]
+pub struct WriteMany {
+    client: Client,
+    ops: Vec<WriteOp>,
+    names: Vec<Names>,
+}
+
+impl WriteMany {
+    /// Also do this.
+    pub fn op(self, op: impl Into<Op>) -> Self {
+        self.ops([op])
     }
 
-    /// Delete every record of `keyspace` whose primary key begins with
-    /// `prefix`, as [`Client::delete_range`] does. Refuses an empty prefix,
-    /// which every key begins with: to delete them all, use `delete_range`
-    /// with `..`.
-    pub async fn delete_prefix(&self, keyspace: &str, prefix: Tuple) -> Result<u64, DeleteError> {
-        if prefix.0.is_empty() {
-            return Err(DeleteError {
-                error: Error::InvalidArgument("an empty prefix would delete every record".into()),
-                deleted: 0,
-            });
+    /// Also do these.
+    pub fn ops(mut self, ops: impl IntoIterator<Item = impl Into<Op>>) -> Self {
+        for op in ops {
+            let Op { op, names } = op.into();
+            self.ops.push(op);
+            self.names.push(names);
         }
-        self.delete_range(keyspace, prefix.clone()..=prefix).await
+        self
+    }
+}
+
+impl IntoFuture for WriteMany {
+    type Output = Result<Vec<Result<WriteOutcome, Error>>, Error>;
+    type IntoFuture = Call<Vec<Result<WriteOutcome, Error>>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move { self.client.write_batch(self.ops, self.names).await })
+    }
+}
+
+/// A delete of many records: see [`Client::delete_range`].
+#[must_use = "a delete does nothing until it is awaited"]
+pub struct DeleteRange {
+    raw: raw::Client,
+    keyspace: String,
+    /// `None`: not named, which is refused.
+    range: Option<(Bound<Tuple>, Bound<Tuple>)>,
+}
+
+impl DeleteRange {
+    /// The records whose primary keys begin with these components, as in
+    /// [`Scan::key_prefix`](crate::Scan::key_prefix). An empty prefix is
+    /// refused, as every key begins with it: to delete every record, use
+    /// `key_range(..)`.
+    pub fn key_prefix(mut self, prefix: Tuple) -> Self {
+        self.range = (!prefix.0.is_empty()).then(|| with_prefix(prefix));
+        self
+    }
+
+    /// The records whose primary keys lie within a range, as in
+    /// [`Scan::key_range`](crate::Scan::key_range).
+    pub fn key_range(mut self, range: impl RangeBounds<Tuple>) -> Self {
+        self.range = Some((range.start_bound().cloned(), range.end_bound().cloned()));
+        self
+    }
+}
+
+impl IntoFuture for DeleteRange {
+    type Output = Result<u64, DeleteError>;
+    type IntoFuture = Call<u64, DeleteError>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let Some((start, end)) = self.range else {
+                let m = "a delete of no named range, or of an empty prefix";
+                return Err(DeleteError {
+                    error: Error::InvalidArgument(m.into()),
+                    deleted: 0,
+                });
+            };
+            let done = self.raw.delete_range(&self.keyspace, start, end).await;
+            done.map_err(|(deleted, e)| DeleteError {
+                error: e.into(),
+                deleted,
+            })
+        })
     }
 }

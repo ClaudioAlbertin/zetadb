@@ -217,7 +217,7 @@ func TestRequestSizeFollowsTheSetting(t *testing.T) {
 		cl.nodes[0] = cmd
 	}
 	begin := time.Now()
-	out := must(c.WriteMany(ctx, []zeta.WriteOp{put(1, nil), put(2, large), put(3, nil)}))(t)
+	out := must(c.WriteMany(ctx, put(1, nil), put(2, large), put(3, nil)))(t)
 	ok(t, out[0].Err)
 	is(t, out[1].Err, zeta.ErrLimitExceeded)
 	ok(t, out[2].Err)
@@ -269,7 +269,7 @@ func TestPutInsertUpdate(t *testing.T) {
 
 	// The errors have the same names in a batch and in a transaction.
 	insert, update := zeta.InsertOp("k", pk, nil), zeta.UpdateOp("k", zeta.Key(2), nil)
-	out := must(c.WriteMany(ctx, []zeta.WriteOp{insert, update}))(t)
+	out := must(c.WriteMany(ctx, insert, update))(t)
 	is(t, out[0].Err, zeta.ErrAlreadyExists)
 	is(t, out[1].Err, zeta.ErrNotFound)
 	_, err = c.Txn(ctx, insert)
@@ -336,7 +336,7 @@ func TestSetTTL(t *testing.T) {
 
 	set := func(ttl time.Duration) zeta.WriteOp { return zeta.SetTTLOp("k", pk, ttl, zeta.IfVersion(version)) }
 	missing := zeta.SetTTLOp("k", zeta.Key("none"), time.Hour)
-	out := must(c.WriteMany(ctx, []zeta.WriteOp{set(24 * time.Hour), missing}))(t)
+	out := must(c.WriteMany(ctx, set(24*time.Hour), missing))(t)
 	ok(t, out[0].Err)
 	is(t, out[1].Err, zeta.ErrNotFound)
 	expires(reported(), 24*time.Hour)
@@ -376,7 +376,7 @@ func TestIfValue(t *testing.T) {
 	for _, v := range []string{"open", "pai", "paid ", ""} {
 		is(t, put("sent", v), zeta.ErrConditionFailed)
 	}
-	out := must(c.WriteMany(ctx, []zeta.WriteOp{zeta.PutOp("k", pk, nil, zeta.IfValue([]byte("open")))}))(t)
+	out := must(c.WriteMany(ctx, zeta.PutOp("k", pk, nil, zeta.IfValue([]byte("open")))))(t)
 	is(t, out[0].Err, zeta.ErrConditionFailed)
 	remove := func(when string) error {
 		_, err := c.Txn(ctx, zeta.Require("k", pk, zeta.IfValue([]byte(when))), zeta.DeleteOp("k", pk))
@@ -437,15 +437,15 @@ func TestBulkAndScans(t *testing.T) {
 	ok(t, c.CreateKeyspace(ctx, "x"))
 	ok(t, c.CreateKeyspace(ctx, "y"))
 	// 6000 records of 2 KiB: a batch of 1000 fits no single small frame.
-	if n := must(c.Load(ctx, rows(6000, make([]byte, 2<<10))))(t); n != 6000 {
+	if n := must(c.WriteAll(ctx, rows(6000, make([]byte, 2<<10))))(t); n != 6000 {
 		t.Fatal(n)
 	}
 	// Batches that exceed a frame, with large values.
-	if n := must(c.Load(ctx, rows(40, make([]byte, 512<<10))))(t); n != 40 {
+	if n := must(c.WriteAll(ctx, rows(40, make([]byte, 512<<10))))(t); n != 40 {
 		t.Fatal(n)
 	}
-	// A failed write ends a load.
-	_, err := c.Load(ctx, slices.Values([]zeta.WriteOp{zeta.UpdateOp("x", zeta.Key("z"), nil)}))
+	// A failed write ends a WriteAll.
+	_, err := c.WriteAll(ctx, slices.Values([]zeta.WriteOp{zeta.UpdateOp("x", zeta.Key("z"), nil)}))
 	is(t, err, zeta.ErrNotFound)
 
 	// More than one response holds: the first 20 are large.
@@ -499,10 +499,10 @@ func TestBulkAndScans(t *testing.T) {
 	_, err = c.WithReadMode(zeta.ReadAsOf(zeta.TimestampAt(time.Now().Add(-time.Hour)))).Get(ctx, "x", pks[0])
 	is(t, err, zeta.ErrSnapshotExpired)
 
-	if n := must(c.DeletePrefix(ctx, "x", zeta.Key(uint64(1))))(t); n != 999 {
+	if n := must(c.DeleteRange(ctx, "x", zeta.KeyPrefix(uint64(1))))(t); n != 999 {
 		t.Fatal(n)
 	}
-	if n := must(c.DeleteRange(ctx, "x", zeta.Unbounded(), zeta.Unbounded()))(t); n != 2000 {
+	if n := must(c.DeleteRange(ctx, "x", zeta.KeyRange(zeta.Unbounded(), zeta.Unbounded())))(t); n != 2000 {
 		t.Fatal(n)
 	}
 }

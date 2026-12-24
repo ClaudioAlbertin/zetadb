@@ -130,6 +130,8 @@ impl Conn {
             }
         });
         let p = pending.clone();
+        let silent = Arc::new(AtomicBool::new(false));
+        let spoke = silent.clone();
         tokio::spawn(async move {
             let mut rd = BufReader::with_capacity(64 << 10, rd);
             loop {
@@ -138,6 +140,7 @@ impl Conn {
                 };
                 let tx = p.lock().expect("pending lock").as_mut().and_then(|w| {
                     w.silent_since = None;
+                    spoke.store(false, Ordering::Relaxed); // It was only slow.
                     w.calls.remove(&resp.id)
                 });
                 if let Some(tx) = tx {
@@ -153,7 +156,7 @@ impl Conn {
             pending,
             next_id: Arc::new(AtomicU64::new(1)),
             max_request: Arc::default(),
-            silent: Arc::default(),
+            silent,
         })
     }
 

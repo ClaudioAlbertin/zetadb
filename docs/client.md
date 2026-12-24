@@ -334,7 +334,7 @@ db.create_keyspace("orders").index("user").index("status").await?;
 A new index starts empty. Records already in the keyspace are not in it
 until you give them keys in it, with `add_index_keys` (below). This is quick,
 since it changes no value, and you can do it in the background with
-`load`.
+`write_all`.
 
 Each keyspace keeps a change feed unless created without one. A feed
 costs each write about as much as one more index; a keyspace that
@@ -843,7 +843,7 @@ reach your code:
   applied. With `DeadlineExceeded` and `Unavailable`, no attempt ran,
   and you can simply try again.
 
-`load`, `delete_range` and `delete_prefix` make many writes, so after any
+`write_all` and `delete_range` make many writes, so after any
 error some may have been applied. A range delete can simply be called
 again.
 
@@ -956,7 +956,8 @@ this state", which is why events carry state and not diffs.
 
 - `next()` waits for an event however long it takes, also while no node can be
   reached or the servers are busy. To wait less, put it in
-  `tokio::time::timeout`: ending it early loses nothing.
+  `tokio::time::timeout`: ending it early loses no event. Allow it longer than
+  a request takes, as one that is cut short brings nothing.
 - The errors it returns need you: a keyspace that does not exist or keeps
   no change feed (`InvalidArgument`), or a cursor taken for other
   keyspaces or primary keys.
@@ -978,12 +979,12 @@ time.
 Many operations in one call save round trips. None of them is atomic
 as a whole; use a [transaction](#transactions) for that:
 
-| | Transaction | `write_many`, `load` |
+| | Transaction | `write_many`, `write_all` |
 |---|---|---|
-| If one write fails | Nothing is applied. | It fails alone; `load` then stops. |
+| If one write fails | Nothing is applied. | It fails alone; `write_all` then stops. |
 | Order | As given; each write sees those before it. | None, not even for one record. |
 | Conditions | On each write, and with `require` on records it does not write. | On each write. |
-| Size | One request: 256 parts, 10 MiB. | 1000 writes, or any number with `load`; any total size. |
+| Size | One request: 256 parts, 10 MiB. | 1000 writes, or any number with `write_all`; any total size. |
 | If an answer is lost | Sent again safely, but not across ranges. | Sent again safely. |
 
 ```rust
@@ -992,20 +993,25 @@ as a whole; use a [transaction](#transactions) for that:
 let users = db.get_many("users", &[key![1], key![2]]).await?;
 
 // Up to 1000 single writes, in any keyspaces, each with its own result.
-let results = db.write_many(ops).await?;
+let results = db
+    .write_many()
+    .op(Op::put("orders", key![42, 1], order))
+    .op(Op::delete("carts", key![42]))
+    .await?;
 for r in results {
     r?; // a failed condition fails that write alone
 }
 
 // Any number of writes: batches of 1000, a few at once.
-let written = db.load(rows.map(|r| Op::put("orders", r.key, r.value))).await?;
+let written = db.write_all(rows.map(|r| Op::put("orders", r.key, r.value))).await?;
 
 // Every order of tenant 42.
-let deleted = db.delete_prefix("orders", key![42]).await?;
+let deleted = db.delete_range("orders").key_prefix(key![42]).await?;
 ```
 
-The writes are those of a transaction: `Op::put(…)` and so on. To mix kinds in
-one list, turn each into an `Op`: `Op::from(Op::delete("orders", key![1]))`.
+The writes are those of a transaction: `Op::put(…)` and so on.
+`write_many().ops(list)` adds a whole list. To mix kinds in one list, turn each
+into an `Op`: `Op::from(Op::delete("orders", key![1]))`.
 
 - `write_many` returns `Ok` with one `Result` per write, each with the
   meaning it has for a single write. The outer error is only for a batch over
@@ -1015,17 +1021,17 @@ one list, turn each into an `Op`: `Op::from(Op::delete("orders", key![1]))`.
   particular order, not even two of the same record. A batch may be of
   any total size: the client splits it into several requests, which
   share the call's deadline.
-- `load` stops at the first write that fails, with a `LoadError`: the
+- `write_all` stops at the first write that fails, with a `WriteAllError`: the
   `position` of the write, its `error`, and how many are known to be
   `written`. Those are the writes before it and maybe some after it. On
-  success it returns how many it wrote. Loaded records go through the
+  success it returns how many it wrote. Its records go through the
   same path as any write: indexes and change feeds see them as usual.
-- `delete_range(keyspace, range)` takes a range as a scan does;
-  `delete_prefix` is the prefix case, and refuses an empty prefix, which would
-  delete everything (`delete_range` with `..` does). They delete in steps of up to
-  1000 records, so other writes are not held up, and return how many
-  they deleted (too few if a step had to be tried again), also in the
-  `DeleteError` they fail with. Neither is
+- `delete_range(keyspace)` takes a `key_prefix` or `key_range`, as a scan
+  does. It refuses to run without one, or with an empty prefix; to delete
+  everything, use `key_range(..)`. It deletes in steps of up to
+  1000 records, so other writes are not held up, and returns how many
+  it deleted (too few if a step had to be tried again), also in the
+  `DeleteError` it fails with. It is not
   atomic: a record written into the range while it runs may survive, and
   a reader may see part of the deletion.
 
@@ -1047,7 +1053,7 @@ does the same from a shell; see [running a Zeta cluster](cluster.md).
 
 ## Errors
 
-Calls fail with `zeta_client::Error`. (`load` and the range deletes have errors
+Calls fail with `zeta_client::Error`. (`write_all` and `delete_range` have errors
 of their own, which hold one; `?` turns them into it.) They fall into a few
 groups:
 

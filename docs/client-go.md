@@ -120,7 +120,7 @@ connections and session; they are cheap.
 Ending a write early, by its context or its deadline, does not undo it. If
 it may already have reached a node, the call fails with `ErrUnknownOutcome`:
 it may or may not have been applied. After any other error it was not, except
-in part by `Load`, `DeleteRange` and `DeletePrefix`. See
+in part by `WriteAll` and `DeleteRange`. See
 [unknown outcomes](client.md#retries-sessions-and-unknown-outcomes).
 
 ## Keys
@@ -382,23 +382,26 @@ for ev, err := range sub.Events(ctx) {
 
 ```go
 records, err := db.GetMany(ctx, "users", pks)   // up to 1000, at one snapshot; nil where missing
-results, err := db.WriteMany(ctx, ops)          // up to 1000, each with its own outcome or Err
-written, err := db.Load(ctx, seq)               // any number, from an iter.Seq[zeta.WriteOp]
-deleted, err := db.DeletePrefix(ctx, "orders", zeta.Key(42))
-deleted, err = db.DeleteRange(ctx, "orders", start, end)
+results, err := db.WriteMany(ctx,               // up to 1000, each with its own outcome or Err
+	zeta.PutOp("orders", zeta.Key(42, 1), order),
+	zeta.DeleteOp("carts", zeta.Key(42)))
+written, err := db.WriteAll(ctx, seq)           // any number, from an iter.Seq[zeta.WriteOp]
+deleted, err := db.DeleteRange(ctx, "orders", zeta.KeyPrefix(42))
 ```
 
 The writes are the operations of a transaction: `zeta.PutOp(…)` and so on.
+A slice of them goes in as `ops...`.
 None of these calls is atomic as a whole, and writes run in no particular
 order, not even two of the same record. In `WriteMany` each write fails alone,
 so look at each result's `Err`; the call itself fails only for more than 1000
-writes. `Load` stops at the first write that fails, with a `*LoadError` that
+writes. `WriteAll` stops at the first write that fails, with a `*WriteAllError` that
 says which. After an error, it and the deletes also return how many writes
-they know were applied. `DeletePrefix` refuses an empty prefix; to delete
-everything, use `DeleteRange` with `zeta.Unbounded()` twice.
+they know were applied. `DeleteRange` takes a `KeyPrefix` or `KeyRange`, as a
+scan does, but refuses an empty prefix; to delete everything, use
+`zeta.KeyRange(zeta.Unbounded(), zeta.Unbounded())`.
 
-The client's timeout applies to each batch of a `Load` and each step of a
-delete, and the context to the whole. `Load` works on several batches at once,
+The client's timeout applies to each batch of a `WriteAll` and each step of a
+delete, and the context to the whole. `WriteAll` works on several batches at once,
 so the values it is given must not share a buffer that is used again. See
 [Bulk operations](client.md#bulk-operations).
 

@@ -38,12 +38,12 @@ use std::pin::Pin;
 use std::time::Duration;
 
 pub use admin::{Admin, Node};
-pub use error::{DeleteError, Error, LoadError, TxnFailure, TxnPart};
+pub use error::{DeleteError, Error, TxnFailure, TxnPart, WriteAllError};
 pub use reads::{Scan, ScanCursor, ScanItem, ScanPage};
 pub use schema::{CreateIndex, CreateKeyspace};
 pub use subscribe::{Change, Cursor, Event, Subscribe, SubscribeFrom, Subscription, Watermark};
 pub use types::{ReadMode, Record, RecordKey, Timestamp, index_key};
-pub use writes::{Op, Txn, Write, WriteOutcome, kind};
+pub use writes::{DeleteRange, Op, Txn, Write, WriteMany, WriteOutcome, kind};
 pub use zeta_core::limits::MAX_BATCH_OPS;
 #[doc(hidden)]
 pub use zeta_core::tuple;

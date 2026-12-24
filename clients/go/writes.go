@@ -14,7 +14,7 @@ import (
 // others.
 
 // WriteOp is one write, for [Client.Txn], [Client.WriteMany] and
-// [Client.Load]. [PutOp], [InsertOp] and the others make one from what the
+// [Client.WriteAll]. [PutOp], [InsertOp] and the others make one from what the
 // calls of the same names take. It is atomic, including its changes to
 // indexes.
 type WriteOp struct {

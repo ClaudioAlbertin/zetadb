@@ -98,7 +98,7 @@ How to use it:
   the first cut: no test resends a batch after an unknown outcome to
   show each write applies once; no simulator runs batches or range
   deletes under faults; `write_many` sends each range's batch one after
-  another rather than at once; `load` stops at the first failed write
+  another rather than at once; `write_all` stops at the first failed write
   rather than collecting failures; ingesting sorted runs that bypass
   the log waits for a measurement. Also untested: the change feed's disk
   budget (E-0153), which shortens only the ranges a node with a full

@@ -174,7 +174,7 @@ func TestBatchedWriteEndsAsASingleOneWould(t *testing.T) {
 		t.Errorf("unexpected call %d of %d writes", calls, n)
 		return batch()
 	})
-	out, err := connect(t, addr).WriteMany(t.Context(), deletes(4))
+	out, err := connect(t, addr).WriteMany(t.Context(), deletes(4)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestBatchKeepsTheAnswersItHas(t *testing.T) {
 		first = false
 		return batch(wrote(1), refused(pb.ErrorCode_OVERLOADED), refused(pb.ErrorCode_UNAVAILABLE))
 	})
-	out, err := connect(t, addr).WriteMany(t.Context(), deletes(3))
+	out, err := connect(t, addr).WriteMany(t.Context(), deletes(3)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,8 +284,8 @@ func TestUnsentWritesOfABatchAreKnownNotToHaveRun(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return refused(pb.ErrorCode_UNAVAILABLE) })
 	c := connect(t, addr).WithTimeout(500 * time.Millisecond)
 	big := make([]byte, 3<<20)
-	out, err := c.WriteMany(t.Context(), []WriteOp{
-		PutOp("k", Key(1), big), PutOp("k", Key(2), big)})
+	out, err := c.WriteMany(t.Context(),
+		PutOp("k", Key(1), big), PutOp("k", Key(2), big))
 	if err != nil || !errors.Is(out[0].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, ErrDeadlineExceeded) {
 		t.Fatal(out, err)
 	}
@@ -337,7 +337,7 @@ func TestRetryOverALimitMayHaveBeenApplied(t *testing.T) {
 		}
 	}
 	for _, want := range []error{ErrLimitExceeded, ErrUnknownOutcome} {
-		if out, err := c.WriteMany(t.Context(), []WriteOp{op}); err != nil || !errors.Is(out[0].Err, want) {
+		if out, err := c.WriteMany(t.Context(), op); err != nil || !errors.Is(out[0].Err, want) {
 			t.Error(out, err)
 		}
 	}
@@ -370,7 +370,7 @@ func TestLargeBatchIsSplit(t *testing.T) {
 	for i := range ops {
 		ops[i] = PutOp("k", Key(i), make([]byte, 1<<20))
 	}
-	out, err := connect(t, addr).WriteMany(t.Context(), ops)
+	out, err := connect(t, addr).WriteMany(t.Context(), ops...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestOversizedRequests(t *testing.T) {
 	})
 	c := connect(t, addr)
 	huge := PutOp("k", Key(1), make([]byte, defaultRequestBytes))
-	out, err := c.WriteMany(t.Context(), []WriteOp{DeleteOp("k", Key(1)), huge, DeleteOp("k", Key(1))})
+	out, err := c.WriteMany(t.Context(), DeleteOp("k", Key(1)), huge, DeleteOp("k", Key(1)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,7 +618,7 @@ func TestCanceledBatch(t *testing.T) {
 		cancel()
 		return nil
 	})
-	out, err := connect(t, addr).WriteMany(ctx, deletes(3))
+	out, err := connect(t, addr).WriteMany(ctx, deletes(3)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -835,9 +835,9 @@ func TestScansCrossShortPages(t *testing.T) {
 	}
 }
 
-// A load says which of its writes failed, and how many it knows were applied.
+// WriteAll says which of its writes failed, and how many it knows were applied.
 // spec: R-API-8
-func TestLoadSaysWhatFailed(t *testing.T) {
+func TestWriteAllSaysWhatFailed(t *testing.T) {
 	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
 		var results []*pb.Response
 		for _, op := range req.GetWriteMany().GetOps() {
@@ -851,8 +851,8 @@ func TestLoadSaysWhatFailed(t *testing.T) {
 	})
 	ops := deletes(700)
 	ops[600] = InsertOp("k", Key(1), nil)
-	n, err := connect(t, addr).Load(t.Context(), slices.Values(ops))
-	var failed *LoadError
+	n, err := connect(t, addr).WriteAll(t.Context(), slices.Values(ops))
+	var failed *WriteAllError
 	if !errors.As(err, &failed) || failed.Position != 600 || !errors.Is(err, ErrAlreadyExists) || n != 699 {
 		t.Fatal(n, err)
 	}
@@ -978,7 +978,8 @@ func TestBadRequestsAreRefused(t *testing.T) {
 	check(c.Txn(ctx, Require("k", Key(1), nil)))
 	check(c.Txn(ctx, Require("k", Key(1), MatchCondition{})))
 	check(c.Txn(ctx, Require("k", nil, IfExists())))
-	check(c.DeletePrefix(ctx, "k", Key()))
+	check(c.DeleteRange(ctx, "k", KeyPrefix()))
+	check(c.DeleteRange(ctx, "k", KeySpan{}))
 	check(c.ScanPage(ctx, "k", nil, nil))
 	check(c.ScanPage(ctx, "k", KeyPrefix(), nil, Limit(0)))
 	check(c.ScanPage(ctx, "k", IndexPrefix(""), nil)) // Not the primary key.
@@ -1001,8 +1002,8 @@ func TestBadRequestsAreRefused(t *testing.T) {
 // spec: R-API-8
 func TestMalformedWriteFailsAlone(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return batch(wrote(1), wrote(2)) })
-	out, err := connect(t, addr).WriteMany(t.Context(), []WriteOp{
-		DeleteOp("k", Key(1)), DeleteOp("k", Key(int8(1))), {}, DeleteOp("k", Key(2))})
+	out, err := connect(t, addr).WriteMany(t.Context(),
+		DeleteOp("k", Key(1)), DeleteOp("k", Key(int8(1))), WriteOp{}, DeleteOp("k", Key(2)))
 	if err != nil || out[0].Err != nil || out[3].Version != 2 ||
 		!errors.Is(out[1].Err, ErrInvalidArgument) || !errors.Is(out[2].Err, ErrInvalidArgument) {
 		t.Fatalf("%+v %v", out, err)
@@ -1082,8 +1083,8 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	reached(near, [3]int{0, 30, 0})
 }
 
-// Batches in flight when a write of a load fails go through, and count.
-func TestLoadCountsBatchesInFlight(t *testing.T) {
+// Batches in flight when a write of a WriteAll fails go through, and count.
+func TestWriteAllCountsBatchesInFlight(t *testing.T) {
 	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
 		var results []*pb.Response
 		wait := 50 * time.Millisecond
@@ -1100,7 +1101,7 @@ func TestLoadCountsBatchesInFlight(t *testing.T) {
 	})
 	ops := deletes(2500)
 	ops[600] = InsertOp("k", Key(1), nil)
-	n, err := connect(t, addr).Load(t.Context(), slices.Values(ops))
+	n, err := connect(t, addr).WriteAll(t.Context(), slices.Values(ops))
 	if !errors.Is(err, ErrAlreadyExists) || n != 2499 {
 		t.Fatal(n, err)
 	}
@@ -1165,5 +1166,15 @@ func TestImpatientLoopsGetTheEvents(t *testing.T) {
 	}
 	if n := polls.Load(); n >= 30 {
 		t.Errorf("%d polls: it still pauses between them", n)
+	}
+}
+
+// A batch over the limit is refused as a whole, before anything is sent.
+// spec: R-API-8
+func TestTooManyWritesAreRefused(t *testing.T) {
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { t.Error("sent"); return nil })
+	out, err := connect(t, addr).WriteMany(t.Context(), deletes(MaxBatchOps+1)...)
+	if out != nil || !errors.Is(err, ErrLimitExceeded) {
+		t.Error(len(out), err)
 	}
 }

@@ -3077,7 +3077,7 @@ async fn batched_writes_load_and_range_deletes() {
     // A load of 5000 records, in five groups, each with a unique key.
     let n = c
         .api()
-        .load((0..5000u64).map(|i| WriteOp::Put {
+        .write_all((0..5000u64).map(|i| WriteOp::Put {
             keyspace: "a".into(),
             pk: tuple![i % 5, i],
             value: i.to_be_bytes().to_vec(),
@@ -3117,7 +3117,11 @@ async fn batched_writes_load_and_range_deletes() {
     // Group 3 holds 1000 records: more than one step's worth with the
     // records around it.
     assert_eq!(
-        c.api().delete_prefix("a", tuple![3u64]).await.unwrap(),
+        c.api()
+            .delete_range("a")
+            .key_prefix(tuple![3u64])
+            .await
+            .unwrap(),
         1000
     );
     assert_eq!(
@@ -3179,7 +3183,7 @@ async fn a_range_delete_step_ending_on_a_prefix_misses_nothing() {
         .chain([put(tuple![1u64])])
         .chain((0..5u64).map(|j| put(tuple![1u64, j])))
         .chain([put(tuple![2u64])]);
-    assert_eq!(c.api().load(ops).await.unwrap(), 1006);
+    assert_eq!(c.api().write_all(ops).await.unwrap(), 1006);
     use std::ops::Bound::Unbounded;
     assert_eq!(
         c.delete_range("v", Unbounded, Unbounded).await.unwrap(),
@@ -3293,7 +3297,7 @@ async fn bulk_writes_of_any_total_size_go_through() {
     // Twice the largest request, in small values and in large ones.
     let n = c
         .api()
-        .load((0..1600).map(|i| put(i, 10 << 10)))
+        .write_all((0..1600).map(|i| put(i, 10 << 10)))
         .await
         .unwrap();
     assert_eq!(n, 1600);
@@ -3360,7 +3364,7 @@ async fn pages_of_large_records_fit_in_a_response() {
     let ops = (0..256)
         .map(|i| put(i, 100 << 10, 0))
         .chain((256..576).map(|i| put(i, 1, 64)));
-    assert_eq!(c.api().load(ops).await.unwrap(), 576);
+    assert_eq!(c.api().write_all(ops).await.unwrap(), 576);
     let timely = |f| tokio::time::timeout(Duration::from_secs(4), f);
 
     let pks: Vec<Tuple> = (0..576u64).map(|i| tuple![i]).collect();
@@ -5440,29 +5444,42 @@ async fn the_public_api() {
     // In bulk.
     db.create_keyspace("n").index("mod").await.unwrap();
     let ops = (0..2500).map(|i| Op::insert("n", key![i % 5, i], "").index_key("mod", key![i % 2]));
-    assert_eq!(db.load(ops).await, Ok(2500));
+    assert_eq!(db.write_all(ops).await, Ok(2500));
     let ops = (2500..5000).map(|i| match i {
         3700 => Op::from(Op::insert("n", key![0, 0], "")),
         i => Op::put("n", key![7, i], "").into(),
     });
-    let e = db.load(ops).await.unwrap_err();
+    let e = db.write_all(ops).await.unwrap_err();
     assert_eq!(e.position, 3700 - 2500);
     assert!(matches!(e.error, Error::AlreadyExists(_)), "{e}");
     assert_eq!(
         e.written, 2499,
         "its batch, and those in flight, go through"
     );
-    let many = [
-        Op::from(Op::update("n", key![99], "")),
-        Op::delete("n", key![0, 0]).into(),
-    ];
-    let many = db.write_many(many).await.unwrap();
+    let many = db
+        .write_many()
+        .op(Op::update("n", key![99], ""))
+        .op(Op::delete("n", key![0, 0]))
+        .await
+        .unwrap();
     assert_eq!(many[0], Err(Error::NotFound));
     assert_eq!(many[1], Ok(WriteOutcome::Deleted { existed: true }));
-    assert_eq!(db.delete_prefix("n", key![7]).await, Ok(2499));
-    let e = db.delete_prefix("n", key![]).await.unwrap_err();
-    assert!(matches!(e.error, Error::InvalidArgument(_)));
-    assert_eq!(db.delete_range("n", ..key![1]).await, Ok(499));
+    let delete = || db.delete_range("n");
+    assert_eq!(delete().key_prefix(key![7]).await, Ok(2499));
+    for unnamed in [delete(), delete().key_prefix(key![])] {
+        let e = unnamed.await.unwrap_err();
+        assert!(matches!(e.error, Error::InvalidArgument(_)));
+    }
+    assert_eq!(delete().key_range(..key![1]).await, Ok(499));
+    db.create_keyspace("list").await.unwrap();
+    let list = |n| {
+        db.write_many()
+            .ops((0..n).map(|i| Op::put("list", key![i], "")))
+    };
+    assert_eq!(list(1001).await, Err(Error::LimitExceeded("batch size")));
+    let written = list(1000).await.unwrap();
+    assert!(written.len() == 1000 && written.iter().all(Result::is_ok));
+    assert_eq!(db.delete_range("list").key_range(..).await, Ok(1000));
 
     // Scans.
     let mut found = Vec::new();

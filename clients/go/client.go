@@ -30,8 +30,8 @@ const (
 	defaultTimeout = 5 * time.Second
 	// maxTimeout is the longest the protocol can carry, about 49 days.
 	maxTimeout = (1<<32 - 1) * time.Millisecond
-	// loadInFlight is how many batches of a Load are in flight at once.
-	loadInFlight = 4
+	// batchesInFlight is how many batches of a WriteAll are in flight at once.
+	batchesInFlight = 4
 )
 
 // Client is a handle to a Zeta cluster. Any number of goroutines can use it
@@ -341,13 +341,17 @@ func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, err
 }
 
 // WriteMany performs many single writes, in any keyspaces, and returns each
-// one's result in the order of ops. They run in no particular order, not even
+// one's result in the order of ops:
+//
+//	db.WriteMany(ctx, zeta.PutOp("orders", zeta.Key(42, 1), order), zeta.DeleteOp("carts", zeta.Key(42)))
+//
+// They run in no particular order, not even
 // two of the same record, and are not atomic as a group: use [Client.Txn] for
 // either. Each write is applied at most once. At most [MaxBatchOps].
 //
 // An error in place of the results means that there were too many, and none of
 // them was sent.
-func (c *Client) WriteMany(ctx context.Context, ops []WriteOp) ([]WriteResult, error) {
+func (c *Client) WriteMany(ctx context.Context, ops ...WriteOp) ([]WriteResult, error) {
 	if len(ops) > MaxBatchOps {
 		return nil, overLimit("batch size")
 	}
@@ -390,27 +394,27 @@ func (c *Client) WriteMany(ctx context.Context, ops []WriteOp) ([]WriteResult, e
 	return out, nil
 }
 
-// Load performs any number of writes, in no particular order: batches of up to
+// WriteAll performs any number of writes, in no particular order: batches of up to
 // [MaxBatchOps] and a few megabytes, some in flight at once, each with the
 // client's timeout. It stops at the first write that fails, with a
-// [*LoadError]; the writes before it, and some after, may have been applied.
+// [*WriteAllError]; the writes before it, and some after, may have been applied.
 // It returns how many it knows were, whether it fails or not. What ops yields
-// must not change until Load returns: a buffer used again for the next value
+// must not change until WriteAll returns: a buffer used again for the next value
 // would spoil the last.
-func (c *Client) Load(ctx context.Context, ops iter.Seq[WriteOp]) (written uint64, err error) {
+func (c *Client) WriteAll(ctx context.Context, ops iter.Seq[WriteOp]) (written uint64, err error) {
 	next, stop := iter.Pull(ops)
 	defer stop()
 	type result struct {
 		written uint64
 		err     error
 	}
-	results := make(chan result, loadInFlight)
+	results := make(chan result, batchesInFlight)
 	var taken uint64 // How many are in a batch.
 	var op WriteOp   // Taken from ops, and in no batch yet, if waiting.
 	more, waiting := true, false
 	inFlight := 0
 	for {
-		for more && err == nil && inFlight < loadInFlight {
+		for more && err == nil && inFlight < batchesInFlight {
 			var batch []WriteOp
 			for size := 0; len(batch) < MaxBatchOps; waiting = false {
 				if !waiting {
@@ -434,15 +438,15 @@ func (c *Client) Load(ctx context.Context, ops iter.Seq[WriteOp]) (written uint6
 			inFlight++
 			go func() {
 				var r result
-				each, err := c.WriteMany(ctx, batch)
+				each, err := c.WriteMany(ctx, batch...)
 				if err != nil {
-					r.err = &LoadError{Position: first, Err: err}
+					r.err = &WriteAllError{Position: first, Err: err}
 				}
 				for i, w := range each {
 					if w.Err == nil {
 						r.written++
 					} else if r.err == nil {
-						r.err = &LoadError{Position: first + uint64(i), Err: w.Err}
+						r.err = &WriteAllError{Position: first + uint64(i), Err: w.Err}
 					}
 				}
 				results <- r
@@ -462,14 +466,24 @@ func (c *Client) Load(ctx context.Context, ops iter.Seq[WriteOp]) (written uint6
 	}
 }
 
-// DeleteRange deletes every record of keyspace whose primary key is from start
-// to end, as in a [KeyRange], in steps of at most 1000 records, each with the
-// client's timeout. It is not atomic: a record written into the range behind
-// the steps survives. It returns how many it deleted, too few if a step had to
-// be tried again; after an error, how many before it.
-func (c *Client) DeleteRange(ctx context.Context, keyspace string, start, end Bound) (deleted uint64, err error) {
+// DeleteRange deletes the records of a part of a keyspace, which is a
+// [KeyPrefix] or [KeyRange], as in a [Client.Scan]:
+//
+//	deleted, err := db.DeleteRange(ctx, "orders", zeta.KeyPrefix(42))
+//
+// It deletes in steps of at most 1000 records, each with the client's timeout.
+// It is not atomic: a record written into the range behind the steps survives.
+// It returns how many it deleted, too few if a step had to be tried again;
+// after an error, how many before it.
+//
+// It refuses an empty prefix, which every key begins with. To delete every
+// record, use a KeyRange that is [Unbounded] at both ends.
+func (c *Client) DeleteRange(ctx context.Context, keyspace string, keys KeySpan) (deleted uint64, err error) {
+	if keys.everyKey() && !keys.isRange {
+		return 0, invalid("an empty prefix would delete every record")
+	}
 	var e encoder
-	from, to := e.bound(start), e.bound(end)
+	from, to := e.bound(keys.start), e.bound(keys.end)
 	if e.err != nil {
 		return 0, e.err
 	}
@@ -494,14 +508,4 @@ func (c *Client) DeleteRange(ctx context.Context, keyspace string, start, end Bo
 		}
 		from = d.GetNext()
 	}
-}
-
-// DeletePrefix deletes every record of keyspace whose primary key begins with
-// prefix, as [Client.DeleteRange] does. It refuses an empty prefix, which
-// every key begins with: to delete them all, use DeleteRange, [Unbounded].
-func (c *Client) DeletePrefix(ctx context.Context, keyspace string, prefix Tuple) (deleted uint64, err error) {
-	if len(prefix) == 0 {
-		return 0, invalid("an empty prefix would delete every record")
-	}
-	return c.DeleteRange(ctx, keyspace, Included(prefix), Included(prefix))
 }
