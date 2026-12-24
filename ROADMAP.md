@@ -224,9 +224,9 @@ Still to do:
   test of coordinators and recoveries over a faulty network (one range
   per participant, no Raft), and a three-node e2e test that crashes the
   busiest node during transfers, and the ranges simulation over Raft
-  running transfers with coordinators that crash (E-0121). A full
-  strict-serializability checker, beyond balances and outcomes, is still
-  to do.
+  running transfers with coordinators that crash (E-0121), and a checker
+  of what clients see across ranges, beyond balances and outcomes
+  (E-0279).
 - **Simpler alternative.** Compare against one Raft group for the whole
   keyspace, to show the ranges pay for themselves (T-058).
 - **Benchmarks.** W6, and how throughput scales with node count.
@@ -253,8 +253,9 @@ Still to do:
   timestamps and history floors (E-0127), and entries that keep an idle
   range's commit timestamp moving (E-0130), and snapshots that scans
   hold while their pages keep coming (E-0152). Clocks are skewed and
-  drift in the simulators (E-0156). Still to do: the R-CONS-1 checker
-  that allows the R-CONS-7 anomaly.
+  drift in the simulators (E-0156). An R-CONS-1 checker allows the
+  R-CONS-7 anomaly and runs in the range simulator (E-0279). Still to do:
+  two weaknesses found on the way (T-127, T-128).
 
 - **Snapshots and follower reads.**
   - ~~Closed timestamps~~: done, the resolved timestamp serves (E-0130).

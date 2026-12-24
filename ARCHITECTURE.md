@@ -1982,6 +1982,7 @@ flowchart LR
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
+| Serializability checker | `zeta-core/src/serialize.rs` | what must come before what, from the versions and writers that clients saw and from real time between accesses that share a range, forms no cycle (R-CONS-1). It lets the R-CONS-7 anomaly pass, and can tell whether a history has it |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
 | Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: retries, sessions, batches and how calls end; against real ones, under the race detector: every operation, and exact counts through the loss of a node; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; records that expire |
@@ -2037,6 +2038,12 @@ flowchart LR
   ranges, reading from random replicas and resuming from saved places,
   matches an as-of read at every common watermark, with the funds of
   cross-range transfers adding up (R-VER-7, E-0142).
+- One order across ranges (R-CONS-1, `ranges_sim/cells.rs`), in a test of
+  its own: clients read, write and run cross-range transactions with
+  conditions on a few cells in each range, and read all of them in one
+  snapshot, on three nodes and on five. Messages carry the sender's clock
+  here, as the server's do (R-TXN-7). The serializability checker finds one
+  order for all they saw, but for the R-CONS-7 anomaly (E-0279).
 - Expiry (R-API-9): a third of the puts have a time to live. Each such
   expiry is one more possible operation in the key's history, not before
   its time, and once clients stop none may remain. Clients also change
@@ -2049,6 +2056,11 @@ flowchart LR
   against the clock (`current_read`), so it holds them only to the log's
   time: a record is gone from some point on and never back. End-to-end
   tests cover the check.
+
+**The serializability checker** needs no search: versions rise and every
+write has a value of its own, so what clients saw fixes which access comes
+before which, and an order exists unless these form a cycle. A transaction
+whose coordinator died is settled by asking its ranges, as a recovery does.
 
 **The linearizability checker** reads only client-side records, so it can
 check real clusters too. Its search places known outcomes first and

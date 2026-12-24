@@ -31,6 +31,10 @@
 //!   balance is its funds plus exactly the transfers recorded as committed,
 //!   none negative; every transfer reported committed is recorded, and
 //!   none reported aborted is.
+//! - **One order across ranges** (R-CONS-1), in one test: one order explains
+//!   what clients saw of a few cells in every range, in reads, writes,
+//!   cross-range transactions and snapshots, but for the anomaly of
+//!   R-CONS-7 (`ranges_sim/cells.rs`).
 //!
 //! `ZETA_SEED=n` reproduces a run; `ZETA_TEST_SCALE=k` runs k times as many
 //! seeds.
@@ -52,6 +56,9 @@ use zeta_replica::placement::{self, Step, first_placement, plan_placement};
 use zeta_replica::raft::prelude::Message;
 use zeta_replica::store::Store;
 use zeta_replica::*;
+
+#[path = "ranges_sim/cells.rs"]
+mod cells;
 
 /// Nodes that hold a replica of each range, except range 0: all vote there.
 const FACTOR: usize = 3;
@@ -103,6 +110,8 @@ enum StepFor {
     AttemptRecover(usize),
     Recovery(usize),
     Resolve,
+    /// How a transaction on cells ended, once its coordinator died.
+    Settle(usize),
 }
 
 struct CrossStep {
@@ -122,6 +131,9 @@ struct Transfer {
     node: u64,
     attempt: Option<zeta_core::coord::Attempt>,
     reported: Option<bool>,
+    /// A transaction on cells, which moves nothing: its client, and its
+    /// access in their history.
+    cells: Option<(usize, u64)>,
 }
 
 fn seeds(n: u64) -> Vec<u64> {
@@ -304,6 +316,8 @@ enum NetMsg {
     /// To this node from another: its range has carried out this version of
     /// its placement.
     Carried(u64, u64, u64),
+    /// Any of these with its sender's clock (R-TXN-7).
+    Stamped(u64, Box<NetMsg>),
 }
 
 impl NetMsg {
@@ -312,11 +326,14 @@ impl NetMsg {
             NetMsg::Raft(m) => (m.from, m.to),
             NetMsg::Peer(m) => (m.from, m.to),
             NetMsg::Carried(from, to, _) => (*from, *to),
+            NetMsg::Stamped(_, m) => m.ends(),
         }
     }
 }
 
 struct Node {
+    /// Its clock, a new one after each restart.
+    hlc: Arc<zeta_core::hlc::Hlc>,
     /// Its own id: its slot, and an incarnation once it lost its disk.
     id: u64,
     /// To be emptied of its replicas.
@@ -524,6 +541,9 @@ struct Sim {
     /// Follower reads served by some replica: range, key, snapshot
     /// timestamp and value. Every replica must agree on each (R-CONS-4).
     snapshots: Vec<(u32, u64, u64, Option<u64>)>,
+    /// The load that checks the guarantee across ranges (R-CONS-1), where
+    /// a test asks for it.
+    cells: Option<cells::Cells>,
 }
 
 impl Sim {
@@ -544,8 +564,9 @@ impl Sim {
                     vfs.clone()
                 };
                 let writer = Arc::new(QueueWriter::default());
+                let cfg = config(id, seed, &clock);
                 let mut store = Store::open(
-                    &config(id, seed, &clock),
+                    &cfg,
                     &founded(count),
                     Arc::new(vfs.clone()),
                     Arc::new(log_vfs.clone()),
@@ -554,6 +575,7 @@ impl Sim {
                 .unwrap();
                 set_retention(&mut store, seed, id);
                 Node {
+                    hlc: cfg.hlc,
                     id,
                     drained: false,
                     carried: BTreeMap::new(),
@@ -613,6 +635,7 @@ impl Sim {
             locks: BTreeMap::new(),
             consumer: None,
             snapshots: Vec::new(),
+            cells: None,
             stats: BTreeMap::new(),
         }
     }
@@ -642,6 +665,12 @@ impl Sim {
         if self.cut(from, to) || (self.faults && self.rng.chance(1, 30)) {
             return;
         }
+        // As the server's messages do. Only here, so that other seeds
+        // replay unchanged.
+        let m = match self.cells {
+            Some(_) => NetMsg::Stamped(self.nodes[from as usize - 1].hlc.now(), Box::new(m)),
+            None => m,
+        };
         let copies = if self.faults && self.rng.chance(1, 50) {
             2
         } else {
@@ -701,9 +730,15 @@ impl Sim {
                     self.cross_reply(step, res);
                     continue;
                 }
+                if self.cells_wrote(t, &res) {
+                    continue;
+                }
                 self.answered(t, res.map(|_| None));
             }
             for (t, res) in out.reads {
+                if self.cells_read(id, t, &res) {
+                    continue;
+                }
                 let res = res.map(|()| self.read_value(id, r, t));
                 self.answered(t, res);
             }
@@ -978,6 +1013,7 @@ impl Sim {
                     cfg.id = n.id;
                     founded[0].1 = Members::default();
                 }
+                n.hlc = cfg.hlc.clone();
                 n.store = Some(
                     Store::open(
                         &cfg,
@@ -1029,6 +1065,16 @@ impl Sim {
             if self.cut(from, to) {
                 continue;
             }
+            let m = match m {
+                NetMsg::Stamped(at, m) => {
+                    let node = &self.nodes[(to - 1) as usize];
+                    if node.hlc.receive(at).is_err() {
+                        continue; // too far ahead: dropped
+                    }
+                    *m
+                }
+                m => m,
+            };
             if let NetMsg::Carried(_, _, version) = m {
                 let node = &mut self.nodes[(to - 1) as usize];
                 let known = node.carried.entry(range).or_default();
@@ -1041,7 +1087,7 @@ impl Sim {
             match m {
                 NetMsg::Raft(m) => x.step(m),
                 NetMsg::Peer(m) => x.step_peer(m),
-                NetMsg::Carried(..) => unreachable!("handled above"),
+                NetMsg::Carried(..) | NetMsg::Stamped(..) => unreachable!("handled above"),
             }
         }
         for id in 1..=self.count() {
@@ -1062,6 +1108,7 @@ impl Sim {
         self.start_requests();
         self.session_read();
         self.start_transfer();
+        self.cells_step();
         self.send_steps();
         self.feed_step();
     }
@@ -1694,7 +1741,8 @@ impl Sim {
 
     /// Start a transfer between two ranges now and then.
     fn start_transfer(&mut self) {
-        let active = self.moves.iter().filter(|m| m.attempt.is_some()).count();
+        let active = |m: &&Transfer| m.attempt.is_some() && m.cells.is_none();
+        let active = self.moves.iter().filter(active).count();
         if !self.clients_on || active >= TRANSFERS || !self.rng.chance(1, 20) {
             return;
         }
@@ -1715,7 +1763,6 @@ impl Sim {
             (to, self.rng.below(ACCOUNTS as usize) as u64, amount),
         ];
         let k = self.moves.len();
-        let id = k as u128 + 1;
         let add = |(r, a, d): (u32, u64, i64)| WriteOp::Add {
             keyspace: acct_ks(r),
             pk: tuple![a],
@@ -1750,7 +1797,21 @@ impl Sim {
                 ttl_ms: Some(self.ttl_rng.range(1, 1_500)),
             });
         }
-        let parts = zeta_core::coord::split(&txn, |ks| ks[1..].parse().unwrap());
+        self.begin(node, moves, &txn, None);
+        self.stat("transfers");
+    }
+
+    /// Start a cross-range transaction, coordinated by `node`.
+    fn begin(
+        &mut self,
+        node: u64,
+        moves: Vec<(u32, u64, i64)>,
+        txn: &Txn,
+        cells: Option<(usize, u64)>,
+    ) {
+        let k = self.moves.len();
+        let id = k as u128 + 1;
+        let parts = zeta_core::coord::split(txn, |ks| ks[1..].parse().unwrap());
         let a = zeta_core::coord::Attempt::new(parts, id, self.now);
         for p in a.prepares() {
             self.queue(StepFor::Prepare(k), p, 0);
@@ -1761,8 +1822,8 @@ impl Sim {
             node,
             attempt: Some(a),
             reported: None,
+            cells,
         });
-        self.stat("transfers");
     }
 
     /// Note a wait on, or giving way to, `holder` at `range`; recover it
@@ -1798,6 +1859,7 @@ impl Sim {
                     self.stat("resolves lost");
                 }
             }
+            StepFor::Settle(k) => self.cells_settled(k, step.range, res),
             StepFor::Recovery(k) => {
                 let Some(r) = self.recoveries[k].as_mut() else {
                     return;
@@ -1854,6 +1916,9 @@ impl Sim {
                         m.reported = Some(committed);
                         let resolves = a.resolves(now);
                         m.attempt = None;
+                        if let Some((client, _)) = m.cells {
+                            self.cells_decided(client, &reply);
+                        }
                         // Resolves run in the background: late, or never
                         // if the coordinator dies right after replying.
                         if self.rng.chance(1, 8) {
@@ -1886,8 +1951,8 @@ impl Sim {
                 }
                 held = true;
                 let mut holders = Vec::new();
-                for a in 0..ACCOUNTS {
-                    if let Err(Error::Locked { anchor, id, .. }) = db.get(&acct_ks(r), &tuple![a]) {
+                for pk in (0..ACCOUNTS).map(|a| tuple![a]).chain(cells::cell_pks()) {
+                    if let Err(Error::Locked { anchor, id, .. }) = db.get(&acct_ks(r), &pk) {
                         holders.push((anchor, id));
                     }
                 }
@@ -1982,9 +2047,15 @@ impl Sim {
     }
 }
 
-fn run(nodes: u64, moving: bool, seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
+fn run(
+    nodes: u64,
+    moving: bool,
+    cells: bool,
+    seed: u64,
+) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     let mut sim = Sim::of(nodes, seed, moving);
     sim.create_schema();
+    sim.cells = cells.then(|| cells::Cells::new(seed));
     sim.clients_on = true;
     sim.consumer = Some(Consumer::new());
     for _ in 0..3_000 {
@@ -2017,6 +2088,7 @@ fn run(nodes: u64, moving: bool, seed: u64) -> (u64, u64, usize, u64, BTreeMap<&
     }
     let ctx = format!("{nodes} nodes, seed {seed}");
     check_transfers(&mut sim, &ctx);
+    sim.cells_check(&ctx);
     // The feed consumer catches up with every write, checked against the
     // database at each watermark on the way (R-VER-7).
     let goal = RANGES
@@ -2106,15 +2178,22 @@ fn run(nodes: u64, moving: bool, seed: u64) -> (u64, u64, usize, u64, BTreeMap<&
     // The shared log stays bounded, the quiet range included: the ranges
     // keep at most their limits' worth of entries (twice, for snapshot
     // fetches and lagging followers), in a few segments.
+    let segments_of = |sim: &Sim, id: u64| {
+        use zeta_core::vfs::Vfs;
+        let files = sim.nodes[(id - 1) as usize].log_vfs.list().unwrap();
+        files.iter().filter(|n| n.starts_with("raft-")).count()
+    };
     for id in 1..=sim.count() {
         use zeta_core::vfs::Vfs;
-        let segments = sim.nodes[(id - 1) as usize]
-            .log_vfs
-            .list()
-            .unwrap()
-            .iter()
-            .filter(|n| n.starts_with("raft-"))
-            .count();
+        // The load on cells leaves more to clear away, which takes until
+        // idle ranges have written a little more.
+        for _ in 0..10_000 {
+            if !cells || segments_of(&sim, id) <= 12 {
+                break;
+            }
+            sim.step();
+        }
+        let segments = segments_of(&sim, id);
         let n = &sim.nodes[(id - 1) as usize];
         if !n.log_vfs.same(&n.vfs) {
             // With the log on a disk of its own, each kind of file stays
@@ -2441,28 +2520,44 @@ fn check_transfers(sim: &mut Sim, ctx: &str) {
 // spec: R-STOR-5, R-VER-2, R-VER-3, R-HA-1, R-TXN-6, R-API-9
 #[test]
 fn ranges_sharing_nodes_stay_consistent_under_faults() {
-    stay_consistent_under_faults(3, false, 16);
+    stay_consistent_under_faults(3, false, false, 16);
 }
 
 /// The same with more nodes than each range has replicas.
 // spec: R-HA-1, R-REPL-4c, R-VER-2, R-VER-3, R-TXN-6
 #[test]
 fn ranges_on_some_of_the_nodes_stay_consistent_under_faults() {
-    stay_consistent_under_faults(5, false, 16);
+    stay_consistent_under_faults(5, false, false, 16);
 }
 
 /// The same while replicas move between the nodes, and disks are lost.
 // spec: R-PART-7, R-REPL-4, R-REPL-4c, R-VER-2, R-VER-3, R-TXN-6
 #[test]
 fn ranges_that_move_stay_consistent_under_faults() {
-    stay_consistent_under_faults(6, true, 16);
+    stay_consistent_under_faults(6, true, false, 16);
 }
 
-fn stay_consistent_under_faults(nodes: u64, moving: bool, runs: u64) {
+/// What clients see across ranges has one order, but for the anomaly that
+/// R-CONS-7 permits, which some runs have (E-0279).
+// spec: R-CONS-1, R-CONS-4, R-CONS-7, R-TXN-7, R-VER-3
+#[test]
+fn what_clients_see_across_ranges_has_one_order() {
+    stay_consistent_under_faults(3, false, true, 16);
+}
+
+/// The same with more nodes than each range has replicas: nodes hear less of
+/// each other's clocks.
+// spec: R-CONS-1, R-CONS-4, R-CONS-7, R-TXN-7, R-VER-3
+#[test]
+fn what_clients_see_across_ranges_on_more_nodes_has_one_order() {
+    stay_consistent_under_faults(5, false, true, 16);
+}
+
+fn stay_consistent_under_faults(nodes: u64, moving: bool, cells: bool, runs: u64) {
     let (mut installs, mut crashes, mut ops, mut transfers) = (0, 0, 0, 0);
     let mut stats: BTreeMap<&'static str, u64> = BTreeMap::new();
     for seed in seeds(runs) {
-        let (i, c, o, t, st) = run(nodes, moving, seed);
+        let (i, c, o, t, st) = run(nodes, moving, cells, seed);
         for (k, v) in st {
             *stats.entry(k).or_default() += v;
         }
@@ -2484,6 +2579,10 @@ fn stay_consistent_under_faults(nodes: u64, moving: bool, runs: u64) {
         for k in ["committed", "aborted", "recoveries", "coordinators lost"] {
             assert!(stats.get(k).is_some_and(|n| *n > 0), "no transfer was {k}");
         }
+        assert!(
+            !cells || stats["cell transactions committed"] > 0,
+            "no transaction on cells committed"
+        );
         for k in [
             "disks lost",
             "replicas taken up",

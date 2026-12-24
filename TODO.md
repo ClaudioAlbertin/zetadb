@@ -225,6 +225,17 @@ T-085 is #39, T-086 is #38, T-087 is #11, T-088 is #10, T-089 (on the gateway) i
 
 ## Issues
 
+- T-127 · 2026-12-24 · **Bug**: a strong `get_many` that takes several
+  requests (over 1000 keys, or the byte limit) can miss an acknowledged
+  write (R-CONS-1, E-0279). Its first request waits only for locks on its
+  own keys, and the others read as of its timestamp, which may lie below
+  the commit timestamp of a transaction acknowledged but not yet resolved.
+  In both clients. Suggested: the server waits for all locks of the
+  keyspace, as a scan does, when more requests are to follow.
+- T-128 · 2026-12-24 · **Needs the owner**: a write can commit below a
+  cross-range transaction acknowledged before it, though they share a range,
+  which R-CONS-7 does not permit (E-0279). Rare, and seen only by `as_of`
+  reads and change feeds.
 - T-125 · 2026-12-24 · `--follower-log-size` is per range (1 GiB) and held
   in memory. With 12 ranges by default, a node whose ranges are all busy
   while a follower is down may hold 12 GiB, where one range held 1. Make
