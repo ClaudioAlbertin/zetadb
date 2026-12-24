@@ -7767,3 +7767,20 @@ left, a node that lacks something is not cut off (T-117).
 Eight seeds of the extended tier failed for one of the two reasons, or most
 likely did (T-091, T-093). None is a regression test: the simulator has changed
 since, and all pass today without the fix too. Direct tests take their place.
+
+## E-0255 · 2026-12-24 · Fix · The check for returned nodes looks only at leaders that have applied the removal
+
+Affects: R-REPL-4b, R-VER-2. Human-approved (T-095). Only the simulator.
+
+`check_removed` asserts that no leader counts a removed node as a member
+again. It looked at the leader of the newest term among those leading. Two such
+leaders still go by the old members, and nothing is wrong: one that was
+deposed and never heard of the removal, and a new one that holds its entry but
+may not take it for committed until an entry of its own term is. Seven seeds
+of the extended tier and of a later search failed for this.
+
+The check now notes how far the first leader without the node had applied. The
+removal is at or below that index, so a leader that has applied as much has
+applied the removal, and if it lists the node again, somebody added it. Seed
+30000055 is a regression test. Leaders made to add the node again are still
+caught, in six of eight seeds tried.

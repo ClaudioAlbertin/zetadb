@@ -92,8 +92,16 @@ fn seed_base() -> u64 {
 /// elected without them: a majority failure the simulation must not
 /// inject (E-0189). 390946348000669 and 849743830000141: a removal decided
 /// just before the faults stopped never reached the leader, since nodes
-/// learned of it only while faults ran (E-0202).
-const REGRESSIONS: &[u64] = &[61, 157, 390_946_348_000_669, 849_743_830_000_141];
+/// learned of it only while faults ran (E-0202). 30000055: a new leader held
+/// a removal it did not know to be committed, and [`Sim::check_removed`]
+/// took the removed replica for one that came back.
+const REGRESSIONS: &[u64] = &[
+    61,
+    157,
+    30_000_055,
+    390_946_348_000_669,
+    849_743_830_000_141,
+];
 
 fn tuning() -> Tuning {
     Tuning {
@@ -617,6 +625,9 @@ struct Sim {
     /// left the group: after that no replica of it may ever return.
     removes: bool,
     removed_out: bool,
+    /// What the first leader seen without the removed slot had applied:
+    /// the removal is at or below it.
+    removed_at: u64,
     /// Whether clients start new requests.
     clients_on: bool,
     stats: Stats,
@@ -742,6 +753,7 @@ impl Sim {
             removed: vec![BTreeSet::new(); NODES as usize],
             removes: false,
             removed_out: false,
+            removed_at: 0,
             clients_on: true,
             stats: Stats::default(),
         }
@@ -1164,21 +1176,16 @@ impl Sim {
         if !self.removed_any() {
             return;
         }
-        // Only the newest term's leader, and not on the removed slot: a
-        // deposed leader, or the removed node itself, may still believe it
-        // leads with a configuration from before the removal.
-        let term = self
-            .nodes
-            .iter()
-            .filter_map(|n| n.replica.as_ref().filter(|r| r.is_leader()))
-            .map(|r| r.term())
-            .max();
+        // Not on the removed slot, and once the removal was seen, only a
+        // leader that has applied as much: a replica's members are those it
+        // has applied. A deposed leader may never apply the removal, and a
+        // new one holds its entry but applies it only once an entry of its
+        // own term is committed (Raft §5.4.2, E-0255).
+        let (out, at) = (self.removed_out, self.removed_at);
         for n in &self.nodes {
-            let Some(r) = n
-                .replica
-                .as_ref()
-                .filter(|r| r.is_leader() && Some(r.term()) == term && slot_of(n.id) != REMOVED)
-            else {
+            let Some(r) = n.replica.as_ref().filter(|r| {
+                r.is_leader() && slot_of(n.id) != REMOVED && (!out || r.applied() >= at)
+            }) else {
                 continue;
             };
             let (voters, learners) = r.conf();
@@ -1186,7 +1193,7 @@ impl Sim {
                 .iter()
                 .chain(&learners)
                 .any(|&id| slot_of(id) == REMOVED);
-            if self.removed_out {
+            if out {
                 assert!(
                     !has,
                     "{}: a removed node's replica came back: {voters:?} {learners:?}",
@@ -1194,6 +1201,7 @@ impl Sim {
                 );
             } else if !has {
                 self.removed_out = true;
+                self.removed_at = r.applied();
                 self.stats.removals_done += 1;
             }
         }
