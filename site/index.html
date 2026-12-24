@@ -231,34 +231,28 @@ details .in{padding:20px 22px 22px}
 .also.a4 div{font-size:14px}
 /* reliability */
 .rel{margin-top:40px}
-#rep .steps{margin:0;min-height:172px}
-.rp2{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:20px 40px;align-items:center;padding:18px 24px 24px}
-@media(max-width:860px){.rp2{grid-template-columns:minmax(0,1fr);padding:14px 16px 20px}#rep .steps{min-height:224px}}
-#repd svg{display:block;width:100%;height:auto}
-#repd text{font-family:Inter,system-ui,sans-serif;text-anchor:middle}
-#repd .bx{fill:var(--bg);stroke:#3a4152;stroke-width:1.5}
-#repd .lead .bx{stroke:var(--acc)}
-#repd .down .bx{stroke:var(--bad);stroke-dasharray:4 4}
-#repd .nm{fill:var(--paper);font-size:14px;font-weight:500}
-#repd .ro{fill:#8a91a1;font-size:12px}
-#repd .lead .ro{fill:var(--acc2)}#repd .down .ro{fill:var(--bad)}
-#repd .vb{fill:rgba(243,241,236,.05)}#repd .vt{fill:var(--mute);font-family:'JetBrains Mono',monospace;font-size:12.5px}
-#repd .new .vb{fill:rgba(76,111,255,.22)}#repd .new .vt{fill:var(--paper)}
-#repd .down .nm,#repd .down .vt{fill:var(--dim)}
-#repd .ln{fill:none;stroke:var(--acc);stroke-width:1.75}
-#repd .ln.b{stroke:var(--ok)}
-#repd .ln.l{stroke-dasharray:4 4}
-#repd .bd{fill:var(--acc)}#repd .bd.b{fill:var(--ok)}#repd .bd.r{fill:var(--bad)}
-#repd .bn{fill:#fff;font-size:11.5px;font-weight:600}#repd .bn.b,#repd .bn.r{fill:#0D0F14}
-#repd .ok{fill:var(--ok);font-size:12.5px}
+.say{padding:22px 24px 4px}
+.say b{display:block;font:600 19px/1.35 var(--sans);letter-spacing:-.01em}
+.say span{font-size:14.5px;color:var(--mute)}
+.sis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;padding:18px 24px 22px}
+.si{border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:16px 18px}
+.si b{display:block;font-weight:500;font-size:15.5px}
+.si .ro{display:block;font-size:13.5px;color:var(--mute)}
+.si.lead{border-color:var(--acc)}.si.lead .ro{color:var(--acc2)}
+.si.off{border-style:dashed;background:none}.si.off b{color:var(--dim)}.si.off .ro{color:var(--bad)}
+.si button{margin-top:14px;font:500 13px var(--sans);color:var(--paper);background:rgba(243,241,236,.06);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
+.si button:hover{border-color:var(--mute)}
+.does{border-top:1px solid var(--line);padding:6px 24px;background:var(--bg)}
+.does div{display:grid;grid-template-columns:150px minmax(0,1fr);gap:2px 16px;padding:12px 0}
+.does div+div{border-top:1px solid var(--line)}
+.does dt{font-weight:500;font-size:15px}
+.does dt::before{content:"✓";display:inline-block;width:24px;color:var(--ok)}
+.does .no dt::before{content:"–";color:var(--str)}
+.does dd{font-size:14.5px;color:var(--mute);min-height:1.65em}
+@media(max-width:620px){.say{padding:18px 16px 2px}.sis{gap:8px;padding:14px 16px 18px}.si{padding:12px 10px}.si button{padding:6px 0;width:100%;font-size:12.5px}.does{padding:4px 16px}.does div{grid-template-columns:1fr}.does dd{padding-left:24px;min-height:3.3em}}
 .rel .list{columns:2;column-gap:44px;margin-top:28px}
 .rel .list li{break-inside:avoid}
 @media(max-width:760px){.rel .list{columns:1}}
-.steps{list-style:none;padding:0;margin:14px 0 0;counter-reset:st}
-.steps li{counter-increment:st;position:relative;padding:6px 0 6px 32px;font-size:14.5px;line-height:1.5;color:var(--mute)}
-.steps li::before{content:counter(st);position:absolute;left:0;top:7px;width:20px;height:20px;border-radius:50%;background:var(--acc);color:#fff;font:600 11.5px/20px var(--sans);text-align:center}
-.steps li.b::before{background:var(--ok);color:#0D0F14}.steps li.r::before{background:var(--bad);color:#0D0F14}
-.steps b{color:var(--paper);font-weight:500}
 
 
 
@@ -560,8 +554,9 @@ for ev, err := range sub.Events(ctx) {
   <p class="sub">Replication is synchronous: a write is confirmed only once a majority of copies, each in its own zone or region, have it on disk. Systems that confirm first and copy later can lose the latest writes when they fail over. Zeta can't.</p>
   <div class="rel">
     <div class="model" id="rep">
-      <div class="top"><div class="tabs" role="group" aria-label="What happens"><button type="button" aria-pressed="true">Write</button><button type="button" aria-pressed="false">Read</button><button type="button" aria-pressed="false">Nearby read</button><button type="button" aria-pressed="false">Losing a site</button></div><span class="ord">Three copies, each in its own zone or region</span></div>
-      <div class="rp2"><div id="repd"></div><ol class="steps" id="rsteps" aria-live="polite"></ol></div>
+      <div class="say" aria-live="polite"><b></b><span></span></div>
+      <div class="sis"><div class="si"><b>Site A</b><span class="ro"></span><button type="button">Take offline</button></div><div class="si"><b>Site B</b><span class="ro"></span><button type="button">Take offline</button></div><div class="si"><b>Site C</b><span class="ro"></span><button type="button">Take offline</button></div></div>
+      <dl class="does"><div><dt>Writes</dt><dd></dd></div><div><dt>Reads</dt><dd></dd></div><div><dt>Nearby reads</dt><dd></dd></div></dl>
     </div>
     <ul class="list">
       <li><b>Automatic failover.</b> A new leader takes over within seconds. Nobody gets paged.</li>
@@ -706,48 +701,25 @@ for ev, err := range sub.Events(ctx) {
   pb.forEach(function(b){b.onclick=function(){view(b.dataset.p)}});pc('ops');
   addEventListener('resize',function(){if($('#pcr .sc'))scatter()});
 
-  /* replication: what a write, a read and the loss of a site look like */
-  (function(){var m=$('#rep'),bs=$$('.tabs button',m),cur=0;
-    /* l: leader, v: value on each site's disk, app: what the app has been told, st: [text, colour] */
-    var V=[
-      {l:0,ro:['leader','follower','follower'],v:['paid','paid','open'],app:'confirmed ✓',st:[
-        ['Your app sends a write to the <b>leader</b>: the order is now paid.'],
-        ['The leader sends it on to both other sites.'],
-        ['Site B has it on disk. With the leader, that\'s <b>two of three</b>.','b'],
-        ['Only now is the write confirmed. Site C catches up in its own time.','b']]},
-      {l:0,ro:['leader','follower','follower'],v:['paid','paid','paid'],app:'"paid" ✓',st:[
-        ['Your app asks the <b>leader</b>. This is the default.'],
-        ['It answers from its own copy, always with the <b>latest confirmed value</b>. It normally needn\'t ask the other sites.','b']]},
-      {l:0,ro:['leader','follower','nearest'],v:['paid','paid','paid'],app:'"paid" ✓',near:2,st:[
-        ['Your app allows an answer that is, say, <b>up to 5 seconds old</b>. So it can ask the copy in its own zone.'],
-        ['Site C knows how fresh its copy is, and answers <b>without a trip to another site</b>. If it were too far behind, it would pass the read on to the leader.','b']]},
-      {l:1,ro:['offline','new leader','follower'],v:['paid','paid','paid'],app:'"paid" ✓',down:0,st:[
-        ['Site A goes offline.','r'],
-        ['Site B has <b>every confirmed write</b>, and takes over within seconds.'],
-        ['Reads and writes carry on: B and C are still two of three.','b'],
-        ['When site A returns, it catches up by itself.']]}];
-    function draw(){var W=Math.max(280,Math.min(520,$('#repd').clientWidth)),s=V[cur],bw=Math.min(144,(W-28)/3),C=[bw/2+1,W/2,W-bw/2-1],T=136,H=96,B=T+H,AB=52,h='';
-      function line(d,c,at){return '<path class="ln '+(c||'')+'" d="'+d+'"'+(at===0?'':' marker-end="url(#ar'+(/b/.test(c||'')?'b':'')+')"')+'/>'}
-      function badge(x,y,n){var c=s.st[n-1][1]||'';return '<circle class="bd '+c+'" cx="'+x+'" cy="'+y+'" r="10"/><text class="bn '+c+'" x="'+x+'" y="'+(y+4)+'">'+n+'</text>'}
-      /* a request and its answer, side by side between the app and a site */
-      function call(i,a,b){var x0=W/2+(C[i]-W/2)*.28,x1=C[i],o=12,dx=x1-x0,dy=T-AB,o2='',p=function(sg,t){return [x0+sg*o+dx*t,AB+dy*t]};
-        o2+=line('M'+p(-1,0)+' L'+p(-1,.95),'')+line('M'+p(1,1)+' L'+p(1,.05),'b');
-        if(a===b){var q=p(0,.5);return o2+badge(q[0],q[1],a)}
-        var q1=p(-1,.36),q2=p(1,.62);return o2+badge(q1[0],q1[1],a)+badge(q2[0],q2[1],b)}
-      function site(i){var c='st'+(i===(s.near===undefined?s.l:s.near)?' lead':'')+(i===s.down?' down':'')+(s.v[i]==='paid'&&i!==s.down?' new':''),x=C[i];
-        return '<g class="'+c+'"><rect class="bx" x="'+(x-bw/2)+'" y="'+T+'" width="'+bw+'" height="'+H+'" rx="10"/><text class="nm" x="'+x+'" y="'+(T+23)+'">Site '+'ABC'[i]+'</text><text class="ro" x="'+x+'" y="'+(T+41)+'">'+s.ro[i]+'</text><rect class="vb" x="'+(x-bw/2+12)+'" y="'+(T+54)+'" width="'+(bw-24)+'" height="28" rx="6"/><text class="vt" x="'+x+'" y="'+(T+72)+'">"'+s.v[i]+'"</text></g>'}
-      h='<svg viewBox="0 0 '+W+' '+(B+52)+'" role="img" aria-label="'+bs[cur].textContent+': the steps are listed beside the diagram"><defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="#4C6FFF"/></marker><marker id="arb" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="#6fd3a0"/></marker></defs>';
-      h+='<rect class="bx" x="'+(W/2-80)+'" y="2" width="160" height="'+(AB-2)+'" rx="10"/><text class="nm" x="'+W/2+'" y="22">Your app</text><text class="ok" x="'+W/2+'" y="40">'+s.app+'</text>';
-      h+=[0,1,2].map(site).join('');
-      var y1=B+16,y2=B+38,a=C[0],b=C[1],c=C[2];
-      if(cur===0)h+=line('M'+(a-16)+' '+B+' V'+y2+' H'+c+' V'+(B+2),'')+line('M'+(b+16)+' '+y2+' V'+(B+2),'')+line('M'+(b-16)+' '+B+' V'+y1+' H'+(a+16)+' V'+(B+2),'b')+badge((b+c)/2,y2,2)+badge((a+b)/2,y1,3)+call(0,1,4);
-      if(cur===1)h+=call(0,1,2);
-      if(cur===2)h+=call(2,1,2);
-      if(cur===3)h+=call(1,3,3)+line('M'+(b+16)+' '+B+' V'+y1+' H'+c+' V'+(B+2),'')+line('M'+(b-16)+' '+B+' V'+y1+' H'+a+' V'+(B+2),'l')+badge((a+b)/2,y1,4)+badge(a-bw/2+14,T,1)+badge(b-bw/2+14,T,2);
-      $('#repd').innerHTML=h+'</svg>';
-      $('#rsteps').innerHTML=s.st.map(function(t){return '<li class="'+(t[1]||'')+'">'+t[0]+'</li>'}).join('')}
-    bs.forEach(function(b,i){b.onclick=function(){cur=i;bs.forEach(function(e,k){e.setAttribute('aria-pressed',k===i)});draw()}});
-    addEventListener('resize',draw);draw()})();
+  /* reliability: which sites are up decides what works */
+  (function(){var m=$('#rep'),el=[].slice.call($$('.si',m)),dd=$$('.does dd',m),up=[1,1,1],lead=0,
+      had=[0,1,2]; /* the sites that were up when a majority last was: one of them has every confirmed write */
+    function names(l){return l.map(function(i){return 'ABC'[i]}).join(' and ')}
+    function draw(){
+      var on=[0,1,2].filter(function(i){return up[i]}),off=[0,1,2].filter(function(i){return !up[i]}),ok=on.length>1,moved=false;
+      if(ok){if(!up[lead]||had.indexOf(lead)<0){lead=on.filter(function(i){return had.indexOf(i)>=0})[0];moved=true}had=on}
+      el.forEach(function(e,i){e.className='si'+(!up[i]?' off':ok&&i===lead?' lead':'');
+        $('.ro',e).textContent=!up[i]?'offline':!ok?'waiting':i===lead?'leader':'follower';
+        var b=$('button',e);b.textContent=up[i]?'Take offline':'Bring back';b.setAttribute('aria-label',b.textContent+': site '+'ABC'[i])});
+      var L='Site '+'ABC'[lead],say=$('.say',m);
+      $('b',say).textContent=off.length===0?'Your data is in three places. Take one offline.':off.length===1?'Site '+names(off)+' is gone. Nothing is lost, and your app carries on.':off.length===2?'Only one site is left. Zeta pauses, and nothing is lost.':'Everything is down. Nothing is lost.';
+      $('span',say).textContent=off.length===0?'Each site is its own zone or region.':off.length===1?'When it returns, it catches up by itself.':'Bring '+(off.length===2?'one':'two')+' back and it carries on.';
+      var t=[
+        off.length===0?'A write is confirmed once two of the three sites have it on disk.':ok?'A write is confirmed once both remaining sites have it on disk.':'Paused. Two sites must have a write on disk before it is confirmed.',
+        ok?(moved?L+' took over within seconds, with every confirmed write. It':L+', the leader,')+' answers with the latest value.':on.length?'Paused. One site alone can\'t know that its value is the latest.':'Paused until two sites are back.',
+        ok?(off.length?'Either remaining site':'Any site')+' answers from its own copy, if that is as recent as you ask for.':on.length?'Site '+names(on)+' answers until its copy is older than you allow.':'Paused until a site is back.'];
+      t.forEach(function(x,i){dd[i].textContent=x;dd[i].parentNode.className=ok||(i===2&&on.length)?'':'no'})}
+    el.forEach(function(e,i){$('button',e).onclick=function(){up[i]=up[i]?0:1;draw()}});draw()})();
 
   /* latency trace */
   var cv=$('#tlc'),cx=cv.getContext('2d'),run=false,t0=performance.now(),WIN=16,PER=5.5,lab=['unindexed query','stalled client','maintenance'];
