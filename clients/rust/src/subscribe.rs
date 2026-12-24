@@ -5,7 +5,9 @@ use std::future::IntoFuture;
 use std::ops::{Bound, RangeBounds};
 use std::time::{Duration, Instant};
 
+use prost::Message;
 use zeta_core::{ChangesFrom, ChangesPage, ChangesRequest, Error as Core, Tuple};
+use zeta_proto::{self as wire, pb};
 
 use crate::raw::{MAX_RETRY_WAIT, RETRY_PAUSE};
 use crate::reads::with_prefix;
@@ -80,7 +82,9 @@ impl Subscribe {
             SubscribeFrom::Beginning => vec![ChangesFrom::Beginning; names.len()],
             SubscribeFrom::Timestamp(t) => vec![ChangesFrom::Timestamp(t.into()); names.len()],
             SubscribeFrom::Now => vec![ChangesFrom::Now; names.len()],
-            SubscribeFrom::Cursor(c) => decode_subscription(&c.0, &names)?,
+            SubscribeFrom::Cursor(c) => {
+                decode_subscription(&c.0, &names, (&self.start, &self.end))?
+            }
         };
         let mut sub = Subscription {
             client: self.client,
@@ -137,8 +141,8 @@ pub enum SubscribeFrom {
     /// Every record that changed after this, then every change after them.
     Timestamp(Timestamp),
     /// Just after the event that gave the cursor. The subscription must be
-    /// for the same keyspaces and primary keys: a cursor does not record the
-    /// keys, and others would miss what the first left out.
+    /// for the same keyspaces and primary keys; with others, which would miss
+    /// what the first left out, it is refused.
     Cursor(Cursor),
 }
 
@@ -194,7 +198,7 @@ const FEED_PAGE: u32 = 256;
 const MAX_FEED_POLL: Duration = Duration::from_millis(200);
 
 /// The format of a subscription's cursor.
-const SUBSCRIPTION_CURSOR: u8 = 1;
+const SUBSCRIPTION_CURSOR: u8 = 2;
 
 /// A stream of changes and watermarks over one or more keyspaces, read a
 /// page at a time from any replica. The server keeps no state for it: its
@@ -386,13 +390,23 @@ impl Subscription {
                 }
             }
         }
+        for b in [&self.start, &self.end] {
+            let b = wire::bound_to_pb(b).encode_to_vec();
+            v.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            v.extend_from_slice(&b);
+        }
         Cursor(v)
     }
 }
 
 /// Each keyspace's position in a subscription cursor, in the order of
-/// `names` (sorted), which must be the keyspaces it was taken for.
-fn decode_subscription(c: &[u8], names: &[String]) -> Result<Vec<ChangesFrom>, Error> {
+/// `names` (sorted), which must be the keyspaces it was taken for, as `keys`
+/// must be the bounds.
+fn decode_subscription(
+    c: &[u8],
+    names: &[String],
+    keys: (&Bound<Tuple>, &Bound<Tuple>),
+) -> Result<Vec<ChangesFrom>, Error> {
     let bad = || Error::InvalidArgument("bad subscription cursor".into());
     let mut r = c;
     let mut take = |n: usize| -> Result<&[u8], Error> {
@@ -430,8 +444,19 @@ fn decode_subscription(c: &[u8], names: &[String]) -> Result<Vec<ChangesFrom>, E
             _ => return Err(bad()),
         });
     }
+    let mut same = true;
+    for now in [keys.0, keys.1] {
+        let len = u32::from_be_bytes(take(4)?.try_into().expect("4 bytes")) as usize;
+        let then = pb::Bound::decode(take(len)?).map_err(|_| bad())?;
+        same &= wire::bound_from_pb(Some(then)).map_err(|_| bad())? == *now;
+    }
     if !r.is_empty() {
         return Err(bad());
+    }
+    if !same {
+        return Err(Error::InvalidArgument(
+            "a subscription cursor for other primary keys".into(),
+        ));
     }
     Ok(froms)
 }
@@ -440,8 +465,10 @@ fn decode_subscription(c: &[u8], names: &[String]) -> Result<Vec<ChangesFrom>, E
 mod tests {
     use super::*;
 
-    /// A subscription cursor names its keyspaces and their positions; a
-    /// cursor for others, or a damaged one, is refused, never misread.
+    /// A subscription cursor names its keyspaces, their positions and its
+    /// key bounds; a cursor for others, or a damaged one, is refused, never
+    /// misread. The bytes are the same in the Go client's test.
+    // spec: R-CDC-4, R-WIRE-6
     #[test]
     fn a_subscription_cursor_is_checked() {
         let names = vec!["a".to_string(), "b".to_string()];
@@ -451,27 +478,34 @@ mod tests {
             good.extend_from_slice(n.as_bytes());
             good.extend_from_slice(&tail);
         }
+        // From (1), a signed integer, on.
+        good.extend_from_slice(&[0, 0, 0, 6, 18, 4, 10, 2, 32, 2]);
+        good.extend_from_slice(&[0, 0, 0, 2, 10, 0]);
+        let from_1 = Bound::Included(crate::key![1]);
+        let keys = (&from_1, &Bound::Unbounded);
         assert_eq!(
-            decode_subscription(&good, &names).unwrap(),
+            decode_subscription(&good, &names, keys).unwrap(),
             vec![ChangesFrom::Beginning, ChangesFrom::Timestamp(7)]
         );
         let other = vec!["a".to_string(), "c".to_string()];
-        assert!(decode_subscription(&good, &other).is_err());
-        assert!(decode_subscription(&good, &names[..1]).is_err());
+        assert!(decode_subscription(&good, &other, keys).is_err());
+        assert!(decode_subscription(&good, &names[..1], keys).is_err());
         for cut in 0..good.len() {
             assert!(
-                decode_subscription(&good[..cut], &names).is_err(),
+                decode_subscription(&good[..cut], &names, keys).is_err(),
                 "cut at {cut}"
             );
         }
+        let all = (&Bound::Unbounded, &Bound::Unbounded);
+        assert!(decode_subscription(&good, &names, all).is_err());
         let mut longer = good.clone();
         longer.push(0);
-        assert!(decode_subscription(&longer, &names).is_err());
+        assert!(decode_subscription(&longer, &names, keys).is_err());
         // `now` (1) and unknown tags.
         for tag in [1u8, 4] {
             let mut bad = good.clone();
             bad[6] = tag;
-            assert!(decode_subscription(&bad, &names).is_err());
+            assert!(decode_subscription(&bad, &names, keys).is_err());
         }
     }
 

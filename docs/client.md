@@ -940,8 +940,8 @@ Every event has a `cursor`, which is bytes that you can store:
 what the events built, in one transaction of your own store; saving it
 at each watermark is the simplest. On restart, subscribe with
 `SubscribeFrom::Cursor(saved)`, the same keyspaces and the same primary
-keys. A cursor does not record the keys, and others would miss what the
-first left out.
+keys. With others, which would miss what the first left out, it fails with
+`InvalidArgument`: subscribe to those from the beginning.
 
 Delivery is at least once: after a resume, you may see some events
 again. That is harmless when you apply events as "set this record to
@@ -954,7 +954,7 @@ this state", which is why events carry state and not diffs.
   `tokio::time::timeout`: ending it early loses nothing.
 - The errors it returns need you: a keyspace that does not exist or keeps
   no change feed (`InvalidArgument`), or a cursor taken for other
-  keyspaces.
+  keyspaces or primary keys.
 - Deletions are remembered for a day by default (the cluster may keep
   them for less when its disks are nearly full). A consumer that falls
   further behind than that gets `CursorExpired`: it can no longer learn

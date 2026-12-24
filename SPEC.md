@@ -734,7 +734,9 @@ version.
     reached it.
 - **R-CDC-4** **Resume without gaps.** Every event and watermark carries an
   opaque cursor. Reconnecting with a cursor continues from that point:
-  delivery is at least once, and no change of state is missed.
+  delivery is at least once, and no change of state is missed. A client's
+  cursor over several keyspaces records them and its key bounds, and is
+  refused for others, which would miss what the first subscription left out.
 - **R-CDC-5** **Retention.** Live records need none. Deletions are kept as
   markers for `cdc_retention` (default 24 h *(tbd)*), within a disk budget.
   If a cursor is older than the oldest marker kept, the subscription fails

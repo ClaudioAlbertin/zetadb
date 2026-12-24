@@ -363,7 +363,7 @@ for ev, err := range sub.Events(ctx) {
 
 - It starts `FromBeginning()`, `FromNow()`, `FromTimestamp(ts)` or
   `FromCursor(saved)`. A cursor resumes the same keyspaces with the same
-  keys. The Rust client's cursors work too.
+  keys, and is refused for others. The Rust client's cursors work too.
 - A `KeyPrefix` or `KeyRange` after that narrows it to those primary keys.
 - A `Cursor` is bytes that you can store: `[]byte(ev.Cursor)`, and back
   with `zeta.FromCursor(saved)`. A `ScanCursor` is another type, so the

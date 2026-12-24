@@ -1,12 +1,15 @@
 package zeta
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"iter"
 	"slices"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
@@ -18,7 +21,7 @@ const (
 	// nothing new.
 	maxFeedPoll = 200 * time.Millisecond
 	// subscriptionCursor is the format of a subscription's cursor.
-	subscriptionCursor = 1
+	subscriptionCursor = 2
 )
 
 // Cursor is a position in a subscription, to resume from: see [FromCursor].
@@ -54,9 +57,8 @@ func FromNow() From { return From{kind: fromNow} }
 func FromTimestamp(ts Timestamp) From { return From{kind: fromTimestamp, ts: ts} }
 
 // FromCursor continues just after the event that gave the cursor. The
-// subscription must be for the same keyspaces, and have the same bounds: a
-// cursor does not record those, and others would miss what the first left
-// out.
+// subscription must be for the same keyspaces and primary keys; with others,
+// which would miss what the first left out, it is refused.
 func FromCursor(c Cursor) From { return From{kind: fromCursor, cursor: c} }
 
 // SubscribeOption is a [KeyPrefix] or [KeyRange]: only the changes of records
@@ -145,16 +147,6 @@ func (s *Subscription) begin(ctx context.Context, keyspaces []string, from From,
 	if len(names) == 0 || len(names) != len(keyspaces) || len(names) > 1<<16-1 {
 		return invalid("subscribe to one or more distinct keyspaces")
 	}
-	froms := slices.Repeat([]From{from}, len(names))
-	switch from.kind {
-	case fromNone:
-		return invalid("a subscription needs a start")
-	case fromCursor:
-		var err error
-		if froms, err = decodeSubscription(from.cursor, names); err != nil {
-			return err
-		}
-	}
 	var e encoder
 	KeyPrefix().applySubscribe(s, &e)
 	for _, o := range opts {
@@ -162,6 +154,16 @@ func (s *Subscription) begin(ctx context.Context, keyspaces []string, from From,
 	}
 	if e.err != nil {
 		return e.err
+	}
+	froms := slices.Repeat([]From{from}, len(names))
+	switch from.kind {
+	case fromNone:
+		return invalid("a subscription needs a start")
+	case fromCursor:
+		var err error
+		if froms, err = decodeSubscription(from.cursor, names, s.start, s.end); err != nil {
+			return err
+		}
 	}
 	for i, n := range names {
 		s.feeds = append(s.feeds, &feed{keyspace: n, from: froms[i], done: true})
@@ -398,13 +400,25 @@ func (s *Subscription) cursorWith(moved *feed, at From) Cursor {
 			panic("zeta: a cursor taken at an unfixed position")
 		}
 	}
+	for _, b := range []*pb.Bound{s.start, s.end} {
+		b := boundBytes(b)
+		v = append(be.AppendUint32(v, uint32(len(b))), b...)
+	}
+	return v
+}
+
+// boundBytes returns a bound's encoding, the same for equal ones.
+func boundBytes(b *pb.Bound) []byte {
+	// It has no text that could be invalid, the only error there is: the
+	// encoder checked it, or it was decoded.
+	v, _ := proto.MarshalOptions{Deterministic: true}.Marshal(b)
 	return v
 }
 
 // decodeSubscription returns each keyspace's position in a subscription
 // cursor, in the order of names (sorted), which must be the keyspaces it was
-// taken for.
-func decodeSubscription(c []byte, names []string) ([]From, error) {
+// taken for, as start and end must be its bounds.
+func decodeSubscription(c []byte, names []string, start, end *pb.Bound) ([]From, error) {
 	be := binary.BigEndian
 	short := false
 	// take returns the next n bytes, or zeros once there are too few.
@@ -454,8 +468,19 @@ func decodeSubscription(c []byte, names []string) ([]From, error) {
 			return nil, bad
 		}
 	}
+	same := true
+	for _, now := range []*pb.Bound{start, end} {
+		var then pb.Bound
+		if proto.Unmarshal(take(int(be.Uint32(take(4)))), &then) != nil || short {
+			return nil, bad
+		}
+		same = same && bytes.Equal(boundBytes(&then), boundBytes(now))
+	}
 	if len(c) != 0 {
 		return nil, bad
+	}
+	if !same {
+		return nil, invalid("a subscription cursor for other primary keys")
 	}
 	return froms, nil
 }

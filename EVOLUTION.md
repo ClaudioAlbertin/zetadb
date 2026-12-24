@@ -7100,3 +7100,16 @@ Affects R-WIRE-6.
   like any other of its writes, now in Rust as in Go.
 - A timeout of more than 49 days, `Duration::MAX` included, is taken as 49
   days, the most the protocol can say. It used to overflow and panic.
+
+## E-0226 · 2026-12-24 · Decision · A subscription's cursor records its key bounds
+
+Resuming a subscription with a wider range of keys than it began with was
+accepted, and never delivered the records that the first one had left out:
+the copy was wrong, with nothing to say so. Clients now write the bounds into
+the cursor and refuse it with others. Affects R-CDC-4.
+
+- It is the clients' format (now version 2, the same bytes in both), so the
+  protocol stays. The bounds are protobuf's encoding of `Bound`, since the Go
+  client has no other one of keys.
+- **Alternative: take the bounds from the cursor.** Then a resume need not
+  name them, but one that named others would have to be refused all the same.

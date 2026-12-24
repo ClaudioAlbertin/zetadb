@@ -890,28 +890,35 @@ func TestTupleEqual(t *testing.T) {
 // spec: R-CDC-4
 func TestSubscriptionCursorIsChecked(t *testing.T) {
 	names := []string{"a", "b"}
-	good := []byte{1, 0, 2, 0, 1, 'a', 0, 0, 1, 'b', 2, 0, 0, 0, 0, 0, 0, 0, 7}
-	froms, err := decodeSubscription(good, names)
+	// Its keys are from (1), a signed integer, on.
+	good := []byte{2, 0, 2, 0, 1, 'a', 0, 0, 1, 'b', 2, 0, 0, 0, 0, 0, 0, 0, 7,
+		0, 0, 0, 6, 18, 4, 10, 2, 32, 2, 0, 0, 0, 2, 10, 0}
+	var e encoder
+	start, end := e.bound(Included(Key(1))), e.bound(Unbounded())
+	froms, err := decodeSubscription(good, names, start, end)
 	if err != nil || !reflect.DeepEqual(froms, []From{FromBeginning(), FromTimestamp(7)}) {
 		t.Fatal(froms, err)
 	}
-	s := &Subscription{feeds: []*feed{{keyspace: "a", from: froms[0]}, {keyspace: "b", from: froms[1]}}}
+	s := &Subscription{start: start, end: end, feeds: []*feed{{keyspace: "a", from: froms[0]}, {keyspace: "b", from: froms[1]}}}
 	if got := s.cursorWith(nil, From{}); !bytes.Equal(got, good) {
 		t.Fatal(got)
 	}
 	moved := s.cursorWith(s.feeds[0], FromCursor([]byte("xyz")))
-	froms, err = decodeSubscription(moved, names)
+	froms, err = decodeSubscription(moved, names, start, end)
 	if err != nil || !reflect.DeepEqual(froms, []From{FromCursor([]byte("xyz")), FromTimestamp(7)}) {
 		t.Fatal(froms, err)
 	}
 	bad := func(c []byte, names ...string) {
 		t.Helper()
-		if _, err := decodeSubscription(c, names); !errors.Is(err, ErrInvalidArgument) {
+		if _, err := decodeSubscription(c, names, start, end); !errors.Is(err, ErrInvalidArgument) {
 			t.Errorf("%v: %v", c, err)
 		}
 	}
 	bad(good, "a", "c")
 	bad(good, "a")
+	if _, err := decodeSubscription(good, names, end, end); !errors.Is(err, ErrInvalidArgument) {
+		t.Error("other keys:", err)
+	}
 	for cut := range good {
 		bad(good[:cut], names...)
 	}
