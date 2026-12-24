@@ -364,6 +364,26 @@ How to use it:
   least three runs.
 ## Next
 
+- T-120 · 2026-12-24 · **Filters on scans**, asked for by the owner: a
+  scan takes conditions that its results must also meet. They only cut
+  down what the named index and bounds already return. A filter never
+  selects another index and never needs statistics: there is no planner
+  (§2, R-DATA-6). Within that, cheaper ways to skip records are welcome.
+  To be designed first, as a spec change:
+  - **What a condition can look at.** The server knows a record's primary
+    key, its keys in every index, version and expiry. Values stay opaque
+    (§2, R-DATA-3), so filtering on a field needs that field in a key.
+  - **Cost.** A condition on the scanned key or the primary key can be
+    decided from the index entry, before the record is read. One on another
+    index's keys needs the record, but not its value where that is stored
+    apart. A condition on a later component of the scanned key might skip
+    ahead to the next possible key rather than visit every entry.
+  - **Bounds.** A filter that matches little must not make a page read
+    without end (R-LAT-3): a page ends after so many entries visited, and may
+    be empty yet have a cursor, as with expired records (R-API-9).
+  - **Where else it applies:** counts, range deletes and change feeds, or
+    scans alone at first.
+  - Both clients, the model and the simulators.
 - T-073 · 2026-12-21 · Storage prototypes (E-0163): the owner picks from
   `proposals/ssd-storage-directions.md` §4. A3 (point reads of blobs)
   is done (E-0164); a form of A1 (compaction parts, for value rewrites
