@@ -282,24 +282,32 @@ details .in{padding:20px 22px 22px}
 .dv{display:grid;gap:12px}
 .dv>div{border:1px solid var(--line);border-radius:12px;background:var(--bg2);padding:14px 18px 16px}
 .dv .ze{border-color:rgba(76,111,255,.5);background:linear-gradient(rgba(76,111,255,.1),rgba(76,111,255,.04))}
-.dv h4{margin:0 0 10px;font:500 13.5px/1.3 var(--sans);color:var(--mute)}.dv .ze h4{color:var(--paper)}
-.dv em{flex:none;width:42px;font:400 13px/24px var(--sans);color:var(--mute)}
+.dv h4{display:flex;justify-content:space-between;gap:12px;margin:0 0 12px;font:500 13.5px/1.3 var(--sans);color:var(--mute)}.dv .ze h4{color:var(--paper)}
+.dv h4 span{font-weight:400;font-size:13px;color:var(--dim)}.dv .ze h4 span{color:#8ea3ff}
+.dv em{flex:none;width:72px;font:400 13px/24px var(--sans);color:var(--mute)}
 .ln{display:flex;align-items:center}.ln+.ln{margin-top:5px}
 .ln p{position:relative;flex:1;height:24px}
-.ln i{position:absolute;top:0;bottom:0;border-radius:5px;font:500 12px/24px var(--sans);text-align:center;overflow:hidden;white-space:nowrap}
+.ln i{position:absolute;top:0;bottom:0;box-sizing:border-box;border-radius:5px;font:500 12px/24px var(--sans);text-align:center;overflow:hidden;white-space:nowrap}
 .ln .w{background:#4a5163;color:var(--paper)}.ln .z{background:var(--acc);color:#fff}
+.ln .n{border:1px solid #4a5163;line-height:22px;color:var(--mute)}.ln .a{color:var(--ok);background:rgba(111,211,160,.13)}
+.ln .s{color:#f0b45a;background:rgba(240,180,90,.14)}
 .ln .q{color:var(--dim);background:repeating-linear-gradient(135deg,#1d222d 0 5px,transparent 5px 10px)}
-.fl,.ev{display:flex;align-items:center;min-height:32px}.fl+.fl,.ev+.ev{margin-top:8px}
-.fl span,.ev span{flex:none;font:500 13px/1.2 var(--sans);padding:7px 11px;border:1px solid #353c4b;border-radius:7px;background:var(--bg);color:var(--paper)}
+.tog{position:relative}.tog .one{position:absolute;top:0;bottom:0;left:calc(72px + (100% - 72px)*.335);width:9px;border:1px solid #5d74d8;border-left:0;border-radius:0 6px 6px 0}
+.tog .one span{position:absolute;left:18px;top:50%;transform:translateY(-50%);white-space:nowrap;font:400 13px var(--sans);color:#a9b8ff}
+.fl{display:flex;align-items:center}
+.fl span{flex:none;min-width:104px;box-sizing:border-box;font:500 13.5px/1.35 var(--sans);padding:7px 11px;border:1px solid #353c4b;border-radius:7px;background:var(--bg);color:var(--paper)}
+.fl small{display:block;font:400 12px/1.4 var(--sans);color:var(--dim)}
+.fl .ok::after{content:" ✓";color:var(--ok)}.fl .old{border-color:rgba(224,112,112,.5);color:var(--bad)}
+.fl .two{flex:none;display:flex;border:1px solid var(--acc);border-radius:8px;background:rgba(76,111,255,.14)}.fl .two span{border:0;background:none;min-width:98px}.fl .two span+span{border-left:1px solid rgba(76,111,255,.5);border-radius:0}
 .fl u{flex:1;min-width:16px;height:1px;margin:0 9px;background:#5b6377;position:relative;text-decoration:none}
 .fl u::after{content:"";position:absolute;right:0;top:-3px;width:6px;height:6px;border:solid #5b6377;border-width:1px 1px 0 0;transform:rotate(45deg)}
 .fl u.x{background:repeating-linear-gradient(90deg,#8b5059 0 4px,transparent 4px 8px)}.fl u.x::after{border-color:#8b5059}
-.fl u.x::before{content:"✕";position:absolute;left:50%;top:-9px;transform:translateX(-50%);padding:0 5px;background:var(--bg2);color:var(--bad);font:600 13px/18px var(--sans)}
-.fl .zz{background:var(--acc);border-color:var(--acc);color:#fff}.fl u.z{background:var(--acc)}.fl u.z::after{border-color:var(--acc)}
-.dv span.ok::after{content:" ✓";color:var(--ok)}.dv .fl .no{color:var(--dim)}.dv .fl .no::after{content:" out of date";color:var(--bad);font-weight:400}
-.ev{gap:7px}.dv .ev em{width:72px}.dv .ev .no{border-color:rgba(224,112,112,.55);color:var(--bad)}.dv .ev .dim{border-style:dashed;color:var(--dim)}
+.fl q{quotes:none;position:absolute;left:50%;top:-9px;transform:translateX(-50%);padding:0 7px;background:var(--bg2);color:var(--bad);font:400 12.5px/18px var(--sans);white-space:nowrap}
+.fl u.z{background:var(--acc)}.fl u.z::after{border-color:var(--acc)}
+.dr:last-child{border-bottom:1px solid var(--line)}
+.sim{margin-top:32px;max-width:46em;color:var(--mute);font-size:16px}.sim b{font-weight:600;color:var(--paper)}
 @media(max-width:860px){.dr{grid-template-columns:1fr;padding:30px 0}}
-@media(max-width:480px){.dv>div{padding:12px 13px 14px}.dv h4{margin-bottom:8px}.fl span,.ev span{padding:7px 8px;font-size:12.5px}.fl u{margin:0 6px;min-width:12px}.ev{gap:5px}.dv .ev em{width:64px;font-size:12px}}
+@media(max-width:480px){.dv>div{padding:12px 13px 14px}.dv em{width:68px}.tog .one{left:calc(68px + (100% - 68px)*.335)}.tog .one span{left:14px;font-size:12px}.fl span{min-width:0;padding:6px 8px;font-size:12.5px}.fl .two{flex-direction:column}.fl .two span+span{border-left:0;border-top:1px solid rgba(76,111,255,.5)}.fl u{margin:0 5px;min-width:14px}}
 .stack{font:400 13px var(--mono);color:var(--dim);margin-top:28px}
 
 .more{font-size:14.5px;color:var(--mute);margin-top:24px}
@@ -612,21 +620,22 @@ for ev, err := range sub.Events(ctx) {
 
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
-  <h2>Three things we do differently.</h2>
+  <h2>What Zeta does differently.</h2>
   <div class="diff">
     <div class="dr">
-      <div class="dt"><h3>Everyone can update the same record</h3><p>Usually, an update locks the record until it's saved, and everyone else waits in line. With Zeta you send the change itself, like “take one if any are left”. Zeta puts the changes in order and saves them together, so nobody waits for a lock.</p><small><b>Under the hood</b>The replicated log holds operations, and every replica applies them in the same order.</small></div>
-      <div class="dv" aria-hidden="true"><div class="us"><h4>Usually</h4><div class="ln"><em>Ada</em><p><i class="w" style="left:0%;width:32%;--d:0s">buy</i></p></div><div class="ln"><em>Ben</em><p><i class="q" style="left:0%;width:32%;--d:0s">waiting</i><i class="w" style="left:33%;width:32%;--d:0.5s">buy</i></p></div><div class="ln"><em>Cleo</em><p><i class="q" style="left:0%;width:65%;--d:0s">waiting</i><i class="w" style="left:66%;width:32%;--d:1s">buy</i></p></div></div><div class="ze"><h4>Zeta</h4><div class="ln"><em>Ada</em><p><i class="z" style="left:0%;width:32%;--d:0s">buy</i></p></div><div class="ln"><em>Ben</em><p><i class="z" style="left:0%;width:32%;--d:0s">buy</i></p></div><div class="ln"><em>Cleo</em><p><i class="z" style="left:0%;width:32%;--d:0s">buy</i></p></div></div></div>
+      <div class="dt"><h3>Buyers of one item don't wait in line</h3><p>Three people buy a lamp at the same moment, and two are left. Usually, each order locks the stock until it's saved. Zeta saves all three together, then checks the stock in order: two get a lamp, and the third is told it's sold out.</p><small><b>Under the hood</b>The orders share one entry in the replicated log. Stock is checked in order as the entry is applied, so they take no locks.</small></div>
+      <div class="dv" aria-hidden="true"><div class="us"><h4>Usually<span>a lock, held until saved</span></h4><div class="ln"><em>Ada</em><p><i class="w" style="left:0%;width:31%;--d:0s">2 → 1</i></p></div><div class="ln"><em>Ben</em><p><i class="q" style="left:0%;width:31%;--d:0s">waiting</i><i class="w" style="left:32%;width:31%;--d:0.5s">1 → 0</i></p></div><div class="ln"><em>Cleo</em><p><i class="q" style="left:0%;width:63%;--d:0s">waiting</i><i class="n" style="left:64%;width:31%;--d:1s">sold out</i></p></div></div><div class="ze"><h4>Zeta<span>no locks</span></h4><div class="tog"><div class="ln"><em>Ada</em><p><i class="z" style="left:0%;width:31%;--d:0s">2 → 1</i></p></div><div class="ln"><em>Ben</em><p><i class="z" style="left:0%;width:31%;--d:0s">1 → 0</i></p></div><div class="ln"><em>Cleo</em><p><i class="n" style="left:0%;width:31%;--d:0s">sold out</i></p></div><div class="one"><span>one shared save</span></div></div></div></div>
     </div>
     <div class="dr">
-      <div class="dt"><h3>Your cache and search index stay right</h3><p>Usually, saving data and telling other systems about it are two steps, and the second can fail. In Zeta, every save also updates a feed of changes, in the same commit. A copy built from it can fall behind, but it picks up where it left off.</p><small><b>Under the hood</b>The feed is an index ordered by commit time. Any replica can serve it.</small></div>
-      <div class="dv" aria-hidden="true"><div class="us"><h4>Usually</h4><div class="fl"><span class="">your app</span><u class=""></u><span class="ok">database</span></div><div class="fl"><span class="">your app</span><u class="x"></u><span class="no">search index</span></div></div><div class="ze"><h4>Zeta</h4><div class="fl"><span class="">your app</span><u class=""></u><span class="zz">Zeta</span><u class="z"></u><span class="ok">search index</span></div></div></div>
+      <div class="dt"><h3>A crash doesn't leave search out of date</h3><p>You rename a product. The database has the new name, but your app crashes before it tells search. Zeta saves every change to a feed along with the data, so your search updater picks up where it stopped.</p><small><b>Under the hood</b>The record and the feed change in the same commit, so you don't need an outbox table. Any copy of the data can serve the feed.</small></div>
+      <div class="dv" aria-hidden="true"><div class="us"><h4>Usually<span>the app updates both</span></h4><div class="fl"><span class="ok"><small>database</small>Desk lamp</span><u class="x"><q>app crashes</q></u><span class="old"><small>search</small>Lamp</span></div></div><div class="ze"><h4>Zeta<span>a built-in feed</span></h4><div class="fl"><div class="two"><span class="ok"><small>database</small>Desk lamp</span><span class="ok"><small>feed</small>Desk lamp</span></div><u class="z"></u><span class="ok"><small>search</small>Desk lamp</span></div></div></div>
     </div>
     <div class="dr">
-      <div class="dt"><h3>Rare failures happen on demand</h3><p>The worst database bugs need bad luck, like a crash just as the network splits. We run whole Zeta clusters in a simulator that creates that bad luck constantly and checks that no data is lost. Any run can be repeated exactly.</p><small><b>Under the hood</b>Clock, disk and network are simulated around the real code, and one random seed decides everything.</small></div>
-      <div class="dv" aria-hidden="true"><div class="us"><h4>Usually</h4><div class="ev"><em>first run</em><span class="">crash</span><span class="">network split</span><span class="no">bug</span></div><div class="ev"><em>try again</em><span class="">crash</span><span class="dim">no bug?</span></div></div><div class="ze"><h4>Zeta</h4><div class="ev"><em>seed 8231</em><span class="">crash</span><span class="">network split</span><span class="no">bug</span></div><div class="ev"><em>seed 8231</em><span class="">crash</span><span class="">network split</span><span class="no">bug</span></div></div></div>
+      <div class="dt"><h3>One slow disk doesn't slow your writes</h3><p>Zeta keeps three copies of your data, and today the main one has a slow disk. Your app gets its answer as soon as any two copies are on disk. That's enough: if a machine is lost, another still has the write.</p><small><b>Under the hood</b>The Raft leader doesn't wait for its own disk once two followers have the write. A new leader always has it too.</small></div>
+      <div class="dv" aria-hidden="true"><div class="us"><h4>Usually<span>waits for the main disk</span></h4><div class="ln"><em>main disk</em><p><i class="s" style="left:0%;width:64%;--d:0s">slow today</i></p></div><div class="ln"><em>copy 1</em><p><i class="w" style="left:0%;width:22%;--d:0s"></i></p></div><div class="ln"><em>copy 2</em><p><i class="w" style="left:0%;width:30%;--d:0s"></i></p></div><div class="ln"><em>your app</em><p><i class="q" style="left:0%;width:64%;--d:0s">waiting</i><i class="a" style="left:65%;width:34%;--d:1s">saved ✓</i></p></div></div><div class="ze"><h4>Zeta<span>any two disks</span></h4><div class="ln"><em>main disk</em><p><i class="s" style="left:0%;width:64%;--d:0s">slow today</i></p></div><div class="ln"><em>copy 1</em><p><i class="z" style="left:0%;width:22%;--d:0s"></i></p></div><div class="ln"><em>copy 2</em><p><i class="z" style="left:0%;width:30%;--d:0s"></i></p></div><div class="ln"><em>your app</em><p><i class="q" style="left:0%;width:30%;--d:0s">waiting</i><i class="a" style="left:31%;width:34%;--d:0.5s">saved ✓</i></p></div></div></div>
     </div>
   </div>
+  <p class="sim"><b>Tested with failures on purpose.</b> The same code runs as whole clusters in a simulator that crashes machines, cuts networks and tears disk writes. Any run can be replayed exactly from its seed.</p>
   <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a> and the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">benchmarks</a>.</p>
   <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
 </div></section>
