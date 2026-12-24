@@ -583,7 +583,7 @@ pub(crate) fn target(ctx: &Ctx, raw: &Bytes) -> (Option<String>, Option<u32>) {
     (keyspace.take(), range)
 }
 
-/// Log a request that was slow, though not one that only waited for the
+/// Log, at DEBUG, a request that was slow, though not one that only waited for the
 /// timestamp it asked for. `raw` is the frame it came in, `code` the error it
 /// was answered with. At most one a second is logged, with how many were not:
 /// when all are slow, one explains the rest.
@@ -595,7 +595,7 @@ pub(crate) fn log_if_slow(
     code: Option<i32>,
     r: &Finished,
 ) {
-    if !r.slow() {
+    if !tracing::enabled!(tracing::Level::DEBUG) || !r.slow() {
         return;
     }
     let Some(skipped) = ctx.slow_log.allow() else {
@@ -609,7 +609,7 @@ pub(crate) fn log_if_slow(
         .took
         .saturating_sub(there.map_or(Duration::ZERO, |t| t.took));
     let ms = |d: Duration| (d.as_secs_f64() * 1e4).round() / 10.0;
-    tracing::info!(
+    tracing::debug!(
         op = metrics::OPS[op.min(metrics::INVALID)],
         keyspace,
         range,

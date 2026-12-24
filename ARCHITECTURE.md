@@ -270,7 +270,7 @@ its periodic work. The rest:
   answers a write with the times it took it, found it committed and applied
   it. A node that sends a request on puts the trace id in `Request.trace`, and
   gets the other node's stages back in `Response.timing`. A slow request is
-  logged from its timeline.
+  logged from its timeline, at DEBUG.
 - **Trace export** (`export.rs`, R-OBS-6): with a collector, a timeline also
   keeps spans, when each stage and part began and ended. The node that forwards
   a request gets the other node's spans back in `Response.timing`. Once a
@@ -279,7 +279,8 @@ its periodic work. The rest:
 - **Logs** (R-OBS-2): structured JSON lines on stderr, through `tracing`
   and a lossy background writer. `logs.rs` limits the lines that would
   repeat, and says once when the link to a node goes and comes, with a warning
-  if it stays away. The level is INFO, without a setting.
+  if it stays away. `--log-level` sets the level, for Zeta's own lines
+  below INFO only.
 - **Zone** (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or the zone label of the
   pod's Kubernetes node, read from the API server at startup.
 - **Deletions** (E-0228): a task adds up what the change feeds' deletions

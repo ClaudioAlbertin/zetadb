@@ -4462,6 +4462,7 @@ fn logged() -> &'static std::sync::Mutex<Vec<u8>> {
         tracing_subscriber::fmt()
             .json()
             .flatten_event(true)
+            .with_max_level(tracing::Level::DEBUG)
             .with_writer(|| To)
             .init();
     });

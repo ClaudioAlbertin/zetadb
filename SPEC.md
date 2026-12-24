@@ -1479,14 +1479,16 @@ The system tolerates, with no data loss:
     ERROR for what does. A line left out by a rate limit is counted, and an
     outage is logged when it starts and when it ends, not while it lasts.
     What happens in every restart, such as the loss of a connection to another
-    node, is a warning only once it lasts.
+    node, is a warning only once it lasts. The level is a setting, INFO by
+    default. DEBUG explains single requests, for a cluster without a trace
+    collector (E-0248).
 - **R-OBS-4** [PROPOSED] (E-0242) The time a request takes is measured by
   **stage**, each named for what the request waits for: pacing, the queue,
   commit, apply, the read, confirming the lease, a lock, a timestamp to be
   resolved, a keyspace to be installed, and the network to another node. The
   parts of a request that run side by side count one by one.
 - **R-OBS-5** [PROPOSED] (E-0242) A **slow request** is explained by the
-  logs alone, on every node it ran on. The line says which operation it was,
+  logs alone, at level DEBUG, on every node it ran on. The line says which operation it was,
   in which range, how long it took and in which stages, and, if another node
   ran it, how that node spent its time; a range that gave no answer in
   time is named. The lines of one request share a trace

@@ -578,7 +578,7 @@ logs(
 )
 logs(
     "All Logs",
-    "A `slow request` line links to its trace.",
+    "What the nodes did. A `slow request` line links to its trace: it needs `--log-level debug`.",
     '{job="zeta", instance=~"$node"}',
 )
 

@@ -7603,3 +7603,18 @@ Every line was held against the rule for its level. Most kept it; what changed:
   10 s, and storage work that keeps failing its error likewise.
 - **`slow request` stays INFO.** It explains one request, and one alone needs
   nobody. Whether many are slow is for the metrics to say.
+
+## E-0248 · 2026-12-24 · Decision · Slow requests are logged at DEBUG, and the level is a setting
+
+Affects: R-OBS-2, R-OBS-5, R-K8S-4. Reverses two points of E-0243 and E-0247:
+that the level has no setting, and that `slow request` is INFO.
+
+The owner asked why slow requests are logged at all when they can be traced.
+With a collector the line says less than the trace does, and of fewer requests:
+one a second, not fifty.
+
+- **It is DEBUG now**, for a cluster without a collector, where nothing else
+  explains a single slow request.
+- **`--log-level` turns it on**: `error`, `warn`, `info` (the default) or
+  `debug`. Without a setting a DEBUG line could never be read.
+- **DEBUG is Zeta's only.** The libraries stay at INFO: some log each packet.

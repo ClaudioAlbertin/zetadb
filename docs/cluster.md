@@ -82,6 +82,7 @@ Other flags:
 | `--peer-service SVC --cluster-size N [--pod-name NAME]` | Instead of `--id` and `--peers`, for a StatefulSet: the node's id and its peers' addresses follow from the pod's name (by default `HOSTNAME`) and the headless service. The chart sets these. |
 | `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in process memory, and each node writes and fsyncs it as soon as it can, at most about 1280 log writes behind (`zeta_log_unsynced_bytes`); from 512 behind, new writes are slowed (the stage `pacing` of `zeta_request_stage_duration_seconds`). Writes are much faster. A graceful stop (SIGTERM, as in a rolling restart) writes everything to disk first, waiting up to 5 seconds, and records that in a `CLEAN` file in the data directory; it loses nothing unless the disk fails to answer in time, when the next start is treated as unclean. Acknowledged writes can be lost when a majority fails at once and at least one of those nodes stops uncleanly (a crash, an OOM kill, `kill -9`, a power loss): with three nodes, one node crashing while another is down or cut off. After an unclean stop, a node takes no part in elections until it has caught up from the leader, and reports not ready meanwhile; if no leader comes for ten election timeouts it votes again, so that a cluster most of whose nodes crashed can recover, accepting the loss. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
 | `--trace-collector URL` | Send [traces](#traces) to the OpenTelemetry collector at this address, e.g. `http://collector:4318`; none by default. |
+| `--log-level LEVEL` | Write [log](#logs) lines of this level and above: `error`, `warn`, `info` (the default) or `debug`. |
 
 What a node takes on, and how long it keeps things. The defaults suit most
 clusters; nodes may differ while you change them with a rolling restart:
@@ -329,10 +330,10 @@ The levels say what to do:
   connects to a node or has `lost the connection to a node`, as in every
   restart, starts or stops `leading a range`, installs a copy of a
   range, changes a range's members, and stops.
+- `DEBUG`: why single requests were slow (below), for a cluster without a
+  [trace](#traces) collector. It is written only with `--log-level debug`.
 
-There is no setting for the level: nothing below `INFO` is written.
-
-A request that takes 100 ms or more is logged as `slow request`. Time spent
+A request that takes 100 ms or more is logged as `slow request`, at `DEBUG`. Time spent
 waiting for a timestamp that the reader asked for does not count. At most one a second is logged, and
 `skipped` says how many were not. The line has the operation (`op`), the
 `keyspace` and `range`, the time it took (`ms`) and what it was spent on
@@ -367,7 +368,7 @@ A request's node decides which are sent:
   appear within that trace: see `with_trace` in [Rust](client-rust.md#connecting) and
   `WithTrace` in [Go](client-go.md#connecting-contexts-and-deadlines);
 - those that are part of an application's trace that is not sampled, never;
-- of all others, up to 50 slow ones (100 ms or more, as in the log) and 5 more
+- of all others, up to 50 slow ones (100 ms or more) and 5 more
   each second.
 
 The collector is never waited for: if it is slow or away, traces are dropped and

@@ -76,15 +76,15 @@ services:
 
   zeta1:
     <<: *zeta
-    command: --id 1 --peers 1=zeta1:7400,2=zeta2:7400,3=zeta3:7400 --listen 0.0.0.0:7400 --admin 0.0.0.0:8400 --data /data --ranges 3 --cache-mb 64 --trace-collector http://tempo:4318
+    command: --id 1 --peers 1=zeta1:7400,2=zeta2:7400,3=zeta3:7400 --listen 0.0.0.0:7400 --admin 0.0.0.0:8400 --data /data --ranges 3 --cache-mb 64 --trace-collector http://tempo:4318 --log-level debug
 
   zeta2:
     <<: *zeta
-    command: --id 2 --peers 1=zeta1:7400,2=zeta2:7400,3=zeta3:7400 --listen 0.0.0.0:7400 --admin 0.0.0.0:8400 --data /data --ranges 3 --cache-mb 64 --trace-collector http://tempo:4318
+    command: --id 2 --peers 1=zeta1:7400,2=zeta2:7400,3=zeta3:7400 --listen 0.0.0.0:7400 --admin 0.0.0.0:8400 --data /data --ranges 3 --cache-mb 64 --trace-collector http://tempo:4318 --log-level debug
 
   zeta3:
     <<: *zeta
-    command: --id 3 --peers 1=zeta1:7400,2=zeta2:7400,3=zeta3:7400 --listen 0.0.0.0:7400 --admin 0.0.0.0:8400 --data /data --ranges 3 --cache-mb 64 --trace-collector http://tempo:4318
+    command: --id 3 --peers 1=zeta1:7400,2=zeta2:7400,3=zeta3:7400 --listen 0.0.0.0:7400 --admin 0.0.0.0:8400 --data /data --ranges 3 --cache-mb 64 --trace-collector http://tempo:4318 --log-level debug
 
   # Each kind of request in turn, two minutes each, for two hours. Then it
   # ends, as what it writes stays, and /data is in memory.

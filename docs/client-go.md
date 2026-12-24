@@ -120,9 +120,9 @@ share the original's connections and session; they are cheap.
 
 `WithTrace` makes requests part of a trace of the application's. If it is sampled
 and the cluster [exports traces](cluster.md#traces), each request appears in it,
-with what it spent its time on. When a request is slow, the nodes it ran on log
-where its time went, with the trace's id (see [Logs](cluster.md#logs)). With
-OpenTelemetry, for example:
+with what it spent its time on. With `--log-level debug`, the nodes that a slow
+request ran on also log where its time went, with the trace's id (see
+[Logs](cluster.md#logs)). With OpenTelemetry, for example:
 
 ```go
 of := trace.SpanContextFromContext(ctx)

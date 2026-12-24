@@ -6876,7 +6876,7 @@
    "id": 50,
    "type": "logs",
    "title": "All Logs",
-   "description": "A `slow request` line links to its trace.",
+   "description": "What the nodes did. A `slow request` line links to its trace: it needs `--log-level debug`.",
    "gridPos": {
     "x": 12,
     "y": 69,
