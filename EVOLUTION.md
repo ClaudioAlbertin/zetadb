@@ -7933,3 +7933,33 @@ as it did when all of them voted.
 **Readiness** asks only about the ranges a node is to hold, and only until it
 was ready once: a node with none to hold would otherwise turn unready when
 another node's removal gives it one.
+
+## E-0260 · 2026-12-24 · Fix · A range comes back from a snapshot no older than it left
+
+Affects: R-REPL-4c, E-0125, E-0251. Changes what an emptied range keeps on disk.
+
+A node that deletes its replica of a range writes a deletion over each record, at
+the record's own commit timestamp. Installing a snapshot over that is right as
+long as the snapshot is at least as new as what was deleted: each record then has
+a timestamp at or above anything older in the engine. E-0125 could rely on that,
+as a replica that lags is always behind its leader's snapshot. A replica that was
+deleted is not. Its successor may be sent a snapshot that the leader keeps for
+some seconds for whoever asks, made before the deleted replica's last entries.
+
+The versions those entries wrote, deletions among them, then hid records of the
+snapshot, until the new replica had applied the same entries again. Entries that
+depend on a hidden record did something else than on the other nodes: here a
+cross-range transaction found no trace of its first part, and left its locks for
+good.
+
+The emptied range now keeps the index it was at, and its next replica asks for a
+snapshot from there on. raft-rs has the means: a follower answers its leader with
+the index it needs. A snapshot already on its way is dropped.
+
+**Alternatives.** Dropping the range's files at once would need no such rule, but
+the newest files hold every range's records and would have to be rewritten while
+nothing may flush. Making leaders send only fresh snapshots is no guarantee: the
+deleted replica may have got its last entries from another leader.
+
+The simulator found it once replicas moved (seed 7), where it now also compares
+the locks of all replicas that applied the same entries, at every step.

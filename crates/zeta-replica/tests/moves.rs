@@ -597,3 +597,66 @@ fn members_known_early_do_not_hide_a_later_change() {
     }
     assert!(ran > 0, "never crashed with the members and no state");
 }
+
+/// A range that comes back to a node starts from a snapshot no older than
+/// what the node had: the deletions left from then would hide records of an
+/// older one, and entries that depend on those records would do something
+/// else than on the other nodes.
+// spec: R-REPL-4c, R-STOR-3, R-VER-6
+#[test]
+fn a_range_comes_back_no_older_than_it_left() {
+    let (spare, new) = (4 | 9 << SLOT_BITS, 3 | 9 << SLOT_BITS);
+    let mut c = Cluster::with_spare(4);
+    c.put(1, 1);
+    // The leader makes a snapshot, and keeps it a while for whoever asks.
+    assert!(c.at(4).assign(spare).unwrap());
+    c.change(MemberChange::AddLearner(spare));
+    c.run(5);
+    let l = c.leader();
+    let pinned = c.at(l).db().pinned_snapshot().unwrap();
+    // Record 2, only if record 1 is there; then delete record 1.
+    let put = WriteOp::Put {
+        keyspace: KS.into(),
+        pk: tuple![2u64],
+        value: vec![1],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let txn = Txn {
+        conditions: vec![TxnCondition {
+            keyspace: KS.into(),
+            target: Target::Pk(tuple![1u64]),
+            cond: Condition::Exists,
+        }],
+        ops: vec![put],
+    };
+    let delete = WriteOp::Delete {
+        keyspace: KS.into(),
+        pk: tuple![1u64],
+        cond: None,
+    };
+    for op in [BatchOp::Txn(txn), BatchOp::Write(delete)] {
+        c.at(l)
+            .propose(Proposal::Write(vec![(1, Prepared::new(op, None))]));
+        c.run(3);
+    }
+    assert_eq!((c.read(3, 1), c.read(3, 2)), (None, Some(1)));
+    let left_at = c.at(3).db().applied_index();
+    c.change(MemberChange::Remove(3));
+    c.at(3).retire().unwrap();
+    while !c.at(3).wiped() {
+        c.step();
+    }
+    assert!(c.at(3).db().wiped_at().unwrap() >= left_at);
+    assert_eq!(c.at(l).db().pinned_snapshot(), Some(pinned), "still kept");
+    assert!(c.at(3).assign(new).unwrap());
+    // It remembers after a restart too.
+    c.crash(3);
+    c.change(MemberChange::AddLearner(new));
+    c.run(20);
+    assert_eq!((c.read(3, 1), c.read(3, 2)), (None, Some(1)));
+    let (from, _) = c.at(3).db().last_snapshot().unwrap().unwrap();
+    assert!(from >= left_at, "from {from}, was at {left_at}");
+    assert_eq!(c.at(3).db().wiped_at().unwrap(), 0);
+}

@@ -200,6 +200,8 @@ const COMMIT_TS: &str = "commit_ts";
 /// history below it (R-STOR-4). Sorts after `COMMIT_TS`, so an install
 /// meets the snapshot's commit timestamp before it writes this.
 const HISTORY_FLOOR: &str = "history_floor";
+/// While the range is empty after [`Db::begin_wipe`]: the log index it was at.
+const WIPED_AT: &str = "wiped_at";
 /// A snapshot is pinned only while it is at least this far above the
 /// horizon (see [`crate::lsm::Lsm::pin`]).
 pub const PIN_MARGIN_MS: u64 = 5_000;

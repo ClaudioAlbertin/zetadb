@@ -736,8 +736,21 @@ impl Replica {
             applied_bytes: 0,
             out: Output::default(),
         };
+        r.ask_for_snapshot()?;
         r.fix_election_timeout();
         Ok(r)
+    }
+
+    /// Where the node held the range before, make this replica, still empty,
+    /// start from a snapshot no older than what was deleted then
+    /// ([`Db::wiped_at`]): it answers its leader with that index until one
+    /// arrives.
+    fn ask_for_snapshot(&mut self) -> io::Result<()> {
+        if self.active {
+            let from = self.db.wiped_at().map_err(io_err)?;
+            self.node.raft.pending_request_snapshot = from;
+        }
+        Ok(())
     }
 
     /// Whether this node holds a replica of the group.
@@ -841,6 +854,7 @@ impl Replica {
         self.durable_applied = 0;
         self.applied = 0;
         self.applied_bytes = 0;
+        self.ask_for_snapshot()?;
         self.fix_election_timeout();
         Ok(())
     }
@@ -1404,6 +1418,9 @@ impl Replica {
         let index = msg.get_snapshot().get_metadata().index;
         if msg.term < self.term() || snapshot_conf_index(msg.get_snapshot().get_data()).is_none() {
             return; // stale, or not ours: as if lost
+        }
+        if index < self.node.raft.pending_request_snapshot {
+            return; // made before its leader heard how new it must be
         }
         let term = msg.get_snapshot().get_metadata().term;
         if index <= self.node.raft.raft_log.committed

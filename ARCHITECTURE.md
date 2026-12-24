@@ -500,6 +500,13 @@ stateDiagram-v2
 `Db::set_held` says so to the threads that read: without a replica a `Db`
 answers nothing, not even while its records are still going.
 
+The deletions stay in the engine until merges drop them, and so do older
+versions of the records. A snapshot of the range must therefore be no older
+than what was deleted, or they would hide some of its records (E-0260). The
+empty state keeps the index that the range was at (`Db::wiped_at`), and a new
+replica asks its leader for a snapshot from there on, by raft-rs's own means
+(`pending_request_snapshot`).
+
 Which one a node holds is in the log (`KIND_REPLICA`). Once the log names
 one, the arguments the node starts with no longer matter; a place that never
 held one takes the id it is next opened with. Nothing in the server deletes a replica yet: moving them is

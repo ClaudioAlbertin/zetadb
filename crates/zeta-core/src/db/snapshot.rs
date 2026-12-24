@@ -10,7 +10,9 @@ use crate::lsm::ReadView;
 
 use super::meta::{load_catalog_version, load_directory};
 use super::nodes::load_nodes;
-use super::{APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, WriterState, load_state};
+use super::{
+    APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, WIPED_AT, WriterState, load_state, meta_u64_in,
+};
 
 impl Db {
     /// Scan this range's keys in `view` after `after`, in order, with each
@@ -134,21 +136,30 @@ impl Db {
     }
 
     /// Start deleting everything this range holds, with a shared engine:
-    /// the state to install is an empty one, at log index 0. Only the commit
-    /// timestamp stays: the range may come back to this node with the same
-    /// records, and what is written then must not lie below the deletions.
+    /// the state to install is an empty one, at log index 0. Two things stay,
+    /// as the range may come back to this node with the same records, and none
+    /// of them may lie below the deletions, which would hide it: the commit
+    /// timestamp, and the index the range was at ([`Db::wiped_at`]).
     /// [`Db::wipe_step`] fills the stage.
     pub fn begin_wipe(&self) -> SnapshotStage {
         // Invariant: only ranges of a shared engine leave a node.
         assert!(self.shared, "only a range of a shared engine is deleted");
         let mut stage = self.begin_snapshot_stage(0, 0);
         stage.commit_ts = stage.ts;
-        stage.overrides.push((
-            layout::meta_key(self.sys, COMMIT_TS),
-            stage.ts.to_be_bytes().to_vec(),
-        ));
+        for (name, v) in [(COMMIT_TS, stage.ts), (WIPED_AT, self.applied_index())] {
+            let key = layout::meta_key(self.sys, name);
+            stage.overrides.push((key, v.to_be_bytes().to_vec()));
+        }
         stage.overrides.sort();
         stage
+    }
+
+    /// The log index that the range was at when it was deleted from this node
+    /// ([`Db::begin_wipe`]), 0 once it holds something again. Only a snapshot
+    /// from there on may be installed: the engine still holds deletions from
+    /// up to that index, and they would hide records of an older one.
+    pub fn wiped_at(&self) -> Result<u64> {
+        meta_u64_in(&self.store.read(), self.sys, WIPED_AT)
     }
 
     /// Delete about `keys` more of the range's keys in `stage`

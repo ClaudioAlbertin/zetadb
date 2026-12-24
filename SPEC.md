@@ -1243,7 +1243,8 @@ The system tolerates, with no data loss:
     bounded part at a time. It never takes up that identity again, nor an
     older one, so a replica that deleted its votes cannot vote again. It may
     later take up a newer replica of the same range, which starts empty and
-    joins as any other.
+    joins as any other, but from a snapshot no older than the state it
+    deleted (E-0260).
 - **R-HA-2** **Leaseholder reads.** Each range has a leaseholder, normally the
   same node as the Raft leader. It serves `strong` reads (R-CONS-1)
   locally, without a consensus round. The lease relies on a bounded
