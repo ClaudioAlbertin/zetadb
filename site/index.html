@@ -16,6 +16,7 @@
 --sans:'Inter',system-ui,sans-serif;--mono:'JetBrains Mono',ui-monospace,Menlo,monospace}
 *{box-sizing:border-box;margin:0}
 html{scroll-behavior:smooth;background:var(--bg)}
+body{text-wrap:pretty}h1,h2,h3{text-wrap:balance}
 body{background:var(--bg);color:var(--paper);font:400 16px/1.65 var(--sans);-webkit-font-smoothing:antialiased}
 a{color:inherit}
 .wrap{max-width:1040px;margin:0 auto;padding:0 28px}
@@ -44,6 +45,7 @@ h1 em{font-style:normal;color:var(--acc)}
 .btn.p{background:var(--paper);color:var(--bg);border-color:var(--paper)}
 .btn:hover{border-color:var(--paper)}
 .btn svg{width:17px;height:17px;fill:currentColor}
+@media(max-width:620px){.cta .gh{display:none}}
 
 section{padding:84px 0;border-top:1px solid var(--line)}
 section .wrap{position:relative}
@@ -158,9 +160,9 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .perf{margin-top:36px;background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:24px}
 .sc{display:block;width:100%;height:auto}
 .sc .gl{stroke:#1f2430}.sc .ax{stroke:#3a4152}.sc .ld{stroke:#4a5163}.sc .far{fill:none;stroke:#7d8396;stroke-width:1.25;stroke-linecap:round;stroke-linejoin:round}
-.sc text{font:12px Inter,system-ui,sans-serif;fill:#7d8396}
+.sc text{font:12px Inter,system-ui,sans-serif;fill:#7d8396}.sc .tt{fill:#b4b9c5}.sc .hint{fill:#7d8396}
 .sc .pt text{fill:#b4b9c5;paint-order:stroke;stroke:var(--bg2);stroke-width:4px;stroke-linejoin:round}.sc .pt .nt{fill:#7d8396;font-size:11px}.sc .pt.z text{fill:#F3F1EC;font-weight:600}
-.wk{display:flex;gap:4px;margin:0 0 6px -10px;overflow-x:auto;scrollbar-width:none}
+.wk{display:flex;gap:4px;margin:0 0 24px -10px;overflow-x:auto;scrollbar-width:none}
 .wk::-webkit-scrollbar{display:none}
 .wk button{flex:none;white-space:nowrap;font:500 13px var(--sans);background:none;color:var(--mute);border:0;border-radius:6px;padding:5px 10px;cursor:pointer}
 .wk button:hover{color:var(--paper)}
@@ -173,7 +175,7 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .perf .tabs button[aria-pressed=true]{background:none;color:var(--paper);border-bottom-color:var(--acc)}
 .perf{position:relative}
 .perf #pclg{position:absolute;top:0;right:24px;height:51px;align-items:center}
-@media(max-width:860px){.perf #pclg{position:static;height:auto;margin:-4px 0 14px}.perf .tabs button{padding:15px 8px 13px;font-size:13.5px}}
+@media(max-width:860px){.perf #pclg{position:static;height:auto;margin:0 0 18px}.perf .tabs button{padding:15px 8px 13px;font-size:13.5px}}
 .lg{display:flex;flex-wrap:wrap;gap:16px;font:500 12.5px var(--sans);color:var(--mute)}
 .lg i{display:inline-block;width:14px;height:8px;margin-right:7px;vertical-align:middle;border-radius:2px}
 .pr{display:grid;grid-template-columns:200px minmax(0,1fr) 92px;gap:16px;align-items:center;padding:13px 0;border-top:1px solid var(--line)}
@@ -198,7 +200,8 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .pf p{font-size:14.5px;color:var(--mute)}
 .note{font-size:13.5px;color:var(--dim);margin-top:16px;max-width:52em}
 .note a{color:var(--mute)}
-canvas.tr{width:100%;height:150px;display:block;background:var(--bg);border:1px solid var(--line);border-radius:8px}
+.lat{position:relative;height:210px}
+.lat canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 .list{list-style:none;padding:0;margin-top:4px}
 .list li{color:var(--mute);padding:9px 0 9px 22px;position:relative}
 .list li::before{content:"";position:absolute;left:0;top:21px;width:10px;height:2px;background:var(--acc)}
@@ -235,15 +238,22 @@ details .in{padding:20px 22px 22px}
 .say b{display:block;font:600 19px/1.35 var(--sans);letter-spacing:-.01em}
 .say span{font-size:14.5px;color:var(--mute)}
 .sis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;padding:14px 24px 18px}
-.si{display:flex;align-items:center;gap:14px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:12px 14px}
+.si{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:12px 14px}
 .si>div{flex:1;min-width:0}
 .si svg{flex:none;width:36px;height:42px}
 .si .fr{fill:var(--bg2);stroke:#4a5163;stroke-width:1.5}.si .sv{fill:#222836}.si .vt{stroke:#4a5163;stroke-width:1.5;stroke-linecap:round}.si .le{fill:var(--ok)}
-.si.lead .fr{stroke:var(--acc)}
+.si.on{border-color:rgba(111,211,160,.45);background:linear-gradient(rgba(111,211,160,.08),rgba(111,211,160,.03)),var(--bg)}.si.on .ro{color:var(--ok)}.si.on .fr{stroke:rgba(111,211,160,.6)}
+.si.wait{border-color:rgba(236,212,92,.55);background:linear-gradient(rgba(236,212,92,.08),rgba(236,212,92,.03)),var(--bg)}.si.wait .ro{color:#ecd45c}.si.wait .fr{stroke:rgba(236,212,92,.6)}.si.wait .le{fill:#ecd45c}.si.wait .ks li{border-color:rgba(236,212,92,.35);color:#d9c875}
+.si.bad{border-color:#f0a24a;background:linear-gradient(rgba(240,160,74,.16),rgba(240,160,74,.06)),var(--bg)}.si.bad .ro{color:#f0a24a}.si.bad .le{fill:#f0a24a}
+.si.sync{border-color:rgba(76,111,255,.5)}.si.sync .ro{color:#8ea3ff}.si.sync .le{fill:var(--acc)}.si.sync .ks{opacity:.75}
+.ks .el{border-color:var(--acc);border-style:dashed;color:var(--mute)}
 .si.off svg{opacity:.55}.si.off .le{fill:var(--bad)}
 .si b{display:block;font-weight:500;font-size:15.5px}
 .si .ro{display:block;font-size:13.5px;color:var(--mute)}
-.si.lead{border-color:var(--acc)}.si.lead .ro{color:var(--acc2)}
+.ks{list-style:none;padding:0;margin:0;flex:1 0 100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.ks li{font:12.5px/1 var(--mono);text-align:center;padding:6px 2px;border-radius:6px;border:1px solid var(--line);color:var(--dim)}
+.ks .ld{background:rgba(75,107,251,.2);border-color:var(--acc);color:var(--paper)}
+.si.off .ks{opacity:.5}
 .si.off{border-style:dashed;background:none}.si.off b{color:var(--dim)}.si.off .ro{color:var(--bad)}
 .si button{flex:none;font:500 13px var(--sans);color:var(--paper);background:rgba(243,241,236,.06);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
 .si button:hover{border-color:var(--mute)}
@@ -252,10 +262,10 @@ details .in{padding:20px 22px 22px}
 .does div+div{border-top:1px solid var(--line)}
 .does dt{font-weight:500;font-size:15px}
 .does dt::before{content:"✓";display:inline-block;width:24px;color:var(--ok)}
-.does .no dt::before{content:"–";color:var(--str)}
+.does .part dt::before{color:#ecd45c}.does .no dt::before{content:"–";color:var(--bad)}
 .does dd{font-size:14.5px;color:var(--mute);min-height:1.65em}
-@media(max-width:860px){.si{flex-direction:column;align-items:flex-start;gap:8px}}
-@media(max-width:620px){.say{padding:16px 16px 0}.say b{min-height:2.7em}.sis{gap:8px;padding:12px 16px 14px}.si{padding:12px 6px 8px;align-items:center;text-align:center}.si button{padding:6px 0;width:100%;font-size:12px;white-space:nowrap}.does{padding:4px 16px}.does div{grid-template-columns:1fr}.does dd{padding-left:24px;min-height:3.3em}}
+@media(max-width:860px){.si{gap:8px 10px}.si button{order:3;flex:1 0 100%}}
+@media(max-width:620px){.si>div{width:100%}.si .ro{font-size:12px;line-height:1.7;white-space:nowrap;margin:0 -5px}.say{padding:16px 16px 0}.say b{min-height:2.7em}.sis{gap:8px;padding:12px 16px 14px}.si{padding:12px 6px 8px;flex-direction:column;text-align:center}.si .ks{flex:none;width:100%;grid-template-columns:1fr;gap:4px}.si .ks li{padding:4px 2px}.si button{flex:none;padding:6px 0;width:100%;font-size:12px;white-space:nowrap}.does{padding:4px 16px}.does div{grid-template-columns:1fr}.does dd{padding-left:24px;min-height:3.3em}}
 .rel .list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 44px;margin-top:22px}
 @media(max-width:760px){.rel .list{grid-template-columns:1fr}}
 
@@ -284,22 +294,43 @@ details .in{padding:20px 22px 22px}
 .eng div{padding:15px 0;border-top:1px solid var(--line)}
 .eng b{font:600 15.5px var(--sans);display:block;margin-bottom:2px}
 .eng span{color:var(--mute);font-size:14.5px}
+
 .more{font-size:14.5px;color:var(--mute);margin-top:24px}
 .more a{color:var(--paper);text-decoration-color:rgba(76,111,255,.6);text-underline-offset:3px}
 
-.chips{display:flex;flex-wrap:wrap;gap:10px;margin-top:28px}
-.chip{font-size:14px;color:var(--mute);border:1px solid var(--line);border-radius:99px;padding:6px 14px;background:var(--bg2)}
-.chip::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:#3a4152;margin-right:8px}
-.chip.on{color:var(--paper);border-color:rgba(111,211,160,.4)}
-.chip.on::before{background:var(--ok)}
-.chip.wip{color:var(--paper);border-color:rgba(76,111,255,.5)}
-.chip.wip::before{background:var(--acc)}
-.legend{font:400 12.5px var(--sans);color:var(--dim);margin-top:14px}
+.road{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:40px}
+.road>div{position:relative;padding:22px 24px 0 0;border-top:2px solid var(--line)}
+.road>div::before{content:"";position:absolute;top:-7px;left:0;width:12px;height:12px;box-sizing:border-box;border-radius:50%;border:2px solid #4a5163;background:var(--bg)}
+.road .on{border-top-color:var(--ok)}.road .on::before{border-color:var(--ok);background:var(--ok)}
+.road .wip{border-top-color:var(--acc);border-top-style:dashed}.road .wip::before{border-color:var(--acc);background:var(--acc)}
+.road b{font-weight:600;font-size:16.5px}
+.road ul{list-style:none;padding:0;margin:8px 0 0;color:var(--mute);font-size:15px;line-height:1.85}
+@media(max-width:760px){.road{grid-template-columns:1fr;margin-top:30px}.road>div{border-top:0;border-left:2px solid var(--line);padding:0 0 24px 22px}.road>div:last-child{padding-bottom:0}.road>div::before{top:5px;left:-7px}.road .on{border-left-color:var(--ok)}.road .wip{border-left-color:var(--acc);border-left-style:dashed}}
 footer{position:relative;border-top:1px solid var(--line);padding:56px 0 64px;color:var(--dim);font-size:14px;overflow:hidden}
 footer .wrap{position:relative;display:flex;gap:24px;align-items:center;flex-wrap:wrap}
 footer .mark{height:32px}
 footer a{color:var(--mute)}
 footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
+/* small motions, each showing what changed */
+@media(prefers-reduced-motion:no-preference){
+  #pcr .t i{transform-origin:0 50%}
+  #pcr.wait .t i{transform:scaleX(0)}
+  #pcr.go .t i{animation:grow .7s cubic-bezier(.2,.7,.2,1) backwards}
+  #pcr.go .pr:nth-child(2) i{animation-delay:.05s}#pcr.go .pr:nth-child(3) i{animation-delay:.1s}#pcr.go .pr:nth-child(4) i{animation-delay:.15s}#pcr.go .pr:nth-child(5) i{animation-delay:.2s}#pcr.go .pr:nth-child(6) i{animation-delay:.25s}
+  #pcr.go .pt{animation:show .45s ease-out backwards;transform-box:fill-box;transform-origin:50% 50%}
+  .si,.si svg,.ks,.ks li,.does>div{transition:opacity .4s,background-color .4s,border-color .4s,color .4s}
+  .si .le{transition:fill .4s}.si .fr{transition:stroke .4s}
+  .ks .ld{animation:lead .9s ease-out}
+  .si.bad{animation:shaky 1.3s ease-in-out infinite}
+  .si.bad .le{animation:flick .9s steps(1) infinite}.si.bad .le:nth-of-type(2){animation-delay:-.35s}.si.bad .le:nth-of-type(3){animation-delay:-.6s}
+  .si.sync .le{animation:soft 1s ease-in-out infinite alternate}.ks .el{animation:soft .6s ease-in-out infinite alternate}
+}
+@keyframes grow{from{transform:scaleX(0)}}
+@keyframes show{from{opacity:0;transform:translateY(6px)}}
+@keyframes shaky{0%,100%{box-shadow:0 0 0 0 rgba(240,180,90,0)}50%{box-shadow:0 0 0 4px rgba(240,180,90,.22)}}
+@keyframes flick{0%,100%{opacity:1}20%{opacity:.15}35%{opacity:1}60%{opacity:.25}70%{opacity:1}}
+@keyframes soft{from{opacity:.45}to{opacity:1}}
+@keyframes lead{from{box-shadow:0 0 0 0 rgba(76,111,255,.55)}to{box-shadow:0 0 0 8px rgba(76,111,255,0)}}
 .rv{opacity:0;transform:translateY(14px);transition:opacity .6s,transform .6s}
 .rv.in{opacity:1;transform:none}
 :focus-visible{outline:2px solid var(--acc);outline-offset:3px}
@@ -341,7 +372,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 </svg></div>
   <h1>Predictably fast. <em>Hard to break.</em></h1>
   <p class="lede">Zeta is a distributed key-value database built for high throughput and low, steady latency. Every write is on disk in several data centers before it's confirmed, and nothing one client does can stall the rest.</p>
-  <div class="cta"><a class="btn p" href="#model">See how it works</a><a class="btn" href="#performance">See the numbers</a><a class="btn" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>View on GitHub</a></div>
+  <div class="cta"><a class="btn p" href="#model">See how it works</a><a class="btn" href="#performance">See the numbers</a><a class="btn gh" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>View on GitHub</a></div>
   <div class="mini">
     <div><b>Fast, and stays fast</b><span>High throughput, a flat tail. No query, client or maintenance job can drag the rest down.</span></div>
     <div><b>Nothing lost</b><span>Synchronous replication across zones or regions, with automatic failover.</span></div>
@@ -512,8 +543,8 @@ for ev, err := range sub.Events(ctx) {
 
   <div class="row3" style="margin-top:28px">
     <div class="pf"><div class="x">45×</div><h3>Steady under contention</h3><p>p99 of 8.5 ms against 388 ms, for transactions on records that many clients update at once.</p></div>
-    <div class="pf"><div class="x">3.3×</div><h3>More in flight</h3><p>Inserts when each connection carries 16 requests at once, like a busy service's. From an earlier run, December 18.</p></div>
-    <div class="pf"><div class="x">16×</div><h3>With three copies</h3><p>The same transactions on three nodes, each write confirmed by a majority.</p></div>
+    <div class="pf"><div class="x">16×</div><h3>With three copies</h3><p>Throughput of the same transactions on three nodes, each write confirmed by a majority.</p></div>
+    <div class="pf"><div class="x">3.9×</div><h3>Updates, three copies</h3><p>13.0&nbsp;k updates per second against 3.3&nbsp;k, also on three nodes with a majority.</p></div>
   </div>
 
   <div class="also a4">
@@ -540,7 +571,7 @@ for ev, err := range sub.Events(ctx) {
   <div class="split">
     <div class="lab" id="tl">
       <h3>Latency over time</h3>
-      <canvas class="tr" id="tlc" aria-label="Illustration of latency over time"></canvas>
+      <div class="lat" role="img" aria-label="Illustration: a typical database's latency jumps during an unindexed query, a stalled client and maintenance, while Zeta's stays flat."><canvas></canvas></div>
       <div class="lg"><span><i style="background:#9AA0AE"></i>a typical database</span><span><i style="background:#4C6FFF"></i>Zeta</span></div>
       <div class="cap" style="font-size:12.5px;color:var(--dim);margin:0">An illustration, not measured data.</div>
     </div>
@@ -560,11 +591,11 @@ for ev, err := range sub.Events(ctx) {
   <div class="rel">
     <div class="model" id="rep">
       <div class="say"><b></b><span></span></div>
-      <div class="sis"><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site A</b><span class="ro"></span></div><button type="button">Take offline</button></div><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site B</b><span class="ro"></span></div><button type="button">Take offline</button></div><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site C</b><span class="ro"></span></div><button type="button">Take offline</button></div></div>
+      <div class="sis"><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site A</b><span class="ro"></span></div><button type="button">Take offline</button><ul class="ks"><li>users</li><li>orders</li><li>events</li></ul></div><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site B</b><span class="ro"></span></div><button type="button">Take offline</button><ul class="ks"><li>users</li><li>orders</li><li>events</li></ul></div><div class="si"><svg viewBox="0 0 36 42" aria-hidden="true"><rect class="fr" x="1" y="1" width="34" height="40" rx="4"/><rect class="sv" x="6" y="6" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="10" r="1.6"/><path class="vt" d="M17 10h9"/><rect class="sv" x="6" y="17" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="21" r="1.6"/><path class="vt" d="M17 21h9"/><rect class="sv" x="6" y="28" width="24" height="8" rx="1.5"/><circle class="le" cx="10.5" cy="32" r="1.6"/><path class="vt" d="M17 32h9"/></svg><div><b>Site C</b><span class="ro"></span></div><button type="button">Take offline</button><ul class="ks"><li>users</li><li>orders</li><li>events</li></ul></div></div>
       <dl class="does"><div><dt>Writes</dt><dd></dd></div><div><dt>Reads</dt><dd></dd></div><div><dt>Follower reads</dt><dd></dd></div></dl>
     </div>
     <ul class="list">
-      <li><b>No data loss.</b> Every confirmed write survives the loss of a site, for an RPO of zero.</li>
+      <li><b>No data loss.</b> Confirmed writes survive any number of sites going offline, and losing one of them for good. That's an RPO of zero.</li>
       <li><b>Failover in a second or two.</b> The other sites elect a new leader by themselves, so your RTO doesn't depend on waking anyone.</li>
       <li><b>Current by default.</b> Reads return the latest value, also right after a failover. Only follower reads can be behind, and you choose those.</li>
       <li><b>Damaged data repairs itself.</b> Checksums catch corruption before it reaches you, and a good copy replaces the bad one.</li>
@@ -609,11 +640,12 @@ for ev, err := range sub.Events(ctx) {
 <section id="status"><div class="wrap">
   <div class="eyebrow">Status</div>
   <h2>Early days, moving fast.</h2>
-  <p class="sub">Not production-ready yet. Today a cluster runs on one or three nodes, each holding every range. Next: ranges that split and move on their own, so capacity grows with every node.</p>
-  <div class="chips">
-    <span class="chip on">Storage engine</span><span class="chip on">Replication and failover</span><span class="chip on">Transactions</span><span class="chip on">Read modes</span><span class="chip on">Change feeds</span><span class="chip on">Rust and Go clients</span><span class="chip wip">Kubernetes</span><span class="chip">Range splits and rebalancing</span><span class="chip">Backups</span>
+  <p class="sub">Zeta isn't ready for production yet. Today it runs on one or three nodes, and each holds all the data. The next big step is to split and move data automatically, so that every node you add brings capacity.</p>
+  <div class="road">
+    <div class="on"><b>Works today</b><ul><li>Replication and failover</li><li>Transactions and change feeds</li><li>Rust and Go clients</li></ul></div>
+    <div class="wip"><b>In progress</b><ul><li>Running on Kubernetes</li><li>Operating tools and metrics</li></ul></div>
+    <div><b>Next</b><ul><li>Automatic splits and rebalancing</li><li>Authentication and encryption</li><li>Backups</li></ul></div>
   </div>
-  <p class="legend">Green: working. Blue: in progress. Grey: planned.</p>
   <p class="more">Try it with the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/cluster.md">cluster guide</a>, or follow the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ROADMAP.md">roadmap</a>.</p>
 </div></section>
 
@@ -645,7 +677,9 @@ for ev, err := range sub.Events(ctx) {
     function show(k){var w=ways[k];
       m.setAttribute('data-w',k);
       bs.forEach(function(b,i){b.setAttribute('aria-pressed',i===k)});
+      var was=trs.map(function(r){return r.getBoundingClientRect().top});
       w.s.forEach(function(i){body.appendChild(trs[i])});
+      if(!RM&&body.animate)trs.forEach(function(r,i){var d=was[i]-r.getBoundingClientRect().top;if(d)r.animate([{transform:'translateY('+d+'px)'},{transform:'none'}],{duration:350,easing:'cubic-bezier(.2,.7,.2,1)'})});
       trs.forEach(function(r,i){r.classList.toggle('on',w.on.indexOf(i)>=0)});
       $('.scroll',m).scrollLeft=k===2?999:0;$('#dmc').innerHTML=hl(w.c);$('#dmt').textContent=w.t;$('#dmo').textContent=w.o}
     bs.forEach(function(b,i){b.onclick=function(){show(i)}});show(0)})();
@@ -659,7 +693,7 @@ for ev, err := range sub.Events(ctx) {
       h+='<div class="pr"><div class="w">'+w[0]+'<small>'+w[1]+'</small></div><div class="bars">'
         +'<div class="br z"><div class="t"><i style="width:'+(z/mx*100)+'%"></i></div><span>'+fmt(z,lat)+'</span></div>'
         +'<div class="br"><div class="t"><i style="width:'+(p/mx*100)+'%"></i></div><span>'+fmt(p,lat)+'</span></div></div>'
-        +'<div class="x'+(lo?' lo':'')+'">'+r.toFixed(1)+'×<small>'+(lo?'Postgres ahead':(lat?'lower':'throughput'))+'</small></div></div>'});
+        +'<div class="x'+(lo?' lo':'')+'">'+(r<10?r.toFixed(1):Math.floor(r))+'×<small>'+(lo?'Postgres ahead':(lat?'lower':'throughput'))+'</small></div></div>'});
     $('#pcr').innerHTML=h+'<p class="note">Bars start at zero. Each workload has its own scale, so compare bars within a row.</p>'}
   /* every system: throughput against p99, on linear axes from zero */
   var S={'Transactions on hot records':[['Zeta',18.3,8.5],['Postgres',2.0,388,'select for update'],['Postgres',1.9,136,'advisory locks'],['Postgres',0.6,759,'serializable'],['MariaDB',5.2,47],['Redis',5.9,18],['SQLite',1.0,1660],['TiKV',0.3,2630]],
@@ -673,7 +707,7 @@ for ev, err := range sub.Events(ctx) {
   var wcur='Transactions on hot records';
   function axis(mx,k){var p=Math.pow(10,Math.floor(Math.log10(mx/k))),st=[1,2,2.5,5,10].map(function(m){return m*p}).filter(function(v){return v*k>=mx})[0],n=Math.ceil(mx/st-1e-9),t=[];for(var i=0;i<=n;i++)t.push(+(st*i).toPrecision(6));return t}
   function scatter(){
-    var sl0=$('#pcr .wk')?$('#pcr .wk').scrollLeft:0,pts=S[wcur],VW=Math.max(280,Math.min(960,$('#pcr').clientWidth)),nar=VW<600,VH=nar?340:380,L=nar?42:46,R=nar?14:24,T=36,B=48;
+    var sl0=$('#pcr .wk')?$('#pcr .wk').scrollLeft:0,pts=S[wcur],VW=Math.max(280,Math.min(960,$('#pcr').clientWidth)),nar=VW<600,VH=nar?330:370,L=nar?62:70,R=nar?14:24,T=12,B=56;
     /* a p99 over six times the median would flatten the rest: it gets an arrow at the edge, with its value */
     var ls=pts.map(function(q){return q[2]}).sort(function(a,b){return a-b}),md=(ls[(ls.length-1)>>1]+ls[ls.length>>1])/2,far=function(q){return q[2]>6*md},some=pts.some(far);
     var xt=axis(Math.max.apply(0,pts.map(function(q){return q[1]}))*1.04,nar?4:6),yt=axis(Math.max.apply(0,pts.filter(function(q){return !far(q)}).map(function(q){return q[2]}))*(some?1.2:1.04),5),xm=xt[xt.length-1],ym=yt[yt.length-1];
@@ -682,8 +716,8 @@ for ev, err := range sub.Events(ctx) {
     h+='<svg class="sc" viewBox="0 0 '+VW+' '+VH+'" role="img" aria-label="Throughput against p99 latency for every system, '+wcur+'">';
     xt.forEach(function(v){h+='<line class="'+(v?'gl':'ax')+'" x1="'+X(v)+'" x2="'+X(v)+'" y1="'+T+'" y2="'+(VH-B)+'"/><text x="'+X(v)+'" y="'+(VH-B+18)+'" text-anchor="middle">'+v+(v?'k':'')+'</text>'});
     yt.forEach(function(v){h+='<line class="'+(v?'gl':'ax')+'" x1="'+L+'" x2="'+(VW-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'"/><text x="'+(L-9)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+v.toLocaleString('en')+'</text>'});
-    h+='<text x="'+((L+VW-R)/2)+'" y="'+(VH-6)+'" text-anchor="middle">'+(nar?'throughput per second (more is better)':'throughput, operations per second (more is better)')+'</text>';
-    h+='<text x="0" y="14">p99 latency, milliseconds (less is better)</text>';
+    h+='<text class="tt" x="'+((L+VW-R)/2)+'" y="'+(VH-6)+'" text-anchor="middle">'+(nar?'Throughput per second':'Throughput, operations per second')+'<tspan class="hint" dx="8">more is better</tspan></text>';
+    h+='<text class="tt" transform="translate(12 '+((T+VH-B)/2)+') rotate(-90)" text-anchor="middle">p99 latency, milliseconds<tspan class="hint" dx="8">less is better</tspan></text>';
     /* labels: beside the dot if there is room, else above it, higher up with a line to the dot */
     var dots=pts.map(function(q){return [X(q[1]),far(q)?T+8:Y(q[2])]}),boxes=[];
     function ov(a,b){return Math.max(0,Math.min(a[2],b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[3],b[3])-Math.max(a[1],b[1]))}
@@ -699,62 +733,104 @@ for ev, err := range sub.Events(ctx) {
       c.forEach(function(cc,n){var o=cost([cc[0]-2,cc[1],cc[0]+w+2,cc[1]+14])+n*.01;if(o<best){best=o;k=n}});
       var bx=c[k][0],by=c[k][1];boxes.push([bx-3,by-1,bx+w+3,by+15]);if(k>2){boxes.push([x-1,by+15,x+1,y]);h+='<line class="ld" x1="'+x+'" x2="'+x+'" y1="'+(by+16)+'" y2="'+y+'"/>'}
       out+='<g class="pt'+(z?' z':'')+'"><title>'+q[0]+(nt?', '+nt:'')+': '+fmt(q[1])+', p99 '+fmt(q[2],1)+'</title><circle cx="'+x+'" cy="'+y+'" r="14" fill="transparent"/><circle cx="'+x+'" cy="'+y+'" r="'+(z?7:5)+'" fill="'+(z?'#4C6FFF':'#7d8396')+'" stroke="#12151c" stroke-width="2"/><text x="'+bx+'" y="'+(by+11)+'">'+q[0]+(nt?'<tspan class="nt" dx="6">'+nt+'</tspan>':'')+'</text></g>'});
-    $('#pcr').innerHTML=h+out+'</svg>'+(some?'<p class="note">↑ Too slow for this scale: the arrow gives the actual p99.</p>':'');
-    $$('#pcr .wk button').forEach(function(b){b.onclick=function(){wcur=b.textContent;scatter()}});$('#pcr .wk').scrollLeft=sl0}
+    $('#pcr').innerHTML=h+out+'</svg>'+(some?'<p class="note">↑ Off the scale: the label gives the actual p99.</p>':'');
+    $$('#pcr .wk button').forEach(function(b){b.onclick=function(){wcur=b.textContent;$('#pcr').classList.add('go');scatter()}});$('#pcr .wk').scrollLeft=sl0}
   var lg0=$('#pclg').innerHTML;
   function view(m){if(m==='both'){press(pb,'p',m);$('#pclg').innerHTML='<span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i>others, one node each</span>';scatter()}else{$('#pclg').innerHTML=lg0;pc(m)}}
-  pb.forEach(function(b){b.onclick=function(){view(b.dataset.p)}});pc('ops');
-  addEventListener('resize',function(){if($('#pcr .sc'))scatter()});
+  pb.forEach(function(b){b.onclick=function(){$('#pcr').classList.remove('wait');$('#pcr').classList.add('go');view(b.dataset.p)}});pc('ops');
+  addEventListener('resize',function(){if($('#pcr .sc')){$('#pcr').classList.remove('go');scatter()}});
+  if(!RM&&'IntersectionObserver' in window){var pr=$('#pcr');pr.classList.add('wait');
+    new IntersectionObserver(function(es,o){if(es[es.length-1].isIntersecting){pr.classList.remove('wait');pr.classList.add('go');o.disconnect()}},{threshold:.2}).observe(pr)}
 
-  /* reliability: which sites are up decides what works */
-  (function(){var m=$('#rep'),el=[].slice.call($$('.si',m)),dd=$$('.does dd',m),up=[1,1,1],lead=0,
-      had=[0,1,2]; /* the sites that were up when a majority last was: one of them has every confirmed write */
+  /* reliability: which sites are up decides what works. A change plays out in stages: a site gets unstable (not after a click, which takes it offline at once), goes offline, and another takes over;
+     on its return it catches up, then leads again. up is what was asked for, vis what each site shows, lead who leads each keyspace (-1: nobody yet) */
+  (function(){var m=$('#rep'),el=[].slice.call($$('.si',m)),dd=$$('.does dd',m),ks=['users','orders','events'],up=[1,1,1],vis=['on','on','on'],lead=[0,1,2],timer=0;
+    var RO={on:'online',bad:'unstable',off:'offline',sync:'catching up'};
+    function which(f){return [0,1,2].filter(f)}
     function names(l){return l.map(function(i){return 'ABC'[i]}).join(' and ')}
     function draw(){
-      var on=[0,1,2].filter(function(i){return up[i]}),off=[0,1,2].filter(function(i){return !up[i]}),ok=on.length>1,moved=false;
-      if(ok){if(!up[lead]||had.indexOf(lead)<0){lead=on.filter(function(i){return had.indexOf(i)>=0})[0];moved=true}had=on}
-      el.forEach(function(e,i){e.className='si'+(!up[i]?' off':ok&&i===lead?' lead':'');
-        $('.ro',e).textContent=!up[i]?'offline':!ok?'waiting':i===lead?'leader':'follower';
+      var on=which(function(i){return vis[i]==='on'||vis[i]==='bad'}),off=which(function(i){return on.indexOf(i)<0}),bad=which(function(i){return vis[i]==='bad'}),sync=which(function(i){return vis[i]==='sync'}),ok=on.length>1,vote=ok&&lead.indexOf(-1)>=0;
+      el.forEach(function(e,i){e.className='si '+(vis[i]==='on'&&!ok?'wait':vis[i]);$('.ro',e).textContent=vis[i]==='on'&&!ok?'follower reads':RO[vis[i]];
+        var mine=ks.filter(function(_,k){return ok&&lead[k]===i});
+        [].forEach.call($$('.ks li',e),function(c,k){c.className=ok&&lead[k]===i?'ld':ok&&lead[k]<0&&on.indexOf(i)>=0?'el':''});
+        $('.ks',e).setAttribute('aria-label',mine.length?'Keyspaces here. This site leads '+mine.join(' and '):'Keyspaces here. This site leads none');
         var b=$('button',e);b.textContent=up[i]?'Take offline':'Bring back';b.setAttribute('aria-label',b.textContent+': site '+'ABC'[i])});
-      var L='Site '+'ABC'[lead],say=$('.say',m);
-      $('b',say).textContent=off.length===0?'Your data is in three places. Take one offline.':off.length===1?'Site '+names(off)+' is gone. Nothing is lost, and your app carries on.':off.length===2?'Only one site is left. Zeta pauses, and nothing is lost.':'Everything is down. Nothing is lost.';
-      $('span',say).textContent=off.length===0?'Each site is its own zone or region.':off.length===1?'When it returns, it catches up by itself.':'Bring '+(off.length===2?'one':'two')+' back and it carries on.';
+      var say=$('.say',m),h,d;
+      if(bad.length){h=(bad.length>1?'Sites ':'Site ')+names(bad)+(bad.length>1?' are':' is')+' failing.';d='Requests still get through, for now.'}
+      else if(sync.length){h=(sync.length>1?'Sites ':'Site ')+names(sync)+(sync.length>1?' are':' is')+' back, and catching up.';d='The log replays every write that was missed.'}
+      else if(vote){h='Site '+names(off)+' is offline. The others elect a new leader.';d='Requests for '+ks[lead.indexOf(-1)]+' wait a second or two.'}
+      else if(!off.length){h='Your data is in three places. Take one offline.';d='Each site leads a part of it, in blue.'}
+      else if(ok){h='Site '+names(off)+' is gone. Nothing is lost, and your app carries on.';d='On return, it catches up and leads again.'}
+      else{h=on.length?'Only one site is left. Nothing is lost, but writes pause.':'Everything is down. Nothing is lost.';d=on.length?'It still answers follower reads.':'Bring two back and it carries on.'}
+      $('b',say).textContent=h;$('span',say).textContent=d;
       var t=[
-        off.length===0?'A write is confirmed once two of the three sites have it on disk.':ok?'A write is confirmed once both remaining sites have it on disk.':'Paused. A write needs two sites to have it on disk.',
-        ok?L+(moved?' took over in a second or two, and':', the leader,')+' answers with the latest value.':on.length?'Paused. One site can\'t know if its value is the latest.':'Paused until two sites are back.',
+        !off.length?'A write is confirmed once two of the three sites have it on disk.':ok?'A write is confirmed once both remaining sites have it on disk.':'Paused. A write needs two sites to have it on disk.',
+        !ok?(on.length?'Paused. One site can\'t know if its value is the latest.':'Paused until two sites are back.'):vote?'A new leader for '+ks[lead.indexOf(-1)]+' is being elected. The rest carry on.':off.length?'Site '+'ABC'[lead[off[0]]]+' took over '+ks[off[0]]+' in a second or two. The rest never stopped.':'The site that leads a keyspace answers with the latest value.',
         ok?(off.length?'Either site':'Any site')+' answers, at most as far behind as you allow.':on.length?'Site '+names(on)+' answers until its copy is older than you allow.':'Paused until a site is back.'];
-      t.forEach(function(x,i){dd[i].textContent=x;dd[i].parentNode.className=ok||(i===2&&on.length)?'':'no'})}
-    /* while nobody interacts: one site down, back, two down, back, and so on; it holds under the pointer or the keyboard focus, and for a while after a click */
-    var tour=[[1,1,1],[0,1,1],[1,1,1],[1,0,0]],k=0,hold=0,over=false,seen=false,say0=$('.say',m);
-    el.forEach(function(e,i){$('button',e).onclick=function(){hold=Date.now()+20000;say0.setAttribute('aria-live','polite');up[i]=up[i]?0:1;draw()}});
-    m.addEventListener('pointerenter',function(e){over=e.pointerType==='mouse'});m.addEventListener('pointerleave',function(){over=false});
-    draw();
+      t.forEach(function(x,i){dd[i].textContent=x;dd[i].parentNode.className=ok?'':i===2&&on.length?'part':'no'})}
+    /* each keyspace has a preferred site, and gets it back when the site returns */
+    function settle(){vis=up.map(function(u){return u?'on':'off'});lead=ks.map(function(_,k){return [k,(k+1)%3,(k+2)%3].filter(function(i){return up[i]})[0]});draw()}
+    function go(now){clearTimeout(timer);
+      if(RM)return settle();
+      vis=vis.map(function(v,i){return up[i]?(v==='off'||v==='sync'?'sync':'on'):v==='off'?'off':'bad'});if(now&&vis.indexOf('bad')>=0)return fail();draw();
+      if(vis.indexOf('bad')<0){timer=setTimeout(settle,1900);return}
+      timer=setTimeout(fail,2600)}
+    function fail(){vis=vis.map(function(v){return v==='bad'?'off':v});lead=lead.map(function(l){return l<0||vis[l]!=='on'?-1:l});draw();timer=setTimeout(settle,1700)}
+    /* while nobody interacts: one site down, back, two down, back, and so on; it holds for a moment after the pointer moves over it, for longer after a click, and under the keyboard focus. After a click it first brings every site back, so that each outage is seen from its start */
+    var tour=[[1,1,1],[0,1,1],[1,1,1],[1,0,0]],k=0,hold=0,seen=false,next=0,say0=$('.say',m);
+    el.forEach(function(e,i){$('button',e).onclick=function(){hold=Date.now()+12000;k=-1;say0.setAttribute('aria-live','polite');up[i]=up[i]?0:1;go(true)}});
+    m.addEventListener('pointermove',function(e){if(e.pointerType==='mouse')hold=Math.max(hold,Date.now()+3000)});
+    settle();
     if(!RM&&'IntersectionObserver' in window){
-      new IntersectionObserver(function(es){seen=es[es.length-1].isIntersecting},{threshold:.6}).observe(m);
-      setInterval(function(){if(!seen||over||document.hidden||Date.now()<hold||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
-        say0.removeAttribute('aria-live');k=(k+1)%tour.length;up=tour[k].slice();draw()},4500)}})();
+      new IntersectionObserver(function(es){var was=seen;seen=es[es.length-1].isIntersecting;if(seen&&!was)next=Date.now()+2000},{threshold:.4}).observe(m);
+      setInterval(function(){var n=Date.now();if(!seen||document.hidden||n<hold||n<next||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
+        next=n+8200;say0.removeAttribute('aria-live');k=(k+1)%tour.length;if(!k&&up.join()==='1,1,1')k=1;up=tour[k].slice();go()},300)}})();
 
-  /* latency trace */
-  var cv=$('#tlc'),cx=cv.getContext('2d'),run=false,t0=performance.now(),WIN=16,PER=5.5,lab=['unindexed query','stalled client','maintenance'];
-  function n1(t){return Math.sin(t*7.1)*.5+Math.sin(t*13.7+1)*.3+Math.sin(t*29.3+2)*.2}
-  function sm(x){x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)}
-  function typ(t){var p=((t%PER)+PER)%PER,k=((Math.floor(t/PER)%3)+3)%3,v=28+4*n1(t);
-    if(k===0&&p<2.4)v+=36*sm(p/.3)*sm((2.4-p)/.3)+5*n1(t*1.7);         /* a scan hogs the machine for a while */
-    else if(k===1&&p<2)v+=58*Math.pow(p/2,1.6)*sm((2-p)/.08);          /* requests pile up behind held locks */
-    else if(k===2&&p<.7){var s=Math.sin(Math.PI*p/.7);v+=50*s*s}      /* a burst of maintenance */
-    return v}
-  function zt(t){return 16+2.5*n1(t+9)}
-  function tdraw(now){var dpr=devicePixelRatio||1,Wd=cv.clientWidth,H=cv.clientHeight;if(cv.width!==Wd*dpr){cv.width=Wd*dpr;cv.height=H*dpr}
-    cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,Wd,H);var T=(now-t0)/1000+3;
-    cx.strokeStyle='#1b1f29';cx.lineWidth=1;for(var y0=2;y0<H;y0+=4){cx.beginPath();cx.moveTo(0,y0);cx.lineTo(Wd,y0);cx.stroke()}
-    function line(f,c){cx.strokeStyle=c;cx.lineWidth=2;cx.beginPath();for(var x=0;x<=Wd;x+=2){var tt=T-(Wd-x)/Wd*WIN,y=H-10-(f(tt)/100)*(H-30);x?cx.lineTo(x,y):cx.moveTo(x,y)}cx.stroke()}
-    line(typ,'#9AA0AE');line(zt,'#4C6FFF');
-    cx.font='500 12px Inter, system-ui, sans-serif';cx.fillStyle='#ff7a7a';cx.textAlign='center';
-    for(var k=Math.floor((T-WIN)/PER)-1;k<=Math.floor(T/PER)+1;k++){var tp=k*PER+(((k%3)+3)%3===0?1.2:((k%3)+3)%3===1?1.4:.35),x=Wd-(T-tp)/WIN*Wd;cx.globalAlpha=Math.max(0,Math.min(1,(Wd-x-10)/30));cx.fillText(lab[((k%3)+3)%3],x,26)}cx.globalAlpha=1;
-    cx.fillStyle='#6b7183';cx.textAlign='left';cx.fillText('latency',6,H-4);cx.textAlign='right';cx.fillText('time →',Wd-6,H-4)}
-  function loop(n){if(!run)return;tdraw(n);requestAnimationFrame(loop)}
-  if(RM||!('IntersectionObserver' in window))tdraw(t0+9000);
-  else new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){if(!run){run=true;requestAnimationFrame(loop)}}else run=false})},{threshold:.15}).observe(cv);
+  /* latency over time, drawn live: the newest value is the dot at the right edge */
+  (function(){var m=$('.lat'),cv=$('canvas',m),cx=cv.getContext('2d'),run=false,T=14.4,last=0,WIN=15,PER=5,DT=.05,lab=['unindexed query','stalled client','maintenance'],at=[1.1,1.75,.45];
+    function n1(t){return Math.sin(t*2.3)*.5+Math.sin(t*4.1+1)*.3+Math.sin(t*6.7+2)*.2}
+    function n2(t){return Math.sin(t*15.1)*.5+Math.sin(t*24.7+1)*.35+Math.sin(t*9.3+2)*.4}
+    function sm(x){x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)}
+    function typ(t){var c=Math.floor(t/PER),p=t-c*PER,k=(c%3+3)%3,v=25+3*n1(t),e;
+      if(k===0&&p<2.2){e=sm(p/.35)*sm((2.2-p)/.35);v+=e*(44+7*n2(t))}            /* a scan hogs the machine for a while */
+      else if(k===1&&p<2.1){e=Math.pow(Math.min(1,p/1.85),2.2)*sm((2.1-p)/.22);v+=e*(60+3*n2(t))} /* requests pile up behind held locks */
+      else if(k===2&&p<.9)v+=52*Math.pow(Math.sin(Math.PI*p/.9),2);              /* a burst of maintenance */
+      return v}
+    function zt(t){return 9+1.1*n1(t*1.3+9)}
+    function draw(){var dpr=devicePixelRatio||1,W=m.clientWidth,H=m.clientHeight,R=W-14,B=H-20,g,i;
+      if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr)}
+      cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,W,H);
+      function X(t){return R-(T-t)/WIN*R}function Y(v){return B-v/100*(B-14)}
+      cx.lineWidth=1;cx.strokeStyle='rgba(255,255,255,.055)';for(i=1;i<4;i++){var gy=Math.round(Y(i*25))+.5;cx.beginPath();cx.moveTo(0,gy);cx.lineTo(R,gy);cx.stroke()}
+      cx.strokeStyle='#2c3240';cx.beginPath();cx.moveTo(0,B+.5);cx.lineTo(R,B+.5);cx.stroke();
+      /* sampled at fixed times and joined by curves, so the lines slide without shimmering */
+      function path(f){var i0=Math.floor((T-WIN)/DT)-1,px=X(i0*DT),py=Y(f(i0*DT)),x,y;cx.beginPath();cx.moveTo(px,py);for(var i=i0+1;i*DT<T;i++){x=X(i*DT);y=Y(f(i*DT));cx.quadraticCurveTo(px,py,(px+x)/2,(py+y)/2);px=x;py=y}cx.quadraticCurveTo(px,py,R,Y(f(T)))}
+      cx.lineJoin=cx.lineCap='round';
+      path(typ);cx.lineTo(R,B);cx.lineTo(0,B);cx.closePath();g=cx.createLinearGradient(0,Y(85),0,Y(24));g.addColorStop(0,'rgba(240,124,124,.26)');g.addColorStop(1,'rgba(240,124,124,0)');cx.fillStyle=g;cx.fill();
+      path(typ);g=cx.createLinearGradient(0,Y(70),0,Y(32));g.addColorStop(0,'#f07c7c');g.addColorStop(1,'#8b91a1');cx.strokeStyle=g;cx.lineWidth=1.75;cx.stroke();
+      path(zt);cx.lineTo(R,B);cx.lineTo(0,B);cx.closePath();cx.fillStyle='rgba(76,111,255,.14)';cx.fill();
+      path(zt);cx.strokeStyle='#5d7dff';cx.lineWidth=2;cx.stroke();
+      var ph=RM?0:T%1.8/1.8,h=Math.max(0,Math.min(1,(typ(T)-34)/30)),mx=function(a,b){return Math.round(a+(b-a)*h)};
+      [[typ,mx(195,240)+','+mx(199,124)+','+mx(209,124)],[zt,'93,125,255']].forEach(function(d){var y=Y(d[0](T));
+        cx.fillStyle='rgba('+d[1]+','+.35*(1-ph)+')';cx.beginPath();cx.arc(R,y,3.5+7*ph,0,7);cx.fill();cx.fillStyle='rgb('+d[1]+')';cx.beginPath();cx.arc(R,y,3.5,0,7);cx.fill()});
+      /* the past fades out on the left */
+      cx.save();cx.globalCompositeOperation='destination-in';g=cx.createLinearGradient(0,0,W*.16,0);g.addColorStop(0,'rgba(0,0,0,0)');g.addColorStop(1,'#000');cx.fillStyle=g;cx.fillRect(0,0,W,H);cx.restore();
+      /* a cause is named over its peak once that is drawn, and fades before it would be cut off */
+      cx.font='500 12px Inter, system-ui, sans-serif';cx.textAlign='center';cx.fillStyle='#e9a3a3';
+      for(var c=Math.floor((T-WIN)/PER);c<=Math.floor(T/PER);c++){var k=(c%3+3)%3,x=X(c*PER+at[k]),ls=W<400?lab[k].split(' '):[lab[k]],hw=Math.max.apply(0,ls.map(function(l){return cx.measureText(l).width}))/2;
+        cx.globalAlpha=Math.max(0,Math.min(1,(W-4-x-hw)/28,(x-hw-W*.04)/28));ls.forEach(function(l,i){cx.fillText(l,x,12+(i+(ls.length<2&&W<400?1:0))*14)})}
+      cx.globalAlpha=1;cx.font='400 12px Inter, system-ui, sans-serif';cx.fillStyle='#7d8396';cx.textAlign='right';cx.fillText('now',W-2,H-4)}
+    function step(t){if(!run)return;T+=Math.min(100,t-last)/1000;last=t;draw();requestAnimationFrame(step)}
+    draw();addEventListener('resize',draw);
+    if(!RM&&'IntersectionObserver' in window)new IntersectionObserver(function(es){var on=es[es.length-1].isIntersecting;if(on&&!run){run=true;last=performance.now();requestAnimationFrame(step)}else if(!on)run=false},{threshold:.1}).observe(m)})();
+
+  /* accordions slide open and shut, quickly */
+  if(!RM&&document.body.animate)$$('details').forEach(function(d){var su=$('summary',d),an=null;
+    su.addEventListener('click',function(e){e.preventDefault();
+      var from=d.offsetHeight,open=an?!an.open:!d.open;if(an)an.cancel();
+      d.open=true;var to=open?d.offsetHeight:su.offsetHeight+d.offsetHeight-d.clientHeight;
+      var me=an=d.animate([{height:from+'px'},{height:to+'px'}],{duration:open?180:140,easing:'cubic-bezier(.2,.7,.2,1)',fill:'forwards'});
+      me.open=open;me.onfinish=function(){d.open=open;an=null;me.cancel()}})});
 
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
