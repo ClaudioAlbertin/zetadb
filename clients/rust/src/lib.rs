@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use prost::Message;
 use tokio::sync::Notify;
+use zeta_core::limits::MAX_BATCH_OPS;
 use zeta_core::{
     ChangesPage, ChangesRequest, Error, IndexDef, Record, ScanPage, ScanRequest, Tuple, Txn,
     TxnOutcome, WriteOp, WriteOutcome,
@@ -317,33 +319,42 @@ impl Client {
 
     /// Many records of one keyspace in this handle's read mode, all at one
     /// snapshot, in the order of `pks`: each the record or `None`
-    /// (R-API-8). At most [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS).
+    /// (R-API-8). Any number: they are asked for in several requests, each
+    /// with this handle's timeout.
     pub async fn get_many(
         &self,
         keyspace: &str,
         pks: &[Tuple],
     ) -> Result<Vec<Option<Record>>, Error> {
-        if pks.len() > zeta_core::limits::MAX_BATCH_OPS {
-            return Err(Error::LimitExceeded("batch size"));
-        }
         let mut out = Vec::with_capacity(pks.len());
         let mut at = self.clone();
         while out.len() < pks.len() {
+            let mut batch = Vec::new();
+            let mut bytes = 0;
+            for pk in pks[out.len()..].iter().take(MAX_BATCH_OPS) {
+                let pk = wire::tuple_to_pb(pk);
+                bytes += pk.encoded_len() + 16;
+                if bytes > BATCH_BYTES && !batch.is_empty() {
+                    break;
+                }
+                batch.push(pk);
+            }
+            let asked = batch.len();
             let op = pb::request::Op::GetMany(pb::GetManyRequest {
                 keyspace: keyspace.into(),
-                pks: pks[out.len()..].iter().map(wire::tuple_to_pb).collect(),
+                pks: batch,
             });
             let (r, ts) = at.call_ts(op).await?;
             let pb::response::Result::GetMany(g) = r else {
                 return Err(unavailable("unexpected response type"));
             };
-            if g.records.is_empty() {
-                return Err(unavailable("a batched read answered nothing"));
+            if g.records.is_empty() || g.records.len() > asked {
+                return Err(unavailable("a batched read answered with the wrong count"));
             }
             for r in g.records {
                 out.push(r.record.map(wire::record_from_pb).transpose()?);
             }
-            // The rest, once values filled a response, at the same snapshot.
+            // The rest at the same snapshot.
             at = self.with_read_mode(ReadMode::AsOf(ts));
         }
         Ok(out)
@@ -352,17 +363,15 @@ impl Client {
     /// Many single writes, in any keyspaces, each with its own result in
     /// the order of `ops` (R-API-8). Not atomic as a group: use
     /// [`Client::txn`] for that. Each is executed at most once (R-API-6).
-    /// The writes of each range go in one request, or in several of about
-    /// 4 MiB. At most [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS).
+    /// Any number, but all share this handle's timeout: the writes of each
+    /// range go in requests of about 4 MiB, one after another. For very
+    /// many, use [`Client::load`].
     ///
     /// An error in place of the list means that none of them was sent.
     pub async fn write_many(
         &self,
         ops: &[WriteOp],
     ) -> Result<Vec<Result<WriteOutcome, Error>>, Error> {
-        if ops.len() > zeta_core::limits::MAX_BATCH_OPS {
-            return Err(Error::LimitExceeded("batch size"));
-        }
         let deadline = Instant::now() + self.timeout;
         let mut by_range: std::collections::BTreeMap<u32, Vec<(usize, pb::request::Op)>> =
             std::collections::BTreeMap::new();
@@ -389,9 +398,7 @@ impl Client {
             .collect())
     }
 
-    /// Load many writes: batches of up to
-    /// [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS) and a few
-    /// megabytes, some in flight at once, through the log like any write (R-API-8). Stops at the
+    /// Load many writes: batches of up to 1000 and a few megabytes, some in flight at once, through the log like any write (R-API-8). Stops at the
     /// first write that fails, and returns its error; the writes before
     /// it, and some after, may have been applied. Returns how many were
     /// written.
@@ -405,7 +412,7 @@ impl Client {
             while flight.len() < LOAD_IN_FLIGHT {
                 let mut batch: Vec<WriteOp> = Vec::new();
                 let mut bytes = 0;
-                while batch.len() < zeta_core::limits::MAX_BATCH_OPS
+                while batch.len() < MAX_BATCH_OPS
                     && let Some(op) =
                         ops.next_if(|op| batch.is_empty() || bytes + size(op) <= BATCH_BYTES)
                 {
@@ -432,8 +439,7 @@ impl Client {
 
     /// Delete every record of `keyspace` whose primary key falls within
     /// `start` and `end`, with the prefix semantics of a scan, in steps of
-    /// at most [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS) records
-    /// (R-API-8). Not atomic: a record written into the range behind the
+    /// at most 1000 records (R-API-8). Not atomic: a record written into the range behind the
     /// steps survives. Returns how many it deleted. After any error, some
     /// may have been deleted; it is safe to call again.
     pub async fn delete_range(
@@ -656,7 +662,7 @@ impl Client {
     }
 }
 
-/// A time to live as sent; one too long for the field is over the limit.
+/// A time to live as sent; one too long for the field ends never, too.
 fn ttl_ms(ttl: Duration) -> u64 {
     ttl.as_millis().try_into().unwrap_or(u64::MAX)
 }

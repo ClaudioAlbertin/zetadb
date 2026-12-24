@@ -370,8 +370,8 @@ what to do about each error.
 ## Bulk operations
 
 ```go
-records, err := db.GetMany(ctx, "users", pks)   // up to 1000, at one snapshot; nil where missing
-results, err := db.WriteMany(ctx, ops)          // up to 1000, each with its own outcome or Err
+records, err := db.GetMany(ctx, "users", pks)   // any number, at one snapshot; nil where missing
+results, err := db.WriteMany(ctx, ops)          // any number, each with its own outcome or Err
 written, err := db.Load(ctx, seq)               // any number, from an iter.Seq[zeta.WriteOp]
 deleted, err := db.DeletePrefix(ctx, "orders", zeta.Tuple{uint64(42)})
 deleted, err = db.DeleteRange(ctx, "orders", start, end)

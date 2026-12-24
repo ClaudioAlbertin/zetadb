@@ -269,11 +269,10 @@ pub fn decode_number(value: &[u8]) -> Option<i64> {
     value.try_into().ok().map(i64::from_le_bytes)
 }
 
-/// A time to live within the limits (R-API-9).
+/// Refuse a time to live of zero (R-API-9).
 pub fn check_ttl(ttl_ms: Option<u64>) -> crate::error::Result<()> {
     match ttl_ms {
         Some(0) => Err(Error::InvalidArgument("a time to live of zero".into())),
-        Some(t) if t > crate::limits::MAX_TTL_MS => Err(Error::LimitExceeded("time to live")),
         _ => Ok(()),
     }
 }

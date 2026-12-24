@@ -623,8 +623,8 @@ starts with 42", which is exactly what `ScanRequest::prefix` builds.
 
 A few details:
 
-- `limit` is the most records per page, from 1 to 1000. A page also
-  stops at 4 MiB or after 1000 expired records, and may hold fewer
+- `limit` is the most records per page, at least 1. A page also
+  stops at about 4 MiB or after 1000 expired records, and may hold fewer
   records than the limit, or none; only a missing `cursor` means the scan
   is done.
 - Scanning a non-unique index returns one item per index entry, in
@@ -1007,11 +1007,11 @@ Many operations in one call save round trips. None of them is atomic
 as a whole; use a transaction for that.
 
 ```rust
-// Up to 1000 records of one keyspace, all at one snapshot, in the order
+// Any number of records of one keyspace, all at one snapshot, in the order
 // asked; None where a record is missing. Uses the handle's read mode.
 let users = db.get_many("users", &[tuple![1u64], tuple![2u64]]).await?;
 
-// Up to 1000 single writes, in any keyspaces, each with its own result.
+// Any number of single writes, in any keyspaces, each with its own result.
 let results = db.write_many(&ops).await?;
 for r in results {
     r?; // a failed condition fails that write alone
@@ -1026,12 +1026,17 @@ let deleted = db.delete_prefix("orders", &tuple![42u64]).await?;
 
 - `write_many` returns `Ok` with one `Result` per write, each with the
   meaning it has for a single write. The outer error is for a call that
-  sent no write (a batch over 1000, no node to ask where a keyspace is).
+  sent no write (no node to ask where a keyspace is).
   Each write in a batch is applied at most once, like a single write,
   even when the client sends the batch again. The writes run in no
   particular order, not even two of the same record. A batch may be of
-  any total size: the client splits it into several requests, which
-  share the call's deadline.
+  any size: the client splits it into several requests, which share the
+  call's deadline. For very many writes use `load`, whose batches have a
+  deadline each.
+- `get_many` asks for 1000 records at a time, each time with the handle's
+  timeout. All come from the first answer's snapshot, so one that takes
+  longer than the history is kept (30 seconds) fails with
+  `SnapshotExpired`.
 - `load` stops at the first write that fails and returns its error. The
   writes before it, and some after it, may have been applied. On
   success it returns how many it wrote. Loaded records go through the
@@ -1094,14 +1099,14 @@ nothing is ever truncated.
 
 | Limit | Value |
 |---|---|
-| Key size, primary or index, once encoded | 1 KiB |
+| Key size, primary or index, once encoded | 65,535 bytes |
 | Value size, written or compared | 1 MiB; the operator can set it, up to 1000 MiB ([`--max-value-size`](cluster.md)) |
-| One write, or one transaction with everything in it | 10 MiB (`request size`); more if values may be over 4 MiB |
-| Indexes per keyspace | 32 |
-| Index keys per record, all indexes together | 64 |
-| Keyspace and index names | 128 bytes |
-| Conditions plus operations in one transaction | 256 |
-| Time to live | 1 ms to 100 years |
-| Records per scan page | 1000, and about 4 MiB with their keys; fewer after 1000 expired records |
-| Records per `get_many`, writes per `write_many` | 1000 |
+| One write, or one transaction with everything in it | 10 MiB (`request size`); if values may be over 4 MiB, twice their maximum size and 2 MiB |
+| Indexes per keyspace | 65,535 |
+| Index keys per record, all indexes together | 65,535, and 900 MiB with their indexes' names |
+| Keyspace and index names | 65,535 bytes |
 | Client connections per node (a client keeps one to each) | 4096 |
+
+Most of these are what the storage format can hold, not advice. Every key
+is stored again in each index entry of its record, and a write to a record
+writes all its index keys again, so short keys and few of them are faster.

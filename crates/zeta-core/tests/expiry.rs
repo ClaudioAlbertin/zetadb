@@ -366,22 +366,22 @@ fn a_set_ttl_across_ranges_must_commit_before_the_old_expiry() {
 
 // spec: R-API-9, R-DATA-8
 #[test]
-fn a_time_to_live_out_of_bounds_is_refused() {
+fn a_time_to_live_of_zero_is_refused_and_none_is_too_long() {
     let mut l = Log::new();
-    let max = zeta_core::limits::MAX_TTL_MS;
     for op in [put as fn(u64, Option<u64>) -> WriteOp, add, set_ttl] {
         assert!(matches!(
             l.write(0, op(1, Some(0))),
             Err(Error::InvalidArgument(_))
         ));
-        assert_eq!(
-            l.write(0, op(1, Some(max + 1))),
-            Err(Error::LimitExceeded("time to live"))
-        );
         assert!(l.get(1).is_none());
     }
-    l.write(0, put(1, Some(max))).unwrap();
-    assert_eq!(l.expiry(1), Some(max));
+    // One that ends past the end of time is as good as none.
+    for (at, op) in [(10, put as fn(u64, Option<u64>) -> WriteOp), (20, set_ttl)] {
+        l.write(at, op(1, Some(u64::MAX))).unwrap();
+        assert_eq!(l.expiry(1), Some(u64::MAX - START_MS));
+    }
+    l.advance(1_000_000);
+    assert!(l.get(1).is_some());
 }
 
 /// Whether an expired record has been deleted yet makes no difference to

@@ -20,13 +20,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
 
 const (
-	// MaxBatchOps is the most keys in one [Client.GetMany], and the most
-	// writes in one [Client.WriteMany].
-	MaxBatchOps = 1000
+	// maxBatchOps is how many keys one request of a GetMany asks for, and how
+	// many writes a Load gives to one WriteMany, at most.
+	maxBatchOps = 1000
 
 	defaultTimeout = 5 * time.Second
 	// maxTimeout is the longest the protocol can carry, about 49 days.
@@ -382,11 +384,9 @@ func (c *Client) record(ctx context.Context, keyspace string, req *pb.Request, e
 }
 
 // GetMany returns many records of one keyspace, all at one snapshot, in the
-// order of pks; nil where there is none. At most [MaxBatchOps].
+// order of pks; nil where there is none. Any number: they are asked for in
+// several requests, each with the client's timeout.
 func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*Record, error) {
-	if len(pks) > MaxBatchOps {
-		return nil, overLimit("batch size")
-	}
 	var e encoder
 	keys := make([]*pb.Tuple, len(pks))
 	for i, pk := range pks {
@@ -398,8 +398,16 @@ func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*
 	out := make([]*Record, 0, len(pks))
 	at := c
 	for len(out) < len(pks) {
+		batch, size := keys[len(out):], 0
+		batch = batch[:min(len(batch), maxBatchOps)]
+		for i, k := range batch {
+			if size += proto.Size(k) + 16; size > maxBatchBytes && i > 0 {
+				batch = batch[:i]
+				break
+			}
+		}
 		resp, err := at.sendRead(ctx, keyspace, &pb.Request{Op: &pb.Request_GetMany{GetMany: &pb.GetManyRequest{
-			Keyspace: keyspace, Pks: keys[len(out):]}}})
+			Keyspace: keyspace, Pks: batch}}})
 		if err != nil {
 			return nil, err
 		}
@@ -407,7 +415,7 @@ func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*
 			return nil, unexpectedResponse()
 		}
 		records := resp.GetGetMany().GetRecords()
-		if len(records) == 0 || len(records) > len(pks)-len(out) {
+		if len(records) == 0 || len(records) > len(batch) {
 			return nil, unavailable("a batched read answered with the wrong count")
 		}
 		for _, g := range records {
@@ -417,7 +425,7 @@ func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*
 			}
 			out = append(out, r)
 		}
-		// The rest, once values filled a response, at the same snapshot.
+		// The rest at the same snapshot.
 		at = c.WithReadMode(ReadAsOf(Timestamp(resp.GetTs())))
 	}
 	return out, nil
@@ -465,13 +473,12 @@ func (c *Client) Scan(ctx context.Context, req ScanRequest) (*ScanPage, error) {
 // WriteMany performs many single writes, in any keyspaces, and returns each
 // one's result in the order of ops. They run in no particular order, not even
 // two of the same record, and are not atomic as a group: use [Client.Txn] for
-// either. Each write is applied at most once. At most [MaxBatchOps].
+// either. Each write is applied at most once. Any number, but all share the
+// client's timeout: the writes of each range go in requests of about 4 MiB,
+// one after another. For very many, use [Client.Load].
 //
 // An error in place of the results means that none of them was sent.
 func (c *Client) WriteMany(ctx context.Context, ops []WriteOp) ([]WriteResult, error) {
-	if len(ops) > MaxBatchOps {
-		return nil, overLimit("batch size")
-	}
 	deadline := c.deadline(ctx)
 	results := make([]*WriteResult, len(ops))
 	byRange := make(map[uint32][]*batchedWrite)
@@ -509,9 +516,8 @@ func (c *Client) WriteMany(ctx context.Context, ops []WriteOp) ([]WriteResult, e
 }
 
 // Load performs any number of writes, in no particular order: batches of up to
-// [MaxBatchOps] and a few megabytes, some in flight at once, each with the
-// client's timeout. It stops at the first
-// write that fails, and returns its error; the writes before it, and some
+// 1000 and a few megabytes, some in flight at once, each with the client's
+// timeout. It stops at the first write that fails, and returns its error; the writes before it, and some
 // after, may have been applied. It returns how many it knows were. What ops
 // yields must not change until Load returns: a buffer used again for the
 // next value would spoil the last.
@@ -533,7 +539,7 @@ func (c *Client) Load(ctx context.Context, ops iter.Seq[WriteOp]) (uint64, error
 	for {
 		for more && failed == nil && inFlight < loadInFlight {
 			var batch []WriteOp
-			for size := 0; len(batch) < MaxBatchOps; op = nil {
+			for size := 0; len(batch) < maxBatchOps; op = nil {
 				if op == nil {
 					if op, more = next(); !more {
 						break

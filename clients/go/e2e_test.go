@@ -403,18 +403,20 @@ func TestBulkAndScans(t *testing.T) {
 
 	// More than one response holds: the first 20 are large.
 	var pks []zeta.Tuple
-	for i := 0; i < 1000; i++ {
+	for i := 0; i < 2500; i++ {
+		i := i % 1000
 		pks = append(pks, zeta.Tuple{uint64(2 * i % 3), uint64(2 * i)})
 	}
-	pks = append(pks[:999], zeta.Tuple{"none"})
+	pks = append(pks, zeta.Tuple{"none"})
 	got := must(c.GetMany(ctx, "x", pks))(t)
+	if len(got) != len(pks) {
+		t.Fatal(len(got))
+	}
 	for i, r := range got {
-		if (i == 999) != (r == nil) || r != nil && !reflect.DeepEqual(r.PK, pks[i]) {
+		if (i == 2500) != (r == nil) || r != nil && !reflect.DeepEqual(r.PK, pks[i]) {
 			t.Fatalf("%d: %+v", i, r)
 		}
 	}
-	_, err = c.GetMany(ctx, "x", make([]zeta.Tuple, zeta.MaxBatchOps+1))
-	is(t, err, zeta.ErrLimitExceeded)
 
 	scan := func(c *zeta.Client, req zeta.ScanRequest) (n int) {
 		t.Helper()

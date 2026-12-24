@@ -175,7 +175,8 @@ message GetRequest {
   Tuple pk = 2;
 }
 
-// Many records of one keyspace at one snapshot (R-API-8), at most 1000.
+// Many records of one keyspace at one snapshot (R-API-8). The answer
+// may stop short, once it is large: ask for the rest at its timestamp.
 message GetManyRequest {
   string keyspace = 1;
   repeated Tuple pks = 2;
@@ -183,7 +184,8 @@ message GetManyRequest {
 
 // Many single writes of one range, each with its own result (R-API-8):
 // each item is a request of its own, with its own origin, holding a put,
-// add_keys, remove_keys, delete, add or set_ttl. At most 1000.
+// add_keys, remove_keys, delete, add or set_ttl. At most 1024,
+// as many as a session has numbers for.
 message WriteManyRequest {
   repeated Request ops = 1;
 }
@@ -225,7 +227,7 @@ message ChangesRequest {
     fixed64 timestamp = 6;
     bytes cursor = 7;
   }
-  // Feed entries to visit at most (1 to 1000). A page also ends at about
+  // Feed entries to visit at most. A page also ends at about
   // 4 MiB of records.
   uint32 limit = 8;
   // Where a round starting with this page ends; absent: the replica's

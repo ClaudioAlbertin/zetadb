@@ -7,7 +7,7 @@ use crate::catalog::{IndexMeta, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::layout::{PREFIX_LEN, PRIMARY_INDEX, SEP};
-use crate::limits::{MAX_KEY_BYTES, MAX_SCAN_BYTES, MAX_SCAN_LIMIT};
+use crate::limits::{EMPTY_ENTRY_BYTES, MAX_KEY_BYTES, MAX_PASSED, MAX_SCAN_BYTES};
 use crate::lsm::ReadView;
 use crate::record::StoredRecord;
 use crate::tuple::Tuple;
@@ -313,18 +313,15 @@ impl Db {
         pks: &[Tuple],
         max_bytes: usize,
     ) -> Result<Vec<Option<Record>>> {
-        if pks.len() > crate::limits::MAX_BATCH_OPS {
-            return Err(Error::LimitExceeded("batch size"));
-        }
         let cat = self.catalog();
-        let mut out = Vec::with_capacity(pks.len());
+        let mut out = Vec::with_capacity(pks.len().min(1 << 10));
         let mut bytes = 0;
         for pk in pks {
             if bytes >= max_bytes {
                 break;
             }
             let r = self.read_unlocked(view, locks, cat.get(keyspace)?, &encode_key(pk)?)?;
-            bytes += r.as_ref().map_or(0, Record::size);
+            bytes += r.as_ref().map_or(EMPTY_ENTRY_BYTES, Record::size);
             out.push(r.filter(|r| !expired(r.expires_at_ms, ts)));
         }
         Ok(out)
@@ -368,7 +365,7 @@ impl Db {
 
     /// A page of `req` read in `view`, the state at commit timestamp `ts`,
     /// after `cursor` (a storage key) if set; `req.cursor` is not read. It
-    /// also ends after passing over [`MAX_SCAN_LIMIT`] expired records, so
+    /// also ends after passing over [`MAX_PASSED`] expired records, so
     /// it may be short, or empty, and still have a cursor (R-API-9).
     pub(super) fn scan_in(
         &self,
@@ -385,9 +382,6 @@ impl Db {
             return Err(Error::InvalidArgument(
                 "scan limit must be at least 1".into(),
             ));
-        }
-        if req.limit > MAX_SCAN_LIMIT {
-            return Err(Error::LimitExceeded("scan limit"));
         }
         let index_id = idx.map_or(PRIMARY_INDEX, |i| i.id);
         let (mut lo, mut hi) = layout::storage_bounds(ks.id, index_id, &req.start, &req.end);
@@ -442,7 +436,7 @@ impl Db {
             } else {
                 items.push(item);
             }
-            full = items.len() >= limit || bytes >= MAX_SCAN_BYTES || passed >= MAX_SCAN_LIMIT;
+            full = items.len() >= limit || bytes >= MAX_SCAN_BYTES || passed >= MAX_PASSED;
             last_key = Some(k.to_vec());
             Ok(!full)
         })?;

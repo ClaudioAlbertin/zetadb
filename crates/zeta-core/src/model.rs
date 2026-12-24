@@ -80,12 +80,8 @@ fn model_add(value: Option<&[u8]>, delta: i64, min: Option<i64>, max: Option<i64
     Ok(after as i64)
 }
 
-/// A transaction's shape: within the size limit, and with at least one
-/// operation or condition.
+/// A transaction has at least one operation or condition.
 pub fn check_txn(txn: &Txn) -> Result<()> {
-    if txn.conditions.len() + txn.ops.len() > MAX_TXN_PARTS {
-        return Err(Error::LimitExceeded("transaction size"));
-    }
     if txn.conditions.is_empty() && txn.ops.is_empty() {
         return Err(Error::InvalidArgument("empty transaction".into()));
     }
@@ -100,6 +96,11 @@ fn check_name(name: &str) -> Result<()> {
         return Err(Error::LimitExceeded("name length"));
     }
     Ok(())
+}
+
+fn check_keys_fit(keys: &BTreeSet<IndexKey>) -> Result<()> {
+    let sizes = keys.iter().map(|k| k.index.len() + k.key.encode().len());
+    check_key_set("keys per record", keys.len(), sizes)
 }
 
 fn check_key(t: &Tuple) -> Result<()> {
@@ -126,9 +127,7 @@ impl Keyspace {
             check_key(&k.key)?;
         }
         let set: BTreeSet<IndexKey> = keys.iter().cloned().collect();
-        if set.len() > MAX_KEYS_PER_RECORD {
-            return Err(Error::LimitExceeded("keys per record"));
-        }
+        check_keys_fit(&set)?;
         Ok(set)
     }
 
@@ -292,9 +291,8 @@ impl Model {
 
     pub fn create_keyspace(&mut self, name: &str, indexes: &[IndexDef]) -> Result<()> {
         check_name(name)?;
-        if indexes.len() > MAX_INDEXES_PER_KEYSPACE {
-            return Err(Error::LimitExceeded("indexes per keyspace"));
-        }
+        let sizes = indexes.iter().map(|d| d.name.len());
+        check_key_set("indexes per keyspace", indexes.len(), sizes)?;
         for (i, d) in indexes.iter().enumerate() {
             check_name(&d.name)?;
             if indexes[..i].iter().any(|o| o.name == d.name) {
@@ -331,9 +329,9 @@ impl Model {
                 Err(Error::AlreadyExists(index.name.clone()))
             };
         }
-        if ks.indexes.len() >= MAX_INDEXES_PER_KEYSPACE {
-            return Err(Error::LimitExceeded("indexes per keyspace"));
-        }
+        let sizes = ks.indexes.iter().map(|d| d.name.len());
+        let sizes = sizes.chain([index.name.len()]);
+        check_key_set("indexes per keyspace", ks.indexes.len() + 1, sizes)?;
         ks.indexes.push(index.clone());
         Ok(())
     }
@@ -368,13 +366,9 @@ impl Model {
         | WriteOp::Add { ttl_ms, .. }
         | WriteOp::SetTtl { ttl_ms, .. } = op
         {
-            match ttl_ms {
-                Some(0) => return Err(Error::InvalidArgument("ttl".into())),
-                Some(t) if *t > MAX_TTL_MS => return Err(Error::LimitExceeded("time to live")),
-                _ => {}
-            }
+            check_ttl(*ttl_ms)?;
         }
-        let expiry = |ttl_ms: &Option<u64>| ttl_ms.map(|t| self.now_ms + t);
+        let expiry = |ttl_ms: &Option<u64>| ttl_ms.map(|t| self.now_ms.saturating_add(t));
         let current = ks.records.get(pk);
         let current_version = current.map(|r| r.version);
         if let Some(c) = cond
@@ -433,9 +427,7 @@ impl Model {
                     .union(req_keys.as_ref().unwrap())
                     .cloned()
                     .collect();
-                if merged.len() > MAX_KEYS_PER_RECORD {
-                    return Err(Error::LimitExceeded("keys per record"));
-                }
+                check_keys_fit(&merged)?;
                 (merged, cur.value.clone(), kept)
             }
             WriteOp::RemoveKeys { .. } => {
@@ -557,9 +549,6 @@ impl Model {
         }
         if req.limit == 0 {
             return Err(Error::InvalidArgument("limit".into()));
-        }
-        if req.limit > MAX_SCAN_LIMIT {
-            return Err(Error::LimitExceeded("scan limit"));
         }
         let mut entries: Vec<(Tuple, Tuple)> = match &req.index {
             None => ks

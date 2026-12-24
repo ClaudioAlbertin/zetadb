@@ -522,8 +522,8 @@ async fn transactions_are_all_or_nothing() {
     assert_eq!(balance(c.get("accounts", &tuple![2u64]).await.unwrap()), 30);
 }
 
-/// A transaction over the size limit, or an empty one, is refused as a
-/// request, not aborted, and changes nothing.
+/// An empty transaction is refused as a request, not aborted. One may have
+/// as many conditions and operations as a request holds.
 // spec: R-DATA-8, R-TXN-8
 #[tokio::test(flavor = "multi_thread")]
 async fn malformed_transactions_are_refused() {
@@ -542,25 +542,19 @@ async fn malformed_transactions_are_refused() {
         target: Target::Pk(tuple![pk]),
         cond: Condition::NotExists,
     };
-    // Exactly at the limit: conditions and operations count together.
-    let at_limit = Txn {
-        conditions: (0..56).map(exists).collect(),
-        ops: (0..200).map(put).collect(),
+    // As many conditions and operations as fit in a request.
+    let large = Txn {
+        conditions: (0..200).map(exists).collect(),
+        ops: (0..20_000).map(put).collect(),
     };
     assert!(matches!(
-        c.txn(&at_limit).await.unwrap(),
-        TxnOutcome::Committed(_)
+        c.txn(&large).await.unwrap(),
+        TxnOutcome::Committed(o) if o.len() == 20_000
     ));
-    let over = Txn {
-        conditions: (0..57).map(exists).collect(),
-        ops: (1000..1200).map(put).collect(),
-    };
-    assert!(matches!(c.txn(&over).await, Err(Error::LimitExceeded(_))));
     assert!(matches!(
         c.txn(&Txn::default()).await,
         Err(Error::InvalidArgument(_))
     ));
-    assert_eq!(c.get("k", &tuple![1000u64]).await.unwrap(), None);
 }
 
 /// One request over a raw connection, as a client that controls its own
@@ -3009,11 +3003,48 @@ async fn get_many_reads_records_in_order() {
     for (i, r) in got.iter().enumerate() {
         assert_eq!(r.as_ref().unwrap().value, vec![i as u8; 1 << 20]);
     }
-    let too_many: Vec<Tuple> = (0..1001u64).map(|i| tuple![i]).collect();
-    assert!(matches!(
-        c.get_many("k", &too_many).await,
-        Err(Error::LimitExceeded("batch size"))
-    ));
+    // More than one request asks for, by count and by size.
+    let many: Vec<Tuple> = (0..3000u64).map(|i| tuple![i]).collect();
+    let got = c.get_many("k", &many).await.unwrap();
+    assert_eq!(got.len(), many.len());
+    for (i, r) in got.iter().enumerate() {
+        assert_eq!(r.is_some(), i < 20, "{i}");
+    }
+    c.create_keyspace("many", &[]).await.unwrap();
+    let ops: Vec<WriteOp> = (0..3000u64)
+        .map(|i| WriteOp::Put {
+            keyspace: "many".into(),
+            pk: tuple![i],
+            value: vec![],
+            keys: None,
+            cond: Some(Condition::NotExists),
+            ttl_ms: None,
+        })
+        .collect();
+    let written = c.write_many(&ops).await.unwrap();
+    assert_eq!(written.len(), ops.len());
+    assert!(written.iter().all(Result::is_ok));
+    let long: Vec<Tuple> = (0..300u64).map(|i| tuple![i, vec![1u8; 60_000]]).collect();
+    let ops: Vec<WriteOp> = long
+        .iter()
+        .map(|pk| WriteOp::Put {
+            keyspace: "k".into(),
+            pk: pk.clone(),
+            value: vec![],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        })
+        .collect();
+    for r in c.write_many(&ops).await.unwrap() {
+        r.unwrap();
+    }
+    let got = c.get_many("k", &long).await.unwrap();
+    assert!(
+        got.iter()
+            .zip(&long)
+            .all(|(r, pk)| r.as_ref().unwrap().pk == *pk)
+    );
 }
 
 /// Independent writes in one request per range, each with its own

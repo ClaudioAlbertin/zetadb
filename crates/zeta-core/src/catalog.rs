@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::limits::MAX_INDEXES_PER_KEYSPACE;
+use crate::limits::check_key_set;
 use crate::types::IndexDef;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +29,8 @@ impl KeyspaceDef {
         KeyspaceDef {
             id,
             name: name.to_string(),
-            indexes: (1..)
+            // Invariant: no more than ids (`validate_keyspace`).
+            indexes: (1..=u16::MAX)
                 .zip(indexes)
                 .map(|(id, d)| IndexMeta {
                     id,
@@ -62,9 +63,9 @@ impl KeyspaceDef {
                 Err(Error::AlreadyExists(index.name.clone()))
             };
         }
-        if self.indexes.len() >= MAX_INDEXES_PER_KEYSPACE {
-            return Err(Error::LimitExceeded("indexes per keyspace"));
-        }
+        let sizes = self.indexes.iter().map(|i| i.name.len());
+        let sizes = sizes.chain([index.name.len()]);
+        check_key_set("indexes per keyspace", self.indexes.len() + 1, sizes)?;
         let mut def = self.clone();
         def.indexes.push(IndexMeta {
             id: self.indexes.iter().map(|i| i.id).max().unwrap_or(0) + 1,
@@ -82,7 +83,9 @@ impl KeyspaceDef {
     }
 
     pub fn index_by_id(&self, id: u16) -> Result<&IndexMeta> {
-        self.indexes.iter().find(|i| i.id == id).ok_or_else(|| {
+        // Ids are given out in order, and no index is ever removed.
+        let i = self.indexes.get(usize::from(id).wrapping_sub(1));
+        i.filter(|i| i.id == id).ok_or_else(|| {
             Error::Corruption(format!(
                 "record refers to unknown index id {id} in {}",
                 self.name

@@ -240,7 +240,8 @@ type ScanRequest struct {
 	Index      string
 	Start, End Bound
 	Reverse    bool
-	// Limit is the most records in a page, 1 to 1000.
+	// Limit is the most records in a page, at least 1. A page also ends once
+	// it holds about 4 MiB.
 	Limit uint32
 	// Cursor continues from the page that returned it.
 	Cursor ScanCursor

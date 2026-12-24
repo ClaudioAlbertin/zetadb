@@ -685,7 +685,8 @@ async fn write_many_inner(
     deadline: Instant,
 ) -> Result<Vec<pb::Response>, Error> {
     use pb::request::Op;
-    if ops.len() > zeta_core::limits::MAX_BATCH_OPS {
+    // More could not all be in one session.
+    if ops.len() as u64 > zeta_core::limits::SESSION_WINDOW {
         return Err(Error::LimitExceeded("batch size"));
     }
     if ops.iter().any(|r| {

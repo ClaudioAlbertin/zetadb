@@ -1,6 +1,21 @@
-//! Hard limits (SPEC §2.3). Requests over a limit are rejected, never truncated.
+//! Limits (SPEC §2.3). Requests over a limit are rejected, never truncated.
+//! What applications meet is limited only by what the formats can hold.
 
-pub const MAX_KEY_BYTES: usize = 1024;
+use crate::error::{Error, Result};
+
+/// The longest encoded key, primary or index: a record holds the length of
+/// each of its index keys in two bytes.
+pub const MAX_KEY_BYTES: usize = u16::MAX as usize;
+/// The longest name, whose length a catalog entry holds in two bytes.
+pub const MAX_NAME_BYTES: usize = u16::MAX as usize;
+/// An index's id has two bytes, and 0 is the primary key.
+pub const MAX_INDEXES_PER_KEYSPACE: usize = u16::MAX as usize;
+/// A record holds how many index keys it has in two bytes.
+pub const MAX_KEYS_PER_RECORD: usize = u16::MAX as usize;
+/// The size of a record's index keys together, each with its index's name:
+/// with them and the longest value, a record still fits in a message. Also
+/// that of a keyspace's index names.
+pub const MAX_KEY_SET_BYTES: usize = 900 << 20;
 /// The longest value an operator may allow, 1000 MiB: a write of one that
 /// expects another as long must fit in a protobuf message, which ends at
 /// 2 GiB. The limit in force is a setting, which the server checks on
@@ -8,19 +23,17 @@ pub const MAX_KEY_BYTES: usize = 1024;
 /// differ in it.
 pub const MAX_VALUE_BYTES: usize = 1000 << 20;
 pub const DEFAULT_MAX_VALUE_BYTES: usize = 1 << 20;
-pub const MAX_INDEXES_PER_KEYSPACE: usize = 32;
-pub const MAX_KEYS_PER_RECORD: usize = 64;
-pub const MAX_SCAN_LIMIT: u32 = 1000;
-pub const MAX_SCAN_BYTES: usize = 4 << 20;
-pub const MAX_NAME_BYTES: usize = 128;
-/// Records in one `get_many`, and operations in one `write_many` or one
-/// step of `delete_range` (R-API-8).
-pub const MAX_BATCH_OPS: usize = 1000;
-/// Conditions plus operations in one transaction (R-TXN-1, SPEC §2.3).
-pub const MAX_TXN_PARTS: usize = 256;
 
-/// The longest time to live of a record, 100 years (R-API-9, SPEC §2.3).
-pub const MAX_TTL_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1000;
+/// A page of a scan, a `get_many` or a change feed ends once it holds this
+/// much, whatever its limit: more would hold up what else the node does.
+pub const MAX_SCAN_BYTES: usize = 4 << 20;
+/// What a page counts for an entry it found nothing to return for.
+pub(crate) const EMPTY_ENTRY_BYTES: usize = 64;
+/// Expired records that a scan's page passes over at most.
+pub(crate) const MAX_PASSED: u32 = 1000;
+/// Records in one step of `delete_range`, and in one batch of a bulk load
+/// or a `get_many` (R-API-8): how large calls are split up.
+pub const MAX_BATCH_OPS: usize = 1000;
 
 /// Client sessions remembered at once (R-API-6, SPEC §2.3).
 pub const MAX_SESSIONS: usize = 16_384;
@@ -34,14 +47,11 @@ pub const LIMIT_NAMES: &[&str] = &[
     "value size",
     "indexes per keyspace",
     "keys per record",
-    "scan limit",
     "name length",
-    "transaction size",
     "snapshot size",
     "changes per add",
     "batch size",
     "request size",
-    "time to live",
 ];
 
 /// The static name of a limit given as text, so errors that crossed the
@@ -52,4 +62,19 @@ pub fn limit_name(s: &str) -> &'static str {
         .find(|n| **n == s)
         .copied()
         .unwrap_or("unknown limit")
+}
+
+/// Refuse a record's index keys, or a keyspace's indexes, `what`, if they
+/// are more than the formats can hold: `n` of them, of `sizes` bytes.
+pub(crate) fn check_key_set(
+    what: &'static str,
+    n: usize,
+    sizes: impl Iterator<Item = usize>,
+) -> Result<()> {
+    // Too few to reach the size, so usually nothing is added up.
+    const FEW: usize = MAX_KEY_SET_BYTES / (MAX_KEY_BYTES + MAX_NAME_BYTES + 64);
+    if n > MAX_KEYS_PER_RECORD || n > FEW && sizes.sum::<usize>() > MAX_KEY_SET_BYTES {
+        return Err(Error::LimitExceeded(what));
+    }
+    Ok(())
 }

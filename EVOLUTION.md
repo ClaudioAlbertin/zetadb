@@ -7050,3 +7050,28 @@ reviews once the change was in:
 E-0219 says that nodes accept anything from each other. Exactly: Raft's
 messages up to protobuf's 2 GiB, and requests passed on up to what the
 highest setting allows.
+
+## E-0224 · 2026-12-24 · Decision · Applications meet only the formats' limits
+
+The owner's call: a limit nobody needs is one more thing to run into, or one
+more setting. So keys and names may have 65,535 bytes, records as many index
+keys, and keyspaces as many indexes, because the formats store these in two
+bytes (before: 1 KiB, 128 bytes, 64 and 32). A transaction may have as many
+parts as fit in a request (256), a time to live may be any (100 years), and
+the clients split `get_many` and `write_many` of any size (1000). The value
+size stays the one limit to set: people know their values, not their
+requests, so the size of a request follows from it.
+
+What the small limits had hidden:
+- **Quadratic work.** Applying a write compared each index key with each other
+  one. With 65,535 of them that is billions of comparisons on the replica's
+  thread. Key sets are sorted, so it searches them now.
+- **Records too large to store.** 65,535 keys of 65,535 bytes are 4 GiB, more
+  than a stored value's length can say and a message can hold. `add_keys` can
+  get there in small steps. Index keys and names together may have 900 MiB,
+  which with the longest value still fits.
+- **An index id that overflowed** while numbering the last possible index.
+- **Pages with nothing in them.** A filtered feed page counted only what it
+  returned, and `get_many` nothing for a missing record. Every entry visited
+  now counts at least 64 bytes, so a page's work is bounded without a count.
+- **Catalog installs** were bounded by 256 definitions, not by bytes.

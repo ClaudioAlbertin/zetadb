@@ -23,7 +23,7 @@ use std::ops::Bound;
 use crate::db::{Db, read_record};
 use crate::error::{Error, Result};
 use crate::layout;
-use crate::limits::{MAX_SCAN_BYTES, MAX_SCAN_LIMIT};
+use crate::limits::{EMPTY_ENTRY_BYTES, MAX_SCAN_BYTES};
 use crate::tuple::Tuple;
 use crate::types::{Change, ChangesFrom, ChangesPage, ChangesRequest, Record, in_bounds};
 
@@ -90,8 +90,10 @@ impl Position {
 impl Db {
     /// One page of keyspace `req.keyspace`'s change feed (R-CDC-1..4).
     pub fn changes(&self, req: &ChangesRequest) -> Result<ChangesPage> {
-        if req.limit == 0 || req.limit > MAX_SCAN_LIMIT {
-            return Err(Error::LimitExceeded("change feed page limit"));
+        if req.limit == 0 {
+            return Err(Error::InvalidArgument(
+                "change feed page limit must be at least 1".into(),
+            ));
         }
         let cat = self.catalog();
         let ks = cat.get(&req.keyspace)?.clone();
@@ -228,6 +230,8 @@ impl Db {
                 return Ok(false);
             }
             visited += 1;
+            // Whether or not it is one the page returns.
+            bytes += EMPTY_ENTRY_BYTES;
             last = Some(k.to_vec());
             let rest = &k[prefix.len()..];
             let (ts, pk_enc) = rest.split_at(8);

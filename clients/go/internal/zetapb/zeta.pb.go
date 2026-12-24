@@ -1782,7 +1782,8 @@ func (x *GetRequest) GetPk() *Tuple {
 	return nil
 }
 
-// Many records of one keyspace at one snapshot (R-API-8), at most 1000.
+// Many records of one keyspace at one snapshot (R-API-8). The answer
+// may stop short, once it is large: ask for the rest at its timestamp.
 type GetManyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Keyspace      string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
@@ -1837,7 +1838,8 @@ func (x *GetManyRequest) GetPks() []*Tuple {
 
 // Many single writes of one range, each with its own result (R-API-8):
 // each item is a request of its own, with its own origin, holding a put,
-// add_keys, remove_keys, delete, add or set_ttl. At most 1000.
+// add_keys, remove_keys, delete, add or set_ttl. At most 1024,
+// as many as a session has numbers for.
 type WriteManyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Ops           []*Request             `protobuf:"bytes,1,rep,name=ops,proto3" json:"ops,omitempty"`
@@ -2111,7 +2113,7 @@ type ChangesRequest struct {
 	//	*ChangesRequest_Timestamp
 	//	*ChangesRequest_Cursor
 	From isChangesRequest_From `protobuf_oneof:"from"`
-	// Feed entries to visit at most (1 to 1000). A page also ends at about
+	// Feed entries to visit at most. A page also ends at about
 	// 4 MiB of records.
 	Limit uint32 `protobuf:"varint,8,opt,name=limit,proto3" json:"limit,omitempty"`
 	// Where a round starting with this page ends; absent: the replica's
