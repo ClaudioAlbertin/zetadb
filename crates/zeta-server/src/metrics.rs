@@ -1,17 +1,18 @@
-//! Prometheus metrics (R-OBS-1): a latency histogram per operation, errors
-//! by operation and code, and each range's replication state, rendered in
-//! Prometheus's text format by the admin endpoint (R-WIRE-3).
+//! What a node counts and measures (R-OBS-1): latency by operation, errors
+//! by operation and code, and each range's replication state.
+//! [`crate::prometheus`] renders it.
 //!
 //! Recording costs a few relaxed atomic adds and no allocation (R-EXEC-2).
 //! Each thread records into its own shard, so threads serving requests do
 //! not contend on the same cache lines; rendering sums the shards.
 
 use std::cell::Cell;
-use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use zeta_proto::pb::request::Op;
+
+use crate::prometheus::Page;
 
 /// Operation names, the `op` label. The last is a request without a
 /// decodable operation.
@@ -95,12 +96,67 @@ const CODES: [&str; 22] = [
     "cursor_expired",
 ];
 
-/// Upper bounds of the latency buckets, in microseconds: 100 µs to 10 s,
-/// in steps of 1, 2.5 and 5.
-const BOUNDS_US: [u64; 16] = [
-    100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
-    1_000_000, 2_500_000, 5_000_000, 10_000_000,
+/// Upper bounds of the buckets of every histogram, in nanoseconds: 10 µs,
+/// about what a read from memory takes, to 10 s, in steps of 1, 2.5 and 5.
+/// One set for all, so that they can be compared and added up.
+pub const BOUNDS_NS: [u64; 19] = [
+    10_000,
+    25_000,
+    50_000,
+    100_000,
+    250_000,
+    500_000,
+    1_000_000,
+    2_500_000,
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    5_000_000_000,
+    10_000_000_000,
 ];
+
+/// Durations, counted by bucket.
+#[derive(Default)]
+pub struct Histogram {
+    /// One count per bucket of [`BOUNDS_NS`], plus one for longer.
+    buckets: [AtomicU64; BOUNDS_NS.len() + 1],
+    sum_ns: AtomicU64,
+}
+
+impl Histogram {
+    pub fn observe(&self, took: Duration) {
+        let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        let b = BOUNDS_NS.partition_point(|&bound| bound < ns);
+        self.buckets[b].fetch_add(1, Ordering::Relaxed);
+        self.sum_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// What one or more histograms held when read.
+#[derive(Default)]
+pub struct Totals {
+    pub buckets: [u64; BOUNDS_NS.len() + 1],
+    pub sum_ns: u64,
+}
+
+impl Totals {
+    pub fn add(&mut self, h: &Histogram) {
+        for (b, n) in self.buckets.iter_mut().zip(&h.buckets) {
+            *b += n.load(Ordering::Relaxed);
+        }
+        self.sum_ns += h.sum_ns.load(Ordering::Relaxed);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.buckets.iter().sum()
+    }
+}
 
 /// Shards: threads beyond this many share them, which costs contention,
 /// not correctness.
@@ -108,9 +164,7 @@ const SHARDS: usize = 16;
 
 #[derive(Default)]
 struct OpCounts {
-    /// One count per bucket of [`BOUNDS_US`], plus one for slower.
-    buckets: [AtomicU64; BOUNDS_US.len() + 1],
-    sum_us: AtomicU64,
+    took: Histogram,
     errors: [AtomicU64; CODES.len()],
 }
 
@@ -153,10 +207,7 @@ impl Metrics {
     /// with error code `code` (the wire's `ErrorCode`) if `Some`.
     pub fn record(&self, op: usize, took: Duration, code: Option<i32>) {
         let c = &self.shards[shard_index()].ops[op.min(INVALID)];
-        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
-        let b = BOUNDS_US.partition_point(|&bound| bound < us);
-        c.buckets[b].fetch_add(1, Ordering::Relaxed);
-        c.sum_us.fetch_add(us, Ordering::Relaxed);
+        c.took.observe(took);
         if let Some(code) = code {
             // A code this build does not know counts as unspecified.
             let i = usize::try_from(code)
@@ -167,95 +218,48 @@ impl Metrics {
         }
     }
 
-    /// Append the request metrics in Prometheus's text format. Operations
-    /// never seen are left out.
-    pub fn render(&self, out: &mut String) {
-        out.push_str(
-            "# HELP zeta_request_duration_seconds Time from reading a request off its connection to its reply, by operation.\n\
-             # TYPE zeta_request_duration_seconds histogram\n",
+    /// Append the request metrics. Operations never seen are left out.
+    pub fn render(&self, page: &mut Page) {
+        page.family(
+            "zeta_request_duration_seconds",
+            "histogram",
+            "Time from reading a request off its connection to its reply, by operation. \
+             One that another node forwarded counts at both.",
         );
-        let mut errors = Vec::new();
+        let mut errors = [[0u64; CODES.len()]; OPS.len()];
         for (op, name) in OPS.iter().enumerate() {
-            let mut buckets = [0u64; BOUNDS_US.len() + 1];
-            let mut sum_us = 0u64;
+            let mut took = Totals::default();
             for s in self.shards.iter() {
                 let c = &s.ops[op];
-                for (b, n) in buckets.iter_mut().zip(&c.buckets) {
-                    *b += n.load(Ordering::Relaxed);
-                }
-                sum_us += c.sum_us.load(Ordering::Relaxed);
-                for (code, n) in c.errors.iter().enumerate() {
-                    let n = n.load(Ordering::Relaxed);
-                    if n > 0 {
-                        errors.push((op, code, n));
-                    }
+                took.add(&c.took);
+                for (sum, n) in errors[op].iter_mut().zip(&c.errors) {
+                    *sum += n.load(Ordering::Relaxed);
                 }
             }
-            let count: u64 = buckets.iter().sum();
-            if count == 0 {
-                continue;
+            if took.count() > 0 {
+                page.histogram("zeta_request_duration_seconds", &[("op", name)], &took);
             }
-            let mut cumulative = 0;
-            for (b, n) in buckets.iter().enumerate() {
-                cumulative += n;
-                let le = match BOUNDS_US.get(b) {
-                    Some(&us) => format_seconds(us),
-                    None => "+Inf".to_string(),
-                };
-                let _ = writeln!(
-                    out,
-                    "zeta_request_duration_seconds_bucket{{op=\"{name}\",le=\"{le}\"}} {cumulative}"
-                );
-            }
-            let _ = writeln!(
-                out,
-                "zeta_request_duration_seconds_sum{{op=\"{name}\"}} {}",
-                format_seconds(sum_us)
-            );
-            let _ = writeln!(
-                out,
-                "zeta_request_duration_seconds_count{{op=\"{name}\"}} {count}"
-            );
         }
-        out.push_str(
-            "# HELP zeta_request_errors_total Requests answered with an error, by operation and code.\n\
-             # TYPE zeta_request_errors_total counter\n",
+        page.family(
+            "zeta_request_errors_total",
+            "counter",
+            "Requests answered with an error, by operation and code.",
         );
-        // Several shards saw the same pair: add them up.
-        errors.sort_unstable();
-        let mut i = 0;
-        while i < errors.len() {
-            let (op, code, mut n) = errors[i];
-            i += 1;
-            while i < errors.len() && errors[i].0 == op && errors[i].1 == code {
-                n += errors[i].2;
-                i += 1;
+        for (op, name) in OPS.iter().enumerate() {
+            for (code, n) in CODES.iter().zip(errors[op]).filter(|(_, n)| *n > 0) {
+                let labels: [(_, &dyn std::fmt::Display); 2] = [("op", name), ("code", code)];
+                page.sample("zeta_request_errors_total", &labels, n);
             }
-            let _ = writeln!(
-                out,
-                "zeta_request_errors_total{{op=\"{}\",code=\"{}\"}} {n}",
-                OPS[op], CODES[code]
-            );
         }
     }
-}
-
-/// Microseconds as seconds, exactly, without trailing zeros.
-pub fn format_seconds(us: u64) -> String {
-    let (s, frac) = (us / 1_000_000, us % 1_000_000);
-    if frac == 0 {
-        return s.to_string();
-    }
-    let f = format!("{frac:06}");
-    format!("{s}.{}", f.trim_end_matches('0'))
 }
 
 /// Node-wide gauges and counters that the replica, storage and network
 /// threads update with relaxed atomic stores (R-OBS-1).
 pub struct Gauges {
-    /// Each replica thread's input queue as it last drained it: how many
-    /// inputs were waiting.
-    pub queue_depth: Vec<AtomicU64>,
+    /// Nanoseconds each replica thread spent on its passes, rather than
+    /// waiting for input.
+    pub replica_busy_ns: Vec<AtomicU64>,
     /// Nanoseconds the storage workers spent on background work (flushes
     /// and merges), summed over the workers.
     pub storage_busy_ns: AtomicU64,
@@ -267,7 +271,7 @@ pub struct Gauges {
 impl Gauges {
     pub fn new(threads: usize) -> Gauges {
         Gauges {
-            queue_depth: (0..threads).map(|_| AtomicU64::new(0)).collect(),
+            replica_busy_ns: (0..threads).map(|_| AtomicU64::new(0)).collect(),
             storage_busy_ns: AtomicU64::new(0),
             paced: AtomicU64::new(0),
             paced_ns: AtomicU64::new(0),
@@ -308,6 +312,13 @@ pub struct RangeStatus {
 mod tests {
     use super::*;
 
+    fn rendered(m: &Metrics) -> String {
+        let mut page = Page::new();
+        m.render(&mut page);
+        page.finish()
+    }
+
+    // spec: R-OBS-1
     #[test]
     fn renders_cumulative_buckets_and_errors() {
         let m = Metrics::default();
@@ -318,8 +329,7 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(|| m.record(6, Duration::from_micros(300), Some(9)));
         });
-        let mut out = String::new();
-        m.render(&mut out);
+        let out = rendered(&m);
         assert!(out.contains("zeta_request_duration_seconds_bucket{op=\"get\",le=\"0.0001\"} 1\n"));
         assert!(
             out.contains("zeta_request_duration_seconds_bucket{op=\"get\",le=\"0.00025\"} 1\n")
@@ -346,16 +356,7 @@ mod tests {
         // An unknown code counts as unspecified.
         let m = Metrics::default();
         m.record(0, Duration::ZERO, Some(99));
-        let mut out = String::new();
-        m.render(&mut out);
+        let out = rendered(&m);
         assert!(out.contains("code=\"unspecified\"} 1"), "{out}");
-    }
-
-    #[test]
-    fn formats_seconds_exactly() {
-        assert_eq!(format_seconds(100), "0.0001");
-        assert_eq!(format_seconds(2_500_000), "2.5");
-        assert_eq!(format_seconds(10_000_000), "10");
-        assert_eq!(format_seconds(0), "0");
     }
 }

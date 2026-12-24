@@ -1960,11 +1960,13 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
         assert_eq!(code, 200);
         // 0 for a moment if a range's leadership moves meanwhile.
         assert!(m.contains("\nzeta_ready "), "{m}");
-        assert!(m.contains("zeta_range_leader{range=\"1\"}"), "{m}");
+        assert!(m.contains("zeta_range_has_leader{range=\"1\"}"), "{m}");
         // Queues, background work, pacing and how far each range's
         // resolved timestamp trails the clock (R-OBS-1).
         for series in [
-            "zeta_replica_queue_depth{thread=\"0\"} ",
+            "\nzeta_queued_requests ",
+            "\nzeta_waiting_bytes ",
+            "zeta_replica_thread_busy_seconds_total{thread=\"0\"} ",
             "\nzeta_storage_background_seconds_total ",
             "\nzeta_storage_background_workers 3\n",
             "\nzeta_paced_writes_total ",
@@ -2016,6 +2018,66 @@ fn metric(page: &str, series: &str) -> u64 {
         .parse()
         .unwrap()
 }
+
+/// Every metric says what it is, is named as Prometheus names them, has
+/// only labels with few values known in advance, and is in the guide.
+// spec: R-OBS-1
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_are_well_formed_and_documented() {
+    let server = Server::start(Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 10).await;
+    assert!(c.get("missing", &tuple![1u64]).await.is_err());
+    let (_, page) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
+    let guide = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/cluster.md");
+    let guide = std::fs::read_to_string(guide).unwrap();
+    let mut kinds = BTreeMap::new();
+    let mut current = "";
+    for l in page.lines() {
+        if let Some(help) = l.strip_prefix("# HELP ") {
+            let (name, text) = help.split_once(' ').unwrap();
+            assert!(text.ends_with('.'), "{l}");
+            assert!(
+                guide.contains(&format!("`{name}")),
+                "{name} is not in the guide"
+            );
+            current = name;
+        } else if let Some(kind) = l.strip_prefix("# TYPE ") {
+            let (name, kind) = kind.split_once(' ').unwrap();
+            assert_eq!(name, current, "its help comes first");
+            assert!(kinds.insert(name, kind).is_none(), "{name} comes twice");
+            assert_eq!(kind == "counter", name.ends_with("_total"), "{l}");
+            assert!(kind != "histogram" || name.ends_with("_seconds"), "{l}");
+        } else {
+            let (series, value) = l.rsplit_once(' ').unwrap();
+            assert!(value.parse::<f64>().unwrap() >= 0.0, "{l}");
+            let (name, labels) = series.split_once('{').unwrap_or((series, ""));
+            let part = name.strip_prefix(current).unwrap_or_else(|| panic!("{l}"));
+            let histogram = kinds[current] == "histogram";
+            assert!(
+                part.is_empty() || histogram && ["_bucket", "_sum", "_count"].contains(&part),
+                "{l}"
+            );
+            for label in labels.trim_end_matches('}').split_terminator("\",") {
+                let (label, _) = label.split_once("=\"").unwrap();
+                assert!(METRIC_LABELS.contains(&label), "{l}");
+            }
+        }
+    }
+    server.kill();
+}
+
+/// The labels metrics may have: none has a value for each key, keyspace,
+/// session or client.
+const METRIC_LABELS: [&str; 9] = [
+    "code", "le", "level", "node", "op", "range", "thread", "version", "zone",
+];
 
 /// A node that restarts behind is not ready until it has applied what its
 /// leader had committed: knowing the leader, and applying what the node
@@ -2672,7 +2734,10 @@ async fn a_node_reports_its_zone() {
     let (_, status) = admin_get(admin, "/status").await;
     assert!(status.contains("zone eu-west-1b"), "{status}");
     let (_, m) = admin_get(admin, "/metrics").await;
-    assert!(m.contains("zeta_node_zone{zone=\"eu-west-1b\"} 1"), "{m}");
+    assert!(
+        m.contains("zeta_node_info{node=\"1\",zone=\"eu-west-1b\"} 1"),
+        "{m}"
+    );
     server.kill();
     let server = Server::start(Config {
         admin: Some("127.0.0.1:0".parse().unwrap()),
@@ -2684,7 +2749,7 @@ async fn a_node_reports_its_zone() {
     let (_, status) = admin_get(admin, "/status").await;
     assert!(status.contains("zone unknown"), "{status}");
     let (_, m) = admin_get(admin, "/metrics").await;
-    assert!(!m.contains("zeta_node_zone"), "{m}");
+    assert!(m.contains(",zone=\"\"} 1"), "{m}");
 }
 
 /// Nodes report their zones; removing nodes is refused when the nodes

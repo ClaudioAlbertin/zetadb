@@ -11,6 +11,7 @@ use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{Db, layout};
 use zeta_proto::ipb;
 use zeta_replica::ReadGate;
+use zeta_replica::log::LogWriter as _;
 use zeta_replica::membership::slot_of;
 
 use crate::config::Config;
@@ -68,8 +69,9 @@ pub(crate) struct Ctx {
     pub(crate) deletion_bytes: AtomicU64,
     /// How many seconds ago the oldest of them was made.
     pub(crate) deletion_age: AtomicU64,
-    /// When the server started.
+    /// When the server started, also as milliseconds of wall-clock time.
     pub(crate) started: Instant,
+    pub(crate) started_ms: u64,
     /// This node's replica id ([`slot_of`]).
     pub(crate) id: u64,
     /// The node's clock (R-TXN-7).
@@ -154,6 +156,17 @@ impl Ctx {
         self.recovery
             .as_ref()
             .map_or(0, |r| r.recovering.load(Ordering::Acquire))
+    }
+
+    /// How far this node's storage and log are behind, for write pacing
+    /// (R-LAT-4).
+    pub(crate) fn storage_debt(&self) -> Debt {
+        // One engine holds every range.
+        let mut debt = self.dbs[layout::META_RANGE as usize].storage_debt();
+        let (lag, max) = self.log.lag();
+        debt.log_unsynced = lag as usize;
+        debt.max_log_unsynced = max as usize;
+        debt
     }
 
     /// The range holding keyspace `name`, as this node's replica of the

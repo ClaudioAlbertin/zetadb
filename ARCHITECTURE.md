@@ -253,9 +253,12 @@ its periodic work. The rest:
 
 - **Admin endpoint** (`admin.rs`, R-WIRE-3): health, readiness, Prometheus
   metrics and a status page, on a port of its own.
-- **Metrics** (`metrics.rs`): per-thread shards of atomic request
-  counters, plus node gauges for replica queues, storage background time
-  and write pacing.
+- **Metrics** (R-OBS-1): `metrics.rs` has what is counted as it happens:
+  per-thread shards of atomic request counters, histograms with one set of
+  buckets for all, and node-wide counters. `prometheus.rs` renders the page
+  from those and from the state it can read when asked. A test checks each
+  metric's name and labels, and that [docs/cluster.md](docs/cluster.md)
+  describes it.
 - **Logs** (R-OBS-2): structured JSON lines on stderr, through `tracing`
   and a lossy background writer.
 - **Zone** (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or the zone label of the
@@ -559,7 +562,7 @@ The numbered points below give the details.
      thread.
    - With `--ack memory` (E-0185, E-0189), the writer reports each job
      as written once it is queued, at most 1024 jobs (plus the batch
-     being written and one job waiting to be queued) ahead of the disk (the `zeta_log_unsynced_jobs`
+     being written and one job waiting to be queued) ahead of the disk (the `zeta_log_unsynced_bytes`
      metric), and the replica counts it as persisted then, unless it
      changed the term or vote or installed a snapshot. A graceful stop
      waits up to 5 s for the queue to be durable and then leaves a `CLEAN`

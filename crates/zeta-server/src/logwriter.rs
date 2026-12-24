@@ -44,6 +44,9 @@ struct Shared {
 struct State {
     submitted: u64,
     done: u64,
+    /// Bytes of records in all jobs submitted, and in those durable.
+    submitted_bytes: u64,
+    done_bytes: u64,
     failed: Option<String>,
     /// `Ack::Memory`: the highest lag seen in the current and the last
     /// [`PEAK_WINDOW`], so that pacing sees a steady figure rather than
@@ -73,10 +76,14 @@ impl State {
 }
 
 impl ThreadWriter {
-    /// Jobs submitted but not yet durable: how far the disk lags.
-    pub fn unsynced(&self) -> u64 {
+    /// With `Ack::Memory`, bytes of records that count as written but are
+    /// not yet durable; 0 otherwise.
+    pub fn unsynced_bytes(&self) -> u64 {
+        if !self.in_memory {
+            return 0;
+        }
         let st = self.lock();
-        st.submitted.saturating_sub(st.done)
+        st.submitted_bytes.saturating_sub(st.done_bytes)
     }
 
     /// Start the thread. `wake` is called after each batch is durable.
@@ -130,12 +137,16 @@ fn run(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: &dyn Fn()) {
         }
         let result = write_batch(&batch);
         let last = batch.last().map_or(0, |j| j.number);
+        let bytes: u64 = batch.iter().map(|j| j.data.len() as u64).sum();
         batch.clear();
         let failed = result.is_err();
         {
             let mut st = shared.state.lock().expect("log writer lock poisoned");
             match result {
-                Ok(()) => st.done = last,
+                Ok(()) => {
+                    st.done = last;
+                    st.done_bytes += bytes;
+                }
                 Err(e) => st.failed = Some(e.to_string()),
             }
         }
@@ -173,6 +184,7 @@ impl LogWriter for ThreadWriter {
                 return Err(io::Error::other(e.clone()));
             }
             st.submitted = job.number;
+            st.submitted_bytes += job.data.len() as u64;
             if self.in_memory {
                 let lag = st.submitted.saturating_sub(st.done);
                 st.note_peak(lag);
@@ -300,6 +312,7 @@ mod tests {
         w.wait_all().unwrap();
         assert_eq!(w.completed().unwrap(), 100);
         assert_eq!(w.written().unwrap(), 100);
+        assert_eq!(w.unsynced_bytes(), 0);
         // Its lag, debt for write pacing (R-LAT-4), is held at its recent
         // peak, and gone once synced for two windows.
         assert!(w.lag().0 <= 100);

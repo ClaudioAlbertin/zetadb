@@ -38,6 +38,7 @@ mod join;
 mod logwriter;
 mod metrics;
 mod net;
+mod prometheus;
 mod queue;
 mod read;
 mod request;
@@ -284,6 +285,7 @@ impl Server {
             deletion_bytes: AtomicU64::new(0),
             deletion_age: AtomicU64::new(0),
             started: Instant::now(),
+            started_ms: cross::now_ms(),
             id,
             members: Arc::default(),
             formed: AtomicBool::new(formed),

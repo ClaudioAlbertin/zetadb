@@ -975,7 +975,7 @@ Requirements, whatever the design:
     commit index, or until ten election timeouts pass with no leader;
     until then it is not ready. A node's log is at most about 1280 log
     batches ahead of its disk (a queue of 1024 and the batch being
-    written), reported as `zeta_log_unsynced_jobs`. What a failure can
+    written), reported as `zeta_log_unsynced_bytes`. What a failure can
     lose is the writes acknowledged but not yet on disk, when a majority
     fails at once, counting nodes that are down, stalled or cut off while
     another recovers: in a three-node group, one node stopping uncleanly
@@ -1465,6 +1465,12 @@ The system tolerates, with no data loss:
   no subscriptions (R-CDC-1), so it reports CDC lag as how far each
   range's resolved timestamp trails its clock, which bounds every feed's
   lag; a consumer's own lag is the age of its last watermark (E-0147).
+  - [PROPOSED] (E-0239) Names and units follow Prometheus's conventions.
+    Nothing is an average or a quantile, so that nodes can be added up. A
+    label has few values, known in advance: a metric is never labelled by
+    key, keyspace, session or client. A label for each range is allowed
+    while the number of ranges is fixed (R-PART-5). Each metric is
+    described in docs/cluster.md.
 - **R-OBS-2** Structured logs. Logging on the hot path is rate-limited and
   never blocks.
 - **R-OBS-3** A built-in endpoint for cluster and partition status. No

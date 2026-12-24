@@ -242,10 +242,7 @@ async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<
     // A commit waits for a quorum, so writes go no faster than the slower
     // of this node's storage and the quorum's (T-022). The ranges share
     // the node's engine, and so one pacer, fed one debt for the node.
-    let mut debt = ctx.dbs[range as usize].storage_debt();
-    let (lag, max) = zeta_replica::log::LogWriter::lag(&*ctx.log);
-    debt.log_unsynced = lag as usize;
-    debt.max_log_unsynced = max as usize;
+    let mut debt = ctx.storage_debt();
     // Invariant: no code panics while holding this lock.
     for slot in ctx.quorum_debt.iter() {
         if let Some(q) = *slot.lock().expect("debt lock poisoned")

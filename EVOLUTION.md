@@ -7343,3 +7343,44 @@ the change feed, and in block indexes that stay in memory.
   message can carry.
 - **Sizes can be given in bytes** (`65535B`), as the most is not a whole
   number of KiB.
+
+## E-0239 · 2026-12-24 · Decision · Metrics answer an operator's questions
+
+Affects: R-OBS-1. Changes E-0108 and E-0147.
+
+The owner asked which metrics are missing, which should not exist, and
+whether the labels are right. Each metric now has to answer a question that
+an operator has: is the cluster healthy, what do clients see, where is the
+bottleneck, what is refused, what does upkeep cost. The guide lists them by
+question.
+
+Gone or changed:
+
+- **`zeta_node_id`, `zeta_node_zone`, `zeta_range_leader`** had an id as
+  their value, or one series per kind of label, which can be neither added up
+  nor compared. There is one `zeta_node_info`, and for each range whether
+  this node leads it and whether it knows a leader: "no node leads the range"
+  is then a sum.
+- **`zeta_range_lease_ticks`** was in ticks, which mean nothing outside the
+  code. The status page says whether the lease is held.
+- **`zeta_replica_queue_depth`** was the length of a queue at the moment it
+  was last emptied, and 0 whenever nothing arrived for a tick, so a scrape
+  saw almost anything. How busy each replica thread is says whether the
+  thread is the limit.
+- **`zeta_log_unsynced_jobs`** counted batches of no fixed size: it is in
+  bytes now.
+- **`zeta_uptime_seconds`** is `process_start_time_seconds`, the name that
+  dashboards know.
+- **`zeta_admitted_*`** said what the code does, not what waits:
+  `zeta_queued_requests` and `zeta_waiting_bytes`.
+
+All histograms have the same buckets, from 10 µs: a read from memory takes
+less than the 100 µs that the first one held before.
+
+**A series for each range is affordable now**, as their number is fixed and
+is 1 by default. It will not be once ranges split and a node has thousands
+(T-110).
+
+A test reads the page of a running server and fails for a metric without
+help, with a name or label outside the conventions, or missing from the
+guide.

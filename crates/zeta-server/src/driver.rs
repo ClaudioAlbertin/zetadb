@@ -250,6 +250,7 @@ impl Driver {
         loop {
             let wait = self.next_tick.saturating_duration_since(Instant::now());
             let got = rx.recv_timeout(wait);
+            let began = Instant::now();
             // Account for all the time that passed (including any stall in
             // the last round) before the replica sees any input: the lease
             // depends on it (E-0036).
@@ -262,21 +263,16 @@ impl Driver {
                     }
                     // Drain whatever else is waiting, so it shares one
                     // proposal and one fsync.
-                    let mut drained = 1;
                     while let Ok(i) = rx.try_recv() {
                         if matches!(i, Input::Kill) {
                             return;
                         }
-                        drained += 1;
                         if let Some(ack) = self.input(i) {
                             shutdown = Some((ack, Instant::now() + Duration::from_secs(3)));
                         }
                     }
-                    self.gauges.queue_depth[self.thread].store(drained, Ordering::Relaxed);
                 }
-                Err(smpsc::RecvTimeoutError::Timeout) => {
-                    self.gauges.queue_depth[self.thread].store(0, Ordering::Relaxed);
-                }
+                Err(smpsc::RecvTimeoutError::Timeout) => {}
                 Err(smpsc::RecvTimeoutError::Disconnected) => return,
             }
             self.flush_batches();
@@ -290,6 +286,8 @@ impl Driver {
                 self.install_catalogs();
             }
             self.ready();
+            self.gauges.replica_busy_ns[self.thread]
+                .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if let Some((ack, until)) = &shutdown
                 && (self.single || !self.leads_any() || Instant::now() >= *until)
             {
