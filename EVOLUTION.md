@@ -7075,3 +7075,11 @@ What the small limits had hidden:
   returned, and `get_many` nothing for a missing record. Every entry visited
   now counts at least 64 bytes, so a page's work is bounded without a count.
 - **Catalog installs** were bounded by 256 definitions, not by bytes.
+
+## E-0225 · 2026-12-24 · Decision · The server has no default deadline
+
+Both clients send a deadline with every request, so the server's default of
+5 seconds applied to nothing but hand-made requests. As a setting it would
+have looked as if it did something. How long to wait is the client's to say;
+a request that does not is refused (`InvalidArgument`), which finds a client
+that forgot at once.

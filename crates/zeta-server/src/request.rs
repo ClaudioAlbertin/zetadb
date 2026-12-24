@@ -40,12 +40,10 @@ pub(crate) async fn execute(
         _ => Err(Error::InvalidArgument("undecodable request".into())),
     };
     *op_kind = metrics::op_index(req.op.as_ref());
-    let timeout = if req.timeout_ms == 0 {
-        ctx.cfg.default_timeout
-    } else {
-        Duration::from_millis(req.timeout_ms as u64)
-    };
-    let deadline = Instant::now() + timeout;
+    if req.timeout_ms == 0 {
+        return Err(Error::InvalidArgument("a request needs a timeout".into()));
+    }
+    let deadline = Instant::now() + Duration::from_millis(req.timeout_ms as u64);
     run_waiting(ctx, req, no_forward, deadline, decode).await
 }
 

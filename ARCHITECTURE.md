@@ -1719,7 +1719,7 @@ refuses or delays work instead of running out of memory.
 | Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |
 | Raft in flight | 256 appends, 256 MiB uncommitted, or two of the largest requests if that is more | proposals rejected |
 | Log size | 1 GiB | leader compacts even if a follower then needs a snapshot |
-| Request deadline | client-set, default 5 s | `DeadlineExceeded`; expired writes are never applied |
+| Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied |
 | Keys, names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 900 MiB for a record's index keys together | `LimitExceeded` |
 | Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page, an hour at most | a scan not held has the 30 s history window |

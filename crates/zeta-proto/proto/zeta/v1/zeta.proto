@@ -268,7 +268,8 @@ message ReadMode {
 }
 
 message Request {
-  // Relative deadline in milliseconds; 0 means the server default (R-API-3).
+  // Relative deadline in milliseconds, at least 1: how long the client
+  // waits is for it to say (R-API-3).
   uint32 timeout_ms = 1;
   // For a write or transaction sent in a client session (R-API-6): a retry
   // carries the same and is executed at most once.

@@ -2505,7 +2505,8 @@ func (*ReadMode_AsOf) isReadMode_Mode() {}
 
 type Request struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Relative deadline in milliseconds; 0 means the server default (R-API-3).
+	// Relative deadline in milliseconds, at least 1: how long the client
+	// waits is for it to say (R-API-3).
 	TimeoutMs uint32 `protobuf:"varint,1,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"`
 	// For a write or transaction sent in a client session (R-API-6): a retry
 	// carries the same and is executed at most once.

@@ -522,6 +522,33 @@ async fn transactions_are_all_or_nothing() {
     assert_eq!(balance(c.get("accounts", &tuple![2u64]).await.unwrap()), 30);
 }
 
+/// How long a client waits is for it to say: a request without a deadline is
+/// refused.
+// spec: R-API-3
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_needs_a_deadline() {
+    use zeta_proto::pb;
+    let (server, _c) = start().await;
+    let mut s = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let mut req = pb::Request {
+        timeout_ms: 0,
+        op: Some(pb::request::Op::Get(pb::GetRequest {
+            keyspace: "k".into(),
+            pk: Some(zeta_proto::tuple_to_pb(&tuple![1u64])),
+        })),
+        ..Default::default()
+    };
+    let error_of = |r: pb::Response| match r.result {
+        Some(pb::response::Result::Error(e)) => zeta_proto::error_from_pb(e),
+        r => panic!("not an error: {r:?}"),
+    };
+    let refused = raw_request(&mut s, &req, false).await;
+    assert!(matches!(error_of(refused), Error::InvalidArgument(e) if e.contains("timeout")),);
+    req.timeout_ms = 5000;
+    let answered = raw_request(&mut s, &req, false).await;
+    assert_eq!(error_of(answered), Error::KeyspaceNotFound("k".into()));
+}
+
 /// An empty transaction is refused as a request, not aborted. One may have
 /// as many conditions and operations as a request holds.
 // spec: R-DATA-8, R-TXN-8

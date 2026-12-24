@@ -301,6 +301,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   index-entry changes, even when those entries live in other partitions.
 - **R-API-3** Every request has a client deadline. The server MUST drop work
   whose deadline has passed rather than finish it.
+  - [PROPOSED] (E-0225) A request that brings none is refused: the server
+    has no default of its own. Client libraries send one with each request,
+    5 seconds *(tbd)* unless the application chooses.
 - **R-API-5** **Redirects and safe retries.** A node that cannot serve a
   request because it is not the leader answers `NOT_LEADER`, with the
   leader's address when it knows it. `NOT_LEADER` guarantees that the request
