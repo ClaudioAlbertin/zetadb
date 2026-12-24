@@ -669,7 +669,7 @@ for ev, err := range sub.Events(ctx) {
   var wcur='Transactions on hot records';
   function axis(mx,k){var p=Math.pow(10,Math.floor(Math.log10(mx/k))),st=[1,2,2.5,5,10].map(function(m){return m*p}).filter(function(v){return v*k>=mx})[0],n=Math.ceil(mx/st-1e-9),t=[];for(var i=0;i<=n;i++)t.push(+(st*i).toPrecision(6));return t}
   function scatter(){
-    var sl0=$('#pcr .wk')?$('#pcr .wk').scrollLeft:0,pts=S[wcur],VW=Math.max(280,Math.min(960,$('#pcr').clientWidth)),nar=VW<600,VH=nar?360:400,L=nar?42:46,R=nar?14:24,T=44,B=56;
+    var sl0=$('#pcr .wk')?$('#pcr .wk').scrollLeft:0,pts=S[wcur],VW=Math.max(280,Math.min(960,$('#pcr').clientWidth)),nar=VW<600,VH=nar?330:370,L=nar?62:70,R=nar?14:24,T=12,B=56;
     /* a p99 over six times the median would flatten the rest: it gets an arrow at the edge, with its value */
     var ls=pts.map(function(q){return q[2]}).sort(function(a,b){return a-b}),md=(ls[(ls.length-1)>>1]+ls[ls.length>>1])/2,far=function(q){return q[2]>6*md},some=pts.some(far);
     var xt=axis(Math.max.apply(0,pts.map(function(q){return q[1]}))*1.04,nar?4:6),yt=axis(Math.max.apply(0,pts.filter(function(q){return !far(q)}).map(function(q){return q[2]}))*(some?1.2:1.04),5),xm=xt[xt.length-1],ym=yt[yt.length-1];
@@ -679,7 +679,7 @@ for ev, err := range sub.Events(ctx) {
     xt.forEach(function(v){h+='<line class="'+(v?'gl':'ax')+'" x1="'+X(v)+'" x2="'+X(v)+'" y1="'+T+'" y2="'+(VH-B)+'"/><text x="'+X(v)+'" y="'+(VH-B+18)+'" text-anchor="middle">'+v+(v?'k':'')+'</text>'});
     yt.forEach(function(v){h+='<line class="'+(v?'gl':'ax')+'" x1="'+L+'" x2="'+(VW-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'"/><text x="'+(L-9)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+v.toLocaleString('en')+'</text>'});
     h+='<text class="tt" x="'+((L+VW-R)/2)+'" y="'+(VH-6)+'" text-anchor="middle">'+(nar?'Throughput per second':'Throughput, operations per second')+'<tspan class="hint" dx="8">more is better</tspan></text>';
-    h+='<text class="tt" x="0" y="12">p99 latency, milliseconds<tspan class="hint" dx="8">less is better</tspan></text>';
+    h+='<text class="tt" transform="translate(12 '+((T+VH-B)/2)+') rotate(-90)" text-anchor="middle">p99 latency, milliseconds<tspan class="hint" dx="8">less is better</tspan></text>';
     /* labels: beside the dot if there is room, else above it, higher up with a line to the dot */
     var dots=pts.map(function(q){return [X(q[1]),far(q)?T+8:Y(q[2])]}),boxes=[];
     function ov(a,b){return Math.max(0,Math.min(a[2],b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[3],b[3])-Math.max(a[1],b[1]))}
