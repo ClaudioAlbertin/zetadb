@@ -333,6 +333,21 @@ impl WriteOp {
         };
         value.max(cond.as_ref().map_or(0, Condition::value_len))
     }
+
+    /// The encoded length of the longest key it names and may store,
+    /// primary or index. Each index entry repeats the primary key.
+    pub fn longest_key(&self) -> usize {
+        let (pk, keys) = match self {
+            WriteOp::Put { pk, keys, .. } => (Some(pk), keys.as_deref().unwrap_or_default()),
+            WriteOp::AddKeys { pk, keys, .. } => (Some(pk), &keys[..]),
+            WriteOp::Add { pk, .. } => (Some(pk), &[][..]),
+            WriteOp::RemoveKeys { .. } | WriteOp::Delete { .. } | WriteOp::SetTtl { .. } => {
+                (None, &[][..])
+            }
+        };
+        let keys = keys.iter().map(|k| &k.key);
+        keys.chain(pk).map(Tuple::encoded_len).max().unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

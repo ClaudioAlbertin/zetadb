@@ -97,6 +97,11 @@ impl Component {
     }
 }
 
+/// How many bytes of `data` are escaped.
+fn zeros(data: &[u8]) -> usize {
+    data.iter().filter(|b| **b == 0x00).count()
+}
+
 fn encode_escaped(data: &[u8], out: &mut Vec<u8>) {
     if !data.contains(&0x00) {
         out.extend_from_slice(data);
@@ -268,6 +273,16 @@ impl Tuple {
         self.0.iter().map(Component::min_len).sum()
     }
 
+    /// How long the encoding is.
+    pub fn encoded_len(&self) -> usize {
+        let escapes = |c: &Component| match c {
+            Component::Bytes(b) => zeros(b),
+            Component::String(s) => zeros(s.as_bytes()),
+            _ => 0,
+        };
+        self.min_len() + self.0.iter().map(escapes).sum::<usize>()
+    }
+
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         // Grow once: the encoding is at least this long (escapes add more).
         out.reserve(self.min_len());
@@ -437,6 +452,7 @@ mod tests {
             let a = random_tuple(&mut rng, 4);
             let b = random_tuple(&mut rng, 4);
             let (ea, eb) = (a.encode(), b.encode());
+            assert_eq!(a.encoded_len(), ea.len());
             assert_eq!(Tuple::decode(&ea).unwrap(), a);
             assert_eq!(ea.cmp(&eb), a.cmp(&b), "order mismatch for {a} vs {b}");
             assert_eq!(ea == eb, a == b);

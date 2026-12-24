@@ -256,7 +256,7 @@ pub(crate) async fn run(
         write => {
             let bytes = write.encoded_len() + WRITE_COST;
             let op = wire::write_op_from_pb(write)?;
-            call.check_value_size(op.longest_value(), call.leads())?;
+            call.check_sizes(op.longest_key(), op.longest_value(), call.leads())?;
             call.write(BatchOp::Write(op), origin, bytes).await
         }
     }
@@ -284,16 +284,21 @@ impl Call<'_> {
         self.ctx.leaders[self.range as usize].load(Ordering::Relaxed) == self.ctx.id
     }
 
-    /// The operator's limit (R-DATA-8), checked here rather than as the
-    /// log is applied: nodes may differ in it while it is being changed.
+    /// The operator's limits on keys to store and on values (R-DATA-8),
+    /// given the longest of each. Checked here rather than as the log is
+    /// applied: nodes may differ in them while they are being changed.
     /// So only the node that `runs` the request refuses it; another one
     /// names the leader, whose limit may be higher.
-    fn check_value_size(&self, longest: usize, runs: bool) -> Result<(), Error> {
-        if longest <= self.ctx.cfg.max_value_bytes {
+    fn check_sizes(&self, key: usize, value: usize, runs: bool) -> Result<(), Error> {
+        let over = if key > self.ctx.cfg.max_key_bytes {
+            "key size"
+        } else if value > self.ctx.cfg.max_value_bytes {
+            "value size"
+        } else {
             return Ok(());
-        }
+        };
         if runs {
-            return Err(Error::LimitExceeded("value size"));
+            return Err(Error::LimitExceeded(over));
         }
         let leader = self.ctx.leaders[self.range as usize].load(Ordering::Relaxed);
         Err(Error::NotLeader {
@@ -526,12 +531,13 @@ impl Call<'_> {
         zeta_core::model::check_txn(&txn)?;
         let compared = txn.conditions.iter().map(|c| c.cond.value_len());
         let written = txn.ops.iter().map(|op| op.longest_value());
-        let longest = compared.chain(written).max().unwrap_or(0);
+        let value = compared.chain(written).max().unwrap_or(0);
+        let key = txn.ops.iter().map(|op| op.longest_key()).max().unwrap_or(0);
         let parts = coord::split(&txn, |k| ctx.locate(k).unwrap_or(layout::META_RANGE));
         // One across ranges runs on any node, but a client that follows
         // leaders is better served by the anchor's.
         let runs = self.leads() || (parts.len() > 1 && !self.no_forward);
-        self.check_value_size(longest, runs)?;
+        self.check_sizes(key, value, runs)?;
         if parts.len() <= 1 {
             return self.write(BatchOp::Txn(txn), origin, bytes).await;
         }

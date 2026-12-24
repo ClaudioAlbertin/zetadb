@@ -213,12 +213,15 @@ contiguous. See E-0002.
 ### 2.3 Limits [PROPOSED]
 
 What applications store is limited only by what the formats can hold
-(E-0224), except for the value size: a large value holds up what comes
-behind it, so the operator says how large one may be, and requests follow.
+(E-0224), except for the sizes of a key and of a value. A large value holds
+up what comes behind it, and a long key is repeated in every index entry of
+its record, so the operator says how large they may be. Requests follow the
+value size.
 
 | Limit | Value |
 |---|---|
-| Max encoded key size (primary or index), and max length of a name | 65,535 bytes: records and catalogs store the length in two bytes |
+| Max encoded key size, primary or index | 1 KiB *(tbd)*, a setting (R-K8S-4) up to 65,535 bytes: records store the length in two bytes (E-0238) |
+| Max length of a name | 65,535 bytes: catalogs store the length in two bytes |
 | Max value size | 1 MiB *(tbd)*, a setting (R-K8S-4) up to 1000 MiB, which is what a protobuf message allows (E-0219) |
 | Max size of a request, such as a transaction with everything in it | 10 MiB *(tbd)* (R-WIRE-1), or if more, twice the max value size and 2 MiB |
 | Max indexes per keyspace | 65,535, the ids there are; their names together at most 256 MiB |
@@ -241,6 +244,10 @@ behind it, so the operator says how large one may be, and requests follow.
     that runs the request, before it reaches the log, never as the log is
     applied: replicas must decide alike, and nodes differ in a setting
     while it is being changed. Lowering one leaves what is stored as it is.
+    The key size is checked for the keys a write names and may store, so
+    records with longer ones can still be read, given another time to live
+    and deleted, and a write that keeps a record's index keys keeps long
+    ones too.
     A retry may meet a lower limit than the attempt that was applied, and
     is then refused although a reply is remembered (R-API-6): its client
     reports an unknown outcome (R-API-5).

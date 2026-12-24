@@ -7322,3 +7322,24 @@ promises. `write_many` stays as a request of the protocol.
   write of a batch as a request of its own. Taking them as one unit might
   save work for each, and the clients' API would not change; a benchmark has
   to show it first.
+
+## E-0238 · 2026-12-24 · Decision · The key size is a setting, 1 KiB by default
+
+Affects: R-DATA-8. Corrects E-0224, which left keys to the format's limit.
+
+The owner asked for it, as for the value size: `--max-key-size`, for each
+primary and index key, up to the 65,535 bytes that a record can hold. Unlike
+a value, a key is written many times: in each index entry of its record, in
+the change feed, and in block indexes that stay in memory.
+
+- **Checked like the value size** (E-0218): on requests, by the node that
+  runs them, so replicas never disagree on what the log holds.
+- **Only for keys that a write names and may store**, the primary key of a
+  record that gets another index key included. A read, a delete or a new time to
+  live only names what is there. Checking those too would leave no way to
+  remove long keys once the limit is lowered.
+- **No setting for a record's index keys together.** At 1 KiB each, the count
+  of 65,535 bounds them too, and the 256 MiB they may take stays as what a
+  message can carry.
+- **Sizes can be given in bytes** (`65535B`), as the most is not a whole
+  number of KiB.

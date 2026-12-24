@@ -3035,7 +3035,12 @@ async fn follower_reads_go_to_the_clients_zone() {
 // spec: R-API-8, R-CONS-3
 #[tokio::test(flavor = "multi_thread")]
 async fn get_many_reads_records_in_order() {
-    let server = Server::start(single_node_config()).await.unwrap();
+    let server = Server::start(Config {
+        max_key_bytes: zeta_core::limits::MAX_KEY_BYTES,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
     let c = Client::connect(server.addr).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
     write_range(&c, 0, 20).await;
@@ -3597,6 +3602,153 @@ async fn the_maximum_value_size_is_a_setting() {
     }
 }
 
+/// Keys as long as the setting says can be stored, primary and index, alone,
+/// in batches and in transactions, and longer ones are refused. Lowering it
+/// leaves records with longer keys readable, and they can be removed.
+// spec: R-DATA-8, R-K8S-4
+#[tokio::test(flavor = "multi_thread")]
+async fn the_maximum_key_size_is_a_setting() {
+    use zeta_core::limits::{DEFAULT_MAX_KEY_BYTES, MAX_KEY_BYTES};
+    // A string takes two bytes besides its own, and one for each zero.
+    let key = |len: usize| {
+        let key = tuple![format!("\0{}", "k".repeat(len - 4))];
+        assert_eq!(key.encode().len(), len);
+        key
+    };
+    let put = |ks: &str, pk: Tuple, index: Option<Tuple>| WriteOp::Put {
+        keyspace: ks.into(),
+        pk,
+        value: vec![],
+        keys: index.map(|k| vec![IndexKey::new("i", k)]),
+        cond: None,
+        ttl_ms: None,
+    };
+    let add_keys = |ks: &str, k: Tuple| WriteOp::AddKeys {
+        keyspace: ks.into(),
+        pk: tuple![1u64],
+        keys: vec![IndexKey::new("i", k)],
+        cond: None,
+    };
+    let add = |ks: &str, pk: Tuple| WriteOp::Add {
+        keyspace: ks.into(),
+        pk,
+        delta: 1,
+        min: None,
+        max: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let refused = Error::LimitExceeded("key size");
+    let check = async |c: &Client, ks: &str, other: &str, max: usize| {
+        let ops = |len: usize| {
+            [
+                put(ks, key(len), None),
+                put(ks, tuple![1u64], Some(key(len))),
+                add_keys(ks, key(len)),
+                add(ks, tuple!["n", "k".repeat(len - 5)]),
+            ]
+        };
+        let txn = |ops| Txn {
+            conditions: vec![],
+            ops,
+        };
+        for op in ops(max) {
+            c.write(&op).await.unwrap();
+            c.write_many(std::slice::from_ref(&op)).await[0]
+                .as_ref()
+                .unwrap();
+            for ops in [vec![op.clone()], vec![put(other, tuple![2u64], None), op]] {
+                let r = c.txn(&txn(ops)).await.unwrap();
+                assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
+            }
+        }
+        for op in ops(max + 1) {
+            assert_eq!(c.write(&op).await, Err(refused.clone()));
+            let r = c.write_many(std::slice::from_ref(&op)).await;
+            assert_eq!(r, [Err(refused.clone())]);
+            for ops in [vec![op.clone()], vec![put(other, tuple![2u64], None), op]] {
+                assert_eq!(c.txn(&txn(ops)).await, Err(refused.clone()));
+            }
+        }
+    };
+    let index = [IndexDef {
+        name: "i".into(),
+        unique: false,
+    }];
+
+    let (_server, c) = start().await;
+    c.create_keyspace("k", &index).await.unwrap();
+    check(&c, "k", "k", DEFAULT_MAX_KEY_BYTES).await;
+
+    // As long as the format holds, over two ranges; then lower, on the
+    // same data.
+    let mut cfg = Config {
+        ranges: 2,
+        max_key_bytes: MAX_KEY_BYTES,
+        ..single_node_config()
+    };
+    let server = Server::start(cfg.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("a", &index).await.unwrap();
+    c.create_keyspace("b", &index).await.unwrap();
+    check(&c, "a", "b", MAX_KEY_BYTES).await;
+    server.stop().await;
+    cfg.max_key_bytes = 100;
+    let server = Server::start(cfg.clone()).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let (long, one) = (key(MAX_KEY_BYTES), tuple![1u64]);
+    assert!(c.get("a", &long).await.unwrap().is_some());
+    c.write(&WriteOp::RemoveKeys {
+        keyspace: "a".into(),
+        pk: one.clone(),
+        keys: vec![IndexKey::new("i", long.clone())],
+        cond: None,
+    })
+    .await
+    .unwrap();
+    assert!(c.get("a", &one).await.unwrap().unwrap().keys.is_empty());
+    // A new index entry would repeat the long primary key.
+    let r = c
+        .write(&WriteOp::AddKeys {
+            keyspace: "a".into(),
+            pk: long.clone(),
+            keys: vec![IndexKey::new("i", tuple![1u64])],
+            cond: None,
+        })
+        .await;
+    assert_eq!(r, Err(refused.clone()));
+    c.write(&WriteOp::SetTtl {
+        keyspace: "a".into(),
+        pk: long.clone(),
+        ttl_ms: Some(3_600_000),
+        cond: None,
+    })
+    .await
+    .unwrap();
+    let r = c.get("a", &long).await.unwrap().unwrap();
+    assert!(r.expires_at_ms.is_some());
+    c.write(&WriteOp::Delete {
+        keyspace: "a".into(),
+        pk: long.clone(),
+        cond: None,
+    })
+    .await
+    .unwrap();
+    assert!(c.get("a", &long).await.unwrap().is_none());
+    let long = tuple!["n", "k".repeat(MAX_KEY_BYTES - 5)];
+    assert!(c.get("a", &long).await.unwrap().is_some());
+    let all = std::ops::Bound::Unbounded;
+    c.delete_range("a", all.clone(), all).await.unwrap();
+    assert!(c.get("a", &long).await.unwrap().is_none());
+    check(&c, "a", "b", 100).await;
+    server.stop().await;
+
+    for bad in [0, MAX_KEY_BYTES + 1] {
+        cfg.max_key_bytes = bad;
+        assert!(Server::start(cfg.clone()).await.is_err(), "{bad}");
+    }
+}
+
 /// A node with a lower limit holds what the others accepted, whether it
 /// comes as it is written or while catching up: only requests are checked.
 // spec: R-DATA-8, R-CONS-3
@@ -3607,6 +3759,11 @@ async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
     let (peers, data) = three_peers();
     let cfg = |id, max_value_bytes| Config {
         max_value_bytes,
+        max_key_bytes: if max_value_bytes < LARGE {
+            100
+        } else {
+            1 << 10
+        },
         // Large entries hold up heartbeats.
         tick: Duration::from_millis(100),
         ..node_config(id, &peers, &data)
@@ -3673,7 +3830,15 @@ async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
         conditions: vec![],
         ops: vec![large],
     }));
-    for op in [single, batch, txn] {
+    let long_key = wire::write_op_to_pb(&WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple!["k".repeat(200)],
+        value: vec![],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    });
+    for op in [single, batch, txn, long_key] {
         let mut s = tokio::net::TcpStream::connect(&peers[&low]).await.unwrap();
         let r = raw_call_flags(&mut s, None, op, true).await;
         let Some(pb::response::Result::Error(e)) = r.result else {
