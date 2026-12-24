@@ -182,7 +182,8 @@ paragraph at the first release.
 - **full** (≤ 60 min, functional): run at the end of a development session,
   and before merging a session's work. For work that goes into a pull request,
   **CI runs it there: do not run it yourself.** Open the pull request once the
-  quick tier passes.
+  quick tier passes. CI leaves out the scaled tests if the change cannot affect
+  them.
 - **perf** (non-functional: benchmarks, comparisons, failover under load):
   run only for a change that may affect performance, and only the
   benchmarks it may affect (`scripts/test-perf.sh` lists them). Never as

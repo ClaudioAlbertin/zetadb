@@ -8445,8 +8445,10 @@ T-117 is #89, T-118 is #91, T-119 is #102, T-120 is #34, T-121 is #103, T-122 is
 Affects: `.github/workflows/scaled-tests.yml`, CLAUDE.md, SPEC §10.1.
 
 The board's agents ran the full tier in their cloud sessions before opening a
-pull request, which delayed it. CI runs the scaled tests on each pull request
+pull request, which delayed it. CI runs the scaled tests on pull requests
 now, beside the quick tier, so an agent opens one once the quick tier passes.
+Only on those that change `zeta-core`, `zeta-replica` or what they are built
+from: the scaled tests cover nothing else, so more seeds would tell nothing.
 The spec's rule stands: the full tier passes before a merge. Work committed to `main` directly has no pull
 request, so its session still runs the full tier itself. CI's quick tier uses
 the `quick` build profile, where `scripts/test-full.sh` uses `release`; the
