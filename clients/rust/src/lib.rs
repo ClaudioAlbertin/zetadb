@@ -21,7 +21,7 @@
 //! before. Dropping a future stops waiting for its call, but does not undo a
 //! write that was sent.
 //!
-//! `docs/client.md` in Zeta's repository is the guide.
+//! `docs/client-rust.md` in Zeta's repository is the guide.
 
 mod admin;
 mod batch;

@@ -67,7 +67,8 @@ db.create_keyspace("orders").index("status").change_feed(true).await?;
 
 ```go
 v, err := db.Insert(ctx, "users", zeta.Key(1), ada,
-	zeta.IndexKey("email", "ada@example.com"))
+	zeta.IndexKey("email", "ada@example.com"),
+)
 v, err = db.Update(ctx, "users", zeta.Key(1), renamed, zeta.IfVersion(v))
 v, err = db.Put(ctx, "sessions", zeta.Key(token), data, zeta.TTL(time.Hour))
 left, err := db.Increment(ctx, "stock", zeta.Key(item), -3, zeta.Min(0))
@@ -92,7 +93,8 @@ that it cannot pass for a commit.
 _, err = db.Txn(ctx,
 	zeta.Require("carts", zeta.Key(user), zeta.IfVersion(cart.Version)),
 	zeta.IncrementOp("credit", zeta.Key(user), -price, zeta.Min(0)),
-	zeta.InsertOp("orders", zeta.Key(user, id), order))
+	zeta.InsertOp("orders", zeta.Key(user, id), order),
+)
 ```
 
 ```rust
@@ -129,7 +131,8 @@ rec, err := db.Get(ctx, "users", zeta.Key(1)) // zeta.ErrNotFound if missing
 rec, err = db.Get(ctx, "users", zeta.IndexKey("email", "ada@example.com"))
 
 open := db.Scan(ctx, "orders", zeta.IndexPrefix("status", "open"),
-	zeta.Reverse(), zeta.Limit(50))
+	zeta.Reverse(), zeta.Limit(50),
+)
 for item, err := range open {
 }
 ```

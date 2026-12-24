@@ -60,7 +60,7 @@ measured.
    makes false instead of adding a new one beside it. A commit that
    changes what users see (a flag, a metric, a guarantee, the client
    API) updates [docs/cluster.md](docs/cluster.md),
-   [docs/client.md](docs/client.md) and
+   [docs/client-rust.md](docs/client-rust.md) and
    [docs/client-go.md](docs/client-go.md) the same way.
 3. **Respect the status markers.** Code may implement anything marked
    **[DECIDED]** or **[PROPOSED]**. For anything **[OPEN]**, do not quietly pick
@@ -92,7 +92,7 @@ measured.
 ## Client libraries
 
 Zeta has a client for each language in `clients/`: Rust (`clients/rust`,
-guide [docs/client.md](docs/client.md)) and Go (`clients/go`, guide
+guide [docs/client-rust.md](docs/client-rust.md)) and Go (`clients/go`, guide
 [docs/client-go.md](docs/client-go.md)). They are equals: each offers every
 operation, with the same guarantees (R-WIRE-6).
 
@@ -183,7 +183,7 @@ to full rather than slowing down iteration.
 - SPEC.md and EVOLUTION.md are updated if they need to be, and so are
   ROADMAP.md and ARCHITECTURE.md (rule 2 of "How to work").
 - At the end of a session, alongside the full tier, a cheap fresh agent
-  audits ROADMAP.md, ARCHITECTURE.md, docs/cluster.md, docs/client.md and
+  audits ROADMAP.md, ARCHITECTURE.md, docs/cluster.md, docs/client-rust.md and
   docs/client-go.md against the code and the session's commits, read-only,
   and lists statements that are now false or missing, and behaviour that
   one client library has and another lacks. Fix what it finds
@@ -199,7 +199,7 @@ spec? What spec requirement does it violate or leave untested?" This catches
 the case where the author agent's context has drifted from the spec.
 
 Also give it the sections of ROADMAP.md, ARCHITECTURE.md,
-docs/cluster.md, docs/client.md and docs/client-go.md that the diff
+docs/cluster.md, docs/client-rust.md and docs/client-go.md that the diff
 concerns, and ask: "Which statements in these does the diff make false, and
 which new facts are missing?" If the diff touches a client library or the
 protocol, also ask: "Does every client in `clients/` still behave the same?"

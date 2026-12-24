@@ -17,7 +17,7 @@ fresh-enough replica, change feeds, a Helm chart, and commands to remove
 nodes and evacuate a zone. Ranges do not yet split or move by
 themselves, and there are no backups. See [ROADMAP.md](ROADMAP.md).
 
-To use it: the guides to [the Rust client](docs/client.md) and [the Go
+To use it: the guides to [the Rust client](docs/client-rust.md) and [the Go
 client](docs/client-go.md), and [running a Zeta cluster](docs/cluster.md). The
 website's source is in [site/](site/).
 

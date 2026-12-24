@@ -1,4 +1,4 @@
-//! A tour of the client library, used by docs/client.md. Run it against a
+//! A tour of the client library, used by docs/client-rust.md. Run it against a
 //! server on the default port:
 //!
 //! ```text

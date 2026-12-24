@@ -379,8 +379,10 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     <div class="rows">
     <div class="r"><div class="d"><b>Create a keyspace</b>A keyspace is a named set of values, like a table without columns: your code decides what a value holds. Creating one names its indexes and whether it keeps a change feed, and that is all the schema there is.</div><pre><code>db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"))
 
-db.CreateKeyspace(ctx, "orders", zeta.Index("status"),
-    zeta.ChangeFeed())</code></pre></div>
+db.CreateKeyspace(ctx, "orders",
+    zeta.Index("status"),
+    zeta.ChangeFeed(),
+)</code></pre></div>
     </div>
   </div>
   <div class="ex">
@@ -389,7 +391,9 @@ db.CreateKeyspace(ctx, "orders", zeta.Index("status"),
     <div class="r"><div class="d"><b>One order</b>By its primary key.</div><pre><code>db.Get(ctx, "orders", zeta.Key(customer, order))</code></pre></div>
     <div class="r"><div class="d"><b>A customer's orders</b>Keys that share a prefix are stored together, so this is one contiguous read.</div><pre><code>db.Scan(ctx, "orders", zeta.KeyPrefix(customer))</code></pre></div>
     <div class="r"><div class="d"><b>Their latest two</b>Order ids are UUIDv7, which sort by time, so newest first is the same range read backwards.</div><pre><code>db.Scan(ctx, "orders", zeta.KeyPrefix(customer),
-    zeta.Reverse(), zeta.Limit(2))</code></pre></div>
+    zeta.Reverse(),
+    zeta.Limit(2),
+)</code></pre></div>
     <div class="r"><div class="d"><b>Every open order</b>Through an index, across all customers. Indexes change in the same step as their value, so they are never behind.</div><pre><code>db.Scan(ctx, "orders", zeta.IndexPrefix("status", "open"))</code></pre></div>
     </div>
   </div>
@@ -397,14 +401,17 @@ db.CreateKeyspace(ctx, "orders", zeta.Index("status"),
     <h3>Writing<button type="button" class="more" aria-expanded="false" aria-label="More ways to write" title="More ways to write"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
     <div class="rows">
     <div class="r"><div class="d"><b>Write with an index</b>The value and its index entries change together. A unique index refuses a second account with the same email.</div><pre><code>db.Insert(ctx, "users", zeta.Key(userID), ada,
-    zeta.IndexKey("email", "ada@example.com"))</code></pre></div>
+    zeta.IndexKey("email", "ada@example.com"),
+)</code></pre></div>
     <div class="r"><div class="d"><b>All or nothing</b>Several writes across any keys, in one round trip. Conditions guard it: here the cart must be unchanged since it was read, the order new, and stock and credit must not drop below zero. If any fails, nothing applies.</div><pre><code>db.Txn(ctx,
     zeta.Require("carts", zeta.Key(userID), zeta.IfVersion(cart.Version)),
     zeta.IncrementOp("stock", zeta.Key(itemID), -1, zeta.Min(0)),
     zeta.IncrementOp("credit", zeta.Key(userID), -price, zeta.Min(0)),
-    zeta.InsertOp("orders", zeta.Key(userID, orderID), order))</code></pre></div>
+    zeta.InsertOp("orders", zeta.Key(userID, orderID), order),
+)</code></pre></div>
     <div class="r"><div class="d"><b>Update only if unchanged</b>Fails if someone wrote since you read, so concurrent edits never overwrite each other. Nothing is locked.</div><pre><code>db.Update(ctx, "users", zeta.Key(userID), renamed,
-    zeta.IfVersion(user.Version))</code></pre></div>
+    zeta.IfVersion(user.Version),
+)</code></pre></div>
     <div class="r"><div class="d"><b>Increment in place</b>Counters change on the server, within bounds you set, so clients updating the same one never conflict.</div><pre><code>db.Increment(ctx, "stock", zeta.Key(itemID), -3, zeta.Min(0))</code></pre></div>
     </div>
   </div>
@@ -425,7 +432,7 @@ for ev, err := range sub.Events(ctx) {
 }</code></pre></div>
     </div>
   </div>
-  <p class="note">The examples use the Go client, and most leave out error handling. The guides for <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client-go.md">Go</a> and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">Rust</a> cover the whole API.</p>
+  <p class="note">The examples use the Go client, and most leave out error handling. The guides for <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client-go.md">Go</a> and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client-rust.md">Rust</a> cover the whole API.</p>
 
   <div class="also a4">
     <div><b>Read modes</b>Strong by default. Relax a read to serve it from the nearest fresh-enough copy, or read as of a past moment.</div>
@@ -569,7 +576,7 @@ for ev, err := range sub.Events(ctx) {
 <footer><div class="wrap"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="12 8 76 130" role="img" aria-label="zetadb">
 <rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect>
 </svg><span>zetadb · <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/LICENSE">MIT licensed</a></span>
-  <div class="docs"><a href="https://github.com/ClaudioAlbertin/zetadb">GitHub</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client.md">Rust guide</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client-go.md">Go guide</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/cluster.md">Running a cluster</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">Specification</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">Architecture</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">Benchmarks</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ROADMAP.md">Roadmap</a></div></div></footer>
+  <div class="docs"><a href="https://github.com/ClaudioAlbertin/zetadb">GitHub</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client-rust.md">Rust guide</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client-go.md">Go guide</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/cluster.md">Running a cluster</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">Specification</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">Architecture</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">Benchmarks</a><a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ROADMAP.md">Roadmap</a></div></div></footer>
 
 <script>
 (function(){

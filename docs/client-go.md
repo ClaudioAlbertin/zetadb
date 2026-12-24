@@ -3,7 +3,7 @@
 This guide is for application developers who want to store and read data in
 Zeta from Go. It shows how each part of the API looks in Go. What the parts
 mean (keys, indexes, conditions, read modes, change feeds) is the same in
-every client, and [the Rust client's guide](client.md) explains it in full;
+every client, and [the Rust client's guide](client-rust.md) explains it in full;
 each section links there.
 
 ## Contents
@@ -72,7 +72,8 @@ func main() {
 		log.Fatal(err)
 	}
 	version, err := db.Put(ctx, "users", zeta.Key(1), []byte(`{"name":"Alice"}`),
-		zeta.IndexKey("email", "alice@example.com"))
+		zeta.IndexKey("email", "alice@example.com"),
+	)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -103,7 +104,7 @@ db, err := zeta.Connect(ctx, "10.0.0.1:7400", "10.0.0.2:7400")
 The addresses are any of the cluster's nodes; one that can be reached is
 enough. Make one `Client` and share it: any number of goroutines can use it
 at once, over one connection per node. `Close` it when done. See
-[Connecting](client.md#connecting) for what it does behind the scenes, and
+[Connecting](client-rust.md#connecting) for what it does behind the scenes, and
 for Kubernetes.
 
 Every call ends with its context, retries included. If the context has no
@@ -121,7 +122,7 @@ Ending a write early, by its context or its deadline, does not undo it. If
 it may already have reached a node, the call fails with `ErrUnknownOutcome`:
 it may or may not have been applied. After any other error it was not, except
 in part by `DeleteRange`. See
-[unknown outcomes](client.md#retries-sessions-and-unknown-outcomes).
+[unknown outcomes](client-rust.md#retries-sessions-and-unknown-outcomes).
 
 ## Keys
 
@@ -151,7 +152,7 @@ keys. Pick one type for each position, or a lookup will quietly find
 nothing. In keys that Zeta returns, integers are `int64` and `uint64`, and
 times are in UTC. `a.Equal(b)` compares two keys as the database does.
 
-[The data model](client.md#the-data-model) explains how keys sort, and how
+[The data model](client-rust.md#the-data-model) explains how keys sort, and how
 to choose them.
 
 ## Keyspaces and indexes
@@ -174,7 +175,7 @@ for one whatever the default.
 
 Creating a keyspace again succeeds only with the same indexes in the same
 order, so once `CreateIndex` has added one, the first line above fails
-with `ErrAlreadyExists`. [Keyspaces and indexes](client.md#keyspaces-and-indexes)
+with `ErrAlreadyExists`. [Keyspaces and indexes](client-rust.md#keyspaces-and-indexes)
 shows how to add an index in a way that can run at every start: `CreateIndex`
 first, ignoring `ErrKeyspaceNotFound`, then `CreateKeyspace` with all indexes.
 
@@ -184,7 +185,9 @@ Each write is atomic, including its changes to indexes.
 
 ```go
 v, err := db.Insert(ctx, "users", zeta.Key(1), ada,
-	zeta.IndexKey("email", "ada@example.com"), zeta.IndexKey("status", "active"))
+	zeta.IndexKey("email", "ada@example.com"),
+	zeta.IndexKey("status", "active"),
+)
 v, err = db.Update(ctx, "users", zeta.Key(1), renamed, zeta.IfVersion(v))
 v, err = db.Put(ctx, "sessions", zeta.Key(token), data, zeta.TTL(time.Hour))
 existed, err := db.Delete(ctx, "users", zeta.Key(1))
@@ -223,15 +226,15 @@ mean something for it; others do not compile.
   This is how to change a record that others may be changing: read it, and
   `Update` it `IfVersion(user.Version)`; if that fails, start over. The tour
   has the loop. `Increment` also takes `IfExists()` and `IfNotExists()`. See
-  [conditions](client.md#conditions-insert-only-and-compare-and-set).
+  [conditions](client-rust.md#conditions-insert-only-and-compare-and-set).
 - **`TTL(d)`** counts from now, to the millisecond. It and `SetTTL` refuse a
   time under a millisecond, zero and negative ones included, so that one that
   was computed and has run out does not go unnoticed. See
-  [records that expire](client.md#records-that-expire).
+  [records that expire](client-rust.md#records-that-expire).
 - **`Min(n)`** and **`Max(n)`** bound the sum of an `Increment`, which
   otherwise fails with `ErrOutOfRange`. A missing record counts as zero.
   `EncodeNumber` and `DecodeNumber` convert a number to and from a value. See
-  [atomic add](client.md#atomic-add).
+  [atomic add](client-rust.md#atomic-add).
 
 ## Reading
 
@@ -290,7 +293,7 @@ page, err := db.ScanPage(ctx, "orders", zeta.KeyPrefix(42), nil, zeta.Limit(50))
 next, err := db.ScanPage(ctx, "orders", zeta.KeyPrefix(42), page.Cursor, zeta.Limit(50))
 ```
 
-A nil `Cursor` says that there is no more. See [Scans](client.md#scans) for how
+A nil `Cursor` says that there is no more. See [Scans](client-rust.md#scans) for how
 bounds act on prefixes, and how long a scan can pause.
 
 ## Transactions
@@ -299,7 +302,8 @@ bounds act on prefixes, and how long a scan can pause.
 outcomes, err := db.Txn(ctx,
 	zeta.Require("users", zeta.Key(1), zeta.IfExists()),
 	zeta.IncrementOp("stock", zeta.Key("widget"), -1, zeta.Min(0)),
-	zeta.InsertOp("orders", zeta.Key(1, id), order, zeta.IndexKey("status", "open")))
+	zeta.InsertOp("orders", zeta.Key(1, id), order, zeta.IndexKey("status", "open")),
+)
 var aborted *zeta.AbortedError
 switch {
 case err == nil: // Applied, with one outcome per operation.
@@ -320,7 +324,7 @@ default: // It did not get an answer: see Errors.
 
 An aborted transaction is an error, so that it cannot be missed.
 `errors.Is(err, zeta.ErrOutOfRange)` and the like look at each part that
-failed. See [Transactions](client.md#transactions).
+failed. See [Transactions](client-rust.md#transactions).
 
 ## Read modes
 
@@ -330,7 +334,7 @@ relaxed := db.WithReadMode(zeta.ReadBounded(5 * time.Second))
 past := db.WithReadMode(zeta.ReadAsOf(ts))
 ```
 
-The default is `ReadStrong()`. [Read modes](client.md#read-modes) says what
+The default is `ReadStrong()`. [Read modes](client-rust.md#read-modes) says what
 each guarantees.
 
 - `ts` is a `Timestamp`, a point in the database's history. `db.SessionTS()`,
@@ -338,7 +342,7 @@ each guarantees.
   `time.Time`, and `ts.Time()` goes back.
 - `db.WithZone(zone)` returns a handle that sends reads that are not strong to
   the nodes in the application's own zone, while any of them is live. See
-  [reading from your own zone](client.md#reading-from-your-own-zone).
+  [reading from your own zone](client-rust.md#reading-from-your-own-zone).
 
 ## Change feeds
 
@@ -376,16 +380,22 @@ for ev, err := range sub.Events(ctx) {
 - A loop that was left can be started again, and goes on where it was.
 - One goroutine at a time may use a `Subscription`. It needs no closing.
 
-[Change feeds](client.md#change-feeds) explains watermarks and resuming.
+[Change feeds](client-rust.md#change-feeds) explains watermarks and resuming.
 
 ## Bulk operations
 
 ```go
-records, err := db.GetMany(ctx, "users", pks)   // any number, at one snapshot; nil where missing
-results := db.Batch(ctx,                        // any number of independent operations, each with its result
+// Any number of records, all at one snapshot; nil where one is missing.
+records, err := db.GetMany(ctx, "users", pks)
+
+// Any number of independent operations, each with its own result.
+results := db.Batch(ctx,
 	zeta.GetOp("users", zeta.Key(42)),
 	zeta.PutOp("orders", zeta.Key(42, 1), order),
-	zeta.DeleteOp("carts", zeta.Key(42)))
+	zeta.DeleteOp("carts", zeta.Key(42)),
+)
+
+// Every order of tenant 42.
 deleted, err := db.DeleteRange(ctx, "orders", zeta.KeyPrefix(42))
 ```
 
@@ -408,14 +418,13 @@ All the writes of a `Batch` share the client's timeout. Each request that
 reads (1000 keys) and each step of a delete has it anew, and the context
 applies to the whole. To load more than can be written in that time, use
 several batches. A `GetMany` that takes longer
-than the history is kept fails with `ErrSnapshotExpired`.
-See
-[Bulk operations](client.md#bulk-operations).
+than the history is kept fails with `ErrSnapshotExpired`. See
+[Bulk operations](client-rust.md#bulk-operations).
 
 ## Managing nodes
 
 `db.Admin()` has `Nodes`, `RemoveNodes`, `AdmitNodes` and `EvacuateZone`, which
-do what [Managing nodes](client.md#managing-nodes) describes.
+do what [Managing nodes](client-rust.md#managing-nodes) describes.
 
 ## Errors
 
@@ -432,7 +441,7 @@ case errors.Is(err, zeta.ErrOutOfRange) && errors.As(err, &e):
 ```
 
 There is one `Err…` value for each error in
-[the Rust guide's table](client.md#errors), which says what each means and
+[the Rust guide's table](client-rust.md#errors), which says what each means and
 what to do. An `Error` carries `Message` (the keyspace, index or limit
 concerned, or what went wrong) and, by kind, `CurrentVersion`, `Value` or
 `RetryAfter`.
@@ -453,7 +462,7 @@ Read before trying again.
 
 After `Close`, calls fail with `ErrClosed`.
 
-The [limits](client.md#limits) are the server's, and the same for every
+The [limits](client-rust.md#limits) are the server's, and the same for every
 client.
 
 ## Where it differs from the Rust client
