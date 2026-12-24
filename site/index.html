@@ -198,7 +198,13 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .pf p{font-size:14.5px;color:var(--mute)}
 .note{font-size:13.5px;color:var(--dim);margin-top:16px;max-width:52em}
 .note a{color:var(--mute)}
-canvas.tr{width:100%;height:150px;display:block;background:var(--bg);border:1px solid var(--line);border-radius:8px}
+.lat{position:relative;height:190px;border-bottom:1px solid #2c3240}
+.lat svg{position:absolute;inset:0;width:100%;height:100%;display:block}
+.lat path{fill:none;stroke-width:2;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+.lat .ty{stroke:#9AA0AE}.lat .ze{stroke:var(--acc)}.lat .ar{fill:url(#latg)}
+.lat b{position:absolute;top:8px;transform:translateX(-50%);width:max-content;max-width:78px;text-align:center;font:500 12.5px/1.3 var(--sans);color:var(--paper)}
+@media(max-width:480px){.lat b{max-width:64px}}
+.latx{display:flex;justify-content:flex-end;font:400 12px var(--sans);color:var(--dim);margin-top:-8px}
 .list{list-style:none;padding:0;margin-top:4px}
 .list li{color:var(--mute);padding:9px 0 9px 22px;position:relative}
 .list li::before{content:"";position:absolute;left:0;top:21px;width:10px;height:2px;background:var(--acc)}
@@ -529,7 +535,14 @@ for ev, err := range sub.Events(ctx) {
   <div class="split">
     <div class="lab" id="tl">
       <h3>Latency over time</h3>
-      <canvas class="tr" id="tlc" aria-label="Illustration of latency over time"></canvas>
+      <div class="lat" role="img" aria-label="Illustration: a typical database's latency jumps during an unindexed query, a stalled client and maintenance, while Zeta's stays flat.">
+        <svg viewBox="0 0 400 200" preserveAspectRatio="none" aria-hidden="true">
+          <defs><linearGradient id="latg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9AA0AE" stop-opacity=".26"/><stop offset="1" stop-color="#9AA0AE" stop-opacity="0"/></linearGradient></defs>
+          <path class="ar" d="M0 158.0L2 157.3L4 156.7L6 156.3L8 156.1L10 156.2L12 156.4L14 156.8L16 157.2L18 157.6L20 157.8L22 158.0L24 158.0L26 157.9L28 157.8L30 157.7L32 157.7L34 157.9L36 158.2L38 158.7L40 159.2L42 159.6L44 155.9L46 145.6L48 130.7L50 113.4L52 95.7L54 80.0L56 69.0L58 65.0L60 65.5L62 66.3L64 67.1L66 67.5L68 67.3L70 66.7L72 65.7L74 64.8L76 64.1L78 63.8L80 63.9L82 64.2L84 64.6L86 64.8L88 64.9L90 64.9L92 65.1L94 65.7L96 70.8L98 82.5L100 98.2L102 115.3L104 131.7L106 145.4L108 154.9L110 158.1L112 157.5L114 157.0L116 156.7L118 156.7L120 156.8L122 157.0L124 157.2L126 157.4L128 157.6L130 157.6L132 157.4L134 157.3L136 157.1L138 157.0L140 157.0L142 157.2L144 157.6L146 158.1L148 158.8L150 159.4L152 159.8L154 160.1L156 160.2L158 160.0L160 159.6L162 159.0L164 158.4L166 157.8L168 157.4L170 156.8L172 155.9L174 154.9L176 153.6L178 152.2L180 150.4L182 148.3L184 145.9L186 143.1L188 140.0L190 136.8L192 133.4L194 130.1L196 126.7L198 123.3L200 120.0L202 116.5L204 112.9L206 109.0L208 104.7L210 100.1L212 95.0L214 89.6L216 83.8L218 77.9L220 71.8L222 65.6L224 59.5L226 53.4L228 69.7L230 105.5L232 141.4L234 157.7L236 157.7L238 157.5L240 157.3L242 156.9L244 156.6L246 156.4L248 156.3L250 156.5L252 156.9L254 157.4L256 158.1L258 158.8L260 159.4L262 159.8L264 160.0L266 160.0L268 159.7L270 159.3L272 158.9L274 158.4L276 158.0L278 157.8L280 157.7L282 157.8L284 157.9L286 158.0L288 158.0L290 157.9L292 157.7L294 157.3L296 156.9L298 156.5L300 156.2L302 156.1L304 156.2L306 156.5L308 157.0L310 157.7L312 158.2L314 158.6L316 158.4L318 157.1L320 154.1L322 148.5L324 139.5L326 126.6L328 110.4L330 92.5L332 76.0L334 64.3L336 60.1L338 64.5L340 76.3L342 92.6L344 110.0L346 125.6L348 137.6L350 145.9L352 150.8L354 153.4L356 154.8L358 155.5L360 156.1L362 156.7L364 157.3L366 158.0L368 158.7L370 159.2L372 159.5L374 159.6L376 159.5L378 159.3L380 158.9L382 158.6L384 158.4L386 158.3L388 158.3L390 158.4L392 158.6L394 158.7L396 158.7L398 158.6L400 158.2V188H0Z"/><path class="ty" d="M0 158.0L2 157.3L4 156.7L6 156.3L8 156.1L10 156.2L12 156.4L14 156.8L16 157.2L18 157.6L20 157.8L22 158.0L24 158.0L26 157.9L28 157.8L30 157.7L32 157.7L34 157.9L36 158.2L38 158.7L40 159.2L42 159.6L44 155.9L46 145.6L48 130.7L50 113.4L52 95.7L54 80.0L56 69.0L58 65.0L60 65.5L62 66.3L64 67.1L66 67.5L68 67.3L70 66.7L72 65.7L74 64.8L76 64.1L78 63.8L80 63.9L82 64.2L84 64.6L86 64.8L88 64.9L90 64.9L92 65.1L94 65.7L96 70.8L98 82.5L100 98.2L102 115.3L104 131.7L106 145.4L108 154.9L110 158.1L112 157.5L114 157.0L116 156.7L118 156.7L120 156.8L122 157.0L124 157.2L126 157.4L128 157.6L130 157.6L132 157.4L134 157.3L136 157.1L138 157.0L140 157.0L142 157.2L144 157.6L146 158.1L148 158.8L150 159.4L152 159.8L154 160.1L156 160.2L158 160.0L160 159.6L162 159.0L164 158.4L166 157.8L168 157.4L170 156.8L172 155.9L174 154.9L176 153.6L178 152.2L180 150.4L182 148.3L184 145.9L186 143.1L188 140.0L190 136.8L192 133.4L194 130.1L196 126.7L198 123.3L200 120.0L202 116.5L204 112.9L206 109.0L208 104.7L210 100.1L212 95.0L214 89.6L216 83.8L218 77.9L220 71.8L222 65.6L224 59.5L226 53.4L228 69.7L230 105.5L232 141.4L234 157.7L236 157.7L238 157.5L240 157.3L242 156.9L244 156.6L246 156.4L248 156.3L250 156.5L252 156.9L254 157.4L256 158.1L258 158.8L260 159.4L262 159.8L264 160.0L266 160.0L268 159.7L270 159.3L272 158.9L274 158.4L276 158.0L278 157.8L280 157.7L282 157.8L284 157.9L286 158.0L288 158.0L290 157.9L292 157.7L294 157.3L296 156.9L298 156.5L300 156.2L302 156.1L304 156.2L306 156.5L308 157.0L310 157.7L312 158.2L314 158.6L316 158.4L318 157.1L320 154.1L322 148.5L324 139.5L326 126.6L328 110.4L330 92.5L332 76.0L334 64.3L336 60.1L338 64.5L340 76.3L342 92.6L344 110.0L346 125.6L348 137.6L350 145.9L352 150.8L354 153.4L356 154.8L358 155.5L360 156.1L362 156.7L364 157.3L366 158.0L368 158.7L370 159.2L372 159.5L374 159.6L376 159.5L378 159.3L380 158.9L382 158.6L384 158.4L386 158.3L388 158.3L390 158.4L392 158.6L394 158.7L396 158.7L398 158.6L400 158.2"/><path class="ze" d="M0 171.0L2 171.0L4 170.9L6 170.9L8 171.0L10 171.2L12 171.4L14 171.7L16 171.9L18 172.1L20 172.2L22 172.1L24 171.9L26 171.6L28 171.2L30 170.8L32 170.4L34 170.1L36 170.0L38 170.0L40 170.1L42 170.3L44 170.5L46 170.7L48 170.8L50 170.9L52 170.9L54 170.8L56 170.8L58 170.7L60 170.7L62 170.8L64 171.0L66 171.3L68 171.6L70 171.9L72 172.1L74 172.2L76 172.2L78 172.0L80 171.8L82 171.4L84 171.0L86 170.6L88 170.3L90 170.2L92 170.1L94 170.2L96 170.3L98 170.5L100 170.7L102 170.8L104 170.8L106 170.7L108 170.6L110 170.6L112 170.5L114 170.5L116 170.6L118 170.8L120 171.1L122 171.5L124 171.8L126 172.1L128 172.3L130 172.3L132 172.2L134 171.9L136 171.6L138 171.2L140 170.8L142 170.6L144 170.4L146 170.3L148 170.3L150 170.5L152 170.6L154 170.7L156 170.7L158 170.7L160 170.6L162 170.5L164 170.4L166 170.3L168 170.3L170 170.4L172 170.6L174 170.9L176 171.3L178 171.7L180 172.0L182 172.2L184 172.3L186 172.2L188 172.0L190 171.7L192 171.4L194 171.0L196 170.8L198 170.6L200 170.5L202 170.5L204 170.6L206 170.7L208 170.8L210 170.8L212 170.7L214 170.6L216 170.4L218 170.2L220 170.1L222 170.1L224 170.2L226 170.4L228 170.7L230 171.1L232 171.5L234 171.9L236 172.1L238 172.2L240 172.2L242 172.1L244 171.8L246 171.5L248 171.2L250 171.0L252 170.8L254 170.7L256 170.8L258 170.8L260 170.9L262 170.9L264 170.9L266 170.8L268 170.6L270 170.4L272 170.2L274 170.0L276 169.9L278 170.0L280 170.2L282 170.5L284 170.9L286 171.3L288 171.7L290 172.0L292 172.1L294 172.1L296 172.0L298 171.8L300 171.6L302 171.3L304 171.1L306 171.0L308 170.9L310 171.0L312 171.0L314 171.1L316 171.1L318 171.1L320 170.9L322 170.7L324 170.4L326 170.2L328 169.9L330 169.8L332 169.8L334 170.0L336 170.3L338 170.7L340 171.1L342 171.5L344 171.8L346 172.0L348 172.0L350 172.0L352 171.8L354 171.6L356 171.4L358 171.2L360 171.1L362 171.1L364 171.2L366 171.2L368 171.3L370 171.3L372 171.2L374 171.1L376 170.8L378 170.5L380 170.2L382 169.9L384 169.8L386 169.7L388 169.9L390 170.1L392 170.5L394 170.9L396 171.2L398 171.6L400 171.8"/>
+        </svg>
+        <b style="left:19%">unindexed query</b><b style="left:55%">stalled client</b><b style="left:84%">maintenance</b>
+      </div>
+      <div class="latx"><span>time →</span></div>
       <div class="lg"><span><i style="background:#9AA0AE"></i>a typical database</span><span><i style="background:#4C6FFF"></i>Zeta</span></div>
       <div class="cap" style="font-size:12.5px;color:var(--dim);margin:0">An illustration, not measured data.</div>
     </div>
@@ -708,28 +721,6 @@ for ev, err := range sub.Events(ctx) {
       new IntersectionObserver(function(es){seen=es[es.length-1].isIntersecting},{threshold:.6}).observe(m);
       setInterval(function(){if(!seen||over||document.hidden||Date.now()<hold||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
         say0.removeAttribute('aria-live');k=(k+1)%tour.length;up=tour[k].slice();draw()},4500)}})();
-
-  /* latency trace */
-  var cv=$('#tlc'),cx=cv.getContext('2d'),run=false,t0=performance.now(),WIN=16,PER=5.5,lab=['unindexed query','stalled client','maintenance'];
-  function n1(t){return Math.sin(t*7.1)*.5+Math.sin(t*13.7+1)*.3+Math.sin(t*29.3+2)*.2}
-  function sm(x){x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)}
-  function typ(t){var p=((t%PER)+PER)%PER,k=((Math.floor(t/PER)%3)+3)%3,v=28+4*n1(t);
-    if(k===0&&p<2.4)v+=36*sm(p/.3)*sm((2.4-p)/.3)+5*n1(t*1.7);         /* a scan hogs the machine for a while */
-    else if(k===1&&p<2)v+=58*Math.pow(p/2,1.6)*sm((2-p)/.08);          /* requests pile up behind held locks */
-    else if(k===2&&p<.7){var s=Math.sin(Math.PI*p/.7);v+=50*s*s}      /* a burst of maintenance */
-    return v}
-  function zt(t){return 16+2.5*n1(t+9)}
-  function tdraw(now){var dpr=devicePixelRatio||1,Wd=cv.clientWidth,H=cv.clientHeight;if(cv.width!==Wd*dpr){cv.width=Wd*dpr;cv.height=H*dpr}
-    cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,Wd,H);var T=(now-t0)/1000+3;
-    cx.strokeStyle='#1b1f29';cx.lineWidth=1;for(var y0=2;y0<H;y0+=4){cx.beginPath();cx.moveTo(0,y0);cx.lineTo(Wd,y0);cx.stroke()}
-    function line(f,c){cx.strokeStyle=c;cx.lineWidth=2;cx.beginPath();for(var x=0;x<=Wd;x+=2){var tt=T-(Wd-x)/Wd*WIN,y=H-10-(f(tt)/100)*(H-30);x?cx.lineTo(x,y):cx.moveTo(x,y)}cx.stroke()}
-    line(typ,'#9AA0AE');line(zt,'#4C6FFF');
-    cx.font='500 12px Inter, system-ui, sans-serif';cx.fillStyle='#ff7a7a';cx.textAlign='center';
-    for(var k=Math.floor((T-WIN)/PER)-1;k<=Math.floor(T/PER)+1;k++){var tp=k*PER+(((k%3)+3)%3===0?1.2:((k%3)+3)%3===1?1.4:.35),x=Wd-(T-tp)/WIN*Wd;cx.globalAlpha=Math.max(0,Math.min(1,(Wd-x-10)/30));cx.fillText(lab[((k%3)+3)%3],x,26)}cx.globalAlpha=1;
-    cx.fillStyle='#6b7183';cx.textAlign='left';cx.fillText('latency',6,H-4);cx.textAlign='right';cx.fillText('time →',Wd-6,H-4)}
-  function loop(n){if(!run)return;tdraw(n);requestAnimationFrame(loop)}
-  if(RM||!('IntersectionObserver' in window))tdraw(t0+9000);
-  else new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){if(!run){run=true;requestAnimationFrame(loop)}}else run=false})},{threshold:.15}).observe(cv);
 
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
