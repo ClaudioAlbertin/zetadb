@@ -1,192 +1,249 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/zetadb-mark-dark.svg">
+  <img src="assets/logo/zetadb-mark-light.svg" alt="" height="96">
+</picture>
+
 # Zeta
 
-Zeta is a distributed, strongly consistent key-value database, built to be
-the primary system of record for modern applications. It scales
-horizontally, survives the loss of a whole availability zone without losing
-a committed write, and is designed for low, predictable latency.
+[![CI](https://github.com/ClaudioAlbertin/zetadb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ClaudioAlbertin/zetadb/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/ClaudioAlbertin/zetadb/clients/go.svg)](https://pkg.go.dev/github.com/ClaudioAlbertin/zetadb/clients/go)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Zeta targets the workloads that today default to Postgres or DynamoDB,
-including those with the strictest correctness requirements. It is meant
-to be equally practical to self-host on Kubernetes and to offer as a
-managed cloud service.
+Zeta is a distributed, strongly consistent key-value database, built to be the
+primary system of record for modern applications. It is designed for high
+throughput and low, steady latency. By default, it confirms a write only once a
+majority of its copies have it on disk.
 
-**Status: early development, not ready for use.** A cluster runs on one
-node or three, with a fixed set of replicated ranges (every node holds a
-copy of each), transactions across them, four read modes served by any
-fresh-enough replica, change feeds, a Helm chart, and commands to remove
-nodes and evacuate a zone. Ranges do not yet split or move by
-themselves, and there are no backups. See [ROADMAP.md](ROADMAP.md).
+[Website](https://zetadb.io) ·
+[Quick start](#quick-start) ·
+[Go guide](docs/client-go.md) ·
+[Rust guide](docs/client-rust.md) ·
+[Running a cluster](docs/cluster.md) ·
+[Benchmarks](BENCHMARKS.md) ·
+[Roadmap](ROADMAP.md)
 
-To use it: the guides to [the Rust client](docs/client-rust.md) and [the Go
-client](docs/client-go.md), and [running a Zeta cluster](docs/cluster.md). The
-website's source is in [site/](site/).
+> [!WARNING]
+> **Zeta is in early development and not ready for production.** There are no
+> backups, authentication or TLS yet, and formats and APIs still change
+> without notice. See [Status](#status).
 
-## The idea
+## Why Zeta
 
-Most applications know their access patterns: they look records up by id,
-by a few secondary keys, and by ranges such as "this tenant's orders, newest
-first". They rarely need what makes a relational database hard to operate,
-such as SQL, a query planner, and queries that suddenly stop using an index.
-Zeta keeps the first and drops the second:
-- **Opaque values.** You store bytes; your code owns the schema.
-- **Explicit access paths.** Records have a composite primary key and any
-  number of secondary indexes, unique or not, which you maintain explicitly
-  in each write. Lookups are exact or range scans, always on a key, so every
-  query's cost is predictable.
-- **Strong consistency by default.** Reads are serializable and never stale,
-  and need no special clocks.
-- **Atomic single operations**, including all of their index updates.
-  Conditional writes give compare-and-set, bounded atomic add changes
-  counters and balances with no read first, and transactions span any
-  keys, across ranges.
-- **Change feeds** stream every change, with watermarks at which a
-  consumer holds a consistent copy.
+Most applications store records, find them by key or index, and change several
+of them in one transaction. Zeta does exactly that, across many machines, and
+leaves out what makes databases unpredictable: query planners, locks held by
+clients, and work without limits.
 
-In Rust, a record with a unique email index, written once and found two
-ways:
+- **Strong consistency.** By default a read sees every write confirmed before
+  it. Where slightly older data will do, a read can ask for less and be served
+  by any copy that is fresh enough.
+- **Transactions across any keys.** A transaction arrives whole, with its
+  conditions, and applies completely or not at all. No client ever holds a
+  lock.
+- **Secondary indexes that are never behind.** A record and its index keys
+  change in one atomic write. Unique indexes are enforced.
+- **Explicit access paths.** Every read is by key, by index or over a range of
+  either, so its cost is known in advance.
+- **Change feeds.** Follow every change to a keyspace, with watermarks at which
+  your copy matches the database exactly.
+- **Survives failures.** With a node in each of three zones and the default
+  settings, losing a zone loses no confirmed write, and the others take over by
+  themselves.
+- **Easy to run.** One binary, close to zero configuration, and a Helm chart
+  for Kubernetes.
 
-```rust
-db.create_keyspace("users").unique_index("email").await?;
+There is no SQL, and values are opaque bytes: your code owns the schema.
 
-db.insert("users", key![1], r#"{"name":"Ada"}"#)
-    .index_key("email", key!["ada@example.com"])
-    .await?;
+## Quick start
 
-let ada = db.get("users", key![1]).await?;
-let same = db.get("users", index_key("email", key!["ada@example.com"])).await?;
+Start a single node, with nothing to build:
+
+```bash
+docker run -d --name zeta -p 127.0.0.1:7400:7400 -v zeta:/data ghcr.io/claudioalbertin/zetadb:main
 ```
 
-## Goals, in priority order
+Then connect with one of the clients. Both offer the same operations, with the
+same guarantees. These examples store a user, and find it by email through a
+unique index.
 
-1. **Correctness.** No acknowledged write is ever lost, and losing a zone
-   loses nothing (RPO = 0). Corruption is detected, never returned.
-2. **Predictable latency.** A stable p99.9 beats a better median, with no
-   background work that causes latency spikes.
-3. **Speed and scale.** Beat Postgres on equivalent hardware and durability,
-   and scale horizontally with no single leader for the whole cluster.
-4. **Operational simplicity.** One Helm chart on Kubernetes, close to zero
-   configuration, and automatic recovery from node and zone loss.
-5. **Many zones and regions.** Zones are the normal deployment. Across
-   regions, losing a whole region loses at most about a second of writes and
-   service resumes elsewhere within about a minute.
+### Go
 
-The full list, with non-goals and principles, is in [SPEC.md §1](SPEC.md).
+```bash
+go get github.com/ClaudioAlbertin/zetadb/clients/go
+```
 
-## How it works
+```go
+package main
 
-- Each range of keys is a **Raft group** (raft-rs), with three replicas in
-  different zones. The Raft log is each node's only write-ahead log; many
-  writes share one fsync. A write is acknowledged once a majority has it
-  on disk; a provisional `--ack memory` setting acknowledges once it is in
-  a majority's page cache instead.
-- The leader serves strong reads from a **lease**, without a network round
-  trip. Commit timestamps come from hybrid logical clocks, so
-  cross-range transactions need no timestamp service, and any replica
-  that is fresh enough serves the relaxed read modes.
-- Storage is Zeta's own **LSM engine**, with MVCC and values of 512 bytes
-  or more in separate blob files. In our tests it writes about twice as
-  fast as RocksDB, with under half its write amplification for 1 KiB
-  values.
-- Clients speak a framed **protobuf** protocol over TCP, find the leader by
-  themselves, and retry only what is safe to retry.
+import (
+	"context"
+	"fmt"
+	"log"
 
-Details are in [ARCHITECTURE.md](ARCHITECTURE.md).
+	zeta "github.com/ClaudioAlbertin/zetadb/clients/go"
+)
 
-## Early numbers
+func main() {
+	ctx := context.Background()
+	db, err := zeta.Connect(ctx, "127.0.0.1:7400")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
 
-One Zeta node against one Postgres 17, each in a container with 2 CPUs
-and 2 GiB, every write durable before it is acknowledged. 200 k records
-of 1 KiB, 64 clients with one request outstanding each; one run,
-2026-12-21. Operations per second, p99 latency in brackets. Each system
-places an order or moves money the way its applications usually do: on
-Postgres, an interactive transaction that locks the rows it changes.
+	err = db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	_, err = db.Put(ctx, "users", zeta.Key(1), []byte(`{"name":"Ada"}`),
+		zeta.IndexKey("email", "ada@example.com"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	ada, err := db.Get(ctx, "users", zeta.IndexKey("email", "ada@example.com"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(string(ada.Value))
+}
+```
+
+Read on in the [guide](docs/client-go.md) or the
+[API reference](https://pkg.go.dev/github.com/ClaudioAlbertin/zetadb/clients/go).
+
+### Rust
+
+The crate is not on crates.io yet, so take it from this repository. Building it
+needs Rust 1.100 or later, and `protoc`.
+
+```bash
+cargo add zeta-client --git https://github.com/ClaudioAlbertin/zetadb
+```
+
+```bash
+cargo add tokio --features rt-multi-thread,macros
+```
+
+```rust
+use zeta_client::{Client, Error, index_key, key};
+
+#[tokio::main]
+async fn main() -> Result<(), Error> {
+    let db = Client::connect(["127.0.0.1:7400"]).await?;
+
+    db.create_keyspace("users").unique_index("email").await?;
+    db.put("users", key![1], r#"{"name":"Ada"}"#)
+        .index_key("email", key!["ada@example.com"])
+        .await?;
+
+    let ada = db.get("users", index_key("email", key!["ada@example.com"])).await?;
+    if let Some(ada) = ada {
+        println!("{}", String::from_utf8_lossy(&ada.value));
+    }
+    Ok(())
+}
+```
+
+Read on in the [guide](docs/client-rust.md).
+
+### A cluster
+
+On Kubernetes, the Helm chart starts three nodes, each in its own zone:
+
+```bash
+helm install zeta oci://ghcr.io/claudioalbertin/charts/zeta --version 0.0.0-main
+```
+
+[Running a Zeta cluster](docs/cluster.md) covers this, local test clusters,
+machines you manage yourself, monitoring and day-to-day operation.
+
+## Performance
+
+One Zeta node against one Postgres 17, each in a container with 2 CPUs and
+2 GiB, both confirming a write only once it is on disk. Operations per second,
+with p99 latency in brackets:
 
 | | Zeta | Postgres 17 | Zeta ÷ Postgres |
 |---|---|---|---|
-| Place an order (W8: stock, credit, order and lines; a few hot items) | 18.3 k (8.5 ms) | 2.0 k (388 ms) | 9.2× |
-| Ledger transfer | 28.4 k (5.2 ms) | 15.2 k (36 ms) | 1.9× |
+| Place an order (a transaction on contended records) | 18.3 k (8.5 ms) | 2.0 k (388 ms) | 9.2× |
+| Transfer between accounts | 28.4 k (5.2 ms) | 15.2 k (36 ms) | 1.9× |
 | Point read | 189.6 k (1.0 ms) | 71.6 k (1.8 ms) | 2.6× |
 | Insert with 2 indexes | 33.6 k (5.6 ms) | 24.1 k (23 ms) | 1.4× |
 | Update | 27.1 k (12 ms) | 10.1 k (39 ms) | 2.7× |
 | Mixed, 70% reads | 46.8 k (5.6 ms) | 34.7 k (34 ms) | 1.35× |
-| Scan of 100 via an index | 5.9 k (22 ms) | 7.9 k (83 ms) | 0.75× |
+| Scan of 100 records via an index | 5.9 k (22 ms) | 7.9 k (83 ms) | 0.75× |
 
-A Postgres order holds row locks on the customer and on each item's
-stock across its round trips, so the orders for a best-seller run one
-at a time. Zeta's order is a read of the prices, then one transaction of
-bounded adds and puts that lock nothing. On three nodes the gap widens
-to 16× (11.4 k orders a second against Postgres with two synchronous
-standbys, 0.7 k), and Zeta also places 3.1× what Redis does with a Lua
-script and 3.5× what MariaDB's InnoDB does. The index scan is the one
-loss in this run; that morning's three rounds had the two level.
+One run on 2026-12-21, with 200,000 records of 1 KiB and 64 clients, each with
+one request outstanding. Transactions are written the way each database's
+applications usually write them. Write results vary between runs with the
+disk's sync latency. [BENCHMARKS.md](BENCHMARKS.md) has the method, the results
+on three nodes, and MariaDB, Redis, SQLite, TiKV and FoundationDB.
 
-Other results, from earlier runs and builds:
-- **Hot accounts:** with transfers concentrated on a few accounts, Zeta
-  did 26.5 k a second against Postgres's 4.4 k (p99 7.7 ms against
-  291 ms), because its atomic adds do not wait on row locks.
-- **Requests in flight:** with 16 outstanding per client, Zeta inserted
-  78.6 k records a second against 24.0 k.
+## How it works
 
-Write numbers on this host vary by up to about 40% between runs, because
-they follow the disk's fsync latency. The comparison with MariaDB,
-Redis, SQLite, TiKV and FoundationDB, the storage engine against
-RocksDB, and the history are in [BENCHMARKS.md](BENCHMARKS.md) and
-[EVOLUTION.md](EVOLUTION.md).
+- **Replication.** Data is divided into ranges, and each range is a Raft group
+  with its own leader. The Raft log is also the write-ahead log, so a
+  write is logged once, and many writes share each sync.
+- **Reads.** A leader answers strong reads from a lease, without a network round
+  trip.
+- **Transactions.** Commit timestamps come from hybrid logical clocks, so
+  transactions across ranges need neither special clocks nor a timestamp
+  service.
+- **Storage.** Zeta has its own LSM engine. It keeps multiple versions of a
+  record for consistent snapshots, and large values in separate blob files, so
+  that compaction seldom rewrites them.
+- **Limits.** Queues are bounded and requests have deadlines. A node over
+  capacity refuses work at once instead of slowing down for everyone.
+- **Testing.** The replication, transaction and storage code runs under
+  deterministic simulation: whole clusters in one process, with crashes, torn
+  writes, network partitions and drifting clocks, all replayable from a seed.
 
-## How the project works
+[ARCHITECTURE.md](ARCHITECTURE.md) has the details.
 
-Zeta is written **entirely by AI agents**. Humans own the intent (the spec),
-and approve a short list of high-stakes changes.
+## Status
+
+| Works today | Not there yet |
+|---|---|
+| Replication and automatic failover | Ranges that split and move by themselves |
+| Transactions across any keys | Backups and point-in-time recovery |
+| Secondary indexes, records that expire | Authentication and TLS: use a private network only |
+| Four read modes, three of them served by any fresh replica | Clients outside the cluster's Kubernetes namespace |
+| Change feeds | |
+| Go and Rust clients | |
+| Helm chart, metrics, logs and traces | |
+
+Until ranges split and move, every node holds all the data, and the number of
+ranges is fixed when a cluster is created. [ROADMAP.md](ROADMAP.md) has the
+stages and where each one stands.
+
+## Development
+
+Zeta's code is written **entirely by AI agents**. Humans own the intent, which
+is the specification, and approve a short list of high-stakes changes.
 
 | Document | What it is |
 |---|---|
 | [SPEC.md](SPEC.md) | What Zeta is. It wins over the code and the tests. |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the code is built today. |
-| [EVOLUTION.md](EVOLUTION.md) | Why things are as they are: every decision, discovery and dead end, append-only. |
-| [ROADMAP.md](ROADMAP.md) | The stages and where we are. |
-| [TODO.md](TODO.md) | Concrete next steps, deferred work and known issues. |
-| [CLAUDE.md](CLAUDE.md) | The rules agents follow. |
+| [EVOLUTION.md](EVOLUTION.md) | Why things are as they are: decisions, discoveries and dead ends. |
+| [ROADMAP.md](ROADMAP.md), [TODO.md](TODO.md) | The stages, and the concrete next steps. |
+| [CLAUDE.md](CLAUDE.md) | The rules agents follow, including how to test and commit. |
 
-Testing is the backbone:
-- deterministic simulation of whole clusters (network faults, partitions,
-  crashes with torn writes);
-- model-based tests against a reference implementation;
-- crash-consistency tests;
-- benchmarks against other databases in identical containers.
-
-## Building and testing
-
-You need Rust (the version is pinned in `rust-toolchain.toml`) and `protoc`.
+Building needs `protoc` and Rust, whose version is pinned in
+`rust-toolchain.toml`. The tests also need Go and Python 3. This runs the
+formatting checks, the lints and all quick tests, in a few minutes:
 
 ```bash
 scripts/test-quick.sh
 ```
 
-This runs formatting, clippy and all tests, in a few minutes. The **full**
-tier also needs Docker, for the benchmarks:
+To run a server from source:
 
 ```bash
-scripts/test-full.sh
+cargo run --release -p zeta-server -- --listen 127.0.0.1:7400 --data /tmp/zeta
 ```
-
-To start a 3-node cluster locally, run each of these in its own terminal:
-
-```bash
-cargo run --release -p zeta-server -- --listen 127.0.0.1:7401 --data n1 --id 1 --peers 1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403
-```
-
-```bash
-cargo run --release -p zeta-server -- --listen 127.0.0.1:7402 --data n2 --id 2 --peers 1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403
-```
-
-```bash
-cargo run --release -p zeta-server -- --listen 127.0.0.1:7403 --data n3 --id 3 --peers 1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403
-```
-
-Use the Rust client in `clients/rust` or the Go client in `clients/go`.
-
-Building Zeta needs Rust and `protoc`; the tests also need Go.
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE)

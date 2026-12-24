@@ -67,6 +67,24 @@ range. Clients connect to any of them. A cluster of three survives the
 loss of any one node, or of one zone, without losing an acknowledged
 write.
 
+To try a cluster on one machine, give each node its own port and data
+directory. From a clone of the repository, this starts three in the background:
+
+```bash
+cargo build --release -p zeta-server
+peers=1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403
+for id in 1 2 3; do
+  cargo run --release -p zeta-server -- --listen 127.0.0.1:740$id \
+    --data /tmp/zeta-cluster/n$id --id $id --peers $peers &
+done
+```
+
+Clients connect to `127.0.0.1:7401`. To stop the nodes:
+
+```bash
+pkill -f zeta-cluster/n
+```
+
 Options fixed when the cluster is created (set them the same on every
 node):
 
