@@ -64,6 +64,8 @@ struct Driver {
     /// (R-REPL-4b). Raft's own flag of it is cleared every election
     /// timeout, so on its own it flickers.
     heard: HashMap<u64, Instant>,
+    /// Since when this node leads the meta range, if it does.
+    led_since: Instant,
     /// The change feed retention this node's leaders write into their
     /// entries, in milliseconds; 0 for the default (R-CDC-5).
     cdc_retention: Arc<AtomicU64>,
@@ -296,6 +298,7 @@ impl Driver {
             next_reconcile: Instant::now(),
             cdc_retention: ctx.cdc_retention.clone(),
             heard: HashMap::new(),
+            led_since: Instant::now(),
             marked_removed: false,
             meta: ctx.dbs[layout::META_RANGE as usize].clone(),
             nodes: Vec::new(),
@@ -854,6 +857,7 @@ impl Driver {
         let now = Instant::now();
         let window = self.live_window();
         let heard = self.heard.clone();
+        let new = now.duration_since(self.led_since) < window;
         let removing = self.removing.is_some_and(|t| self.waiting.contains_key(&t));
         let x = self.replica(range);
         let me = x.id();
@@ -948,6 +952,10 @@ impl Driver {
                 )));
             }
             if live * 2 <= left {
+                // A new leader has yet to hear from the others: ask again.
+                if new {
+                    return Err(Error::NotLeader { leader: None });
+                }
                 return Err(Error::InvalidArgument(format!(
                     "that would leave {live} live of {left} {of}, not a majority"
                 )));
@@ -1024,6 +1032,7 @@ impl Driver {
         let Driver {
             store,
             peers,
+            led_since,
             waiting,
             leaders,
             announced,
@@ -1090,6 +1099,9 @@ impl Driver {
             }
             if leader != was && leader != 0 && leader == me {
                 tracing::info!(range, term = x.term(), "leading a range");
+                if range == layout::META_RANGE {
+                    *led_since = Instant::now();
+                }
             } else if leader != was && was != 0 && was == me {
                 let next = (leader != 0).then_some(leader);
                 tracing::info!(range, term = x.term(), next, "no longer leading a range");
