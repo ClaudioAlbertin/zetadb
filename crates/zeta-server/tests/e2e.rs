@@ -3973,7 +3973,9 @@ async fn a_forwarded_request_may_be_over_the_leaders_limit() {
         .await
         .unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
-    let high = leader % 3 + 1;
+    // Not node 1: once it is back, the range's leadership returns to it
+    // (R-PART-3), and it would take the large value itself.
+    let high = if leader == 2 { 3 } else { 2 };
     nodes.remove(&high).unwrap().stop().await;
     let cfg = || Config {
         max_value_bytes: 16 << 20,
