@@ -275,7 +275,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 | `scan(ks, index_or_primary, range, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
 | `txn(conds[], ops[])` | Atomic multi-record transaction (§3.3). |
 | `get_many(ks, pks[])` | Many records at one snapshot (R-API-8). |
-| `batch(ops[])` | Many independent operations, reads and writes, each with its own result (R-API-8). The clients build it on the protocol's `write_many`, and on the reads above. |
+| `batch(ops[])` | Many independent operations, reads and writes, each with its own result (R-API-8). |
 | `delete_range(ks, start, end)` | Delete every record in a primary-key range or prefix, in bounded steps (R-API-8). |
 | `subscribe(...)` | Change data capture stream (§3.5). |
 
@@ -407,19 +407,17 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     keyspace, in any read mode (R-CONS-3), all at one snapshot. The client
     asks for any number in requests of up to 1000 *(tbd)*. The results come in the order of `pks`, each the record or
     not-found.
-  - **Batched writes.** `write_many(ops[])` sends any number of single
-    operations (`put`, `add_keys`, `remove_keys`, `delete`, `add`,
-    `set_ttl`), in any keyspaces. Each succeeds or fails on its own and has its own
-    result, in the order of `ops`; the group is not atomic, which is what
-    `txn` is for, and its operations run in no particular order. Each is
-    idempotent within the client's session (R-API-6). The client sends one
-    request per range, or several where one would be too large
-    (R-WIRE-1) or have more writes than a session has numbers.
-  - **Batches of independent operations.** The clients' `batch` takes reads
-    and writes of any records. Each does what it would do alone and has its
-    own result: the operations have no order, no common snapshot and no
-    common outcome. The client sends them as `get_many`, `get_by` and
-    `write_many`, to every range concerned at once.
+  - **Batches.** `batch(ops[])` runs any number of single operations, reads
+    (`get`, `get_by`) and writes (`put`, `add_keys`, `remove_keys`, `delete`,
+    `add`, `set_ttl`), on any records in any keyspaces. Each does what it
+    would do alone, and succeeds or fails on its own: it has its own result,
+    in the order of `ops`. The operations run in no particular order and
+    share neither a snapshot nor an outcome; the group is not atomic, which
+    is what `txn` is for. Each write is idempotent within the client's
+    session (R-API-6). The client sends the batch to every range concerned
+    at once, with the writes for a range in one request, or in several where
+    one would be too large (R-WIRE-1) or have more writes than a session has
+    numbers.
   - **Range delete.** `delete_range(ks, start, end)` deletes the records
     whose primary keys fall within the bounds, with the prefix semantics
     of `scan` (R-DATA-6), so a prefix deletes every key that starts with
@@ -506,7 +504,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     extended the record's life. It also means that `version == v` says
     nothing about the expiry. The result reports the version.
   - **In every other way it is a write**: it takes a condition, works in
-    transactions and `write_many`, is idempotent within a session
+    transactions and batches, is idempotent within a session
     (R-API-6), and counts as a change of the record's state to change
     feeds (R-CDC-1), unless the expiry is the same as before. Several in
     one entry are changes even if the last restores what the first found:

@@ -739,7 +739,7 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
         Op::Get(g) => &g.keyspace,
         Op::GetMany(g) => &g.keyspace,
         Op::DeleteRange(d) => &d.keyspace,
-        Op::WriteMany(w) => return w.ops.first()?.op.as_ref().and_then(request_keyspace),
+        Op::Batch(w) => return w.ops.first()?.op.as_ref().and_then(request_keyspace),
         Op::GetBy(g) => &g.keyspace,
         Op::Scan(s) => &s.keyspace,
         Op::Changes(c) => &c.keyspace,

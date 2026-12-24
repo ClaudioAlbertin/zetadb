@@ -99,7 +99,7 @@ How to use it:
   expired records to be stored still, and the leader may have deleted them all
   by the time it scans.
 - T-107 · 2026-12-24 · Benchmark a batch of writes against the same writes
-  sent side by side, then see whether the server should take a `write_many`
+  sent side by side, then see whether the server should take a batch's writes
   as one unit instead of as one request for each write (E-0237).
 - T-071 · 2026-12-21 · Bulk operations (R-API-8, E-0157), left out of
   the first cut: no test resends a batch after an unknown outcome to
@@ -798,8 +798,8 @@ How to use it:
   leaves `Overloaded` out; E-0199 chose to retry). And a connection that
   never sends a whole first frame is under no limit or timeout
   (`handle_conn`). If the resend of a batch is refused as a whole,
-  `write_many` reports a write of unknown outcome at once, where a single
-  write would ask until its deadline (`write_many_in`). A step of
+  a batch reports a write of unknown outcome at once, where a single
+  write would ask until its deadline (`batch_in`). A step of
   `delete_range` that ran in part can answer `NotLeader` or `Overloaded`;
   trying again is safe, but the count returned is then too low.
 

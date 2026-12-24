@@ -217,13 +217,13 @@ type batchedWrite struct {
 	maybeExecuted bool
 }
 
-// writeManyIn sends writes, all of range rng, as batches in its session,
+// writeBatchIn sends writes, all of range rng, as batches in its session,
 // and puts each one's result in out. Each batch takes as many sequence
 // numbers as are free and writes as fit in a request, at least one, so
 // concurrent batches never wait on each other's (R-API-6, R-API-8). Each
 // write is retried, and fails, as one sent alone would be. After an error,
 // the writes without a result in out never ran.
-func (c *Client) writeManyIn(ctx context.Context, rng uint32, rest []*batchedWrite, out []*BatchResult, deadline time.Time) error {
+func (c *Client) writeBatchIn(ctx context.Context, rng uint32, rest []*batchedWrite, out []*BatchResult, deadline time.Time) error {
 	for len(rest) > 0 {
 		h, err := c.takeSeq(ctx, rng, deadline)
 		if err != nil {
@@ -260,10 +260,10 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 		for i, w := range batch {
 			reqs[i] = w.req
 		}
-		req := &pb.Request{Op: &pb.Request_WriteMany{WriteMany: &pb.WriteManyRequest{Ops: reqs}}}
+		req := &pb.Request{Op: &pb.Request_Batch{Batch: &pb.BatchRequest{Ops: reqs}}}
 		maybeExecuted := false
 		resp, err := c.send(ctx, req, rng, deadline, &maybeExecuted)
-		results := resp.GetWriteMany().GetResults()
+		results := resp.GetBatch().GetResults()
 		if err == nil && len(results) != len(batch) {
 			err = unexpectedAnswer()
 		}

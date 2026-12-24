@@ -168,7 +168,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"TxnOp":                 "put add_keys remove_keys delete add set_ttl",
 		"GetRequest":            "keyspace pk",
 		"GetManyRequest":        "keyspace pks",
-		"WriteManyRequest":      "ops",
+		"BatchRequest":          "ops",
 		"DeleteRangeRequest":    "keyspace start end",
 		"GetByRequest":          "keyspace index key",
 		"ScanRequest":           "keyspace index start end reverse limit cursor",
@@ -178,7 +178,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"ReadMode":              "session bounded_ms as_of",
 		"Request": "timeout_ms origin read id no_forward trace want_spans create_keyspace create_index put add_keys " +
 			"remove_keys delete get get_by scan txn register_session add topology changes nodes " +
-			"get_many write_many delete_range set_ttl cross",
+			"get_many batch delete_range set_ttl cross",
 		"TopologyRequest":        "keyspaces",
 		"TopologyResponse":       "ranges leaders placements max_request_bytes leads",
 		"Placement":              "keyspace range",
@@ -193,13 +193,13 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"TxnResponse":            "committed results failed",
 		"GetResponse":            "record",
 		"GetManyResponse":        "records",
-		"WriteManyResponse":      "results",
+		"BatchResponse":          "results",
 		"DeleteRangeResponse":    "deleted next",
 		"ScanItem":               "key record",
 		"ScanResponse":           "items cursor",
 		"Error":                  "code message current_version value retry_after_ms",
 		"Response": "ts id error ok write get scan txn topology cross changes nodes get_many " +
-			"write_many delete_range timing",
+			"batch delete_range timing",
 		"Timing": "total_us pacing_us queue_us commit_us apply_us read_us lease_us lock_us " +
 			"resolve_us install_us network_us node spans left_out", // Between nodes only.
 		"Span":  "name start_us took_us range sent_to node within",

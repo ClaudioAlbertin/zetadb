@@ -483,7 +483,7 @@ impl Client {
     /// Independent writes, each with its result, in the order of `ops`.
     pub(crate) async fn write_batch(&self, ops: Vec<Op>) -> Vec<Result<WriteOutcome, Error>> {
         let (ops, names): (Vec<_>, Vec<_>) = ops.into_iter().map(|o| (o.op, o.names)).unzip();
-        let results = self.raw.write_many(&ops).await;
+        let results = self.raw.batch(&ops).await;
         let named = results.into_iter().zip(names);
         named
             .map(|(r, n)| r.map(WriteOutcome::from).map_err(|e| n.failure(e)))

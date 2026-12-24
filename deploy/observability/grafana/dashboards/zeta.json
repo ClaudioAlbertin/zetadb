@@ -874,7 +874,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "write_many"
+       "options": "batch"
       },
       "properties": [
        {
@@ -1211,7 +1211,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "write_many"
+       "options": "batch"
       },
       "properties": [
        {

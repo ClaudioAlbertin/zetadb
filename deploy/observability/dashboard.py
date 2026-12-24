@@ -55,7 +55,7 @@ def colored(*names):
     return {n: PALETTE[i] if i < len(PALETTE) else GRAY for i, n in enumerate(names)}
 
 
-OPERATIONS = colored("get", "put", "scan", "txn", "cross", "get_many", "write_many", "changes")
+OPERATIONS = colored("get", "put", "scan", "txn", "cross", "get_many", "batch", "changes")
 STAGES = colored(
     "commit", "queue", "read", "apply", "lock", "network", "pacing", "lease", "resolve", "install"
 )

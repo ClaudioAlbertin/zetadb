@@ -409,7 +409,7 @@ impl Client {
             || matches!(
                 op,
                 Op::RegisterSession(_)
-                    | Op::WriteMany(_)
+                    | Op::Batch(_)
                     | Op::DeleteRange(_)
                     | Op::CreateKeyspace(_)
                     | Op::CreateIndex(_)

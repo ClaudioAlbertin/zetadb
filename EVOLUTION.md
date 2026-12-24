@@ -7676,3 +7676,13 @@ The owner dropped bulk load. It was never built as something of its own: the
 spec used the name for many `write_many` batches, which remain, and the
 roadmap kept open an import of sorted runs that bypasses the log. Neither is
 mentioned there any more.
+
+## E-0271 · 2026-12-24 · Decision · `write_many` is called `batch` everywhere
+
+Affects: R-API-8, the wire protocol. Follows E-0237.
+
+The clients' API already had only `batch`, while the protocol's request, the
+Rust client's `raw` layer, the server and the metric label `op` still said
+`write_many`. The owner wants one name, so all of them say `batch` now. The
+protocol's `BatchRequest` carries only a batch's writes; its reads travel as
+`get_many` and `get_by`, as before. Field numbers are unchanged.

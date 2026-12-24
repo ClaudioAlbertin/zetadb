@@ -186,7 +186,7 @@ message GetManyRequest {
 // each item is a request of its own, with its own origin, holding a put,
 // add_keys, remove_keys, delete, add or set_ttl. At most 1024,
 // as many as a session has numbers for.
-message WriteManyRequest {
+message BatchRequest {
   repeated Request ops = 1;
 }
 
@@ -309,7 +309,7 @@ message Request {
     ChangesRequest changes = 24;
     NodesRequest nodes = 25;
     GetManyRequest get_many = 26;
-    WriteManyRequest write_many = 27;
+    BatchRequest batch = 27;
     DeleteRangeRequest delete_range = 28;
     SetTtlRequest set_ttl = 29;
     // Between nodes only.
@@ -533,7 +533,7 @@ message GetManyResponse {
 }
 
 // Each operation's response, in order: a write result or an error.
-message WriteManyResponse {
+message BatchResponse {
   repeated Response results = 1;
 }
 
@@ -665,7 +665,7 @@ message Response {
     ChangesResponse changes = 10;
     NodesResponse nodes = 11;
     GetManyResponse get_many = 12;
-    WriteManyResponse write_many = 13;
+    BatchResponse batch = 13;
     DeleteRangeResponse delete_range = 14;
   }
 }

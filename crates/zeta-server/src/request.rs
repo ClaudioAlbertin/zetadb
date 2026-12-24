@@ -232,16 +232,16 @@ pub(crate) async fn run(
         Op::Scan(s) => call.scan(s).await,
         Op::Changes(c) => call.changes(c).await,
         Op::Txn(t) => call.txn(t, origin).await,
-        Op::WriteMany(w) => {
-            let results = write_many(ctx, w.ops, no_forward, deadline).await?;
+        Op::Batch(w) => {
+            let results = batch(ctx, w.ops, no_forward, deadline).await?;
             // This node leads none of it, so none of it ran: say so once,
             // as for a single write, and the client looks elsewhere.
             if let Some(e) = all_redirected(&results) {
                 return Err(e);
             }
             let ts = results.iter().map(|r| r.ts).max().unwrap_or(0);
-            let results = pb::WriteManyResponse { results };
-            Ok(response(ts, pb::response::Result::WriteMany(results)))
+            let results = pb::BatchResponse { results };
+            Ok(response(ts, pb::response::Result::Batch(results)))
         }
         Op::DeleteRange(d) => call.delete_range(d).await,
         Op::Cross(c) => {
@@ -515,7 +515,7 @@ impl Call<'_> {
             .collect();
         let mut deleted = 0;
         let mut ts = 0;
-        for r in write_many(self.ctx, ops, self.no_forward, self.deadline).await? {
+        for r in batch(self.ctx, ops, self.no_forward, self.deadline).await? {
             ts = ts.max(r.ts);
             match r.result {
                 Some(R::Write(w)) => deleted += u32::from(w.existed),
@@ -677,16 +677,16 @@ fn topology(ctx: &Ctx, t: pb::TopologyRequest) -> Result<pb::Response, Error> {
 ///
 /// Boxed, as a `Send` future: it runs requests through [`run`], which
 /// runs it, and the compiler cannot see through that cycle otherwise.
-fn write_many(
+fn batch(
     ctx: &Arc<Ctx>,
     ops: Vec<pb::Request>,
     no_forward: bool,
     deadline: Instant,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<pb::Response>, Error>> + Send + '_>> {
-    Box::pin(write_many_inner(ctx, ops, no_forward, deadline))
+    Box::pin(batch_inner(ctx, ops, no_forward, deadline))
 }
 
-async fn write_many_inner(
+async fn batch_inner(
     ctx: &Arc<Ctx>,
     ops: Vec<pb::Request>,
     no_forward: bool,
