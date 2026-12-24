@@ -597,28 +597,28 @@ for ev, err := range sub.Events(ctx) {
 
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
-  <h2>Built to be relied on.</h2>
+  <h2>How Zeta works.</h2>
   <div class="eng">
     <h4>Your data</h4>
-    <div><b>Strong consistency</b><span>Every read sees every write confirmed before it, whichever client made it. That's the default.</span></div>
-    <div><b>Cross-node transactions</b><span>Change any records together, on any nodes. All of it commits or none, with no central clock or coordinator.</span></div>
-    <div><b>Proven consensus</b><span>Raft keeps the copies in agreement, through the same library that TiKV uses in production.</span></div>
+    <div><b>Strong consistency</b><span>Once a write is confirmed, every read sees it, including lookups by index. If slightly older data is good enough, you can choose that per request.</span></div>
+    <div><b>Cross-node transactions</b><span>A transaction can change records on different nodes, and either all of the changes are made or none. If the node running it crashes, another one finishes or cancels it.</span></div>
+    <div><b>Proven consensus</b><span>Zeta uses Raft and confirms a write once a majority of nodes has it on disk. The implementation is raft-rs, which also runs in TiKV.</span></div>
     <h4>Building on it</h4>
-    <div><b>Made for heavy writes</b><span>A transaction arrives in one request and checks versions, so it never holds a lock while a client thinks. Many commit with a single disk sync.</span></div>
-    <div><b>Simple, safe change data capture</b><span>The feed commits with the data, so the two always agree. There are no replication slots: consumers keep their own position, so one that stalls can't fill the database's disk.</span></div>
-    <div><b>No migrations</b><span>Values are stored as you send them, so a new field needs no change in the database. Indexes can be added at any time.</span></div>
+    <div><b>Fast writes and transactions</b><span>You send a transaction as a single request, with the versions of the records you read. If one has changed, it fails and you retry. Your application never holds a lock, so busy records stay fast.</span></div>
+    <div><b>Change data capture</b><span>Subscribe to get the current data, followed by changes as they happen. Consumers store their own position, so there's no replication slot that fills up your disk when one of them stops.</span></div>
+    <div><b>No migrations</b><span>Zeta doesn't look inside your values, so adding a field is only a change in your code. A new index is ready right away, and your application fills it.</span></div>
     <h4>Running it</h4>
-    <div><b>Single binary, Kubernetes native</b><span>Every node runs the same program, with nothing beside it. One Helm chart forms the cluster and spreads it over zones.</span></div>
-    <div><b>Works as installed</b><span>Start it and use it. Every setting has a safe default, so there's nothing to tune first.</span></div>
-    <div><b>Load has a ceiling</b><span>Every queue, retry and background job has a limit. A full node says so at once, instead of dragging everything down.</span></div>
+    <div><b>Single binary, Kubernetes native</b><span>Every node runs the same program, and there's nothing else to install. On Kubernetes, you deploy a Helm chart and the nodes find each other.</span></div>
+    <div><b>No configuration needed</b><span>The defaults are meant to be used. There are settings, for example for the cache size, but you don't need to change any of them to get started.</span></div>
+    <div><b>Stable under overload</b><span>Every queue and background task has a limit. When a node can't keep up, it rejects new requests immediately to protect the ones it has already accepted.</span></div>
   </div>
   <div class="dst">
     <h3>Deterministic simulation testing</h3>
-    <p>The core has no clock, threads or network of its own, so the same input always gives the same result. That lets our tests run the real code as a whole cluster inside one process, on a simulated network, disk and clock.</p>
+    <p>Our tests run a whole Zeta cluster inside a single process, using the real code on a simulated network, disk and clock. Everything that happens in a run is decided by one random seed.</p>
     <ul>
-      <li><b>It breaks everything</b>Crashes in the middle of a write, torn disk blocks, lost and delayed messages, split networks, drifting clocks.</li>
-      <li><b>It checks everything</b>No confirmed write lost, no stale read, every copy identical, every result as a simple reference model predicts.</li>
-      <li><b>It repeats anything</b>One seed decides every event. Run it again and the same cluster fails in the same way, step for step.</li>
+      <li><b>What we simulate</b>Crashes in the middle of a write, damaged disk blocks, lost and delayed messages, network splits, and clocks that drift apart.</li>
+      <li><b>What we check</b>No confirmed write is lost, no read is out of date, all copies are identical, and every result matches a much simpler model of the database.</li>
+      <li><b>Why it helps</b>Problems like these are rare and hard to reproduce. Here, the same seed always repeats the same run exactly.</li>
     </ul>
   </div>
   <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/EVOLUTION.md">every decision and why</a>.</p>
