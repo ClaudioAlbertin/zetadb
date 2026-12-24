@@ -172,9 +172,9 @@ message Led {
   // The slots of the nodes that hold the range: its voters', but not one
   // that lost its data and is copying it again.
   repeated uint64 holders = 5;
-  // The slots with a voter that the leader has not heard from lately. A node
-  // copying its data again may be live, but not its old voter.
-  repeated uint64 silent = 6;
+  // The version of its placement that the range has carried out (R-PART-7),
+  // 0 if it has not yet.
+  uint64 placed = 6;
 }
 
 // The first frame a node sends on a connection to a peer. The peer accepts

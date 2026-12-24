@@ -1065,9 +1065,9 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 
 | Call | What it does |
 |---|---|
-| `nodes()` | Lists the cluster's nodes: `slot`, `addr`, `zone`, and whether each is `removed`, a `member` and `live`. |
-| `remove_nodes(&[slot])` | Takes nodes out for good. Their copies of the data are given up, one at a time; for now only a node that joins later replaces them. Refused while a range has no leader, or if the nodes left would not hold a live majority of the cluster or of a range. |
-| `admit_nodes(&[slot])` | Lets removed nodes back in. They return with empty data, as new replicas. |
+| `nodes()` | Lists the cluster's nodes: `slot`, `addr`, `zone`, how many `replicas` each has, and whether it is `removed`, a `member` and `live`. |
+| `remove_nodes(&[slot])` | Takes nodes out for good. Their replicas move to other nodes, one at a time; a node is out, and may be stopped, once it is no `member` any more. Refused if the nodes left would not hold a live majority of the cluster. |
+| `admit_nodes(&[slot])` | Takes a removal back. A node that was out already returns with empty data, as a new replica. |
 | `evacuate_zone(zone)` | Removes every node of a zone. |
 
 Each returns the list of nodes after the change. A change is not sent

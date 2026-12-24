@@ -1,6 +1,7 @@
-//! Which change a range's leader makes next to its members (R-REPL-4,
-//! R-REPL-4a, E-0114). A pure function, so the server and the simulator
-//! run the same rules.
+//! Which change the meta range's leader makes next to its members, the
+//! cluster's nodes (R-REPL-4, R-REPL-4a, E-0114). A pure function, so the
+//! server and the simulator run the same rules. The other ranges follow the
+//! table of placements instead ([`crate::placement`]).
 //!
 //! A replica id holds its node's slot in the low [`SLOT_BITS`] bits: the
 //! node's place among its peers, by which they reach it. Above them is the
@@ -57,11 +58,13 @@ impl Members {
         self.voters.iter().chain(&self.learners)
     }
 
-    /// Which replica of a new range with these members node `id` holds: its
-    /// own, 0 if it is not among them; `id` if there are none yet, as it is
-    /// to join them.
-    pub fn held_by(&self, id: u64) -> u64 {
-        if self.all().next().is_none() || self.all().any(|m| *m == id) {
+    /// Which replica of the new range `range` with these members node `id`
+    /// holds: its own, 0 if it is not among them. Without any, it joined the
+    /// cluster: then it is to be one of the meta range's, and holds no other
+    /// range until the table of placements gives it one (R-PART-7).
+    pub fn held_by(&self, range: u32, id: u64) -> u64 {
+        let joins = range == META_RANGE && self.all().next().is_none();
+        if joins || self.all().any(|m| *m == id) {
             id
         } else {
             0
@@ -109,23 +112,19 @@ pub fn founding_members(range: u32, slots: &BTreeSet<u64>, factor: usize) -> Mem
     Members { voters, learners }
 }
 
-/// The next change to a range's members, if any:
+/// The next change to the meta range's members, if any:
 /// - a replica announced for a reachable slot, and not a member, is added
 ///   as a learner (never one of incarnation 0, which only founding
-///   creates), if another of its slot is a member, or the range is on fewer
-///   nodes than its size;
+///   creates);
 /// - a live learner becomes a voter once it is within [`CATCH_UP_ENTRIES`]
 ///   of the leader's last index, unless another replica is announced for its
 ///   slot; and only if a voter of its slot is there to replace, or fewer
-///   nodes vote than its size;
+///   nodes vote than are to ([`META_VOTERS`]);
 /// - a voter is removed once another voter of its slot is active and it is
 ///   not: the one that replaced it votes already, so the number of live
 ///   voters never drops, and a stale announcement cannot remove a live one;
-/// - a learner the leader does not hear from, and that is not its slot's
-///   announced replica, is removed; but one of the meta range, whose members
-///   are the cluster's nodes, or of incarnation 0, which does not announce
-///   itself and could not come back, only once another replica of its slot is
-///   announced or a member;
+/// - a learner the leader does not hear from is removed once another replica
+///   of its slot is announced or a member;
 /// - a node removed from the cluster (R-REPL-4b) is never added or
 ///   promoted; its learners are removed, then its voters one at a time,
 ///   but only while the voters left would still hold a live majority
@@ -139,7 +138,6 @@ pub fn founding_members(range: u32, slots: &BTreeSet<u64>, factor: usize) -> Mem
 /// from it recently.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_member_change(
-    range: u32,
     factor: usize,
     voters: &[u64],
     learners: &[u64],
@@ -167,11 +165,10 @@ pub fn plan_member_change(
         ids.map(|&id| slot_of(id)).collect()
     };
     let on = slots(&mut voters.iter().chain(learners));
-    let size = size(range, on.len(), factor);
+    let size = size(META_RANGE, on.len(), factor);
     if let Some((_, &id)) = announced.iter().find(|&(&slot, id)| {
         slot_of(*id) == slot
             && *id != slot
-            && (on.contains(&slot) || on.len() < size.members)
             && !removed.contains(&slot)
             && reachable(slot)
             && !member(id)
@@ -198,8 +195,7 @@ pub fn plan_member_change(
         let slot = slot_of(l);
         let other = |id: &u64| slot_of(*id) == slot && *id != l;
         let replaced = announced.contains_key(&slot) || voters.iter().chain(learners).any(other);
-        let stays = l == slot || range == META_RANGE;
-        matched(l).is_none() && announced.get(&slot) != Some(&l) && (replaced || !stays)
+        matched(l).is_none() && announced.get(&slot) != Some(&l) && replaced
     }) {
         return Some(MemberChange::Remove(id));
     }
@@ -243,7 +239,7 @@ mod tests {
         let behind = |id: u64| (id != 3).then_some(10);
         let plan =
             |v: &[u64], l: &[u64], a: &BTreeMap<u64, u64>, m: &dyn Fn(u64) -> Option<u64>| {
-                plan_member_change(1, 9, v, l, a, &BTreeSet::new(), 1, reach, m, 100)
+                plan_member_change(9, v, l, a, &BTreeSet::new(), 1, reach, m, 100)
             };
         let none = BTreeMap::new();
         assert_eq!(plan(&[1, 2, 3], &[], &none, &alive), None);
@@ -303,7 +299,7 @@ mod tests {
         let plan = |v: &[u64], l: &[u64], gone: &[u64], leader, m: &dyn Fn(u64) -> Option<u64>| {
             let a: BTreeMap<u64, u64> = [(5, 5 | 9 << SLOT_BITS)].into();
             let removed: BTreeSet<u64> = gone.iter().copied().collect();
-            plan_member_change(1, 9, v, l, &a, &removed, leader, |_| true, m, 100)
+            plan_member_change(9, v, l, &a, &removed, leader, |_| true, m, 100)
         };
         let new5 = 5 | 9 << SLOT_BITS;
         // Not removed: slot 5's announced replica would be added.
@@ -404,38 +400,19 @@ mod tests {
         assert_eq!(preferred_leader(5, &[4, 6], &[]), Some(4));
     }
 
-    /// A joining node becomes a member where its slot has a replica to
-    /// replace, or where a range is on too few nodes.
+    /// Every node joins the meta range, and up to five vote.
     // spec: R-HA-1, R-REPL-4, R-PART-6
     #[test]
-    fn a_range_is_on_as_many_nodes_as_the_factor() {
+    fn every_node_is_in_the_meta_range() {
         let id = |slot: u64| slot | 7 << SLOT_BITS;
-        let plan = |range, v: &[u64], l: &[u64], joined: &[u64], dead: &[u64]| {
+        let meta = |v: &[u64], l: &[u64], joined: &[u64], dead: &[u64]| {
             let announced = joined.iter().map(|&i| (slot_of(i), i)).collect();
             let matched = |i: u64| (!dead.contains(&i)).then_some(100);
             let none = BTreeSet::new();
-            plan_member_change(range, 3, v, l, &announced, &none, 1, |_| true, matched, 100)
+            plan_member_change(3, v, l, &announced, &none, 1, |_| true, matched, 100)
         };
-        assert_eq!(plan(1, &[1, 2, 3], &[], &[id(4)], &[]), None);
-        assert_eq!(
-            plan(1, &[1, 2], &[], &[id(4)], &[]),
-            Some(AddLearner(id(4)))
-        );
-        assert_eq!(
-            plan(1, &[1, 2, 3], &[], &[id(3), id(4)], &[3]),
-            Some(AddLearner(id(3)))
-        );
-        assert_eq!(
-            plan(1, &[1, 2, 3], &[id(3)], &[id(3), id(4)], &[3]),
-            Some(Promote(id(3)))
-        );
-        assert_eq!(
-            plan(1, &[1, 2, 3, id(3)], &[], &[id(4)], &[3]),
-            Some(Remove(3))
-        );
-        // Every node is a member of the meta range. The fourth does not
+        // The fourth does not
         // vote; the fifth makes both of them voters.
-        let meta = |v: &[u64], l: &[u64], joined: &[u64], dead: &[u64]| plan(0, v, l, joined, dead);
         assert_eq!(
             meta(&[1, 2, 3], &[], &[id(4)], &[]),
             Some(AddLearner(id(4)))
@@ -469,10 +446,6 @@ mod tests {
         assert_eq!(meta(&[1, 2, 3], &[4], &[], &[4]), None);
         // So does one that joined: it is still one of the cluster's nodes.
         assert_eq!(meta(&[1, 2, 3], &[id(4)], &[], &[id(4)]), None);
-        assert_eq!(
-            plan(1, &[1, 2, 3], &[id(4)], &[], &[id(4)]),
-            Some(Remove(id(4)))
-        );
         // A founder's vote is needed once voters are gone.
         assert_eq!(meta(&[1, 2, 3, 4], &[6, 7], &[], &[]), Some(Promote(6)));
     }

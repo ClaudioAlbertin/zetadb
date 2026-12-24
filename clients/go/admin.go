@@ -20,13 +20,17 @@ type Node struct {
 	Addr string
 	// Zone is the zone it reported; empty if none.
 	Zone string
-	// Removed from the cluster.
+	// Removed from the cluster: it is leaving while it has Replicas or is a
+	// Member, and out after.
 	Removed bool
 	// Member: it has a replica of the meta range, as every node of the
 	// cluster does once it has joined.
 	Member bool
 	// Live: the meta range's leader heard from it recently.
 	Live bool
+	// Replicas is how many replicas of the other ranges it has, those on
+	// their way in or out included.
+	Replicas uint32
 }
 
 // Nodes lists the cluster's nodes.
@@ -34,17 +38,18 @@ func (a Admin) Nodes(ctx context.Context) ([]Node, error) {
 	return a.nodes(ctx, &pb.NodesRequest{Action: pb.NodesRequest_LIST})
 }
 
-// RemoveNodes removes nodes from the cluster for good: every range takes
-// their replicas out, one change at a time, and never adds them back until
-// they are admitted again. It is refused while a range has no leader,
-// or if the nodes left would not hold a live majority of the cluster or of a
-// range. It returns the nodes after the change.
+// RemoveNodes removes nodes from the cluster for good. It returns the nodes
+// after the change, while their replicas still go to other nodes, one after
+// the other: a node is out, and may be stopped, once it is no Member any more.
+// Until then [Admin.AdmitNodes] takes the removal back. It is refused if the
+// nodes left would not hold a live majority of the cluster, or of the nodes
+// that vote in the meta range.
 func (a Admin) RemoveNodes(ctx context.Context, slots ...uint64) ([]Node, error) {
 	return a.nodes(ctx, &pb.NodesRequest{Action: pb.NodesRequest_REMOVE, Slots: slots})
 }
 
-// AdmitNodes admits removed nodes again. A node comes back with empty data,
-// as a new replica.
+// AdmitNodes admits removed nodes again. A node that was out comes back with
+// empty data, as a new replica.
 func (a Admin) AdmitNodes(ctx context.Context, slots ...uint64) ([]Node, error) {
 	return a.nodes(ctx, &pb.NodesRequest{Action: pb.NodesRequest_ADMIT, Slots: slots})
 }
@@ -69,6 +74,7 @@ func (a Admin) nodes(ctx context.Context, req *pb.NodesRequest) ([]Node, error) 
 	for _, n := range resp.GetNodes().GetNodes() {
 		out = append(out, Node{Slot: n.GetSlot(), Addr: n.GetAddr(), Zone: n.GetZone(),
 			Removed: n.GetRemoved(), Member: n.GetMember(), Live: n.GetLive(),
+			Replicas: n.GetReplicas(),
 		})
 	}
 	return out, nil

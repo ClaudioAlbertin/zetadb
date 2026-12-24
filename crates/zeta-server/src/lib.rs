@@ -264,7 +264,7 @@ impl Server {
         // A node removed from the cluster stays out (R-REPL-4b): it comes
         // back only with empty data, as a new replica, once admitted.
         let meta = &dbs[layout::META_RANGE as usize];
-        if meta.nodes().get(&cfg.id).is_some_and(|n| n.removed) {
+        if meta.nodes_out().contains(&cfg.id) {
             return Err(removed_error(cfg.id));
         }
         // The clock of read gates and the pacer.

@@ -199,12 +199,11 @@ Still to do:
   forwards a request to its range's leader (E-0087). The meta range (M3)
   is done: range 0 holds every keyspace's definition, but no keyspace
   (E-0250), places new ones, and the other ranges install their
-  definitions through their own logs (E-0144). In progress: more nodes
-  than replicas ([proposal](proposals/replica-placement.md), T-056). Any
-  node can already answer for a range it holds no replica of (E-0256), and
-  clients know which nodes hold each range (E-0258). A cluster is founded
-  with each range on `--replication-factor` nodes (E-0259); left are
-  replicas that move as nodes come and go.
+  definitions through their own logs (E-0144). A cluster can have more nodes
+  than replicas ([proposal](proposals/replica-placement.md), T-056): each range
+  is on `--replication-factor` nodes (E-0259), any node answers for all of them
+  (E-0256, E-0258), and replicas move as nodes come and go, and spread over
+  zones (E-0263, E-0264). Left there: changing the factor.
   Next: splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**

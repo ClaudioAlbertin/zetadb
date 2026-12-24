@@ -108,6 +108,17 @@ impl Db {
             .collect()
     }
 
+    /// In the meta range: the removed slots that no range has a replica on
+    /// any more, nor is to have one (R-REPL-4b). They may leave for good.
+    pub fn nodes_out(&self) -> std::collections::BTreeSet<u64> {
+        let mut removed = self.removed_nodes();
+        if !removed.is_empty() {
+            let table = self.placement();
+            removed.retain(|s| table.replicas_on(*s) == 0);
+        }
+        removed
+    }
+
     /// In the meta range: apply `change` to the table of nodes, as the
     /// command at log index `at`. Removing a removed node or admitting a
     /// present one changes nothing; so does recording the zone it has.

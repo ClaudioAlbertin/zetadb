@@ -42,13 +42,17 @@ pub struct Node {
     pub addr: String,
     /// The zone it reported; empty if none.
     pub zone: String,
-    /// Removed from the cluster.
+    /// Removed from the cluster: it is leaving while it has `replicas` or is
+    /// a `member`, and out after.
     pub removed: bool,
     /// It has a replica of the meta range, as every node of the cluster does
     /// once it has joined.
     pub member: bool,
     /// The meta range's leader heard from it recently.
     pub live: bool,
+    /// How many replicas of the other ranges it has, those on their way in
+    /// or out included.
+    pub replicas: u32,
 }
 
 /// A handle to a Zeta cluster. Cheap to clone; any number of tasks can issue
@@ -274,19 +278,19 @@ impl Client {
             .await
     }
 
-    /// Remove nodes from the cluster for good: every range takes their
-    /// replicas out and never adds them back, until they are admitted
-    /// again (R-REPL-4b). Refused while a range has no
-    /// leader, or if the nodes left would not hold a live majority of the
-    /// cluster or of a range. Returns the nodes after the change; their replicas leave
-    /// soon after, one change at a time.
+    /// Remove nodes from the cluster for good (R-REPL-4b). Returns the nodes
+    /// after the change, while their replicas still go to other nodes, one
+    /// after the other: a node is out, and may be stopped, once it is no
+    /// `member` any more. Until then [`Client::admit_nodes`] takes the removal
+    /// back. Refused if the nodes left would not hold a live majority of the
+    /// cluster, or of the nodes that vote in the meta range.
     pub async fn remove_nodes(&self, slots: &[u64]) -> Result<Vec<Node>, Error> {
         self.nodes_call(pb::nodes_request::Action::Remove, slots.to_vec(), "")
             .await
     }
 
-    /// Admit removed nodes again. A node comes back with empty data, as a
-    /// new replica (R-REPL-4b).
+    /// Admit removed nodes again. A node that was out comes back with empty
+    /// data, as a new replica (R-REPL-4b).
     pub async fn admit_nodes(&self, slots: &[u64]) -> Result<Vec<Node>, Error> {
         self.nodes_call(pb::nodes_request::Action::Admit, slots.to_vec(), "")
             .await
@@ -321,6 +325,7 @@ impl Client {
                     removed: n.removed,
                     member: n.member,
                     live: n.live,
+                    replicas: n.replicas,
                 })
                 .collect()),
             _ if action == pb::nodes_request::Action::List => {

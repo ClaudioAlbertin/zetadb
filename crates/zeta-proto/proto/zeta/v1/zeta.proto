@@ -445,10 +445,9 @@ message NodesRequest {
   enum Action {
     // List the nodes; changes nothing.
     LIST = 0;
-    // Remove the nodes `slots` names: every range takes their replicas
-    // out and never adds them back. Refused while a range has no leader,
-    // or if the nodes left would not hold a live majority of the cluster or
-    // of a range.
+    // Remove the nodes `slots` names: their replicas go to other nodes, and
+    // then they are out, for good. Refused if the nodes left would not hold a
+    // live majority of the cluster or of those that vote in the meta range.
     REMOVE = 1;
     // Admit the removed nodes `slots` names again.
     ADMIT = 2;
@@ -473,13 +472,17 @@ message Node {
   string addr = 2;
   // The zone it reported; empty if none.
   string zone = 3;
-  // Removed from the cluster.
+  // Removed from the cluster: it is leaving while `replicas` is not 0 or
+  // `member` is set, and out after.
   bool removed = 4;
   // It has a replica of the meta range, as every node of the cluster does
   // once it has joined.
   bool member = 5;
   // The meta range's leader heard from it recently.
   bool live = 6;
+  // How many replicas of the other ranges it has, those on their way in or
+  // out included (R-PART-7).
+  uint32 replicas = 7;
 }
 
 // A request's place in its client session (R-API-6).

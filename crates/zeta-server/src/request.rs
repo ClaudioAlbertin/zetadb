@@ -851,6 +851,7 @@ fn all_redirected(results: &[pb::Response]) -> Option<Error> {
 fn node_list(ctx: &Ctx) -> pb::NodesResponse {
     let meta = layout::META_RANGE as usize;
     let table = ctx.dbs[meta].nodes();
+    let placement = ctx.dbs[meta].placement();
     let s = &ctx.status[meta];
     // Invariant: no code panics while holding these locks.
     let members = s.members.lock().expect("members lock poisoned").clone();
@@ -873,6 +874,7 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
                 member: members.iter().any(|&v| slot_of(v) == slot),
                 // This node is live: it is answering.
                 live: slot == ctx.cfg.id || live.iter().any(|&v| slot_of(v) == slot),
+                replicas: placement.replicas_on(slot) as u32,
             }
         })
         .collect();

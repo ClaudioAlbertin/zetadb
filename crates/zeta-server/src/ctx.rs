@@ -8,7 +8,7 @@ use std::time::Instant;
 use tokio::sync::Semaphore;
 use zeta_core::hlc::Hlc;
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{Db, Directory, layout};
+use zeta_core::{Db, Directory, Placed, PlacedReplica, layout};
 use zeta_proto::ipb;
 use zeta_replica::ReadGate;
 use zeta_replica::log::LogWriter as _;
@@ -277,34 +277,39 @@ impl Ctx {
         } else {
             ipb::peer_probe_reply::State::Founding
         };
-        let meta = layout::META_RANGE as usize;
-        let removed = self.leads(layout::META_RANGE)
-            && self.dbs[meta]
-                .nodes()
-                .get(&p.slot)
-                .is_some_and(|n| n.removed);
+        let removed = self.leads(layout::META_RANGE) && self.is_out(p.slot);
         self.founding.reply(state, self.id, removed)
+    }
+
+    /// Whether node `slot` was removed and no range has a replica on it any
+    /// more, by this node's copy of the meta range (R-REPL-4b).
+    pub(crate) fn is_out(&self, slot: u64) -> bool {
+        self.dbs[layout::META_RANGE as usize]
+            .nodes_out()
+            .contains(&slot)
     }
 
     /// A range this node is still to become a settled member of: a voter, or
     /// a learner of the meta range, and the only replica of its slot, so that
-    /// it has replaced whatever replica it succeeds.
+    /// it has replaced whatever replica it succeeds. Every node holds the
+    /// meta range; the table of placements says who holds any other
+    /// (R-PART-7), and names the replicas a node lost until it gave the node
+    /// others.
     pub(crate) fn unsettled(&self) -> Option<u32> {
         let settled = |r: u32| self.status[r as usize].member.load(Ordering::Relaxed) == 1;
-        (0..self.cfg.all_ranges()).find(|&r| !settled(r) && self.belongs(r))
-    }
-
-    /// Whether this node is to hold the range: every node holds the meta
-    /// range. Any other is on as many nodes as the replication factor says,
-    /// so a node that joined gets one that is on fewer, or on this node's
-    /// former self.
-    fn belongs(&self, range: u32) -> bool {
-        if range == layout::META_RANGE {
-            return true;
+        if !settled(layout::META_RANGE) {
+            return Some(layout::META_RANGE);
         }
-        let holders = self.announced.holders(range);
-        self.dbs[range as usize].held()
-            && (holders.len() < self.cfg.replication_factor || holders.contains(&self.cfg.id))
+        let table = self.dbs[layout::META_RANGE as usize].placement();
+        let mine = |p: &Placed| {
+            let here = |r: &&PlacedReplica| slot_of(r.id) == self.cfg.id;
+            p.replicas.iter().find(here).map(|r| r.node)
+        };
+        let missing = |(r, p): (&u32, &Placed)| {
+            let lacks = mine(p).is_some_and(|node| node != self.id || !settled(*r));
+            lacks.then_some(*r)
+        };
+        table.ranges.iter().find_map(missing)
     }
 
     /// Whether this node's replica is a member of the range.

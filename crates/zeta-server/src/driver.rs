@@ -7,21 +7,23 @@ use std::sync::{Arc, mpsc as smpsc};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
+use zeta_core::db::Nodes;
 use zeta_core::lsm::pace::Debt;
 use zeta_core::lsm::{Lsm, Work};
-use zeta_core::{Db, Error, NodeChange, layout};
+use zeta_core::{Db, Error, NodeChange, Placement, PlacementChange, layout};
 use zeta_proto::pb;
 use zeta_replica::membership::{must_hand_off, plan_member_change, slot_of};
+use zeta_replica::placement::{self, Node, Step, first_placement, plan_placement};
 use zeta_replica::raft::prelude::Message as RaftMessage;
 use zeta_replica::store::Store;
-use zeta_replica::{Prepared, Proposal, Reply, Token};
+use zeta_replica::{MemberChange, Prepared, Proposal, Replica, Reply, Token};
 
 use crate::config::Config;
 use crate::cross::now_ms;
 use crate::ctx::{Ctx, Members, PeerBook};
 use crate::datadir::{REMOVED_FILE, Recovery, write_file};
 use crate::join::ANNOUNCE_TTL;
-use crate::leads::{Announced, spares};
+use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, PeerMsg};
 use crate::queue::{Admission, Answer, Input, ReplyTx, Times};
@@ -72,6 +74,12 @@ struct Driver {
     meta: Arc<Db>,
     /// The cluster's nodes, the meta range's members, by slot.
     nodes: Vec<u64>,
+    /// This node's own id, the one of its replica of the meta range.
+    id: u64,
+    /// The nodes this one founded the cluster with.
+    founders: BTreeSet<u64>,
+    /// While this node leads the meta range: what it needs to place replicas.
+    placing: Option<Placing>,
     /// The last removal of nodes proposed; done once it is not `waiting`.
     removing: Option<Token>,
     /// Each range's last install proposed: after how many installs, and
@@ -94,6 +102,98 @@ struct Driver {
     epoch: Instant,
     /// For the log line of a pass that took long.
     held_up: Limiter,
+}
+
+/// What the meta range's leader remembers to place replicas (R-PART-7).
+struct Placing {
+    /// When it began to lead.
+    since: Instant,
+    /// When it last heard from each node, by slot; at first, when it first
+    /// looked.
+    heard: BTreeMap<u64, Instant>,
+    /// The table's version that the change last proposed was planned against,
+    /// and when that was.
+    proposed: Option<(u64, Instant)>,
+}
+
+impl Placing {
+    /// Whether to propose a change to `version` of the table: one at a time,
+    /// and another for one that was lost.
+    fn may_propose(&self, version: u64, now: Instant) -> bool {
+        self.proposed
+            .is_none_or(|(v, at)| v != version || now.duration_since(at) >= INSTALL_RETRY)
+    }
+
+    fn propose(&mut self, x: &mut Replica, c: &PlacementChange, now: Instant) {
+        x.propose_placement(c);
+        self.proposed = Some((c.after, now));
+    }
+
+    /// The nodes that can hold replicas, by slot: those of the meta range's
+    /// `members`, with what the table of nodes says of them.
+    fn nodes(
+        &mut self,
+        members: impl Iterator<Item = u64>,
+        live: impl Fn(u64) -> bool,
+        table: &Nodes,
+        now: Instant,
+    ) -> BTreeMap<u64, Node> {
+        let mut nodes = BTreeMap::new();
+        let mut heard = BTreeMap::new();
+        // A slot with two members is being replaced: which it will be is not
+        // certain yet.
+        let mut twice = BTreeSet::new();
+        for id in members {
+            let slot = slot_of(id);
+            let live = live(id);
+            let last = self.heard.get(&slot).filter(|_| !live);
+            let last = *last.unwrap_or(&now);
+            let latest = heard.entry(slot).or_insert(last);
+            *latest = last.max(*latest);
+            let known = table.get(&slot);
+            let node = Node {
+                id,
+                zone: known.map(|n| n.zone.clone()).unwrap_or_default(),
+                removed: known.is_some_and(|n| n.removed),
+                live,
+                lost: now.duration_since(last) >= LOST_AFTER,
+            };
+            if nodes.insert(slot, node).is_some() {
+                twice.insert(slot);
+            }
+        }
+        self.heard = heard;
+        nodes.retain(|slot, _| !twice.contains(slot));
+        nodes
+    }
+}
+
+/// How long a node is not heard from before a replica that was only just placed
+/// there goes elsewhere: longer than a node takes to restart. It never had the
+/// range, so nothing is lost by not waiting.
+const LOST_AFTER: Duration = Duration::from_secs(60);
+
+/// Bring this node's replica of a range, and the range if it leads it, a step
+/// closer to the table of placements (R-PART-7).
+fn follow_table(
+    x: &mut Replica,
+    range: u32,
+    table: &Placement,
+    node: u64,
+    reachable: impl Fn(u64) -> bool,
+    matched: impl Fn(&Replica, u64) -> Option<u64>,
+) {
+    match placement::follow(x, range, table, node, reachable, matched) {
+        Ok(None) => {}
+        // The last step of every move.
+        Ok(Some(Step::Proposed(MemberChange::Record))) => {}
+        Ok(Some(step)) => tracing::info!(range, ?step, "moving a replica"),
+        // Invariant: as for any failed log, the replica must not continue.
+        Err(e) => {
+            fatal(&e);
+            std::process::abort();
+        }
+    }
 }
 
 /// Writes proposed together in one log entry.
@@ -199,6 +299,9 @@ impl Driver {
             marked_removed: false,
             meta: ctx.dbs[layout::META_RANGE as usize].clone(),
             nodes: Vec::new(),
+            id: ctx.id,
+            placing: None,
+            founders: ctx.founding.slots.clone(),
             removing: None,
             installs: HashMap::new(),
             single,
@@ -326,8 +429,9 @@ impl Driver {
     }
 
     /// Once a tick: publish whether this node's replica of each range has
-    /// settled, and in each range this node leads, move the members one
-    /// change towards the replicas the slots announced (R-REPL-4).
+    /// settled, and bring each range a step closer to where it is to be: the
+    /// meta range to the replicas the nodes announced (R-REPL-4), and the
+    /// others to the table of placements (R-PART-7).
     fn reconcile(&mut self) {
         let now = Instant::now();
         if now < self.next_reconcile {
@@ -343,7 +447,7 @@ impl Driver {
             }
         }
         // Invariant: no code panics while holding this lock.
-        let announced: BTreeMap<u64, u64> = self
+        let announced_ids: BTreeMap<u64, u64> = self
             .members
             .lock()
             .expect("members lock poisoned")
@@ -351,7 +455,9 @@ impl Driver {
             .filter(|(_, (_, at))| now.duration_since(*at) < ANNOUNCE_TTL)
             .map(|(slot, (id, _))| (*slot, *id))
             .collect();
-        let removed = self.meta.removed_nodes();
+        // Only once no range needs them.
+        let removed = self.meta.nodes_out();
+        let table = self.meta.placement();
         {
             let meta = &self.status[layout::META_RANGE as usize].members;
             // Invariant: no code panics while holding this lock.
@@ -417,7 +523,20 @@ impl Driver {
                 if !live.is_empty() {
                     live.clear();
                 }
+                drop(live);
+                if range == layout::META_RANGE {
+                    self.placing = None;
+                } else if !self.single {
+                    follow_table(&mut x, range, &table, self.id, |_| false, |_, _| None);
+                }
                 continue;
+            }
+            if let Some(p) = table.ranges.get(&range) {
+                let done =
+                    placement::carried(p, x.conf_placed(), &voters, &learners, x.conf_settled());
+                if s.placed.fetch_max(done, Ordering::Relaxed) < done {
+                    self.announced.changed.notify_one();
+                }
             }
             {
                 for &v in voters.iter().chain(&learners) {
@@ -443,12 +562,18 @@ impl Driver {
             // within the window, not only since raft-rs last cleared its
             // flag (R-REPL-4b).
             let heard = &self.heard;
-            let matched = |id: u64| {
+            let live = |id: u64| {
                 heard
                     .get(&id)
-                    .filter(|t| now.duration_since(**t) < window)
-                    .and_then(|_| x.progress(id))
+                    .is_some_and(|t| now.duration_since(*t) < window)
             };
+            let matched = |x: &Replica, id: u64| live(id).then(|| x.progress(id)).flatten();
+            let addrs = &self.addrs;
+            let reachable = |slot: u64| addrs.contains_key(&slot);
+            if range != layout::META_RANGE {
+                follow_table(&mut x, range, &table, self.id, reachable, matched);
+                continue;
+            }
             // A leader on a removed node hands its leadership on first: it
             // never removes itself.
             if must_hand_off(me, &removed) {
@@ -457,27 +582,54 @@ impl Driver {
                         .iter()
                         .copied()
                         .filter(|&v| {
-                            v != me && !removed.contains(&slot_of(v)) && matched(v).is_some()
+                            v != me && !removed.contains(&slot_of(v)) && matched(&x, v).is_some()
                         })
-                        .max_by_key(|&v| matched(v))
+                        .max_by_key(|&v| matched(&x, v))
                 {
                     x.transfer_leader(to);
                     tracing::info!(range, to, "handing leadership away from a removed node");
                 }
                 continue;
             }
+            let placing = self.placing.get_or_insert_with(|| Placing {
+                since: now,
+                heard: BTreeMap::new(),
+                proposed: None,
+            });
+            // The first table says what the founders made, so it comes before
+            // any other node joins them.
+            if table.version == 0 {
+                if placing.may_propose(0, now) {
+                    let ranges = 1..self.cfg.all_ranges();
+                    let first =
+                        first_placement(ranges, &self.founders, self.cfg.replication_factor);
+                    placing.propose(&mut x, &first, now);
+                }
+                continue;
+            }
+            // By then it heard from every node that is up.
+            if now.duration_since(placing.since) >= window {
+                let live = |id: u64| id == me || live(id);
+                let members = voters.iter().chain(&learners).copied();
+                let nodes = placing.nodes(members, live, &self.meta.nodes(), now);
+                let announced = &self.announced;
+                if placing.may_propose(table.version, now)
+                    && let Some(c) = plan_placement(&table, &nodes, |r| announced.placed(r))
+                {
+                    tracing::info!(change = ?c.ranges, "proposed where replicas go");
+                    placing.propose(&mut x, &c, now);
+                }
+            }
             let last = x.last_index();
-            let addrs = &self.addrs;
             if let Some(c) = plan_member_change(
-                range,
                 self.cfg.replication_factor,
                 &voters,
                 &learners,
-                &announced,
+                &announced_ids,
                 &removed,
                 me,
-                |slot| addrs.contains_key(&slot),
-                matched,
+                reachable,
+                |id| matched(&x, id),
                 last,
             ) && x.propose_conf_change(c, 0)
             {
@@ -661,10 +813,10 @@ impl Driver {
 
     /// The change a node request asks of the table of nodes, checked against
     /// it. A removal must leave the cluster working (R-REPL-4b): most of the
-    /// nodes left must be live, most of those that vote in the meta range, and
-    /// most of those that hold each other range, by what its leader announced.
-    /// Without a live leader a range has no majority, or nobody knows. A
-    /// follower checks nothing: its proposal fails anyway.
+    /// nodes left must be live, and most of those that vote in the meta range.
+    /// The other ranges take care of themselves: each moves its replicas away
+    /// before a node is out. A follower checks nothing: its proposal fails
+    /// anyway.
     fn node_change(&mut self, range: u32, req: pb::NodesRequest) -> Result<NodeChange, Error> {
         use pb::nodes_request::Action;
         if req.slots.len() > zeta_core::db::MAX_NODE_CHANGE {
@@ -757,11 +909,6 @@ impl Driver {
         };
         // Every node is a member of the meta range, whose leader this is.
         let everyone = [voters.clone(), learners].concat();
-        let up: BTreeSet<u64> = everyone
-            .iter()
-            .filter(|&&v| live(v))
-            .map(|&v| slot_of(v))
-            .collect();
         for (ids, of) in [
             (everyone, "nodes"),
             (voters, "nodes that vote in the meta range"),
@@ -777,13 +924,6 @@ impl Driver {
                     "that would leave {live} live of {left} {of}, not a majority"
                 )));
             }
-        }
-        drop(x);
-        for r in 1..self.cfg.all_ranges() {
-            let leader = self.announced.leader(r, now);
-            let (holders, silent) = self.announced.voting(r);
-            let up: BTreeSet<u64> = up.difference(&silent).copied().collect();
-            spares(r, &holders, up.contains(&leader), &remove, gone, &up)?;
         }
         Ok(NodeChange::Remove(remove))
     }

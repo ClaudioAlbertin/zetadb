@@ -1253,7 +1253,6 @@ impl Sim {
                 .map(|(s, i)| (*s, *i))
                 .collect();
             let change = plan_member_change(
-                0,
                 FACTOR,
                 &voters,
                 &learners,

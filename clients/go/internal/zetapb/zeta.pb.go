@@ -155,10 +155,9 @@ type NodesRequest_Action int32
 const (
 	// List the nodes; changes nothing.
 	NodesRequest_LIST NodesRequest_Action = 0
-	// Remove the nodes `slots` names: every range takes their replicas
-	// out and never adds them back. Refused while a range has no leader,
-	// or if the nodes left would not hold a live majority of the cluster or
-	// of a range.
+	// Remove the nodes `slots` names: their replicas go to other nodes, and
+	// then they are out, for good. Refused if the nodes left would not hold a
+	// live majority of the cluster or of those that vote in the meta range.
 	NodesRequest_REMOVE NodesRequest_Action = 1
 	// Admit the removed nodes `slots` names again.
 	NodesRequest_ADMIT NodesRequest_Action = 2
@@ -3989,13 +3988,17 @@ type Node struct {
 	Addr string `protobuf:"bytes,2,opt,name=addr,proto3" json:"addr,omitempty"`
 	// The zone it reported; empty if none.
 	Zone string `protobuf:"bytes,3,opt,name=zone,proto3" json:"zone,omitempty"`
-	// Removed from the cluster.
+	// Removed from the cluster: it is leaving while `replicas` is not 0 or
+	// `member` is set, and out after.
 	Removed bool `protobuf:"varint,4,opt,name=removed,proto3" json:"removed,omitempty"`
 	// It has a replica of the meta range, as every node of the cluster does
 	// once it has joined.
 	Member bool `protobuf:"varint,5,opt,name=member,proto3" json:"member,omitempty"`
 	// The meta range's leader heard from it recently.
-	Live          bool `protobuf:"varint,6,opt,name=live,proto3" json:"live,omitempty"`
+	Live bool `protobuf:"varint,6,opt,name=live,proto3" json:"live,omitempty"`
+	// How many replicas of the other ranges it has, those on their way in or
+	// out included (R-PART-7).
+	Replicas      uint32 `protobuf:"varint,7,opt,name=replicas,proto3" json:"replicas,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4070,6 +4073,13 @@ func (x *Node) GetLive() bool {
 		return x.Live
 	}
 	return false
+}
+
+func (x *Node) GetReplicas() uint32 {
+	if x != nil {
+		return x.Replicas
+	}
+	return 0
 }
 
 // A request's place in its client session (R-API-6).
@@ -5731,14 +5741,15 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\bEVACUATE\x10\x03\x12\b\n" +
 	"\x04ZONE\x10\x04\"4\n" +
 	"\rNodesResponse\x12#\n" +
-	"\x05nodes\x18\x01 \x03(\v2\r.zeta.v1.NodeR\x05nodes\"\x88\x01\n" +
+	"\x05nodes\x18\x01 \x03(\v2\r.zeta.v1.NodeR\x05nodes\"\xa4\x01\n" +
 	"\x04Node\x12\x12\n" +
 	"\x04slot\x18\x01 \x01(\x04R\x04slot\x12\x12\n" +
 	"\x04addr\x18\x02 \x01(\tR\x04addr\x12\x12\n" +
 	"\x04zone\x18\x03 \x01(\tR\x04zone\x12\x18\n" +
 	"\aremoved\x18\x04 \x01(\bR\aremoved\x12\x16\n" +
 	"\x06member\x18\x05 \x01(\bR\x06member\x12\x12\n" +
-	"\x04live\x18\x06 \x01(\bR\x04live\"4\n" +
+	"\x04live\x18\x06 \x01(\bR\x04live\x12\x1a\n" +
+	"\breplicas\x18\a \x01(\rR\breplicas\"4\n" +
 	"\x06Origin\x12\x18\n" +
 	"\asession\x18\x01 \x01(\fR\asession\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\"H\n" +

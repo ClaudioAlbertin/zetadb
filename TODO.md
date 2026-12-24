@@ -520,16 +520,15 @@ How to use it:
   workload, at one and three nodes. The owner asked for this so we never
   keep a design that is slower than the simple one. Needs benchmarking to
   resume.
-- T-056 · 2026-12-18 · Replica placement. A cluster is founded with each
-  range on as many nodes as the replication factor says (E-0259). Left:
-  moving replicas, so that added nodes take some over, removed ones hand
-  theirs on, and zones are considered; and changing the factor.
+- T-056 · 2026-12-18 · Replica placement. Ranges are on as many nodes as the
+  replication factor says (E-0259), and replicas move as nodes come and go
+  (E-0262 to E-0264). Left: changing the factor of a cluster, and swapping a
+  voter in one step instead of adding one and then removing one.
 - T-051 · 2026-12-18 · Membership changes. Done: one change at a time
   (E-0113), a node that lost its data rejoining as a new replica,
   growing a cluster (E-0114), an identity marker in the log directory
-  (E-0148), and removing nodes and evacuating a zone (E-0150). Left:
-  evacuation that rebuilds a zone's replicas on other nodes once
-  replicas are placed (T-056).
+  (E-0148), and removing nodes and evacuating a zone (E-0150), whose
+  replicas move to other nodes (E-0264).
 - T-068 · 2026-12-20 · The chart refuses to lower `replicas`, so the
   pods of removed nodes keep running, unready. It cannot tell whether
   the slots it would drop were removed. Options: a chart value that

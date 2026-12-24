@@ -485,6 +485,9 @@ pub struct RangeStatus {
     /// 1 once this node's replica is a voter of the range, or a learner of
     /// the meta range, and the only one of its slot (E-0114).
     pub member: AtomicU64,
+    /// The version of its placement that the range has carried out, as this
+    /// node last knew as its leader, 0 if it has not (R-PART-7).
+    pub placed: AtomicU64,
     /// The range's voters and learners as this node knows them, updated
     /// when they change.
     pub members: std::sync::Mutex<(Vec<u64>, Vec<u64>)>,

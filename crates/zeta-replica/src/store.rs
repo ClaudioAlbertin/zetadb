@@ -96,7 +96,7 @@ impl Store {
         for (r, members) in ranges {
             let r = *r;
             let mut c = cfg.clone();
-            c.id = members.held_by(cfg.id);
+            c.id = members.held_by(r, cfg.id);
             c.members = members.clone();
             c.seed = cfg.seed ^ (u64::from(r) << 32);
             replicas.insert(

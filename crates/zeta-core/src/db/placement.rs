@@ -59,6 +59,15 @@ pub struct Placement {
     pub ranges: BTreeMap<u32, Placed>,
 }
 
+impl Placement {
+    /// How many replicas node `slot` has, on their way in or out included.
+    pub fn replicas_on(&self, slot: u64) -> usize {
+        let on = |r: &&PlacedReplica| r.id & ((1 << SLOT_BITS) - 1) == slot;
+        let all = self.ranges.values().flat_map(Placed::all);
+        all.filter(on).count()
+    }
+}
+
 /// What a change says of one range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {

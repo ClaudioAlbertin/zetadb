@@ -8040,3 +8040,33 @@ The simulation moves replicas on six nodes while nodes are drained, crash, are c
 off and lose their disks, and checks what the others do: linearizable registers,
 atomic transactions, change feeds, equal replicas. It also found E-0260 and
 E-0261.
+
+## E-0264 · 2026-12-24 · Decision · The server moves replicas; a removed node leaves once it is empty
+
+Affects: R-PART-7, R-REPL-4a, R-REPL-4b, R-K8S-5, R-HA-1, R-HA-5, T-056, T-051.
+Replaces the removal rules of E-0150 and E-0259. Changes the announcements
+between nodes and the list of nodes that clients get.
+
+**Removal.** A removed node's replicas used to be taken out at once, so a check
+had to make sure that each range could spare them, by what the leaders last
+announced. Now a removal only says that the node is to leave. Its replicas move
+like any others, and it is out once it has none. The check of the ranges is gone:
+no removal can cost a range a replica that it needs. What is left of it is a node
+that stays `leaving` because a range has lost its majority, and that is the truth:
+the node's data may be needed. It also means that a removal can be taken back
+while the node is not out yet, and that a node may restart meanwhile.
+
+**Joining.** A node that joins holds the meta range and nothing else until the
+table gives it something. It is ready once it is in the meta range, as it serves
+any request by then. One that lost its data is ready once it has all replicas
+back that the table says it has, as before: a rolling restart must not go on while
+a dead replica counts towards a range's majority.
+
+**The first table** is what the founders created, and comes before any node joins.
+So a cluster as large as the factor behaves as it did: nothing moves.
+
+**What waits, and for how long.** A new leader of the meta range first listens for
+two election timeouts, or it would take nodes for down that it has not heard from
+yet, and place replicas on the few it has. A node with a replica that was only just
+placed there counts as lost after 60 s: a restart takes less, and as the replica
+never held the range, being wrong costs one more copy. Neither is a setting.

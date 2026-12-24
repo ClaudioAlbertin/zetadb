@@ -1253,7 +1253,6 @@ impl Sim {
             return;
         }
         let change = plan_member_change(
-            1, // One like any other, on every node.
             NODES as usize,
             &voters,
             &learners,

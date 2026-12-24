@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 // Most tests check what the protocol means, with the client in its terms.
-use zeta_client::raw::Client;
+use zeta_client::raw::{Client, Node};
 use zeta_core::*;
 use zeta_server::{Config, Server};
 
@@ -1472,23 +1472,28 @@ async fn raw_call_retrying(
     panic!("no leader for 2 s");
 }
 
-/// Wait until the node says that these nodes hold each range (R-WIRE-2).
-async fn wait_for_holders(addr: std::net::SocketAddr, want: &[Vec<u64>]) {
+/// The nodes holding each range, as the node says (R-WIRE-2).
+async fn holders(addr: std::net::SocketAddr) -> Vec<Vec<u64>> {
     use zeta_proto::pb;
     let ask = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
-    let mut holders = Vec::new();
+    let r = raw_call(addr, None, ask).await;
+    let Some(pb::response::Result::Topology(t)) = r.result else {
+        panic!("{r:?}");
+    };
+    t.holders.into_iter().map(|h| h.slots).collect()
+}
+
+/// Wait until the node says that these nodes hold each range.
+async fn wait_for_holders(addr: std::net::SocketAddr, want: &[Vec<u64>]) {
+    let mut held = Vec::new();
     for _ in 0..500 {
-        let r = raw_call(addr, None, ask.clone()).await;
-        let Some(pb::response::Result::Topology(t)) = r.result else {
-            panic!("{r:?}");
-        };
-        holders = t.holders.into_iter().map(|h| h.slots).collect();
-        if holders == want {
+        held = holders(addr).await;
+        if held == want {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(holders, want);
+    assert_eq!(held, want);
 }
 
 /// A client that does not follow leaders is served by any node: each
@@ -2582,61 +2587,122 @@ async fn ranges_are_on_some_of_the_nodes() {
     wait_ready(&nodes[&2], "the restarted node").await;
 
     // Two nodes down, and range 1 with them: one alone of its three cannot
-    // go on, so neither is removed, though most nodes are live.
+    // go on. A node removed then stays until it is back and the range has
+    // another in its place.
     for id in [2, 3] {
         nodes.remove(&id).unwrap().kill();
     }
-    for i in 0.. {
-        assert!(i < 1000, "the dead nodes stay live");
-        if let Ok(n) = c.nodes().await
-            && n.iter().filter(|n| n.live).count() == 3
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let mut refused = String::new();
-    for _ in 0..2000 {
-        refused = match c.remove_nodes(&[2, 3]).await {
-            Err(e) => e.to_string(),
-            Ok(n) => panic!("removed: {n:?}"),
-        };
-        if refused.contains("range 1 has no live leader") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(refused.contains("range 1 has no live leader"), "{refused}");
+    let down = |n: &[Node]| n.iter().filter(|n| !n.live).count() == 2;
+    wait_nodes(&c, "two nodes are down", down).await;
+    c.remove_nodes(&[2]).await.unwrap();
+    let n = wait_nodes(&c, "all but the stuck ranges left node 2", |n| {
+        n.iter().any(|n| n.slot == 2 && n.replicas == 2 && !n.live)
+    })
+    .await;
+    assert!(n.iter().any(|n| n.slot == 2 && n.member), "{n:?}");
     for id in [2, 3] {
-        nodes.insert(id, start_again(|| cfg(id, &peers)).await);
-        wait_ready(&nodes[&id], "back").await;
+        nodes.insert(id, start_again(|| cfg(id, &five)).await);
     }
+    let out = |slot| {
+        move |n: &[Node]| {
+            let left = |n: &Node| n.slot == slot && n.removed && !n.member && n.replicas == 0;
+            n.iter().any(left)
+        }
+    };
+    wait_nodes(&c, "node 2 is out", out(2)).await;
+    nodes.remove(&2).unwrap().kill();
+    // Who holds the ranges, as their leaders say once a second: each is on so
+    // many nodes, and all of them on these only.
+    let on = async |n: &Server, factor: usize, nodes: &[u64]| {
+        let mut held = Vec::new();
+        for _ in 0..500 {
+            held = holders(n.addr).await;
+            let these = |h: &Vec<u64>| h.iter().all(|s| nodes.contains(s));
+            if held[0] == nodes && held[1..].iter().all(|h| h.len() == factor && these(h)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("not on {factor} of {nodes:?} each: {held:?}");
+    };
+    on(&nodes[&4], 3, &[1, 3, 4, 5]).await;
+    serve(&nodes, "node 2 removed").await;
 
-    // A sixth node: no range lacks a replica.
+    // A sixth node takes its share of the replicas.
     let sixth = Server::start(cfg(6, &peers)).await.unwrap();
     wait_ready(&sixth, "the added node").await;
-    wait_for_holders(sixth.addr, &founded).await;
     nodes.insert(6, sixth);
+    let even = |n: &[Node]| n.iter().filter(|n| n.replicas == 3).count() == 5;
+    wait_nodes(&c, "every node has as many replicas", even).await;
+    on(&nodes[&6], 3, &[1, 3, 4, 5, 6]).await;
     serve(&nodes, "with a sixth node").await;
 
-    // A range is not left without a node. One node gone makes room for the
-    // one that has no ranges yet.
-    let e = c.remove_nodes(&[1, 2, 3]).await.expect_err("refused");
-    assert!(e.to_string().contains("range 5"), "{e}");
-    c.remove_nodes(&[1]).await.unwrap();
-    let after = [
-        vec![2, 3, 4, 5, 6],
-        vec![2, 3, 4],
-        vec![3, 4, 5],
-        vec![4, 5, 6],
-        vec![2, 5, 6],
-        vec![2, 3, 6],
-    ];
-    nodes.remove(&1).unwrap().kill();
-    for n in nodes.values() {
-        wait_for_holders(n.addr, &after).await;
+    // A removal can be taken back while the node still has replicas; one that
+    // is not ends with the node out, though it is up. Down to fewer nodes than
+    // the factor, the ranges are on those that are left.
+    c.remove_nodes(&[3]).await.unwrap();
+    c.admit_nodes(&[3]).await.unwrap();
+    wait_nodes(&c, "node 3 stays", even).await;
+    wait_ready(&nodes[&3], "node 3").await;
+    for id in [1, 3, 4] {
+        c.remove_nodes(&[id]).await.unwrap();
+        wait_nodes(&c, "a node is out", out(id)).await;
+        let (code, why) = admin_get(nodes[&id].admin_addr.unwrap(), "/readyz").await;
+        assert!(code == 503 && why.contains("removed"), "{why}");
+        nodes.remove(&id).unwrap().kill();
+        serve(&nodes, &format!("node {id} removed")).await;
     }
-    serve(&nodes, "node 1 replaced by node 6").await;
+    on(&nodes[&5], 2, &[5, 6]).await;
+}
+
+/// The nodes, once `is` says they are as they are to be.
+async fn wait_nodes(c: &Client, what: &str, is: impl Fn(&[Node]) -> bool) -> Vec<Node> {
+    let mut last = Err(Error::DeadlineExceeded);
+    for _ in 0..3000 {
+        last = c.nodes().await;
+        if let Ok(n) = &last
+            && is(n)
+        {
+            return last.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}: {last:?}");
+}
+
+/// Nodes of three zones: every range has a replica in each, and every node as
+/// many as the others.
+// spec: R-PART-7, R-HA-5
+#[tokio::test(flavor = "multi_thread")]
+async fn replicas_spread_over_the_zones() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=6)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    // Where they are founded, two of three are in one zone.
+    let zone = |id: u64| ["a", "b", "c"][(id as usize - 1) / 2];
+    let cfg = |id| Config {
+        ranges: 4,
+        zone: Some(zone(id).into()),
+        ..node_config(id, &peers, &data)
+    };
+    let nodes = start_nodes((1..=6).map(|id| (id, cfg(id))).collect()).await;
+    let c = Client::connect(nodes[&1].addr).await.unwrap();
+    let even = |n: &[Node]| n.len() == 6 && n.iter().all(|n| n.replicas == 2);
+    let mut held = Vec::new();
+    for _ in 0..3000 {
+        wait_nodes(&c, "every node has two replicas", even).await;
+        held = holders(nodes[&1].addr).await;
+        let spread = |h: &Vec<u64>| {
+            let zones: std::collections::BTreeSet<_> = h.iter().map(|&s| zone(s)).collect();
+            h.len() == 3 && zones.len() == 3
+        };
+        if held[1..].iter().all(spread) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("not in every zone: {held:?}");
 }
 
 /// A read in a mode on node `addr`, asked not to be forwarded if `no_forward`.

@@ -1084,8 +1084,8 @@ The system tolerates, with no data loss:
   - **First replicas** (E-0259). Range r is founded on consecutive nodes,
     in the order of their slots, starting with the one at place r modulo
     their number. The nodes that found a cluster do not know each other's
-    zones yet, so until replicas move (T-056) R-HA-1's rule about zones
-    does not hold for them.
+    zones yet: replicas then move to where R-HA-1's rule about zones holds
+    (R-PART-7).
   - **Placement.** A keyspace lives wholly in one range, which the meta
     range chooses when the keyspace is created (R-PART-6). Its records,
     index entries and catalog entry are in that range, so a write never
@@ -1106,13 +1106,13 @@ The system tolerates, with no data loss:
     (R-API-6): a client registers a session in each range it writes to.
     Versions are unique and increasing per record (R-DATA-2), counted per
     range, and not comparable across ranges.
-  - **Leaders.** Range r's preferred leader is the voter on the node at
-    place r modulo the number of nodes, in the order of their slots, or else
-    on the next node after it that has one, so leaders spread evenly over
-    nodes (R-PART-3).
+  - **Leaders.** A range's preferred leader is the first replica that the
+    table of placements names for it and that votes, and the table makes every
+    node that of about as many ranges (R-PART-3, R-PART-7). The meta range's is
+    the voter on the node with the lowest slot.
     A leader that has held a range for three election timeouts hands it
     to the preferred node once that node is active and has the whole
-    log. Zones are not considered yet.
+    log. Zones are not considered for leaders yet.
 - **R-PART-6** [DECIDED by the owner, 2026-12-19, changed 2026-12-24]
   **The meta range** (step M3 of `proposals/multi-raft.md`, E-0144,
   E-0250). Range 0 is the meta range. It holds the **directory**: every
@@ -1178,7 +1178,8 @@ The system tolerates, with no data loss:
 - **R-HA-1** Replication factor 3 by default (`--replication-factor`), or a
   replica on every node of a smaller cluster. It is fixed when the cluster is
   created, for now (T-056): a node refuses to start with another. Placed so that **every zone
-  holds at most one replica** of each range. A write is acknowledged only after
+  holds at most one replica** of each range, if there are as many zones
+  (R-PART-7). A write is acknowledged only after
   a majority of replicas has made it durable. Losing one zone therefore loses
   no acknowledged write: **RPO = 0**. (The opt-in relaxed durability of
   R-STOR-3 states its own loss window.)
@@ -1231,36 +1232,38 @@ The system tolerates, with no data loss:
     range has a leader, all of its founders are sure to take part, however
     late they start. A
     node that joined announces its identity and address to its peers,
-    often until it is settled in every range it is to hold, as a voter (or a
-    learner of the meta range) and the only member of its slot, and rarely
-    afterwards. A range's leader adds an announced replica as a learner if
-    the range has another replica of that slot, or is on fewer nodes than
-    the replication factor says, or is the meta range; and makes it a voter
-    once it has nearly caught up. Removal never depends on announcements, which may be stale: a
+    often until it is settled in the meta range, as a voter or a learner and the
+    only member of its slot, and in every range the table of placements gives
+    it (R-PART-7), and rarely afterwards. The meta range's leader adds an
+    announced replica as a learner, and makes it a voter
+    once it has nearly caught up, if another of its slot votes or too few nodes
+    do. Removal never depends on announcements, which may be stale: a
     voter is removed only while another voter of its slot is active and
-    it is not, and a learner only while it is inactive and not its
-    slot's announced replica (a founder's, which is never announced, only
-    once another replica of its slot takes its place). A node added to grow the cluster joins the
+    it is not, and a learner only while it is inactive and another
+    replica of its slot takes its place. A node added to grow the cluster joins the
     same way. A member leaves for good only by an explicit removal
-    (R-REPL-4b): a missing node looks the same as a removed one. Until
-    replicas move (T-056), a node added when every range has its replicas
-    holds only the meta range, and serves by passing requests on.
+    (R-REPL-4b): a missing node looks the same as a removed one. The other
+    ranges come to a node, new or empty, by the table of placements.
   - **R-REPL-4b** [PROPOSED] **Removing nodes** (E-0150). The meta range
     keeps a table of nodes by slot: whether each was removed, and the
     zone it reported (R-K8S-3). `zeta nodes remove SLOT...` marks nodes
-    removed; `zeta nodes admit SLOT...` lets them back in. Each range's
-    leader then never adds or promotes a replica of a removed node, and
-    takes its replicas out one change at a time, learners first, and a
-    voter only while the voters left would hold a live majority (heard
-    from within two election timeouts). A leader on a removed node hands
-    its leadership to another voter first; it never removes itself. A
-    removal is refused unless most of the nodes left are live, and most of
-    those of them that vote in the meta range, and unless every other
-    range on a node to be removed has a leader and a live majority, now and
-    on the nodes left to it; removing down to one node is allowed. One removal is made at a time. A removed
-    node is never ready, and once it learns of its removal it marks its
-    data and refuses to start on it. It learns it by applying the change,
-    or, if it was down then, from the meta range's leader, which every
+    removed; `zeta nodes admit SLOT...` lets them back in. A removed node's
+    replicas move to other nodes first (R-PART-7), or if every other node has
+    one, the range is on one node fewer. Only once no range has a replica there
+    is the node **out**: the meta range's leader takes it out of the meta range,
+    learners first, and a voter only while the voters left would hold a live
+    majority (heard from within two election timeouts), and never adds or
+    promotes it again. A leader on a node that is out hands its leadership to
+    another voter first; it never removes itself. So a removal costs no range a
+    replica it needs: a range that has lost its majority keeps the node, live or
+    not, until the majority is back. Until it is out, a node serves as before,
+    and admitting it takes the removal back.
+    A removal is refused unless most of the nodes left are live, and most of
+    those of them that vote in the meta range; removing down to one node is
+    allowed. One removal is made at a time. A node that is out
+    is never ready, and once it learns that it is, it marks its
+    data and refuses to start on it. It learns it from the meta range, or, if
+    it was down then, from the meta range's leader, which every
     node asks now and then (only the leader answers, so a peer with a
     stale table cannot mark an admitted node's new data): it comes back only once admitted,
     with empty data, as a new replica (R-REPL-4a).
@@ -1450,10 +1453,9 @@ The system tolerates, with no data loss:
     in a new zone, or in the surviving zones, which temporarily allows two
     replicas per zone. Nodes in a new zone become eligible as soon as they
     join through discovery.
-  - [PROPOSED] Until replicas move (T-056), an evacuation removes every
-    node that reported the zone (R-REPL-4b), even nodes that are down, and
-    both forms do the same. A range that lost a replica gets another only
-    on a node that joins, as any new node does.
+  - [PROPOSED] An evacuation removes every node that reported the zone
+    (R-REPL-4b), even nodes that are down. Both forms do the same: the
+    replicas go to the nodes that are left, whatever their zone (R-PART-7).
   - Evacuation runs on a priority budget that is higher than normal
     rebalancing but still bounded by R-LAT-3.
   - [OPEN] Also offer RF=5 across 3 zones (2-2-1), which survives a zone loss

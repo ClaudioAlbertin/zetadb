@@ -126,10 +126,11 @@ know: every node serves every request, and passes on what it does not hold.
 With `R` ranges and a factor of `F`, up to `R × F` nodes hold data, 36 by
 default; create a cluster that is to have more with more `--ranges`.
 
-For now, ranges are spread when the cluster is created and do not move
-afterwards. So create it with all of its nodes: one that is added later only
-takes over from nodes that were removed. Zones are not considered yet either: a
-zone with several nodes can hold two replicas of a range.
+Replicas spread by themselves, one at a time, when nodes are
+[added or removed](#routine-operations): every node gets about as many, and if
+nodes report zones, each range has its replicas in different ones, as
+far as there are enough. A node that is only down keeps its replicas, as it
+usually comes back: Zeta makes no new copies until you remove it.
 
 ## Kubernetes
 
@@ -191,7 +192,7 @@ The admin endpoint (port 8400) answers plain HTTP:
 | Path | Answers |
 |---|---|
 | `/healthz` | 200 while the process runs. It never checks replication, so a slow or cut-off node is not restarted for it. Use it for liveness. |
-| `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and is the only member of its slot in every range it is to hold (a node that replaced a lost disk is not ready until its old self is removed), and with `--ack memory` has recovered from an unclean stop; 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
+| `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and has every replica it is to have (a node that replaced a lost disk is not ready until its old self is removed from every range), and with `--ack memory` has recovered from an unclean stop; 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
 | `/metrics` | Prometheus metrics. [deploy/observability](../deploy/observability/README.md) has a Grafana dashboard for them, the traces and the logs, and a cluster to try it with. |
 | `/status` (or `/`) | A readable summary: the node, its ranges, their leaders and progress, and its storage. Range 0, here and in the metrics, is the meta range: it holds the definitions of the keyspaces, and comes on top of `--ranges`. |
 
@@ -412,27 +413,29 @@ before then can lose them.
 **Growing the cluster.** On Kubernetes, raise `replicas`. Outside it,
 start the new node with the next id and the full peer list including
 itself, then restart the existing nodes one at a time with the new list
-so they can reach it. The new node takes a replica of every range that has
-fewer than `--replication-factor` of them. If none has, it holds no data for
-now, but serves like any other node.
+so they can reach it. The new node serves at once, by passing requests on, and
+takes over replicas from the others, one after the other, until every node has
+about as many. `zeta nodes` shows how many each has.
 
 **Removing nodes.** A node that is down is still a member: the cluster
-waits for it. To take nodes out for good, name them by slot:
+waits for it, and does not copy its data elsewhere. To take nodes out for good,
+up or down, name them by slot:
 
 ```bash
 zeta --server zeta-0.zeta-peers:7400 nodes remove 5 4
 ```
 
-Every range takes their replicas out, one at a time. Zeta refuses a
-removal while a range on those nodes has no leader, or one that would
-leave the cluster or a range without a live majority of its remaining
-nodes. So wait a few seconds after a node went down. If a range has lost
-most of its nodes, bring one of them back first: only they have its
-data. Until then other removals may be refused too, as Zeta may not know
-which nodes that range is on. For now a range that lost a replica gets
-another only on a node added later, so add one for each node you remove.
-`zeta nodes` lists the nodes with their zones and states. A removed node
-stays out: it reports not ready, and refuses to start on its old data.
+Their replicas move to other nodes, one after the other, and every range keeps
+as many as it had; if there are too few nodes for that, it is on fewer.
+`zeta nodes` lists the nodes with their zones, states and replicas. While a node
+is `leaving` it still serves, and `zeta nodes admit SLOT` keeps it. Once it is
+`removed`, stop it. A node that stays at `leaving, down` with replicas left holds
+data of a range that has lost most of its nodes: bring one of them back, as only
+they have it.
+
+Zeta refuses a removal that would leave the cluster without a live majority of
+its remaining nodes. A removed node stays out: it reports not ready, and refuses
+to start on its old data.
 To bring one back, run `zeta nodes admit SLOT`, then start it with an
 empty data directory; it joins as a new replica. On Kubernetes, the
 chart still refuses to lower `replicas`, so pods of removed nodes keep
@@ -449,9 +452,9 @@ it will not return, remove its nodes:
 zeta zone evacuate eu-west-1b --surviving
 ```
 
-It is refused in the same cases as removing the nodes one by one. To restore
-the replica count, add nodes in another zone (`--to` says which; they join as any
-new node does).
+This is the same as removing the nodes one by one: the zone's replicas are made
+again on the nodes of the other zones. Add nodes there if those lack the room
+(`--to` says which zone you mean; new nodes join as any other).
 
 **A lost disk.** A node whose data is gone (a failed disk, a deleted
 volume) is restarted with the same id and an empty data directory. It
@@ -463,7 +466,8 @@ volume claim and the pod does all of this.
 
 **A lost node.** Nothing needs doing while the remaining nodes hold a
 majority: they elect new leaders within one to two seconds and carry on.
-Bring the node back, or replace its disk as above.
+Bring the node back, or replace its disk as above. If it will not return,
+remove it: its ranges then get a new replica on another node.
 
 **Disk space.** Deleted and overwritten data is reclaimed by
 compaction. Change feeds keep each deletion for a day, unless set
@@ -472,9 +476,8 @@ otherwise (`--cdc-retention`, `--cdc-retention-size`).
 ## What is not there yet
 
 - Backups and point-in-time recovery.
-- Ranges that split and move by themselves; until then the range count
-  is fixed when the cluster is created, and so is which nodes hold each
-  range, but for nodes that replace removed ones.
+- Ranges that split by themselves; until then the range count is fixed when
+  the cluster is created. So is the replication factor.
 - Shrinking a Kubernetes cluster through the chart (T-068).
 - The gRPC gateway (R-WIRE-5).
 - Authentication and TLS: run Zeta on a private network only.

@@ -10,7 +10,7 @@
 - A cluster has one node or several, normally 3 or more, and a fixed number
   of ranges. Each range is its own Raft group, on `--replication-factor`
   nodes (3 by default); all ranges on a node share one log and one engine.
-  Replicas do not move to nodes added later yet (T-056).
+  They move as nodes are added and removed (R-PART-7).
   Range splits do not exist yet (see ROADMAP).
 - Transactions work within a range and across ranges. Every commit has
   an HLC timestamp, and the engine keeps versions (MVCC), so data can be
@@ -510,9 +510,8 @@ replica asks its leader for a snapshot from there on, by raft-rs's own means
 
 Which one a node holds is in the log (`KIND_REPLICA`). Once the log names
 one, the arguments the node starts with no longer matter; a place that never
-held one takes the id it is next opened with. Nothing in the server deletes a replica yet: moving them is
-the next step of the
-[placement proposal](proposals/replica-placement.md).
+held one takes the id it is next opened with. A node that joins holds only the
+meta range at first.
 
 Sharing one engine and one log has consequences the `Store` handles:
 
@@ -1251,13 +1250,12 @@ decide together.
   address it did not start with (a grown cluster).
 - Once a tick, each replica thread runs
   `zeta_replica::membership::plan_member_change` (shared with the
-  simulator) for the ranges it leads, and proposes at most one change per
-  range:
-  1. add an announced replica (an announcement counts for 5 s) as a learner,
-     if its slot has one to replace or the range is on too few nodes;
+  simulator) for the meta range, if it leads that, and proposes at most one
+  change. The other ranges follow the table of placements instead:
+  1. add an announced replica (an announcement counts for 5 s) as a learner;
   2. promote a learner once it holds some of the log and is within 64
-     entries of the leader's last index, if its slot has a voter to replace or too few nodes vote. In the
-     meta range, which is on every node, up to five do;
+     entries of the leader's last index, if its slot has a voter to replace or too few nodes vote: up to
+     five do;
   3. remove a voter the leader no longer hears from, once another voter of
      its slot is active.
 - The status page lists each range's voters and learners.
@@ -1327,7 +1325,13 @@ sequenceDiagram
   A->>A: delete its replica
 ```
 
-The server does not run this yet: its ranges stay where they are.
+In the server, each replica thread does this once a tick (`reconcile`). The
+version carried out travels with the leaders' announcements (`Led.placed`). The
+meta range's leader waits for two election timeouts after its election, so that
+it has heard from every node that is up. It founds the table with what the
+founders created (`first_placement`) before it lets any other node join. A node
+counts as lost, so that a replica only just placed there goes elsewhere, after
+60 s without a sign of it (`LOST_AFTER`).
 
 #### Leader placement and hand-off (R-PART-3, R-HA-4)
 
@@ -1355,12 +1359,13 @@ This is a slot's life in that table:
 stateDiagram-v2
   direction LR
   [*] --> Member: founded or joined
-  Member --> Removed: zeta nodes remove, or zeta zone evacuate
-  Removed --> Member: zeta nodes admit, then rejoins with empty data
-  note right of Removed
-    Range leaders never add or promote its replicas,
-    and take them out one at a time
-    while a live majority stays.
+  Member --> Leaving: zeta nodes remove, or zeta zone evacuate
+  Leaving --> Member: zeta nodes admit
+  Leaving --> Out: no range has a replica on it
+  Out --> Member: zeta nodes admit, then rejoins with empty data
+  note right of Leaving
+    Its replicas move to other nodes.
+    It serves as before.
   end note
 ```
 
@@ -1370,7 +1375,7 @@ And this is what the removed node itself does:
 stateDiagram-v2
   direction LR
   [*] --> Serving
-  Serving --> Marked: learns of its removal
+  Serving --> Marked: learns that it is out
   Marked --> NotReady: then fails readiness
   NotReady --> [*]: stopped
   note right of Marked
@@ -1385,19 +1390,18 @@ stateDiagram-v2
   and the removal check all use this.
 - **Checking a removal.** When the meta range's leader takes a removal, it
   checks it against its members: most of the nodes left must be live, and
-  most of those that vote there. Every other range on one of the removed nodes must
-  have a leader and a live majority, now and on the nodes left to it, by what
-  the leaders announced (`leads::spares`): who holds the range, and which
-  voters they do not hear from. The leader takes one removal at a
-  time. The planner checks again per voter.
-- **Taking replicas out.** The planner never adds or promotes a removed
-  slot's replica, and removes its replicas one at a time while a live
-  majority stays. A leader on a removed node transfers its leadership
+  most of those that vote there. The leader takes one removal at a
+  time. The other ranges need no check: each moves its replicas elsewhere
+  first, and one that cannot keeps the node.
+- **Taking a node out.** The table only says that the node is removed. It is out
+  once the table of placements has no replica on it (`Db::nodes_out`), and only
+  then does the meta range's leader remove it from the meta range, while a live
+  majority of the voters stays. A leader on such a node transfers its leadership
   first.
 - **Listing.** Only a leader knows which members are live, so a node that
   does not lead the meta range forwards a `nodes` listing to its leader.
   Every node reports itself live.
-- **Learning of a removal.** A node learns it by applying the change. The
+- **Learning of it.** A node learns that it is out by applying the change. The
   node writes `REMOVED` first and fails readiness second, so a node
   stopped once it reports removal never starts on that data again. A
   node removed while it was down gets no more replication, so every node

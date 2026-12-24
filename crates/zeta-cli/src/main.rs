@@ -66,10 +66,14 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
 }
 
 fn print(nodes: &[Node]) {
-    println!("{:>4}  {:<28}  {:<16}  STATE", "SLOT", "ADDRESS", "ZONE");
+    println!(
+        "{:>4}  {:<28}  {:<16}  {:>8}  STATE",
+        "SLOT", "ADDRESS", "ZONE", "REPLICAS"
+    );
     for n in nodes {
         let state = match (n.removed, n.member, n.live) {
-            (true, true, _) => "removed, leaving",
+            (true, true, true) => "leaving",
+            (true, true, false) => "leaving, down",
             (true, false, _) => "removed",
             (false, true, true) => "member",
             (false, true, false) => "member, down",
@@ -83,10 +87,11 @@ fn print(nodes: &[Node]) {
             }
         };
         println!(
-            "{:>4}  {:<28}  {:<16}  {state}",
+            "{:>4}  {:<28}  {:<16}  {:>8}  {state}",
             n.slot,
             or(&n.addr),
-            or(&n.zone)
+            or(&n.zone),
+            n.replicas
         );
     }
 }

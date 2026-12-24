@@ -27,7 +27,6 @@ use tokio::sync::Semaphore;
 use crate::ctx::Ctx;
 use crate::logs::Limiter;
 use crate::prometheus;
-use zeta_core::layout;
 
 /// Connections served at once; more are closed at once.
 const MAX_CONNS: usize = 64;
@@ -169,12 +168,7 @@ async fn respond(stream: &mut TcpStream, code: u16, kind: &str, body: &str) -> s
 /// ready: stopping another node then is the majority failure that can
 /// lose writes (E-0189).
 pub(crate) fn readiness(ctx: &Ctx) -> Result<(), String> {
-    if ctx.removed.load(Ordering::Relaxed)
-        || ctx.dbs[layout::META_RANGE as usize]
-            .nodes()
-            .get(&ctx.cfg.id)
-            .is_some_and(|n| n.removed)
-    {
+    if ctx.removed.load(Ordering::Relaxed) || ctx.is_out(ctx.cfg.id) {
         return Err("this node was removed from the cluster".into());
     }
     if ctx.recovering() {

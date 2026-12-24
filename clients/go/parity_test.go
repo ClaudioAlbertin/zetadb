@@ -185,7 +185,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"Placement":              "keyspace range",
 		"NodesRequest":           "action slots zone",
 		"NodesResponse":          "nodes",
-		"Node":                   "slot addr zone removed member live",
+		"Node":                   "slot addr zone removed member live replicas",
 		"Origin":                 "session seq",
 		"RegisterSessionRequest": "session range",
 		"Record":                 "pk value version keys expires_at_ms",
