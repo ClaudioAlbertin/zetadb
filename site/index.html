@@ -368,7 +368,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
       <tr><td>(e9a2…41, 0193c0…5d)</td><td class="s">{"item":"chair","total":150}</td><td>5</td><td>status ("open")</td></tr>
     </tbody></table></div>
   <div class="parts">
-    <div><b>Primary key</b>A tuple of typed parts, here a customer and an order UUID. Values are stored in its order.</div>
+    <div><b>Primary key</b>A tuple of typed parts, here a user and an order UUID. Values are stored in its order.</div>
     <div><b>Value</b>Bytes, up to 1 MiB. JSON, protobuf, anything.</div>
     <div><b>Version</b>Bumped on every change, for “only if nobody wrote since”.</div>
     <div><b>Index keys</b>Set by your code, updated atomically with the value.</div>
@@ -378,8 +378,9 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
     <h3>Setting up<button type="button" class="more" aria-expanded="false" aria-label="Show how to set up" title="Show how to set up"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
     <div class="rows">
     <div class="r"><div class="d"><b>Connect</b>Any node will do: the client finds the others, and follows the data when it moves.</div><pre><code>db, err := zeta.Connect(ctx, "10.0.0.1:7400", "10.0.0.2:7400")</code></pre></div>
-    <div class="r"><div class="d"><b>Create a keyspace</b>A keyspace is a named set of values, like a table without columns: your code decides what a value holds. Creating one names its indexes and whether it keeps a change feed, and that is all the schema there is.</div><pre><code>db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"))
-
+    <div class="r"><div class="d"><b>Create keyspaces</b>A keyspace is a named set of values, like a table without columns: your code decides what a value holds. Creating one names its indexes and whether it keeps a change feed, and that is all the schema there is.</div><pre><code>db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"))
+db.CreateKeyspace(ctx, "carts")
+db.CreateKeyspace(ctx, "stock")
 db.CreateKeyspace(ctx, "orders",
     zeta.Index("status"),
     zeta.ChangeFeed(),
@@ -387,56 +388,36 @@ db.CreateKeyspace(ctx, "orders",
     </div>
   </div>
   <div class="ex">
-    <h3>Reading<button type="button" class="more" aria-expanded="false" aria-label="Show how to read" title="Show how to read"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
-    <div class="rows">
-    <div class="r"><div class="d"><b>One order</b>By its primary key.</div><pre><code>db.Get(ctx, "orders", zeta.Key(customer, order))</code></pre></div>
-    <div class="r"><div class="d"><b>By a unique key</b>An index is another way to find the same record.</div><pre><code>db.Get(ctx, "users", zeta.IndexKey("email", "ada@example.com"))</code></pre></div>
-    <div class="r"><div class="d"><b>A customer's orders</b>Keys that share a prefix are stored together, so this is one contiguous read. Longer results arrive page by page, all from the same snapshot.</div><pre><code>for item, err := range db.Scan(ctx, "orders", zeta.KeyPrefix(customer)) {
-    if err != nil {
-        return err
-    }
-    fmt.Println(item.Record.PK, item.Record.Value)
-}</code></pre></div>
-    <div class="r"><div class="d"><b>Their latest two</b>Order ids are UUIDv7, which sort by time, so newest first is the same range read backwards.</div><pre><code>db.Scan(ctx, "orders", zeta.KeyPrefix(customer),
-    zeta.Reverse(),
-    zeta.Limit(2),
-)</code></pre></div>
-    <div class="r"><div class="d"><b>Every open order</b>Through an index, across all customers. Indexes change in the same step as their value, so they are never behind.</div><pre><code>db.Scan(ctx, "orders", zeta.IndexPrefix("status", "open"))</code></pre></div>
-    <div class="r"><div class="d"><b>Many at once</b>Any number of records, all from the same snapshot.</div><pre><code>db.GetMany(ctx, "items", []zeta.Tuple{
-    zeta.Key(lamp),
-    zeta.Key(desk),
-})</code></pre></div>
-    <div class="r"><div class="d"><b>From any fresh copy</b>Where a few seconds behind is fine, any copy that is fresh enough can answer.</div><pre><code>relaxed := db.WithReadMode(zeta.ReadBounded(5 * time.Second))
-relaxed.Get(ctx, "items", zeta.Key(lamp))</code></pre></div>
-    </div>
-  </div>
-  <div class="ex">
     <h3>Writing<button type="button" class="more" aria-expanded="false" aria-label="Show how to write" title="Show how to write"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
     <div class="rows">
-    <div class="r"><div class="d"><b>Put</b>Stores a value, and replaces the one before it if there is one.</div><pre><code>db.Put(ctx, "carts", zeta.Key(userID), cart)</code></pre></div>
-    <div class="r"><div class="d"><b>Insert with an index</b>Creates a record, and fails if it exists. The value and its index entries change together, and a unique index refuses a second account with the same email.</div><pre><code>db.Insert(ctx, "users", zeta.Key(userID), ada,
+    <div class="r"><div class="d"><b>Insert</b>Creates a record, and fails if it exists. The value and its index entries change together, and a unique index refuses a second account with the same email.</div><pre><code>db.Insert(ctx, "users", zeta.Key(userID), profile,
     zeta.IndexKey("email", "ada@example.com"),
 )</code></pre></div>
-    <div class="r"><div class="d"><b>Update only if unchanged</b>Fails if someone wrote since you read, so concurrent edits never overwrite each other. Nothing is locked.</div><pre><code>db.Update(ctx, "users", zeta.Key(userID), renamed,
+    <div class="r"><div class="d"><b>Update</b>Replaces a value. This one fails if someone wrote since you read, so concurrent edits never overwrite each other. Nothing is locked.</div><pre><code>user, err := db.Get(ctx, "users", zeta.Key(userID))
+
+db.Update(ctx, "users", zeta.Key(userID), newProfile,
     zeta.IfVersion(user.Version),
 )</code></pre></div>
-    <div class="r"><div class="d"><b>Increment in place</b>Counters change on the server, within bounds you set, so clients updating the same one never conflict.</div><pre><code>db.Increment(ctx, "stock", zeta.Key(itemID), -3, zeta.Min(0))</code></pre></div>
-    <div class="r"><div class="d"><b>Expire by itself</b>Gone once its time is up, with nothing to clean up.</div><pre><code>db.Put(ctx, "sessions", zeta.Key(token), session,
+    <div class="r"><div class="d"><b>Put</b>Creates the record or replaces it. This one also expires by itself, a day after the last put.</div><pre><code>db.Put(ctx, "carts", zeta.Key(userID), items,
     zeta.TTL(24*time.Hour),
 )</code></pre></div>
+    <div class="r"><div class="d"><b>Increment</b>Numbers change on the server, within bounds you set, so clients updating the same one never conflict.</div><pre><code>db.Increment(ctx, "stock", zeta.Key(itemID), -3, zeta.Min(0))</code></pre></div>
     <div class="r"><div class="d"><b>Delete</b>One record, or everything under a prefix.</div><pre><code>db.Delete(ctx, "carts", zeta.Key(userID))
 
-db.DeleteRange(ctx, "orders", zeta.KeyPrefix(customer))</code></pre></div>
-    <div class="r"><div class="d"><b>All or nothing</b>Several writes across any keys, in one round trip. Conditions guard it: here the cart must be unchanged since it was read, the order new, and stock and credit must not drop below zero. If any fails, nothing applies.</div><pre><code>db.Txn(ctx,
-    zeta.Require("carts", zeta.Key(userID), zeta.IfVersion(cart.Version)),
+db.DeleteRange(ctx, "orders", zeta.KeyPrefix(userID))</code></pre></div>
+    <div class="r"><div class="d"><b>Transaction</b>Several writes across any keys, in one round trip. Conditions guard it: here the cart must be unchanged since it was read, the order new, and the stock must not drop below zero. If any fails, nothing applies.</div><pre><code>cart, err := db.Get(ctx, "carts", zeta.Key(userID))
+
+db.Txn(ctx,
+    zeta.DeleteOp("carts", zeta.Key(userID), zeta.IfVersion(cart.Version)),
     zeta.IncrementOp("stock", zeta.Key(itemID), -1, zeta.Min(0)),
-    zeta.IncrementOp("credit", zeta.Key(userID), -price, zeta.Min(0)),
-    zeta.InsertOp("orders", zeta.Key(userID, orderID), order),
+    zeta.InsertOp("orders", zeta.Key(userID, orderID), order,
+        zeta.IndexKey("status", "open"),
+    ),
 )</code></pre></div>
-    <div class="r"><div class="d"><b>Batch</b>Independent reads and writes in one call, each with its own result.</div><pre><code>results := db.Batch(ctx,
+    <div class="r"><div class="d"><b>Batch</b>Independent writes and reads in one call, each with its own result.</div><pre><code>results := db.Batch(ctx,
+    zeta.PutOp("carts", zeta.Key(userID), items, zeta.TTL(24*time.Hour)),
+    zeta.IncrementOp("stock", zeta.Key(itemID), 1),
     zeta.GetOp("users", zeta.Key(userID)),
-    zeta.PutOp("carts", zeta.Key(userID), cart),
-    zeta.IncrementOp("visits", zeta.Key(userID), 1),
 )
 for _, r := range results {
     if r.Err != nil {
@@ -446,9 +427,34 @@ for _, r := range results {
     </div>
   </div>
   <div class="ex">
+    <h3>Reading<button type="button" class="more" aria-expanded="false" aria-label="Show how to read" title="Show how to read"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
+    <div class="rows">
+    <div class="r"><div class="d"><b>Get one record</b>By its primary key, here the user and the order.</div><pre><code>order, err := db.Get(ctx, "orders", zeta.Key(userID, orderID))</code></pre></div>
+    <div class="r"><div class="d"><b>Get by a unique key</b>The same call, with a key from a unique index.</div><pre><code>user, err := db.Get(ctx, "users", zeta.IndexKey("email", "ada@example.com"))</code></pre></div>
+    <div class="r"><div class="d"><b>Get many at once</b>Any number of records, all from the same snapshot.</div><pre><code>orders, err := db.GetMany(ctx, "orders", []zeta.Tuple{
+    zeta.Key(userID, orderID),
+    zeta.Key(userID, otherID),
+})</code></pre></div>
+    <div class="r"><div class="d"><b>Scan a user's orders</b>Keys that share a prefix are stored together, so this is one contiguous read. Longer results arrive page by page, all from the same snapshot.</div><pre><code>for item, err := range db.Scan(ctx, "orders", zeta.KeyPrefix(userID)) {
+    if err != nil {
+        return err
+    }
+    fmt.Println(item.Record.PK, item.Record.Value)
+}</code></pre></div>
+    <div class="r"><div class="d"><b>Scan only the latest two</b>Order ids are UUIDv7, which sort by time, so newest first is the same range read backwards.</div><pre><code>latest := db.Scan(ctx, "orders", zeta.KeyPrefix(userID),
+    zeta.Reverse(),
+    zeta.Limit(2),
+)</code></pre></div>
+    <div class="r"><div class="d"><b>Scan every open order</b>Through an index, across all users. Indexes change in the same step as their value, so they are never behind.</div><pre><code>open := db.Scan(ctx, "orders", zeta.IndexPrefix("status", "open"))</code></pre></div>
+    <div class="r"><div class="d"><b>Read from any fresh copy</b>Reads are strong by default. Where a few seconds behind is fine, any copy that is fresh enough can answer.</div><pre><code>relaxed := db.WithReadMode(zeta.ReadBounded(5 * time.Second))
+
+stock, err := relaxed.Get(ctx, "stock", zeta.Key(itemID))</code></pre></div>
+    </div>
+  </div>
+  <div class="ex">
     <h3>Following changes<button type="button" class="more" aria-expanded="false" aria-label="Show how to follow changes" title="Show how to follow changes"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></h3>
     <div class="rows">
-    <div class="r"><div class="d"><b>Keep another system in step</b>Subscribe and get every value's current state, then every change after it. At each watermark your copy, a cache, a search index or another service, matches Zeta exactly, and its saved cursor resumes the feed where it stopped.</div><pre><code>sub := db.Subscribe(ctx, []string{"orders"}, zeta.FromBeginning())
+    <div class="r"><div class="d"><b>Subscribe to every order</b>Get every value's current state, then every change after it. At each watermark your copy, a cache, a search index or another service, matches Zeta exactly, and its saved cursor resumes the feed where it stopped.</div><pre><code>sub := db.Subscribe(ctx, []string{"orders"}, zeta.FromBeginning())
 for ev, err := range sub.Events(ctx) {
     if err != nil {
         return err
