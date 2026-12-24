@@ -14,6 +14,7 @@ use zeta_core::{hlc, layout};
 
 use crate::admin::readiness;
 use crate::ctx::Ctx;
+use crate::export;
 use crate::metrics::{BOUNDS_NS, LINKS, RangeStatus, Totals, Traffic};
 use crate::process;
 use crate::vfs::Disk;
@@ -326,6 +327,23 @@ fn work(ctx: &Ctx, page: &mut Page) {
          seemed gone (R-TXN-6).",
         ctx.cross_recoveries.load(Ordering::Relaxed),
     );
+    let exporter = ctx.exporter.as_ref();
+    page.counter(
+        "zeta_trace_spans_exported_total",
+        "Spans of traces sent to the collector (R-OBS-6).",
+        exporter.map_or(0, |e| e.exported()),
+    );
+    let name = "zeta_trace_spans_dropped_total";
+    page.family(
+        name,
+        "counter",
+        "Spans of traces dropped, as too many waited to be sent or the collector did not \
+         take them.",
+    );
+    let dropped = exporter.map_or([0; 2], |e| e.dropped());
+    for (reason, n) in export::DROPPED.iter().zip(dropped) {
+        page.sample(name, &[("reason", reason)], n);
+    }
 }
 
 /// A metric of each range: its name, its kind, what it says and how to read

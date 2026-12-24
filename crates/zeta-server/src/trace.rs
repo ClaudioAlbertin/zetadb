@@ -6,12 +6,15 @@
 //! that what runs the request adds to it without being handed it. Work that
 //! runs side by side, such as the writes of a batch, has a timeline for each
 //! part. The request keeps those its answer waited for: the slowest of the
-//! parts that overlap, and what came after it. Outside a request, as in the background steps of a
-//! transaction, there is no timeline, and nothing is recorded.
+//! parts that overlap, and what came after it. Outside a request, as in the
+//! background steps of a transaction, there is no timeline, and nothing is
+//! recorded.
 //!
 //! None of it allocates or locks, but for a request sent on to another node
-//! (R-EXEC-2).
+//! (R-EXEC-2). With a collector for traces (R-OBS-6), a request also keeps
+//! what it did when, as [`Span`]s, for [`crate::export`]: that allocates.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
@@ -112,6 +115,7 @@ impl Spent {
             resolve_us,
             install_us,
             network_us,
+            ..Default::default()
         }
     }
 
@@ -150,6 +154,149 @@ impl Spent {
     }
 }
 
+/// What a request is part of, and what to keep of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Trace {
+    /// Its trace id; 0 if it has none.
+    pub(crate) id: u128,
+    /// The client's span that it was sent in; 0 if none.
+    pub(crate) parent: u64,
+    /// Whether the client records the trace, if it said.
+    pub(crate) sampled: Option<bool>,
+    /// Whether to keep its spans.
+    keep: bool,
+}
+
+impl Trace {
+    /// What `req` says of itself, if it came from a client whose requests
+    /// this node exports (`export`), or from another node (`peer`). A malformed
+    /// field counts as none: a request is never refused for it.
+    pub(crate) fn of(req: &pb::Request, export: bool, peer: bool) -> Trace {
+        let mut t = Trace::default();
+        if let Some((id, rest)) = req.trace.split_first_chunk::<16>()
+            && let Some((parent, &[flags])) = rest.split_first_chunk::<8>()
+            && *id != [0; 16]
+        {
+            t.id = u128::from_be_bytes(*id);
+            t.parent = u64::from_be_bytes(*parent);
+            t.sampled = Some(flags & 1 == 1);
+        }
+        t.keep = if peer {
+            req.want_spans
+        } else {
+            export && t.sampled != Some(false)
+        };
+        if t.keep && t.id == 0 {
+            t.id = new_id();
+        }
+        t
+    }
+
+    /// Have the node that `req` is sent on to log it with the same id, and
+    /// say what it did if this one keeps that.
+    pub(crate) fn pass_on(self, req: &mut pb::Request) {
+        req.want_spans = self.keep;
+        req.trace = Bytes::new();
+        if self.id != 0 {
+            let mut field = [0; 25];
+            field[..16].copy_from_slice(&self.id.to_be_bytes());
+            field[16..24].copy_from_slice(&self.parent.to_be_bytes());
+            field[24] = u8::from(self.sampled == Some(true));
+            req.trace = Bytes::copy_from_slice(&field);
+        }
+    }
+}
+
+/// Something done for a request, and what it consisted of (R-OBS-6).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Span {
+    pub(crate) name: Cow<'static, str>,
+    pub(crate) start: Instant,
+    pub(crate) took: Duration,
+    pub(crate) range: Option<u32>,
+    /// Where the request was sent, if it was.
+    pub(crate) sent_to: Option<String>,
+    /// The node that ran it, if that is another one.
+    pub(crate) node: Option<u64>,
+    pub(crate) within: Vec<Span>,
+}
+
+impl Span {
+    fn new(name: &'static str, start: Instant, took: Duration) -> Span {
+        Span {
+            name: name.into(),
+            start,
+            took,
+            range: None,
+            sent_to: None,
+            node: None,
+            within: Vec::new(),
+        }
+    }
+
+    /// How many it is, with those within it.
+    fn count(&self) -> usize {
+        1 + self.within.iter().map(Span::count).sum::<usize>()
+    }
+
+    fn to_wire(&self, began: Instant) -> pb::Span {
+        pb::Span {
+            name: self.name.to_string(),
+            start_us: self.start.saturating_duration_since(began).as_micros() as u64,
+            took_us: self.took.as_micros() as u64,
+            range: self.range,
+            sent_to: self.sent_to.clone().unwrap_or_default(),
+            node: self.node.unwrap_or(0),
+            within: self.within.iter().map(|s| s.to_wire(began)).collect(),
+        }
+    }
+
+    /// `began` is when the node that sent it took the request, by this one's
+    /// clock.
+    fn from_wire(s: &pb::Span, began: Instant) -> Span {
+        Span {
+            name: s.name.clone().into(),
+            start: began + Duration::from_micros(s.start_us),
+            took: Duration::from_micros(s.took_us),
+            range: s.range,
+            sent_to: (!s.sent_to.is_empty()).then(|| s.sent_to.clone()),
+            node: (s.node != 0).then_some(s.node),
+            within: s.within.iter().map(|s| Span::from_wire(s, began)).collect(),
+        }
+    }
+}
+
+/// The spans kept of a request, the oldest first, and how many were not.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Spans {
+    pub(crate) list: Vec<Span>,
+    count: usize,
+    pub(crate) left_out: usize,
+}
+
+impl Spans {
+    /// The most a request keeps: a batch may have a thousand parts, and a
+    /// wait may be tried over and over.
+    const MOST: usize = 128;
+
+    /// How many it is, with those within them.
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Leaves out the oldest when there are too many. What a request waited
+    /// for longest ends last, so that is kept.
+    fn push(&mut self, span: Span) {
+        self.count += span.count();
+        self.list.push(span);
+        while self.count > Self::MOST && self.list.len() > 1 {
+            let n = self.list.remove(0).count();
+            self.count -= n;
+            self.left_out += n;
+        }
+    }
+}
+
 /// What another node said of a request it was sent.
 #[derive(Clone, Debug, PartialEq)]
 struct There {
@@ -161,7 +308,7 @@ struct There {
 /// A request, or part of one, that has ended.
 #[derive(Debug)]
 pub(crate) struct Finished {
-    id: u128,
+    pub(crate) trace: Trace,
     took: Duration,
     /// Its own stages.
     pub(crate) spent: Spent,
@@ -169,9 +316,10 @@ pub(crate) struct Finished {
     path: Spent,
     there: Option<There>,
     /// The range that gave no answer in time, if one did not.
-    unanswered: Option<u32>,
-    began: Instant,
+    pub(crate) unanswered: Option<u32>,
+    pub(crate) began: Instant,
     ended: Instant,
+    pub(crate) spans: Spans,
 }
 
 impl Finished {
@@ -203,9 +351,22 @@ impl Finished {
         }
     }
 
-    /// For the node that sent it here.
-    pub(crate) fn timing(&self) -> pb::Timing {
-        self.path.to_wire(self.took)
+    /// For the node that sent it here, from node `id`.
+    pub(crate) fn timing(&self, id: u64) -> pb::Timing {
+        let mut t = self.path.to_wire(self.took);
+        if self.trace.keep {
+            t.node = id;
+            t.spans = (self.spans.list.iter())
+                .map(|s| s.to_wire(self.began))
+                .collect();
+            t.left_out = self.spans.left_out as u32;
+        }
+        t
+    }
+
+    /// Whether it took long enough to explain (R-OBS-5).
+    pub(crate) fn slow(&self) -> bool {
+        self.busy() >= SLOW
     }
 
     pub(crate) fn took(&self) -> Duration {
@@ -214,15 +375,22 @@ impl Finished {
 }
 
 struct Timeline {
-    /// The request's trace id; 0 if it has none.
-    id: Cell<u128>,
+    trace: Cell<Trace>,
     spent: Cell<Spent>,
     slowest: RefCell<Option<Finished>>,
     there: RefCell<Option<There>>,
     unanswered: Cell<Option<u32>>,
+    spans: RefCell<Spans>,
 }
 
 impl Timeline {
+    /// Keep what `span` returns, if the request keeps spans.
+    fn keep(&self, span: impl FnOnce() -> Span) {
+        if self.trace.get().keep {
+            self.spans.borrow_mut().push(span());
+        }
+    }
+
     fn finish(&self, began: Instant) -> Finished {
         let ended = Instant::now();
         let spent = self.spent.get();
@@ -237,7 +405,7 @@ impl Timeline {
             None => (spent, there, unanswered),
         };
         Finished {
-            id: self.id.get(),
+            trace: self.trace.get(),
             took: ended - began,
             spent,
             path,
@@ -245,6 +413,7 @@ impl Timeline {
             unanswered,
             began,
             ended,
+            spans: self.spans.take(),
         }
     }
 }
@@ -257,16 +426,17 @@ tokio::task_local! {
 /// of its own, and count its stages.
 pub(crate) async fn follow<T>(
     metrics: &Metrics,
-    id: u128,
+    trace: Trace,
     f: impl Future<Output = T>,
 ) -> (T, Finished) {
     let start = Instant::now();
     let timeline = Timeline {
-        id: Cell::new(id),
+        trace: Cell::new(trace),
         spent: Cell::default(),
         slowest: RefCell::default(),
         there: RefCell::default(),
         unanswered: Cell::default(),
+        spans: RefCell::default(),
     };
     let run = async {
         let r = f.await;
@@ -278,9 +448,17 @@ pub(crate) async fn follow<T>(
 }
 
 /// A part of the request at hand has ended: keep it if the request waited
-/// for it, as the slowest so far or as one that came after the slowest.
-pub(crate) fn part_done(part: Finished) {
+/// for it, as the slowest so far or as one that came after the slowest. It
+/// did `what`, in `range` if that is known.
+pub(crate) fn part_done(what: &'static str, range: Option<u32>, mut part: Finished) {
     let _ = TIMELINE.try_with(|t| {
+        let spans = std::mem::take(&mut part.spans);
+        t.spans.borrow_mut().left_out += spans.left_out;
+        t.keep(|| Span {
+            range,
+            within: spans.list,
+            ..Span::new(what, part.began, part.took)
+        });
         let mut slowest = t.slowest.borrow_mut();
         *slowest = Some(match slowest.take() {
             Some(s) if s.ended <= part.began => s.then(part),
@@ -290,12 +468,15 @@ pub(crate) fn part_done(part: Finished) {
     });
 }
 
-/// The request at hand spent `took` in `stage`.
-pub(crate) fn spent(stage: Stage, took: Duration) {
+/// The request at hand spent `took` in `stage`, from `start`.
+pub(crate) fn spent(stage: Stage, start: Instant, took: Duration) {
     let _ = TIMELINE.try_with(|t| {
         let mut s = t.spent.get();
         s.add(stage, took);
         t.spent.set(s);
+        if !took.is_zero() {
+            t.keep(|| Span::new(STAGES[stage as usize], start, took));
+        }
     });
 }
 
@@ -303,7 +484,7 @@ pub(crate) fn spent(stage: Stage, took: Duration) {
 pub(crate) fn time<T>(stage: Stage, f: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let r = f();
-    spent(stage, start.elapsed());
+    spent(stage, start, start.elapsed());
     r
 }
 
@@ -311,20 +492,44 @@ pub(crate) fn time<T>(stage: Stage, f: impl FnOnce() -> T) -> T {
 pub(crate) async fn wait<T>(stage: Stage, f: impl Future<Output = T>) -> T {
     let start = Instant::now();
     let r = f.await;
-    spent(stage, start.elapsed());
+    spent(stage, start, start.elapsed());
     r
 }
 
-/// The node at `addr` answered the request at hand, sent to it `took` ago,
+/// The node at `addr` answered the request at hand, sent to it at `start`,
 /// and said how it spent its time, if it did.
-pub(crate) fn answered_by(addr: &str, took: Duration, timing: Option<&pb::Timing>) {
+pub(crate) fn answered_by(addr: &str, start: Instant, timing: Option<&pb::Timing>) {
+    let took = start.elapsed();
     let there = There {
         addr: addr.to_string(),
         took: timing.map_or(Duration::ZERO, |t| Duration::from_micros(t.total_us)),
         spent: timing.map_or_else(Spent::default, Spent::from_wire),
     };
-    spent(Stage::Network, took.saturating_sub(there.took));
-    let _ = TIMELINE.try_with(|t| t.there.replace(Some(there)));
+    let network = took.saturating_sub(there.took);
+    let _ = TIMELINE.try_with(|t| {
+        let mut s = t.spent.get();
+        s.add(Stage::Network, network);
+        t.spent.set(s);
+        t.keep(|| {
+            // The clocks of two nodes differ, so its time there is put in the
+            // middle of the trip.
+            let began = start + network / 2;
+            let ran = timing.map(|t| Span {
+                node: (t.node != 0).then_some(t.node),
+                within: t.spans.iter().map(|s| Span::from_wire(s, began)).collect(),
+                ..Span::new("run", began, there.took)
+            });
+            Span {
+                sent_to: Some(addr.to_string()),
+                within: ran.into_iter().collect(),
+                ..Span::new("forward", start, took)
+            }
+        });
+        if let Some(timing) = timing {
+            t.spans.borrow_mut().left_out += timing.left_out as usize;
+        }
+        t.there.replace(Some(there));
+    });
 }
 
 /// The deadline of the request at hand passed while it waited for `range`.
@@ -332,44 +537,51 @@ pub(crate) fn unanswered(range: u32) {
     let _ = TIMELINE.try_with(|t| t.unanswered.set(Some(range)));
 }
 
-/// The trace id of the request at hand, which is given one if it has none;
-/// 0 outside a request.
-pub(crate) fn id() -> u128 {
+/// What the request at hand is part of; it is given an id if it has none.
+/// Outside a request, nothing.
+pub(crate) fn current() -> Trace {
     let given = TIMELINE.try_with(|t| {
-        if t.id.get() == 0 {
-            t.id.set(new_id());
+        let mut trace = t.trace.get();
+        if trace.id == 0 {
+            trace.id = new_id();
+            t.trace.set(trace);
         }
-        t.id.get()
+        trace
     });
-    given.unwrap_or(0)
+    given.unwrap_or_default()
 }
 
-/// A random id, from the random keys that std gives each hasher.
+/// A random number but 0, from the random keys that std gives each hasher.
+pub(crate) fn random() -> u64 {
+    let h = std::hash::RandomState::new().build_hasher();
+    h.finish().max(1)
+}
+
 fn new_id() -> u128 {
-    let random = || {
-        let h = std::hash::RandomState::new().build_hasher().finish();
-        u128::from(h)
-    };
-    (random() << 64 | random()).max(1)
-}
-
-/// The id in a request's `trace` field; 0 if it has none, or none that is
-/// 16 bytes long. A request is never refused for it.
-pub(crate) fn id_from_wire(trace: &[u8]) -> u128 {
-    trace.try_into().map_or(0, u128::from_be_bytes)
-}
-
-/// The `trace` field for `id`.
-pub(crate) fn id_to_wire(id: u128) -> Bytes {
-    match id {
-        0 => Bytes::new(),
-        id => Bytes::copy_from_slice(&id.to_be_bytes()),
-    }
+    u128::from(random()) << 64 | u128::from(random())
 }
 
 /// A request that takes this long is slow (R-OBS-5): well above what a
 /// write takes across zones, and about when people notice.
 const SLOW: Duration = Duration::from_millis(100);
+
+/// The keyspace and the range of the request that came in the frame `raw`,
+/// as far as it has them. A name that is too long to be one is cut short, as
+/// a client may send any.
+pub(crate) fn target(ctx: &Ctx, raw: &Bytes) -> (Option<String>, Option<u32>) {
+    let keyspace = RefCell::new(None);
+    let range = match decode_node_frame(raw.clone()) {
+        Some(Body::Request(req)) => req.op.as_ref().and_then(|op| {
+            let locate = |k: &str| {
+                keyspace.replace(Some(k.chars().take(256).collect()));
+                ctx.locate(k)
+            };
+            wire::request_range(op, ctx.cfg.ranges, locate).ok()
+        }),
+        _ => None,
+    };
+    (keyspace.take(), range)
+}
 
 /// Log a request that was slow, though not one that only waited for the
 /// timestamp it asked for. `raw` is the frame it came in, `code` the error it
@@ -383,24 +595,14 @@ pub(crate) fn log_if_slow(
     code: Option<i32>,
     r: &Finished,
 ) {
-    if r.busy() < SLOW {
+    if !r.slow() {
         return;
     }
     let Some(skipped) = ctx.slow_log.allow() else {
         return;
     };
-    let keyspace = RefCell::new(None);
-    let range = match decode_node_frame(raw.clone()) {
-        Some(Body::Request(req)) => req.op.as_ref().and_then(|op| {
-            let locate = |k: &str| {
-                keyspace.replace(Some(k.to_string()));
-                ctx.locate(k)
-            };
-            wire::request_range(op, ctx.cfg.ranges, locate).ok()
-        }),
-        _ => None,
-    };
-    let trace = (r.id != 0).then(|| format!("{:032x}", r.id));
+    let (keyspace, range) = target(ctx, raw);
+    let trace = (r.trace.id != 0).then(|| format!("{:032x}", r.trace.id));
     let there = r.there.as_ref();
     // What the other node took is explained by its own stages.
     let here = r
@@ -409,7 +611,7 @@ pub(crate) fn log_if_slow(
     let ms = |d: Duration| (d.as_secs_f64() * 1e4).round() / 10.0;
     tracing::info!(
         op = metrics::OPS[op.min(metrics::INVALID)],
-        keyspace = keyspace.take(),
+        keyspace,
         range,
         ms = ms(r.took),
         stages = r.path.describe(here),
@@ -436,12 +638,12 @@ mod tests {
     async fn a_request_keeps_its_stages_and_its_slowest_part() {
         let m = Metrics::default();
         let part = |n: u32| {
-            follow(&m, 7, async move {
-                spent(Stage::Commit, n * 10 * MS);
+            follow(&m, seven(), async move {
+                spent(Stage::Commit, Instant::now(), n * 10 * MS);
                 if n == 2 {
                     answered_by(
                         "b:1",
-                        9 * MS,
+                        Instant::now() - 9 * MS,
                         Some(&pb::Timing {
                             total_us: 6_000,
                             queue_us: 5_000,
@@ -450,15 +652,15 @@ mod tests {
                     );
                 }
                 tokio::time::sleep(if n == 2 { 30 * MS } else { 5 * MS }).await;
-                assert_eq!(id(), 7);
+                assert_eq!(current().id, 7);
             })
         };
-        let (_, r) = follow(&m, 7, async {
-            spent(Stage::Pacing, MS);
-            spent(Stage::Pacing, MS);
+        let (_, r) = follow(&m, seven(), async {
+            spent(Stage::Pacing, Instant::now(), MS);
+            spent(Stage::Pacing, Instant::now(), MS);
             let (a, b, c) = tokio::join!(part(1), part(2), part(3));
             for (_, p) in [a, b, c] {
-                part_done(p);
+                part_done("put", None, p);
             }
         })
         .await;
@@ -466,7 +668,8 @@ mod tests {
         assert_eq!(stages, [(Stage::Pacing as usize, 2 * MS)]);
         // The second part took longest, whatever it says it spent.
         assert_eq!(r.path.of(Stage::Commit), 20 * MS);
-        assert_eq!(r.path.of(Stage::Network), 3 * MS);
+        let network = r.path.of(Stage::Network);
+        assert!(network >= 3 * MS && network < 4 * MS, "{network:?}");
         let there = r.there.as_ref().unwrap();
         assert_eq!((there.addr.as_str(), there.took), ("b:1", 6 * MS));
         assert_eq!(
@@ -477,9 +680,11 @@ mod tests {
             r.path.describe(25 * MS),
             "commit 20.0 ms, network 3.0 ms, pacing 2.0 ms"
         );
-        assert_eq!(Spent::from_wire(&r.timing()), r.path);
-        assert_eq!(id(), 0, "outside a request there is none");
-        spent(Stage::Read, MS);
+        let sent = Spent::from_wire(&r.timing(1));
+        assert_eq!(sent.of(Stage::Commit), 20 * MS);
+        assert!(r.spans.list.is_empty() && r.timing(1).spans.is_empty());
+        assert_eq!(current().id, 0, "outside a request there is none");
+        spent(Stage::Read, Instant::now(), MS);
     }
 
     /// Of a transaction's steps, those that its answer waited for are
@@ -489,16 +694,16 @@ mod tests {
     async fn parts_that_follow_each_other_add_up() {
         let m = Metrics::default();
         let part = |stage: Stage, ms: u32| {
-            follow(&m, 7, async move {
-                spent(stage, ms * MS);
+            follow(&m, seven(), async move {
+                spent(stage, Instant::now(), ms * MS);
                 tokio::time::sleep(ms * MS).await;
             })
         };
-        let (_, r) = follow(&m, 7, async {
+        let (_, r) = follow(&m, seven(), async {
             let ((_, a), (_, b)) = tokio::join!(part(Stage::Queue, 5), part(Stage::Commit, 30));
-            part_done(a);
-            part_done(b);
-            part_done(part(Stage::Lock, 10).await.1);
+            part_done("prepare", Some(1), a);
+            part_done("prepare", Some(2), b);
+            part_done("recover", Some(2), part(Stage::Lock, 10).await.1);
             unanswered(3);
         })
         .await;
@@ -517,26 +722,116 @@ mod tests {
             resolve_us: 39_000,
             ..Default::default()
         };
-        let (_, r) = follow(&m, 7, async {
+        let (_, r) = follow(&m, seven(), async {
             tokio::time::sleep(41 * MS).await;
-            answered_by("b:1", 41 * MS, Some(&timing));
+            answered_by("b:1", Instant::now() - 41 * MS, Some(&timing));
         })
         .await;
         assert!(r.took >= 41 * MS && r.busy() == r.took - 39 * MS);
-        let (_, r) = follow(&m, 7, wait(Stage::Resolve, tokio::time::sleep(20 * MS))).await;
+        let (_, r) = follow(
+            &m,
+            seven(),
+            wait(Stage::Resolve, tokio::time::sleep(20 * MS)),
+        )
+        .await;
         assert!(r.busy() < 10 * MS, "{r:?}");
     }
 
-    // spec: R-OBS-5
+    // spec: R-OBS-5, R-OBS-6
     #[tokio::test]
-    async fn a_request_without_a_trace_id_gets_one_when_it_is_needed() {
+    async fn a_request_says_what_it_is_part_of() {
         let m = Metrics::default();
-        let (ids, r) = follow(&m, 0, async { (id(), id()) }).await;
-        assert!(ids.0 != 0 && ids.0 == ids.1 && r.id == ids.0);
-        assert_eq!(follow(&m, 0, async {}).await.1.id, 0);
-        assert_eq!(id_from_wire(&id_to_wire(ids.0)), ids.0);
-        assert_eq!(id_from_wire(&[1; 5]), 0);
-        assert!(id_to_wire(0).is_empty());
+        let (ids, r) = follow(&m, Trace::default(), async { (current().id, current().id) }).await;
+        assert!(ids.0 != 0 && ids.0 == ids.1 && r.trace.id == ids.0);
+        assert_eq!(follow(&m, Trace::default(), async {}).await.1.trace.id, 0);
         assert_ne!(new_id(), new_id());
+
+        let req = |trace: Vec<u8>| pb::Request {
+            trace: trace.into(),
+            ..Default::default()
+        };
+        let field = |flags| [vec![7; 16], vec![8; 8], vec![flags]].concat();
+        let asked = Trace::of(&req(field(1)), true, false);
+        assert_eq!(asked.id.to_be_bytes(), [7; 16]);
+        assert_eq!(asked.parent.to_be_bytes(), [8; 8]);
+        assert!(asked.sampled == Some(true) && asked.keep);
+        // The client does not record it: nor does the server.
+        let not = Trace::of(&req(field(0)), true, false);
+        assert!(not.sampled == Some(false) && !not.keep && not.id == asked.id);
+        // Without a collector there is nothing to keep, but for a node that
+        // asks. A client cannot.
+        assert!(!Trace::of(&req(field(1)), false, false).keep);
+        let mut on = req(vec![]);
+        asked.pass_on(&mut on);
+        assert_eq!(Trace::of(&on, false, true), asked);
+        assert!(!Trace::of(&on, false, false).keep);
+        // A malformed one is none.
+        for bad in [vec![], vec![1; 5], vec![1; 16], vec![1; 26], vec![0; 25]] {
+            assert_eq!(Trace::of(&req(bad), false, false), Trace::default());
+        }
+        assert_ne!(Trace::of(&req(vec![]), true, false).id, 0);
+    }
+
+    fn seven() -> Trace {
+        Trace {
+            id: 7,
+            ..Default::default()
+        }
+    }
+
+    /// What a request did, also on the node it was sent on to, is kept in
+    /// order and with its times.
+    // spec: R-OBS-6
+    #[tokio::test]
+    async fn spans_hold_what_they_consisted_of() {
+        let m = Metrics::default();
+        let kept = Trace {
+            keep: true,
+            ..seven()
+        };
+        let (_, there) = follow(&m, kept, async {
+            wait(Stage::Commit, tokio::time::sleep(5 * MS)).await;
+        })
+        .await;
+        let timing = there.timing(2);
+        let (_, r) = follow(&m, kept, async {
+            let start = Instant::now();
+            tokio::time::sleep(10 * MS).await;
+            answered_by("b:1", start, Some(&timing));
+        })
+        .await;
+        let [forward] = &r.spans.list[..] else {
+            panic!("{r:?}")
+        };
+        assert_eq!(forward.sent_to.as_deref(), Some("b:1"));
+        let run = &forward.within[0];
+        assert_eq!((run.node, &*run.name), (Some(2), "run"));
+        let commit = &run.within[0];
+        assert_eq!(&*commit.name, "commit");
+        for (outer, inner) in [(forward, run), (run, commit)] {
+            let end = |s: &Span| s.start + s.took;
+            assert!(outer.start <= inner.start && end(inner) <= end(outer) + MS);
+        }
+    }
+
+    /// The most recent are kept, as what took longest ended last.
+    // spec: R-OBS-6
+    #[tokio::test]
+    async fn a_request_keeps_a_limited_number_of_spans() {
+        let m = Metrics::default();
+        let kept = Trace {
+            keep: true,
+            ..seven()
+        };
+        let (_, r) = follow(&m, kept, async {
+            for n in 1..=1_000 {
+                let part = async { spent(Stage::Read, Instant::now(), n * MS) };
+                part_done("put", Some(n), follow(&m, kept, part).await.1);
+            }
+        })
+        .await;
+        assert_eq!(r.spans.list.len(), Spans::MOST / 2);
+        assert_eq!(r.spans.list.last().unwrap().range, Some(1_000));
+        assert_eq!(r.spans.left_out, 2 * (1_000 - Spans::MOST / 2));
     }
 }

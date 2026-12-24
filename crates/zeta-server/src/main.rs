@@ -105,6 +105,7 @@ fn main() {
                 )
             }
             "--pod-name" => pod_name = Some(val()),
+            "--trace-collector" => cfg.trace_collector = Some(val()),
             "--ack" => {
                 cfg.ack = match val().as_str() {
                     "disk" => zeta_server::Ack::Disk,
@@ -232,7 +233,7 @@ fn init_logs() -> tracing_appender::non_blocking::WorkerGuard {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cdc-retention-size SIZE] [--max-key-size SIZE] [--max-value-size SIZE] [--max-connections N] [--max-requests N] [--max-requests-per-connection N] [--max-waiting-size SIZE] [--max-feed-reads N] [--write-buffer-size SIZE] [--follower-log-size SIZE] [--history DURATION] [--scan-idle-timeout DURATION] [--scan-max-age DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cdc-retention-size SIZE] [--max-key-size SIZE] [--max-value-size SIZE] [--max-connections N] [--max-requests N] [--max-requests-per-connection N] [--max-waiting-size SIZE] [--max-feed-reads N] [--write-buffer-size SIZE] [--follower-log-size SIZE] [--history DURATION] [--scan-idle-timeout DURATION] [--scan-max-age DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--trace-collector URL] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
     );
     std::process::exit(2)
 }

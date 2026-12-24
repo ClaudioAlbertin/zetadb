@@ -81,6 +81,7 @@ Other flags:
 | `--max-value-size SIZE` | The longest value a client may write, or compare with in a condition, e.g. `512KiB`, `2MiB`; 1 MiB by default, at most 1000 MiB (the most a protobuf message can carry with an equally long value to compare). The largest request and the memory for waiting requests grow with it. Give every node the same. It can change at any time with a rolling restart; until every node has it, a write near the limit may be taken by one node and refused by another. Lowering it leaves longer values that are already stored readable. A large value is copied several times in memory on each node, and holds up everything behind it on its connections, heartbeats between nodes included: one that takes longer than about a second to send can make the cluster change leaders, and never get through. Clients may need a longer deadline than 5 seconds. |
 | `--peer-service SVC --cluster-size N [--pod-name NAME]` | Instead of `--id` and `--peers`, for a StatefulSet: the node's id and its peers' addresses follow from the pod's name (by default `HOSTNAME`) and the headless service. The chart sets these. |
 | `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in process memory, and each node writes and fsyncs it as soon as it can, at most about 1280 log writes behind (`zeta_log_unsynced_bytes`); from 512 behind, new writes are slowed (the stage `pacing` of `zeta_request_stage_duration_seconds`). Writes are much faster. A graceful stop (SIGTERM, as in a rolling restart) writes everything to disk first, waiting up to 5 seconds, and records that in a `CLEAN` file in the data directory; it loses nothing unless the disk fails to answer in time, when the next start is treated as unclean. Acknowledged writes can be lost when a majority fails at once and at least one of those nodes stops uncleanly (a crash, an OOM kill, `kill -9`, a power loss): with three nodes, one node crashing while another is down or cut off. After an unclean stop, a node takes no part in elections until it has caught up from the leader, and reports not ready meanwhile; if no leader comes for ten election timeouts it votes again, so that a cluster most of whose nodes crashed can recover, accepting the loss. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
+| `--trace-collector URL` | Send [traces](#traces) to the OpenTelemetry collector at this address, e.g. `http://collector:4318`; none by default. |
 
 What a node takes on, and how long it keeps things. The defaults suit most
 clusters; nodes may differ while you change them with a rolling restart:
@@ -305,6 +306,8 @@ allows.
 | `zeta_cross_retries_total` | Cross-range transactions started again, as each gave way to an older one that wanted the same keys. |
 | `zeta_cross_recoveries_total` | Recoveries of cross-range transactions this node started: after a step whose outcome it could not learn, for a transaction one gave way to, or for a lock whose holder seemed gone. A steady rise means contention between such transactions on the same keys, or coordinators losing touch with ranges. |
 | `zeta_log_unsynced_bytes` | With `--ack memory`, what this node has acknowledged but not yet made durable, which an unclean stop could take from it. |
+| `zeta_trace_spans_exported_total` | Spans of [traces](#traces) sent to the collector. |
+| `zeta_trace_spans_dropped_total{reason}` | Spans dropped: `queue_full` as 16,384 waited already, `collector` as it could not be reached or refused them, which the log explains. |
 
 ### Logs
 
@@ -337,9 +340,39 @@ for the same `trace` in the log of that range's leader, if it was reached.
 
 A request that was sent on to another node says which (`sent_to`), how long that
 node took (`there_ms`) and on what (`there`); `stages` then has only the rest.
-The two nodes' lines share a `trace` id. An application can choose the id, so that its own traces and these lines
-lead to each other: `with_trace_id` in [Rust](client-rust.md#connecting),
-`WithTraceID` in [Go](client-go.md#connecting-contexts-and-deadlines).
+The two nodes' lines share a `trace` id, the id of the application's own trace
+if it says what that is (below).
+
+### Traces
+
+With `--trace-collector http://collector:4318`, nodes send traces of requests to
+an OpenTelemetry collector, or to anything that takes its protocol (OTLP over
+HTTP), such as Tempo or Jaeger. Give every node the same address.
+
+A trace shows when a request waited, for how long and for what: a span for each
+stage (named as in `zeta_request_stage_duration_seconds`), for each part of a
+batch or a transaction, and, if the request was sent on to another node, a
+`forward` span with a `run` span for what that node did: the rest of `forward`
+is the network. Up to 128 spans of a request are kept, the latest ones;
+`zeta.spans_left_out` says how many were not. A transaction that ran out of time
+names a range it still waited for (`zeta.no_answer_from_range`).
+
+A request's node decides which are sent:
+
+- those that are part of an application's own sampled trace, all of them. They
+  appear within that trace: see `with_trace` in [Rust](client-rust.md#connecting) and
+  `WithTrace` in [Go](client-go.md#connecting-contexts-and-deadlines);
+- those that are part of an application's trace that is not sampled, never;
+- of all others, up to 50 slow ones (100 ms or more, as in the log) and 5 more
+  each second.
+
+The collector is never waited for: if it is slow or away, traces are dropped and
+counted, and the log says so once. For a collector that wants a token, set the
+standard variable `OTEL_EXPORTER_OTLP_HEADERS`, not a password in the address.
+The Helm chart has no value for that variable: there, give the nodes a collector
+in the cluster that adds the token. The certificate of an `https` address must be signed by a public authority.
+Traces hold the names of keyspaces and the addresses of clients, but no keys
+or values.
 
 ## Routine operations
 

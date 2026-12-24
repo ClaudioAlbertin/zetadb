@@ -134,3 +134,14 @@ impl From<ReadMode> for raw::ReadMode {
         }
     }
 }
+
+/// Where a request belongs in the application's own tracing, as W3C Trace
+/// Context and OpenTelemetry have it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TraceContext {
+    pub trace_id: [u8; 16],
+    /// The span that the request is made in.
+    pub span_id: [u8; 8],
+    /// Whether the application records this trace.
+    pub sampled: bool,
+}

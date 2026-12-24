@@ -13,6 +13,8 @@ use zeta_core::{DbOptions, Error, layout};
 use zeta_replica::membership::slot_of;
 use zeta_replica::{Ack, Tuning};
 
+use crate::export;
+
 /// A node's settings.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -83,6 +85,9 @@ pub struct Config {
     /// for the whole node. Provisional: the
     /// proposal makes it a keyspace's choice.
     pub ack: Ack,
+    /// The OpenTelemetry collector to send traces to (R-OBS-6), such as
+    /// `http://collector:4318`; none by default.
+    pub trace_collector: Option<String>,
 }
 
 impl Config {
@@ -172,6 +177,13 @@ impl Config {
                 layout::MAX_RANGES
             )));
         }
+        if let Some(c) = &self.trace_collector
+            && let Err(why) = export::endpoint(c)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "the trace collector's address is wrong: {why}"
+            )));
+        }
         let slots = self.slots();
         if !slots.contains(&self.id) || slots.iter().any(|&s| s == 0 || s != slot_of(s)) {
             return Err(Error::InvalidArgument(format!(
@@ -212,6 +224,7 @@ impl Default for Config {
             max_key_bytes: DEFAULT_MAX_KEY_BYTES,
             max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
             ack: Ack::Disk,
+            trace_collector: None,
         }
     }
 }

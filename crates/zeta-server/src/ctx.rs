@@ -16,6 +16,7 @@ use zeta_replica::membership::slot_of;
 
 use crate::config::Config;
 use crate::datadir::Recovery;
+use crate::export::Exporter;
 use crate::logs::Limiter;
 use crate::net::{Peer, spawn_peer};
 use crate::queue::{Admission, Router};
@@ -99,6 +100,8 @@ pub(crate) struct Ctx {
     pub(crate) links: BTreeMap<u64, Arc<AtomicBool>>,
     /// For the log line of a slow request.
     pub(crate) slow_log: Limiter,
+    /// Sends traces to a collector, if there is one (R-OBS-6).
+    pub(crate) exporter: Option<Arc<Exporter>>,
     pub(crate) cfg: Config,
 }
 

@@ -7490,3 +7490,41 @@ that its disk hung.
   followers elect another leader.
 - **The level stays INFO**, without a setting: below it there is nothing
   yet that an operator would want to turn on.
+
+## E-0244 · 2026-12-24 · Decision · Traces are exported to a collector
+
+Affects: R-OBS-5, R-OBS-6, R-WIRE-6. Continues E-0242, closes T-111.
+
+The owner asked for traces in a collector, and approved the one setting this
+needs, its address (`--trace-collector`). The stages of E-0242 were sums; a trace
+needs to say when each happened, so a request now also keeps spans, if there is a
+collector.
+
+- **The node that the client asked exports the whole trace.** Another node
+  that ran the request sends its spans back with the answer
+  (`Request.want_spans`, `Timing.spans`). So one node decides, and once it knows
+  how long the request took: with each node deciding for itself, a slow request
+  would lack the half that explains it. Nor do clocks need to agree: the
+  other node's time is placed in the middle of the trip.
+- **What is exported is fixed**, without a setting for a rate: what the
+  application samples, and of the rest up to 50 slow requests and 5 others a
+  second. An application that wants more samples more.
+- **OpenTelemetry's own crates** encode, queue, batch and send. A first version
+  wrote OTLP's JSON itself, to spare the dependencies; the owner objected, and
+  the crates turned out to add six packages, since they take the HTTP client that
+  the server already has (`ureq`). Finished spans go straight to their batch
+  processor: their tracer decides about sampling at the start of a span, and ours
+  is made at the end.
+- **The cost.** Without a collector, one check per wait. With one, a request
+  allocates for its spans even if it is not exported, as only its end tells. That
+  is on the hot path, against R-EXEC-2, so R-OBS-6 says so, and was not measured
+  (T-112).
+- **Limits.** 128 spans for a request, of which the oldest go first, as what
+  took longest ends last. 16,384 spans queued or on their way: a trace that finds
+  no room is dropped whole. The batch processor has the same limit but does not
+  say what it drops, so the server counts what is out. A keyspace's name is cut
+  at 256 characters: a client may send any, and the queue is limited in spans, not
+  in bytes.
+- **`with_trace_id` became `with_trace`**: a span needs a parent and the
+  application's sampling decision, not the id alone. `Request.trace` went from 16
+  to 25 bytes.

@@ -24,6 +24,7 @@ use crate::logs::{Limiter, LinkLog};
 use crate::metrics::{Dropped, Gauges, Link, Refused};
 use crate::queue::{Input, Working};
 use crate::request::execute;
+use crate::trace::Trace;
 use crate::{metrics, trace};
 
 /// A message to another node, for one range.
@@ -488,9 +489,12 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
         tokio::spawn(async move {
             let _working = working;
             let mut op = metrics::INVALID;
-            let (id, trace_id) = (req.id, trace::id_from_wire(&req.trace));
+            let (id, trace) = (
+                req.id,
+                Trace::of(&req, ctx.exporter.is_some(), matches!(link, Link::Nodes)),
+            );
             let run = execute(&ctx, req, raw.clone(), &mut op);
-            let (r, done) = trace::follow(&ctx.metrics, trace_id, run).await;
+            let (r, done) = trace::follow(&ctx.metrics, trace, run).await;
             let mut resp = r.unwrap_or_else(|e| error_response(&e));
             let code = match &resp.result {
                 Some(pb::response::Result::Error(e)) => Some(e.code),
@@ -498,11 +502,15 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
             };
             ctx.metrics.record(op, done.took(), code);
             if let Link::Nodes = link {
-                resp.timing = Some(done.timing());
+                resp.timing = Some(done.timing(ctx.cfg.id));
             }
             let _ = resp_tx.send((id, resp)).await;
             drop(permit);
             trace::log_if_slow(&ctx, from, op, &raw, code, &done);
+            // Another node that sent it here exports it.
+            if let (Link::Clients, Some(e)) = (link, &ctx.exporter) {
+                e.offer(&ctx, from, op, &raw, code, &done);
+            }
         });
     }
     drop(resp_tx);

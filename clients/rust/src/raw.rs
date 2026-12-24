@@ -30,6 +30,8 @@ use route::unavailable;
 pub(crate) use route::{MAX_RETRY_WAIT, RETRY_PAUSE, unexpected};
 use session::Session;
 
+use crate::TraceContext;
+
 /// One node of the cluster, as the meta range's leader knows it
 /// (R-REPL-4b).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,7 +69,7 @@ pub struct Client {
     read_mode: ReadMode,
     /// Where the client runs, if it said ([`Client::with_zone`]).
     zone: Option<Arc<str>>,
-    /// What its requests are part of ([`Client::with_trace_id`]).
+    /// What its requests are part of ([`Client::with_trace`]).
     trace: Bytes,
 }
 
@@ -196,10 +198,14 @@ impl Client {
         }
     }
 
-    /// A handle whose requests carry this trace id (R-OBS-5).
-    pub fn with_trace_id(&self, id: [u8; 16]) -> Client {
+    /// A handle whose requests are part of this trace (R-OBS-5, R-OBS-6).
+    pub fn with_trace(&self, trace: TraceContext) -> Client {
+        let mut field = [0; 25];
+        field[..16].copy_from_slice(&trace.trace_id);
+        field[16..24].copy_from_slice(&trace.span_id);
+        field[24] = trace.sampled.into();
         Client {
-            trace: Bytes::copy_from_slice(&id),
+            trace: Bytes::copy_from_slice(&field),
             ..self.clone()
         }
     }
@@ -764,11 +770,11 @@ pub(crate) mod tests {
         addr
     }
 
-    /// Every request of a handle carries its trace id, and the original
+    /// Every request of a handle says what it is part of, and the original
     /// handle's carry none.
     // spec: R-OBS-5
     #[tokio::test]
-    async fn a_trace_id_is_sent() {
+    async fn a_trace_is_sent() {
         let got = Arc::new(Mutex::new(Vec::new()));
         let seen = got.clone();
         let answer = move |op, trace| {
@@ -783,7 +789,11 @@ pub(crate) mod tests {
         let addr = fake_node_seeing(answer, |_| true).await;
         let c = Client::connect(addr).await.unwrap();
         let traced = c
-            .with_trace_id([7; 16])
+            .with_trace(TraceContext {
+                trace_id: [7; 16],
+                span_id: [8; 8],
+                sampled: true,
+            })
             .with_timeout(Duration::from_secs(1));
         let op = WriteOp::Delete {
             keyspace: "k".into(),
@@ -794,14 +804,8 @@ pub(crate) mod tests {
         assert_eq!(traced.get("k", &tuple![1u64]).await, Ok(None));
         c.write(&op).await.unwrap();
         let got = got.lock().unwrap();
-        assert_eq!(
-            got[..],
-            [
-                Bytes::from(vec![7; 16]),
-                Bytes::from(vec![7; 16]),
-                Bytes::new()
-            ]
-        );
+        let want = Bytes::from([vec![7; 16], vec![8; 8], vec![1]].concat());
+        assert_eq!(got[..], [want.clone(), want, Bytes::new()]);
     }
 
     /// A node checks limits before it looks for a remembered reply, and may

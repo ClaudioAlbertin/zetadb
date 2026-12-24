@@ -699,15 +699,13 @@ How to use it:
   record: `set_ttl` on a thousand records of 1 MiB is a gigabyte in one
   commit. A few hundred transactions close to their own bound are far more.
   The leader counts only the bytes of the requests when it fills an entry.
-- T-112 · 2026-12-24 · **Observability: untested** (E-0240, E-0242). No test
+- T-112 · 2026-12-24 · **Observability: untested** (E-0240, E-0242,
+  E-0244). No test
   with a cluster has a transaction run out of time on a range that does not
   answer (`no_answer_from_range`). The metrics read from `/proc` were written
   on macOS and have not been seen on Linux. What timing each request by stage
-  costs was not measured.
-- T-111 · 2026-12-24 · **Export traces** (R-OBS-5, E-0242), if applications
-  ask for it: spans over OTLP to a collector. It needs a setting for the
-  collector's address, and a rule for which requests to sample. The trace
-  ids are there already; a parent span's id is not.
+  costs was not measured, nor what recording spans does with a collector
+  (R-OBS-6), which allocates for each request.
 - T-110 · 2026-12-24 · **Metrics for each range** (E-0239) are affordable
   while a cluster has few ranges. Before ranges split, decide what stays for
   each and what becomes a sum or a worst value for the node.

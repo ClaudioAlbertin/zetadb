@@ -33,6 +33,7 @@ mod cross;
 mod ctx;
 mod datadir;
 mod driver;
+mod export;
 mod forward;
 mod join;
 mod logs;
@@ -67,6 +68,7 @@ use crate::ctx::Ctx;
 use crate::datadir::{
     CleanStop, REMOVED_FILE, check_log_dir, check_ranges, forgetful, pair_log_dir, removed_error,
 };
+use crate::export::Exporter;
 use crate::join::{announce, identity};
 use crate::logs::Limiter;
 use crate::net::{accept_connections, spawn_peer};
@@ -85,6 +87,7 @@ pub struct Server {
     admin: Option<tokio::task::JoinHandle<()>>,
     accept: tokio::task::JoinHandle<()>,
     input: Router,
+    exporter: Option<Arc<Exporter>>,
     /// The log writer's way to wake the replica threads; it lives as long
     /// as the server.
     _wake: Arc<Vec<smpsc::SyncSender<Input>>>,
@@ -271,6 +274,14 @@ impl Server {
                 );
             }
         }
+        // `Config::check` refused an address that is none.
+        let collector = cfg.trace_collector.as_deref();
+        let collector = collector.and_then(|c| export::endpoint(c).ok());
+        let exporter = collector
+            .map(|c| Exporter::start(&c, cfg.id, cfg.zone.as_deref()))
+            .transpose()
+            .map_err(|e| Error::InvalidArgument(format!("cannot export traces: {e}")))?
+            .map(Arc::new);
         let leaders: Arc<Vec<_>> = Arc::new(ranges.iter().map(|_| AtomicU64::new(0)).collect());
         let ctx = Arc::new(Ctx {
             requests: AtomicUsize::new(0),
@@ -306,6 +317,7 @@ impl Server {
             founders,
             book: Arc::default(),
             slow_log: Limiter::every(1),
+            exporter: exporter.clone(),
             links: peer_tx.iter().map(|(s, p)| (*s, p.up.clone())).collect(),
             cfg,
         });
@@ -342,6 +354,7 @@ impl Server {
             admin,
             accept,
             input,
+            exporter,
             leaders,
             _wake: wake_tx,
             id,
@@ -391,6 +404,9 @@ impl Server {
             && stopped
         {
             c.finish().await;
+        }
+        if let Some(e) = self.exporter.clone() {
+            let _ = tokio::task::spawn_blocking(move || e.stop()).await;
         }
         self.stop_tasks();
     }

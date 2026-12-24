@@ -115,15 +115,22 @@ which holds beside the context's:
 quick := db.WithTimeout(500 * time.Millisecond)
 ```
 
-`WithTimeout`, `WithReadMode`, `WithZone` and `WithTraceID` return new handles that
+`WithTimeout`, `WithReadMode`, `WithZone` and `WithTrace` return new handles that
 share the original's connections and session; they are cheap.
 
-`WithTraceID` ties requests to a trace of the application's. When one of them is
-slow, the nodes it ran on log where its time went, with that id (see
-[Logs](cluster.md#logs)). With OpenTelemetry, for example:
+`WithTrace` makes requests part of a trace of the application's. If it is sampled
+and the cluster [exports traces](cluster.md#traces), each request appears in it,
+with what it spent its time on. When a request is slow, the nodes it ran on log
+where its time went, with the trace's id (see [Logs](cluster.md#logs)). With
+OpenTelemetry, for example:
 
 ```go
-traced := db.WithTraceID(trace.SpanContextFromContext(ctx).TraceID())
+of := trace.SpanContextFromContext(ctx)
+traced := db.WithTrace(zeta.TraceContext{
+	TraceID: of.TraceID(),
+	SpanID:  of.SpanID(),
+	Sampled: of.IsSampled(),
+})
 ```
 
 Ending a write early, by its context or its deadline, does not undo it. If
