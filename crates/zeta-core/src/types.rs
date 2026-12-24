@@ -333,6 +333,21 @@ impl WriteOp {
         };
         value.max(cond.as_ref().map_or(0, Condition::value_len))
     }
+
+    /// About how many bytes it carries: its values and keys.
+    pub fn size(&self) -> usize {
+        let (pk, keys) = match self {
+            WriteOp::Put { pk, keys, .. } => (pk, keys.as_deref().unwrap_or_default()),
+            WriteOp::AddKeys { pk, keys, .. } | WriteOp::RemoveKeys { pk, keys, .. } => {
+                (pk, &keys[..])
+            }
+            WriteOp::Delete { pk, .. } | WriteOp::Add { pk, .. } | WriteOp::SetTtl { pk, .. } => {
+                (pk, &[][..])
+            }
+        };
+        let keys = keys.iter().map(|k| k.index.len() + k.key.min_len() + 8);
+        self.longest_value() + pk.min_len() + keys.sum::<usize>()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1103,10 +1103,16 @@ nothing is ever truncated.
 | Value size, written or compared | 1 MiB; the operator can set it, up to 1000 MiB ([`--max-value-size`](cluster.md)) |
 | One write, or one transaction with everything in it | 10 MiB (`request size`); if values may be over 4 MiB, twice their maximum size and 2 MiB |
 | Indexes per keyspace | 65,535 |
-| Index keys per record, all indexes together | 65,535, and 900 MiB with their indexes' names |
+| Index keys per record, all indexes together | 65,535, and 256 MiB, each counted with its index's name and the primary key |
+| Conditions and operations in a transaction | as many as fit in a request; it may write 512 MiB besides the values it carries, and read 2 GiB |
 | Keyspace and index names | 65,535 bytes |
 | Client connections per node (a client keeps one to each) | 4096 |
 
 Most of these are what the storage format can hold, not advice. Every key
 is stored again in each index entry of its record, and a write to a record
 writes all its index keys again, so short keys and few of them are faster.
+Keys over 4 KiB also cost each node about their own size in memory.
+`add_keys`, `remove_keys` and `set_ttl` write the whole record again, value
+included, so a transaction can do only so many of them on large records: past
+that it is aborted, with `LimitExceeded` (`transaction size`) for the
+operation it got to.

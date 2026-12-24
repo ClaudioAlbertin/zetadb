@@ -604,7 +604,8 @@ How to use it:
   register implicitly on first use, at the cost of letting an evicted
   session come back unnoticed. Also measure what remembering a reply
   costs per write (one more key in the same engine write). Remembered
-  replies can reach gigabytes in the worst case (E-0075): weigh lower
+  replies can reach gigabytes in the worst case (E-0075), more so since a
+  transaction may have any number of operations (E-0224): weigh lower
   limits, a byte budget, or a way for a client to end its session.
 - T-012 · 2026-12-17 · Storage-fault recovery in the log (P3) and
   replacement nodes joining as learners (P4). Consensus changes: gated.
@@ -626,7 +627,8 @@ How to use it:
   (`lsm/run.rs`, ARCHITECTURE §3.5). An index entry is a heap-allocated key
   plus offset and length, about 80 bytes per 4 KiB block [analysis], so
   with 1 KiB values the two come to roughly 1–2% of the data: 1–2 GB per
-  100 GB stored. That conflicts with a fixed memory budget (R-EXEC-2,
+  100 GB stored. Keys over 4 KiB, possible since E-0224, get a block
+  each, so all of them are in memory: hold a short separator instead. That conflicts with a fixed memory budget (R-EXEC-2,
   R-K8S-4) once nodes hold a lot of data. Options: partitioned indexes and
   filters paged through the block cache, as RocksDB does
   (`research/rocksdb.md` §2.3); filter bits budgeted per level (Monkey,
@@ -702,6 +704,11 @@ How to use it:
     snapshot is held, change feed retention on a nearly full disk.
   Election timeout and clock difference must be the same on every node, so
   they need a design of their own. The session window stays fixed.
+- T-106 · 2026-12-24 · **Bound what one log entry makes a node write.** A
+  transaction's work is bounded (E-0226), but an entry holds up to 1024
+  single writes, each of which may rewrite a whole record: `set_ttl` on a
+  thousand records of 1 MiB is a gigabyte in one commit. The leader counts
+  only the bytes of the requests when it fills an entry.
 - T-105 · 2026-12-24 · **Large values in pieces.** One message holds a
   whole value, so a very large one holds up its connections and is limited
   by protobuf (E-0219). Only if someone stores such values.

@@ -17,10 +17,11 @@ use crate::catalog::Catalog;
 use crate::db::Counters;
 use crate::error::{Error, Result};
 use crate::layout::{self, DONE_INDEX, INTENT_INDEX};
+use crate::limits::MAX_PART_BYTES;
 use crate::lsm::WriteView;
 use crate::record::StoredRecord;
 use crate::session::{self, Remembered};
-use crate::types::{CrossOp, CrossOutcome, Txn, TxnOutcome, WriteOutcome};
+use crate::types::{CrossOp, CrossOutcome, Txn, TxnOutcome, TxnPart, WriteOutcome};
 
 /// Apply one step of a cross-range transaction, in a log entry committed
 /// at `ts`. `n` counts on from the range's last assigned version; a prepare
@@ -112,7 +113,15 @@ fn prepare(
     w.track_reads();
     let sp = w.savepoint();
     // The part's writes reach the change feed at its resolve.
-    let r = crate::db::txn_in(w, cat, p.part, n, ts, false);
+    let mut r = crate::db::txn_in(w, cat, p.part, n, ts, false);
+    if matches!(r, Ok(TxnOutcome::Committed(_))) && w.work().written > MAX_PART_BYTES {
+        let last = match p.part.ops.len().checked_sub(1) {
+            Some(i) => TxnPart::Op(i),
+            None => TxnPart::Condition(0),
+        };
+        let e = Error::LimitExceeded("transaction size");
+        r = Ok(TxnOutcome::Aborted(vec![(last, e)]));
+    }
     let reads = w.take_reads();
     let outcomes = match r {
         Ok(TxnOutcome::Committed(o)) => o,

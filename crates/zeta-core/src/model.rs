@@ -98,8 +98,11 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_keys_fit(keys: &BTreeSet<IndexKey>) -> Result<()> {
-    let sizes = keys.iter().map(|k| k.index.len() + k.key.encode().len());
+fn check_keys_fit(pk: &Tuple, keys: &BTreeSet<IndexKey>) -> Result<()> {
+    let pk = pk.encode().len();
+    let sizes = keys
+        .iter()
+        .map(|k| k.index.len() + k.key.encode().len() + pk);
     check_key_set("keys per record", keys.len(), sizes)
 }
 
@@ -121,13 +124,13 @@ impl Keyspace {
             .ok_or_else(|| Error::IndexNotFound(name.to_string()))
     }
 
-    fn check_keys(&self, keys: &[IndexKey]) -> Result<BTreeSet<IndexKey>> {
+    fn check_keys(&self, pk: &Tuple, keys: &[IndexKey]) -> Result<BTreeSet<IndexKey>> {
         for k in keys {
             self.index(&k.index)?;
             check_key(&k.key)?;
         }
         let set: BTreeSet<IndexKey> = keys.iter().cloned().collect();
-        check_keys_fit(&set)?;
+        check_keys_fit(pk, &set)?;
         Ok(set)
     }
 
@@ -348,9 +351,9 @@ impl Model {
         };
         check_key(pk)?;
         let req_keys = match op {
-            WriteOp::Put { keys, .. } => keys.as_ref().map(|k| ks.check_keys(k)).transpose()?,
+            WriteOp::Put { keys, .. } => keys.as_ref().map(|k| ks.check_keys(pk, k)).transpose()?,
             WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => {
-                Some(ks.check_keys(keys)?)
+                Some(ks.check_keys(pk, keys)?)
             }
             WriteOp::Add { min, max, .. } => {
                 if min.unwrap_or(i64::MIN) > max.unwrap_or(i64::MAX) {
@@ -427,7 +430,7 @@ impl Model {
                     .union(req_keys.as_ref().unwrap())
                     .cloned()
                     .collect();
-                check_keys_fit(&merged)?;
+                check_keys_fit(pk, &merged)?;
                 (merged, cur.value.clone(), kept)
             }
             WriteOp::RemoveKeys { .. } => {

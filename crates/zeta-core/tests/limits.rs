@@ -233,3 +233,94 @@ fn transactions_and_pages_have_no_count_of_their_own() {
         read += page.len();
     }
 }
+
+/// Keys in as many indexes, found by name in no particular order.
+// spec: R-DATA-8
+#[test]
+fn a_record_may_have_a_key_in_every_index() {
+    let vfs = SimVfs::new();
+    let db = open(&vfs);
+    let name = |i: usize| format!("i{}", i * 7919 % MAX_INDEXES_PER_KEYSPACE);
+    let all: Vec<IndexDef> = (0..MAX_INDEXES_PER_KEYSPACE)
+        .map(|i| IndexDef {
+            name: name(i),
+            unique: i % 2 == 0,
+        })
+        .collect();
+    db.create_keyspace("a", &all).unwrap();
+    let mut keys: Vec<IndexKey> = (0..all.len())
+        .map(|i| IndexKey::new(format!("i{i}"), tuple![i as u64]))
+        .collect();
+    let op = put(tuple![1u64], keys.clone());
+    db.write_batch(&[op]).unwrap().remove(0).unwrap();
+    keys.sort();
+    let mut got = db.get("a", &tuple![1u64]).unwrap().unwrap().keys;
+    got.sort();
+    assert!(got == keys);
+}
+
+/// A record's index keys count with the primary key, which each of their
+/// index entries repeats.
+// spec: R-DATA-8
+#[test]
+fn the_keys_of_a_record_have_a_size_together() {
+    let mut p = Pair::new();
+    let pk = key(MAX_KEY_BYTES, 1);
+    let n = MAX_KEY_SET_BYTES / MAX_KEY_BYTES + 1;
+    let keys: Vec<IndexKey> = (0..n)
+        .map(|i| IndexKey::new("by_t", tuple![i as u64]))
+        .collect();
+    let refused = Err(Error::LimitExceeded("keys per record"));
+    assert_eq!(p.write(put(pk.clone(), keys.clone())), refused);
+    p.write(put(tuple![1u64], keys)).unwrap();
+}
+
+/// A small transaction cannot make each replica rewrite or read many large
+/// records in one commit; one that carries as much itself may.
+// spec: R-TXN-1, R-LAT-2
+#[test]
+fn a_transaction_does_a_bounded_amount_of_work() {
+    const LARGE: usize = 16 << 20;
+    let vfs = SimVfs::new();
+    let db = open(&vfs);
+    db.create_keyspace("a", &[]).unwrap();
+    let large = |i: u64| WriteOp::Put {
+        keyspace: "a".into(),
+        pk: tuple![i],
+        value: vec![i as u8; LARGE],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let ttl = |i: u64| WriteOp::SetTtl {
+        keyspace: "a".into(),
+        pk: tuple![i % 2],
+        ttl_ms: Some(1_000_000 + i),
+        cond: None,
+    };
+    let exists = |i: u64| TxnCondition {
+        keyspace: "a".into(),
+        target: Target::Pk(tuple![i % 2]),
+        cond: Condition::Exists,
+    };
+    let run = |conditions, ops| db.write_txn(&Txn { conditions, ops }).unwrap();
+    let carried = (MAX_TXN_WRITTEN_BYTES / LARGE) as u64 + 2;
+    let done = run(vec![], (0..carried).map(large).collect());
+    assert!(matches!(done, TxnOutcome::Committed(o) if o.len() == carried as usize));
+    let before = db.get("a", &tuple![0u64]).unwrap();
+    let over = |r| match r {
+        TxnOutcome::Aborted(f) => {
+            assert_eq!(f.len(), 1);
+            assert_eq!(f[0].1, Error::LimitExceeded("transaction size"));
+            f[0].0
+        }
+        r => panic!("{r:?}"),
+    };
+    let part = over(run(vec![], (0..1000).map(ttl).collect()));
+    assert_eq!(part, TxnPart::Op(MAX_TXN_WRITTEN_BYTES / LARGE));
+    assert_eq!(db.get("a", &tuple![0u64]).unwrap(), before);
+    let part = over(run((0..1000).map(exists).collect(), vec![]));
+    assert_eq!(part, TxnPart::Condition(MAX_TXN_READ_BYTES / LARGE));
+    let done = run((0..30).map(exists).collect(), (0..20).map(ttl).collect());
+    assert!(matches!(done, TxnOutcome::Committed(_)));
+}

@@ -12,10 +12,21 @@ pub const MAX_NAME_BYTES: usize = u16::MAX as usize;
 pub const MAX_INDEXES_PER_KEYSPACE: usize = u16::MAX as usize;
 /// A record holds how many index keys it has in two bytes.
 pub const MAX_KEYS_PER_RECORD: usize = u16::MAX as usize;
-/// The size of a record's index keys together, each with its index's name:
-/// with them and the longest value, a record still fits in a message. Also
-/// that of a keyspace's index names.
-pub const MAX_KEY_SET_BYTES: usize = 900 << 20;
+/// The size of a record's index keys together, each with its index's name
+/// and the primary key, which its index entry repeats. A key can take four
+/// times as much in a message as encoded, and with the longest value a
+/// record must still fit in one. Also the size of a keyspace's index names.
+pub const MAX_KEY_SET_BYTES: usize = 256 << 20;
+/// What a transaction may write besides the values it carries, and what it
+/// may read, before it does more: a small request can rewrite many large
+/// records, all of it in one commit, in memory, on each replica. A single
+/// operation is always let through.
+pub const MAX_TXN_WRITTEN_BYTES: usize = 512 << 20;
+pub const MAX_TXN_READ_BYTES: usize = 2 << 30;
+/// What a cross-range transaction may write in one range, values included:
+/// until it is decided this is one stored value, which must fit in a
+/// message along with the keys it holds locked.
+pub(crate) const MAX_PART_BYTES: usize = 1500 << 20;
 /// The longest value an operator may allow, 1000 MiB: a write of one that
 /// expects another as long must fit in a protobuf message, which ends at
 /// 2 GiB. The limit in force is a setting, which the server checks on
@@ -47,6 +58,7 @@ pub const LIMIT_NAMES: &[&str] = &[
     "value size",
     "indexes per keyspace",
     "keys per record",
+    "transaction size",
     "name length",
     "snapshot size",
     "changes per add",
@@ -72,7 +84,7 @@ pub(crate) fn check_key_set(
     sizes: impl Iterator<Item = usize>,
 ) -> Result<()> {
     // Too few to reach the size, so usually nothing is added up.
-    const FEW: usize = MAX_KEY_SET_BYTES / (MAX_KEY_BYTES + MAX_NAME_BYTES + 64);
+    const FEW: usize = MAX_KEY_SET_BYTES / (2 * MAX_KEY_BYTES + MAX_NAME_BYTES);
     if n > MAX_KEYS_PER_RECORD || n > FEW && sizes.sum::<usize>() > MAX_KEY_SET_BYTES {
         return Err(Error::LimitExceeded(what));
     }

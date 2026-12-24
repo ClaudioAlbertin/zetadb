@@ -28,9 +28,10 @@ yet keep data in it that exists nowhere else.
   both), and the admin endpoint on the client port plus 1000 (8400),
   for health checks, metrics and a status page.
 
-Zeta is designed to need no tuning. Memory use is bounded by fixed
-limits; the one setting that trades memory for speed is the block cache
-(`--cache-mb`, 256 MiB by default).
+Zeta is designed to need no tuning. What requests may take in memory is
+limited; beyond that, memory grows slowly with the data stored (1-2% of it
+with values of 1 KiB, more with keys over 4 KiB). The setting that trades
+memory for speed is the block cache (`--cache-mb`, 256 MiB by default).
 
 ## A single node
 

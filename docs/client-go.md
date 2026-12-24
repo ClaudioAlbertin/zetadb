@@ -377,6 +377,10 @@ deleted, err := db.DeletePrefix(ctx, "orders", zeta.Tuple{uint64(42)})
 deleted, err = db.DeleteRange(ctx, "orders", start, end)
 ```
 
+All the writes of a `WriteMany` share one timeout; each request of a `GetMany`
+(1000 keys) and each batch of a `Load` has its own. A `GetMany` that takes
+longer than the history is kept fails with `ErrSnapshotExpired`.
+
 None is atomic as a whole, and writes run in no particular order, not even
 two of the same record. `WriteMany` returns an error itself only if it
 sent nothing, so look at each result's `Err` too. After an error, `Load` and
@@ -439,6 +443,9 @@ the differences:
 - `Load`, `DeleteRange` and `DeletePrefix` return their count with an error
   too. In Rust an error comes without it.
 - A client is closed with `Close`, not when its last handle goes.
+- `ExpiresAt` of a record that lasts longer than a `time.Time` in
+  milliseconds can say is the latest such time; in Rust it is the number
+  itself.
 - `TTL` is a `time.Duration`, and `ExpiresAt` and timestamps in keys are
   `time.Time`.
 - There is no call for a single page of a change feed (`changes` in Rust):

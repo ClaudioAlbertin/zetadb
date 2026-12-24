@@ -7083,3 +7083,24 @@ Both clients send a deadline with every request, so the server's default of
 have looked as if it did something. How long to wait is the client's to say;
 a request that does not is refused (`InvalidArgument`), which finds a client
 that forgot at once.
+
+## E-0226 · 2026-12-24 · Correction · A count had bounded what a write causes
+
+The review of E-0224 found what else the removed limits had held in check:
+- **A small transaction with a large effect.** `set_ttl`, `add_keys` and
+  `remove_keys` rewrite the whole record, so 100,000 of them on one 1 MiB
+  record, a request of 2 MB, needed 100 GB of memory on every replica, and
+  again at each replay of the log. A transaction now counts the bytes it
+  writes besides the values it carries, and those it reads, and is aborted
+  past 512 MiB and 2 GiB. The old count allowed 256 rewrites of 1 MiB; this
+  allows all of those. It is the same on every replica, as it follows from
+  the entry and the state alone, never from a setting.
+- **A cross-range part over 4 GiB**, whose length would have been cut off
+  when stored: at most 1500 MiB now.
+- **Index names** were searched one by one; keyspaces find them by binary
+  search now.
+- **Index entries repeat the primary key**, and small key components take
+  four times as much in a message, so 900 MiB of index keys neither fit in
+  one nor said what they cost: 256 MiB now, primary keys counted in.
+- **Pages of a filtered feed** and **batches of a bulk load** did not count
+  the keys, which was fine only while keys were short.

@@ -403,8 +403,7 @@ impl Client {
     /// it, and some after, may have been applied. Returns how many were
     /// written.
     pub async fn load(&self, ops: impl IntoIterator<Item = WriteOp>) -> Result<u64, Error> {
-        // Without the keys, as `write_many` splits what is too large.
-        let size = |op: &WriteOp| op.longest_value() + 128;
+        let size = |op: &WriteOp| op.size() + 128;
         let mut ops = ops.into_iter().peekable();
         let mut flight = tokio::task::JoinSet::new();
         let mut written = 0u64;

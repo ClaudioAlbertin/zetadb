@@ -1555,12 +1555,7 @@ impl Sim {
                             // As the meta range's directory would place
                             // them (R-PART-6): this range's own block.
                             let sys = zeta_core::layout::system_ks(*r);
-                            let def = |id, name: &str| KeyspaceDef {
-                                id,
-                                name: name.into(),
-                                indexes: vec![],
-                                changes: true,
-                            };
+                            let def = |id, name: &str| KeyspaceDef::new(id, name, &[], true);
                             let after = x.db().catalog_installs();
                             x.propose_install(&CatalogInstall {
                                 after,

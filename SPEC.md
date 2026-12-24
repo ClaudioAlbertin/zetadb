@@ -221,10 +221,11 @@ behind it, so the operator says how large one may be, and requests follow.
 | Max encoded key size (primary or index), and max length of a name | 65,535 bytes: records and catalogs store the length in two bytes |
 | Max value size | 1 MiB *(tbd)*, a setting (R-K8S-4) up to 1000 MiB, which is what a protobuf message allows (E-0219) |
 | Max size of a request, such as a transaction with everything in it | 10 MiB *(tbd)* (R-WIRE-1), or if more, twice the max value size and 2 MiB |
-| Max indexes per keyspace | 65,535, the ids there are; their names together at most 900 MiB |
+| Max indexes per keyspace | 65,535, the ids there are; their names together at most 256 MiB |
 | Max keyspaces per range | 65,535 *(tbd)*: each range owns a block of keyspace ids (E-0081) |
 | Max range ids in a cluster | 65,536 *(tbd)*, for the same reason; provisional until splits (E-0081) |
-| Max keys per record (all indexes together) | 65,535, a count of two bytes; with their indexes' names at most 900 MiB, so that the record still fits in a message |
+| Max keys per record (all indexes together) | 65,535, a count of two bytes; together at most 256 MiB, each counted with its index's name and the primary key, so that the record still fits in a message |
+| Work of one transaction in one range | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)*; in a cross-range transaction, 1500 MiB written in all |
 | Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first |
 | Max client sessions (R-API-6), per range | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
@@ -422,8 +423,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     timestamp of the log entry that executes the write, plus the time to
     live: its commit timestamp, or in a cross-range transaction the
     timestamp at which the record's range prepared (R-TXN-10). A time to
-    live of zero is an invalid argument, one over the limit (§2.3) is
-    refused.
+    live of zero is an invalid argument; one that ends after the last
+    timestamp there is never ends.
   - **Changing it.** `put` replaces the expiry along with the value:
     without a time to live, the record never expires. `add` sets one only
     if it creates the record, so a counter's window starts with its first
@@ -605,10 +606,12 @@ keeps the guarantee of R-CONS-1.
   of those before it, and each with its own conditions; if one fails, the
   result names that operation and its error, and nothing is applied. An
   aborted transaction is a result, not a request error. A committed one
-  returns the outcome of each operation. A transaction must not be empty,
-  and its conditions plus operations count against one limit (§2.3); one
-  that breaks either rule, or holds a value over the size limit, is refused
-  as a request error. A transaction of conditions alone checks several
+  returns the outcome of each operation. A transaction that is empty, or
+  holds a value over the size limit, is refused as a request error. One that
+  would make its range write or read too much (§2.3) is aborted at the
+  condition or operation that goes past it, with `LimitExceeded`: a small
+  request can rewrite many large records, and every replica does so in one
+  commit. A transaction of conditions alone checks several
   records at once.
 - **R-TXN-5** [OPEN, later] Optimistic interactive transactions, in the style
   of FoundationDB: read at a snapshot, buffer writes, and validate the read set

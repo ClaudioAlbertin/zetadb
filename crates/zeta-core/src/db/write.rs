@@ -65,8 +65,8 @@ impl Db {
 
     /// [`Db::write_txn`] as the command at replicated log index `at`. The
     /// outer error is a storage failure; the inner result is the request's.
-    /// A transaction that is aborted, or malformed (empty or over the size
-    /// limit), still records `at`.
+    /// A transaction that is aborted, or malformed (empty), still records
+    /// `at`.
     pub fn write_txn_at(&self, txn: &Txn, at: Option<u64>) -> Result<Result<TxnOutcome>> {
         self.write_txn_from_at(txn, None, at)
     }

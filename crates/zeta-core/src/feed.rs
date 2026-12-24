@@ -231,7 +231,7 @@ impl Db {
             }
             visited += 1;
             // Whether or not it is one the page returns.
-            bytes += EMPTY_ENTRY_BYTES;
+            bytes += EMPTY_ENTRY_BYTES + k.len();
             last = Some(k.to_vec());
             let rest = &k[prefix.len()..];
             let (ts, pk_enc) = rest.split_at(8);

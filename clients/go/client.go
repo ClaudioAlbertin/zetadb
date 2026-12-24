@@ -545,8 +545,7 @@ func (c *Client) Load(ctx context.Context, ops iter.Seq[WriteOp]) (uint64, error
 						break
 					}
 				}
-				// Without the keys, as WriteMany splits what is too large.
-				size += longestValue(op) + 128
+				size += longestValue(op) + keysSize(op) + 128
 				if len(batch) > 0 && size > maxBatchBytes {
 					break // It begins the next batch.
 				}

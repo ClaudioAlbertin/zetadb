@@ -1476,7 +1476,8 @@ sequenceDiagram
   its current `W`, that first `W`, and the last entry read. It does not
   record the key bounds. A replica behind a cursor answers `NotResolved`.
 - **Page size.** `limit` bounds the entries visited, so a page may hold
-  fewer changes. A page also ends at 4 MiB of records.
+  fewer changes. A page also ends at 4 MiB, of which each entry visited
+  takes its key and 64 bytes, returned or not.
 - **Round end.** A request may name where a new round ends (`upto`), at
   most the resolved timestamp (moved up to the history floor if below
   it).
@@ -1720,10 +1721,11 @@ refuses or delays work instead of running out of memory.
 | Raft in flight | 256 appends, 256 MiB uncommitted, or two of the largest requests if that is more | proposals rejected |
 | Log size | 1 GiB | leader compacts even if a follower then needs a snapshot |
 | Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied |
-| Keys, names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 900 MiB for a record's index keys together | `LimitExceeded` |
+| Keys, names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 256 MiB for a record's index keys together, each with its index's name and the primary key | `LimitExceeded` |
+| One transaction's work in a range | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`); 1500 MiB written for a cross-range part, which is one stored value until decided | aborted at the condition or operation reached, `LimitExceeded` |
 | Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page, an hour at most | a scan not held has the 30 s history window |
-| Change feed pages read at once | 4 per node; a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes for each entry visited | `Overloaded`, retried by the client after 5 ms |
+| Change feed pages read at once | 4 per node; a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the client after 5 ms |
 | Deleting expired records (R-API-9) | 16 records per entry plus one per operation in it, 1000 for an entry with none; 4 MiB of records read, keys included | the rest wait for the next entries |
 | Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |

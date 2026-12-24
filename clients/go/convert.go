@@ -298,3 +298,44 @@ func longestValue(op WriteOp) int {
 	}
 	return 0
 }
+
+// keysSize is about how many bytes the keys that op carries take.
+func keysSize(op WriteOp) int {
+	var size int
+	add := func(t Tuple) {
+		for _, c := range t {
+			switch c := c.(type) {
+			case string:
+				size += len(c)
+			case []byte:
+				size += len(c)
+			}
+			size += 9 // Of any other kind, at most about this.
+		}
+	}
+	var keys []IndexKey
+	switch op := op.(type) {
+	case Put:
+		add(op.PK)
+		if op.Keys != nil {
+			keys = *op.Keys
+		}
+	case AddKeys:
+		add(op.PK)
+		keys = op.Keys
+	case RemoveKeys:
+		add(op.PK)
+		keys = op.Keys
+	case Delete:
+		add(op.PK)
+	case Add:
+		add(op.PK)
+	case SetTTL:
+		add(op.PK)
+	}
+	for _, k := range keys {
+		size += len(k.Index) + 8
+		add(k.Key)
+	}
+	return size
+}
