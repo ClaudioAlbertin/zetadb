@@ -17,8 +17,8 @@ import (
 func TestStartedProcessDiesWithItsParent(t *testing.T) {
 	const env = "TESTSERVER_PARENT"
 	if os.Getenv(env) != "" {
-		child := exec.Command("sleep", "60")
-		if err := Start(child); err != nil {
+		child := Command("sleep", "60")
+		if err := child.Start(); err != nil {
 			t.Fatal(err)
 		}
 		fmt.Println(child.Process.Pid)

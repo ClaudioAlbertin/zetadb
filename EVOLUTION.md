@@ -8348,3 +8348,13 @@ So an agent only adds a label, and the workflow sets the status and notifies the
 owner: `needs-you` for a question, `needs-review` for a pull request that is
 ready. The workflow used to wait for a pull request to be opened, which would
 have missed a second round of work on one that is open already.
+
+## E-0277 · 2026-12-24 · Decision · A guard per test server, not a shared watcher
+
+Affects: the Go client's tests. Replaces the mechanism of E-0275.
+
+The owner found the watcher too elaborate. Each server is now started through
+a shell that leaves a helper behind and becomes the server; the helper kills
+it once a pipe from the test process closes. That needs no list of process ids
+and no check for reused ones. macOS has no equivalent of Linux's parent-death
+signal, so a shell is still involved.

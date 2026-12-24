@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -58,8 +57,8 @@ func serveExamples(bin string) (stop func(), err error) {
 	}
 	addr := l.Addr().String()
 	l.Close()
-	server := exec.Command(bin, "--listen", addr, "--data", filepath.Join(dir, "data"), "--admin", "off")
-	if err := testserver.Start(server); err != nil {
+	server := testserver.Command(bin, "--listen", addr, "--data", filepath.Join(dir, "data"), "--admin", "off")
+	if err := server.Start(); err != nil {
 		return stop, err
 	}
 	stop = func() {

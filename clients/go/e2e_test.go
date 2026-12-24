@@ -25,6 +25,7 @@ import (
 type cluster struct {
 	addrs []string
 	nodes []*exec.Cmd
+	args  [][]string // of each node, to start it again
 }
 
 // start runs a cluster of n nodes with this many ranges, for the test.
@@ -55,10 +56,11 @@ func start(t *testing.T, n, ranges int) *cluster {
 		if n > 1 {
 			args = append(args, "--id", fmt.Sprint(i+1), "--peers", strings.Join(peers, ","))
 		}
-		cmd := exec.Command(bin, args...)
+		cmd := testserver.Command(bin, args...)
+		cl.args = append(cl.args, args)
 		log := &strings.Builder{}
 		cmd.Stdout, cmd.Stderr = log, log
-		if err := testserver.Start(cmd); err != nil {
+		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
 		cl.nodes = append(cl.nodes, cmd)
@@ -212,8 +214,8 @@ func TestRequestSizeFollowsTheSetting(t *testing.T) {
 		old := cl.nodes[0]
 		old.Process.Kill()
 		old.Wait()
-		cmd := exec.Command(old.Path, append(old.Args[1:len(old.Args):len(old.Args)], args...)...)
-		ok(t, testserver.Start(cmd))
+		cmd := testserver.Command(os.Getenv("ZETA_SERVER"), slices.Concat(cl.args[0], args)...)
+		ok(t, cmd.Start())
 		t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
 		cl.nodes[0] = cmd
 	}

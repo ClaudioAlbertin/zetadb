@@ -3,7 +3,6 @@ package main
 import (
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -23,8 +22,8 @@ func TestTour(t *testing.T) {
 	}
 	addr := l.Addr().String()
 	l.Close()
-	server := exec.Command(bin, "--listen", addr, "--admin", "off", "--data", filepath.Join(t.TempDir(), "data"))
-	if err := testserver.Start(server); err != nil {
+	server := testserver.Command(bin, "--listen", addr, "--admin", "off", "--data", filepath.Join(t.TempDir(), "data"))
+	if err := server.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { server.Process.Kill(); server.Wait() })
