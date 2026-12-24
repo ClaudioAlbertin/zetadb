@@ -38,6 +38,7 @@ mod join;
 mod logwriter;
 mod metrics;
 mod net;
+mod process;
 mod prometheus;
 mod queue;
 mod read;
@@ -115,12 +116,15 @@ impl Server {
             return Err(removed_error(cfg.id));
         }
         check_ranges(&cfg)?;
-        let vfs: Arc<dyn zeta_core::vfs::Vfs> =
-            Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
-        let log_vfs: Arc<dyn zeta_core::vfs::Vfs> = match &cfg.log_dir {
-            Some(dir) => Arc::new(vfs::DirVfs::open(dir).map_err(unavailable)?),
-            None => vfs.clone(),
-        };
+        // One for the log even in the same directory, so that each counts
+        // and times its own work (R-OBS-1).
+        let vfs = Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
+        let log_dir = cfg.log_dir.as_ref().unwrap_or(&cfg.data);
+        let log_vfs = Arc::new(vfs::DirVfs::open(log_dir).map_err(unavailable)?);
+        let disks = [
+            ("data", vfs.disk().clone()),
+            ("log", log_vfs.disk().clone()),
+        ];
         // Peers ask a node with empty data whether a cluster exists before
         // it decides to found one: listen first (E-0114).
         let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
@@ -278,6 +282,7 @@ impl Server {
             forwarder: forward::Forwarder::new(cfg.ranges),
             metrics: metrics::Metrics::default(),
             gauges: Arc::new(metrics::Gauges::new(threads as usize)),
+            disks,
             status: Arc::new(ranges.iter().map(|_| Default::default()).collect()),
             caught_up: AtomicBool::new(false),
             removed: AtomicBool::new(false),

@@ -1461,7 +1461,8 @@ The system tolerates, with no data loss:
 
 - **R-OBS-1** Prometheus metrics, including latency **histograms** (not
   averages) per operation, plus queue depths, background-work budget use,
-  replication state, CDC lag, and load-shedding counts. The server keeps
+  replication state, CDC lag, disk latency and space, and load-shedding
+  counts. The server keeps
   no subscriptions (R-CDC-1), so it reports CDC lag as how far each
   range's resolved timestamp trails its clock, which bounds every feed's
   lag; a consumer's own lag is the age of its last watermark (E-0147).

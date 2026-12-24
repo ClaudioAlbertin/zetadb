@@ -7384,3 +7384,28 @@ is 1 by default. It will not be once ranges split and a node has thousands
 A test reads the page of a running server and fails for a metric without
 help, with a name or label outside the conventions, or missing from the
 guide.
+
+## E-0240 · 2026-12-24 · Decision · Metrics for the disk, the cache and the process
+
+Affects: R-OBS-1. Continues E-0239.
+
+"Is it the disk or the processor?" had no answer on the page.
+
+- **The disk is timed at the file system interface** (`vfs.rs`), for every
+  read, write and sync, not at each place that uses it. The log and the data
+  each have their own `DirVfs`, even in one directory, so that the time of
+  the log's fsync, which every write waits for, is not mixed with that of
+  compaction's. A timer around an access costs about 50 ns, against
+  microseconds for the access itself **[unmeasured]**.
+- **The engine counts, and its caller times.** The engine is in the core and
+  has no clock (R-EXEC-3): it says whether it flushed or compacted, and the
+  thread that asked times it.
+- **Compaction's lookups do not count for the cache.** It reads every block
+  once, so counting it would make a good cache look bad whenever data is
+  written. The counts are kept under the lock that a lookup takes anyway.
+- **Only the leader reports a range's voters**, as only it knows whom it
+  hears from. "Fewer live voters than voters" then holds once for each range.
+- **Left out:** how many flushes and compactions ran, and the bytes that
+  compaction read. No one would act on them.
+
+Memory and open files come from `/proc`, so they are missing on macOS.

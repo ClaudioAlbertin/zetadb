@@ -363,7 +363,7 @@ impl Run {
         }) {
             return checked(at(n.block.clone(), n.start));
         }
-        if let Some(v) = self.cache.get(num, off) {
+        if let Some(v) = self.cache.get(num, off, true) {
             return checked(at(v, off));
         }
         let b = self.blob_ref(num)?;
@@ -521,7 +521,7 @@ impl Run {
     /// Block `i`, from the cache or read and verified.
     fn block(&self, i: usize) -> Result<Arc<Block>> {
         let (_, off, len) = &self.index[i];
-        if let Some(b) = self.cache.get(self.num, *off) {
+        if let Some(b) = self.cache.get(self.num, *off, true) {
             return Ok(b);
         }
         let mut buf = vec![0u8; *len as usize];
@@ -856,6 +856,8 @@ struct CacheShard {
     /// `bytes` includes.
     values: VecDeque<(u64, u64)>,
     value_bytes: usize,
+    hits: u64,
+    misses: u64,
 }
 
 /// The share of a shard that blob values may take: the rest stays for
@@ -905,8 +907,31 @@ impl BlockCache {
         self.shards[i].lock().expect("cache lock poisoned")
     }
 
-    fn get(&self, run: u64, off: u64) -> Option<Arc<Block>> {
-        self.shard(run, off).map.get(&(run, off)).cloned()
+    /// The block or value at `off` of file `run`, if cached, counted as a
+    /// hit or a miss with `count`.
+    fn get(&self, run: u64, off: u64, count: bool) -> Option<Arc<Block>> {
+        let mut s = self.shard(run, off);
+        let found = s.map.get(&(run, off)).cloned();
+        if count {
+            // Under the lock already held: no atomics on the read path.
+            match found {
+                Some(_) => s.hits += 1,
+                None => s.misses += 1,
+            }
+        }
+        found
+    }
+
+    pub fn stats(&self) -> super::stats::CacheStats {
+        let mut sum = super::stats::CacheStats::default();
+        for s in &self.shards {
+            // As in `shard`.
+            let s = s.lock().expect("cache lock poisoned");
+            sum.hits += s.hits;
+            sum.misses += s.misses;
+            sum.bytes += s.bytes as u64;
+        }
+        sum
     }
 
     fn insert(&self, run: u64, off: u64, block: Arc<Block>) {
@@ -1081,7 +1106,7 @@ impl<'a> RunCursor<'a> {
             return Ok(block);
         }
         let run = self.run;
-        if let Some(block) = run.cache.get(run.num, run.index[b].1) {
+        if let Some(block) = run.cache.get(run.num, run.index[b].1, self.fill_cache) {
             return Ok(block);
         }
         // How many blocks the cursor would visit from `b` on, within the
@@ -1728,13 +1753,13 @@ mod tests {
         let c = BlockCache::new(8 << 10);
         c.insert(1, 0, cached(100));
         c.insert(1, 4096, cached(9000));
-        assert!(c.get(1, 0).is_some() && c.get(1, 4096).is_none());
+        assert!(c.get(1, 0, true).is_some() && c.get(1, 4096, true).is_none());
         // Past its size it evicts the oldest blocks first.
         let c = BlockCache::new(64 << 10);
         for off in 0..40 {
             c.insert(1, off << 12, cached(4000));
         }
-        assert!(c.get(1, 0).is_none() && c.get(1, 39 << 12).is_some());
+        assert!(c.get(1, 0, true).is_none() && c.get(1, 39 << 12, true).is_some());
         // Values take at most their share, and blocks keep the rest.
         for off in 0..40 {
             c.insert_value(2, off << 12, cached(1000));

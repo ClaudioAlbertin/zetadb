@@ -122,7 +122,7 @@ pub const BOUNDS_NS: [u64; 19] = [
 ];
 
 /// Durations, counted by bucket.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Histogram {
     /// One count per bucket of [`BOUNDS_NS`], plus one for longer.
     buckets: [AtomicU64; BOUNDS_NS.len() + 1],
@@ -162,30 +162,49 @@ impl Totals {
 /// not correctness.
 const SHARDS: usize = 16;
 
+/// One `T` for each thread that records, on cache lines of its own.
+#[derive(Debug)]
+pub struct Sharded<T>(Box<[Padded<T>]>);
+
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct Padded<T>(T);
+
+impl<T: Default> Default for Sharded<T> {
+    fn default() -> Self {
+        Sharded((0..SHARDS).map(|_| Padded::default()).collect())
+    }
+}
+
+impl<T> Sharded<T> {
+    /// This thread's.
+    pub fn here(&self) -> &T {
+        &self.0[shard_index()].0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().map(|p| &p.0)
+    }
+}
+
+impl Sharded<Histogram> {
+    pub fn totals(&self) -> Totals {
+        let mut t = Totals::default();
+        self.iter().for_each(|h| t.add(h));
+        t
+    }
+}
+
 #[derive(Default)]
 struct OpCounts {
     took: Histogram,
     errors: [AtomicU64; CODES.len()],
 }
 
-/// One thread's counts, on cache lines of its own.
-#[repr(align(128))]
-#[derive(Default)]
-struct Shard {
-    ops: [OpCounts; OPS.len()],
-}
-
 /// Request metrics, shared by every thread that serves requests.
+#[derive(Default)]
 pub struct Metrics {
-    shards: Box<[Shard]>,
-}
-
-impl Default for Metrics {
-    fn default() -> Self {
-        Metrics {
-            shards: (0..SHARDS).map(|_| Shard::default()).collect(),
-        }
-    }
+    ops: Sharded<[OpCounts; OPS.len()]>,
 }
 
 /// The shard this thread records into, assigned on first use.
@@ -206,7 +225,7 @@ impl Metrics {
     /// Count one request of operation `op` that took `took`, and failed
     /// with error code `code` (the wire's `ErrorCode`) if `Some`.
     pub fn record(&self, op: usize, took: Duration, code: Option<i32>) {
-        let c = &self.shards[shard_index()].ops[op.min(INVALID)];
+        let c = &self.ops.here()[op.min(INVALID)];
         c.took.observe(took);
         if let Some(code) = code {
             // A code this build does not know counts as unspecified.
@@ -229,8 +248,8 @@ impl Metrics {
         let mut errors = [[0u64; CODES.len()]; OPS.len()];
         for (op, name) in OPS.iter().enumerate() {
             let mut took = Totals::default();
-            for s in self.shards.iter() {
-                let c = &s.ops[op];
+            for ops in self.ops.iter() {
+                let c = &ops[op];
                 took.add(&c.took);
                 for (sum, n) in errors[op].iter_mut().zip(&c.errors) {
                     *sum += n.load(Ordering::Relaxed);
@@ -260,9 +279,10 @@ pub struct Gauges {
     /// Nanoseconds each replica thread spent on its passes, rather than
     /// waiting for input.
     pub replica_busy_ns: Vec<AtomicU64>,
-    /// Nanoseconds the storage workers spent on background work (flushes
-    /// and merges), summed over the workers.
-    pub storage_busy_ns: AtomicU64,
+    /// Nanoseconds the storage workers spent on flushes, and on
+    /// compactions, summed over the workers.
+    pub flush_ns: AtomicU64,
+    pub compaction_ns: AtomicU64,
     /// Writes that write pacing delayed (R-LAT-4), and how long in all.
     pub paced: AtomicU64,
     pub paced_ns: AtomicU64,
@@ -272,7 +292,8 @@ impl Gauges {
     pub fn new(threads: usize) -> Gauges {
         Gauges {
             replica_busy_ns: (0..threads).map(|_| AtomicU64::new(0)).collect(),
-            storage_busy_ns: AtomicU64::new(0),
+            flush_ns: AtomicU64::new(0),
+            compaction_ns: AtomicU64::new(0),
             paced: AtomicU64::new(0),
             paced_ns: AtomicU64::new(0),
         }
@@ -292,6 +313,10 @@ pub struct RangeStatus {
     pub applied: AtomicU64,
     pub last_index: AtomicU64,
     pub lease: AtomicU64,
+    /// Bytes of its entries this node's log holds, and snapshots of the
+    /// range it installed since it started. Updated once a tick.
+    pub log_bytes: AtomicU64,
+    pub snapshots_installed: AtomicU64,
     /// The highest commit index a leader's append or heartbeat carried.
     pub leader_commit: AtomicU64,
     /// When the first append or heartbeat arrived, in nanoseconds on the

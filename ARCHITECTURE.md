@@ -256,7 +256,10 @@ its periodic work. The rest:
 - **Metrics** (R-OBS-1): `metrics.rs` has what is counted as it happens:
   per-thread shards of atomic request counters, histograms with one set of
   buckets for all, and node-wide counters. `prometheus.rs` renders the page
-  from those and from the state it can read when asked. A test checks each
+  from those and from the state it can read when asked. The engine counts
+  its own work and never times it, as it has no clock; `vfs.rs` times every
+  access to a file, for the data and the log apart; `process.rs` reads what
+  the process uses. A test checks each
   metric's name and labels, and that [docs/cluster.md](docs/cluster.md)
   describes it.
 - **Logs** (R-OBS-2): structured JSON lines on stderr, through `tracing`

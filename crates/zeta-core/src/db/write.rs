@@ -185,6 +185,7 @@ impl Db {
             Ok(results)
         })?;
         guard.count(&batch.n);
+        self.count_expired(batch.n.expired);
         guard.purge_behind = left;
         guard.sessions.clock = batch.clock;
         guard.locks = batch.locks;
@@ -217,6 +218,7 @@ impl Db {
         })?;
         guard.purge_behind = left;
         guard.count(&n);
+        self.count_expired(n.expired);
         self.committed(&mut guard, at, ts);
         Ok(())
     }

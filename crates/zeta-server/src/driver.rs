@@ -7,8 +7,8 @@ use std::sync::{Arc, mpsc as smpsc};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
-use zeta_core::lsm::Lsm;
 use zeta_core::lsm::pace::Debt;
+use zeta_core::lsm::{Lsm, Work};
 use zeta_core::{Db, Error, NodeChange, layout};
 use zeta_proto::pb;
 use zeta_replica::membership::{must_hand_off, plan_member_change, slot_of};
@@ -106,12 +106,16 @@ pub(crate) const STORAGE_WORKERS: usize = 3;
 fn storage_loop(engine: &Lsm, stop: &AtomicBool, gauges: &metrics::Gauges) {
     while !stop.load(Ordering::Relaxed) {
         let began = Instant::now();
-        match engine.background_work() {
-            Ok(true) => {
+        match engine.background_step() {
+            Ok(Some(work)) => {
+                let spent = match work {
+                    Work::Flush => &gauges.flush_ns,
+                    Work::Compaction => &gauges.compaction_ns,
+                };
                 let ns = began.elapsed().as_nanos() as u64;
-                gauges.storage_busy_ns.fetch_add(ns, Ordering::Relaxed);
+                spent.fetch_add(ns, Ordering::Relaxed);
             }
-            Ok(false) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(e) => {
                 tracing::error!(error = %e, "storage background work failed");
                 std::thread::sleep(Duration::from_secs(1));
@@ -361,6 +365,9 @@ impl Driver {
                 }
             }
             s.member.store(u64::from(settled), Ordering::Relaxed);
+            s.log_bytes.store(x.log_bytes(), Ordering::Relaxed);
+            s.snapshots_installed
+                .store(x.snapshots_installed(), Ordering::Relaxed);
             if !x.is_leader() || self.single {
                 // Only a leader knows whom it hears from.
                 // Invariant: no code panics while holding this lock.

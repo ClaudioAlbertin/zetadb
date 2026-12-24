@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::datadir::Recovery;
 use crate::net::{PeerMsg, spawn_peer};
 use crate::queue::{Admission, Router};
-use crate::{forward, logwriter, metrics};
+use crate::{forward, logwriter, metrics, vfs};
 
 pub(crate) struct Ctx {
     /// Each range's state, by range id.
@@ -54,6 +54,9 @@ pub(crate) struct Ctx {
     /// Request metrics for the admin endpoint (R-OBS-1).
     pub(crate) metrics: metrics::Metrics,
     pub(crate) gauges: Arc<metrics::Gauges>,
+    /// The directories of the data and of the log, which may be the same,
+    /// and what was done in each.
+    pub(crate) disks: [(&'static str, Arc<vfs::Disk>); 2],
     /// Each range's replication state, as its replica thread last
     /// published it (R-OBS-3).
     pub(crate) status: Arc<Vec<metrics::RangeStatus>>,

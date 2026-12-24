@@ -15,6 +15,8 @@ use zeta_core::hlc;
 use crate::admin::readiness;
 use crate::ctx::Ctx;
 use crate::metrics::{BOUNDS_NS, RangeStatus, Totals};
+use crate::process;
+use crate::vfs::Disk;
 
 /// Builds the page.
 pub struct Page {
@@ -108,6 +110,7 @@ pub(crate) fn render(ctx: &Ctx) -> String {
     ctx.metrics.render(&mut page);
     work(ctx, &mut page);
     ranges(ctx, &mut page);
+    disks(ctx, &mut page);
     storage(ctx, &mut page);
     page.finish()
 }
@@ -141,6 +144,29 @@ fn node(ctx: &Ctx, page: &mut Page) {
         "When the server started, in seconds since the Unix epoch.",
         millis(ctx.started_ms),
     );
+    let cpu = process::cpu_time().as_nanos() as u64;
+    page.counter(
+        "process_cpu_seconds_total",
+        "Processor time the server has used, on all cores.",
+        format_seconds(cpu),
+    );
+    page.gauge(
+        "zeta_cpus",
+        "Cores the server may use: its CPU limit, in a container.",
+        std::thread::available_parallelism().map_or(1, |n| n.get()),
+    );
+    if let Some(bytes) = process::resident_bytes() {
+        let help = "Memory the server holds, its caches included.";
+        page.gauge("process_resident_memory_bytes", help, bytes);
+    }
+    if let Some(n) = process::open_files() {
+        let help = "Files and connections the server has open.";
+        page.gauge("process_open_fds", help, n);
+    }
+    if let Some(n) = process::max_open_files() {
+        let help = "Files and connections it may have open.";
+        page.gauge("process_max_fds", help, n);
+    }
 }
 
 /// What the node is working on.
@@ -206,7 +232,25 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
     };
     let lag = |at_ms: u64| Some(millis(wall_ms.saturating_sub(at_ms)));
     let flag = |b: bool| Some(u8::from(b).to_string());
-    let metrics: [RangeMetric<'_>; 9] = [
+    // Its voters, and those heard from, if this node leads it and knows.
+    let led = |r: usize| {
+        if leader(r) != ctx.id {
+            return None;
+        }
+        let s = &ctx.status[r];
+        // Invariant: no code panics while holding these locks.
+        let voters = s.members.lock().expect("members lock poisoned").0.clone();
+        let live = s.live.lock().expect("live lock poisoned");
+        let heard = voters.iter().filter(|v| live.contains(v)).count();
+        match (voters.len(), heard) {
+            // The only replica hears from nobody.
+            (1, _) => Some((1, 1)),
+            // It has just begun to lead.
+            (_, 0) => None,
+            known => Some(known),
+        }
+    };
+    let metrics: [RangeMetric<'_>; 14] = [
         (
             "zeta_range_has_leader",
             "gauge",
@@ -244,6 +288,39 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
             &|r| status(r, |s| &s.applied),
         ),
         (
+            "zeta_range_voters",
+            "gauge",
+            "On the node that leads the range, how many replicas vote.",
+            &|r| Some(led(r)?.0.to_string()),
+        ),
+        (
+            "zeta_range_live_voters",
+            "gauge",
+            "How many of those the leader has heard from lately, itself included. Without a \
+             majority the range takes no writes.",
+            &|r| Some(led(r)?.1.to_string()),
+        ),
+        (
+            "zeta_range_log_bytes",
+            "gauge",
+            "Entries of the range that this node's log holds, for replicas that are behind \
+             and for a restart.",
+            &|r| status(r, |s| &s.log_bytes),
+        ),
+        (
+            "zeta_range_snapshots_installed_total",
+            "counter",
+            "Times this node was so far behind, or so new, that it was sent the whole range \
+             instead of the entries it lacked.",
+            &|r| status(r, |s| &s.snapshots_installed),
+        ),
+        (
+            "zeta_range_expired_records_total",
+            "counter",
+            "Expired records this node has deleted (R-API-9). Every replica deletes the same.",
+            &|r| Some(ctx.dbs[r].expired_records().to_string()),
+        ),
+        (
             "zeta_range_resolved_lag_seconds",
             "gauge",
             "How far the range's resolved timestamp trails this node's clock: how stale a \
@@ -276,6 +353,54 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
             }
         }
     }
+}
+
+/// The disks under the data and the log.
+fn disks(ctx: &Ctx, page: &mut Page) {
+    let name = "zeta_disk_operation_duration_seconds";
+    page.family(
+        name,
+        "histogram",
+        "Time each access to the files of the data and of the log took. A sync makes writes \
+         durable; reads and writes mostly meet the system's cache.",
+    );
+    for (dir, d) in &ctx.disks {
+        for (op, h) in [("read", &d.reads), ("write", &d.writes), ("sync", &d.syncs)] {
+            page.histogram(name, &[("dir", dir), ("op", &op)], &h.totals());
+        }
+    }
+    let mut each = |name: &str, kind: &str, help: &str, get: &dyn Fn(&Disk) -> Option<u64>| {
+        page.family(name, kind, help);
+        for (dir, d) in &ctx.disks {
+            if let Some(v) = get(d) {
+                page.sample(name, &[("dir", dir)], v);
+            }
+        }
+    };
+    each(
+        "zeta_disk_read_bytes_total",
+        "counter",
+        "Bytes read from those files.",
+        &|d| Some(d.read_bytes.load(Ordering::Relaxed)),
+    );
+    each(
+        "zeta_disk_written_bytes_total",
+        "counter",
+        "Bytes written to those files.",
+        &|d| Some(d.written_bytes.load(Ordering::Relaxed)),
+    );
+    each(
+        "zeta_disk_free_bytes",
+        "gauge",
+        "Space left on the disk that holds them.",
+        &|d| Some(d.space().ok()?.0),
+    );
+    each(
+        "zeta_disk_size_bytes",
+        "gauge",
+        "Size of that disk.",
+        &|d| Some(d.space().ok()?.1),
+    );
 }
 
 /// The log and the storage engine.
@@ -328,10 +453,64 @@ fn storage(ctx: &Ctx, page: &mut Page) {
         "Threads that flush and compact: the background budget, in seconds per second.",
         crate::driver::STORAGE_WORKERS,
     );
+    let name = "zeta_storage_background_seconds_total";
+    page.family(
+        name,
+        "counter",
+        "Time those threads spent on each kind of work, added up.",
+    );
+    let (g, relaxed) = (&ctx.gauges, Ordering::Relaxed);
+    let spent = [("flush", &g.flush_ns), ("compaction", &g.compaction_ns)];
+    for (work, ns) in spent {
+        page.sample(name, &[("work", &work)], format_seconds(ns.load(relaxed)));
+    }
+    let stats = engine.stats();
     page.counter(
-        "zeta_storage_background_seconds_total",
-        "Time those threads spent working, added up.",
-        format_seconds(ctx.gauges.storage_busy_ns.load(Ordering::Relaxed)),
+        "zeta_storage_flushed_bytes_total",
+        "Bytes written out of memory for the first time.",
+        stats.flushed_bytes,
+    );
+    page.counter(
+        "zeta_storage_compacted_bytes_total",
+        "Bytes compaction wrote again, to drop what was overwritten and keep reads fast.",
+        stats.compacted_bytes,
+    );
+    page.counter(
+        "zeta_storage_write_stalls_total",
+        "Log entries that had to wait for a flush or a compaction before they were applied. \
+         Write pacing (R-LAT-4) should keep it at 0.",
+        stats.write_stalls,
+    );
+    let (_, blob_bytes, blob_live) = engine.blob_stats();
+    page.gauge(
+        "zeta_storage_blob_bytes",
+        "Size of the files that hold large values.",
+        blob_bytes,
+    );
+    page.gauge(
+        "zeta_storage_blob_live_bytes",
+        "How much of that is still in use. Compaction reclaims the rest.",
+        blob_live,
+    );
+    page.counter(
+        "zeta_storage_cache_hits_total",
+        "Blocks and large values that reads found in the cache.",
+        stats.cache.hits,
+    );
+    page.counter(
+        "zeta_storage_cache_misses_total",
+        "Those they had to read from files.",
+        stats.cache.misses,
+    );
+    page.gauge(
+        "zeta_storage_cache_bytes",
+        "What the cache holds.",
+        stats.cache.bytes,
+    );
+    page.gauge(
+        "zeta_storage_cache_max_bytes",
+        "What it may hold.",
+        engine.cache_max_bytes(),
     );
     page.gauge(
         "zeta_storage_held_snapshots",
@@ -343,6 +522,13 @@ fn storage(ctx: &Ctx, page: &mut Page) {
         "About what the deletions kept for change feeds take, before compression (R-CDC-5).",
         ctx.deletion_bytes.load(Ordering::Relaxed),
     );
+    if let Some(max) = ctx.cfg.cdc_retention_bytes {
+        page.gauge(
+            "zeta_change_feed_deletion_max_bytes",
+            "What they may take, where --cdc-retention-size limits it.",
+            max,
+        );
+    }
     page.gauge(
         "zeta_change_feed_oldest_deletion_seconds",
         "Age of the oldest of those deletions, to a minute.",

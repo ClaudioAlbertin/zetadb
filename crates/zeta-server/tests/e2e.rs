@@ -1967,7 +1967,9 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
             "\nzeta_queued_requests ",
             "\nzeta_waiting_bytes ",
             "zeta_replica_thread_busy_seconds_total{thread=\"0\"} ",
-            "\nzeta_storage_background_seconds_total ",
+            "\nzeta_storage_background_seconds_total{work=\"flush\"} ",
+            "\nzeta_storage_cache_hits_total ",
+            "\nzeta_disk_free_bytes{dir=\"log\"} ",
             "\nzeta_storage_background_workers 3\n",
             "\nzeta_paced_writes_total ",
             "\nzeta_paced_seconds_total ",
@@ -1985,6 +1987,33 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
             .map(|v| v.trim().parse::<u64>().unwrap())
             .sum()
     };
+    // Each range's leader, and only it, says how many replicas vote and
+    // how many of those it hears from. A change of leader takes a moment.
+    let mut voters = Vec::new();
+    for _ in 0..500 {
+        voters.clear();
+        for n in nodes.values() {
+            let (_, m) = admin_get(n.admin_addr.unwrap(), "/metrics").await;
+            let of = |l: &str| {
+                l.starts_with("zeta_range_voters") || l.starts_with("zeta_range_live_voters")
+            };
+            voters.extend(m.lines().filter(|l| of(l)).map(str::to_string));
+        }
+        voters.sort();
+        if voters.len() == 4 && voters.iter().all(|l| l.ends_with(" 3")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        voters,
+        [
+            "zeta_range_live_voters{range=\"0\"} 3",
+            "zeta_range_live_voters{range=\"1\"} 3",
+            "zeta_range_voters{range=\"0\"} 3",
+            "zeta_range_voters{range=\"1\"} 3",
+        ]
+    );
     // At least the ten puts: one sent to a node that just lost its range's
     // leadership is answered `NOT_LEADER` and sent again.
     let puts = total("zeta_request_duration_seconds_count{op=\"put\"}");
@@ -2075,8 +2104,8 @@ async fn metrics_are_well_formed_and_documented() {
 
 /// The labels metrics may have: none has a value for each key, keyspace,
 /// session or client.
-const METRIC_LABELS: [&str; 9] = [
-    "code", "le", "level", "node", "op", "range", "thread", "version", "zone",
+const METRIC_LABELS: [&str; 11] = [
+    "code", "dir", "le", "level", "node", "op", "range", "thread", "version", "work", "zone",
 ];
 
 /// A node that restarts behind is not ready until it has applied what its

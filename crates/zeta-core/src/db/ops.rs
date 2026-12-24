@@ -26,6 +26,8 @@ pub(crate) struct Counters {
     pub next_expiry_ms: u64,
     /// Whether there may be such locked records before it.
     pub expiry_passed_locked: bool,
+    /// Expired records this commit deleted.
+    pub expired: u64,
 }
 
 /// A well-formed transaction within one write. Storage errors are `Err`;
