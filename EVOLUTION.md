@@ -7667,3 +7667,12 @@ which makes a handle. The owner asked for a way per call.
   many calls, and the last are rare: they use the handle's.
 - **Go stays as it is.** One difference remains: a context cannot outlast what
   `WithTimeout` set, while the option in Rust replaces what `with_timeout` set.
+
+## E-0270 · 2026-12-24 · Decision · No bulk load
+
+Affects: R-API-8. Follows E-0157.
+
+The owner dropped bulk load. It was never built as something of its own: the
+spec used the name for many `write_many` batches, which remain, and the
+roadmap kept open an import of sorted runs that bypasses the log. Neither is
+mentioned there any more.

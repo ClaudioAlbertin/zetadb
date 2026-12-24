@@ -20,7 +20,7 @@
 - Reads come in four modes: strong, session, bounded and as of. Any
   replica that is fresh enough serves the last three, and clients can
   prefer replicas in their own zone. Scans hold their snapshot across
-  pages. Bulk reads, writes, loads and range deletes exist (R-API-8).
+  pages. Bulk reads, writes and range deletes exist (R-API-8).
 - Records can be given a time to live, after which no read or write finds
   them, and the range's log deletes them in the background (R-API-9).
   `set_ttl` changes it without the value (R-API-10).

@@ -402,7 +402,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     the debit: it needs no read and no version condition, so concurrent
     transfers on a hot account never conflict with each other.
 - **R-API-8** [PROPOSED] **Bulk operations** (E-0157). Many operations in
-  one request, to save round trips and to load or delete much data without
+  one request, to save round trips and to write or delete much data without
   holding up other traffic (R-LAT-3).
   - **Batched reads.** `get_many(ks, pks[])` reads records of one
     keyspace, in any read mode (R-CONS-3), all at one snapshot. The client
@@ -421,10 +421,6 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     own result: the operations have no order, no common snapshot and no
     common outcome. The client sends them as `get_many`, `get_by` and
     `write_many`, to every range concerned at once.
-  - **Bulk load** is many such batches, through the Raft log like any
-    write. Replication, secondary indexes and change feeds (§3.5) treat
-    loaded records like any others. Nothing bypasses the log until a
-    measurement shows the log is the bottleneck.
   - **Range delete.** `delete_range(ks, start, end)` deletes the records
     whose primary keys fall within the bounds, with the prefix semantics
     of `scan` (R-DATA-6), so a prefix deletes every key that starts with

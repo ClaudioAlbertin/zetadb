@@ -104,8 +104,7 @@ How to use it:
 - T-071 · 2026-12-21 · Bulk operations (R-API-8, E-0157), left out of
   the first cut: no test resends a batch after an unknown outcome to
   show each write applies once; no simulator runs batches or range
-  deletes under faults; ingesting sorted runs that bypass
-  the log waits for a measurement. Also untested: scans served by a load balancer
+  deletes under faults. Also untested: scans served by a load balancer
   in front of the nodes, where the client cannot keep a scan's pages on
   one node (E-0158).
 - T-064 · 2026-12-19 · Build CDC as a state feed (E-0131,
