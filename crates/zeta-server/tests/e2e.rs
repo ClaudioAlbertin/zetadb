@@ -1,6 +1,6 @@
 //! End-to-end tests: a real server on a real socket, driven by the client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::IntoFuture;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2110,6 +2110,22 @@ async fn metrics_are_well_formed_and_documented() {
                 assert!(METRIC_LABELS.contains(&label), "{l}");
             }
         }
+    }
+    // The dashboard (deploy/observability) asks for none that is not there.
+    let dashboard = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/observability/grafana/dashboards/zeta.json"
+    );
+    let dashboard = std::fs::read_to_string(dashboard).unwrap();
+    let words = dashboard.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    let asked: BTreeSet<_> = words.filter(|w| w.starts_with("zeta_")).collect();
+    assert!(asked.len() > 40, "{asked:?}");
+    for name in asked {
+        let family = ["_bucket", "_sum", "_count"]
+            .iter()
+            .find_map(|part| name.strip_suffix(part))
+            .unwrap_or(name);
+        assert!(kinds.contains_key(family), "{name} does not exist");
     }
     server.kill();
 }

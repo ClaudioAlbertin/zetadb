@@ -1909,6 +1909,10 @@ has no script yet.
   and a PodDisruptionBudget of one. Each pod derives its id and peers from
   its name and the cluster size (`--peer-service`, `--cluster-size`;
   R-K8S-6, E-0108). Probes use the admin endpoint on port 8400.
+- Grafana: `deploy/observability` has a dashboard of the metrics, traces and
+  logs, and a Compose file that runs it with a cluster to look at.
+  `dashboard.py` writes the dashboard; the quick tier checks that it did, and
+  a test that every `zeta_` metric it asks for exists.
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in
   Docker).
 - Benchmarks: `scripts/bench/run.sh [targets...]`, with `MODE`

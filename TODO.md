@@ -771,6 +771,13 @@ How to use it:
   `delete_range` that ran in part can answer `NotLeader` or `Overloaded`;
   trying again is safe, but the count returned is then too low.
 
+- T-113 · 2026-12-24 · When three nodes started together for the first time,
+  some of them lost connections a second later, and logged an outage that was
+  none (seen twice, in `deploy/observability`). Probably [not verified] they
+  had reached the listener that the others use while they found the cluster
+  (`join.rs`), which goes away; a link learns that it is dead only with its
+  first message, as it sends its hello with that.
+
 - T-099 · 2026-12-23 · Tests: the simulator does not run the server's check
   of a strong read against the clock (`current_read`, R-API-9), so only
   end-to-end tests on one node cover it. That a record stays gone when a

@@ -170,7 +170,7 @@ The admin endpoint (port 8400) answers plain HTTP:
 |---|---|
 | `/healthz` | 200 while the process runs. It never checks replication, so a slow or cut-off node is not restarted for it. Use it for liveness. |
 | `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and is the only voter of its slot in every range (a node that replaced a lost disk is not ready until its old self is removed), and with `--ack memory` has recovered from an unclean stop; 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
-| `/metrics` | Prometheus metrics. |
+| `/metrics` | Prometheus metrics. [deploy/observability](../deploy/observability/README.md) has a Grafana dashboard for them, the traces and the logs, and a cluster to try it with. |
 | `/status` (or `/`) | A readable summary: the node, its ranges, their leaders and progress, and its storage. |
 
 ### Metrics

@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 ram=$(scripts/ramdisk.sh)
 [[ -n "$ram" ]] && export TMPDIR="$ram/"
 cargo fmt --all --check
+python3 deploy/observability/dashboard.py --check
 cargo clippy --all-targets --release -- -D warnings
 cargo test --release --workspace
 # The Go client, against the server just built.

@@ -7549,6 +7549,40 @@ and writes the same format as before.
   the text does not.
 - It adds three small packages.
 
+## E-0246 · 2026-12-24 · Decision · A Grafana dashboard, written by a script
+
+Affects: R-OBS-1, R-OBS-2, R-OBS-6.
+
+The owner asked for a dashboard with all the insights into Zeta. It is in
+`deploy/observability`, with the programs behind it and a small cluster, so that
+it can be seen without setting anything up.
+
+- **A script writes it.** Grafana's own format takes thousands of lines, which
+  nobody can review. The script has a few hundred, and one place for how
+  charts look.
+- **One form for nearly everything**: lines over time, of one size, titled with
+  the terms operators know. The exception is the time of an average request,
+  stacked by what it waited for. A first
+  version chose a form for each panel (a heatmap, bars, stacked areas) and
+  described each in its title; the owner found it inconsistent and hard to
+  read.
+- **Colored numbers on top** answer "is it well?": green, orange or red, before
+  their recent course. None turns a missing answer into a 0, which would be green
+  with every node down.
+- **Throughput counts clients' requests.** One that is sent on counts on both
+  nodes, and so does each step of a transaction: the sum was up to five times
+  what clients sent.
+- **Percentiles share a chart**, and a picker chooses the one that charts split
+  further show, instead of a chart for each.
+- **A node is compared with itself, never with another.** Prometheus asks each
+  at a different moment: a chart of how far followers trail their leader showed
+  1,300 entries for a healthy cluster, which was the seconds between two
+  answers.
+- **What it showed at once**: a range without a commit reported a lag since
+  1970. It now reports none. And an error of a new kind did not show: its
+  series started at the first one, and Prometheus sees no increase in that. An
+  operation in use now reports 0 for every error, at most 22 series each.
+
 ## E-0247 · 2026-12-24 · Decision · A lost connection is a warning only if it lasts
 
 Affects: R-OBS-2, E-0243.
