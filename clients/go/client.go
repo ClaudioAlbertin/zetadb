@@ -9,7 +9,26 @@
 // Every call ends with its context. One whose context has no deadline ends
 // after 5 seconds, unless [Client.WithTimeout] sets another time.
 //
-// docs/client-go.md in Zeta's repository is the guide.
+// # Finding your way
+//
+//   - [Connect] returns a [Client], which has every operation as a method.
+//   - [Key] makes a primary key, and [IndexKey] a key in an index. They say
+//     which record is meant; [KeyPrefix], [KeyRange], [IndexPrefix] and
+//     [IndexRange] say which part of a keyspace to scan.
+//   - What follows the key and the value of a write are options: conditions
+//     such as [IfVersion], a [TTL], or index keys.
+//   - [Client.Txn] applies several writes all or nothing, and [Client.Batch]
+//     runs independent operations in one call. Both take writes made by
+//     [PutOp], [InsertOp] and the like.
+//   - [Client.WithReadMode] lets reads be served by any replica that is fresh
+//     enough. Reads are strong by default.
+//   - [Client.Subscribe] follows a keyspace's changes.
+//   - Errors are compared with [errors.Is], to [ErrNotFound] and the like. After
+//     [ErrUnknownOutcome], a write may or may not have been applied.
+//
+// The [guide] explains all of this, with examples.
+//
+// [guide]: https://github.com/ClaudioAlbertin/zetadb/blob/main/docs/client-go.md
 package zeta
 
 import (

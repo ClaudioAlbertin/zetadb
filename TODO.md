@@ -494,6 +494,11 @@ How to use it:
   (4) done: structured logs (E-0147); (5) done: queue depths,
   background-work time, writes paced, resolved-timestamp lag (E-0147);
   (6) a second volume for the log (T-005).
+- T-115 · 2026-12-24 · Versions of the clients. The Go module is in a
+  subdirectory, so Go ignores the tag `vX.Y.Z` that publishes the image: a
+  release also needs the tag `clients/go/vX.Y.Z`. Until then `go get` and
+  pkg.go.dev give an untagged commit. The Rust client is not on crates.io
+  (`publish = false`).
 - T-053 · 2026-12-18 · Light-load commit latency: measured. At 64 in
   flight Zeta's log fsyncs take 2.6-3.1 ms against Postgres's 1.0 ms,
   with the same batching, because each lands past the file's end: on

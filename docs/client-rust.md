@@ -96,14 +96,21 @@ cargo run -p zeta-client --example tour
 
 ## Setting up
 
-The client is async and runs on Tokio. It is not published yet; take it from
-this repository:
+The client is async and runs on Tokio. It is not on crates.io yet; take it from
+its repository. Building it needs Rust 1.100 or later, and `protoc`.
 
 ```toml
 [dependencies]
-zeta-client = { git = "<this repository>" }
+zeta-client = { git = "https://github.com/ClaudioAlbertin/zetadb" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 uuid = { version = "1", features = ["v7"] } # Only for UUIDs in keys.
+```
+
+Every type and method is described in the API reference, which Cargo builds
+from the source, in your project or in this repository:
+
+```bash
+cargo doc -p zeta-client --no-deps --open
 ```
 
 Everything an application needs is in `zeta_client`. The snippets below leave
