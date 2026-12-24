@@ -8335,3 +8335,16 @@ also tells a watcher shell their process ids. The shell holds a pipe to the
 test process and kills those servers when it closes, which the system does
 however the process ends. It needs nothing from the server, so no flag was
 added for tests alone.
+
+## E-0276 · 2026-12-24 · Discovery · Agents in the cloud cannot set an issue's status
+
+Affects: `.github/workflows/board.yml`, E-0274.
+
+Claude's cloud sessions reach GitHub through a proxy that refuses its GraphQL
+API, whatever the token, and `gh issue` and `gh pr` with it. Only REST calls
+(`gh api repos/...`) work. The board's statuses are set through GraphQL.
+
+So an agent only adds a label, and the workflow sets the status and notifies the
+owner: `needs-you` for a question, `needs-review` for a pull request that is
+ready. The workflow used to wait for a pull request to be opened, which would
+have missed a second round of work on one that is open already.
