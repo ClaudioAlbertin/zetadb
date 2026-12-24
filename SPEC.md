@@ -1144,9 +1144,10 @@ The system tolerates, with no data loss:
     on that leader's word, given once its directory holds every committed
     change and still lacks it; with no such leader, `NOT_LEADER`.
 
-- **R-PART-7** [PROPOSED] **Placement** (E-0262, E-0263). The meta range holds
+- **R-PART-7** [PROPOSED] **Placement** (E-0262, E-0263, E-0265). The meta range holds
   the **table of placements**: the replication factor and, for each other range,
-  the replicas it is to have, on which nodes, and those that are to leave. Its
+  the replicas it is to have, on which nodes, those that are to leave, and
+  whether the range has carried that out. Its
   leader decides what the table says; the ranges carry it out. The meta range
   itself is on every node and not in the table (R-PART-6).
   - **Identities.** The table gives each new replica its id, one that no
@@ -1155,10 +1156,15 @@ The system tolerates, with no data loss:
   - **Carrying it out.** Each range's leader moves the range's members towards
     the table, one change at a time (R-REPL-4): it adds what is missing,
     promotes it once caught up, and removes what is to go only once all
-    replicas the table names vote. So a range has no fewer live replicas while
-    it moves than before. A node takes up the replicas the table gives it,
+    replicas the table names vote. So a range has no fewer replicas with its
+    data while it moves than before. A node takes up the replicas the table gives it,
     and deletes one (R-REPL-4c) only once the table no longer names it, which
     is after the range does without it for good.
+  - **A move that fails is undone.** If a new replica's node is lost before the
+    range has carried out its entry, or a replica's node loses its data
+    meanwhile, a replica that was leaving stays instead, if its node has it.
+    Only without one does the range get another new replica, or, if there is no
+    node for that, make do with one fewer.
   - **Old copies.** Nodes act on their own copy of the table, which may be old.
     A range's members therefore record the version of the table they follow, and
     no leader with an older one changes them. A node deletes no replica by a
@@ -1170,8 +1176,9 @@ The system tolerates, with no data loss:
     take one; every node the preferred leader of as many ranges (R-PART-3).
   - **What it leaves alone.** A node that is only down keeps its replicas
     (R-HA-5) and gets no new ones. A range moves one replica at a time, and a
-    node takes up one at a time, except for those it lost with its data. Moves
-    for balance wait until no range lacks a replica.
+    node takes up one at a time, except for those it lost with its data and
+    those that a move cannot go on without. Moves for balance wait until no
+    range lacks a replica.
 
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 
@@ -1195,13 +1202,15 @@ The system tolerates, with no data loss:
   A log written before configurations were recorded adopts, once, the
   voters it is next opened with.
   Each recorded configuration names the configuration change it results
-  from, so a restart never applies that change twice. A range created
+  from, so a restart never applies that change twice, and the version of the
+  table of placements that it follows (R-PART-7). A range created
   with voters starts after an empty snapshot at index 1, so a replica
   that joins it later always catches up from a snapshot, which carries
   the configuration, and never from the log's first entries alone.
 - **R-REPL-4** [PROPOSED] **Membership changes** (E-0113). A range's
   leader changes its members one at a time, each change adding a
-  learner, making a learner a voter, or removing a member, so that no
+  learner, making a learner a voter, removing a member, or only recording
+  the version of the table that the members follow, so that no
   change moves more than one voter and none needs a joint
   configuration. A learner becomes a voter only once it has nearly
   caught up with the leader's log, and never while it holds nothing, however
@@ -1214,7 +1223,10 @@ The system tolerates, with no data loss:
   - **R-REPL-4a** [PROPOSED] **Identities and joining** (E-0114). A
     replica's identity is its node's slot (the node's place among its
     peers, by which they reach it) plus an incarnation: 0 for the nodes
-    that create the cluster, a random one for a node that joins it. A
+    that create the cluster, a random one for a node that joins it. That
+    is the identity of the node, and of its replica of the meta range; its
+    later replicas of other ranges get theirs from the table of placements
+    (R-PART-7). A
     node records its identity in its data. A node whose data is empty
     asks every peer before it starts:
     - If any belongs to a cluster that has formed (some range has moved past

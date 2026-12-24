@@ -99,9 +99,17 @@ fn the_table_of_placements_gives_each_replica_an_id_of_its_own() {
         change(10, vec![(1, Place::On(vec![r(1, 1), new, r(0, 2)]))]),
         11,
     );
+    // But that one may come back, for another to go.
+    let x = db.placement().ranges[&1].clone();
+    assert_eq!((x.version, x.done, &x.leaving), (10, 7, &vec![r(2, 2)]));
+    let on = vec![r(1, 1), r(2, 2)];
+    db.change_placement_at(&change(10, vec![(1, Place::On(on))]), Some(11))
+        .unwrap();
     let t = db.placement();
+    let x = &t.ranges[&1];
+    assert_eq!((x.version, x.done, &x.leaving), (11, 7, &vec![new]));
 
-    while db.checkpoint().unwrap() < 10 {
+    while db.checkpoint().unwrap() < 11 {
         db.background_work().unwrap();
     }
     let copy = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();

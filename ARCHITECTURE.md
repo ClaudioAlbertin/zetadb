@@ -391,7 +391,7 @@ indexes and system data are all keys in it. `ks_id` is the keyspace's id;
 | Marker purge (R-CDC-5) | `sys · 10u16 · ks(u32)` | `E` (u64 BE), then the pk of the last entry visited at `E`, if any |
 | Directory (R-PART-6) | `sys0 · 11u16 · name`, range 0 only | `KeyspaceDef`, as in the catalog; its id names the keyspace's range |
 | Table of nodes (R-REPL-4b) | `sys0 · 12u16 · slot(u64 BE)`, range 0 only | removed flag (one byte), then the zone it reported (§3.6) |
-| Table of placements (R-PART-7) | `sys0 · 15u16 · range(u32 BE)`, range 0 only | the version of the entry, how many replicas the range is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under range 0: the table's version and the replication factor |
+| Table of placements (R-PART-7) | `sys0 · 15u16 · range(u32 BE)`, range 0 only | the version of the entry, the latest one the range carried out, how many replicas the range is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under range 0: the table's version and the replication factor |
 | Expiry (R-API-9, §3.11) | `sys · 13u16 · expiry ms(u64 BE) · ks(u32) · enc(pk)` | empty |
 
 Three details make this work:
@@ -1296,14 +1296,15 @@ flowchart LR
 - **A node** takes up the replica that the table gives it, empty, and deletes the
   one it has once the table no longer names it.
 - **A range's leader** adds the replicas its members lack, one at a time, as
-  learners; makes each a voter once it is caught up; and only once all vote
+  learners, passing over nodes that are down; makes each a voter once it is caught up; and only once all vote
   removes the others, handing over first if it is one of them. Then it records the
   version, if no change did, and reports the version as carried out
   (`carried`) when that cannot be undone any more.
 - **The meta range's leader** proposes at most one change of the table at a time:
-  the first that applies of the rules in `plan_placement`. It drops the replicas
-  that were leaving once the range carried out the change, replaces those whose
-  node was removed or lost its data, brings ranges to the replication factor, and
+  the first that applies of the rules in `plan_placement`. It records that a range
+  carried out its entry, which drops the replicas that were leaving; replaces those
+  whose node was removed or lost its data, and new ones whose node was lost, within
+  a move by one that was leaving if possible (E-0265); brings ranges to the replication factor, and
   then evens out zones, replicas per node, and preferred leaders.
 
 `follow` runs the first two, one step per range and tick. When a replica of range

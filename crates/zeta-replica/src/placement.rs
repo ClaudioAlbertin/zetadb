@@ -56,7 +56,7 @@ pub enum Move {
 /// those `placed` names, if any:
 /// 1. a learner that is not wanted is removed;
 /// 2. a wanted replica that is no member is added as a learner, one at a
-///    time;
+///    time, not counting learners that are down;
 /// 3. a learner becomes a voter once it is close to the leader's last index
 ///    ([`caught_up`]);
 /// 4. once every wanted replica votes, the other voters are removed, dead
@@ -88,15 +88,18 @@ pub fn plan_move(
         return Some(Move::Change(MemberChange::Remove(id)));
     }
     let member = |id: u64| voters.contains(&id) || learners.contains(&id);
-    let missing = placed.replicas.iter().find(|r| !member(r.id));
-    if let Some(r) = missing.filter(|r| learners.is_empty() && reachable(slot_of(r.id))) {
+    let mut missing = placed.replicas.iter().filter(|r| !member(r.id)).peekable();
+    let complete = missing.peek().is_none();
+    if !learners.iter().any(|&l| live(l))
+        && let Some(r) = missing.find(|r| reachable(slot_of(r.id)))
+    {
         return Some(Move::Change(MemberChange::AddLearner(r.id)));
     }
     let ready = |id: u64| matched(id).is_some_and(|m| caught_up(m, last));
     if let Some(&id) = learners.iter().find(|&&l| ready(l)) {
         return Some(Move::Change(MemberChange::Promote(id)));
     }
-    if missing.is_some() || !learners.is_empty() {
+    if !complete || !learners.is_empty() {
         return None;
     }
     let mut out: Vec<u64> = voters.iter().copied().filter(|&v| !wanted(v)).collect();
@@ -234,8 +237,8 @@ pub struct Node {
     /// Removed from the cluster: its replicas go elsewhere.
     pub removed: bool,
     pub live: bool,
-    /// Not heard from for so long that a replica just placed there is better
-    /// placed elsewhere.
+    /// Not heard from for so long that a replica which may never have held
+    /// its range is better placed elsewhere.
     pub lost: bool,
 }
 
@@ -271,11 +274,18 @@ impl<'a> Plan<'a> {
         on.iter().filter(same).count()
     }
 
-    /// Whether the replica's node will not have it again: it was removed, or
-    /// lost its data. (One that is only down comes back with it, R-HA-5.)
+    /// Whether the replica is gone with its node's data. (A node that is only
+    /// down comes back with it, R-HA-5.)
     fn gone(&self, r: &PlacedReplica) -> bool {
         let node = self.nodes.get(&slot_of(r.id));
-        node.is_some_and(|n| n.removed || n.id != r.node)
+        node.is_some_and(|n| n.id != r.node)
+    }
+
+    /// Whether the replica is to go elsewhere: it is gone, or its node was
+    /// removed.
+    fn unwanted(&self, r: &PlacedReplica) -> bool {
+        let removed = |n: &Node| n.removed;
+        self.gone(r) || self.nodes.get(&slot_of(r.id)).is_some_and(removed)
     }
 
     /// The nodes that could have another replica of the range: not those
@@ -289,12 +299,16 @@ impl<'a> Plan<'a> {
     }
 
     /// Of those, the one to take a replica now, if any can: in the zone with
-    /// the fewest replicas of the range, and with the fewest of all.
+    /// the fewest replicas of the range, and with the fewest of all. Only a
+    /// range in the middle of a move takes one that is busy taking up another,
+    /// or two such ranges could wait for each other.
     fn target(&self, x: &Placed) -> Option<(u64, &'a Node)> {
         let on = &x.replicas;
         self.others(x)
-            .filter(|(s, n)| n.live && !self.receiving.contains(s))
-            .min_by_key(|(s, _)| (self.in_zone(on, self.zone(*s)), self.load(*s), *s))
+            .map(|(s, n)| (s, n, self.receiving.contains(&s)))
+            .filter(|(_, n, busy)| n.live && (!busy || x.done != x.version))
+            .min_by_key(|(s, _, busy)| (*busy, self.in_zone(on, self.zone(*s)), self.load(*s), *s))
+            .map(|(s, n, _)| (s, n))
     }
 
     fn change(&self, range: u32, place: Place) -> PlacementChange {
@@ -326,10 +340,14 @@ impl<'a> Plan<'a> {
         self.change(range, Place::On(on))
     }
 
-    /// The range without its replica at `at`: a new one goes to the same node
-    /// if it is there, but lost its data, however many it gets back at once,
-    /// and else to another. If every node left has one, the range is on one
-    /// node fewer.
+    /// The range without its replica at `at`. In its place comes, whichever is
+    /// possible first:
+    /// - a new one on the same node, if that is there but lost its data,
+    ///   however many it gets back at once;
+    /// - one that is leaving, which still has the range;
+    /// - a new one on another node;
+    /// - none, if every node left has one, and none that is leaving can come
+    ///   back later.
     fn replace(&self, range: u32, x: &Placed, at: usize) -> Option<PlacementChange> {
         let r = &x.replicas[at];
         let slot = slot_of(r.id);
@@ -337,30 +355,42 @@ impl<'a> Plan<'a> {
         if let Some(n) = back.filter(|n| !n.removed && !n.lost && n.id != r.node) {
             return n.live.then(|| self.put(range, at, n));
         }
+        let holds = |r: &&PlacedReplica| {
+            let node = self.nodes.get(&slot_of(r.id));
+            node.is_some_and(|n| n.id == r.node && n.live)
+        };
+        if let Some(r) = x.leaving.iter().find(holds) {
+            let mut on = x.replicas.clone();
+            on[at] = *r;
+            return Some(self.change(range, Place::On(on)));
+        }
         if let Some((_, n)) = self.target(x) {
             return Some(self.put(range, at, n));
         }
-        let last = self.others(x).next().is_none() && x.replicas.len() > 1;
+        let last = self.others(x).next().is_none()
+            && x.leaving.iter().all(|r| self.unwanted(r))
+            && x.replicas.len() > 1;
         last.then(|| self.without(range, at))
     }
 
-    /// The most crowded place among `on`: where the zone has the most of them
-    /// and the node the most replicas.
-    fn crowded(&self, on: &[PlacedReplica]) -> Option<usize> {
+    /// The one of `on` to give up: one on a node that is down, or else where
+    /// the zone has the most of them and the node the most replicas.
+    fn spare(&self, on: &[PlacedReplica]) -> Option<usize> {
         let crowd = |i: &usize| {
             let slot = slot_of(on[*i].id);
-            (self.in_zone(on, self.zone(slot)), self.load(slot), *i)
+            let down = self.nodes.get(&slot).is_none_or(|n| !n.live);
+            (down, self.in_zone(on, self.zone(slot)), self.load(slot), *i)
         };
         (0..on.len()).max_by_key(crowd)
     }
 }
 
 /// The next change to the table, if any. The first that applies of:
-/// 1. a range that has carried out its entry is rid of the replicas that
-///    were leaving;
+/// 1. the table says so once a range has carried out its entry, which is rid
+///    then of the replicas that were leaving;
 /// 2. a range that has not carried out its entry yet is left alone, unless it
-///    cannot: a replica on a removed node, or on one that lost its data, or a
-///    new one on a node that was lost, is replaced;
+///    cannot: a replica whose node lost its data, or a new one whose node was
+///    lost, is replaced, by one that was leaving if possible;
 /// 3. so is a replica on a removed node, or on one that lost its data, of any
 ///    other range;
 /// 4. a range on fewer nodes than the factor, and than there are, gets one
@@ -370,15 +400,17 @@ impl<'a> Plan<'a> {
 ///    even;
 /// 7. the preferred leader changes to a node that is it for two ranges fewer.
 ///
-/// The last three wait until no replica is gone (3).
+/// The last three wait until no replica is to be replaced (3).
 ///
 /// Nothing is placed on a node that is down, but nothing moves away from it
 /// either (R-HA-5). A node takes up one replica at a time, except for those it
-/// lost with its data, and gives one up at a time for balance.
+/// lost with its data and those that a move cannot go on without, and gives one
+/// up at a time for balance.
 ///
 /// `nodes` holds, by slot, each node with exactly one replica of the meta
-/// range; `carried(range)` is the version the range has carried out, as its
-/// leader last announced, 0 if unknown.
+/// range. A removed node keeps that until no range is on it. `carried(range)`
+/// is the version the range has carried out, as its leader last announced, 0 if
+/// unknown.
 pub fn plan_placement(
     table: &Placement,
     nodes: &BTreeMap<u64, Node>,
@@ -391,33 +423,30 @@ pub fn plan_placement(
         receiving: BTreeSet::new(),
         giving: BTreeSet::new(),
     };
-    let done = |range: u32, x: &Placed| carried(range) >= x.version;
-    // The change that made this version placed it.
-    let new = |x: &Placed, r: &PlacedReplica| r.id >> SLOT_BITS == x.version && x.version > 0;
     let mut settled = Vec::new();
     for (&range, x) in &table.ranges {
         for r in &x.replicas {
             *p.load.entry(slot_of(r.id)).or_default() += 1;
         }
-        if done(range, x) && x.leaving.is_empty() {
+        if x.done == x.version {
             settled.push((range, x));
             continue;
         }
-        let taken_up = x.replicas.iter().filter(|r| new(x, r) && !p.gone(r));
+        let taken_up = x.replicas.iter().filter(|r| x.is_new(r) && !p.gone(r));
         let taken_up: Vec<u64> = taken_up.map(|r| slot_of(r.id)).collect();
         p.receiving.extend(taken_up);
         p.giving.extend(x.leaving.iter().map(|r| slot_of(r.id)));
     }
     for (&range, x) in &table.ranges {
-        if done(range, x) {
-            if !x.leaving.is_empty() {
-                return Some(p.change(range, Place::Done));
-            }
+        if x.done == x.version {
             continue;
+        }
+        if carried(range) >= x.version {
+            return Some(p.change(range, Place::Done));
         }
         let stuck = |r: &PlacedReplica| {
             let lost = nodes.get(&slot_of(r.id)).is_some_and(|n| n.lost);
-            p.gone(r) || new(x, r) && lost
+            p.gone(r) || x.is_new(r) && lost
         };
         let at = x.replicas.iter().position(stuck);
         if let Some(c) = at.and_then(|at| p.replace(range, x, at)) {
@@ -425,7 +454,7 @@ pub fn plan_placement(
         }
     }
     for (range, x) in &settled {
-        let at = x.replicas.iter().position(|r| p.gone(r));
+        let at = x.replicas.iter().position(|r| p.unwanted(r));
         if let Some(c) = at.and_then(|at| p.replace(*range, x, at)) {
             return Some(c);
         }
@@ -438,14 +467,14 @@ pub fn plan_placement(
             return Some(p.put(*range, x.replicas.len(), n));
         }
         if x.replicas.len() > factor
-            && let Some(at) = p.crowded(&x.replicas)
+            && let Some(at) = p.spare(&x.replicas)
         {
             return Some(p.without(*range, at));
         }
     }
     // Rebuilding goes before balance.
-    let gone = |x: &Placed| x.replicas.iter().any(|r| p.gone(r));
-    if table.ranges.values().any(gone) {
+    let unwanted = |x: &Placed| x.replicas.iter().any(|r| p.unwanted(r));
+    if table.ranges.values().any(unwanted) {
         return None;
     }
     // The best move for balance: how much more even it makes the zones, and
@@ -454,7 +483,7 @@ pub fn plan_placement(
     for (range, x) in &settled {
         for (at, r) in x.replicas.iter().enumerate() {
             let from = slot_of(r.id);
-            if p.giving.contains(&from) || p.gone(r) {
+            if p.giving.contains(&from) {
                 continue;
             }
             let crowd = p.in_zone(&x.replicas, p.zone(from));

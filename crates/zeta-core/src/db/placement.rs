@@ -35,6 +35,9 @@ pub struct Placed {
     /// The table's version when these replicas were chosen: the range's
     /// configuration records the one it follows.
     pub version: u64,
+    /// The latest version that the range has carried out. A replica placed
+    /// since may never have held the range.
+    pub done: u64,
     /// The replicas it is to have, the preferred leader first.
     pub replicas: Vec<PlacedReplica>,
     /// Those it had, until its leader reports that it does without them.
@@ -42,6 +45,12 @@ pub struct Placed {
 }
 
 impl Placed {
+    /// Whether the replica was placed since the range last carried an entry
+    /// out.
+    pub fn is_new(&self, r: &PlacedReplica) -> bool {
+        r.id >> SLOT_BITS > self.done
+    }
+
     /// Every replica named, on its way in or out.
     pub fn all(&self) -> impl Iterator<Item = &PlacedReplica> {
         self.replicas.iter().chain(&self.leaving)
@@ -72,15 +81,15 @@ impl Placement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
     /// It is to have these replicas, the preferred leader first. One with id
-    /// 0 is new: the change gives it its id. Those it had and does not keep
-    /// are leaving.
+    /// 0 is new: the change gives it its id. Any other it has, or had and is
+    /// not rid of yet. Those left out are leaving.
     On(Vec<PlacedReplica>),
-    /// Its leaving replicas are out.
+    /// It has carried out its entry: its leaving replicas are out.
     Done,
 }
 
-/// A change to the table, planned against its version `after`: it changes
-/// nothing if another came first.
+/// A change to the table. One that places ranges was planned against the
+/// table's version `after`, and changes nothing if another came first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlacementChange {
     pub after: u64,
@@ -95,8 +104,9 @@ const MAX_REPLICAS: usize = 1024;
 
 impl Placed {
     fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(12 + 16 * (self.replicas.len() + self.leaving.len()));
+        let mut v = Vec::with_capacity(20 + 16 * (self.replicas.len() + self.leaving.len()));
         v.extend_from_slice(&self.version.to_be_bytes());
+        v.extend_from_slice(&self.done.to_be_bytes());
         v.extend_from_slice(&(self.replicas.len() as u32).to_be_bytes());
         for r in self.all() {
             v.extend_from_slice(&r.id.to_be_bytes());
@@ -108,6 +118,7 @@ impl Placed {
     fn decode(b: &[u8]) -> Result<Placed> {
         let bad = || Error::Corruption("bad placement entry".into());
         let (version, b) = b.split_first_chunk::<8>().ok_or_else(bad)?;
+        let (done, b) = b.split_first_chunk::<8>().ok_or_else(bad)?;
         let (n, b) = b.split_first_chunk::<4>().ok_or_else(bad)?;
         let (pairs, []) = b.as_chunks::<16>() else {
             return Err(bad());
@@ -126,6 +137,7 @@ impl Placed {
         }
         Ok(Placed {
             version: u64::from_be_bytes(*version),
+            done: u64::from_be_bytes(*done),
             replicas: all.by_ref().take(n).collect(),
             leaving: all.collect(),
         })
@@ -139,7 +151,7 @@ impl Placed {
         for r in on {
             let id = match r.id {
                 0 => slot(r.node) | at << SLOT_BITS,
-                id if first || self.replicas.iter().any(|h| h == r) => id,
+                id if first || self.all().any(|h| h == r) => id,
                 _ => return bad("keeps a replica that the range does not have"),
             };
             if r.id == 0 && self.leaving.iter().any(|h| h.node == r.node) {
@@ -159,12 +171,15 @@ impl Placed {
         if replicas.is_empty() || replicas.len() + self.leaving.len() > MAX_REPLICAS {
             return bad("too few or too many replicas");
         }
-        let left = self.replicas.iter().filter(|h| !replicas.contains(h));
-        let leaving: Vec<PlacedReplica> = self.leaving.iter().chain(left).copied().collect();
+        let left = self.all().filter(|h| !replicas.contains(h));
+        let leaving: Vec<PlacedReplica> = left.copied().collect();
         // Another order of the same replicas moves none.
-        let same = leaving.len() == self.leaving.len() && replicas.len() == self.replicas.len();
+        let same = replicas.len() == self.replicas.len()
+            && self.replicas.iter().all(|h| replicas.contains(h));
         Ok(Placed {
             version: if same { self.version } else { at },
+            // The founders' ranges are where the first table says.
+            done: if first { at } else { self.done },
             replicas,
             leaving,
         })
@@ -228,7 +243,8 @@ impl Db {
         }
         let mut w = self.lock_writer();
         let held = self.placement();
-        if change.after != held.version {
+        let founds = held.version == 0;
+        if change.after != held.version && (founds || !change.ranges.is_empty()) {
             return Err(Error::InvalidArgument(
                 "placement: planned against another version".into(),
             ));
@@ -251,6 +267,7 @@ impl Db {
                 }
                 (Place::On(on), Some(p)) => Some(p.with(on, version, false)?),
                 (Place::Done, Some(p)) => Some(Placed {
+                    done: p.version,
                     leaving: Vec::new(),
                     ..p.clone()
                 }),
@@ -290,6 +307,7 @@ mod tests {
             Placed::default(),
             Placed {
                 version: 9,
+                done: 7,
                 replicas: vec![r(1, 1), r(2 | 9 << SLOT_BITS, 2 | 7 << SLOT_BITS)],
                 leaving: vec![r(3, 3)],
             },
@@ -300,7 +318,7 @@ mod tests {
         }
         // More replicas than there are entries.
         let mut b = Placed::default().encode();
-        b[11] = 1;
+        b[19] = 1;
         assert!(Placed::decode(&b).is_err());
     }
 }

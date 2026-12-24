@@ -7,7 +7,8 @@ use zeta_core::{Db, DbOptions};
 use super::*;
 use MemberChange::*;
 
-/// A cluster that carries out every change to the table at once.
+/// A cluster that carries out every change to the table at once, as far as
+/// its nodes are up.
 struct Cluster {
     db: Db,
     index: u64,
@@ -46,11 +47,39 @@ impl Cluster {
             .unwrap();
         // At most one replica comes with a change, and one goes.
         for (range, x) in &self.db.placement().ranges {
-            if let Some(was) = before.ranges.get(range) {
-                let new = x.replicas.iter().filter(|r| !was.replicas.contains(r));
-                assert!(new.count() <= 1 && x.leaving.len() <= was.leaving.len() + 1);
-            }
+            let Some(was) = before.ranges.get(range) else {
+                continue;
+            };
+            let new = x.replicas.iter().filter(|r| !was.replicas.contains(r));
+            assert!(new.count() <= 1 && x.leaving.len() <= was.leaving.len() + 1);
+            // It gives none up for nothing, unless fewer are wanted or fewer
+            // nodes are left.
+            let stay = self.nodes.values().filter(|n| !n.removed && !n.lost);
+            let want = stay.count().min(before.factor as usize);
+            let (had, has) = (was.replicas.len(), x.replicas.len());
+            assert!(has >= had.min(want), "{was:?} {x:?}");
         }
+    }
+
+    /// The version that a range has carried out: its entry's, once each
+    /// new replica could get the range's data. A node that lost its data has
+    /// none of the replicas it had.
+    fn carried(&self, range: u32) -> u64 {
+        let x = &self.db.placement().ranges[&range];
+        let there = |r: &PlacedReplica| {
+            let node = self.nodes.get(&slot_of(r.id));
+            node.is_some_and(|n| n.id == r.node && (n.live || !x.is_new(r)))
+        };
+        if x.replicas.iter().all(there) {
+            x.version
+        } else {
+            0
+        }
+    }
+
+    /// The next change to the table, if the ranges do what they can.
+    fn next(&self) -> Option<PlacementChange> {
+        self.plan(|r| self.carried(r))
     }
 
     fn plan(&self, carried: impl Fn(u32) -> u64) -> Option<PlacementChange> {
@@ -61,7 +90,7 @@ impl Cluster {
     fn settle(&mut self) -> usize {
         let mut placed = 0;
         for _ in 0..10_000 {
-            let Some(c) = self.plan(|_| u64::MAX) else {
+            let Some(c) = self.next() else {
                 self.check();
                 return placed;
             };
@@ -70,6 +99,17 @@ impl Cluster {
                 Place::Done => 0,
             };
             placed += c.ranges.iter().map(new).sum::<usize>();
+            self.apply(c);
+        }
+        panic!("never settles: {:?}", self.db.placement());
+    }
+
+    /// Until nothing is left to do, with nodes that are down.
+    fn settle_down(&mut self) {
+        for _ in 0..10_000 {
+            let Some(c) = self.next() else {
+                return;
+            };
             self.apply(c);
         }
         panic!("never settles: {:?}", self.db.placement());
@@ -94,7 +134,11 @@ impl Cluster {
         let want = (t.factor as usize).min(stay.len());
         let zones: BTreeSet<&str> = stay.iter().map(|n| n.zone.as_str()).collect();
         for (range, x) in &t.ranges {
-            assert!(x.leaving.is_empty());
+            assert!(
+                x.leaving.is_empty(),
+                "range {range}: {x:?} {:?}",
+                self.nodes
+            );
             assert_eq!(x.replicas.len(), want, "range {range}: {x:?}");
             let slots: BTreeSet<u64> = x.replicas.iter().map(|r| slot_of(r.id)).collect();
             assert_eq!(slots.len(), want);
@@ -178,10 +222,10 @@ fn only_a_new_replica_leaves_a_node_that_is_down() {
     for (_, n) in c.nodes.iter_mut().filter(|(s, _)| **s == 2) {
         (n.live, n.lost) = (false, true);
     }
-    assert_eq!(c.plan(|_| u64::MAX), None);
+    assert_eq!(c.next(), None);
     c.nodes.get_mut(&1).unwrap().removed = true;
     // Range 3 is on 4, 5 and 1; ranges it shares with nobody else.
-    let change = c.plan(|_| u64::MAX).unwrap();
+    let change = c.next().unwrap();
     let (range, Place::On(on)) = &change.ranges[0] else {
         panic!("{change:?}")
     };
@@ -189,8 +233,7 @@ fn only_a_new_replica_leaves_a_node_that_is_down() {
     let to = on.iter().find(|r| r.id == 0).unwrap().node;
     assert_ne!(to, 2);
     c.apply(change);
-    let version = c.db.placement().version;
-    let carried = |r: u32| if r == range { version - 1 } else { u64::MAX };
+    let carried = |_| 0;
     let waits = |p: Option<PlacementChange>| p.is_none_or(|p| p.ranges[0].0 != range);
     assert!(waits(c.plan(carried)));
     let n = c.nodes.get_mut(&to).unwrap();
@@ -202,8 +245,109 @@ fn only_a_new_replica_leaves_a_node_that_is_down() {
     assert_eq!(change.ranges[0].0, range);
     c.apply(change);
     let x = &c.db.placement().ranges[&range];
-    assert!(x.replicas.iter().all(|r| slot_of(r.id) != to));
-    assert_eq!(x.leaving.len(), 2);
+    // The replica that was to go still has the range, so it stays for now.
+    assert!(x.replicas.contains(&PlacedReplica { id: 1, node: 1 }));
+    assert_eq!(x.leaving.len(), 1);
+    assert_eq!(slot_of(x.leaving[0].id), to);
+    c.settle_down();
+    let x = &c.db.placement().ranges[&range];
+    assert!(x.replicas.iter().all(|r| ![1, to].contains(&slot_of(r.id))));
+}
+
+/// A move to a node that is lost is undone, and leaves the range with the
+/// replicas it had.
+// spec: R-PART-7, R-HA-5
+#[test]
+fn a_move_that_fails_is_undone() {
+    let mut c = Cluster::new(1, &[""; 3], 3);
+    let was = c.db.placement().ranges[&1].replicas.clone();
+    c.nodes.insert(4, node(4 | 9 << SLOT_BITS, ""));
+    let on = |c: &Cluster| {
+        let x = c.db.placement().ranges[&1].clone();
+        let mut on: Vec<u64> = x.replicas.iter().map(|r| slot_of(r.id)).collect();
+        on.sort_unstable();
+        (on, x)
+    };
+    let mut on_four = was.clone();
+    on_four[2] = PlacedReplica {
+        id: 0,
+        node: 4 | 9 << SLOT_BITS,
+    };
+    c.apply(PlacementChange {
+        after: c.db.placement().version,
+        factor: None,
+        ranges: vec![(1, Place::On(on_four))],
+    });
+    let x = c.db.placement().ranges[&1].clone();
+    let left = x.leaving[0];
+    let down = |c: &mut Cluster, slot: u64| {
+        let n = c.nodes.get_mut(&slot).unwrap();
+        (n.live, n.lost) = (false, true);
+    };
+    down(&mut c, 4);
+    // Not while the one that left cannot come back either: it is waited for.
+    c.nodes.get_mut(&slot_of(left.id)).unwrap().live = false;
+    assert_eq!(c.next(), None);
+    c.nodes.get_mut(&slot_of(left.id)).unwrap().live = true;
+    c.settle_down();
+    let (slots, x) = on(&c);
+    assert_eq!(slots, [1, 2, 3]);
+    assert!(was.iter().all(|r| x.replicas.contains(r)), "the same ones");
+}
+
+/// A new replica on a node that never returns does not hold up its range, even
+/// if the range's entry changed since. One that held the range is waited for,
+/// whatever its leader last announced.
+// spec: R-PART-7, R-HA-5
+#[test]
+fn a_replica_is_new_until_its_range_is_done() {
+    let mut c = Cluster::new(1, &[""; 3], 3);
+    c.nodes.insert(4, node(4, ""));
+    c.nodes.get_mut(&3).unwrap().removed = true;
+    let first = c.next().unwrap();
+    c.apply(first);
+    let has = |c: &Cluster, slot: u64| {
+        let x = c.db.placement().ranges[&1].clone();
+        x.replicas.iter().any(|r| slot_of(r.id) == slot)
+    };
+    assert!(has(&c, 4));
+    // Before it is done, node 1 loses its data, and gets another replica.
+    let n = c.nodes.get_mut(&4).unwrap();
+    n.live = false;
+    c.nodes.get_mut(&1).unwrap().id = 1 | 7 << SLOT_BITS;
+    let second = c.next().unwrap();
+    c.apply(second);
+    assert_eq!(c.next(), None, "node 4 may be back soon");
+    c.nodes.get_mut(&4).unwrap().lost = true;
+    c.nodes.insert(5, node(5, ""));
+    c.settle_down();
+    assert!(!has(&c, 4) && has(&c, 5));
+
+    // Node 5 took part. Nothing is known of the range now, as after a change
+    // of leader, and node 5 is down.
+    let n = c.nodes.get_mut(&5).unwrap();
+    (n.live, n.lost) = (false, true);
+    assert_eq!(c.plan(|_| 0), None);
+}
+
+/// Fewer replicas are wanted: those on nodes that are down go first.
+// spec: R-HA-1, R-PART-7
+#[test]
+fn a_lower_factor_keeps_the_live_replicas() {
+    let mut c = Cluster::new(1, &[""; 5], 5);
+    for slot in [2, 4] {
+        c.nodes.get_mut(&slot).unwrap().live = false;
+    }
+    c.apply(PlacementChange {
+        after: 0,
+        factor: Some(3),
+        ranges: Vec::new(),
+    });
+    c.settle_down();
+    let x = c.db.placement().ranges[&1].clone();
+    let mut on: Vec<u64> = x.replicas.iter().map(|r| r.id).collect();
+    on.sort_unstable();
+    assert_eq!(on, [1, 3, 5]);
 }
 
 /// Whatever happens to the nodes, the table settles, and is as even as they
@@ -213,7 +357,7 @@ fn only_a_new_replica_leaves_a_node_that_is_down() {
 fn placement_settles_whatever_comes() {
     let mut rng = SimRng::new(11);
     let mut below = |n: u64| rng.below(n as usize) as u64;
-    for _ in 0..150 {
+    for _ in 0..2000 {
         let zones = ["a", "b", "c"];
         let zoned = below(2) == 0;
         let zone = |i: u64| if zoned { zones[(i % 3) as usize] } else { "" };
@@ -225,10 +369,20 @@ fn placement_settles_whatever_comes() {
             let slot = 1 + below(c.nodes.len() as u64);
             let left = c.nodes.values().filter(|n| !n.removed).count();
             let x = c.nodes.get_mut(&slot).unwrap();
-            match below(4) {
+            match below(7) {
                 0 if left > 1 => x.removed = true,
                 1 => x.removed = false,
                 2 => x.id = slot | (1 + below(1 << 20)) << SLOT_BITS,
+                3 => (x.live, x.lost) = (false, below(2) == 0),
+                4 => (x.live, x.lost) = (true, false),
+                5 => {
+                    let factor = Some(1 + below(5) as u32);
+                    c.apply(PlacementChange {
+                        after: 0,
+                        factor,
+                        ranges: Vec::new(),
+                    });
+                }
                 _ => {
                     let slot = c.nodes.len() as u64 + 1;
                     c.nodes
@@ -237,10 +391,18 @@ fn placement_settles_whatever_comes() {
             }
             // Some of the way, then something else happens.
             for _ in 0..below(6) {
-                if let Some(p) = c.plan(|_| u64::MAX) {
+                if let Some(p) = c.next() {
                     c.apply(p);
                 }
             }
+        }
+        // With nodes down, and then with all of them.
+        for n in c.nodes.values_mut().filter(|n| !n.live) {
+            n.lost = true;
+        }
+        c.settle_down();
+        for n in c.nodes.values_mut() {
+            (n.live, n.lost) = (true, false);
         }
         if zoned && c.nodes.values().filter(|n| !n.removed).count() < 6 {
             continue; // A zone may have too few nodes left to check.
@@ -258,6 +420,7 @@ fn a_range_moves_one_change_at_a_time() {
     let new = 5 | 40 << SLOT_BITS;
     let placed = |on: &[u64], version| Placed {
         version,
+        done: 0,
         replicas: on.iter().map(|&i| r(i)).collect(),
         leaving: Vec::new(),
     };
@@ -275,6 +438,14 @@ fn a_range_moves_one_change_at_a_time() {
     assert_eq!(plan(&to, 41, all, &[], 1, &[], &[]), None, "an older table");
     assert_eq!(plan(&to, 40, all, &[new], 1, &[], &[new]), None);
     assert_eq!(plan(&to, 40, all, &[new], 1, &[new], &[]), None);
+    // A learner that is down, or a node without an address, holds up no other.
+    let six = 6 | 41 << SLOT_BITS;
+    let two = placed(&[1, new, 9 | 41 << SLOT_BITS, six], 41);
+    assert_eq!(plan(&two, 41, all, &[new], 1, &[], &[new]), None);
+    assert_eq!(
+        plan(&two, 41, all, &[new], 1, &[new], &[]),
+        change(AddLearner(six))
+    );
     assert_eq!(
         plan(&to, 40, all, &[new], 1, &[], &[]),
         change(Promote(new))
@@ -312,6 +483,7 @@ fn a_node_holds_what_the_table_says() {
     let (me, id) = (2 | 7 << SLOT_BITS, 2 | 40 << SLOT_BITS);
     let named = Placed {
         version: 40,
+        done: 0,
         replicas: vec![
             PlacedReplica { id: 1, node: 1 },
             PlacedReplica { id, node: me },

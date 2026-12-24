@@ -8070,3 +8070,40 @@ two election timeouts, or it would take nodes for down that it has not heard fro
 yet, and place replicas on the few it has. A node with a replica that was only just
 placed there counts as lost after 60 s: a restart takes less, and as the replica
 never held the range, being wrong costs one more copy. Neither is a setting.
+
+## E-0265 · 2026-12-24 · Discovery · A failed move cost a range a replica that was fine
+
+Affects: R-PART-7, R-REPL-3, R-REPL-4, R-HA-5. Corrects parts of E-0263. Changes the
+stored table of placements.
+
+A review of E-0263 found three cases in which moving left a range worse off than
+staying would have. None loses data; each leaves it one failure closer to stopping.
+
+- **A move to a node that then died gave up the replica it was to replace.** A
+  node that still held a leaving replica could get no other, so with no other node
+  left the range made do with one fewer, and deleted a complete copy. Now such a
+  move is undone: the leaving replica is named again, under its old id. That is
+  safe, unlike a new replica in its place, since its node still has its log and
+  its votes, whether or not the range's members have already dropped it.
+- **A new replica on a dead node was waited for if the entry changed again.** "New"
+  meant placed by the latest change, and the next change to the entry made it old.
+- **A replica could count as new again** after the meta range changed its leader,
+  since what each range had carried out was only in the leader's memory.
+
+The last two have one cause. The table now records the version that each range
+last carried out, also when nothing was leaving, and a replica is new if it was
+placed since. What the leaders announce only triggers that record.
+
+A learner that is down, or a node without an address, no longer holds up the
+range's other missing replicas either.
+
+**A replica on a removed node stays until the move under way is done**, as it
+still works. Replacing it at once let two such replicas take each other's place
+for ever, which a random test of the planner found. The same test found two
+ranges in the middle of moves that each waited for the node busy with the other's
+replica, so such a range no longer waits for a node that takes up only one.
+
+When fewer replicas are wanted, one on a node that is down goes first.
+
+The simulation left these cases out: no disk was lost during a move, no node
+stayed away for long, and none had a zone. It has all three now.

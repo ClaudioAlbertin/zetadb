@@ -922,6 +922,10 @@ impl Sim {
                     }
                 }
                 n.restart_at = self.now + rng.range(50, 1500);
+                // Some are away for longer than it takes to be lost.
+                if self.moving.as_mut().is_some_and(|r| r.chance(1, 8)) {
+                    n.restart_at += 2500;
+                }
                 n.carried.clear();
                 n.heard.clear();
                 if self.can_lose_a_disk(i) {
@@ -1119,41 +1123,43 @@ impl Sim {
         out
     }
 
-    /// Node `i`, down, may lose its disk only where the others have all it
-    /// acknowledged: a range must never lose a majority.
+    /// Node `i`, down, may lose its disk only where no range loses its
+    /// majority by it: as far as any other node knows, each range has three
+    /// voters or more, and all but this node's have what they acknowledged.
+    /// Replicas may be on the move.
     fn can_lose_a_disk(&mut self, i: usize) -> bool {
         if !self.clients_on || self.moving.as_mut().is_none_or(|r| !r.chance(1, 2)) {
             return false;
         }
         let table = self.table();
-        let node = &self.nodes[i];
-        // Every other node of these holds its replica, and knows the range
-        // to be on these and no others; and they are a majority.
-        let whole = |range: u32, mut on: Vec<u64>, nodes: Vec<u64>| {
-            on.sort_unstable();
-            let others = self.nodes.iter().filter(|n| n.id != node.id);
-            let (mut holds, mut want) = (0, nodes.len());
-            want -= usize::from(nodes.contains(&node.id));
-            for n in others.filter(|n| nodes.contains(&n.id)) {
-                let x = n.store.as_ref().unwrap().replica(range).unwrap();
-                let (voters, learners) = x.conf();
-                let mut all = [voters, learners].concat();
-                all.sort_unstable();
-                holds += usize::from(on.contains(&x.id()) && all == on);
-            }
-            holds == want && want * 2 > nodes.len()
+        let slot = i as u64 + 1;
+        let others = || self.nodes.iter().enumerate().filter(move |(j, _)| *j != i);
+        if table.version == 0 || others().any(|(_, n)| n.store.is_none()) {
+            return false;
+        }
+        let holds = |range: u32, id: u64| {
+            let n = &self.nodes[slot_of(id) as usize - 1];
+            let x = n.store.as_ref().map(|s| s.replica(range).unwrap());
+            x.is_some_and(|x| x.id() == id)
         };
-        let ids: Vec<u64> = self.nodes.iter().map(|n| n.id).collect();
-        table.version > 0
-            && whole(0, ids.clone(), ids)
-            && table.ranges.iter().all(|(r, p)| {
-                let on = p.replicas.iter().map(|r| r.id).collect();
-                let nodes = p.replicas.iter().map(|r| r.node).collect();
-                p.leaving.is_empty() && whole(*r, on, nodes)
+        let whole = |range: u32| {
+            others().all(|(_, n)| {
+                let (id, voters) = {
+                    let x = n.store.as_ref().unwrap().replica(range).unwrap();
+                    (x.id(), x.conf().0)
+                };
+                let there = |&id: &u64| slot_of(id) == slot || holds(range, id);
+                id == 0 || voters.len() >= 3 && voters.iter().all(there)
             })
+        };
+        // The factor may be about to be lower.
+        table.ranges.values().all(|p| p.replicas.len() >= 3) && ALL_RANGES.into_iter().all(whole)
     }
 
     fn lose_disk(&mut self, i: usize) {
+        if self.table().ranges.values().any(|p| p.done != p.version) {
+            self.stat("disks lost during a move");
+        }
         let rng = self.moving.as_mut().unwrap();
         let n = &mut self.nodes[i];
         let shared = n.log_vfs.same(&n.vfs);
@@ -1179,6 +1185,7 @@ impl Sim {
         }
         let now = self.now;
         let slots = self.count();
+        let zones = (self.seed / 2).is_multiple_of(2).then_some(["a", "b", "c"]);
         let ids: BTreeMap<u64, u64> = (self.nodes.iter()).map(|n| (slot_of(n.id), n.id)).collect();
         let drained: Vec<bool> = self.nodes.iter().map(|n| n.drained).collect();
         let mut told = Vec::new();
@@ -1234,7 +1241,9 @@ impl Sim {
                 }
                 let info = placement::Node {
                     id,
-                    zone: String::new(),
+                    zone: zones
+                        .map(|z| z[slot as usize % 3].to_string())
+                        .unwrap_or_default(),
                     removed: drained[(slot - 1) as usize],
                     live,
                     lost: now - *heard > 700,

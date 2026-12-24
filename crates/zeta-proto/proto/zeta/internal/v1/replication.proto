@@ -81,7 +81,8 @@ message PlacementChange {
 
 message RangePlacement {
   uint32 range = 1;
-  // The replicas the range is to have; none says that those leaving are out.
+  // The replicas the range is to have; none says that it has them, and that
+  // those leaving are out.
   repeated PlacedReplica replicas = 2;
 }
 
