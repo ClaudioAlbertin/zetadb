@@ -605,8 +605,16 @@ func TestFailover(t *testing.T) {
 	for _, k := range ks {
 		ok(t, c.CreateKeyspace(ctx, k))
 	}
-	if n := must(c.Admin().Nodes(ctx))(t); len(n) != 3 || n[0].Replicas == 0 {
-		t.Fatalf("%+v", n)
+	// The leader places the replicas a moment after the cluster has formed.
+	for i := 0; ; i++ {
+		n := must(c.Admin().Nodes(ctx))(t)
+		if len(n) == 3 && n[0].Replicas > 0 {
+			break
+		}
+		if i == 3000 {
+			t.Fatalf("%+v", n)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	ok(t, c.Admin().SetReplicationFactor(ctx, 4))
 	if n := must(c.Admin().ReplicationFactor(ctx))(t); n != 4 {
