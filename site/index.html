@@ -273,19 +273,27 @@ details .in{padding:20px 22px 22px}
 
 
 /* engineering */
-.eng{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 32px;margin-top:36px}
-.eng h4{grid-column:1/-1;margin:0;padding-top:18px;border-top:1px solid var(--line);font:500 13px var(--mono);color:var(--acc)}
-.eng div{padding:12px 0 30px}
-.eng b{display:block;margin-bottom:4px;font-weight:600;font-size:17px;line-height:1.35}.eng span{display:block;font-size:15px;color:var(--mute)}
-.dst{margin-top:6px;padding:26px 28px 28px;border:1px solid rgba(76,111,255,.45);border-radius:14px;background:linear-gradient(rgba(76,111,255,.1),rgba(76,111,255,.03))}
-.dst h3{font-size:20px;margin-bottom:8px}
-.dst p{max-width:48em;color:var(--mute);font-size:16px}
-.dst ul{list-style:none;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 28px;margin:20px 0 0;padding:0}
-.dst li{font-size:14.5px;color:var(--mute)}
-.dst li b{display:block;font-weight:600;font-size:15.5px;margin-bottom:3px;color:var(--paper)}
-@media(max-width:760px){.dst ul{grid-template-columns:1fr}.dst{padding:20px 18px 22px}}
-@media(max-width:760px){.eng{grid-template-columns:1fr}.eng div{padding:10px 0}.eng h4:not(:first-child){margin-top:14px}.dst{margin-top:24px}}
-.stack{font:400 13px var(--mono);color:var(--dim);margin-top:28px}
+.prin{display:grid;grid-template-columns:repeat(6,1fr);gap:22px 16px;margin-top:36px}
+.prin>div{grid-column:span 2}
+.prin>div:nth-child(4),.prin>div:nth-child(5){grid-column:span 3}
+.prin>.dst{grid-column:1/-1;margin-top:8px;padding:24px 26px;border:1px solid rgba(76,111,255,.45);border-radius:12px;background:linear-gradient(rgba(76,111,255,.09),rgba(76,111,255,.02))}
+.dst b{font-size:19px}
+.dst p{font-size:15px;color:var(--mute);max-width:52em;margin-top:8px}
+.dst ul{list-style:none;padding:0;display:grid;grid-template-columns:repeat(3,1fr);gap:14px 24px;margin-top:18px}
+.dst li{font-size:14px;color:var(--mute);padding-top:10px;border-top:1px solid rgba(76,111,255,.3)}
+.dst li b{display:block;font-size:14.5px;font-weight:500;color:var(--paper);margin-bottom:2px}
+@media(max-width:860px){.prin{grid-template-columns:1fr 1fr}.prin>div,.prin>div:nth-child(4),.prin>div:nth-child(5){grid-column:span 1}.dst ul{grid-template-columns:1fr}}
+@media(max-width:560px){.prin{grid-template-columns:1fr}}
+.prin div{padding-top:16px;border-top:1px solid var(--line)}
+.prin b{display:block;font:600 16px var(--sans);margin-bottom:4px}
+.prin span{font-size:14.5px;color:var(--mute)}
+.stack{font:400 13px var(--mono);color:var(--dim);margin-top:56px}
+.eng{display:grid;grid-template-columns:repeat(2,1fr);gap:0 44px;margin-top:8px}
+.eng h4{grid-column:1/-1;font:500 12px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--acc);margin:30px 0 4px}
+@media(max-width:760px){.eng{grid-template-columns:1fr}}
+.eng div{padding:15px 0;border-top:1px solid var(--line)}
+.eng b{font:600 15.5px var(--sans);display:block;margin-bottom:2px}
+.eng span{color:var(--mute);font-size:14.5px}
 
 .more{font-size:14.5px;color:var(--mute);margin-top:24px}
 .more a{color:var(--paper);text-decoration-color:rgba(76,111,255,.6);text-underline-offset:3px}
@@ -597,32 +605,36 @@ for ev, err := range sub.Events(ctx) {
 
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
-  <h2>How Zeta works.</h2>
-  <div class="eng">
-    <h4>Your data</h4>
-    <div><b>Strong consistency</b><span>Once a write is confirmed, every read sees it, including lookups by index. If slightly older data is good enough, you can choose that per request.</span></div>
-    <div><b>Transactions across any records</b><span>A transaction can change any records together, in any keyspace and on any node. You don't have to design your keys around what needs to change together.</span></div>
-    <div><b>Proven consensus</b><span>Zeta uses Raft and confirms a write once a majority of nodes has it on disk. The implementation is raft-rs, which also runs in TiKV.</span></div>
-    <h4>Building on it</h4>
-    <div><b>Fast writes and transactions</b><span>Transactions are non-interactive: you send them as one request, so a slow client never holds locks that block others. Writes can use optimistic locking, and only go through if the record hasn't changed since you read it.</span></div>
-    <div><b>Change data capture</b><span>Subscribe to get the current data, followed by changes as they happen. Consumers store their own position, so there's no replication slot that fills up your disk when one of them stops.</span></div>
-    <div><b>No migrations</b><span>Zeta doesn't look inside your values, so adding a field is only a change in your code. A new index is ready right away, and your application fills it.</span></div>
-    <h4>Running it</h4>
-    <div><b>Single binary, Kubernetes native</b><span>Every node runs the same program, and there's nothing else to install. On Kubernetes, you deploy a Helm chart and the nodes find each other.</span></div>
-    <div><b>No configuration needed</b><span>The defaults are meant to be used. There are settings, for example for the cache size, but you don't need to change any of them to get started.</span></div>
-    <div><b>Predictable performance</b><span>Many incidents start by accident: a missing index, a changed query plan, autovacuum at a bad time. Zeta has no query planner, every read uses a key or an index, and background work is kept within limits.</span></div>
+  <h2>The principles behind it.</h2>
+  <div class="prin">
+    <div><b>Keep it simple</b><span>Fewer moving parts: fewer stalls, fewer bugs, less to tune.</span></div>
+    <div><b>Predictable over peak</b><span>A steady p99.9 beats a faster average.</span></div>
+    <div><b>Bounded everything</b><span>Every queue and retry has a limit. Overload is refused, never absorbed.</span></div>
+    <div><b>Explicit over magic</b><span>Clients name the key, the consistency and the transaction. The server never guesses.</span></div>
+    <div><b>Built for performance</b><span>Layout, copies, allocations, round trips and disk syncs are designed for speed up front.</span></div>
+    <div class="dst"><b>Testable by construction: deterministic simulation</b>
+      <p>Time, disk, network and randomness all reach the code through interfaces. So the real database, not a model of it, runs a whole cluster inside one process, on simulated time. A single seed drives every random choice: the same seed always produces the same run, step for step. A rare failure in a distributed system becomes a bug that replays exactly, every time, until it's fixed.</p>
+      <ul>
+        <li><b>It breaks everything</b>Crashes in the middle of a write, half-written disk blocks, failed I/O, lost, duplicated and delayed messages, network splits, drifting clocks.</li>
+        <li><b>It checks everything</b>After every run: no confirmed write lost, no stale read, every copy identical, and every result matching a simple reference model.</li>
+        <li><b>Again and again</b>Every change runs many seeds, and longer runs thousands: far more combinations of failures than a test cluster would meet. Every seed that ever found a bug runs every time.</li>
+      </ul></div>
   </div>
-  <div class="dst">
-    <h3>Deterministic simulation testing</h3>
-    <p>Our tests run a whole Zeta cluster inside a single process, using the real code on a simulated network, disk and clock. Everything that happens in a run is decided by one random seed.</p>
-    <ul>
-      <li><b>What we simulate</b>Crashes in the middle of a write, damaged disk blocks, lost and delayed messages, network splits, and clocks that drift apart.</li>
-      <li><b>What we check</b>No confirmed write is lost, no read is out of date, all copies are identical, and every result matches a much simpler model of the database.</li>
-      <li><b>Why it helps</b>Problems like these are rare and hard to reproduce. Here, the same seed always repeats the same run exactly.</li>
-    </ul>
+
+  <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
+  <div class="eng">
+    <h4>Replication</h4>
+    <div><b>Multi-Raft</b><span>Every range is its own Raft group with its own leader, so leadership spreads over all nodes.</span></div>
+    <div><b>Lease reads</b><span>Leaders serve strong reads from a lease, with no network round trip.</span></div>
+    <div><b>No clock service</b><span>Hybrid logical clocks make cross-range transactions serializable without atomic clocks or a timestamp oracle.</span></div>
+    <div><b>Follower reads</b><span>Closed timestamps let any fresh-enough copy serve relaxed and point-in-time reads.</span></div>
+    <h4>Storage</h4>
+    <div><b>Its own LSM engine</b><span>About twice RocksDB's write rate in our tests. Large values live in blob files, so compaction moves keys, not values.</span></div>
+    <div><b>One log</b><span>The replication log is also the write-ahead log, so data reaches disk once.</span></div>
+    <div><b>MVCC</b><span>Versions carry commit timestamps, which make snapshots and point-in-time reads cheap.</span></div>
+    <div><b>Ordered keys</b><span>Typed tuples encode to bytes that sort correctly, scanned by plain byte comparison.</span></div>
   </div>
   <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/EVOLUTION.md">every decision and why</a>.</p>
-  <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
 </div></section>
 
 <section id="status"><div class="wrap">
@@ -823,7 +835,7 @@ for ev, err := range sub.Events(ctx) {
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.08});
-    $$('.card,.pf,.lab,.mini div,.perf,.eng div,.dst').forEach(function(e){e.classList.add('rv');io.observe(e)})}
+    $$('.card,.pf,.lab,.prin div,.eng div,.mini div,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
 </body>
