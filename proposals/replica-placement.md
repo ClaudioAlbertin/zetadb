@@ -222,11 +222,11 @@ Helm chart, `zeta` command, metrics and user docs change in the stage that
 changes them.
 
 Before stage 3, which changes members far more often than anything does now,
-three open problems need an answer: the simulator seed where a node misses a
-membership change, not yet investigated (T-089 of 2026-12-21); the failure
-after a removal with `--ack memory` (T-091), which already waits for the
-owner; and simulator cases for the open raft-rs panics on removing members
-(T-007).
+three open problems needed an answer. Two are solved (E-0253): the simulator
+seed where a node seemed to miss a membership change, and the failures after a
+removal with `--ack memory` that the simulator caused itself. What is left are
+simulator cases for the open raft-rs panics on removing members (T-007), and
+whether a removed node can still win an election with `--ack memory` (T-117).
 
 ## 6. Questions for the owner, answered as proposed
 

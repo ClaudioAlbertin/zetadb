@@ -7731,3 +7731,39 @@ of its state. The index is now always that of the members it is stored with.
 The tests cut an install short after each number of I/O operations per file,
 and check that some cut fell between the members and the state. The simulator
 never found it: its nodes crash between steps, never within an install.
+
+## E-0253 · 2026-12-24 · Fix · A recovering node gives up on a leader it no longer hears; the simulator watches what a node lacks
+
+Affects: E-0189, E-0200, R-STOR-3, R-HA-3. Human-approved. Only
+`--ack memory`.
+
+**A group could stay without a leader for good.** A node back from an unclean
+stop neither votes nor campaigns until a leader has confirmed its log, or it
+has had no leader for ten election timeouts. It counted those only while it
+knew of no leader. Raft forgets a leader when the election timer ends, and
+recovery holds that timer back. So a node that heard one message from a leader
+that then died for good waited for it forever, and with two of three voters
+left, nobody was elected. It now counts from the last append or heartbeat.
+
+A stall of the node itself counts as one tick, since what the leader sent
+meanwhile is still waiting to be read.
+
+**The cost.** A recovering node cut off from a leader that lives gives up as
+well, and may then vote with a log that lacks what it forgot. With three
+voters, writes are lost only if a second node fails before the first is
+reached again, which `--ack memory` never survived (E-0189). With two left
+after a removal, one failure might be enough, as before (T-117).
+
+**The simulator took giving up for having recovered.** It lets no second node
+fail while one may lack entries it acknowledged, but asked `recovering()`,
+which the timeout ends. So it later failed the only node that still held them,
+and reported the loss as a bug. It now asks `Replica::lacking()`, which ends
+only with an election, or once a leader has confirmed the log that has
+committed an entry of its own term: a new leader may not know yet how much
+is committed. A removed slot no longer counts, once the nodes left know that it
+is out; it would block every other fault for the rest of a run. With two voters
+left, a node that lacks something is not cut off (T-117).
+
+Eight seeds of the extended tier failed for one of the two reasons, or most
+likely did (T-091, T-093). None is a regression test: the simulator has changed
+since, and all pass today without the fix too. Direct tests take their place.

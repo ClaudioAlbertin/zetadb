@@ -972,7 +972,7 @@ Requirements, whatever the design:
     records that it did. A node that starts without that record (a
     crash, an OOM kill, a power loss) neither votes nor campaigns until
     its leader's appends have confirmed its log through that leader's
-    commit index, or until ten election timeouts pass with no leader;
+    commit index, or until it has heard from no leader for ten election timeouts;
     until then it is not ready. A node's log is at most about 1280 log
     batches ahead of its disk (a queue of 1024 and the batch being
     written), whose bytes `zeta_log_unsynced_bytes` reports. What a failure can

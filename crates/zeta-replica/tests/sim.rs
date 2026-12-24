@@ -909,18 +909,19 @@ impl Sim {
             || voters.iter().filter(|&&v| v != me).all(|&v| {
                 self.nodes
                     .iter()
-                    .any(|o| o.id == v && o.replica.as_ref().is_some_and(|r| !r.recovering()))
+                    .any(|o| o.id == v && o.replica.as_ref().is_some_and(|r| !r.lacking()))
             }) && self
                 .nodes
                 .iter()
-                .filter(|o| o.id != me)
-                .all(|o| o.replica.as_ref().is_some_and(|r| !r.recovering()))
+                .filter(|o| o.id != me && !self.out(slot_of(o.id)))
+                .all(|o| o.replica.as_ref().is_some_and(|r| !r.lacking()))
                 && self.isolated.is_none_or(|(slot, _)| slot == id);
         let n = &mut self.nodes[(id - 1) as usize];
-        // Still recovering: like the server, which records a clean stop
-        // only once its replicas have recovered, it starts forgetful again.
-        let recovering = n.replica.as_ref().is_some_and(|r| r.recovering());
-        n.forgetful = recovering || (memory && may_forget);
+        // Still lacking what it forgot: it starts forgetful again, which
+        // also tells the gates below. The server does so only while its
+        // replicas recover: once that timed out, it records a clean stop.
+        let lacking = n.replica.as_ref().is_some_and(|r| r.lacking());
+        n.forgetful = lacking || (memory && may_forget);
         n.replica = None;
         if let Some(w) = n.writer.take() {
             if may_forget {
@@ -1024,10 +1025,10 @@ impl Sim {
         // for any forgetful node to recover, as unclean stops do (E-0189).
         if self.membership
             && self.rng.chance(1, 4000)
-            && self
-                .nodes
-                .iter()
-                .all(|n| n.replica.as_ref().is_some_and(|r| !r.recovering()))
+            && self.nodes.iter().all(|n| {
+                let r = n.replica.as_ref();
+                r.is_some_and(|r| !r.lacking() || self.out(slot_of(n.id)))
+            })
             && self.members_settled()
         {
             // Once a slot is removed, the two left cannot lose a disk
@@ -1068,7 +1069,8 @@ impl Sim {
             None if self.rng.chance(1, 2000) => {
                 let id = self.rng.range(1, NODES + 1);
                 let until = self.now + self.rng.range(50, 2000);
-                if !self.recovering_besides(id) {
+                let alone = self.removed_any() && self.lacking(id);
+                if !self.recovering_besides(id) && !alone {
                     self.isolated = Some((id, until));
                     self.stats.partitions += 1;
                 }
@@ -1095,17 +1097,40 @@ impl Sim {
         })
     }
 
-    /// With `Ack::Memory`: whether a node other than `slot` is recovering
-    /// from an unclean stop, or down after one. Then `slot` must not fail,
-    /// stall or be cut off: a recovering node
-    /// gives up waiting after a while, and if the node that held what it
-    /// forgot is down then, a majority has failed and writes may be lost
-    /// (E-0189). Unclean stops are permitted only within that promise.
+    /// With `Ack::Memory`: whether a node other than `slot` may lack what it
+    /// forgot in an unclean stop, or is down after one. Then `slot` must not
+    /// fail, stall or be cut off: a recovering node gives up waiting after a
+    /// while, and if the node that held what it forgot is down then, or
+    /// fails later, a majority has failed and writes may be lost (E-0189,
+    /// E-0253). Unclean stops are permitted only within that promise.
     fn recovering_besides(&self, slot: u64) -> bool {
         acks_memory(self.seed)
             && self.nodes.iter().enumerate().any(|(i, n)| {
-                i as u64 + 1 != slot && n.replica.as_ref().map_or(n.forgetful, |r| r.recovering())
+                let s = i as u64 + 1;
+                s != slot && !self.out(s) && n.replica.as_ref().map_or(n.forgetful, |r| r.lacking())
             })
+    }
+
+    /// Whether `slot` was removed and every node left has applied that:
+    /// nobody writes to it any more, so what it lacks no longer matters.
+    fn out(&self, slot: u64) -> bool {
+        let without = |r: &Replica| {
+            let (voters, learners) = r.conf();
+            !voters.iter().chain(&learners).any(|&v| slot_of(v) == slot)
+        };
+        self.removed_out
+            && slot == REMOVED
+            && (self.nodes.iter().filter(|n| slot_of(n.id) != slot))
+                .all(|n| n.replica.as_ref().is_some_and(without))
+    }
+
+    /// With `Ack::Memory`: whether node `slot` itself may lack what it
+    /// forgot. With two voters left it is not cut off then: it would give
+    /// up waiting for the only other one, and could help the removed node
+    /// win an election (T-117).
+    fn lacking(&self, slot: u64) -> bool {
+        let n = &self.nodes[(slot - 1) as usize];
+        acks_memory(self.seed) && n.replica.as_ref().map_or(n.forgetful, |r| r.lacking())
     }
 
     /// Lose every disk of node `slot`: it comes back with an empty state
@@ -2626,6 +2651,101 @@ fn crash_after_a_write(cut_leader: bool) {
     eprintln!("leader cut off: {cut_leader}; ran {ran}, the follower forgot the write in {lost}");
     if std::env::var("ZETA_SEED").is_err() {
         assert!(lost > 0, "no forgetful follower forgot the write");
+    }
+}
+
+/// `Ack::Memory`: a node back from an unclean stop hears its leader, which
+/// then dies for good before it has confirmed the node's log. The two voters
+/// left must elect a leader: once, the node waited for the dead one forever,
+/// and neither voted nor campaigned (E-0253).
+// spec: R-HA-3, R-STOR-3, R-VER-6
+#[test]
+fn a_recovering_node_gives_up_on_a_leader_that_died() {
+    let seeds = match std::env::var("ZETA_SEED") {
+        Ok(_) => seeds(1),
+        Err(_) => (seed_base()..seed_base() + 64 * scale())
+            .filter(|&s| acks_memory(s))
+            .collect(),
+    };
+    let mut ran = 0;
+    for seed in seeds {
+        let mut sim = Sim::new(seed);
+        sim.faults = false;
+        sim.create_schema();
+        let leader = |sim: &Sim| {
+            (1..=NODES).find(|id| {
+                let r = sim.nodes[(*id - 1) as usize].replica.as_ref();
+                r.is_some_and(|r| r.is_leader())
+            })
+        };
+        // Clients write on, so that the leader is ahead of the node.
+        for _ in 0..3000 {
+            sim.step();
+        }
+        let l = leader(&sim).unwrap_or_else(|| panic!("seed {seed}: no leader"));
+        let a = l % NODES + 1;
+        {
+            let n = &mut sim.nodes[(a - 1) as usize];
+            n.replica = None;
+            n.writer = None;
+            n.batch.clear();
+            n.deferred_reads.clear();
+            n.stalled_until = 0;
+            n.missed_ticks = 0;
+            n.forgetful = true;
+            n.restart_at = sim.now + 20;
+        }
+        let mut heard = false;
+        for _ in 0..2000 {
+            sim.step();
+            let r = sim.nodes[(a - 1) as usize].replica.as_ref();
+            if r.is_some_and(|r| r.leader_id() != 0) {
+                heard = true;
+                break;
+            }
+        }
+        assert!(heard, "seed {seed}: never heard its leader");
+        let r = sim.nodes[(l - 1) as usize].replica.as_ref().unwrap();
+        let committed = r.committed();
+        let b = 6 - a - l;
+        let r = sim.nodes[(b - 1) as usize].replica.as_ref().unwrap();
+        if r.last_index() < committed {
+            continue; // only the leader and the node had it: it may be lost
+        }
+        // Nothing it sent arrives any more either.
+        sim.isolated = Some((l, u64::MAX));
+        let n = &mut sim.nodes[(l - 1) as usize];
+        (n.replica, n.writer) = (None, None);
+        n.batch.clear();
+        n.deferred_reads.clear();
+        n.restart_at = u64::MAX;
+        // The node takes in what it heard on its next tick.
+        for _ in 0..2 * TICK_MS {
+            sim.step();
+        }
+        let r = sim.nodes[(a - 1) as usize].replica.as_ref();
+        if !r.is_some_and(|r| r.recovering()) {
+            continue; // confirmed by the first message
+        }
+        ran += 1;
+        // Ten election timeouts to give up, and some elections.
+        let until = sim.now + 30 * 10 * TICK_MS;
+        let mut gave_up = false;
+        while sim.now < until && leader(&sim).is_none() {
+            sim.step();
+            let r = sim.nodes[(a - 1) as usize].replica.as_ref();
+            if let Some(r) = r.filter(|r| !gave_up && !r.recovering()) {
+                gave_up = true;
+                // It votes, but has not got back what it forgot: the fault
+                // gates must go on treating it so.
+                assert!(r.lacking(), "seed {seed}: taken for recovered");
+            }
+        }
+        assert!(leader(&sim).is_some(), "seed {seed}: no leader came");
+    }
+    eprintln!("the leader died unheard in {ran}");
+    if std::env::var("ZETA_SEED").is_err() {
+        assert!(ran > 0, "every node was confirmed at once");
     }
 }
 

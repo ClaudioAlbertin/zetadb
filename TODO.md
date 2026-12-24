@@ -767,6 +767,16 @@ How to use it:
   while a follower is down may hold 12 GiB, where one range held 1. Make
   it a budget of the node, shared by its ranges, or keep the entries on
   disk only.
+- T-117 · 2026-12-24 · Left over from T-091 (E-0253), both only with
+  `--ack memory`. First, a possible bug, not reproduced: in a group of two
+  voters, a forgetful leader always ends its recovery by the timeout, with a
+  short log that may lack the last removal. The removed node, if it has not
+  applied its removal, might then win with that vote, or the forgetful node
+  with the removed one's, after a single failure. Refusing votes to
+  candidates outside one's own members covers only the first. A fix changes
+  consensus, so it needs the owner. Second, the simulator restarts a node
+  that gave up as forgetful, while the server writes `CLEAN` for it, so the
+  simulated node votes later than a real one would.
 - T-096 · 2026-12-22 · **Needs the owner (gated)**: two possible faults in
   consensus code, found by reading and not reproduced: `confirmed` and
   `leader_commit` are not reset when a vote request, rather than an
@@ -805,40 +815,21 @@ How to use it:
   one place, drawing random numbers in the same order so that the
   regression seeds still reproduce.
 
-- T-093 · 2026-12-22 · **Needs the owner (gated): two ways an
-  `--ack memory` node never ends its recovery** (R-STOR-3, E-0203). Both
-  found by the extended tier, both stalls rather than lost writes, and a
-  recovering node refuses votes, so a two-voter group stops for good:
-  - A forgetful follower brought up to date by a snapshot stays
-    recovering. `confirmed` advances only on a matching append at or past
-    `committed` (`replica.rs`, the `confirmed` update near 1029), and
-    after the install the appends still in flight are below it, so an
-    idle leader's heartbeats never let `check_recovered` finish. Seeds
-    20933737001017 and 675167468000641 of
-    `a_forgetful_follower_neither_loses_a_write_nor_stalls`. Proposed
-    fix: on restoring a snapshot, `confirmed = max(confirmed, index)`
-    (raft-rs restores only a current leader's), and reset `leader_commit`
-    and `confirmed` on a snapshot of a higher term; the receive path that
-    needs no data (near 1114) could do the same.
-  - The recovery timeout counts leaderless ticks only while raft-rs's
-    `leader_id()` is 0, and raft-rs keeps a stale id. In seeds
-    628287694000249 and 966012551000113 of
-    `replicated_group_is_consistent_under_faults`, node 1 restarted
-    forgetful and then received old messages from node 2, which had
-    already stepped down by check-quorum: node 1 never timed out, never
-    voted, and node 2 could never be elected. A partition could do the
-    same in production. Seed 144329477000221 failed the same way ("node 2
-    did not catch up", 1533 of 1535), and so did seed 360715122000217
-    ("node 1 did not catch up"); both pass with the patch in
-    `worktree-agent-a546443314cc7aebe`.
-    Proposed fix: reset the count on a current-term
-    append or heartbeat (in `screen_forgetful`), count up on every other
-    tick.
-  Both fixes were tried in diagnosis worktrees (branches
-  `worktree-agent-ab4d8d4c7db1f430c` and `worktree-agent-a546443314cc7aebe`,
-  uncommitted diffs): the seeds pass, as do 320 further `--ack memory`
-  seeds from each failing base and the default `sim` seeds. Then add the
-  seeds to `REGRESSIONS`.
+- T-093 · 2026-12-22 · **Needs the owner (gated): an `--ack memory`
+  node may never end its recovery after a snapshot** (R-STOR-3, E-0203).
+  Found by the extended tier: a stall rather than a lost write, but a
+  recovering node refuses votes, so a two-voter group stops for good. A
+  second way, a leader it no longer hears, is fixed (E-0253). `confirmed`
+  advances only on a matching append at or past `committed`
+  (`Replica::screen_forgetful`), and after the install the appends still in
+  flight are below it, so an idle leader's heartbeats never let
+  `check_recovered` finish. Seeds 20933737001017 and 675167468000641 of
+  `a_forgetful_follower_neither_loses_a_write_nor_stalls`. Proposed fix: on
+  restoring a snapshot, `confirmed = max(confirmed, index)` (raft-rs
+  restores only a current leader's), and reset `leader_commit` and
+  `confirmed` on a snapshot of a higher term; the receive path that needs no
+  data could do the same. Tried in a diagnosis worktree (branch
+  `worktree-agent-ab4d8d4c7db1f430c`, uncommitted diff): the seeds pass.
 
 - T-094 · 2026-12-22 · **Needs the owner (a test expectation):
   `a_forgetful_follower_neither_loses_a_write_nor_stalls` asserts more
@@ -875,7 +866,8 @@ How to use it:
   the check looks at, so it waits for the owner. Then add both seeds to
   `REGRESSIONS`. Four later seeds fail the same check and pass with the
   better fix: 181713989000011, 918307257000007, 950816715000175 and
-  434915667000247 (all `--ack disk`).
+  434915667000247 (all `--ack disk`). One of some 12,000 seeds tried on
+  2026-12-24 fails as the second seed does, traced: 30000055.
 
 - T-092 · 2026-12-22 · **Needs the owner (gated): a replica answers
   NotLeader for a write that may still commit** (R-API-5, E-0201). Found
@@ -900,61 +892,7 @@ How to use it:
   pending without blocking `advance_if_idle`, settling them when an
   entry commits at their index. Then add the seed to `REGRESSIONS`.
 
-- T-091 · 2026-12-22 · **Needs the owner (gated).** The extended tier
-  found `replicated_group_is_consistent_under_faults` failing at seed
-  390946348000081 (`--ack memory`, two voters after a removal): a node
-  applied a different entry at index 983 (E-0200). Diagnosis: the
-  simulator let both holders of committed entries fail. Node 2's
-  recovery after an unclean stop ended by its timeout
-  (`RECOVERY_TICKS`) without relearning what it forgot; the gates
-  (`recovering_besides`, `may_forget` in `crash()`, the wipe gate) test
-  only `recovering()`, which the timeout clears, so the sim then crashed
-  node 1, the only other holder. The removed node 3, which never applied
-  its removal, won an election with node 2's vote and committed at 983.
-  Seed 157 was the same gap, with the holder down before the give-up.
-  Proposed fix (simulation invariants, so gated): a read-only
-  `lacking()` on the replica, set on a forgetful open and cleared only
-  when a leader's appends confirm its log or it is elected, used by
-  those gates, and no partitions or stalls of a lacking node. Checked
-  in a diagnosis worktree: the seed passes with it, and 480 nearby
-  seeds show no agreement failure either way. Then add the seed to
-  `REGRESSIONS`. Possible real bug, unconfirmed: in a two-voter group a
-  forgetful leader always ends recovery by the timeout and then votes
-  with a short log, so a removed node that has not applied its removal
-  might win with that vote after a single failure; a mitigation would be
-  refusing votes from candidates outside one's configuration after
-  giving up recovery (a consensus change). Seed 673327989000217 is the
-  same gap: the sim also isolated the lacking leader of a two-voter
-  group, and once the timeout cleared `recovering()`, crashed the only
-  other holder; the removed node, which had not applied its removal, won
-  with the lacking node's vote. A worktree patch with `lacking()` in the
-  gates, and no stalls or isolation of a lacking node, passes it and the
-  other seeds (`worktree-agent-a546443314cc7aebe`). It restarts a still
-  lacking node forgetful, whereas the server writes `CLEAN` once a
-  recovery ends by timeout; decide which the sim should copy.
-  Two later seeds of the extended tier, 698855314000261 and
-  364098671000221 (both `--ack memory`), also had a node apply a
-  different entry, at 1439 and 1787. Both pass with the same worktree
-  patch; not traced further, so that they are the same gap is likely but
-  unconfirmed.
 
-- T-089 · 2026-12-21 · **Needs the owner (gated).** With `--ack memory`,
-  a group can stay without a leader for good. Found by the replication
-  simulation at `ZETA_SEED=305`, diagnosed 2026-12-24. A follower that
-  restarted after an unclean stop does not vote until it has relearned
-  what it may have lost, or has had no leader for `RECOVERY_TICKS`
-  election timeouts. That fallback never comes if it heard a leader
-  first and the leader then dies for good: `check_recovered` counts only
-  while no leader is known, and `tick_elapsed` holds back the election
-  timer whose end would make raft-rs forget the dead one. With two of
-  three voters up, no leader came within 30 simulated seconds in 100 of
-  100 seeds. Proposed fix: count from the last append or heartbeat of a
-  leader instead; then a leader came in all 100, and 1,600 seeds of the
-  simulation pass. Its cost: a recovering node cut off from a leader
-  that lives gives up as well, and may then vote with a short log, which
-  widens the gap of T-091. So decide the two together. The seed itself
-  passes since f2ade79, which changed the simulated crashes, so the fix
-  needs that scenario as its test.
 
 - T-063 · 2026-12-18 · Open points from the review of commit timestamps
   and versions (E-0123, E-0124):

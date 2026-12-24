@@ -1156,7 +1156,7 @@ node that stops uncleanly forgets some. Raft assumes it never does, so
 - A node that starts without a `CLEAN` file in its data directory
   (`forgetful`) neither votes nor campaigns until appends have confirmed
   its log through its leader's commit index, it is elected alone, or no
-  leader came for ten election timeouts. The start removes `CLEAN`,
+  leader was heard from for ten election timeouts. The start removes `CLEAN`,
   durably, before acknowledging anything; a graceful stop writes it
   again once the log is durable, if every range has recovered. Until
   then `/readyz` reports the node not ready, so a rolling restart waits.

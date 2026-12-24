@@ -278,7 +278,7 @@ fn snapshot_conf_index(data: &[u8]) -> Option<u64> {
 const FETCH_RETRY_TICKS: u64 = 5;
 const FETCH_MAX_RETRIES: u32 = 10;
 /// A forgetful replica with [`Ack::Memory`] votes again after
-/// this many election timeouts with no leader.
+/// this many election timeouts without hearing from a leader.
 const RECOVERY_TICKS: u64 = 10;
 
 /// A state pinned for a snapshot is released after this many ticks with no
@@ -364,18 +364,23 @@ pub struct Replica {
     ack: Ack,
     /// Forgetful and not yet holding every entry the leader has committed
     /// (see [`Ack::Memory`]): it neither votes nor campaigns. Ends early
-    /// after `RECOVERY_TICKS` without a leader, so that a group most of
+    /// after `RECOVERY_TICKS` without word from one, so that a group most of
     /// whose nodes stopped uncleanly can elect one. That may lose writes
     /// another node holds, if it is down meanwhile: then a majority has
     /// failed at once (R-STOR-3, E-0189).
     recovering: bool,
+    /// Forgetful, and no leader has confirmed its log up to what the group
+    /// committed, nor was it elected. Unlike `recovering`, no timeout ends
+    /// it. For the simulator, which must not let another node fail
+    /// meanwhile (E-0253).
+    lacking: bool,
     /// The highest commit index a leader of the current term has sent.
     leader_commit: u64,
     /// [`Ack::Memory`]: the last index up to which an append
     /// from the current term's leader made this log match the leader's.
     /// Past it, a log that forgot entries may hold another term's.
     confirmed: u64,
-    /// Ticks since this replica last knew a leader.
+    /// Ticks since this replica last heard from a leader.
     leaderless_ticks: u64,
     /// Recovery ended and [`Replica::take_recovered`] has not said so yet.
     just_recovered: bool,
@@ -672,6 +677,7 @@ impl Replica {
             ack: cfg.ack,
             // Without a replica there is nothing it could have forgotten.
             recovering: active && matches!(cfg.ack, Ack::Memory { forgetful: true }),
+            lacking: active && matches!(cfg.ack, Ack::Memory { forgetful: true }),
             leader_commit: 0,
             confirmed: 0,
             leaderless_ticks: 0,
@@ -797,6 +803,7 @@ impl Replica {
         self.db.set_held(active);
         self.just_recovered |= self.recovering;
         self.recovering = false;
+        self.lacking = false;
         self.unpersisted.clear();
         self.unsynced.clear();
         self.snapshots_sent.clear();
@@ -859,6 +866,13 @@ impl Replica {
     /// entry a leader has committed: it neither votes nor campaigns.
     pub fn recovering(&self) -> bool {
         self.recovering
+    }
+
+    /// Forgetful with [`Ack::Memory`], and possibly without entries it
+    /// acknowledged: no leader has confirmed its log since, nor was it
+    /// elected. [`Replica::recovering`] may have ended without that.
+    pub fn lacking(&self) -> bool {
+        self.lacking
     }
 
     pub fn is_leader(&self) -> bool {
@@ -995,7 +1009,7 @@ impl Replica {
         } else {
             0
         };
-        self.check_recovered(periods);
+        self.check_recovered();
         if self.recovering {
             // No campaign while it may lack committed entries.
             self.node.raft.election_elapsed = 0;
@@ -1236,6 +1250,7 @@ impl Replica {
                 self.confirmed = 0;
             }
             self.leader_commit = self.leader_commit.max(msg.commit);
+            self.leaderless_ticks = 0;
             let log = &self.node.raft.raft_log;
             if t == MessageType::MsgAppend {
                 // Raft takes its entries, and the log then matches the
@@ -1275,25 +1290,32 @@ impl Replica {
 
     /// Whether a forgetful replica has recovered: its leader's appends
     /// made its log match the leader's through everything that leader has
-    /// committed, or no leader came for [`RECOVERY_TICKS`] election
+    /// committed, or no leader was heard from for [`RECOVERY_TICKS`] election
     /// timeouts (most of the group's nodes may have stopped uncleanly; what
     /// they all lost is lost, and so is what a node that is down holds
     /// alone, E-0189), or it was elected while alone in its group.
-    fn check_recovered(&mut self, periods: u64) {
+    fn check_recovered(&mut self) {
+        let following = self.leader_id() != 0 && self.leader_commit > 0;
+        let confirmed = following && self.confirmed >= self.leader_commit;
+        // A new leader may not know yet how much is committed. It does once
+        // an entry of its own term is.
+        let current = || self.node.raft.raft_log.term(self.leader_commit) == Ok(self.term());
+        if self.is_leader() || (confirmed && current()) {
+            self.lacking = false;
+        }
         if !self.recovering {
             return;
         }
-        let following = self.leader_id() != 0 && self.leader_commit > 0;
-        self.leaderless_ticks = if self.leader_id() == 0 {
-            self.leaderless_ticks + periods
-        } else {
-            0
-        };
+        // Not since it last knew a leader: Raft forgets one that died only
+        // when the election timer ends, which recovery holds back. A stall
+        // of this node counts once, however long: what the leader sent
+        // meanwhile is still waiting to be read.
+        self.leaderless_ticks += 1;
         // A leader holds what its group committed: here only a node alone
         // in its group, which campaigns at once, becomes one while
         // recovering.
         if self.is_leader()
-            || (following && self.confirmed >= self.leader_commit)
+            || confirmed
             || self.leaderless_ticks >= RECOVERY_TICKS * self.tuning.election_ticks as u64
         {
             self.recovering = false;
@@ -2737,6 +2759,72 @@ mod tests {
             let rec = r.db().get("k", &tuple![pk]).unwrap();
             assert_eq!(rec.map(|r| r.value), Some(vec![v]), "record {pk}");
         }
+    }
+
+    /// A node back from an unclean stop does not take its own stall for a
+    /// dead leader, does give up on one it no longer hears, and counts as
+    /// lacking entries until a leader that knows what is committed has
+    /// confirmed its log.
+    // spec: R-STOR-3, R-HA-3
+    #[test]
+    fn a_forgetful_replica_waits_for_a_leader_that_can_tell() {
+        let forgetful = || {
+            let cfg = ReplicaConfig {
+                id: 1,
+                voters: vec![1, 2, 3],
+                db: DbOptions::default(),
+                tuning: Tuning::default(),
+                seed: 1,
+                record_applied: false,
+                hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
+                ack: Ack::Memory { forgetful: true },
+            };
+            Replica::open(cfg, Arc::new(SimVfs::new())).unwrap()
+        };
+        let from_leader = |t: MessageType| {
+            let mut m = Message::default();
+            m.set_msg_type(t);
+            (m.from, m.to, m.term) = (2, 1, 2);
+            m
+        };
+        let settle = |r: &mut Replica| {
+            r.handle_ready().unwrap();
+            r.tick();
+            r.handle_ready().unwrap();
+        };
+
+        let mut r = forgetful();
+        r.step(from_leader(MessageType::MsgHeartbeat));
+        let limit = RECOVERY_TICKS * r.tuning.election_ticks as u64;
+        r.tick_elapsed(limit * 10);
+        assert!(r.recovering(), "gave up after a stall");
+        for _ in 1..limit {
+            assert!(r.recovering());
+            r.tick();
+        }
+        assert!(!r.recovering() && r.lacking());
+
+        // The leader's log goes to 5, and it knows only 2 as committed.
+        let mut r = forgetful();
+        let first = r.last_index();
+        let log_term = r.node.raft.raft_log.term(first).unwrap();
+        let append = |index: u64, log_term: u64, terms: &[u64], commit: u64| {
+            let mut m = from_leader(MessageType::MsgAppend);
+            (m.index, m.log_term, m.commit) = (index, log_term, commit);
+            for (i, &term) in (index + 1..).zip(terms) {
+                let mut e = raft::prelude::Entry::default();
+                (e.index, e.term) = (i, term);
+                m.entries.push(e);
+            }
+            m
+        };
+        r.step(append(first, log_term, &[1, 1], first + 1));
+        settle(&mut r);
+        assert!(!r.recovering(), "confirmed past the commit index");
+        assert!(r.lacking(), "the leader may hold more that is committed");
+        r.step(append(first + 2, 1, &[1, 2], first + 4));
+        settle(&mut r);
+        assert!(!r.lacking());
     }
 
     /// A replica reopened with a fresh clock never gives out a timestamp at
