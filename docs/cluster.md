@@ -324,11 +324,13 @@ The levels say what to do:
   node` (for five seconds or more), `waiting for every peer before founding the
   cluster`, `refusing requests` (with the `reason`,
   as in `zeta_refused_total`, and how many it `refused` since the last such line), `the log's disk is slow`, `a replica thread was
-  held up`, or an unclean stop.
+  held up`, `this node was removed from the cluster`, or an unclean stop.
 - `INFO`: what the node does, to put other events in order: when it starts,
   connects to a node or has `lost the connection to a node`, as in every
   restart, starts or stops `leading a range`, installs a copy of a
   range, changes a range's members, and stops.
+
+There is no setting for the level: nothing below `INFO` is written.
 
 A request that takes 100 ms or more is logged as `slow request`. Time spent
 waiting for a timestamp that the reader asked for does not count. At most one a second is logged, and

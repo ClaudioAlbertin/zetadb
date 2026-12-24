@@ -7555,10 +7555,11 @@ Every line was held against the rule for its level. Most kept it; what changed:
 - **`lost the connection to a node` is INFO.** It came at once, so each planned
   restart of a node raised a warning on every other. `cannot connect to a node`
   is the warning, five seconds into the outage. Before, it was left out if the
-  loss had been logged.
+  loss had been logged. A node that takes connections and closes them gets it
+  too, and a link that keeps breaking is logged at most every 10 s.
 - **`waiting for every peer before founding the cluster` is WARN.** With a wrong
   address among the peers a new node waits forever, and said so as if all were
-  well.
+  well. It says so again only when another number of them has answered.
 - **A storage thread that cannot be started is logged then**, not when the node
   stops.
 - **A collector that keeps failing and working again** logs that at most every

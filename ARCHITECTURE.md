@@ -278,7 +278,8 @@ its periodic work. The rest:
   its spans to OpenTelemetry's batch processor, whose thread sends them.
 - **Logs** (R-OBS-2): structured JSON lines on stderr, through `tracing`
   and a lossy background writer. `logs.rs` limits the lines that would
-  repeat, and says once when the link to a node goes and comes.
+  repeat, and says once when the link to a node goes and comes, with a warning
+  if it stays away. The level is INFO, without a setting.
 - **Zone** (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or the zone label of the
   pod's Kubernetes node, read from the API server at startup.
 - **Deletions** (E-0228): a task adds up what the change feeds' deletions

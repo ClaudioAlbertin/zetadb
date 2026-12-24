@@ -135,7 +135,9 @@ async fn probe_until_decided(cfg: &Config, listener: &TcpListener) -> Start {
         .collect();
     let founders: Vec<u64> = cfg.peers.keys().copied().collect();
     let decided = async {
-        let mut said = Instant::now();
+        let began = Instant::now();
+        // How many had answered when it last said so.
+        let mut said = None;
         // Short at first: nodes starting together decide within moments
         // of each other, before any of them can hold an election.
         let mut pause = Duration::from_millis(20);
@@ -143,15 +145,15 @@ async fn probe_until_decided(cfg: &Config, listener: &TcpListener) -> Start {
             let replies = probe_all(&addrs, &ask).await;
             match decide_start(&replies, &founders) {
                 Start::Wait => {
-                    if said.elapsed() >= Duration::from_secs(10) {
-                        let n = replies.iter().flatten().count();
+                    let n = replies.iter().flatten().count();
+                    if began.elapsed() >= Duration::from_secs(10) && said != Some(n) {
                         tracing::warn!(
                             node = cfg.id,
                             answered = n,
                             peers = replies.len(),
                             "waiting for every peer before founding the cluster"
                         );
-                        said = Instant::now();
+                        said = Some(n);
                     }
                     tokio::time::sleep(pause).await;
                     pause = (pause * 2).min(Duration::from_secs(1));

@@ -71,8 +71,8 @@ impl Outage {
         }
     }
 
-    /// It failed. Whether to log that, and then how many failures were not
-    /// logged since the last.
+    /// It failed. Whether to log that, and then how many earlier failures the
+    /// limit left out.
     pub(crate) fn failed(&self) -> Option<u64> {
         self.failed_at(seconds())
     }
@@ -93,13 +93,18 @@ impl Outage {
 }
 
 /// Says when the link to another node comes and goes: once for each outage,
-/// however often it is dialed meanwhile. A lost link is routine when a node
-/// restarts, so it is a warning only once it lasts.
+/// however often it is dialed meanwhile, and seldom if it keeps coming and
+/// going. A lost link is routine when a node restarts, so it is a warning only
+/// once it lasts.
 pub(crate) struct LinkLog {
     node: u64,
     addr: String,
-    /// Whether it said that the link is up, and since then not that it is lost.
+    /// Whether the link stands.
     up: bool,
+    /// Whether the log has yet to say that it does: at first, and after a
+    /// warning.
+    owed: bool,
+    outage: Outage,
     /// Whether it warned of this outage.
     warned: bool,
     down_since: Instant,
@@ -117,12 +122,14 @@ impl LinkLog {
             node,
             addr: addr.to_string(),
             up: false,
+            owed: true,
+            outage: Outage::every(10),
             warned: false,
             down_since: Instant::now(),
         }
     }
 
-    /// Whether it still has to say that the link is up.
+    /// Whether the connection has yet to stand for long enough.
     pub(crate) fn unsettled(&self) -> bool {
         !self.up
     }
@@ -131,17 +138,26 @@ impl LinkLog {
     pub(crate) fn settled(&mut self) {
         self.up = true;
         self.warned = false;
-        tracing::info!(node = self.node, addr = self.addr, "connected to a node");
+        let lost = self.outage.worked();
+        if std::mem::take(&mut self.owed) || lost {
+            tracing::info!(node = self.node, addr = self.addr, "connected to a node");
+        }
     }
 
     /// The connection ended.
     pub(crate) fn lost(&mut self) {
-        if self.up {
-            self.up = false;
-            self.down_since = Instant::now();
+        if !self.up {
+            // Turned away at once, as by a proxy without a node behind it.
+            self.still_down(&"it closes the connection");
+            return;
+        }
+        self.up = false;
+        self.down_since = Instant::now();
+        if let Some(skipped) = self.outage.failed() {
             tracing::info!(
                 node = self.node,
                 addr = self.addr,
+                skipped,
                 "lost the connection to a node: trying again"
             );
         }
@@ -149,12 +165,17 @@ impl LinkLog {
 
     /// It could not be dialed.
     pub(crate) fn failed(&mut self, e: &std::io::Error) {
-        if !self.up && !self.warned && self.down_since.elapsed() >= Self::UNREACHABLE {
+        self.still_down(e);
+    }
+
+    fn still_down(&mut self, why: &dyn std::fmt::Display) {
+        if !self.warned && self.down_since.elapsed() >= Self::UNREACHABLE {
             self.warned = true;
+            self.owed = true;
             tracing::warn!(
                 node = self.node,
                 addr = self.addr,
-                error = %e,
+                error = %why,
                 "cannot connect to a node: still trying"
             );
         }
@@ -194,5 +215,23 @@ mod tests {
         // The log did not say that it failed, so not that it works either.
         assert!(!o.worked());
         assert_eq!(o.failed_at(1031), Some(1));
+    }
+
+    /// Also if each connection is taken, and closed at once.
+    // spec: R-OBS-2
+    #[test]
+    fn a_link_that_stays_down_is_a_warning() {
+        let mut l = LinkLog::new(2, "node:7400");
+        l.settled();
+        l.lost();
+        l.lost();
+        assert!(!l.warned);
+        l.down_since -= LinkLog::UNREACHABLE;
+        l.lost();
+        assert!(l.warned && l.unsettled());
+        l.settled();
+        assert!(!l.warned && !l.owed && !l.unsettled());
+        l.lost();
+        assert!(!l.warned, "a new outage has just begun");
     }
 }
