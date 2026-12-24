@@ -878,5 +878,8 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
             }
         })
         .collect();
-    pb::NodesResponse { nodes }
+    pb::NodesResponse {
+        nodes,
+        replication_factor: placement.factor,
+    }
 }

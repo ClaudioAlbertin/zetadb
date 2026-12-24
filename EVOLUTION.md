@@ -8107,3 +8107,21 @@ When fewer replicas are wanted, one on a node that is down goes first.
 
 The simulation left these cases out: no disk was lost during a move, no node
 stayed away for long, and none had a zone. It has all three now.
+
+## E-0266 · 2026-12-24 · Decision · The replication factor changes by a command
+
+Affects: R-HA-1, R-PART-7, T-056. Changes the messages for managing nodes.
+
+The factor is a part of the table of placements, so changing it is one more change
+of the table: the planner adds a replica to each range that has too few, or takes
+one from each that has too many. `--replication-factor` only says what a cluster is
+created with. The founders must still agree on it. Afterwards a node starts with any,
+because after `zeta replication 5` the old setting would be wrong on every node, and
+refusing it would mean restarting them all with another.
+
+The command is safe to repeat, and applies whatever version the table has, unlike
+a change that places replicas: two such commands, or one and the planner, need no
+retries.
+
+The meta range follows the factor only upwards: it lets more nodes vote for a
+factor above five. A lower one does not take votes away, as nothing is gained by it.

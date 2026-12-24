@@ -39,8 +39,9 @@
   has 12 ranges beside it unless told otherwise.
 - Applications use it from Rust or Go, through clients that offer the same
   (§2.1).
-- The `zeta` command removes nodes for good, admits them again and
-  evacuates a zone (R-REPL-4b, R-HA-5). Nodes learn their own zone.
+- The `zeta` command removes nodes for good, admits them again,
+  evacuates a zone and changes the replication factor (R-REPL-4b, R-HA-5,
+  R-HA-1). Nodes learn their own zone.
 - On one node in containers of 2 CPUs, the newest full comparison has
   Zeta ahead of Postgres on six of seven workloads, from 1.35× on the mix
   to 9.2× on placing orders (W8); the index scan trails at 0.75×
@@ -253,7 +254,7 @@ Arrows point from a crate to what it depends on.
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
-| `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone (R-REPL-4b, R-HA-5), through any node. Shipped in the server image. | zeta-client, tokio |
+| `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), through any node. Shipped in the server image. | zeta-client, tokio |
 | `zeta-bench` | Load generator for W1–W8 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, SQLite, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, at a fixed rate, or as a search for rated capacity within a p99 target (R-PERF-5, E-0160); `zeta-bench report` turns results into tables. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, rusqlite, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
 
 Inside `zeta-server`, a request passes through these files in order:
@@ -1330,7 +1331,8 @@ In the server, each replica thread does this once a tick (`reconcile`). The
 version carried out travels with the leaders' announcements (`Led.placed`). The
 meta range's leader waits for two election timeouts after its election, so that
 it has heard from every node that is up. It founds the table with what the
-founders created (`first_placement`) before it lets any other node join. A node
+founders created (`first_placement`) before it lets any other node join. The replication factor is in the table
+too: a `nodes` request with `REPLICATE` changes it, and the planner does the rest. A node
 counts as lost, so that a replica only just placed there goes elsewhere, after
 60 s without a sign of it (`LOST_AFTER`).
 
@@ -1877,7 +1879,7 @@ a varint takes 8 or 9 bytes.
 | `topology` | 22 | range count, leaders, nodes holding each range, keyspace ranges |
 | `cross` | 23 | between nodes only: a step of a cross-range transaction |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
-| `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone |
+| `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone, change the replication factor |
 | `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
 | `write_many` | 27 | up to 1024 single writes, as many as a session has numbers, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |
@@ -1998,7 +2000,7 @@ flowchart LR
 
 - Setup: three nodes with every range, five nodes with three replicas of
   each, and six nodes whose replicas move: nodes are drained and brought back,
-  and lose their disks, while the functions of the server place and move the
+  and lose their disks, and the replication factor changes, while the functions of the server place and move the
   replicas (E-0263). At every step, replicas that applied the same entries hold
   as many locks. The same keyspace name in each range, installed by a hand-made
   `InstallCatalog` (the ranges are not numbered 0..n, so the directory's

@@ -303,31 +303,59 @@ impl Client {
             .await
     }
 
+    /// On how many nodes each range is to be, or on all of them if there are
+    /// fewer (R-HA-1).
+    pub async fn replication_factor(&self) -> Result<u32, Error> {
+        let list = self.nodes_request(pb::NodesRequest::default()).await?;
+        match list.replication_factor {
+            0 => Err(unavailable("the cluster is still forming")),
+            n => Ok(n),
+        }
+    }
+
+    /// Change the replication factor (R-HA-1). Returns once it is decided;
+    /// the ranges then get replicas, or give them up, one after the other.
+    pub async fn set_replication_factor(&self, replicas: u32) -> Result<(), Error> {
+        let req = pb::NodesRequest {
+            action: pb::nodes_request::Action::Replicate as i32,
+            replication_factor: replicas,
+            ..Default::default()
+        };
+        self.nodes_request(req).await.map(drop)
+    }
+
     async fn nodes_call(
         &self,
         action: pb::nodes_request::Action,
         slots: Vec<u64>,
         zone: &str,
     ) -> Result<Vec<Node>, Error> {
-        let op = pb::request::Op::Nodes(pb::NodesRequest {
+        let req = pb::NodesRequest {
             action: action as i32,
             slots,
             zone: zone.into(),
-        });
-        match self.call(op).await? {
-            pb::response::Result::Nodes(n) => Ok(n
-                .nodes
-                .into_iter()
-                .map(|n| Node {
-                    slot: n.slot,
-                    addr: n.addr,
-                    zone: n.zone,
-                    removed: n.removed,
-                    member: n.member,
-                    live: n.live,
-                    replicas: n.replicas,
-                })
-                .collect()),
+            ..Default::default()
+        };
+        let list = self.nodes_request(req).await?;
+        Ok(list
+            .nodes
+            .into_iter()
+            .map(|n| Node {
+                slot: n.slot,
+                addr: n.addr,
+                zone: n.zone,
+                removed: n.removed,
+                member: n.member,
+                live: n.live,
+                replicas: n.replicas,
+            })
+            .collect())
+    }
+
+    async fn nodes_request(&self, req: pb::NodesRequest) -> Result<pb::NodesResponse, Error> {
+        let action = req.action();
+        match self.call(pb::request::Op::Nodes(req)).await? {
+            pb::response::Result::Nodes(n) => Ok(n),
             _ if action == pb::nodes_request::Action::List => {
                 Err(unavailable("unexpected response type"))
             }
@@ -1215,6 +1243,7 @@ pub(crate) mod tests {
                         pb::request::Op::Nodes(_) => {
                             pb::response::Result::Nodes(pb::NodesResponse {
                                 nodes: nodes.lock().unwrap().clone(),
+                                replication_factor: 3,
                             })
                         }
                         _ => {

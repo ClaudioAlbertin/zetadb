@@ -153,6 +153,7 @@ pub(crate) async fn report_zone(ctx: Arc<Ctx>, zone: String) {
                     action: pb::nodes_request::Action::Zone as i32,
                     slots: vec![ctx.cfg.id],
                     zone: zone.clone(),
+                    ..Default::default()
                 })),
                 ..Default::default()
             };

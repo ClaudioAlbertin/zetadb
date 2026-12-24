@@ -36,4 +36,17 @@ impl Admin {
     pub async fn evacuate_zone(&self, zone: &str) -> Result<Vec<Node>, Error> {
         Ok(self.raw.evacuate_zone(zone).await?)
     }
+
+    /// On how many nodes each range is kept, or on all of them if there are
+    /// fewer.
+    pub async fn replication_factor(&self) -> Result<u32, Error> {
+        Ok(self.raw.replication_factor().await?)
+    }
+
+    /// Change the replication factor. Returns once it is decided: the ranges
+    /// then get replicas, or give them up, one after the other, which
+    /// [`Admin::nodes`] shows.
+    pub async fn set_replication_factor(&self, replicas: u32) -> Result<(), Error> {
+        Ok(self.raw.set_replication_factor(replicas).await?)
+    }
 }

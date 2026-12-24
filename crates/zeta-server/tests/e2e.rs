@@ -1734,14 +1734,61 @@ async fn founders_that_start_late_still_found_the_cluster() {
         replication_factor: 5,
         ..cfg(id, 6)
     };
-    let refused = |r: Result<Server, zeta_core::Error>| {
-        let e = r.err().expect("started").to_string();
-        assert!(e.contains("--replication-factor 3, not 5"), "{e}");
-    };
-    refused(start_again_result(|| other(5)).await);
-    // Nor with empty data.
+    // What the cluster was created with counts, not the settings a node is
+    // started with later, be it with empty data.
+    nodes.insert(5, start_again(|| other(5)).await);
+    let c = Client::connect(nodes[&5].addr).await.unwrap();
+    assert_eq!(c.replication_factor().await.unwrap(), 3);
+    nodes.remove(&5).unwrap().kill();
     std::fs::remove_dir_all(data.join("n5")).unwrap();
-    refused(start_again_result(|| other(5)).await);
+    nodes.insert(5, start_again(|| other(5)).await);
+    let c = Client::connect(nodes[&5].addr).await.unwrap();
+    assert_eq!(c.replication_factor().await.unwrap(), 3);
+}
+
+/// The replication factor of a running cluster goes up and down, and beyond
+/// the number of nodes, while clients write; a node alone has one too.
+// spec: R-HA-1, R-PART-7
+#[tokio::test(flavor = "multi_thread")]
+async fn the_replication_factor_changes() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=5)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        ranges: 5,
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=5).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    assert!(c.set_replication_factor(0).await.is_err());
+    let mut written = 0;
+    for (factor, each) in [(5, 5), (1, 1), (9, 5), (3, 3)] {
+        c.set_replication_factor(factor).await.unwrap();
+        assert_eq!(c.replication_factor().await.unwrap(), factor);
+        let even = |n: &[Node]| n.iter().all(|n| n.replicas == each);
+        let done = wait_nodes(&c, "every range has its replicas", even);
+        let writes = async {
+            write_range(&c, written, written + 200).await;
+            written += 200;
+        };
+        tokio::join!(done, writes);
+    }
+    nodes.remove(&2).unwrap().kill();
+    write_range(&c, written, written + 100).await;
+    check_values(&c, written + 100).await;
+
+    let (_alone, c) = start().await;
+    let c = c.with_timeout(Duration::from_secs(5));
+    for _ in 0..500 {
+        if let Ok(3) = c.replication_factor().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{:?}", c.replication_factor().await);
 }
 
 /// Losing a node that leads some ranges and follows others, by a crash and

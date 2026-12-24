@@ -5,7 +5,8 @@
 //! Three nodes hold every range each, or five nodes hold three of each
 //! range's replicas (R-HA-1). In a third kind of run, on six nodes, the
 //! replicas move (R-PART-7): range 0 has the table of placements, nodes are
-//! drained and come back, and some lose their disks and return empty. Every range has a keyspace of the
+//! drained and come back, some lose their disks and return empty, and the
+//! replication factor changes. Every range has a keyspace of the
 //! same name, so the same name has a different id in each. Clients read
 //! and overwrite a few keys per range while the network delays, drops,
 //! duplicates and partitions messages, and nodes crash with torn and lost
@@ -899,6 +900,7 @@ impl Sim {
                         *self.stats.entry("coordinators lost").or_default() += 1;
                     }
                 }
+                let lose_disk = self.can_lose_a_disk(i);
                 let rng = &mut self.rng;
                 let n = &mut self.nodes[i];
                 n.store = None;
@@ -928,7 +930,7 @@ impl Sim {
                 }
                 n.carried.clear();
                 n.heard.clear();
-                if self.can_lose_a_disk(i) {
+                if lose_disk {
                     self.lose_disk(i);
                 }
             }
@@ -1123,18 +1125,17 @@ impl Sim {
         out
     }
 
-    /// Node `i`, down, may lose its disk only where no range loses its
-    /// majority by it: as far as any other node knows, each range has three
-    /// voters or more, and all but this node's have what they acknowledged.
-    /// Replicas may be on the move.
+    /// Node `i`, about to crash, may lose its disk only where no range loses its
+    /// majority by it: as far as any node knows, each range has three voters or
+    /// more, and all but this node's have what they acknowledged. Replicas may
+    /// be on the move.
     fn can_lose_a_disk(&mut self, i: usize) -> bool {
         if !self.clients_on || self.moving.as_mut().is_none_or(|r| !r.chance(1, 2)) {
             return false;
         }
         let table = self.table();
         let slot = i as u64 + 1;
-        let others = || self.nodes.iter().enumerate().filter(move |(j, _)| *j != i);
-        if table.version == 0 || others().any(|(_, n)| n.store.is_none()) {
+        if table.version == 0 || self.nodes.iter().any(|n| n.store.is_none()) {
             return false;
         }
         let holds = |range: u32, id: u64| {
@@ -1143,7 +1144,7 @@ impl Sim {
             x.is_some_and(|x| x.id() == id)
         };
         let whole = |range: u32| {
-            others().all(|(_, n)| {
+            self.nodes.iter().all(|n| {
                 let (id, voters) = {
                     let x = n.store.as_ref().unwrap().replica(range).unwrap();
                     (x.id(), x.conf().0)
@@ -1253,7 +1254,16 @@ impl Sim {
                 }
             }
             let carried = |r: u32| n.carried.get(&r).copied().unwrap_or(0);
-            if let Some(c) = plan_placement(&table, &nodes, carried) {
+            // An operator changes the replication factor.
+            let rng = self.moving.as_mut().unwrap();
+            if self.faults && self.clients_on && rng.chance(1, 200) {
+                stats.push("factor changed");
+                meta.propose_placement(&PlacementChange {
+                    after: 0,
+                    factor: Some(2 + rng.below(3) as u32),
+                    ranges: Vec::new(),
+                });
+            } else if let Some(c) = plan_placement(&table, &nodes, carried) {
                 meta.propose_placement(&c);
             }
             // Nodes that lost their disks join the meta range again.
@@ -1262,7 +1272,7 @@ impl Sim {
                 .map(|(s, i)| (*s, *i))
                 .collect();
             let change = plan_member_change(
-                FACTOR,
+                table.factor as usize,
                 &voters,
                 &learners,
                 &joined,
@@ -2446,7 +2456,12 @@ fn stay_consistent_under_faults(nodes: u64, moving: bool, runs: u64) {
         for k in ["committed", "aborted", "recoveries", "coordinators lost"] {
             assert!(stats.get(k).is_some_and(|n| *n > 0), "no transfer was {k}");
         }
-        for k in ["disks lost", "replicas taken up", "replicas deleted"] {
+        for k in [
+            "disks lost",
+            "replicas taken up",
+            "replicas deleted",
+            "factor changed",
+        ] {
             assert!(!moving || stats.get(k).is_some_and(|n| *n > 0), "{k}: none");
         }
     }

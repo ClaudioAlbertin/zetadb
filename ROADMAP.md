@@ -203,7 +203,7 @@ Still to do:
   than replicas ([proposal](proposals/replica-placement.md), T-056): each range
   is on `--replication-factor` nodes (E-0259), any node answers for all of them
   (E-0256, E-0258), and replicas move as nodes come and go, and spread over
-  zones (E-0263, E-0264). Left there: changing the factor.
+  zones (E-0263, E-0264). The factor can be changed at any time (E-0266).
   Next: splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**

@@ -165,6 +165,10 @@ const (
 	NodesRequest_EVACUATE NodesRequest_Action = 3
 	// Between nodes only: node `slots[0]` runs in zone `zone`.
 	NodesRequest_ZONE NodesRequest_Action = 4
+	// Keep `replication_factor` replicas of each range from now on, or one on
+	// every node if there are fewer nodes. Replicas are added or taken out one
+	// after the other.
+	NodesRequest_REPLICATE NodesRequest_Action = 5
 )
 
 // Enum value maps for NodesRequest_Action.
@@ -175,13 +179,15 @@ var (
 		2: "ADMIT",
 		3: "EVACUATE",
 		4: "ZONE",
+		5: "REPLICATE",
 	}
 	NodesRequest_Action_value = map[string]int32{
-		"LIST":     0,
-		"REMOVE":   1,
-		"ADMIT":    2,
-		"EVACUATE": 3,
-		"ZONE":     4,
+		"LIST":      0,
+		"REMOVE":    1,
+		"ADMIT":     2,
+		"EVACUATE":  3,
+		"ZONE":      4,
+		"REPLICATE": 5,
 	}
 )
 
@@ -3877,12 +3883,13 @@ func (x *Placement) GetRange() uint32 {
 // remove nodes from the cluster for good, admit removed ones again, or
 // remove every node of a zone (R-HA-5). Goes to the meta range's leader.
 type NodesRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Action        NodesRequest_Action    `protobuf:"varint,1,opt,name=action,proto3,enum=zeta.v1.NodesRequest_Action" json:"action,omitempty"`
-	Slots         []uint64               `protobuf:"varint,2,rep,packed,name=slots,proto3" json:"slots,omitempty"`
-	Zone          string                 `protobuf:"bytes,3,opt,name=zone,proto3" json:"zone,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Action            NodesRequest_Action    `protobuf:"varint,1,opt,name=action,proto3,enum=zeta.v1.NodesRequest_Action" json:"action,omitempty"`
+	Slots             []uint64               `protobuf:"varint,2,rep,packed,name=slots,proto3" json:"slots,omitempty"`
+	Zone              string                 `protobuf:"bytes,3,opt,name=zone,proto3" json:"zone,omitempty"`
+	ReplicationFactor uint32                 `protobuf:"varint,4,opt,name=replication_factor,json=replicationFactor,proto3" json:"replication_factor,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *NodesRequest) Reset() {
@@ -3936,12 +3943,21 @@ func (x *NodesRequest) GetZone() string {
 	return ""
 }
 
+func (x *NodesRequest) GetReplicationFactor() uint32 {
+	if x != nil {
+		return x.ReplicationFactor
+	}
+	return 0
+}
+
 type NodesResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Every node the meta range's leader knows, by slot.
-	Nodes         []*Node `protobuf:"bytes,1,rep,name=nodes,proto3" json:"nodes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Nodes []*Node `protobuf:"bytes,1,rep,name=nodes,proto3" json:"nodes,omitempty"`
+	// On how many nodes each range is to be; 0 while the cluster is forming.
+	ReplicationFactor uint32 `protobuf:"varint,2,opt,name=replication_factor,json=replicationFactor,proto3" json:"replication_factor,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *NodesResponse) Reset() {
@@ -3979,6 +3995,13 @@ func (x *NodesResponse) GetNodes() []*Node {
 		return x.Nodes
 	}
 	return nil
+}
+
+func (x *NodesResponse) GetReplicationFactor() uint32 {
+	if x != nil {
+		return x.ReplicationFactor
+	}
+	return 0
 }
 
 type Node struct {
@@ -5728,20 +5751,23 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\tPlacement\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x19\n" +
 	"\x05range\x18\x02 \x01(\rH\x00R\x05range\x88\x01\x01B\b\n" +
-	"\x06_range\"\xb1\x01\n" +
+	"\x06_range\"\xef\x01\n" +
 	"\fNodesRequest\x124\n" +
 	"\x06action\x18\x01 \x01(\x0e2\x1c.zeta.v1.NodesRequest.ActionR\x06action\x12\x14\n" +
 	"\x05slots\x18\x02 \x03(\x04R\x05slots\x12\x12\n" +
-	"\x04zone\x18\x03 \x01(\tR\x04zone\"A\n" +
+	"\x04zone\x18\x03 \x01(\tR\x04zone\x12-\n" +
+	"\x12replication_factor\x18\x04 \x01(\rR\x11replicationFactor\"P\n" +
 	"\x06Action\x12\b\n" +
 	"\x04LIST\x10\x00\x12\n" +
 	"\n" +
 	"\x06REMOVE\x10\x01\x12\t\n" +
 	"\x05ADMIT\x10\x02\x12\f\n" +
 	"\bEVACUATE\x10\x03\x12\b\n" +
-	"\x04ZONE\x10\x04\"4\n" +
+	"\x04ZONE\x10\x04\x12\r\n" +
+	"\tREPLICATE\x10\x05\"c\n" +
 	"\rNodesResponse\x12#\n" +
-	"\x05nodes\x18\x01 \x03(\v2\r.zeta.v1.NodeR\x05nodes\"\xa4\x01\n" +
+	"\x05nodes\x18\x01 \x03(\v2\r.zeta.v1.NodeR\x05nodes\x12-\n" +
+	"\x12replication_factor\x18\x02 \x01(\rR\x11replicationFactor\"\xa4\x01\n" +
 	"\x04Node\x12\x12\n" +
 	"\x04slot\x18\x01 \x01(\x04R\x04slot\x12\x12\n" +
 	"\x04addr\x18\x02 \x01(\tR\x04addr\x12\x12\n" +

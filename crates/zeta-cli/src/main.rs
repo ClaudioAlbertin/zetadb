@@ -11,6 +11,8 @@ Commands:
   nodes                         list the cluster's nodes
   nodes remove SLOT...          remove nodes from the cluster for good
   nodes admit SLOT...           let removed nodes back in, with empty data
+  replication                   on how many nodes each range is kept
+  replication N                 keep each range on N nodes from now on
   zone evacuate ZONE --surviving
   zone evacuate ZONE --to NEW-ZONE
                                 remove every node of a lost zone; the
@@ -26,6 +28,8 @@ enum Command {
     Remove(Vec<u64>),
     Admit(Vec<u64>),
     Evacuate(String),
+    Replication,
+    Replicate(u32),
 }
 
 fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
@@ -56,6 +60,10 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
         ["nodes", "admit", s @ ..] => Command::Admit(slots(s)?),
         ["zone", "evacuate", zone, "--surviving"] | ["zone", "evacuate", zone, "--to", _] => {
             Command::Evacuate((*zone).into())
+        }
+        ["replication"] => Command::Replication,
+        ["replication", n] => {
+            Command::Replicate(n.parse().map_err(|_| format!("not a number: {n}"))?)
         }
         ["zone", "evacuate", ..] => {
             return Err("zone evacuate needs --surviving or --to NEW-ZONE".into());
@@ -121,16 +129,15 @@ async fn main() -> ExitCode {
     };
     let c = c.admin();
     let r = match cmd {
-        Command::List => c.nodes().await,
-        Command::Remove(s) => c.remove_nodes(&s).await,
-        Command::Admit(s) => c.admit_nodes(&s).await,
-        Command::Evacuate(z) => c.evacuate_zone(&z).await,
+        Command::List => c.nodes().await.map(|n| print(&n)),
+        Command::Remove(s) => c.remove_nodes(&s).await.map(|n| print(&n)),
+        Command::Admit(s) => c.admit_nodes(&s).await.map(|n| print(&n)),
+        Command::Evacuate(z) => c.evacuate_zone(&z).await.map(|n| print(&n)),
+        Command::Replication => c.replication_factor().await.map(|n| println!("{n}")),
+        Command::Replicate(n) => c.set_replication_factor(n).await,
     };
     match r {
-        Ok(nodes) => {
-            print(&nodes);
-            ExitCode::SUCCESS
-        }
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("zeta: {e}");
             ExitCode::FAILURE
@@ -157,6 +164,15 @@ mod tests {
             parse(&args("zone evacuate b --to d")).unwrap().1,
             Command::Evacuate(z) if z == "b"
         ));
+        assert!(matches!(
+            parse(&args("replication 5")).unwrap().1,
+            Command::Replicate(5)
+        ));
+        assert!(matches!(
+            parse(&args("replication")).unwrap().1,
+            Command::Replication
+        ));
+        assert!(parse(&args("replication x")).is_err());
         assert!(parse(&args("zone evacuate b")).is_err());
         assert!(parse(&args("nodes remove")).is_err());
         assert!(parse(&args("nodes remove x")).is_err());

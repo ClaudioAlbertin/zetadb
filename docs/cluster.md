@@ -70,7 +70,7 @@ node):
 | Flag | Default | Meaning |
 |---|---|---|
 | `--ranges N` | 12 | How many ranges keyspaces are spread over, each with its own leader. Each new keyspace goes whole to the range holding the fewest. More ranges let more nodes lead writes at once. It cannot change after the cluster is created, until ranges split by themselves (planned). |
-| `--replication-factor N` | 3 | On how many nodes each range is kept, or on all of them if there are fewer. It cannot change yet after the cluster is created: a node refuses to start with another. With 3, any one node may be lost; with 5, any two. More nodes than that spread the ranges between them: see [more nodes than replicas](#more-nodes-than-replicas). |
+| `--replication-factor N` | 3 | On how many nodes each range is kept, or on all of them if there are fewer. It counts when the cluster is created; after that, [`zeta replication N`](#routine-operations) changes it. With 3, any one node may be lost; with 5, any two. More nodes than that spread the ranges between them: see [more nodes than replicas](#more-nodes-than-replicas). |
 | `--changes on\|off` | on | Whether a keyspace created without saying keeps a change feed. |
 | `--cdc-retention DURATION` | 24h | How long change feeds keep deletions, e.g. `90m`, `7d`; at least `1m`. A consumer away longer gets `CursorExpired` and reads the whole state again. |
 | `--cdc-retention-size SIZE` | none | About how much the deletions kept may take on each node, before compression, e.g. `10GiB`; the oldest go first. A deletion takes about twice its key and 60 bytes. With both settings, whichever keeps less applies; with this one alone, there is no limit in time. The last minute is always kept, and a node can be over the size for a while: the clean-up passes the feed's entries for live records too, so the first one after a large load takes longest. `zeta_change_feed_deletion_bytes` shows what they take, and `zeta_change_feed_oldest_deletion_seconds` how far back they go. |
@@ -172,7 +172,7 @@ Values:
 | `replicas` | 3 | Nodes. Can grow, never shrink (the chart refuses). |
 | `storage.size`, `storage.className` | 10Gi, the cluster default | Each node's volume. |
 | `ranges` | 12 | Fixed at creation; the chart refuses a change. |
-| `replicationFactor` | 3 | On how many nodes each range is kept. Fixed at creation; the chart refuses a change. |
+| `replicationFactor` | 3 | On how many nodes each range is kept. It counts when the cluster is created, and the chart refuses another later: [`zeta replication N`](#routine-operations) changes it. |
 | `changes` | true | Change feeds on by default for new keyspaces. |
 | `cdcRetention` | unset (24h) | How long change feeds keep deletions (`--cdc-retention`). |
 | `cdcRetentionSize` | unset (no limit) | How much they may take on each node (`--cdc-retention-size`). |
@@ -444,6 +444,11 @@ running, unready, until that is solved (T-068). `zeta` is in the image:
 attach a debug container: `kubectl debug -it zeta-0 --image=busybox
 --target=zeta`.
 
+**Changing the replication factor.** `zeta replication` says on how many nodes
+each range is kept, and `zeta replication 5` changes it. The ranges then get
+replicas, or give them up, one after the other; `zeta nodes` shows how many each
+node has. A higher factor than there are nodes takes effect as nodes are added.
+
 **A lost zone.** The cluster keeps running on the other zones while
 they hold a majority, and the zone's nodes catch up when it returns. If
 it will not return, remove its nodes:
@@ -477,7 +482,7 @@ otherwise (`--cdc-retention`, `--cdc-retention-size`).
 
 - Backups and point-in-time recovery.
 - Ranges that split by themselves; until then the range count is fixed when
-  the cluster is created. So is the replication factor.
+  the cluster is created.
 - Shrinking a Kubernetes cluster through the chart (T-068).
 - The gRPC gateway (R-WIRE-5).
 - Authentication and TLS: run Zeta on a private network only.

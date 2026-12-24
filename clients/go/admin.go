@@ -59,7 +59,46 @@ func (a Admin) EvacuateZone(ctx context.Context, zone string) ([]Node, error) {
 	return a.nodes(ctx, &pb.NodesRequest{Action: pb.NodesRequest_EVACUATE, Zone: zone})
 }
 
+// ReplicationFactor returns on how many nodes each range is kept, or on all of
+// them if there are fewer.
+func (a Admin) ReplicationFactor(ctx context.Context) (uint32, error) {
+	list, err := a.request(ctx, &pb.NodesRequest{Action: pb.NodesRequest_LIST})
+	if err != nil {
+		return 0, err
+	}
+	if list.GetReplicationFactor() == 0 {
+		return 0, unavailable("the cluster is still forming")
+	}
+	return list.GetReplicationFactor(), nil
+}
+
+// SetReplicationFactor changes the replication factor. It returns once that is
+// decided: the ranges then get replicas, or give them up, one after the other,
+// which [Admin.Nodes] shows.
+func (a Admin) SetReplicationFactor(ctx context.Context, replicas uint32) error {
+	_, err := a.request(ctx, &pb.NodesRequest{
+		Action:            pb.NodesRequest_REPLICATE,
+		ReplicationFactor: replicas,
+	})
+	return err
+}
+
 func (a Admin) nodes(ctx context.Context, req *pb.NodesRequest) ([]Node, error) {
+	list, err := a.request(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	var out []Node
+	for _, n := range list.GetNodes() {
+		out = append(out, Node{Slot: n.GetSlot(), Addr: n.GetAddr(), Zone: n.GetZone(),
+			Removed: n.GetRemoved(), Member: n.GetMember(), Live: n.GetLive(),
+			Replicas: n.GetReplicas(),
+		})
+	}
+	return out, nil
+}
+
+func (a Admin) request(ctx context.Context, req *pb.NodesRequest) (*pb.NodesResponse, error) {
 	resp, err := a.c.toMeta(ctx, &pb.Request{Op: &pb.Request_Nodes{Nodes: req}})
 	if err != nil {
 		return nil, err
@@ -70,12 +109,5 @@ func (a Admin) nodes(ctx context.Context, req *pb.NodesRequest) ([]Node, error) 
 	if resp.GetNodes() == nil {
 		return nil, unexpectedResponse()
 	}
-	var out []Node
-	for _, n := range resp.GetNodes().GetNodes() {
-		out = append(out, Node{Slot: n.GetSlot(), Addr: n.GetAddr(), Zone: n.GetZone(),
-			Removed: n.GetRemoved(), Member: n.GetMember(), Live: n.GetLive(),
-			Replicas: n.GetReplicas(),
-		})
-	}
-	return out, nil
+	return resp.GetNodes(), nil
 }

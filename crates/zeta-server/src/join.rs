@@ -86,8 +86,6 @@ enum Start {
     Found(Founding),
     /// Join the formed cluster some peer belongs to, as a new replica.
     Join,
-    /// The cluster exists, with this replication factor and not this node's.
-    Refuse(u32),
     /// Ask again: some peer did not answer, or was started with other
     /// settings, which are still being changed; or this node is to join the
     /// cluster that others found.
@@ -102,12 +100,8 @@ type Replies = BTreeMap<u64, Option<ipb::PeerProbeReply>>;
 fn decide_start(slot: u64, answers: &Replies, mine: &Founding) -> Start {
     let replies: Vec<_> = answers.values().flatten().collect();
     let in_state = |s: State| replies.iter().filter(move |r| r.state() == s);
-    if let Some(r) = in_state(State::Formed).next() {
-        return if r.replication_factor == mine.factor as u32 {
-            Start::Join
-        } else {
-            Start::Refuse(r.replication_factor)
-        };
+    if in_state(State::Formed).next().is_some() {
+        return Start::Join;
     }
     // What another node recorded holds, even if the peers in the settings
     // changed since: that node will go by nothing else.
@@ -151,14 +145,6 @@ fn parse_node_file(text: &str, cfg: &Config) -> Option<Identity> {
     Some(Identity { id, founding })
 }
 
-fn other_factor(has: usize, cfg: &Config) -> Error {
-    Error::InvalidArgument(format!(
-        "the cluster was created with --replication-factor {has}, not {}; \
-         it cannot be changed yet",
-        cfg.replication_factor
-    ))
-}
-
 /// Which replica this node is: read from its data, or for empty data decided
 /// with its peers and recorded (E-0114). While deciding, the node answers
 /// its peers' probes from `listener`.
@@ -185,9 +171,6 @@ pub(crate) async fn identity(cfg: &Config, listener: &TcpListener) -> Result<Ide
                 slot_of(me.id),
                 cfg.id
             )));
-        }
-        Some(me) if me.founding.factor != cfg.replication_factor => {
-            return Err(other_factor(me.founding.factor, cfg));
         }
         Some(me) => me,
         // Data from before replica ids keeps id = slot, and is not marked: if
@@ -247,7 +230,6 @@ async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error>
                 founding,
             })
         }
-        Start::Refuse(has) => Err(other_factor(has as usize, cfg)),
         Start::Join | Start::Wait => {
             use std::hash::BuildHasher;
             let r = std::collections::hash_map::RandomState::new().hash_one(
@@ -567,15 +549,13 @@ mod tests {
             assert_eq!(d(&[r(State::Empty), same.clone()]), Start::Wait);
             assert_eq!(d(&[r(State::Founding), same]), Start::Wait);
         }
-        // It never joins a cluster that keeps another number of replicas.
+        // Once the cluster formed, its own factor counts, not the settings.
         let two = Founding {
             factor: 2,
             ..founding(&mine)
         };
-        assert_eq!(
-            d(&[Some(two.reply(State::Formed, 1, false)), None]),
-            Start::Refuse(2)
-        );
+        let formed = Some(two.reply(State::Formed, 1, false));
+        assert_eq!(d(&[formed, None]), Start::Join);
     }
 
     /// The peers changed before the cluster formed: what a founder recorded

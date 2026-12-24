@@ -57,7 +57,7 @@ pub struct Config {
     pub ranges: u32,
     /// How many nodes hold a replica of each range (R-HA-1), or all nodes
     /// if there are fewer. The cluster is founded with it: give every node
-    /// the same.
+    /// the same. Later the table of placements holds it (R-PART-7).
     pub replication_factor: usize,
     /// Replica threads: 0 (the default) for one per core, up to one per
     /// range (R-PERF-4). Not a setting operators see; tests fix it.

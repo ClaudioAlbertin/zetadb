@@ -1069,6 +1069,8 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 | `remove_nodes(&[slot])` | Takes nodes out for good. Their replicas move to other nodes, one at a time; a node is out, and may be stopped, once it is no `member` any more. Refused if the nodes left would not hold a live majority of the cluster. |
 | `admit_nodes(&[slot])` | Takes a removal back. A node that was out already returns with empty data, as a new replica. |
 | `evacuate_zone(zone)` | Removes every node of a zone. |
+| `replication_factor()` | On how many nodes each range is kept, or on all of them if there are fewer. |
+| `set_replication_factor(n)` | Changes that. Returns once it is decided; the ranges then get replicas, or give them up, one after the other. |
 
 Each returns the list of nodes after the change. A change is not sent
 again once it may have been made: if its answer is lost, it fails with

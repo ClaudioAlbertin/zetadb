@@ -455,15 +455,22 @@ message NodesRequest {
     EVACUATE = 3;
     // Between nodes only: node `slots[0]` runs in zone `zone`.
     ZONE = 4;
+    // Keep `replication_factor` replicas of each range from now on, or one on
+    // every node if there are fewer nodes. Replicas are added or taken out one
+    // after the other.
+    REPLICATE = 5;
   }
   Action action = 1;
   repeated uint64 slots = 2;
   string zone = 3;
+  uint32 replication_factor = 4;
 }
 
 message NodesResponse {
   // Every node the meta range's leader knows, by slot.
   repeated Node nodes = 1;
+  // On how many nodes each range is to be; 0 while the cluster is forming.
+  uint32 replication_factor = 2;
 }
 
 message Node {

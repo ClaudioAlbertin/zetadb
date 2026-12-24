@@ -522,7 +522,7 @@ How to use it:
   resume.
 - T-056 · 2026-12-18 · Replica placement. Ranges are on as many nodes as the
   replication factor says (E-0259), and replicas move as nodes come and go
-  (E-0262 to E-0264). Left: changing the factor of a cluster, and swapping a
+  (E-0262 to E-0264). The factor can be changed (E-0266). Left: swapping a
   voter in one step instead of adding one and then removing one.
 - T-051 · 2026-12-18 · Membership changes. Done: one change at a time
   (E-0113), a node that lost its data rejoining as a new replica,

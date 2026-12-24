@@ -1,6 +1,6 @@
 {{- $name := include "zeta.fullname" . -}}
 {{- /* The first voters are derived from the cluster's size (R-K8S-2). The
-       range count and the replication factor are fixed. */ -}}
+       range count is fixed, and the replication factor changes by a command. */ -}}
 {{- $existing := lookup "apps/v1" "StatefulSet" .Release.Namespace $name -}}
 {{- if $existing -}}
 {{- $was := index ($existing.metadata.annotations | default dict) "zeta.dev/cluster-size" | default "" -}}
@@ -15,7 +15,7 @@
 {{- end -}}
 {{- $factor := index ($existing.metadata.annotations | default dict) "zeta.dev/replication-factor" | default "" -}}
 {{- if and $factor (ne $factor (toString .Values.replicationFactor)) -}}
-{{- fail (printf "the cluster was created with replicationFactor=%s; it cannot change" $factor) -}}
+{{- fail (printf "the cluster was created with replicationFactor=%s; keep that value here, and change the factor with: zeta replication N" $factor) -}}
 {{- end -}}
 {{- end -}}
 apiVersion: apps/v1

@@ -605,8 +605,12 @@ func TestFailover(t *testing.T) {
 	for _, k := range ks {
 		ok(t, c.CreateKeyspace(ctx, k))
 	}
-	if n := must(c.Admin().Nodes(ctx))(t); len(n) != 3 {
+	if n := must(c.Admin().Nodes(ctx))(t); len(n) != 3 || n[0].Replicas == 0 {
 		t.Fatalf("%+v", n)
+	}
+	ok(t, c.Admin().SetReplicationFactor(ctx, 4))
+	if n := must(c.Admin().ReplicationFactor(ctx))(t); n != 4 {
+		t.Fatalf("a replication factor of %d", n)
 	}
 	const writers, each = 24, 100
 	var wg sync.WaitGroup

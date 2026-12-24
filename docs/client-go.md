@@ -442,8 +442,8 @@ than the history is kept fails with `ErrSnapshotExpired`. See
 
 ## Managing nodes
 
-`db.Admin()` has `Nodes`, `RemoveNodes`, `AdmitNodes` and `EvacuateZone`, which
-do what [Managing nodes](client-rust.md#managing-nodes) describes.
+`db.Admin()` has `Nodes`, `RemoveNodes`, `AdmitNodes`, `EvacuateZone`,
+`ReplicationFactor` and `SetReplicationFactor`, which do what [Managing nodes](client-rust.md#managing-nodes) describes.
 
 ## Errors
 

@@ -1121,7 +1121,7 @@ The system tolerates, with no data loss:
   meta range, and it never splits.
   - **Members** (E-0259). Every node has a replica of the meta range. Up to
     five of them vote, or as many as the replication factor if that is more;
-    the others are learners. One of those becomes a voter when there are too
+    the others are learners. A lower factor takes no vote away. One of those becomes a voter when there are too
     few, but none if that made an even number of three or more: it would
     only make each majority larger. A removal can leave an even number.
   - **Schema changes** go to the meta range, and nowhere else. Creating
@@ -1183,8 +1183,10 @@ The system tolerates, with no data loss:
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 
 - **R-HA-1** Replication factor 3 by default (`--replication-factor`), or a
-  replica on every node of a smaller cluster. It is fixed when the cluster is
-  created, for now (T-056): a node refuses to start with another. Placed so that **every zone
+  replica on every node of a smaller cluster. The cluster is created with that
+  one, and `zeta replication N` changes it at any time after (E-0266): the table of
+  placements holds it, and the settings nodes are started with later do not
+  count. Placed so that **every zone
   holds at most one replica** of each range, if there are as many zones
   (R-PART-7). A write is acknowledged only after
   a majority of replicas has made it durable. Losing one zone therefore loses

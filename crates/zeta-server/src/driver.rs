@@ -11,7 +11,7 @@ use zeta_core::db::Nodes;
 use zeta_core::lsm::pace::Debt;
 use zeta_core::lsm::{Lsm, Work};
 use zeta_core::{Db, Error, NodeChange, Placement, PlacementChange, layout};
-use zeta_proto::pb;
+use zeta_proto::pb::{self, nodes_request::Action};
 use zeta_replica::membership::{must_hand_off, plan_member_change, slot_of};
 use zeta_replica::placement::{self, Node, Step, first_placement, plan_placement};
 use zeta_replica::raft::prelude::Message as RaftMessage;
@@ -516,7 +516,7 @@ impl Driver {
                     "installed a copy of the range: its log no longer had what this node lacked"
                 );
             }
-            if !x.is_leader() || self.single {
+            if !x.is_leader() {
                 // Only a leader knows whom it hears from.
                 // Invariant: no code panics while holding this lock.
                 let mut live = s.live.lock().expect("live lock poisoned");
@@ -526,7 +526,7 @@ impl Driver {
                 drop(live);
                 if range == layout::META_RANGE {
                     self.placing = None;
-                } else if !self.single {
+                } else {
                     follow_table(&mut x, range, &table, self.id, |_| false, |_, _| None);
                 }
                 continue;
@@ -622,7 +622,7 @@ impl Driver {
             }
             let last = x.last_index();
             if let Some(c) = plan_member_change(
-                self.cfg.replication_factor,
+                table.factor as usize,
                 &voters,
                 &learners,
                 &announced_ids,
@@ -763,6 +763,17 @@ impl Driver {
                 let t = self.token(Waiter::Write(reply, Instant::now()));
                 self.propose(range, Proposal::RegisterSession(t, id));
             }
+            Input::Nodes(range, req, reply) if req.action() == Action::Replicate => {
+                match self.new_factor(&req) {
+                    Ok(c) => {
+                        let t = self.token(Waiter::Write(reply, Instant::now()));
+                        self.propose(range, Proposal::Placement(t, c));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Answer::refused(e, Instant::now()));
+                    }
+                }
+            }
             Input::Nodes(range, req, reply) => match self.node_change(range, req) {
                 Ok(c) => {
                     let t = self.token(Waiter::Write(reply, Instant::now()));
@@ -811,6 +822,24 @@ impl Driver {
         }
     }
 
+    /// The change that a request for another replication factor asks for.
+    fn new_factor(&self, req: &pb::NodesRequest) -> Result<PlacementChange, Error> {
+        if req.replication_factor == 0 {
+            return Err(Error::InvalidArgument(
+                "every range needs at least one replica".into(),
+            ));
+        }
+        let table = self.meta.placement();
+        if table.version == 0 {
+            return Err(Error::Unavailable("the cluster is still forming".into()));
+        }
+        Ok(PlacementChange {
+            after: table.version,
+            factor: Some(req.replication_factor),
+            ranges: Vec::new(),
+        })
+    }
+
     /// The change a node request asks of the table of nodes, checked against
     /// it. A removal must leave the cluster working (R-REPL-4b): most of the
     /// nodes left must be live, and most of those that vote in the meta range.
@@ -818,7 +847,6 @@ impl Driver {
     /// before a node is out. A follower checks nothing: its proposal fails
     /// anyway.
     fn node_change(&mut self, range: u32, req: pb::NodesRequest) -> Result<NodeChange, Error> {
-        use pb::nodes_request::Action;
         if req.slots.len() > zeta_core::db::MAX_NODE_CHANGE {
             return Err(Error::LimitExceeded("nodes in a request"));
         }
@@ -831,8 +859,8 @@ impl Driver {
         let me = x.id();
         let action = req.action();
         let remove = match action {
-            Action::List => {
-                return Err(Error::InvalidArgument("listing changes nothing".into()));
+            Action::List | Action::Replicate => {
+                return Err(Error::InvalidArgument("that changes no node".into()));
             }
             Action::Zone => {
                 return match req.slots.as_slice() {

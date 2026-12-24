@@ -190,6 +190,8 @@ pub enum Proposal {
     /// In the meta range: change the table of nodes (R-REPL-4b); answered
     /// with `Reply::Ok`.
     Nodes(Token, zeta_core::NodeChange),
+    /// Change the table of placements (R-PART-7); in the meta range.
+    Placement(Token, PlacementChange),
 }
 
 /// A write or a transaction made ready for a log entry, with its place in
@@ -1922,6 +1924,11 @@ impl Replica {
             ),
             Proposal::Nodes(t, c) => (
                 ipb::command::Cmd::Nodes(wire::node_change_to_pb(&c)),
+                Waiting::Admin(t),
+                0,
+            ),
+            Proposal::Placement(t, c) => (
+                ipb::command::Cmd::Placement(wire::placement_change_to_pb(&c)),
                 Waiting::Admin(t),
                 0,
             ),
