@@ -210,7 +210,7 @@ for each range on each node.
 | `zeta_ready` | 1 if the node is ready to serve, as `/readyz` says. |
 | `zeta_range_has_leader{range}` | 1 if this node's replica of the range follows a leader, or leads it. A range without one for more than a few seconds takes no writes. |
 | `zeta_range_is_leader{range}` | 1 on the node that leads the range. |
-| `zeta_range_voters{range}`, `zeta_range_live_voters{range}` | On the node that leads the range: how many replicas vote, and how many of them it hears from. Fewer live than voting means a replica is down or cut off; with only a bare majority left, the next failure stops the range. |
+| `zeta_range_voters{range}`, `zeta_range_live_voters{range}` | On the node that leads the range: how many replicas vote, and how many of them it hears from. While one replica takes another's place, both count for a moment. Fewer live than voting means a replica is down or cut off; with only a bare majority left, the next failure stops the range. |
 | `zeta_range_term{range}` | Rises with each election. One that keeps rising means nodes lose touch with each other, or are held up for a second at a time. |
 | `zeta_range_commit_index{range}`, `zeta_range_applied_index{range}`, `zeta_range_last_index{range}` | The last log entry that a majority is known to hold, that this node has applied, and that it holds. |
 | `zeta_range_resolved_lag_seconds{range}` | How far the range's resolved timestamp trails the clock, and so how stale a change feed or a follower read of it can be. Normally about a second; growing values mean the range cannot advance, for example because it has no leader. Absent until the range's first commit reached the node. |

@@ -1154,9 +1154,10 @@ The system tolerates, with no data loss:
     replica of the range had on that node. A replica belongs to a node's data:
     if the node loses it, the replica is gone, and its place gets a new one.
   - **Carrying it out.** Each range's leader moves the range's members towards
-    the table, one change at a time (R-REPL-4): it adds what is missing,
-    promotes it once caught up, and removes what is to go only once all
-    replicas the table names vote. So a range has no fewer replicas with its
+    the table, one change at a time (R-REPL-4): it adds what is missing, and
+    once that is caught up, puts it in the place of a replica that is to go.
+    If there is none to go, it only promotes it, and if there is none to add, it
+    removes what is to go once all replicas the table names vote. So a range has no fewer replicas with its
     data while it moves than before. A node takes up the replicas the table gives it,
     and deletes one (R-REPL-4c) only once the table no longer names it, which
     is after the range does without it for good.
@@ -1211,17 +1212,21 @@ The system tolerates, with no data loss:
   the configuration, and never from the log's first entries alone.
 - **R-REPL-4** [PROPOSED] **Membership changes** (E-0113). A range's
   leader changes its members one at a time, each change adding a
-  learner, making a learner a voter, removing a member, or only recording
-  the version of the table that the members follow, so that no
-  change moves more than one voter and none needs a joint
-  configuration. A learner becomes a voter only once it has nearly
+  learner, making a learner a voter, removing a member, putting a learner
+  in the place of a voter, or only recording
+  the version of the table that the members follow. Putting one in the place
+  of another changes two voters, so it goes through a joint configuration
+  (E-0267): until the leader ends it, which it does at once, whatever needs a
+  majority needs one of the voters before and one of those after. So a range
+  that moves a replica survives what it survives at rest: with a voter more
+  for a moment instead, losing the two nodes of one zone could stop it. A learner becomes a voter only once it has nearly
   caught up with the leader's log, and never while it holds nothing, however
   short that log is. A replica whose data was lost never rejoins under its
   old identity: having forgotten its votes and its log, it could elect
   a second leader in a term or let a write that it had acknowledged be
   lost. It comes back as a new replica with a new identity, joins as a
-  learner, becomes a voter once caught up, and the replica it replaces
-  is then removed.
+  learner, and once caught up takes the vote of the replica it replaces,
+  in one step.
   - **R-REPL-4a** [PROPOSED] **Identities and joining** (E-0114). A
     replica's identity is its node's slot (the node's place among its
     peers, by which they reach it) plus an incarnation: 0 for the nodes
@@ -1252,8 +1257,8 @@ The system tolerates, with no data loss:
     announced replica as a learner, and makes it a voter
     once it has nearly caught up, if another of its slot votes or too few nodes
     do. Removal never depends on announcements, which may be stale: a
-    voter is removed only while another voter of its slot is active and
-    it is not, and a learner only while it is inactive and another
+    voter is removed only while it is inactive and another voter of its slot is
+    active, or the learner that takes its vote in the same step is, and a learner only while it is inactive and another
     replica of its slot takes its place. A node added to grow the cluster joins the
     same way. A member leaves for good only by an explicit removal
     (R-REPL-4b): a missing node looks the same as a removed one. The other

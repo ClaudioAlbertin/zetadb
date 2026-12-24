@@ -1209,8 +1209,8 @@ impl Sim {
 
     /// As the server's driver does (R-REPL-4): the leader moves the group
     /// one change at a time towards the nodes' replicas now. A new replica
-    /// joins as a learner, becomes a voter once it has caught up, and then
-    /// the replica it replaced is removed.
+    /// joins as a learner and, once it has caught up, takes the place of the
+    /// replica it replaces.
     fn reconcile(&mut self) {
         let now = self.now;
         // Running joiners announce themselves; each node hears each
@@ -2364,7 +2364,7 @@ fn replicated_group_is_consistent_under_faults() {
             total.removals
         );
         assert!(
-            total.wipes > 0 && total.conf_changes >= 3 * total.wipes,
+            total.wipes > 0 && total.conf_changes >= 2 * total.wipes,
             "wiped nodes should have rejoined: {} wipes, {} member changes",
             total.wipes,
             total.conf_changes

@@ -1202,6 +1202,7 @@ impl Sim {
                 match step.unwrap() {
                     Some(Step::Assigned(_)) => stats.push("replicas taken up"),
                     Some(Step::Retired(_)) => stats.push("replicas deleted"),
+                    Some(Step::Proposed(MemberChange::Swap(..))) => stats.push("swaps proposed"),
                     Some(Step::Proposed(_)) => stats.push("changes proposed"),
                     Some(Step::HandingOver(_)) => stats.push("handed over"),
                     None => {}
@@ -2460,6 +2461,7 @@ fn stay_consistent_under_faults(nodes: u64, moving: bool, runs: u64) {
             "disks lost",
             "replicas taken up",
             "replicas deleted",
+            "swaps proposed",
             "factor changed",
         ] {
             assert!(!moving || stats.get(k).is_some_and(|n| *n > 0), "{k}: none");

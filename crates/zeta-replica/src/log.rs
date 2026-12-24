@@ -778,6 +778,13 @@ impl RaftLog {
             .expect("the group has a configuration")
     }
 
+    /// Whether the configuration is a joint one, between two sets of voters.
+    pub fn is_joint(&self) -> bool {
+        let l = self.lock();
+        let conf = &l.group(self.group).conf;
+        conf.as_ref().is_some_and(|c| !c.voters_outgoing.is_empty())
+    }
+
     /// The index of the configuration change the configuration reflects,
     /// 0 if none: replay must not apply that change, or one before it,
     /// again.

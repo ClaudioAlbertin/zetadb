@@ -1254,10 +1254,10 @@ decide together.
   simulator) for the meta range, if it leads that, and proposes at most one
   change. The other ranges follow the table of placements instead:
   1. add an announced replica (an announcement counts for 5 s) as a learner;
-  2. promote a learner once it holds some of the log and is within 64
-     entries of the leader's last index, if its slot has a voter to replace or too few nodes vote: up to
-     five do;
-  3. remove a voter the leader no longer hears from, once another voter of
+  2. once a learner holds some of the log and is within 64 entries of the
+     leader's last index, swap it for the voter of its slot that the leader no
+     longer hears from, or promote it if too few nodes vote: up to five do;
+  3. remove a voter the leader no longer hears from, if another voter of
      its slot is active.
 - The status page lists each range's voters and learners.
 
@@ -1271,7 +1271,9 @@ it was planned. Its log index is the table's new version, and part of the ids it
 gives new replicas: `slot | index << 16`.
 
 Each change of a range's members carries the version of the placement it follows
-(`propose_conf_change`), in the context of the Raft entry. The log keeps it with
+(`propose_conf_change`), in the context of the Raft entry. (The meta range's
+follow none.) A swap enters a joint configuration, which the leader leaves on its
+next tick (`Replica::end_swap`, E-0267); no other change starts meanwhile. The log keeps it with
 the configuration, and snapshots carry it (`Replica::conf_placed`). A leader
 refuses to change the members by an older one. `Replica::conf_settled` says
 whether the last change can still be undone.
@@ -1297,8 +1299,10 @@ flowchart LR
 - **A node** takes up the replica that the table gives it, empty, and deletes the
   one it has once the table no longer names it.
 - **A range's leader** adds the replicas its members lack, one at a time, as
-  learners, passing over nodes that are down; makes each a voter once it is caught up; and only once all vote
-  removes the others, handing over first if it is one of them. Then it records the
+  learners, passing over nodes that are down. Once one is caught up, it swaps it
+  for a voter that is to go (`MemberChange::Swap`), or promotes it if none is; once
+  all wanted ones vote, it removes the others. If it is itself to go, it hands over
+  first. Then it records the
   version, if no change did, and reports the version as carried out
   (`carried`) when that cannot be undone any more.
 - **The meta range's leader** proposes at most one change of the table at a time:
@@ -1320,8 +1324,7 @@ sequenceDiagram
   M->>M: table: r on 2, 3, 4, leaving 1
   D->>D: take up the new replica
   L->>D: add as a learner, send a snapshot
-  L->>L: make it a voter
-  L->>L: remove node 1's replica
+  L->>L: swap it for node 1's replica
   L->>M: carried out
   M->>M: table: r on 2, 3, 4
   A->>A: delete its replica

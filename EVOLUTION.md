@@ -8125,3 +8125,27 @@ retries.
 
 The meta range follows the factor only upwards: it lets more nodes vote for a
 factor above five. A lower one does not take votes away, as nothing is gained by it.
+
+## E-0267 · 2026-12-24 · Decision · A replica takes another's place in one step
+
+Affects: R-REPL-4, R-PART-7, R-HA-1, T-056. Changes the rule of E-0113 that no
+change needs a joint configuration.
+
+Adding a voter and then removing one left a range with four voters in between. Two
+of them can be in one zone, and if that fails at this moment, two of four are no
+majority: the range stopped until the zone was back. A swap now goes through Raft's
+joint consensus, in which the old three and the new three each need a majority.
+
+- **The leader ends the joint configuration itself**, on its next tick, whoever
+  leads by then. raft-rs can do it automatically, but not if the leader steps down
+  before it has applied the first half (a TODO in its source). Nothing else changes
+  the members until then: raft-rs would turn it into an empty entry.
+- **The leader never swaps itself out.** It hands over first. Only a range with a
+  single replica cannot do that, so there the new one votes beside it for a moment.
+- **A replica counts as moved only after the joint configuration ended**, and a
+  majority of the new voters committed that.
+- The meta range does the same for a node that lost its data: the new replica takes
+  the place of the dead one.
+
+A test loses both nodes, or the leader, at each moment of a swap. The simulation
+swaps replicas throughout.

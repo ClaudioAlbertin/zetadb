@@ -54,7 +54,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use prost::Message as _;
 use raft::prelude::MessageType;
 use raft::prelude::{
-    ConfChangeSingle, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, Message,
+    ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Entry,
+    EntryType, Message,
 };
 use raft::{
     Config, GetEntriesContext, RawNode, ReadOnlyOption, SnapshotStatus, StateRole, Storage,
@@ -171,6 +172,8 @@ pub enum MemberChange {
     AddLearner(u64),
     Promote(u64),
     Remove(u64),
+    /// Make this learner a voter in the place of that voter, in one step.
+    Swap(u64, u64),
     /// No change of the members: the configuration only records which version
     /// of the range's placement it follows.
     Record,
@@ -1055,6 +1058,7 @@ impl Replica {
         self.node.tick();
         self.fix_election_timeout();
         self.drop_lost();
+        self.end_swap();
         self.advance_if_idle();
         self.try_install();
         if let Some(f) = &mut self.fetch
@@ -1201,15 +1205,15 @@ impl Replica {
     }
 
     /// The best voter to hand leadership to: the most caught-up one that
-    /// has been active recently.
+    /// has been active recently, and that no swap is taking out.
     pub fn transfer_target(&self) -> Option<u64> {
         let me = self.id();
-        let voters = self.node.raft.prs().conf().voters().ids();
+        let voters = self.node.raft.prs().conf().to_conf_state().voters;
         self.node
             .raft
             .prs()
             .iter()
-            .filter(|(id, pr)| **id != me && pr.recent_active && voters.contains(**id))
+            .filter(|(id, pr)| **id != me && pr.recent_active && voters.contains(id))
             .max_by_key(|(id, pr)| (pr.matched, std::cmp::Reverse(**id)))
             .map(|(id, _)| *id)
     }
@@ -1750,7 +1754,8 @@ impl Replica {
         true
     }
 
-    /// The group's voters and learners, each sorted.
+    /// The group's voters and learners, each sorted. During a swap both the
+    /// voters before and after it count.
     pub fn conf(&self) -> (Vec<u64>, Vec<u64>) {
         let c = self.node.raft.prs().conf();
         let mut voters: Vec<u64> = c.voters().ids().iter().collect();
@@ -1797,9 +1802,12 @@ impl Replica {
 
     /// As leader, with no configuration change in progress: propose one
     /// change to the group's members (R-REPL-4): add a learner, make a
-    /// learner a voter, or remove a member. One at a time, so each change
-    /// moves at most one voter and needs no joint configuration. Returns
+    /// learner a voter, remove a member, or swap one for another. Returns
     /// whether it was proposed; it then takes effect once applied.
+    ///
+    /// A swap changes two voters, so it takes a joint configuration: until the
+    /// leader ends it ([`Replica::tick`]), whatever needs a majority needs one
+    /// of the old voters and one of the new.
     ///
     /// `placed` is the version of the range's placement that the change
     /// follows, 0 in the meta range. The configuration records it, so that a
@@ -1808,6 +1816,7 @@ impl Replica {
     pub fn propose_conf_change(&mut self, change: MemberChange, placed: u64) -> bool {
         if !self.is_leader()
             || self.node.raft.has_pending_conf()
+            || self.is_joint()
             || self.transferring()
             || placed < self.conf_placed()
         {
@@ -1819,6 +1828,11 @@ impl Replica {
                 (ConfChangeType::AddLearnerNode, id)
             }
             MemberChange::Promote(id) if learners.contains(&id) => (ConfChangeType::AddNode, id),
+            MemberChange::Swap(id, old)
+                if learners.contains(&id) && voters.contains(&old) && old != self.id() =>
+            {
+                (ConfChangeType::AddNode, id)
+            }
             // Never the leader itself, and never the last voter.
             MemberChange::Remove(id)
                 if id != self.id()
@@ -1830,19 +1844,46 @@ impl Replica {
             MemberChange::Record if placed > self.conf_placed() => (ConfChangeType::AddNode, 0),
             _ => return false,
         };
-        let mut single = ConfChangeSingle::default();
-        single.set_change_type(kind);
-        single.node_id = id;
         let mut cc = ConfChangeV2::default();
-        // The default transition with one change is a simple change: any
-        // other transition would enter a joint configuration that nothing
-        // leaves, and raft-rs then replaces every later change with an
-        // empty entry.
-        cc.mut_changes().push(single);
+        let mut push = |kind, id| {
+            let mut single = ConfChangeSingle::default();
+            single.set_change_type(kind);
+            single.node_id = id;
+            cc.mut_changes().push(single);
+        };
+        push(kind, id);
+        // The default transition with one change is a simple change; any other
+        // enters a joint configuration. raft-rs would leave that by itself, but
+        // not if the leader changes at the wrong moment, so the leader does.
+        if let MemberChange::Swap(_, old) = change {
+            push(ConfChangeType::RemoveNode, old);
+            cc.set_transition(ConfChangeTransition::Explicit);
+        }
+        self.propose_members(cc, placed)
+    }
+
+    fn propose_members(&mut self, mut cc: ConfChangeV2, placed: u64) -> bool {
         if placed > 0 {
             cc.context = placed.to_le_bytes().to_vec().into();
         }
         self.node.propose_conf_change(Vec::new(), cc).is_ok()
+    }
+
+    /// Whether the group is in the middle of a swap of two voters.
+    fn is_joint(&self) -> bool {
+        self.node.store().is_joint()
+    }
+
+    /// As leader, end a swap of two voters: the old one is out then. The empty
+    /// change says so.
+    fn end_swap(&mut self) {
+        if self.is_leader()
+            && self.is_joint()
+            && !self.node.raft.has_pending_conf()
+            && !self.transferring()
+        {
+            self.propose_members(ConfChangeV2::default(), self.conf_placed());
+        }
     }
 
     /// The version of the range's placement that its members follow, 0 if
@@ -1860,7 +1901,10 @@ impl Replica {
         let voters = prs.conf().voters().ids();
         let knows = |id: &u64| prs.get(*id).is_some_and(|p| p.committed_index >= index);
         let known = voters.iter().filter(knows).count();
-        self.is_leader() && !self.node.raft.has_pending_conf() && known * 2 > voters.len()
+        self.is_leader()
+            && !self.is_joint()
+            && !self.node.raft.has_pending_conf()
+            && known * 2 > voters.len()
     }
 
     /// Whether a leadership transfer is in progress. Raft drops one that
@@ -2401,7 +2445,8 @@ impl Replica {
         // The meta range's changes follow no placement.
         let follows = <[u8; 8]>::try_from(cc.context.as_ref()).map_or(0, u64::from_le_bytes);
         let placed = follows.max(self.conf_placed());
-        if self.is_leader() && !conf.voters.contains(&self.id()) {
+        let votes = conf.voters.contains(&self.id()) || conf.voters_outgoing.contains(&self.id());
+        if self.is_leader() && !votes {
             // A leader that applies its own removal: elected with the
             // change already in its log, after the leader that proposed it
             // was lost. raft-rs keeps it leader, and panics on its next

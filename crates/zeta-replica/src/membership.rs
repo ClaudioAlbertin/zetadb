@@ -119,7 +119,8 @@ pub fn founding_members(range: u32, slots: &BTreeSet<u64>, factor: usize) -> Mem
 /// - a live learner becomes a voter once it is within [`CATCH_UP_ENTRIES`]
 ///   of the leader's last index, unless another replica is announced for its
 ///   slot; and only if a voter of its slot is there to replace, or fewer
-///   nodes vote than are to ([`META_VOTERS`]);
+///   nodes vote than are to ([`META_VOTERS`]). It takes the place of one it
+///   replaces that is not active, in one step;
 /// - a voter is removed once another voter of its slot is active and it is
 ///   not: the one that replaced it votes already, so the number of live
 ///   voters never drops, and a stale announcement cannot remove a live one;
@@ -181,7 +182,10 @@ pub fn plan_member_change(
             && (voting.contains(&slot_of(l)) || voting.len() < size.voters)
             && matched(l).is_some_and(|m| caught_up(m, last))
     }) {
-        return Some(MemberChange::Promote(id));
+        let old = voters
+            .iter()
+            .find(|&&v| slot_of(v) == slot_of(id) && !live(v));
+        return Some(old.map_or(MemberChange::Promote(id), |&v| MemberChange::Swap(id, v)));
     }
     if let Some(&id) = voters.iter().find(|&&v| {
         matched(v).is_none()
@@ -252,6 +256,11 @@ mod tests {
         assert!(caught_up(1, 60) && !caught_up(0, 60) && !caught_up(1, 66));
         assert_eq!(
             plan(&[1, 2, 3], &[new3], &announced, &alive),
+            Some(Swap(new3, 3))
+        );
+        // Both are active: one of them stays a voter until it is not.
+        assert_eq!(
+            plan(&[1, 2, 3], &[new3], &announced, &|_| Some(100)),
             Some(Promote(new3))
         );
         assert_eq!(
@@ -431,7 +440,7 @@ mod tests {
         // One that lost its data replaces itself, voter or not.
         assert_eq!(
             meta(&[1, 2, 3], &[4, id(3)], &[id(3)], &[3]),
-            Some(Promote(id(3)))
+            Some(Swap(id(3), 3))
         );
         assert_eq!(
             meta(&[1, 2, 3], &[4], &[id(4)], &[4]),

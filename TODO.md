@@ -520,10 +520,11 @@ How to use it:
   workload, at one and three nodes. The owner asked for this so we never
   keep a design that is slower than the simple one. Needs benchmarking to
   resume.
-- T-056 · 2026-12-18 · Replica placement. Ranges are on as many nodes as the
-  replication factor says (E-0259), and replicas move as nodes come and go
-  (E-0262 to E-0264). The factor can be changed (E-0266). Left: swapping a
-  voter in one step instead of adding one and then removing one.
+- T-056 · 2026-12-18 · Replica placement. Done: ranges are on as many nodes as
+  the replication factor says (E-0259), which can be changed (E-0266), and
+  replicas move as nodes come and go (E-0262 to E-0264), each in one step
+  (E-0267). Left, once measured to matter: balance by size or load instead of
+  the number of replicas, and zones when choosing leaders.
 - T-051 · 2026-12-18 · Membership changes. Done: one change at a time
   (E-0113), a node that lost its data rejoining as a new replica,
   growing a cluster (E-0114), an identity marker in the log directory
@@ -778,7 +779,8 @@ How to use it:
     If the leader fails right then, an acknowledged write can be lost. It
     takes a leader that reads the closed connection after the new one.
     Naming the process's start in each acknowledgement would close it.
-  - The simulator runs `Ack::Memory` with three nodes only.
+  - The simulator runs `Ack::Memory` with three nodes only, where a replica never
+    takes the place of one that is up. Moves are tested with `Ack::Disk`.
   - After a majority failed at once, so outside the mode's promise (E-0189):
     a node may come back with entries it had committed and the others
     lost. As the code reads, its log then never matches the leader's: it
@@ -919,3 +921,13 @@ How to use it:
   ranges have the most deletions can stay above its size. Each node could
   announce the retention that would fit, and leaders take the shortest of
   their range's nodes.
+- T-120 · 2026-12-24 · A power loss that tears a log write can leave a follower with
+  two membership changes of a range in its log, but not with the commit index
+  that came along, which says that the first is final. The log writes that one
+  after the entries. The follower may then stand for election by the old
+  membership. With a partition at the same time, a second leader is possible, and
+  a lost write. It needs the tear between those two records, and is as old as
+  membership changes, but the two halves of a swap (E-0267) follow each other
+  closely. Fix: on opening the log, count every membership change
+  that another one follows as committed, since a leader proposes one only after it
+  has applied the one before. A change to consensus, so the owner's to approve.

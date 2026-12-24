@@ -218,6 +218,7 @@ impl Cluster {
             let done = match c {
                 MemberChange::AddLearner(id) => learners.contains(&id),
                 MemberChange::Promote(id) => voters.contains(&id),
+                MemberChange::Swap(id, old) => voters.contains(&id) && !voters.contains(&old),
                 MemberChange::Remove(id) => !voters.contains(&id) && !learners.contains(&id),
                 MemberChange::Record => unreachable!("changes no member"),
             };
@@ -699,4 +700,79 @@ fn members_follow_no_older_placement() {
     );
     c.run(20);
     assert_eq!(follows(&mut c, 4), (9, (members.0, vec![spare])));
+}
+
+/// A new voter takes the place of another in one step. Whichever moment that
+/// has reached, the range goes on without the nodes of both, which one zone
+/// may hold; and if instead the leader is lost, or restarts, the next one
+/// finishes it.
+// spec: R-REPL-4, R-PART-7, R-HA-1
+#[test]
+fn a_swap_of_two_voters_survives_any_failure_its_range_does() {
+    let new = 4 | 9 << SLOT_BITS;
+    let (mut halfway, mut outgoing) = (0, 0);
+    for after in 0..5 {
+        for lost in ["both", "leader", "none", "handed over"] {
+            let mut c = Cluster::with_spare(4);
+            c.put(1, 1);
+            if c.leader() == 3 {
+                c.at(3).transfer_leader(1);
+                c.run(3);
+            }
+            assert!(c.at(4).assign(new).unwrap());
+            c.change(MemberChange::AddLearner(new));
+            c.run(10);
+            let l = c.leader();
+            assert_ne!(l, 3);
+            assert!(!c.at(l).propose_conf_change(MemberChange::Swap(new, l), 0));
+            assert!(c.at(l).propose_conf_change(MemberChange::Swap(new, 3), 0));
+            c.run(after);
+            let joint = c.at(l).conf().0.len() == 4;
+            halfway += u32::from(joint);
+            if joint {
+                assert!(!c.at(l).propose_conf_change(MemberChange::Remove(3), 0));
+                assert!(!c.at(l).conf_settled());
+            }
+            match lost {
+                "both" => {
+                    c.nodes.remove(&3);
+                    c.nodes.remove(&4);
+                }
+                "leader" => {
+                    c.nodes.remove(&l);
+                }
+                // The one going may lead halfway, and finishes it.
+                "handed over" => {
+                    c.at(l).transfer_leader(3);
+                    for _ in 0..40 {
+                        c.run(1);
+                        let x = c.at(3);
+                        outgoing += u32::from(x.is_leader() && x.conf().0.len() == 4);
+                    }
+                    // Too late, and it has no lease for the rest of its term.
+                    if c.at(l).is_leader() {
+                        c.crash(l);
+                    }
+                }
+                _ => {
+                    c.crash(l);
+                    assert_eq!(c.at(l).conf().0.len() == 4, joint, "recorded");
+                }
+            }
+            for v in 2..5 {
+                c.put(1, v);
+            }
+            c.run(20);
+            let now = c.leader();
+            // A change that no majority had when the leader was lost may be
+            // gone.
+            if after > 0 {
+                assert_eq!(c.at(now).conf(), (vec![1, 2, new], vec![]));
+            }
+            c.put(2, 7);
+            assert_eq!(c.read(now, 1), Some(4));
+        }
+    }
+    assert!(halfway > 0, "never seen between the two");
+    assert!(outgoing > 0, "the one going never led");
 }

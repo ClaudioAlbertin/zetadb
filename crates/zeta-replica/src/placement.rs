@@ -58,7 +58,9 @@ pub enum Move {
 /// 2. a wanted replica that is no member is added as a learner, one at a
 ///    time, not counting learners that are down;
 /// 3. a learner becomes a voter once it is close to the leader's last index
-///    ([`caught_up`]);
+///    ([`caught_up`]): in the place of a voter that is not wanted, a dead one
+///    first, if there is one. If only the leader itself is left to replace, it
+///    hands over first, or, as the only voter, votes beside the new one;
 /// 4. once every wanted replica votes, the other voters are removed, dead
 ///    ones first, while the voters left hold a live majority. The leader hands
 ///    over before its own turn;
@@ -96,19 +98,29 @@ pub fn plan_move(
         return Some(Move::Change(MemberChange::AddLearner(r.id)));
     }
     let ready = |id: u64| matched(id).is_some_and(|m| caught_up(m, last));
+    let mut out: Vec<u64> = voters.iter().copied().filter(|&v| !wanted(v)).collect();
+    out.sort_unstable_by_key(|&v| (v == me, live(v)));
+    let out = out.first().copied();
+    let hand_over = || {
+        // The best informed first: it takes over at once.
+        let to = voters.iter().copied().filter(|&v| v != me && live(v));
+        to.max_by_key(|&v| (wanted(v), matched(v)))
+            .map(Move::HandOver)
+    };
     if let Some(&id) = learners.iter().find(|&&l| ready(l)) {
-        return Some(Move::Change(MemberChange::Promote(id)));
+        let promote = Move::Change(MemberChange::Promote(id));
+        return match out {
+            None => Some(promote),
+            Some(old) if old == me => hand_over().or(Some(promote)),
+            Some(old) => Some(Move::Change(MemberChange::Swap(id, old))),
+        };
     }
     if !complete || !learners.is_empty() {
         return None;
     }
-    let mut out: Vec<u64> = voters.iter().copied().filter(|&v| !wanted(v)).collect();
-    out.sort_unstable_by_key(|&v| (v == me, live(v)));
-    if let Some(&id) = out.first() {
+    if let Some(id) = out {
         if id == me {
-            // The best informed first: it takes over at once.
-            let to = voters.iter().copied().filter(|&v| v != me && live(v));
-            return to.max_by_key(|&v| matched(v)).map(Move::HandOver);
+            return hand_over();
         }
         let left = voters.len() - 1;
         let live_left = voters.iter().filter(|&&v| v != id && live(v)).count();

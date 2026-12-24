@@ -411,8 +411,8 @@ fn placement_settles_whatever_comes() {
     }
 }
 
-/// The steps of a move: add, promote, hand over, remove, and nothing by an
-/// older table or without a live majority.
+/// The steps of a move: add, hand over, swap, or promote and remove, and
+/// nothing by an older table or without a live majority.
 // spec: R-PART-7, R-REPL-4
 #[test]
 fn a_range_moves_one_change_at_a_time() {
@@ -448,7 +448,28 @@ fn a_range_moves_one_change_at_a_time() {
     );
     assert_eq!(
         plan(&to, 40, all, &[new], 1, &[], &[]),
+        change(Swap(new, 3))
+    );
+    // Never the leader itself: it hands over first, if there is another voter,
+    // or votes beside the new one.
+    let over = |to| Some(Move::HandOver(to));
+    assert_eq!(plan(&to, 40, all, &[new], 3, &[1], &[]), over(2));
+    let alone = placed(&[new], 40);
+    assert_eq!(
+        plan(&alone, 40, &[1], &[new], 1, &[], &[]),
         change(Promote(new))
+    );
+    assert_eq!(plan(&alone, 40, &[1, new], &[], 1, &[], &[]), over(new));
+    // One replica more, with none to go; and of two to go, the dead one first.
+    let more = placed(&[1, 2, 3, new], 40);
+    assert_eq!(
+        plan(&more, 40, all, &[new], 1, &[], &[]),
+        change(Promote(new))
+    );
+    let two = placed(&[1, new], 40);
+    assert_eq!(
+        plan(&two, 40, all, &[new], 1, &[3], &[]),
+        change(Swap(new, 3))
     );
     let four = &[1, 2, 3, new][..];
     assert_eq!(plan(&to, 40, four, &[], 1, &[], &[]), change(Remove(3)));
