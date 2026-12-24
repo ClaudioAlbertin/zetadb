@@ -130,7 +130,8 @@ Replicas spread by themselves, one at a time, when nodes are
 [added or removed](#routine-operations): every node gets about as many, and if
 nodes report zones, each range has its replicas in different ones, as
 far as there are enough. A node that is only down keeps its replicas, as it
-usually comes back: Zeta makes no new copies until you remove it.
+usually comes back: Zeta makes no new copies until you remove it. Only a replica
+still on its way to it goes elsewhere, after a minute.
 
 ## Kubernetes
 
@@ -428,7 +429,9 @@ zeta --server zeta-0.zeta-peers:7400 nodes remove 5 4
 
 Their replicas move to other nodes, one after the other, and every range keeps
 as many as it had; if there are too few nodes for that, it is on fewer.
-`zeta nodes` lists the nodes with their zones, states and replicas. While a node
+`zeta nodes` lists the nodes with their zones, replicas and states: `joining`,
+`member`, `leaving` or `removed`, and `down` if the cluster does not hear from
+it. While a node
 is `leaving` it still serves, and `zeta nodes admit SLOT` keeps it. Once it is
 `removed`, stop it. A node that stays at `leaving` waits for one of two things.
 Either another node that is down is the only one left to take a replica over:
@@ -437,8 +440,8 @@ its nodes, and the ones that are down have data that no other has: bring one of
 them back.
 
 Zeta refuses a removal that would leave the cluster without a live majority of
-its remaining nodes, or of those that vote in the meta range. A removed node stays out: it reports not ready, and refuses
-to start on its old data.
+its remaining nodes, or of those that vote in the meta range. A removed node
+stays out: it reports not ready, and refuses to start on its old data.
 To bring one back, run `zeta nodes admit SLOT`, then start it with an
 empty data directory; it joins as a new replica. On Kubernetes, the
 chart still refuses to lower `replicas`, so pods of removed nodes keep
@@ -462,7 +465,8 @@ zeta zone evacuate eu-west-1b --surviving
 
 This is the same as removing the nodes one by one: the zone's replicas are made
 again on the nodes of the other zones. Add nodes there if those lack the room
-(`--to` says which zone you mean; new nodes join as any other).
+(`--to NEW-ZONE` in place of `--surviving` does the same: replicas go to nodes
+you start there as to any other).
 
 **A lost disk.** A node whose data is gone (a failed disk, a deleted
 volume) is restarted with the same id and an empty data directory. It

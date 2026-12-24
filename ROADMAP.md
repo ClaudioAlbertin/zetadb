@@ -86,7 +86,7 @@ moved to stage 4. Main findings:
 - **Availability.**
   - Leaseholder reads with a ReadIndex fallback (R-HA-2).
   - Automatic failover (R-HA-3) and leadership transfer on shutdown (R-HA-4).
-  - Zone-aware replica placement (R-HA-1).
+  - ~~Zone-aware replica placement (R-HA-1)~~: done in stage 3 (E-0263).
 - **Verification.** A linearizability checker for single-range histories
   (R-VER-3, partial).
 - **Benchmarks.** Write latency with 3 replicas (with injected latency between
@@ -137,8 +137,7 @@ Not done, carried forward:
 - ~~A **linearizability checker** (R-VER-3)~~: done for the simulator
   (E-0074), black-box. Still to do: record histories from real clusters
   (TODO T-024); client sessions now settle unknown outcomes (E-0075).
-- **Failover benchmark** with injected latency between zones; zone-aware
-  placement (R-HA-1).
+- **Failover benchmark** with injected latency between zones.
 - The real-directory `Vfs` and the server loop are covered only by e2e
   tests, not by the simulator.
 - From the independent review of stage 2:
@@ -290,8 +289,9 @@ Still to do:
   size is raised. Zone detection (E-0149) and removing nodes for good
   (E-0150). Next: a run on a real multi-zone cluster (T-050).
 - **Operations.**
-  - Rebalancing, and leader balancing by zone and load (leaders already
-    spread over nodes by a fixed preference, E-0089).
+  - Rebalancing: replicas spread evenly by number and over zones (E-0263), and
+    leaders over nodes (E-0089). Left, once measured to matter: balancing by
+    size and load, and leaders by zone (T-056).
   - `zeta zone evacuate` (R-HA-5): done (E-0150), with both
     `--surviving` and `--to` removing the zone's nodes, whose replicas are
     made again elsewhere (E-0264).

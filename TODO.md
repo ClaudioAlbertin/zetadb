@@ -921,3 +921,21 @@ How to use it:
   ranges have the most deletions can stay above its size. Each node could
   announce the retention that would fit, and leaders take the shortest of
   their range's nodes.
+- T-121 · 2026-12-24 · Left over from the review of moving replicas:
+  - A leader whose own replica goes, as its last act (E-0267), leaves the writes
+    that it appended after that unanswered: the client waits for its deadline
+    before it asks the next leader. The outcome is unknown, as it should be, only
+    late.
+  - A node that was removed while down, and whose configured peers are all gone,
+    finds nobody to tell it so. It runs, never ready.
+- T-122 · 2026-12-24 · `TestUnreachableUntilTheContextEnds` of the Go client
+  fails now and then on a busy machine (1 of 240 runs, also without
+  replica placement): a read whose context ran out while no node could be reached
+  returned an error that is not `context.DeadlineExceeded`, but the client's own.
+  Find out whether the client should always wrap it.
+- T-123 · 2026-12-24 · `scripts/k8s-smoke.sh` cannot pass: it wants no request to
+  fail, but its transfers span ranges, and such a transaction is not sent again
+  once it may have run (R-API-5), so a node that goes away leaves some with an
+  unknown outcome: 86 of 438,050, and 64 of 555,727 before replica placement.
+  All its steps complete, and the ledger adds up. Either count those apart, or give
+  the transfers one range.

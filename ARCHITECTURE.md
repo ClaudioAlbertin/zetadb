@@ -452,8 +452,8 @@ flowchart TD
 ```
 
 In a cluster of three nodes, the same ranges appear on every node; in a
-larger one, each range is on three of them
-(`membership::founding_members`, E-0259), and a node keeps an empty
+larger one, each range is on as many of them as the replication factor says
+(3 by default; `membership::founding_members`, E-0259), and a node keeps an empty
 replica object, with id 0, for each range it does not hold. A
 range's three replicas form one Raft group. Leaders are spread so that
 range `r` is founded preferring the node at place `r mod n` of the cluster's `n`
