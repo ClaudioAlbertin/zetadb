@@ -1356,8 +1356,9 @@ impl Replica {
     /// up with time, for reads at a timestamp and for CDC (R-TXN-10). At
     /// most one a second, or every [`ADVANCE_WANTED_MS`] while followers
     /// want fresher reads, and none while the range is busy. While the last
-    /// entry left expired records behind, more than it may delete, it does
-    /// so every tick, because applying the entry deletes more (R-API-9).
+    /// entry left expired records or old delete markers behind, more than it
+    /// may delete, it does so every tick, because applying the entry deletes
+    /// more (R-API-9, R-CDC-5).
     fn advance_if_idle(&mut self) {
         if !self.is_leader() || self.paused() {
             return;
@@ -1371,7 +1372,8 @@ impl Replica {
         let now = self.hlc.peek().max(self.hlc.wall());
         let behind = now.saturating_sub(self.db.commit_ts()) > after
             && now.saturating_sub(self.advanced_at) > after;
-        let backlog = self.db.next_expiry_ms() <= zeta_core::hlc::millis(self.db.commit_ts());
+        let backlog = self.db.next_expiry_ms() <= zeta_core::hlc::millis(self.db.commit_ts())
+            || self.db.purge_behind();
         if !(behind || backlog)
             || !self.pending.is_empty()
             || self.node.raft.raft_log.last_index() > self.applied

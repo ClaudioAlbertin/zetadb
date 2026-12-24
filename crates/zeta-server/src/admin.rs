@@ -403,6 +403,16 @@ fn metrics(ctx: &Ctx) -> String {
             let _ = writeln!(out, "zeta_range_{name}{{range=\"{r}\"}} {}", get(s));
         }
     }
+    let _ = writeln!(
+        out,
+        "# HELP zeta_change_feed_deletion_bytes About what the deletions kept for change \
+         feeds take on this node, before compression (R-CDC-5).\n\
+         # TYPE zeta_change_feed_deletion_bytes gauge\nzeta_change_feed_deletion_bytes {}\n\
+         # HELP zeta_change_feed_oldest_deletion_seconds Age of the oldest of them, to a minute.\n\
+         # TYPE zeta_change_feed_oldest_deletion_seconds gauge\nzeta_change_feed_oldest_deletion_seconds {}",
+        ctx.deletion_bytes.load(Ordering::Relaxed),
+        ctx.deletion_age.load(Ordering::Relaxed),
+    );
     if let Some(db) = ctx.dbs.first() {
         let engine = db.engine();
         let (lag, max) = zeta_replica::log::LogWriter::lag(&*ctx.log);

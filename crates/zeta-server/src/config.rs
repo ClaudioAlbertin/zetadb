@@ -61,10 +61,13 @@ pub struct Config {
     pub changes: bool,
     /// The zone this node runs in (R-K8S-3), if known: see [`zone`].
     pub zone: Option<String>,
-    /// How long change feeds keep delete markers (R-CDC-5); `None` for
-    /// the default day. Each log entry carries its leader's value, so
-    /// nodes may differ while it is being changed.
+    /// How long change feeds keep delete markers (R-CDC-5), and about how
+    /// much all of them may take on the node: whichever is less. With
+    /// neither, a day; with a size alone, no time. Each log entry carries
+    /// what its leader made of them, so nodes may differ while they are
+    /// being changed.
     pub cdc_retention: Option<Duration>,
+    pub cdc_retention_bytes: Option<u64>,
     /// The longest value a request may write or compare with (R-DATA-8), up
     /// to [`MAX_VALUE_BYTES`]. The node that runs the request checks it, so
     /// give every node the same. The sizes of requests and of the budgets
@@ -104,6 +107,15 @@ impl Config {
     pub fn set_write_buffer(&mut self, bytes: usize) {
         self.db.memtable_bytes = bytes;
         self.tuning.checkpoint_bytes = bytes as u64;
+    }
+
+    /// The longest change feeds keep delete markers, in milliseconds.
+    pub(crate) fn retention_ms(&self) -> u64 {
+        match (self.cdc_retention, self.cdc_retention_bytes) {
+            (Some(d), _) => d.as_millis().try_into().unwrap_or(u64::MAX),
+            (None, Some(_)) => u64::MAX,
+            (None, None) => zeta_core::CDC_RETENTION_MS,
+        }
     }
 
     /// Refuse settings a node cannot run with.
@@ -186,6 +198,7 @@ impl Default for Config {
             changes: true,
             zone: None,
             cdc_retention: None,
+            cdc_retention_bytes: None,
             max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
             ack: Ack::Disk,
         }
@@ -225,12 +238,6 @@ pub fn stateful_set_peers(
         .map(|i| (u64::from(i) + 1, format!("{set}-{i}.{service}:{port}")))
         .collect();
     Ok((u64::from(ordinal) + 1, peers))
-}
-
-/// The change feed retention, in milliseconds, for `--cdc-retention`; 0
-/// for the default day (R-CDC-5).
-pub(crate) fn retention_ms(r: Option<Duration>) -> u64 {
-    r.map_or(0, |d| d.as_millis().clamp(1, u64::MAX as u128) as u64)
 }
 
 /// Parse a duration such as `90m`, `24h`, `7d` or `3600s`.
@@ -310,8 +317,18 @@ mod tests {
         ] {
             assert_eq!(parse_size(bad), None, "{bad}");
         }
-        assert_eq!(retention_ms(None), 0);
-        assert_eq!(retention_ms(Some(Duration::from_secs(60))), 60_000);
+        let retention = |time: Option<u64>, bytes| {
+            Config {
+                cdc_retention: time.map(Duration::from_secs),
+                cdc_retention_bytes: bytes,
+                ..Config::default()
+            }
+            .retention_ms()
+        };
+        assert_eq!(retention(None, None), zeta_core::CDC_RETENTION_MS);
+        assert_eq!(retention(Some(60), None), 60_000);
+        assert_eq!(retention(Some(60), Some(1)), 60_000);
+        assert_eq!(retention(None, Some(1)), u64::MAX);
     }
 
     // spec: R-K8S-4

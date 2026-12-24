@@ -830,9 +830,11 @@ fn old_deletions_are_purged_and_old_cursors_expire() {
     let r = feed(ChangesFrom::Timestamp(dels[2] - 1), 10);
     assert!(matches!(r, Err(Error::CursorExpired)), "{r:?}");
     assert!(feed(ChangesFrom::Timestamp(dels[2]), 10).is_ok());
-    // Another commit in the same second purges nothing.
+    // Each commit goes on with some more than it could add, even within the
+    // second.
     commit(vec![put(N)], ms + 1);
-    assert_eq!(db.delete_markers("a").unwrap(), left);
+    let then = db.delete_markers("a").unwrap();
+    assert!(then < left && left - then < 100, "{then}");
     // A deletion now is kept, and a purged key can come back.
     let kept_from = db.commit_ts();
     let kept = commit(vec![del(N), put(5)], ms + 2);
@@ -905,4 +907,138 @@ fn the_retention_comes_with_each_commit() {
     // An entry saying an hour purges it.
     commit(put(3), 2_000 + 2 * HOUR + 2_000, HOUR);
     assert_eq!(db.delete_markers("a").unwrap(), 0);
+}
+
+/// The purge keeps up with deletions however fast they come, and the
+/// markers' sizes by the minute say what is kept: what a retention by size
+/// goes by.
+// spec: R-CDC-5
+#[test]
+fn the_purge_keeps_up_and_sizes_are_counted() {
+    let vfs = SimVfs::new();
+    let opts = DbOptions {
+        memtable_bytes: 256 << 10,
+        ..DbOptions::default()
+    };
+    let open = || Db::open(Arc::new(vfs.clone()), "state", opts.clone()).unwrap();
+    let mut db = open();
+    setup(&db, &mut Model::new());
+    let mut at = db.applied_index();
+    // A thousand records written and deleted a second, for two minutes, and
+    // twenty seconds kept.
+    let mut most = 0;
+    for step in 0..120u64 {
+        let pk = |i: u64| tuple![step * 1000 + i];
+        for part in 0..2 {
+            at += 1;
+            db.stamp_next(hlc::from_millis(1_000 + step * 1_000 + part));
+            db.set_cdc_retention(20_000);
+            let op = |i| match part {
+                0 => WriteOp::Put {
+                    keyspace: "a".into(),
+                    pk: pk(i),
+                    value: vec![],
+                    keys: None,
+                    cond: None,
+                    ttl_ms: None,
+                },
+                _ => WriteOp::Delete {
+                    keyspace: "a".into(),
+                    pk: pk(i),
+                    cond: None,
+                },
+            };
+            let ops: Vec<WriteOp> = (0..1000).map(op).collect();
+            for r in db.write_batch_at(&ops, Some(at)).unwrap() {
+                r.unwrap();
+            }
+        }
+        most = most.max(db.delete_markers("a").unwrap());
+        if step % 30 == 0 {
+            db.check_changes().unwrap();
+            db.checkpoint().unwrap();
+            while db.background_work().unwrap() {}
+            db = open();
+            at = db.applied_index();
+        }
+    }
+    db.check_changes().unwrap();
+    assert!((20_000..24_000).contains(&most), "{most} markers kept");
+    let sizes = db.marker_sizes().unwrap();
+    let total: u64 = sizes.iter().map(|(_, n)| n).sum();
+    let kept = db.delete_markers("a").unwrap();
+    assert!(
+        (kept * 50..kept * 200).contains(&total),
+        "{total} for {kept}"
+    );
+}
+
+/// A replica may commit a batch of nothing at any time, to note how far it
+/// applied, and one may restart. Neither changes what it purges, or replicas
+/// would keep different markers.
+// spec: R-CDC-5, R-REPL-3
+#[test]
+fn replicas_purge_alike_whatever_happens_to_them() {
+    let run = |empty_batches: bool, restart: bool| {
+        let vfs = SimVfs::new();
+        let mut db = Db::open(Arc::new(vfs.clone()), "state", DbOptions::default()).unwrap();
+        setup(&db, &mut Model::new());
+        let mut at = db.applied_index();
+        let mut commit = |ops: &[WriteOp], ms: u64| {
+            at += 1;
+            db.stamp_next(hlc::from_millis(ms));
+            db.set_cdc_retention(1_000);
+            for r in db.write_batch_at(ops, Some(at)).unwrap() {
+                r.unwrap();
+            }
+            at
+        };
+        let put = |i: u64| WriteOp::Put {
+            keyspace: "a".into(),
+            pk: tuple![i],
+            value: vec![],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        };
+        let del = |i: u64| WriteOp::Delete {
+            keyspace: "a".into(),
+            pk: tuple![i],
+            cond: None,
+        };
+        commit(&(0..5_000).map(put).collect::<Vec<_>>(), 1_000);
+        commit(&(0..5_000).map(del).collect::<Vec<_>>(), 1_001);
+        let last = commit(&[put(0)], 9_000);
+        assert!(db.purge_behind());
+        if empty_batches {
+            for _ in 0..3 {
+                db.write_batch_at(&[], Some(last)).unwrap();
+            }
+        }
+        if restart {
+            db.checkpoint().unwrap();
+            while db.background_work().unwrap() {}
+            drop(db);
+            db = Db::open(Arc::new(vfs), "state", DbOptions::default()).unwrap();
+            // As the next entry sets it.
+            db.set_cdc_retention(1_000);
+        }
+        assert!(db.purge_behind());
+        let kept = (db.delete_markers("a").unwrap(), db.marker_sizes().unwrap());
+        // Entries that carry nothing but the time finish it, some at once.
+        let mut entries = 0;
+        let mut left = Vec::new();
+        while db.purge_behind() {
+            db.advance_at(None).unwrap();
+            entries += 1;
+            left.push(db.delete_markers("a").unwrap());
+        }
+        assert!(entries <= 4, "{entries}");
+        assert_eq!(db.delete_markers("a").unwrap(), 0);
+        db.check_changes().unwrap();
+        (kept, left)
+    };
+    let undisturbed = run(false, false);
+    assert_eq!(undisturbed, run(true, false));
+    assert_eq!(undisturbed, run(false, true));
 }

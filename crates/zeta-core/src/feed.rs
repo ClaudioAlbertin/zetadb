@@ -306,9 +306,14 @@ impl Db {
 
 /// How long delete markers are kept (R-CDC-5).
 pub const CDC_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
-/// Feed entries a range visits in one purge, which runs about once a
-/// second (R-LAT-3).
-const PURGE_VISITS: usize = 1024;
+/// Feed entries a range visits at least in the purge that starts about once
+/// a second (R-LAT-3). While that leaves some, each entry goes on with
+/// at least twice what it added, so the purge keeps up with any rate of
+/// deletions.
+pub(crate) const PURGE_VISITS: usize = 1024;
+/// The most bytes of keys one purge visits: several times what an entry's
+/// worth of requests adds.
+const PURGE_MOST_BYTES: usize = 16 << 20;
 
 /// Keyspace `ks`'s purge state in `view`: every delete marker above `E`
 /// is kept, and the purge goes on after the entry at `E` with this key.
@@ -331,18 +336,19 @@ pub(crate) fn purge_due(prev: u64, ts: u64) -> bool {
 }
 
 /// Remove, within this commit, delete markers at or below `cutoff` from
-/// the feeds of range `sys`'s keyspaces, visiting at most
-/// [`PURGE_VISITS`] feed entries (R-CDC-5). Each keyspace goes on from
-/// where its last purge stopped, so live records' entries are passed
-/// once.
+/// the feeds of range `sys`'s keyspaces, visiting at most `budget` feed
+/// entries (R-CDC-5). Each keyspace goes on from where its last purge
+/// stopped, so live records' entries are passed once. Whether that was all
+/// there is to purge.
 pub(crate) fn purge_markers(
     w: &mut crate::lsm::WriteView,
     sys: u32,
     cat: &crate::catalog::Catalog,
     cutoff: u64,
-) -> Result<()> {
+    mut budget: usize,
+) -> Result<bool> {
     if cutoff == 0 {
-        return Ok(());
+        return Ok(true);
     }
     let range = layout::range_of(sys);
     let mut ids: Vec<u32> = cat
@@ -352,7 +358,6 @@ pub(crate) fn purge_markers(
         .map(|d| d.id)
         .collect();
     ids.sort_unstable();
-    let mut budget = PURGE_VISITS;
     // Start at a different keyspace each second, so that one with a
     // backlog does not hold the others back.
     let first = if ids.is_empty() {
@@ -360,8 +365,9 @@ pub(crate) fn purge_markers(
     } else {
         (crate::hlc::millis(cutoff) / 1000) as usize % ids.len()
     };
+    let mut bytes = 0;
     for i in 0..ids.len() {
-        if budget == 0 {
+        if budget == 0 || bytes >= PURGE_MOST_BYTES {
             break;
         }
         let ks = ids[(first + i) % ids.len()];
@@ -382,11 +388,15 @@ pub(crate) fn purge_markers(
         // Invariant: cutoff is a resolved timestamp, below u64::MAX.
         let hi_key = layout::change_key(ks, cutoff + 1, &[]);
         let mut seen: Vec<(u64, Vec<u8>, bool)> = Vec::new();
+        // Whether it stopped with an entry left.
+        let mut full = false;
         w.base()
             .scan(lo, Bound::Excluded(hi_key.as_slice()), false, |k, v| {
-                if seen.len() == budget {
+                if seen.len() == budget || bytes >= PURGE_MOST_BYTES {
+                    full = true;
                     return Ok(false);
                 }
+                bytes += k.len();
                 let (ts, pk) = k[prefix.len()..].split_at(8);
                 let ts = u64::from_be_bytes(ts.try_into().expect("8 bytes"));
                 seen.push((ts, pk.to_vec(), v == [layout::CHANGE_DELETED]));
@@ -397,7 +407,7 @@ pub(crate) fn purge_markers(
         if seen.is_empty() {
             continue;
         }
-        let done = seen.len() < budget;
+        let done = !full;
         budget -= seen.len();
         for (ts, pk, deleted) in &seen {
             if !*deleted {
@@ -417,7 +427,61 @@ pub(crate) fn purge_markers(
         };
         w.insert(&layout::purged_key(ks), &state)?;
     }
+    Ok(budget > 0 && bytes < PURGE_MOST_BYTES)
+}
+
+/// About how much a delete marker takes, its feed entry included, from its
+/// key's length.
+pub(crate) fn marker_size(deleted_key: &[u8]) -> u64 {
+    2 * deleted_key.len() as u64 + 32
+}
+
+/// The minute a marker's size counts for, from its timestamp.
+pub(crate) fn marker_minute(marker: &[u8]) -> Result<u64> {
+    let ts = marker
+        .try_into()
+        .map(u64::from_be_bytes)
+        .map_err(|_| Error::Corruption("bad delete marker".into()))?;
+    Ok(crate::hlc::millis(ts) / MINUTE_MS)
+}
+
+pub const MINUTE_MS: u64 = 60_000;
+
+/// At the end of a commit: note how much the delete markers it added and
+/// removed take, by the minute (R-CDC-5).
+pub(crate) fn count_markers(w: &mut crate::lsm::WriteView, sys: u32) -> Result<()> {
+    let mut change = std::collections::BTreeMap::<u64, i64>::new();
+    for (k, new) in w.writes_under(&layout::prefix(sys, layout::DELETED_INDEX)) {
+        let size = marker_size(k) as i64;
+        if let Some(old) = w.base().get(k)? {
+            *change.entry(marker_minute(&old)?).or_default() -= size;
+        }
+        if let Some(new) = new {
+            *change.entry(marker_minute(new)?).or_default() += size;
+        }
+    }
+    for (minute, by) in change {
+        if by == 0 {
+            continue;
+        }
+        let key = layout::marker_size_key(sys, minute);
+        let had = w.base().get(&key)?.map_or(Ok(0), |v| marker_bytes(&v))?;
+        // Every marker was counted when it was added, unless by a version
+        // before this was: a size to go by must not stop the replica.
+        let has = had.saturating_add_signed(by);
+        if has == 0 {
+            w.remove(&key)?;
+        } else {
+            w.insert(&key, &has.to_be_bytes())?;
+        }
+    }
     Ok(())
+}
+
+pub(crate) fn marker_bytes(v: &[u8]) -> Result<u64> {
+    v.try_into()
+        .map(u64::from_be_bytes)
+        .map_err(|_| Error::Corruption("bad size of delete markers".into()))
 }
 
 /// The first key after every key that starts with `p`.

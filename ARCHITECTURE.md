@@ -28,7 +28,7 @@
   requests and of the budgets they share follow from it.
 - Change feeds can be followed over several keyspaces at once, from any
   replica. Deletions stay in the feed for `--cdc-retention` (a day by
-  default, an hour while the disk is nearly full).
+  default), or as many as fit in `--cdc-retention-size`.
 - Writes are durable on a majority's disks by default. A node-wide
   `--ack memory` setting acknowledges them from a majority's
   process memory instead (E-0185, E-0189, provisional).
@@ -226,7 +226,7 @@ Arrows point from a crate to what it depends on.
 | `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
-| `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix (`statvfs`; Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
+| `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client (the API in `lib.rs`, connections in `conn.rs`, routing and retries in `route.rs`, sessions in `session.rs`, change feeds in `subscribe.rs`): multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads from the client's zone (`prefer_zone`, E-0155); bulk `get_many`, `write_many`, `load`, `delete_range` (R-API-8). | zeta-core, zeta-proto, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone (R-REPL-4b, R-HA-5), through any node. Shipped in the server image. | zeta-client, tokio |
 | `zeta-bench` | Load generator for W1–W8 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, SQLite, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, at a fixed rate, or as a search for rated capacity within a p99 target (R-PERF-5, E-0160); `zeta-bench report` turns results into tables. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, rusqlite, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
@@ -258,8 +258,8 @@ its periodic work. The rest:
   and a lossy background writer.
 - **Zone** (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or the zone label of the
   pod's Kubernetes node, read from the API server at startup.
-- **Disk watch** (E-0153): a task checks the data volume's free space
-  every 10 s (`statvfs`) for the change feed's disk budget (§3.10).
+- **Deletions** (E-0228): a task adds up what the change feeds' deletions
+  take every 5 s, for their retention by size (§3.10).
 - The binary allocates with jemalloc (E-0106).
 
 The async runtime (tokio) and threads live only in the shells
@@ -329,6 +329,7 @@ indexes and system data are all keys in it. `ks_id` is the keyspace's id;
 | Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
 | Cross-range lock, intent, record, marker (§3.7) | `sys · 4u16 · key`, `sys · {5,6,7}u16 · txn id` | the holder; the prepared part; the coordinator's record; the outcome |
 | Change feed entry (R-CDC-1) | `sys · 8u16 · ks(u32) · commit_ts(u64 BE) · enc(pk)` | kind: live (0) or deleted (1) |
+| Size of delete markers | `sys · 14u16 · minute(u64)` | bytes (u64 BE) of the markers with commit timestamps in that minute |
 | Delete marker | `sys · 9u16 · ks(u32) · enc(pk)` | commit_ts (u64 BE); purged with its feed entry after the retention |
 | Marker purge (R-CDC-5) | `sys · 10u16 · ks(u32)` | `E` (u64 BE), then the pk of the last entry visited at `E`, if any |
 | Directory (R-PART-6) | `sys0 · 11u16 · name`, range 0 only | `KeyspaceDef`, as in the catalog; its id names the keyspace's range |
@@ -1238,7 +1239,8 @@ the server and by simulated time in the simulator.
 - **Expired records** (R-API-9). Applying an `Advance` deletes expired
   records (§3.11). While the last entry left some behind, more than one
   entry may delete, the leader proposes one at each tick instead, again
-  with nothing in flight.
+  with nothing in flight. It does the same while delete markers past the
+  retention are left to purge (§3.10).
 - **On demand** (E-0154). For 10 s after the leader's server last served a
   session or bounded read as a strong one for lack of freshness
   (`RangeStatus::stale_reads_at`), the driver sets `Replica::want_fresh`,
@@ -1440,7 +1442,8 @@ watermark, a timestamp at which the consumer's copy is exact.
 - The entry to remove is found from the commit timestamp of the record's
   current version, which the engine's point read reports (`get_ts_with`),
   or from the key's delete marker. So the index costs no extra read for a
-  live record.
+  live record; deleting or re-creating one costs a read more, to count the
+  marker (`feed::count_markers`).
 - A cross-range part indexes its records at its resolve, at the
   transaction's timestamp, not at its prepare.
 - `Db::check_changes` verifies the whole index against the records. Every
@@ -1529,21 +1532,27 @@ the retention, then purged.
 
 - **Retention.** `--cdc-retention`, a day (`CDC_RETENTION_MS`) if unset.
   Each node writes its retention into every entry its leaders propose
-  (`Command.cdc_retention_ms`, 0 for the default), and
+  (`Command.cdc_retention_ms`; 0, which only tests leave, is a day), and
   `Db::set_cdc_retention` applies the entry's value before the commit
   purges. Replicas apply the same entries at the same timestamps and
   retentions, so they purge alike.
-- **Disk budget.** A server task checks the data volume's free space every
-  10 s (`statvfs`, through `rustix`). Below 10% free, the node's leaders
-  propose at most an hour.
+- **By size.** Each commit counts the markers it adds and removes, by the
+  minute of their timestamps (`feed::count_markers`), so what they take is
+  known without reading them. With `--cdc-retention-size`, a server task
+  (`limit_deletions`) adds these up over the node's ranges every 5 s, newest
+  first, and proposes the retention that leaves those that fit.
 - **When the purge runs.** The first batch of writes or `Advance` a range
-  applies in each second of commit time purges older markers. A schema
+  applies in each second of commit time purges older markers. If that leaves
+  some, each batch or `Advance` after it goes on, visiting at least two feed entries for
+  every one it added, until none are left (`purge_behind`). An idle range's
+  leader proposes `Advance` entries for it, as for expired records. A purge
+  visits at most 16 MiB of keys. A schema
   change or session registration that comes first in its second skips
   that second's purge.
 - **What it does.** It goes on through each keyspace's feed entries in
   commit order from where it last stopped, up to the retention before its
-  commit timestamp and never past the resolved timestamp, visiting at most
-  1024 entries, and removes the markers among them. Finding nothing to
+  commit timestamp and never past the resolved timestamp, visiting 1024
+  entries or twice what the commit added, and removes the markers among them. Finding nothing to
   visit, it writes nothing.
 - **How far it got.** Each keyspace records `E`: every marker above `E` is
   still there. A page whose round needs markers at or below `E` (above
@@ -1712,7 +1721,7 @@ refuses or delays work instead of running out of memory.
 | Client connections per node; those of other nodes do not count | 4096 (`--max-connections`) | `Overloaded` to the first request, without a hint, and the connection is closed |
 | Client requests in flight per node, on any path (lease reads included) | 16384 (`--max-requests`) | `Overloaded`, immediately, without a hint |
 | Replica input queue | the same number | `Overloaded`, immediately; Raft messages are dropped |
-| Writes per proposal | 1024 ops or 4 MiB | the rest go in the next proposal |
+| Writes per proposal | 1024 ops (`--max-batch`) or 4 MiB | the rest go in the next proposal |
 | Log-writer queue | 1024 jobs, at most 256 per fsync | the replica thread blocks |
 | Log acknowledged but not fsynced (`--ack memory` only) | the queue's 1024 jobs plus one batch; pacing starts at 512 | the replica thread blocks on the full queue |
 | Queued client request bytes | 256 MiB per node (`--max-waiting-size`), or two of the largest requests if that is more, in the input queue or waiting in the pacer | `Overloaded` |
@@ -1727,9 +1736,9 @@ refuses or delays work instead of running out of memory.
 | Held scan snapshots | 4096 per node; each 60 s past its last page (`--scan-idle-timeout`), an hour at most (`--scan-max-age`) | a scan not held has the 30 s history window (`--history`) |
 | Change feed pages read at once | 4 per node (`--max-feed-reads`); a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the client after 5 ms |
 | Deleting expired records (R-API-9) | 16 records per entry plus one per operation in it, 1000 for an entry with none; 4 MiB of records read, keys included | the rest wait for the next entries |
-| Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
+| Delete marker purge | per range, about once a second, 1024 feed entries visited or twice what the commit added; while some are left, in each batch of writes twice what it added (at least 32) and in each `Advance` 2000; 16 MiB of keys | the rest wait for the next entry |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
-| Change feed disk budget | free space checked every 10 s | under 10% free, retention at most an hour |
+| Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `write_many` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |

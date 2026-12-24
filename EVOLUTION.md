@@ -7125,3 +7125,32 @@ goes by came first, because nodes may then differ during a rolling restart.
   leader while a lease lasts or refuse each other's timestamps, and replicas
   that differ in the third would drop different sessions. They need to be the
   cluster's, not a node's (T-103).
+
+## E-0228 · 2026-12-24 · Decision · Change feeds keep deletions by time, size or both
+
+Replaces the rule that kept them for at most an hour while less than 10% of
+the volume was free (E-0153). Nobody could tell from it how long a consumer
+may be away, and what filled the disk was usually something else, so
+consumers lost their place without that helping. Now an operator says how
+long, how much, or both. Without a size, a flood of deletions can fill the
+disk, as any other writes can.
+
+- **By size means finding a time.** The markers lie by key and, in the feed,
+  among the entries of live records, so their size cannot be read off. Each
+  commit counts them by the minute into the range's own state; from that a
+  node finds the time from which on they fit, over all its ranges, and its
+  leaders propose that as the retention. Nothing else had to change: the
+  log entry already carried a retention, so replicas purge alike.
+- **The purge could not keep up.** It visited at most 1024 entries a second
+  per range, so with more deletions than that, markers piled up for ever,
+  whatever the retention. It now goes on in every batch of writes until
+  none are left, and an idle range's leader proposes entries for it. (A test expected the second commit in a second to purge nothing.)
+- **A batch of nothing must purge nothing.** Replicas commit one when their
+  own log calls for it, each at its own time. The first version went on with
+  the purge there too, so replicas would have kept different markers (found
+  in review; the simulator deletes too little to fall behind).
+- **Format:** the counts are a new index in each range's system keyspace.
+  Markers written before it existed are not counted.
+- **Rejected: a limit per range or keyspace**, as Kafka has per partition.
+  The disk is the node's, and a quiet keyspace would lose nothing while a
+  busy one ran out of room that was there.

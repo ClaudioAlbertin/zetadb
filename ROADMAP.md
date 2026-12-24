@@ -268,7 +268,7 @@ Still to do:
   - Subscribe from the beginning, now, a timestamp or a cursor; resume;
     watermarks; retention of delete markers (R-CDC-1..6). Reading in the
     core (E-0136), on the wire, served by any replica (E-0140), and
-    retention with its setting and disk budget (E-0141, E-0153) are done.
+    retention by time, size or both (E-0141, E-0228) are done.
     Left (T-064): server push instead of polling.
   - ~~CDC conformance tests (R-VER-7)~~: done (E-0142).
 

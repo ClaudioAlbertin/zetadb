@@ -206,8 +206,9 @@ orders from last week", while `(created_at, tenant)` does not.
 
 ### Secondary indexes
 
-A keyspace can have up to 32 secondary indexes. Each one is another
-sorted order over the same records.
+A keyspace can have any number of secondary indexes, up to the format's
+65,535. Each one is another sorted order over the same records, and adds
+to the cost of a write.
 
 - A unique index allows each key once in the whole keyspace, such as an
   email address. A write that would give a second record the same key
@@ -988,8 +989,8 @@ this state", which is why events carry state and not diffs.
 - Other errors are permanent: a keyspace that does not exist or keeps
   no change feed (`InvalidArgument`), or a cursor taken for other
   keyspaces.
-- Deletions are remembered for a day by default (the cluster may keep
-  them for less when its disks are nearly full). A consumer that falls
+- Deletions are remembered for a day by default (the operator can set
+  another time, or a size). A consumer that falls
   further behind than that gets `CursorExpired`: it can no longer learn
   which records were deleted, so it must clear its copy and start again
   from `Beginning`.

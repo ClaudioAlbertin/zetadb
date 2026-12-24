@@ -93,6 +93,10 @@ spec:
             - --cdc-retention
             - {{ . | quote }}
             {{- end }}
+            {{- with .Values.cdcRetentionSize }}
+            - --cdc-retention-size
+            - {{ . | quote }}
+            {{- end }}
             {{- with .Values.maxValueSize }}
             - --max-value-size
             - {{ . | quote }}

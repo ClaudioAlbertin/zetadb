@@ -354,6 +354,21 @@ impl WriteView {
             .collect()
     }
 
+    /// The writes so far of keys that start with `prefix`, in key order.
+    pub fn writes_under<'a>(
+        &'a self,
+        prefix: &'a [u8],
+    ) -> impl Iterator<Item = (&'a Bytes, Option<&'a Bytes>)> {
+        let from = (
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        );
+        self.writes
+            .range::<[u8], _>(from)
+            .take_while(move |(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k, v.as_ref()))
+    }
+
     /// The state this write started from, without its own writes.
     pub fn base(&self) -> &ReadView {
         &self.base
