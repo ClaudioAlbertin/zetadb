@@ -699,8 +699,8 @@ How to use it:
   record: `set_ttl` on a thousand records of 1 MiB is a gigabyte in one
   commit. A few hundred transactions close to their own bound are far more.
   The leader counts only the bytes of the requests when it fills an entry.
-- T-107 · 2026-12-24 · **Change feed size limit: loose ends** (R-CDC-5,
-  E-0228). Two things cost more than they need to with a size and no time.
+- T-109 · 2026-12-24 · **Change feed size limit: loose ends** (R-CDC-5,
+  E-0228; commit bcefd84 calls it T-107). Two things cost more than they need to with a size and no time.
   The purge walks past the feed entries of live records to find markers, so
   after loading 100 million records the first purge starts late, and a
   steady stream of deletions can go gigabytes over the size before it
