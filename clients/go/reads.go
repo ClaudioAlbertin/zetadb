@@ -32,12 +32,8 @@ type Record struct {
 	ExpiresAt time.Time
 }
 
-// Get returns the record with a primary key, or with a key in a unique index:
-//
-//	db.Get(ctx, "users", zeta.Key(1))
-//	db.Get(ctx, "users", zeta.IndexKey("email", "ada@example.com"))
-//
-// It fails with [ErrNotFound] if there is none.
+// Get returns the record with a primary key, or with a key in a unique
+// index: see [Key] and [IndexKey]. It fails with [ErrNotFound] if there is none.
 func (c *Client) Get(ctx context.Context, keyspace string, key RecordKey) (*Record, error) {
 	var e encoder
 	var req *pb.Request
@@ -142,14 +138,7 @@ type ScanItem struct {
 }
 
 // Scan returns the records of a part of a keyspace, in the order of its keys,
-// all at one snapshot:
-//
-//	for item, err := range db.Scan(ctx, "orders", zeta.IndexPrefix("status", "open"), zeta.Limit(50)) {
-//		if err != nil {
-//			return err
-//		}
-//		fmt.Println(item.Record.PK)
-//	}
+// all at one snapshot.
 //
 // What to scan is a [KeyPrefix], [KeyRange], [IndexPrefix] or [IndexRange].
 // Records are fetched as the loop needs them, a page at a time, each within

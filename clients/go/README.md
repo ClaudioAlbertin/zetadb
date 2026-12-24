@@ -70,7 +70,7 @@ the repository:
 scripts/test-go.sh
 ```
 
-`go test ./...` alone skips the tests that need a server.
+`go test ./...` alone skips the tests and examples that need a server.
 
 `internal/zetapb` is generated from the protocol's schema. After a change to the
 schema, run `scripts/gen-go-proto.sh`.

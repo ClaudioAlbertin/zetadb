@@ -211,11 +211,8 @@ func (c *Client) toMeta(ctx context.Context, req *pb.Request) (*pb.Response, err
 	return c.send(ctx, req, metaRange, c.deadline(ctx), new(bool))
 }
 
-// CreateKeyspace creates a keyspace with the indexes given:
-//
-//	db.CreateKeyspace(ctx, "users", zeta.UniqueIndex("email"), zeta.Index("status"))
-//
-// Creating one that exists with the same definition succeeds.
+// CreateKeyspace creates a keyspace with the indexes given. Creating one
+// that exists with the same definition succeeds.
 func (c *Client) CreateKeyspace(ctx context.Context, name string, opts ...KeyspaceOption) error {
 	req := &pb.CreateKeyspaceRequest{Name: name}
 	for _, o := range opts {
@@ -319,12 +316,6 @@ func (c *Client) write(ctx context.Context, op WriteOp) (WriteOutcome, error) {
 
 // Txn runs a transaction: if everything it requires holds, its operations are
 // applied in order, all or nothing.
-//
-//	_, err := db.Txn(ctx,
-//		zeta.Require("users", zeta.Key(user), zeta.IfExists()),
-//		zeta.IncrementOp("stock", zeta.Key(item), -1, zeta.Min(0)),
-//		zeta.InsertOp("orders", zeta.Key(user, id), order),
-//	)
 //
 // The requirements are checked before any operation, wherever they stand. Txn
 // returns each operation's outcome. An aborted transaction fails with an
@@ -442,9 +433,7 @@ func (c *Client) writeMany(ctx context.Context, ops []WriteOp) []BatchResult {
 }
 
 // DeleteRange deletes the records of a part of a keyspace, which is a
-// [KeyPrefix] or [KeyRange], as in a [Client.Scan]:
-//
-//	deleted, err := db.DeleteRange(ctx, "orders", zeta.KeyPrefix(42))
+// [KeyPrefix] or [KeyRange], as in a [Client.Scan].
 //
 // It deletes in steps of at most 1000 records, each with the client's timeout.
 // It is not atomic: a record written into the range behind the steps survives.
