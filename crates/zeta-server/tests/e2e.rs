@@ -524,8 +524,35 @@ async fn transactions_are_all_or_nothing() {
     assert_eq!(balance(c.get("accounts", &tuple![2u64]).await.unwrap()), 30);
 }
 
-/// A transaction over the size limit, or an empty one, is refused as a
-/// request, not aborted, and changes nothing.
+/// How long a client waits is for it to say: a request without a deadline is
+/// refused.
+// spec: R-API-3
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_needs_a_deadline() {
+    use zeta_proto::pb;
+    let (server, _c) = start().await;
+    let mut s = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let mut req = pb::Request {
+        timeout_ms: 0,
+        op: Some(pb::request::Op::Get(pb::GetRequest {
+            keyspace: "k".into(),
+            pk: Some(zeta_proto::tuple_to_pb(&tuple![1u64])),
+        })),
+        ..Default::default()
+    };
+    let error_of = |r: pb::Response| match r.result {
+        Some(pb::response::Result::Error(e)) => zeta_proto::error_from_pb(e),
+        r => panic!("not an error: {r:?}"),
+    };
+    let refused = raw_request(&mut s, &req, false).await;
+    assert!(matches!(error_of(refused), Error::InvalidArgument(e) if e.contains("timeout")),);
+    req.timeout_ms = 5000;
+    let answered = raw_request(&mut s, &req, false).await;
+    assert_eq!(error_of(answered), Error::KeyspaceNotFound("k".into()));
+}
+
+/// An empty transaction is refused as a request, not aborted. One may have
+/// as many conditions and operations as a request holds.
 // spec: R-DATA-8, R-TXN-8
 #[tokio::test(flavor = "multi_thread")]
 async fn malformed_transactions_are_refused() {
@@ -544,25 +571,19 @@ async fn malformed_transactions_are_refused() {
         target: Target::Pk(tuple![pk]),
         cond: Condition::NotExists,
     };
-    // Exactly at the limit: conditions and operations count together.
-    let at_limit = Txn {
-        conditions: (0..56).map(exists).collect(),
-        ops: (0..200).map(put).collect(),
+    // As many conditions and operations as fit in a request.
+    let large = Txn {
+        conditions: (0..200).map(exists).collect(),
+        ops: (0..20_000).map(put).collect(),
     };
     assert!(matches!(
-        c.txn(&at_limit).await.unwrap(),
-        TxnOutcome::Committed(_)
+        c.txn(&large).await.unwrap(),
+        TxnOutcome::Committed(o) if o.len() == 20_000
     ));
-    let over = Txn {
-        conditions: (0..57).map(exists).collect(),
-        ops: (1000..1200).map(put).collect(),
-    };
-    assert!(matches!(c.txn(&over).await, Err(Error::LimitExceeded(_))));
     assert!(matches!(
         c.txn(&Txn::default()).await,
         Err(Error::InvalidArgument(_))
     ));
-    assert_eq!(c.get("k", &tuple![1000u64]).await.unwrap(), None);
 }
 
 /// One request over a raw connection, as a client that controls its own
@@ -816,7 +837,7 @@ async fn a_client_recovers_from_an_evicted_session() {
             ttl_ms: None,
         })
         .collect();
-    for r in batches.write_many(&ops).await.unwrap() {
+    for r in batches.write_many(&ops).await {
         assert!(r.is_ok(), "{r:?}");
     }
     assert!(c.get("k", &tuple![4u64]).await.unwrap().is_some());
@@ -3015,11 +3036,48 @@ async fn get_many_reads_records_in_order() {
     for (i, r) in got.iter().enumerate() {
         assert_eq!(r.as_ref().unwrap().value, vec![i as u8; 1 << 20]);
     }
-    let too_many: Vec<Tuple> = (0..1001u64).map(|i| tuple![i]).collect();
-    assert!(matches!(
-        c.get_many("k", &too_many).await,
-        Err(Error::LimitExceeded("batch size"))
-    ));
+    // More than one request asks for, by count and by size.
+    let many: Vec<Tuple> = (0..3000u64).map(|i| tuple![i]).collect();
+    let got = c.get_many("k", &many).await.unwrap();
+    assert_eq!(got.len(), many.len());
+    for (i, r) in got.iter().enumerate() {
+        assert_eq!(r.is_some(), i < 20, "{i}");
+    }
+    c.create_keyspace("many", &[]).await.unwrap();
+    let ops: Vec<WriteOp> = (0..3000u64)
+        .map(|i| WriteOp::Put {
+            keyspace: "many".into(),
+            pk: tuple![i],
+            value: vec![],
+            keys: None,
+            cond: Some(Condition::NotExists),
+            ttl_ms: None,
+        })
+        .collect();
+    let written = c.write_many(&ops).await;
+    assert_eq!(written.len(), ops.len());
+    assert!(written.iter().all(Result::is_ok));
+    let long: Vec<Tuple> = (0..300u64).map(|i| tuple![i, vec![1u8; 60_000]]).collect();
+    let ops: Vec<WriteOp> = long
+        .iter()
+        .map(|pk| WriteOp::Put {
+            keyspace: "k".into(),
+            pk: pk.clone(),
+            value: vec![],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        })
+        .collect();
+    for r in c.write_many(&ops).await {
+        r.unwrap();
+    }
+    let got = c.get_many("k", &long).await.unwrap();
+    assert!(
+        got.iter()
+            .zip(&long)
+            .all(|(r, pk)| r.as_ref().unwrap().pk == *pk)
+    );
 }
 
 /// Independent writes in one request per range, each with its own
@@ -3061,7 +3119,7 @@ async fn batched_writes_load_and_range_deletes() {
             ttl_ms: None,
         },
     ];
-    let r = c.write_many(&ops).await.unwrap();
+    let r = c.write_many(&ops).await;
     assert!(r[0].is_ok() && r[1].is_ok() && r[3].is_ok(), "{r:?}");
     assert!(matches!(r[2], Err(Error::ConditionFailed { .. })), "{r:?}");
     assert_eq!(
@@ -3302,7 +3360,7 @@ async fn bulk_writes_of_any_total_size_go_through() {
         .unwrap();
     assert_eq!(n, 1600);
     let large: Vec<WriteOp> = (0..16).map(|i| put(i, 1 << 20)).collect();
-    for r in c.write_many(&large).await.unwrap() {
+    for r in c.write_many(&large).await {
         r.unwrap();
     }
     let r = c.get("k", &tuple![15u64]).await.unwrap().unwrap();
@@ -3323,8 +3381,7 @@ async fn bulk_writes_of_any_total_size_go_through() {
     assert_eq!(c.txn(&txn).await, Err(too_large.clone()));
     let r = c
         .write_many(&[put(1, 1), put(2, 11 << 20), put(3, 1)])
-        .await
-        .unwrap();
+        .await;
     assert!(r[0].is_ok() && r[2].is_ok(), "{r:?}");
     assert_eq!(r[1], Err(too_large));
     reads.await.unwrap();
@@ -3437,7 +3494,6 @@ async fn the_maximum_value_size_is_a_setting() {
         for r in c
             .write_many(&[put(ks, 2, max, None), put(ks, 3, max, None)])
             .await
-            .unwrap()
         {
             r.unwrap();
         }
@@ -3455,7 +3511,7 @@ async fn the_maximum_value_size_is_a_setting() {
 
         for op in [put(ks, 1, max + 1, None), put(ks, 1, 1, Some(max + 1))] {
             assert_eq!(c.write(&op).await, Err(refused.clone()));
-            let r = c.write_many(std::slice::from_ref(&op)).await.unwrap();
+            let r = c.write_many(std::slice::from_ref(&op)).await;
             assert_eq!(r, [Err(refused.clone())]);
             let one = c.txn(&txn(vec![op.clone()])).await;
             assert_eq!(one, Err(refused.clone()));
@@ -3714,10 +3770,7 @@ async fn clients_follow_a_change_of_the_request_size() {
     let server = start_again(|| cfg(1 << 20)).await;
     let start = std::time::Instant::now();
     assert_eq!(c.write(&put(LARGE)).await, refused);
-    let r = c
-        .write_many(&[put(1), put(LARGE), put(2), put(3)])
-        .await
-        .unwrap();
+    let r = c.write_many(&[put(1), put(LARGE), put(2), put(3)]).await;
     assert!(r[0].is_ok() && r[2].is_ok() && r[3].is_ok(), "{r:?}");
     assert_eq!(r[1], refused);
     assert!(start.elapsed() < Duration::from_secs(3));
@@ -5055,9 +5108,9 @@ async fn a_write_can_depend_on_a_value() {
         cond: Some(is(v)),
     };
     // In a batch, whose writes run in no particular order.
-    let r = c.write_many(&[del(b"open")]).await.unwrap();
+    let r = c.write_many(&[del(b"open")]).await;
     assert_eq!(r, [Err(failed(Some(version)))]);
-    let r = c.write_many(&[del(b"paid")]).await.unwrap();
+    let r = c.write_many(&[del(b"paid")]).await;
     assert_eq!(r, [Ok(WriteOutcome::Deleted { existed: true })]);
 
     // The longest value there can be, and one byte more.
@@ -5156,7 +5209,6 @@ async fn a_time_to_live_changes_on_its_own() {
     let r = c
         .write_many(&[set(ks, Some(day)), set(&names[1], Some(day))])
         .await;
-    let r = r.unwrap();
     assert_eq!(r[0], Ok(WriteOutcome::Written { version }));
     assert!(matches!(r[1], Err(Error::ConditionFailed { .. })));
     assert!(reported().await.unwrap() > hour, "longer");
@@ -5288,7 +5340,7 @@ async fn scans_and_range_deletes_pass_over_expired_records() {
         let ops: Vec<_> = (start..start + 1_000)
             .map(|pk| put(pk, Some(TTL.as_millis() as u64)))
             .collect();
-        let results = c.write_many(&ops).await.unwrap();
+        let results = c.write_many(&ops).await;
         assert!(results.iter().all(Result::is_ok));
     }
     tokio::time::sleep(TTL).await;
@@ -5460,8 +5512,7 @@ async fn the_public_api() {
         .write_many()
         .op(Op::update("n", key![99], ""))
         .op(Op::delete("n", key![0, 0]))
-        .await
-        .unwrap();
+        .await;
     assert_eq!(many[0], Err(Error::NotFound));
     assert_eq!(many[1], Ok(WriteOutcome::Deleted { existed: true }));
     let delete = || db.delete_range("n");
@@ -5476,10 +5527,9 @@ async fn the_public_api() {
         db.write_many()
             .ops((0..n).map(|i| Op::put("list", key![i], "")))
     };
-    assert_eq!(list(1001).await, Err(Error::LimitExceeded("batch size")));
-    let written = list(1000).await.unwrap();
-    assert!(written.len() == 1000 && written.iter().all(Result::is_ok));
-    assert_eq!(db.delete_range("list").key_range(..).await, Ok(1000));
+    let written = list(2500).await;
+    assert!(written.len() == 2500 && written.iter().all(Result::is_ok));
+    assert_eq!(db.delete_range("list").key_range(..).await, Ok(2500));
 
     // Scans.
     let mut found = Vec::new();

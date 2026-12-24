@@ -7051,6 +7051,60 @@ E-0219 says that nodes accept anything from each other. Exactly: Raft's
 messages up to protobuf's 2 GiB, and requests passed on up to what the
 highest setting allows.
 
+## E-0224 · 2026-12-24 · Decision · Applications meet only the formats' limits
+
+The owner's call: a limit nobody needs is one more thing to run into, or one
+more setting. So keys and names may have 65,535 bytes, records as many index
+keys, and keyspaces as many indexes, because the formats store these in two
+bytes (before: 1 KiB, 128 bytes, 64 and 32). A transaction may have as many
+parts as fit in a request (256), a time to live may be any (100 years), and
+the clients split `get_many` and `write_many` of any size (1000). The value
+size stays the one limit to set: people know their values, not their
+requests, so the size of a request follows from it.
+
+What the small limits had hidden:
+- **Quadratic work.** Applying a write compared each index key with each other
+  one. With 65,535 of them that is billions of comparisons on the replica's
+  thread. Key sets are sorted, so it searches them now.
+- **Records too large to store.** 65,535 keys of 65,535 bytes are 4 GiB, more
+  than a stored value's length can say and a message can hold. `add_keys` can
+  get there in small steps. Index keys and names together may have 900 MiB,
+  which with the longest value still fits.
+- **An index id that overflowed** while numbering the last possible index.
+- **Pages with nothing in them.** A filtered feed page counted only what it
+  returned, and `get_many` nothing for a missing record. Every entry visited
+  now counts at least 64 bytes, so a page's work is bounded without a count.
+- **Catalog installs** were bounded by 256 definitions, not by bytes.
+
+## E-0225 · 2026-12-24 · Decision · The server has no default deadline
+
+Both clients send a deadline with every request, so the server's default of
+5 seconds applied to nothing but hand-made requests. As a setting it would
+have looked as if it did something. How long to wait is the client's to say;
+a request that does not is refused (`InvalidArgument`), which finds a client
+that forgot at once.
+
+## E-0226 · 2026-12-24 · Correction · A count had bounded what a write causes
+
+The review of E-0224 found what else the removed limits had held in check:
+- **A small transaction with a large effect.** `set_ttl`, `add_keys` and
+  `remove_keys` rewrite the whole record, so 100,000 of them on one 1 MiB
+  record, a request of 2 MB, needed 100 GB of memory on every replica, and
+  again at each replay of the log. A transaction now counts the bytes it
+  writes besides the values it carries, and those it reads, and is aborted
+  past 512 MiB and 2 GiB. The old count allowed 256 rewrites of 1 MiB; this
+  allows all of those. It is the same on every replica, as it follows from
+  the entry and the state alone, never from a setting.
+- **A cross-range part over 4 GiB**, whose length would have been cut off
+  when stored: at most 1500 MiB now.
+- **Index names** were searched one by one; keyspaces find them by binary
+  search now.
+- **Index entries repeat the primary key**, and small key components take
+  four times as much in a message, so 900 MiB of index keys neither fit in
+  one nor said what they cost: 256 MiB now, primary keys counted in.
+- **Pages of a filtered feed** and **batches of a bulk load** did not count
+  the keys, which was fine only while keys were short.
+
 ## E-0230 · 2026-12-24 · Decision · The client APIs are redesigned before the first release
 
 The owner approved [proposals/client-api.md](proposals/client-api.md) after
@@ -7171,7 +7225,10 @@ The bulk calls had shapes of their own. The owner chose to align them:
 
 - **`write_many` is called like a transaction**: a call for each operation in
   Rust, `ops` for a list, and one argument each in Go. What tells the two
-  apart is what they promise, not how they are called.
+  apart is what they promise, not how they are called. It takes any number
+  (E-0224), so nothing is left that could fail it as a whole, and it returns
+  the results alone: an error beside them, always empty, would be the one
+  that callers check.
 - **`load` is `write_all`**, since it is `write_many` for any number of
   writes, and not only for a first import.
 - **`delete_range` takes a key prefix or a key range**, the same as `scan`,

@@ -170,6 +170,16 @@ pub struct WriteView {
     /// writes made, kept in `ts_of` for each key whose last write it is.
     pub(super) write_ts: Option<u64>,
     pub(super) ts_of: BTreeMap<Bytes, u64>,
+    /// Bytes read and written since the last savepoint was opened,
+    /// replaced writes included: a rollback needs them.
+    pub(super) work: std::cell::Cell<Work>,
+}
+
+/// See [`WriteView::work`].
+#[derive(Clone, Copy, Default)]
+pub struct Work {
+    pub read: usize,
+    pub written: usize,
 }
 
 /// A point in a [`WriteView`] that later writes can be rolled back to.
@@ -197,6 +207,12 @@ impl WriteView {
         if let Some(reads) = &self.reads {
             reads.borrow_mut().push(key.to_vec());
         }
+        let mut f = |v: Option<(Option<u64>, &[u8])>| {
+            let mut work = self.work.get();
+            work.read += v.map_or(0, |(_, v)| v.len());
+            self.work.set(work);
+            f(v)
+        };
         match self.writes.get(key) {
             Some(s) => Ok(f(s.as_deref().map(|v| (self.ts_of.get(key).copied(), v)))),
             None => self
@@ -212,7 +228,14 @@ impl WriteView {
         Ok(())
     }
 
+    /// How much was read and written since the last savepoint was opened.
+    pub fn work(&self) -> Work {
+        self.work.get()
+    }
+
     fn put(&mut self, k: Bytes, v: Option<Bytes>) {
+        // Each entry takes some memory besides its bytes.
+        self.work.get_mut().written += k.len() + v.as_ref().map_or(0, Bytes::len) + 64;
         let ts_before = match self.write_ts {
             Some(t) => self.ts_of.insert(k.clone(), t),
             None if !self.ts_of.is_empty() => self.ts_of.remove(&k),
@@ -245,6 +268,7 @@ impl WriteView {
         assert!(!self.undoing, "one savepoint at a time");
         self.undoing = true;
         self.undo.clear();
+        self.work.set(Work::default());
         Savepoint(())
     }
 

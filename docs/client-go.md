@@ -381,8 +381,8 @@ for ev, err := range sub.Events(ctx) {
 ## Bulk operations
 
 ```go
-records, err := db.GetMany(ctx, "users", pks)   // up to 1000, at one snapshot; nil where missing
-results, err := db.WriteMany(ctx,               // up to 1000, each with its own outcome or Err
+records, err := db.GetMany(ctx, "users", pks)   // any number, at one snapshot; nil where missing
+results := db.WriteMany(ctx,                    // any number, each with its own outcome or Err
 	zeta.PutOp("orders", zeta.Key(42, 1), order),
 	zeta.DeleteOp("carts", zeta.Key(42)))
 written, err := db.WriteAll(ctx, seq)           // any number, from an iter.Seq[zeta.WriteOp]
@@ -393,15 +393,16 @@ The writes are the operations of a transaction: `zeta.PutOp(…)` and so on.
 A slice of them goes in as `ops...`.
 None of these calls is atomic as a whole, and writes run in no particular
 order, not even two of the same record. In `WriteMany` each write fails alone,
-so look at each result's `Err`; the call itself fails only for more than 1000
-writes. `WriteAll` stops at the first write that fails, with a `*WriteAllError` that
+so look at each result's `Err`: the call has no error of its own. `WriteAll` stops at the first write that fails, with a `*WriteAllError` that
 says which. After an error, it and the deletes also return how many writes
 they know were applied. `DeleteRange` takes a `KeyPrefix` or `KeyRange`, as a
 scan does, but refuses an empty prefix; to delete everything, use
 `zeta.KeyRange(zeta.Unbounded(), zeta.Unbounded())`.
 
-The client's timeout applies to each batch of a `WriteAll` and each step of a
-delete, and the context to the whole. `WriteAll` works on several batches at once,
+All the writes of a `WriteMany` share the client's timeout. Each request of a
+`GetMany` (1000 keys), each batch of a `WriteAll` and each step of a delete has
+it anew, and the context applies to the whole. A `GetMany` that takes longer
+than the history is kept fails with `ErrSnapshotExpired`. `WriteAll` works on several batches at once,
 so the values it is given must not share a buffer that is used again. See
 [Bulk operations](client.md#bulk-operations).
 
@@ -461,4 +462,5 @@ guarantees. Options are arguments here, and methods in Rust. Beyond that:
   after an error in Go, use `ScanPage` and its cursor.
 - `SetTTL` takes `NoTTL` to keep a record for good, not `None`.
 - A client is closed with `Close`, not when its last handle goes.
-- `ExpiresAt` and timestamps in keys are `time.Time`.
+- `ExpiresAt` and timestamps in keys are `time.Time`. A record that lasts
+  longer than such a time in milliseconds can say has the latest one.

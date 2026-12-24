@@ -37,8 +37,6 @@ pub struct Config {
     /// Client connections served at once (R-LAT-2); peers' do not count.
     /// Not a setting operators see; tests shrink it.
     pub max_client_conns: usize,
-    /// Deadline for requests that do not set one.
-    pub default_timeout: Duration,
     /// Raft tick. Elections take 10 to 20 ticks.
     pub tick: Duration,
     /// Internal sizes (not configuration, R-K8S-4): tests shrink them to
@@ -144,7 +142,6 @@ impl Default for Config {
             max_batch_bytes: 4 << 20,
             max_inflight_per_conn: 1024,
             max_client_conns: 4096,
-            default_timeout: Duration::from_secs(5),
             tick: Duration::from_millis(100),
             tuning: Tuning::default(),
             ranges: 1,

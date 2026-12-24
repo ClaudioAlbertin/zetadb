@@ -401,7 +401,7 @@ mod tests {
                 current_version: Some(9),
             },
             Error::UniqueViolation { index: "u".into() },
-            Error::LimitExceeded("transaction size"),
+            Error::LimitExceeded("key size"),
             Error::InvalidArgument("x".into()),
             Error::Overloaded {
                 retry_after_ms: None,

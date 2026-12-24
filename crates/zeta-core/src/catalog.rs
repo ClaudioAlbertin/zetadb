@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::limits::MAX_INDEXES_PER_KEYSPACE;
+use crate::limits::check_key_set;
 use crate::types::IndexDef;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,14 +22,18 @@ pub struct KeyspaceDef {
     pub indexes: Vec<IndexMeta>,
     /// Whether the keyspace keeps a change feed (R-CDC-5).
     pub changes: bool,
+    /// The indexes' positions in the order of their names, to find one by:
+    /// there can be tens of thousands.
+    by_name: Vec<u16>,
 }
 
 impl KeyspaceDef {
     pub fn new(id: u32, name: &str, indexes: &[IndexDef], changes: bool) -> KeyspaceDef {
-        KeyspaceDef {
+        Self::from_parts(
             id,
-            name: name.to_string(),
-            indexes: (1..)
+            name.to_string(),
+            // Invariant: no more than ids (`validate_keyspace`).
+            (1..=u16::MAX)
                 .zip(indexes)
                 .map(|(id, d)| IndexMeta {
                     id,
@@ -38,7 +42,30 @@ impl KeyspaceDef {
                 })
                 .collect(),
             changes,
+        )
+    }
+
+    fn from_parts(id: u32, name: String, indexes: Vec<IndexMeta>, changes: bool) -> KeyspaceDef {
+        // Invariant: no more than ids, so positions fit too.
+        let mut by_name: Vec<u16> = (0..=u16::MAX).take(indexes.len()).collect();
+        by_name.sort_unstable_by(|a, b| {
+            indexes[usize::from(*a)]
+                .name
+                .cmp(&indexes[usize::from(*b)].name)
+        });
+        KeyspaceDef {
+            id,
+            name,
+            indexes,
+            changes,
+            by_name,
         }
+    }
+
+    /// Where `name` is in `by_name`, or would be.
+    fn find(&self, name: &str) -> std::result::Result<usize, usize> {
+        self.by_name
+            .binary_search_by(|i| self.indexes[usize::from(*i)].name.as_str().cmp(name))
     }
 
     /// Whether creating the keyspace this way again would change nothing.
@@ -55,17 +82,22 @@ impl KeyspaceDef {
     /// This definition with `index` added; `None` if it has the same index
     /// already.
     pub fn with_index(&self, index: &IndexDef) -> Result<Option<KeyspaceDef>> {
-        if let Some(i) = self.indexes.iter().find(|i| i.name == index.name) {
+        let at = self.find(&index.name);
+        if let Ok(at) = at {
+            let i = &self.indexes[usize::from(self.by_name[at])];
             return if i.unique == index.unique {
                 Ok(None)
             } else {
                 Err(Error::AlreadyExists(index.name.clone()))
             };
         }
-        if self.indexes.len() >= MAX_INDEXES_PER_KEYSPACE {
-            return Err(Error::LimitExceeded("indexes per keyspace"));
-        }
+        let sizes = self.indexes.iter().map(|i| i.name.len());
+        let sizes = sizes.chain([index.name.len()]);
+        check_key_set("indexes per keyspace", self.indexes.len() + 1, sizes)?;
         let mut def = self.clone();
+        let (Ok(at) | Err(at)) = at;
+        // Invariant: fewer than there are ids, checked above.
+        def.by_name.insert(at, self.indexes.len() as u16);
         def.indexes.push(IndexMeta {
             id: self.indexes.iter().map(|i| i.id).max().unwrap_or(0) + 1,
             name: index.name.clone(),
@@ -75,14 +107,16 @@ impl KeyspaceDef {
     }
 
     pub fn index(&self, name: &str) -> Result<&IndexMeta> {
-        self.indexes
-            .iter()
-            .find(|i| i.name == name)
-            .ok_or_else(|| Error::IndexNotFound(name.to_string()))
+        match self.find(name) {
+            Ok(at) => Ok(&self.indexes[usize::from(self.by_name[at])]),
+            Err(_) => Err(Error::IndexNotFound(name.to_string())),
+        }
     }
 
     pub fn index_by_id(&self, id: u16) -> Result<&IndexMeta> {
-        self.indexes.iter().find(|i| i.id == id).ok_or_else(|| {
+        // Ids are given out in order, and no index is ever removed.
+        let i = self.indexes.get(usize::from(id).wrapping_sub(1));
+        i.filter(|i| i.id == id).ok_or_else(|| {
             Error::Corruption(format!(
                 "record refers to unknown index id {id} in {}",
                 self.name
@@ -125,12 +159,7 @@ impl KeyspaceDef {
             indexes.push(IndexMeta { id, name, unique });
         }
         let changes = format == 2 && r.u8()? != 0;
-        Ok(KeyspaceDef {
-            id,
-            name,
-            indexes,
-            changes,
-        })
+        Ok(Self::from_parts(id, name, indexes, changes))
     }
 }
 
@@ -142,26 +171,15 @@ mod def_tests {
     #[test]
     fn a_keyspace_definition_keeps_its_change_feed_flag() {
         for changes in [false, true] {
-            let def = KeyspaceDef {
-                id: 7,
-                name: "k".into(),
-                indexes: vec![IndexMeta {
-                    id: 1,
-                    name: "by_x".into(),
-                    unique: true,
-                }],
-                changes,
+            let index = IndexDef {
+                name: "by_x".into(),
+                unique: true,
             };
+            let def = KeyspaceDef::new(7, "k", &[index], changes);
             assert_eq!(KeyspaceDef::decode(&def.encode()).unwrap(), def);
         }
         // Format 1, written before the flag existed, reads as off.
-        let mut v1 = KeyspaceDef {
-            id: 7,
-            name: "k".into(),
-            indexes: vec![],
-            changes: true,
-        }
-        .encode();
+        let mut v1 = KeyspaceDef::new(7, "k", &[], true).encode();
         v1[0] = 1;
         v1.pop();
         assert!(!KeyspaceDef::decode(&v1).unwrap().changes);

@@ -498,14 +498,11 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
         .changes(&req("a", ChangesFrom::Timestamp(resolved)))
         .unwrap();
     assert_eq!(page.watermark, Some(resolved));
-    // Page sizes are bounded.
-    for limit in [0, 1001] {
-        let r = ChangesRequest {
-            limit,
-            ..req("a", ChangesFrom::Beginning)
-        };
-        assert!(matches!(db.changes(&r), Err(Error::LimitExceeded(_))));
-    }
+    let none = ChangesRequest {
+        limit: 0,
+        ..req("a", ChangesFrom::Beginning)
+    };
+    assert!(matches!(db.changes(&none), Err(Error::InvalidArgument(_))));
 }
 
 /// A record created and deleted in one commit never changed: the feed

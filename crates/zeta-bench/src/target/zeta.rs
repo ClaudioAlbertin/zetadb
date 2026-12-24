@@ -135,7 +135,7 @@ impl Target for Zeta {
     }
 
     async fn open_accounts(&self, records: u64) {
-        // One transaction per 125 accounts, under the limit of 256 parts,
+        // One transaction per 125 accounts, a small part of what a request holds,
         // 16 at a time.
         const PER_TXN: u64 = 125;
         let next = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));

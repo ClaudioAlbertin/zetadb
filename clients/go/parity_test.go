@@ -108,7 +108,7 @@ func TestSameLimitsAsRust(t *testing.T) {
 		file, name string
 		here       uint64
 	}{
-		{"crates/zeta-core/src/limits.rs", "MAX_BATCH_OPS", MaxBatchOps},
+		{"crates/zeta-core/src/limits.rs", "MAX_BATCH_OPS", maxBatchOps},
 		{"crates/zeta-core/src/limits.rs", "SESSION_WINDOW", sessionWindow},
 		{"crates/zeta-core/src/layout.rs", "META_RANGE", metaRange},
 		{"crates/zeta-core/src/hlc.rs", "LOGICAL_BITS", logicalBits},

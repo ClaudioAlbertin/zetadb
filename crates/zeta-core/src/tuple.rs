@@ -263,9 +263,14 @@ impl Tuple {
         out
     }
 
+    /// Its encoded length, without the escapes that may add to it.
+    pub fn min_len(&self) -> usize {
+        self.0.iter().map(Component::min_len).sum()
+    }
+
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         // Grow once: the encoding is at least this long (escapes add more).
-        out.reserve(self.0.iter().map(Component::min_len).sum());
+        out.reserve(self.min_len());
         for c in &self.0 {
             c.encode_into(out);
         }

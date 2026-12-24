@@ -571,6 +571,7 @@ impl Lsm {
             reads: None,
             write_ts: None,
             ts_of: BTreeMap::new(),
+            work: Default::default(),
         };
         let out = f(&mut view);
         // What an aborted write copied stays in the chunk, counted by the
@@ -610,6 +611,7 @@ impl Lsm {
             reads: None,
             write_ts: None,
             ts_of: BTreeMap::new(),
+            work: Default::default(),
         };
         let out = f(&mut view);
         let WriteView {
@@ -1258,6 +1260,7 @@ impl Lsm {
             reads: None,
             write_ts: None,
             ts_of: BTreeMap::new(),
+            work: Default::default(),
         };
         f(&mut view)?;
         let mut sink = self.run_sink();

@@ -23,9 +23,9 @@ import (
 )
 
 const (
-	// MaxBatchOps is the most keys in one [Client.GetMany], and the most
-	// writes in one [Client.WriteMany].
-	MaxBatchOps = 1000
+	// maxBatchOps is how many keys one request of a GetMany asks for, and how
+	// many writes a WriteAll gives to one WriteMany, at most.
+	maxBatchOps = 1000
 
 	defaultTimeout = 5 * time.Second
 	// maxTimeout is the longest the protocol can carry, about 49 days.
@@ -347,14 +347,13 @@ func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, err
 //
 // They run in no particular order, not even
 // two of the same record, and are not atomic as a group: use [Client.Txn] for
-// either. Each write is applied at most once. At most [MaxBatchOps].
+// either. Each write is applied at most once. Any number, but all share the
+// client's timeout: the writes of each range go in requests of about 4 MiB,
+// one after another. For very many, use [Client.WriteAll].
 //
-// An error in place of the results means that there were too many, and none of
-// them was sent.
-func (c *Client) WriteMany(ctx context.Context, ops ...WriteOp) ([]WriteResult, error) {
-	if len(ops) > MaxBatchOps {
-		return nil, overLimit("batch size")
-	}
+// A write that failed has its error in its result, so look at each. The call
+// itself has none to return.
+func (c *Client) WriteMany(ctx context.Context, ops ...WriteOp) []WriteResult {
 	deadline := c.deadline(ctx)
 	results := make([]*WriteResult, len(ops))
 	byRange := make(map[uint32][]*batchedWrite)
@@ -391,11 +390,11 @@ func (c *Client) WriteMany(ctx context.Context, ops ...WriteOp) ([]WriteResult, 
 		out[i] = *r // Invariant: each write was answered, or failed above.
 		out[i].Err = ops[i].failure(out[i].Err)
 	}
-	return out, nil
+	return out
 }
 
-// WriteAll performs any number of writes, in no particular order: batches of up to
-// [MaxBatchOps] and a few megabytes, some in flight at once, each with the
+// WriteAll performs any number of writes, in no particular order: batches of
+// up to 1000 and a few megabytes, some in flight at once, each with the
 // client's timeout. It stops at the first write that fails, with a
 // [*WriteAllError]; the writes before it, and some after, may have been applied.
 // It returns how many it knows were, whether it fails or not. What ops yields
@@ -416,15 +415,14 @@ func (c *Client) WriteAll(ctx context.Context, ops iter.Seq[WriteOp]) (written u
 	for {
 		for more && err == nil && inFlight < batchesInFlight {
 			var batch []WriteOp
-			for size := 0; len(batch) < MaxBatchOps; waiting = false {
+			for size := 0; len(batch) < maxBatchOps; waiting = false {
 				if !waiting {
 					if op, more = next(); !more {
 						break
 					}
 					waiting = true
 				}
-				// Without the keys, as WriteMany splits what is too large.
-				size += op.longestValue() + 128
+				size += op.longestValue() + op.keysSize() + 128
 				if len(batch) > 0 && size > maxBatchBytes {
 					break // It begins the next batch.
 				}
@@ -438,11 +436,7 @@ func (c *Client) WriteAll(ctx context.Context, ops iter.Seq[WriteOp]) (written u
 			inFlight++
 			go func() {
 				var r result
-				each, err := c.WriteMany(ctx, batch...)
-				if err != nil {
-					r.err = &WriteAllError{Position: first, Err: err}
-				}
-				for i, w := range each {
+				for i, w := range c.WriteMany(ctx, batch...) {
 					if w.Err == nil {
 						r.written++
 					} else if r.err == nil {

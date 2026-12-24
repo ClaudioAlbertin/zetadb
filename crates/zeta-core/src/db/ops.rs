@@ -4,7 +4,7 @@
 use crate::catalog::{Catalog, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout;
-use crate::limits::{MAX_KEY_BYTES, MAX_KEYS_PER_RECORD};
+use crate::limits::{MAX_KEY_BYTES, MAX_TXN_READ_BYTES, MAX_TXN_WRITTEN_BYTES, check_key_set};
 use crate::lsm::WriteView;
 use crate::record::StoredRecord;
 use crate::tuple::Tuple;
@@ -41,8 +41,15 @@ pub(crate) fn txn_in(
     feed: bool,
 ) -> Result<TxnOutcome> {
     let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
+    let refused = |part| {
+        let e = Error::LimitExceeded("transaction size");
+        Ok(TxnOutcome::Aborted(vec![(part, e)]))
+    };
     let mut failed = Vec::new();
     for (i, c) in txn.conditions.iter().enumerate() {
+        if w.work().read > MAX_TXN_READ_BYTES {
+            return refused(TxnPart::Condition(i));
+        }
         match condition_record(w, cat, c, ts) {
             Ok(r) => {
                 if !c.cond.holds(r.as_ref().map(|r| (r.version, &r.value[..]))) {
@@ -61,7 +68,16 @@ pub(crate) fn txn_in(
         return Ok(TxnOutcome::Aborted(failed));
     }
     let mut outcomes = Vec::with_capacity(txn.ops.len());
+    // What it may have written by now: the values it carries come on top.
+    let mut writable = MAX_TXN_WRITTEN_BYTES;
     for (i, op) in txn.ops.iter().enumerate() {
+        let work = w.work();
+        if work.read > MAX_TXN_READ_BYTES || work.written > writable {
+            return refused(TxnPart::Op(i));
+        }
+        if let WriteOp::Put { value, .. } = op {
+            writable += value.len();
+        }
         match apply(w, cat, op, n, ts, feed) {
             Ok(o) => outcomes.push(o),
             Err(e) if fatal(&e) => return Err(e),
@@ -124,20 +140,26 @@ pub(super) fn encode_key(t: &Tuple) -> Result<Vec<u8>> {
     Ok(enc)
 }
 
+/// Index keys, sorted and free of duplicates, as a record holds them.
 type KeySet = Vec<(u16, Vec<u8>)>;
 
+fn check_keys_fit(ks: &KeyspaceDef, pk_enc: &[u8], keys: &KeySet) -> Result<()> {
+    let name = |id| ks.index_by_id(id).map_or(0, |i| i.name.len());
+    let sizes = keys
+        .iter()
+        .map(|(id, k)| name(*id) + k.len() + pk_enc.len());
+    check_key_set("keys per record", keys.len(), sizes)
+}
+
 /// Validate keys and convert them into a sorted, duplicate-free key set.
-fn resolve_keys(ks: &KeyspaceDef, keys: &[IndexKey]) -> Result<KeySet> {
+fn resolve_keys(ks: &KeyspaceDef, pk_enc: &[u8], keys: &[IndexKey]) -> Result<KeySet> {
     let mut out = Vec::with_capacity(keys.len());
     for k in keys {
-        let idx = ks.index(&k.index)?;
-        out.push((idx.id, encode_key(&k.key)?));
+        out.push((ks.index(&k.index)?.id, encode_key(&k.key)?));
     }
     out.sort();
     out.dedup();
-    if out.len() > MAX_KEYS_PER_RECORD {
-        return Err(Error::LimitExceeded("keys per record"));
-    }
+    check_keys_fit(ks, pk_enc, &out)?;
     Ok(out)
 }
 
@@ -167,9 +189,12 @@ pub(super) fn apply(
     let pk_enc = encode_key(pk)?;
     // Stateless validation.
     let request_keys = match op {
-        WriteOp::Put { keys, .. } => keys.as_ref().map(|k| resolve_keys(ks, k)).transpose()?,
+        WriteOp::Put { keys, .. } => keys
+            .as_ref()
+            .map(|k| resolve_keys(ks, &pk_enc, k))
+            .transpose()?,
         WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => {
-            Some(resolve_keys(ks, keys)?)
+            Some(resolve_keys(ks, &pk_enc, keys)?)
         }
         WriteOp::Add { min, max, .. } => {
             check_add(*min, *max)?;
@@ -210,7 +235,7 @@ pub(super) fn apply(
     }
     let old_keys: KeySet = current.as_ref().map(|r| r.keys.clone()).unwrap_or_default();
     let old_expiry = current.as_ref().and_then(|r| r.expires_at_ms);
-    let expiry = |ttl_ms: &Option<u64>| ttl_ms.map(|t| crate::hlc::millis(ts) + t);
+    let expiry = |ttl_ms: &Option<u64>| ttl_ms.map(|t| crate::hlc::millis(ts).saturating_add(t));
     let (new_keys, value, new_expiry) = match op {
         WriteOp::Put { value, ttl_ms, .. } => (
             request_keys.unwrap_or_else(|| old_keys.clone()),
@@ -274,15 +299,13 @@ pub(super) fn apply(
             } else {
                 old_keys
                     .iter()
-                    .filter(|k| !req.contains(k))
+                    .filter(|k| req.binary_search(k).is_err())
                     .cloned()
                     .collect()
             };
             merged.sort();
             merged.dedup();
-            if merged.len() > MAX_KEYS_PER_RECORD {
-                return Err(Error::LimitExceeded("keys per record"));
-            }
+            check_keys_fit(ks, &pk_enc, &merged)?;
             (merged, cur.value, old_expiry)
         }
         WriteOp::Delete { .. } => {
@@ -293,7 +316,9 @@ pub(super) fn apply(
             return Ok(WriteOutcome::Deleted { existed: true });
         }
     };
-    let added = new_keys.iter().filter(|k| !old_keys.contains(k));
+    let added = new_keys
+        .iter()
+        .filter(|k| old_keys.binary_search(k).is_err());
     claim_unique_keys(w, ks, &pk_enc, added, ts, feed_ts, n)?;
     update_index_entries(w, ks, &pk_enc, &old_keys, &new_keys)?;
     if let Some(c) = &feed {
@@ -414,8 +439,14 @@ fn update_index_entries(
     old: &KeySet,
     new: &KeySet,
 ) -> Result<()> {
-    let added: Vec<_> = new.iter().filter(|k| !old.contains(k)).collect();
-    let removed: Vec<_> = old.iter().filter(|k| !new.contains(k)).collect();
+    let added: Vec<_> = new
+        .iter()
+        .filter(|k| old.binary_search(k).is_err())
+        .collect();
+    let removed: Vec<_> = old
+        .iter()
+        .filter(|k| new.binary_search(k).is_err())
+        .collect();
     for (id, key) in removed {
         let unique = ks.index_by_id(*id)?.unique;
         let k = if unique {

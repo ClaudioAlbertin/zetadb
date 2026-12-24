@@ -217,7 +217,7 @@ func TestRequestSizeFollowsTheSetting(t *testing.T) {
 		cl.nodes[0] = cmd
 	}
 	begin := time.Now()
-	out := must(c.WriteMany(ctx, put(1, nil), put(2, large), put(3, nil)))(t)
+	out := c.WriteMany(ctx, put(1, nil), put(2, large), put(3, nil))
 	ok(t, out[0].Err)
 	is(t, out[1].Err, zeta.ErrLimitExceeded)
 	ok(t, out[2].Err)
@@ -269,7 +269,7 @@ func TestPutInsertUpdate(t *testing.T) {
 
 	// The errors have the same names in a batch and in a transaction.
 	insert, update := zeta.InsertOp("k", pk, nil), zeta.UpdateOp("k", zeta.Key(2), nil)
-	out := must(c.WriteMany(ctx, insert, update))(t)
+	out := c.WriteMany(ctx, insert, update)
 	is(t, out[0].Err, zeta.ErrAlreadyExists)
 	is(t, out[1].Err, zeta.ErrNotFound)
 	_, err = c.Txn(ctx, insert)
@@ -336,7 +336,7 @@ func TestSetTTL(t *testing.T) {
 
 	set := func(ttl time.Duration) zeta.WriteOp { return zeta.SetTTLOp("k", pk, ttl, zeta.IfVersion(version)) }
 	missing := zeta.SetTTLOp("k", zeta.Key("none"), time.Hour)
-	out := must(c.WriteMany(ctx, set(24*time.Hour), missing))(t)
+	out := c.WriteMany(ctx, set(24*time.Hour), missing)
 	ok(t, out[0].Err)
 	is(t, out[1].Err, zeta.ErrNotFound)
 	expires(reported(), 24*time.Hour)
@@ -376,7 +376,7 @@ func TestIfValue(t *testing.T) {
 	for _, v := range []string{"open", "pai", "paid ", ""} {
 		is(t, put("sent", v), zeta.ErrConditionFailed)
 	}
-	out := must(c.WriteMany(ctx, zeta.PutOp("k", pk, nil, zeta.IfValue([]byte("open")))))(t)
+	out := c.WriteMany(ctx, zeta.PutOp("k", pk, nil, zeta.IfValue([]byte("open"))))
 	is(t, out[0].Err, zeta.ErrConditionFailed)
 	remove := func(when string) error {
 		_, err := c.Txn(ctx, zeta.Require("k", pk, zeta.IfValue([]byte(when))), zeta.DeleteOp("k", pk))
@@ -450,18 +450,20 @@ func TestBulkAndScans(t *testing.T) {
 
 	// More than one response holds: the first 20 are large.
 	var pks []zeta.Tuple
-	for i := 0; i < 1000; i++ {
+	for i := 0; i < 2500; i++ {
+		i := i % 1000
 		pks = append(pks, zeta.Key(uint64(2*i%3), uint64(2*i)))
 	}
-	pks = append(pks[:999], zeta.Key("none"))
+	pks = append(pks, zeta.Key("none"))
 	got := must(c.GetMany(ctx, "x", pks))(t)
+	if len(got) != len(pks) {
+		t.Fatal(len(got))
+	}
 	for i, r := range got {
-		if (i == 999) != (r == nil) || r != nil && !reflect.DeepEqual(r.PK, pks[i]) {
+		if (i == 2500) != (r == nil) || r != nil && !reflect.DeepEqual(r.PK, pks[i]) {
 			t.Fatalf("%d: %+v", i, r)
 		}
 	}
-	_, err = c.GetMany(ctx, "x", make([]zeta.Tuple, zeta.MaxBatchOps+1))
-	is(t, err, zeta.ErrLimitExceeded)
 
 	scan := func(c *zeta.Client, what zeta.Span, opts ...zeta.ScanOption) (keys []uint64) {
 		t.Helper()

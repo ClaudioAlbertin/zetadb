@@ -40,12 +40,10 @@ pub(crate) async fn execute(
         _ => Err(Error::InvalidArgument("undecodable request".into())),
     };
     *op_kind = metrics::op_index(req.op.as_ref());
-    let timeout = if req.timeout_ms == 0 {
-        ctx.cfg.default_timeout
-    } else {
-        Duration::from_millis(req.timeout_ms as u64)
-    };
-    let deadline = Instant::now() + timeout;
+    if req.timeout_ms == 0 {
+        return Err(Error::InvalidArgument("a request needs a timeout".into()));
+    }
+    let deadline = Instant::now() + Duration::from_millis(req.timeout_ms as u64);
     run_waiting(ctx, req, no_forward, deadline, decode).await
 }
 
@@ -685,7 +683,8 @@ async fn write_many_inner(
     deadline: Instant,
 ) -> Result<Vec<pb::Response>, Error> {
     use pb::request::Op;
-    if ops.len() > zeta_core::limits::MAX_BATCH_OPS {
+    // More could not all be in one session.
+    if ops.len() as u64 > zeta_core::limits::SESSION_WINDOW {
         return Err(Error::LimitExceeded("batch size"));
     }
     if ops.iter().any(|r| {

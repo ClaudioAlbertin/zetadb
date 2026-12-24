@@ -984,20 +984,21 @@ as a whole; use a [transaction](#transactions) for that:
 | If one write fails | Nothing is applied. | It fails alone; `write_all` then stops. |
 | Order | As given; each write sees those before it. | None, not even for one record. |
 | Conditions | On each write, and with `require` on records it does not write. | On each write. |
-| Size | One request: 256 parts, 10 MiB. | 1000 writes, or any number with `write_all`; any total size. |
+| Size | One request: 10 MiB, unless values may be larger. | Any. |
+| Deadline | One. | One for a `write_many`; one for each batch of a `write_all`. |
 | If an answer is lost | Sent again safely, but not across ranges. | Sent again safely. |
 
 ```rust
-// Up to 1000 records of one keyspace, all at one snapshot, in the order
+// Any number of records of one keyspace, all at one snapshot, in the order
 // asked; None where a record is missing. Uses the handle's read mode.
 let users = db.get_many("users", &[key![1], key![2]]).await?;
 
-// Up to 1000 single writes, in any keyspaces, each with its own result.
+// Any number of single writes, in any keyspaces, each with its own result.
 let results = db
     .write_many()
     .op(Op::put("orders", key![42, 1], order))
     .op(Op::delete("carts", key![42]))
-    .await?;
+    .await;
 for r in results {
     r?; // a failed condition fails that write alone
 }
@@ -1013,14 +1014,19 @@ The writes are those of a transaction: `Op::put(…)` and so on.
 `write_many().ops(list)` adds a whole list. To mix kinds in one list, turn each
 into an `Op`: `Op::from(Op::delete("orders", key![1]))`.
 
-- `write_many` returns `Ok` with one `Result` per write, each with the
-  meaning it has for a single write. The outer error is only for a batch over
-  1000, of which none was sent.
+- `write_many` returns a list with one `Result` per write, each with the
+  meaning it has for a single write. It has no error of its own, so look at
+  each.
   Each write in a batch is applied at most once, like a single write,
   even when the client sends the batch again. The writes run in no
   particular order, not even two of the same record. A batch may be of
-  any total size: the client splits it into several requests, which
-  share the call's deadline.
+  any size: the client splits it into several requests, which share the
+  call's deadline. For very many writes use `write_all`, whose batches have a
+  deadline each.
+- `get_many` asks for 1000 records at a time, each time with the handle's
+  timeout. All come from the first answer's snapshot, so one that takes
+  longer than the history is kept (30 seconds) fails with
+  `SnapshotExpired`.
 - `write_all` stops at the first write that fails, with a `WriteAllError`: the
   `position` of the write, its `error`, and how many are known to be
   `written`. Those are the writes before it and maybe some after it. On
@@ -1090,14 +1096,20 @@ nothing is ever truncated.
 
 | Limit | Value |
 |---|---|
-| Key size, primary or index, once encoded | 1 KiB |
+| Key size, primary or index, once encoded | 65,535 bytes |
 | Value size, written or compared | 1 MiB; the operator can set it, up to 1000 MiB ([`--max-value-size`](cluster.md)) |
-| One write, or one transaction with everything in it | 10 MiB (`request size`); more if values may be over 4 MiB |
-| Indexes per keyspace | 32 |
-| Index keys per record, all indexes together | 64 |
-| Keyspace and index names | 128 bytes |
-| Conditions plus operations in one transaction | 256 |
-| Time to live | 1 ms to 100 years |
-| Records per scan page | 1000, and about 4 MiB with their keys; fewer after 1000 expired records |
-| Records per `get_many`, writes per `write_many` | 1000 |
+| One write, or one transaction with everything in it | 10 MiB (`request size`); if values may be over 4 MiB, twice their maximum size and 2 MiB |
+| Indexes per keyspace | 65,535 |
+| Index keys per record, all indexes together | 65,535, and 256 MiB, each counted with its index's name and the primary key |
+| Conditions and operations in a transaction | as many as fit in a request; it may write 512 MiB besides the values it carries, and read 2 GiB |
+| Keyspace and index names | 65,535 bytes |
 | Client connections per node (a client keeps one to each) | 4096 |
+
+Most of these are what the storage format can hold, not advice. Every key
+is stored again in each index entry of its record, and a write to a record
+writes all its index keys again, so short keys and few of them are faster.
+Keys over 4 KiB also cost each node about their own size in memory.
+`add_index_keys`, `remove_index_keys` and `set_ttl` write the whole record again, value
+included, so a transaction can do only so many of them on large records: past
+that it is aborted, with `LimitExceeded` (`transaction size`) for the
+operation it got to.

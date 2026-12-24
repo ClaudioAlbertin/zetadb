@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use crate::catalog::{Catalog, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout;
-use crate::limits::MAX_INDEXES_PER_KEYSPACE;
+use crate::limits::{MAX_SCAN_BYTES, check_key_set};
 use crate::lsm::Lsm;
 use crate::types::IndexDef;
 
@@ -28,7 +28,8 @@ const DIRECTORY_VERSION: &str = "directory_version";
 const CATALOG_VERSION: &str = "catalog_version";
 /// In every range: how many installs its catalog has applied.
 const CATALOG_INSTALLS: &str = "catalog_installs";
-/// Definitions one install carries at most, to keep its log entry small.
+/// Definitions one install carries at most, to keep its log entry small; it
+/// also ends at [`MAX_SCAN_BYTES`] of them.
 const MAX_INSTALL: usize = 256;
 
 /// Definitions for a range's catalog from the meta range's directory.
@@ -229,8 +230,8 @@ impl Db {
 
     /// What this range must install to match directory `dir`: the
     /// definitions of its keyspaces that its catalog lacks or holds
-    /// otherwise, or `None` if it matches. Past [`MAX_INSTALL`]
-    /// definitions, the version stays, so that the next install carries
+    /// otherwise, or `None` if it matches. Past what one
+    /// install carries, the version stays, so that the next install carries
     /// on.
     pub fn catalog_behind(&self, dir: &Directory) -> Result<Option<CatalogInstall>> {
         let have = self.catalog_version();
@@ -248,8 +249,15 @@ impl Db {
             .map(|d| (**d).clone())
             .collect();
         defs.sort_by_key(|d| d.id);
-        let version = if defs.len() > MAX_INSTALL {
-            defs.truncate(MAX_INSTALL);
+        let mut bytes = 0;
+        let fit = defs.iter().take(MAX_INSTALL).take_while(|d| {
+            let room = bytes < MAX_SCAN_BYTES;
+            bytes += d.name.len() + d.indexes.iter().map(|i| 8 + i.name.len()).sum::<usize>();
+            room
+        });
+        let fit = fit.count();
+        let version = if defs.len() > fit {
+            defs.truncate(fit);
             have
         } else {
             dir.version
@@ -362,12 +370,12 @@ fn next_id(keyspaces: &Catalog, range: u32) -> Result<u32> {
 /// A keyspace's name and indexes are within the limits.
 pub(super) fn validate_keyspace(name: &str, indexes: &[IndexDef]) -> Result<()> {
     validate_name(name)?;
-    if indexes.len() > MAX_INDEXES_PER_KEYSPACE {
-        return Err(Error::LimitExceeded("indexes per keyspace"));
-    }
-    for (i, d) in indexes.iter().enumerate() {
+    let sizes = indexes.iter().map(|d| d.name.len());
+    check_key_set("indexes per keyspace", indexes.len(), sizes)?;
+    let mut names = std::collections::HashSet::new();
+    for d in indexes {
         validate_name(&d.name)?;
-        if indexes[..i].iter().any(|o| o.name == d.name) {
+        if !names.insert(&d.name) {
             return Err(Error::InvalidArgument(format!(
                 "duplicate index name {}",
                 d.name

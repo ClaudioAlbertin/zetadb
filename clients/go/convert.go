@@ -1,6 +1,7 @@
 package zeta
 
 import (
+	"math"
 	"time"
 	"unicode/utf8"
 
@@ -203,7 +204,8 @@ func recordFromPB(r *pb.Record) (*Record, error) {
 		out.IndexKeys = append(out.IndexKeys, IndexedKey{Index: k.GetIndex(), Key: key})
 	}
 	if r.ExpiresAtMs != nil {
-		out.ExpiresAt = time.UnixMilli(int64(*r.ExpiresAtMs))
+		// The latest there is, for one that lasts longer than any time.
+		out.ExpiresAt = time.UnixMilli(int64(min(*r.ExpiresAtMs, math.MaxInt64)))
 	}
 	return out, nil
 }

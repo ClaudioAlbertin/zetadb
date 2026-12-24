@@ -44,7 +44,6 @@ pub use schema::{CreateIndex, CreateKeyspace};
 pub use subscribe::{Change, Cursor, Event, Subscribe, SubscribeFrom, Subscription, Watermark};
 pub use types::{ReadMode, Record, RecordKey, Timestamp, index_key};
 pub use writes::{DeleteRange, Op, Txn, Write, WriteMany, WriteOutcome, kind};
-pub use zeta_core::limits::MAX_BATCH_OPS;
 #[doc(hidden)]
 pub use zeta_core::tuple;
 pub use zeta_core::{Component, Condition, IndexKey, Tuple, decode_number, encode_number};

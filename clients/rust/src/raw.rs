@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use prost::Message;
 use tokio::sync::Notify;
+use zeta_core::limits::MAX_BATCH_OPS;
 use zeta_core::{
     ChangesPage, ChangesRequest, Error, IndexDef, Record, ScanPage, ScanRequest, Tuple, Txn,
     TxnOutcome, WriteOp, WriteOutcome,
@@ -317,33 +319,42 @@ impl Client {
 
     /// Many records of one keyspace in this handle's read mode, all at one
     /// snapshot, in the order of `pks`: each the record or `None`
-    /// (R-API-8). At most [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS).
+    /// (R-API-8). Any number: they are asked for in several requests, each
+    /// with this handle's timeout.
     pub async fn get_many(
         &self,
         keyspace: &str,
         pks: &[Tuple],
     ) -> Result<Vec<Option<Record>>, Error> {
-        if pks.len() > zeta_core::limits::MAX_BATCH_OPS {
-            return Err(Error::LimitExceeded("batch size"));
-        }
         let mut out = Vec::with_capacity(pks.len());
         let mut at = self.clone();
         while out.len() < pks.len() {
+            let mut batch = Vec::new();
+            let mut bytes = 0;
+            for pk in pks[out.len()..].iter().take(MAX_BATCH_OPS) {
+                let pk = wire::tuple_to_pb(pk);
+                bytes += pk.encoded_len() + 16;
+                if bytes > BATCH_BYTES && !batch.is_empty() {
+                    break;
+                }
+                batch.push(pk);
+            }
+            let asked = batch.len();
             let op = pb::request::Op::GetMany(pb::GetManyRequest {
                 keyspace: keyspace.into(),
-                pks: pks[out.len()..].iter().map(wire::tuple_to_pb).collect(),
+                pks: batch,
             });
             let (r, ts) = at.call_ts(op).await?;
             let pb::response::Result::GetMany(g) = r else {
                 return Err(unavailable("unexpected response type"));
             };
-            if g.records.is_empty() || g.records.len() > pks.len() - out.len() {
+            if g.records.is_empty() || g.records.len() > asked {
                 return Err(unavailable("a batched read answered with the wrong count"));
             }
             for r in g.records {
                 out.push(r.record.map(wire::record_from_pb).transpose()?);
             }
-            // The rest, once values filled a response, at the same snapshot.
+            // The rest at the same snapshot.
             at = self.with_read_mode(ReadMode::AsOf(ts));
         }
         Ok(out)
@@ -352,18 +363,9 @@ impl Client {
     /// Many single writes, in any keyspaces, each with its own result in
     /// the order of `ops` (R-API-8). Not atomic as a group: use
     /// [`Client::txn`] for that. Each is executed at most once (R-API-6).
-    /// The writes of each range go in one request, or in several of about
-    /// 4 MiB. At most [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS).
-    ///
-    /// An error in place of the list means that there were too many, and
-    /// none of them was sent.
-    pub async fn write_many(
-        &self,
-        ops: &[WriteOp],
-    ) -> Result<Vec<Result<WriteOutcome, Error>>, Error> {
-        if ops.len() > zeta_core::limits::MAX_BATCH_OPS {
-            return Err(Error::LimitExceeded("batch size"));
-        }
+    /// Any number, but all share this handle's timeout: the writes of each
+    /// range go in requests of about 4 MiB, one after another.
+    pub async fn write_many(&self, ops: &[WriteOp]) -> Vec<Result<WriteOutcome, Error>> {
         let deadline = Instant::now() + self.timeout;
         let mut by_range: std::collections::BTreeMap<u32, Vec<(usize, pb::request::Op)>> =
             std::collections::BTreeMap::new();
@@ -386,15 +388,14 @@ impl Client {
         }
         // Invariant: `write_many_in` answers every operation it was given,
         // or fails.
-        Ok(out
-            .into_iter()
+        out.into_iter()
             .map(|r| r.expect("every write answered"))
-            .collect())
+            .collect()
     }
 
     /// Delete every record of `keyspace` whose primary key falls within
     /// `start` and `end`, with the prefix semantics of a scan, in steps of
-    /// at most [`MAX_BATCH_OPS`](zeta_core::limits::MAX_BATCH_OPS) records
+    /// at most 1000 records
     /// (R-API-8). Not atomic: a record written into the range behind the
     /// steps survives. Returns how many it deleted, and so does an error; it
     /// is safe to call again.
@@ -611,7 +612,7 @@ fn put_op(keyspace: &str, pk: Tuple, value: impl Into<Vec<u8>>, ttl_ms: Option<u
     }
 }
 
-/// A time to live as sent; one too long for the field is over the limit.
+/// A time to live as sent; one too long for the field ends never, too.
 fn ttl_ms(ttl: Duration) -> u64 {
     ttl.as_millis().try_into().unwrap_or(u64::MAX)
 }
@@ -622,7 +623,6 @@ pub(crate) mod tests {
 
     use super::*;
     use bytes::BytesMut;
-    use prost::Message;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A server that answers every other request with what `answer`
@@ -749,9 +749,9 @@ pub(crate) mod tests {
         assert!(matches!(r, Err(Error::UnknownOutcome(_))), "{r:?}");
         assert_eq!(c.write(&op).await, refused);
         let op = [op];
-        let r = c.write_many(&op).await.unwrap();
+        let r = c.write_many(&op).await;
         assert_eq!(r[0], refused);
-        let r = c.write_many(&op).await.unwrap();
+        let r = c.write_many(&op).await;
         assert!(matches!(r[0], Err(Error::UnknownOutcome(_))), "{r:?}");
     }
 
@@ -887,7 +887,7 @@ pub(crate) mod tests {
                 cond: None,
             })
             .collect();
-        let out = c.write_many(&ops).await.unwrap();
+        let out = c.write_many(&ops).await;
         assert!(out[0].is_ok(), "{out:?}");
         assert!(matches!(out[1], Err(Error::UnknownOutcome(_))), "{out:?}");
         assert!(out[2].is_ok(), "{out:?}");
@@ -994,7 +994,7 @@ pub(crate) mod tests {
             cond: None,
             ttl_ms: None,
         });
-        let out = c.write_many(&ops).await.unwrap();
+        let out = c.write_many(&ops).await;
         assert!(matches!(out[0], Err(Error::UnknownOutcome(_))), "{out:?}");
         assert_eq!(out[1], Err(Error::DeadlineExceeded));
     }
@@ -1077,7 +1077,7 @@ pub(crate) mod tests {
                 cond: None,
             })
             .collect();
-        let out = c.write_many(&ops).await.unwrap();
+        let out = c.write_many(&ops).await;
         assert!(out[0].is_ok(), "{out:?}");
         // Refused both times: it did not run.
         assert!(matches!(out[1], Err(Error::Overloaded { .. })), "{out:?}");

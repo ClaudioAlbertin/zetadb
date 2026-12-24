@@ -3,6 +3,7 @@
 use std::future::IntoFuture;
 use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
+use std::pin::Pin;
 use std::time::Duration;
 
 use zeta_core::limits::MAX_BATCH_OPS;
@@ -240,7 +241,7 @@ writes! {
         WriteOp::SetTtl { keyspace: ks, pk, ttl_ms: ttl.into().map(ttl_ms), cond: None };
 }
 
-/// A time to live as sent; one too long for the field is over the limit, and
+/// A time to live as sent; one too long for the field ends never, too, and
 /// the server refuses zero.
 fn ttl_ms(ttl: Duration) -> u64 {
     ttl.as_millis().try_into().unwrap_or(u64::MAX)
@@ -488,7 +489,7 @@ impl Client {
     ///     .write_many()
     ///     .op(Op::put("orders", key![42, 1], "paid"))
     ///     .op(Op::delete("carts", key![42]))
-    ///     .await?;
+    ///     .await;
     /// for r in results {
     ///     r?;
     /// }
@@ -497,10 +498,12 @@ impl Client {
     ///
     /// They run in no particular order, not even two of the same record, and
     /// are not atomic as a group: use [`Client::txn`] for either. Each is
-    /// applied at most once. At most [`MAX_BATCH_OPS`].
+    /// applied at most once. Any number, but all share the client's timeout:
+    /// the writes of each range go in requests of about 4 MiB, one after
+    /// another. For very many, use [`Client::write_all`].
     ///
-    /// An error in place of the list means that there were too many, and none
-    /// of them was sent.
+    /// A write that failed has its error in its result, so look at each. The
+    /// call itself has none to return.
     pub fn write_many(&self) -> WriteMany {
         WriteMany {
             client: self.clone(),
@@ -513,16 +516,16 @@ impl Client {
         &self,
         ops: Vec<WriteOp>,
         names: Vec<Names>,
-    ) -> Result<Vec<Result<WriteOutcome, Error>>, Error> {
-        let results = self.raw.write_many(&ops).await?;
+    ) -> Vec<Result<WriteOutcome, Error>> {
+        let results = self.raw.write_many(&ops).await;
         let named = results.into_iter().zip(names);
-        Ok(named
+        named
             .map(|(r, n)| r.map(WriteOutcome::from).map_err(|e| n.failure(e)))
-            .collect())
+            .collect()
     }
 
     /// Perform any number of writes, in no particular order: batches of up to
-    /// [`MAX_BATCH_OPS`] and a few megabytes, some in flight at once, each
+    /// 1000 and a few megabytes, some in flight at once, each
     /// with the client's timeout. Returns how many. It stops at the first
     /// write that fails; the writes before it, and some after, may have been
     /// applied.
@@ -530,8 +533,7 @@ impl Client {
         &self,
         ops: impl IntoIterator<Item = impl Into<Op>>,
     ) -> Result<u64, WriteAllError> {
-        // Without the keys, as `write_many` splits what is too large.
-        let size = |op: &Op| op.op.longest_value() + 128;
+        let size = |op: &Op| op.op.size() + 128;
         let mut ops = ops.into_iter().map(Into::<Op>::into).peekable();
         let mut flight = tokio::task::JoinSet::new();
         let (mut taken, mut written) = (0u64, 0u64);
@@ -568,8 +570,7 @@ impl Client {
                 };
             };
             let (first, results) = match done {
-                Ok((first, Ok(results))) => (first, results),
-                Ok((first, Err(e))) => (first, vec![Err(e)]),
+                Ok(done) => done,
                 // Its task was canceled with the runtime, or it panicked.
                 Err(e) => {
                     let e = Error::UnknownOutcome(format!("a batch failed: {e}"));
@@ -596,7 +597,7 @@ impl Client {
     /// # Ok(()) }
     /// ```
     ///
-    /// It deletes in steps of at most [`MAX_BATCH_OPS`] records, each with
+    /// It deletes in steps of at most 1000 records, each with
     /// the client's timeout. Not atomic: a record written into the range
     /// behind the steps survives. Returns how many it deleted, too few if a
     /// step had to be tried again.
@@ -635,8 +636,8 @@ impl WriteMany {
 }
 
 impl IntoFuture for WriteMany {
-    type Output = Result<Vec<Result<WriteOutcome, Error>>, Error>;
-    type IntoFuture = Call<Vec<Result<WriteOutcome, Error>>>;
+    type Output = Vec<Result<WriteOutcome, Error>>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move { self.client.write_batch(self.ops, self.names).await })

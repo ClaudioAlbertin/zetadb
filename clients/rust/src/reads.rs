@@ -40,8 +40,8 @@ impl Client {
     }
 
     /// Many records of one keyspace by primary key, all at one snapshot, in
-    /// the order of `pks`; `None` where there is none. At most
-    /// [`MAX_BATCH_OPS`](crate::MAX_BATCH_OPS).
+    /// the order of `pks`; `None` where there is none. Any number:
+    /// they are asked for in several requests, each with the client's timeout.
     pub async fn get_many(
         &self,
         keyspace: &str,

@@ -174,10 +174,7 @@ func TestBatchedWriteEndsAsASingleOneWould(t *testing.T) {
 		t.Errorf("unexpected call %d of %d writes", calls, n)
 		return batch()
 	})
-	out, err := connect(t, addr).WriteMany(t.Context(), deletes(4)...)
-	if err != nil {
-		t.Fatal(err)
-	}
+	out := connect(t, addr).WriteMany(t.Context(), deletes(4)...)
 	if out[0].Err != nil || !errors.Is(out[1].Err, ErrUnknownOutcome) || out[2].Err != nil || out[3].Err != nil {
 		t.Fatalf("%+v", out)
 	}
@@ -195,10 +192,7 @@ func TestBatchKeepsTheAnswersItHas(t *testing.T) {
 		first = false
 		return batch(wrote(1), refused(pb.ErrorCode_OVERLOADED), refused(pb.ErrorCode_UNAVAILABLE))
 	})
-	out, err := connect(t, addr).WriteMany(t.Context(), deletes(3)...)
-	if err != nil {
-		t.Fatal(err)
-	}
+	out := connect(t, addr).WriteMany(t.Context(), deletes(3)...)
 	// The second was refused both times: it did not run. The third may have
 	// run the first time.
 	if out[0].Err != nil || !errors.Is(out[1].Err, ErrOverloaded) || !errors.Is(out[2].Err, ErrUnknownOutcome) {
@@ -284,10 +278,10 @@ func TestUnsentWritesOfABatchAreKnownNotToHaveRun(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return refused(pb.ErrorCode_UNAVAILABLE) })
 	c := connect(t, addr).WithTimeout(500 * time.Millisecond)
 	big := make([]byte, 3<<20)
-	out, err := c.WriteMany(t.Context(),
+	out := c.WriteMany(t.Context(),
 		PutOp("k", Key(1), big), PutOp("k", Key(2), big))
-	if err != nil || !errors.Is(out[0].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, ErrDeadlineExceeded) {
-		t.Fatal(out, err)
+	if !errors.Is(out[0].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, ErrDeadlineExceeded) {
+		t.Fatal(out)
 	}
 }
 
@@ -337,8 +331,8 @@ func TestRetryOverALimitMayHaveBeenApplied(t *testing.T) {
 		}
 	}
 	for _, want := range []error{ErrLimitExceeded, ErrUnknownOutcome} {
-		if out, err := c.WriteMany(t.Context(), op); err != nil || !errors.Is(out[0].Err, want) {
-			t.Error(out, err)
+		if out := c.WriteMany(t.Context(), op); !errors.Is(out[0].Err, want) {
+			t.Error(out)
 		}
 	}
 }
@@ -370,10 +364,7 @@ func TestLargeBatchIsSplit(t *testing.T) {
 	for i := range ops {
 		ops[i] = PutOp("k", Key(i), make([]byte, 1<<20))
 	}
-	out, err := connect(t, addr).WriteMany(t.Context(), ops...)
-	if err != nil {
-		t.Fatal(err)
-	}
+	out := connect(t, addr).WriteMany(t.Context(), ops...)
 	for i, r := range out {
 		if r.Err != nil || r.Version != uint64(i+1) {
 			t.Fatalf("write %d: %+v", i, r)
@@ -526,10 +517,7 @@ func TestOversizedRequests(t *testing.T) {
 	})
 	c := connect(t, addr)
 	huge := PutOp("k", Key(1), make([]byte, defaultRequestBytes))
-	out, err := c.WriteMany(t.Context(), DeleteOp("k", Key(1)), huge, DeleteOp("k", Key(1)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	out := c.WriteMany(t.Context(), DeleteOp("k", Key(1)), huge, DeleteOp("k", Key(1)))
 	if out[0].Err != nil || !errors.Is(out[1].Err, ErrLimitExceeded) || out[2].Err != nil {
 		t.Fatal(out[0].Err, out[1].Err, out[2].Err)
 	}
@@ -618,10 +606,7 @@ func TestCanceledBatch(t *testing.T) {
 		cancel()
 		return nil
 	})
-	out, err := connect(t, addr).WriteMany(ctx, deletes(3)...)
-	if err != nil {
-		t.Fatal(err)
-	}
+	out := connect(t, addr).WriteMany(ctx, deletes(3)...)
 	if out[0].Err != nil || !errors.Is(out[1].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, context.Canceled) ||
 		!errors.Is(out[2].Err, context.Canceled) {
 		t.Fatalf("%+v", out)
@@ -1002,11 +987,11 @@ func TestBadRequestsAreRefused(t *testing.T) {
 // spec: R-API-8
 func TestMalformedWriteFailsAlone(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return batch(wrote(1), wrote(2)) })
-	out, err := connect(t, addr).WriteMany(t.Context(),
+	out := connect(t, addr).WriteMany(t.Context(),
 		DeleteOp("k", Key(1)), DeleteOp("k", Key(int8(1))), WriteOp{}, DeleteOp("k", Key(2)))
-	if err != nil || out[0].Err != nil || out[3].Version != 2 ||
+	if out[0].Err != nil || out[3].Version != 2 ||
 		!errors.Is(out[1].Err, ErrInvalidArgument) || !errors.Is(out[2].Err, ErrInvalidArgument) {
-		t.Fatalf("%+v %v", out, err)
+		t.Fatalf("%+v", out)
 	}
 }
 
@@ -1169,12 +1154,25 @@ func TestImpatientLoopsGetTheEvents(t *testing.T) {
 	}
 }
 
-// A batch over the limit is refused as a whole, before anything is sent.
+// WriteMany takes more writes than a session has numbers.
 // spec: R-API-8
-func TestTooManyWritesAreRefused(t *testing.T) {
-	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { t.Error("sent"); return nil })
-	out, err := connect(t, addr).WriteMany(t.Context(), deletes(MaxBatchOps+1)...)
-	if out != nil || !errors.Is(err, ErrLimitExceeded) {
-		t.Error(len(out), err)
+func TestWriteManyTakesAnyNumber(t *testing.T) {
+	most := 0
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		results := make([]*pb.Response, len(req.GetWriteMany().GetOps()))
+		most = max(most, len(results))
+		for i := range results {
+			results[i] = wrote(1)
+		}
+		return batch(results...)
+	})
+	out := connect(t, addr).WriteMany(t.Context(), deletes(2500)...)
+	if len(out) != 2500 || most > sessionWindow {
+		t.Fatal(len(out), most)
+	}
+	for _, r := range out {
+		if r.Err != nil || r.Version != 1 {
+			t.Fatal(r)
+		}
 	}
 }

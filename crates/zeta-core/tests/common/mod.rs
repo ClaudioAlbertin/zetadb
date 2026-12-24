@@ -265,8 +265,7 @@ impl Expiring {
     fn ttl(&mut self) -> u64 {
         match self.rng.below(60) {
             0 => 0,
-            1 => zeta_core::limits::MAX_TTL_MS,
-            2 => zeta_core::limits::MAX_TTL_MS + 1,
+            1 => u64::MAX,
             _ => self.rng.range(1, 2_000),
         }
     }
@@ -290,11 +289,11 @@ impl Expiring {
     }
 }
 
-/// As many writes as fit in a transaction, of records that expire at once,
+/// Many writes of records that expire at once,
 /// before all others: while entries are busy deleting them, others stay
 /// stored past their expiry.
 pub fn burst() -> impl Iterator<Item = WriteOp> {
-    (0..zeta_core::limits::MAX_TXN_PARTS as u64).map(|i| WriteOp::Put {
+    (0..256u64).map(|i| WriteOp::Put {
         keyspace: "a".into(),
         pk: tuple!["burst", i],
         value: vec![],
@@ -382,12 +381,8 @@ pub fn txn(rng: &mut SimRng) -> Txn {
             cond: cond(rng).unwrap_or(Condition::Exists),
         })
         .collect::<Vec<_>>();
-    // Now and then one part over the size limit (R-DATA-8).
-    let n = if rng.chance(1, 40) {
-        zeta_core::limits::MAX_TXN_PARTS + 1 - conditions.len()
-    } else {
-        rng.below(7)
-    };
+    // Now and then a large one.
+    let n = if rng.chance(1, 40) { 300 } else { rng.below(7) };
     let ops = (0..n).map(|_| write_op(rng)).collect();
     Txn { conditions, ops }
 }

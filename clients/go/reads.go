@@ -5,6 +5,8 @@ import (
 	"iter"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
 
@@ -65,12 +67,9 @@ func (c *Client) Get(ctx context.Context, keyspace string, key RecordKey) (*Reco
 }
 
 // GetMany returns many records of one keyspace by primary key, all at one
-// snapshot, in the order of pks; nil where there is none. At most
-// [MaxBatchOps].
+// snapshot, in the order of pks; nil where there is none. Any number:
+// they are asked for in several requests, each with the client's timeout.
 func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*Record, error) {
-	if len(pks) > MaxBatchOps {
-		return nil, overLimit("batch size")
-	}
 	var e encoder
 	keys := make([]*pb.Tuple, len(pks))
 	for i, pk := range pks {
@@ -82,8 +81,16 @@ func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*
 	out := make([]*Record, 0, len(pks))
 	at := c
 	for len(out) < len(pks) {
+		batch, size := keys[len(out):], 0
+		batch = batch[:min(len(batch), maxBatchOps)]
+		for i, k := range batch {
+			if size += proto.Size(k) + 16; size > maxBatchBytes && i > 0 {
+				batch = batch[:i]
+				break
+			}
+		}
 		resp, err := at.sendRead(ctx, keyspace, &pb.Request{Op: &pb.Request_GetMany{GetMany: &pb.GetManyRequest{
-			Keyspace: keyspace, Pks: keys[len(out):]}}})
+			Keyspace: keyspace, Pks: batch}}})
 		if err != nil {
 			return nil, err
 		}
@@ -91,7 +98,7 @@ func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*
 			return nil, unexpectedResponse()
 		}
 		records := resp.GetGetMany().GetRecords()
-		if len(records) == 0 || len(records) > len(pks)-len(out) {
+		if len(records) == 0 || len(records) > len(batch) {
 			return nil, unavailable("a batched read answered with the wrong count")
 		}
 		for _, g := range records {
@@ -101,7 +108,7 @@ func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*
 			}
 			out = append(out, r)
 		}
-		// The rest, once values filled a response, at the same snapshot.
+		// The rest at the same snapshot.
 		at = c.WithReadMode(ReadAsOf(Timestamp(resp.GetTs())))
 	}
 	return out, nil

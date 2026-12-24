@@ -366,3 +366,26 @@ func (op WriteOp) failure(err error) error {
 // longestValue is the length of the longest value that op carries, to write
 // or to compare.
 func (op WriteOp) longestValue() int { return max(len(op.value), len(op.cond.value)) }
+
+// keysSize is about how many bytes the keys that op carries take.
+func (op WriteOp) keysSize() int {
+	size := op.pk.size()
+	for _, k := range op.keys {
+		size += len(k.Index) + 8 + k.Key.size()
+	}
+	return size
+}
+
+// size is about how many bytes t takes in a request.
+func (t Tuple) size() int {
+	size := 9 * len(t) // A component that is no string, at most about this.
+	for _, c := range t {
+		switch c := c.(type) {
+		case string:
+			size += len(c)
+		case []byte:
+			size += len(c)
+		}
+	}
+	return size
+}

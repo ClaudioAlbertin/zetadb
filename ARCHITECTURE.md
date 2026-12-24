@@ -1484,7 +1484,8 @@ sequenceDiagram
   its current `W`, that first `W`, and the last entry read. It does not
   record the key bounds. A replica behind a cursor answers `NotResolved`.
 - **Page size.** `limit` bounds the entries visited, so a page may hold
-  fewer changes. A page also ends at 4 MiB of records.
+  fewer changes. A page also ends at 4 MiB, of which each entry visited
+  takes its key and 64 bytes, returned or not.
 - **Round end.** A request may name where a new round ends (`upto`), at
   most the resolved timestamp (moved up to the history floor if below
   it).
@@ -1686,10 +1687,10 @@ a varint takes 8 or 9 bytes.
 | `add` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | range count, leaders, keyspace ranges |
 | `cross` | 23 | between nodes only: a step of a cross-range transaction |
-| `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of 1 to 1000 entries (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
+| `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
 | `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone |
-| `get_many` | 26 | a keyspace and up to 1000 keys; the response holds fewer once the records reach 4 MiB |
-| `write_many` | 27 | up to 1000 single writes, each with its own origin; one response per item |
+| `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
+| `write_many` | 27 | up to 1024 single writes, as many as a session has numbers, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |
 | `set_ttl` | 29 | a write like `put`; `ttl_ms` unset means never (R-API-10) |
 
@@ -1727,15 +1728,17 @@ refuses or delays work instead of running out of memory.
 | Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |
 | Raft in flight | 256 appends, 256 MiB uncommitted, or two of the largest requests if that is more | proposals rejected |
 | Log size | 1 GiB | leader compacts even if a follower then needs a snapshot |
-| Request deadline | client-set, default 5 s | `DeadlineExceeded`; expired writes are never applied |
-| Scan page | 1000 records, 4 MiB of them (`Record::size`: values and keys), or 1000 expired records passed over | page ends; cursor returned |
+| Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied |
+| Keys, names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 256 MiB for a record's index keys together, each with its index's name and the primary key | `LimitExceeded` |
+| One transaction's work in a range | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`); 1500 MiB written for a cross-range part, which is one stored value until decided | aborted at the condition or operation reached, `LimitExceeded` |
+| Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page, an hour at most | a scan not held has the 30 s history window |
-| Change feed pages read at once | 4 per node; a page visits at most 1000 entries (the client asks for 256) and ends at 4 MiB of records | `Overloaded`, retried by the subscription after at most 200 ms |
+| Change feed pages read at once | 4 per node; a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the subscription after at most 200 ms |
 | Deleting expired records (R-API-9) | 16 records per entry plus one per operation in it, 1000 for an entry with none; 4 MiB of records read, keys included | the rest wait for the next entries |
 | Delete marker purge | 1024 feed entries visited per range, about once a second | the rest wait for the next second |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed disk budget | free space checked every 10 s | under 10% free, retention at most an hour |
-| Bulk requests | 1000 keys per `get_many`, 1000 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `write_many` at about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
+| Bulk requests | 1024 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `write_many` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |

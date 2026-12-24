@@ -212,23 +212,24 @@ contiguous. See E-0002.
 
 ### 2.3 Limits [PROPOSED]
 
-Hard limits keep memory and latency bounded and make static allocation
-possible (§4.3).
+What applications store is limited only by what the formats can hold
+(E-0224), except for the value size: a large value holds up what comes
+behind it, so the operator says how large one may be, and requests follow.
 
 | Limit | Value |
 |---|---|
-| Max encoded key size (primary or index) | 1 KiB *(tbd)* |
+| Max encoded key size (primary or index), and max length of a name | 65,535 bytes: records and catalogs store the length in two bytes |
 | Max value size | 1 MiB *(tbd)*, a setting (R-K8S-4) up to 1000 MiB, which is what a protobuf message allows (E-0219) |
 | Max size of a request, such as a transaction with everything in it | 10 MiB *(tbd)* (R-WIRE-1), or if more, twice the max value size and 2 MiB |
-| Max indexes per keyspace | 32 *(tbd)* |
+| Max indexes per keyspace | 65,535, the ids there are; their names together at most 256 MiB |
 | Max keyspaces per range | 65,535 *(tbd)*: each range owns a block of keyspace ids (E-0081) |
 | Max range ids in a cluster | 65,536 *(tbd)*, for the same reason; provisional until splits (E-0081) |
-| Max keys per record (all indexes together) | 64 *(tbd)* |
-| Max conditions plus operations per transaction | 256 *(tbd)* |
-| Max page size of a scan, a `get_many` or a change feed | 1000 records or 4 MiB with their keys, whichever comes first *(tbd)* |
+| Max keys per record (all indexes together) | 65,535, a count of two bytes; together at most 256 MiB, each counted with its index's name and the primary key, so that the record still fits in a message |
+| Work of one transaction in one range | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)*; in a cross-range transaction, 1500 MiB written in all |
+| Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first |
 | Max client sessions (R-API-6), per range | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
-| Time to live of a record (R-API-9) | 1 ms to 100 years *(tbd)* |
+| Time to live of a record (R-API-9) | at least 1 ms; one that ends past the last timestamp never does |
 
 - **R-DATA-8** Requests over any limit are rejected with an error, never
   truncated. A request over the size limit is the exception: a node closes
@@ -310,6 +311,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   index-entry changes, even when those entries live in other partitions.
 - **R-API-3** Every request has a client deadline. The server MUST drop work
   whose deadline has passed rather than finish it.
+  - [PROPOSED] (E-0225) A request that brings none is refused: the server
+    has no default of its own. Client libraries send one with each request,
+    5 seconds *(tbd)* unless the application chooses.
 - **R-API-5** **Redirects and safe retries.** A node that cannot serve a
   request because it is not the leader answers `NOT_LEADER`, with the
   leader's address when it knows it. `NOT_LEADER` guarantees that the request
@@ -393,18 +397,18 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 - **R-API-8** [PROPOSED] **Bulk operations** (E-0157). Many operations in
   one request, to save round trips and to load or delete much data without
   holding up other traffic (R-LAT-3).
-  - **Batched reads.** `get_many(ks, pks[])` reads up to 1000 records of
-    one keyspace in one request, in any read mode (R-CONS-3), all at one
-    snapshot. The results come in the order of `pks`, each the record or
+  - **Batched reads.** `get_many(ks, pks[])` reads records of one
+    keyspace, in any read mode (R-CONS-3), all at one snapshot. The client
+    asks for any number in requests of up to 1000 *(tbd)*. The results come in the order of `pks`, each the record or
     not-found.
-  - **Batched writes.** `write_many(ops[])` sends up to 1000 single
+  - **Batched writes.** `write_many(ops[])` sends any number of single
     operations (`put`, `add_keys`, `remove_keys`, `delete`, `add`,
     `set_ttl`), in any keyspaces. Each succeeds or fails on its own and has its own
     result, in the order of `ops`; the group is not atomic, which is what
     `txn` is for, and its operations run in no particular order. Each is
     idempotent within the client's session (R-API-6). The client sends one
     request per range, or several where one would be too large
-    (R-WIRE-1).
+    (R-WIRE-1) or have more writes than a session has numbers.
   - **Bulk load** (`write_all` in the clients) is `write_many` in large batches, several in flight at
     once, through the Raft log like any write. Replication, secondary
     indexes and change feeds (§3.5) treat loaded records like any others.
@@ -428,8 +432,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     timestamp of the log entry that executes the write, plus the time to
     live: its commit timestamp, or in a cross-range transaction the
     timestamp at which the record's range prepared (R-TXN-10). A time to
-    live of zero is an invalid argument, one over the limit (§2.3) is
-    refused.
+    live of zero is an invalid argument; one that ends after the last
+    timestamp there is never ends.
   - **Changing it.** `put` replaces the expiry along with the value:
     without a time to live, the record never expires. `add` sets one only
     if it creates the record, so a counter's window starts with its first
@@ -613,10 +617,12 @@ keeps the guarantee of R-CONS-1.
   of those before it, and each with its own conditions; if one fails, the
   result names that operation and its error, and nothing is applied. An
   aborted transaction is a result, not a request error. A committed one
-  returns the outcome of each operation. A transaction must not be empty,
-  and its conditions plus operations count against one limit (§2.3); one
-  that breaks either rule, or holds a value over the size limit, is refused
-  as a request error. A transaction of conditions alone checks several
+  returns the outcome of each operation. A transaction that is empty, or
+  holds a value over the size limit, is refused as a request error. One that
+  would make its range write or read too much (§2.3) is aborted at the
+  condition or operation that goes past it, with `LimitExceeded`: a small
+  request can rewrite many large records, and every replica does so in one
+  commit. A transaction of conditions alone checks several
   records at once.
 - **R-TXN-5** [OPEN, later] Optimistic interactive transactions, in the style
   of FoundationDB: read at a snapshot, buffer writes, and validate the read set

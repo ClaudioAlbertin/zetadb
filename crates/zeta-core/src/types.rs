@@ -269,11 +269,10 @@ pub fn decode_number(value: &[u8]) -> Option<i64> {
     value.try_into().ok().map(i64::from_le_bytes)
 }
 
-/// A time to live within the limits (R-API-9).
+/// Refuse a time to live of zero (R-API-9).
 pub fn check_ttl(ttl_ms: Option<u64>) -> crate::error::Result<()> {
     match ttl_ms {
         Some(0) => Err(Error::InvalidArgument("a time to live of zero".into())),
-        Some(t) if t > crate::limits::MAX_TTL_MS => Err(Error::LimitExceeded("time to live")),
         _ => Ok(()),
     }
 }
@@ -333,6 +332,21 @@ impl WriteOp {
             | WriteOp::SetTtl { cond, .. } => (0, cond),
         };
         value.max(cond.as_ref().map_or(0, Condition::value_len))
+    }
+
+    /// About how many bytes it carries: its values and keys.
+    pub fn size(&self) -> usize {
+        let (pk, keys) = match self {
+            WriteOp::Put { pk, keys, .. } => (pk, keys.as_deref().unwrap_or_default()),
+            WriteOp::AddKeys { pk, keys, .. } | WriteOp::RemoveKeys { pk, keys, .. } => {
+                (pk, &keys[..])
+            }
+            WriteOp::Delete { pk, .. } | WriteOp::Add { pk, .. } | WriteOp::SetTtl { pk, .. } => {
+                (pk, &[][..])
+            }
+        };
+        let keys = keys.iter().map(|k| k.index.len() + k.key.min_len() + 8);
+        self.longest_value() + pk.min_len() + keys.sum::<usize>()
     }
 }
 
