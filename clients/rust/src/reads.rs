@@ -1,11 +1,13 @@
 //! Gets and scans.
 
 use std::collections::VecDeque;
+use std::future::IntoFuture;
 use std::ops::{Bound, RangeBounds};
+use std::pin::Pin;
 
 use zeta_core::{IndexKey, ScanRequest, Tuple};
 
-use crate::{Client, Error, Record, RecordKey, Timestamp};
+use crate::{Call, Client, Error, Record, RecordKey, Timestamp, raw, timeout};
 
 /// How many records a scan asks for at a time.
 const SCAN_PAGE: usize = 256;
@@ -25,30 +27,23 @@ impl Client {
     /// let user = db.get("users", index_key("email", key!["ada@example.com"])).await?;
     /// # Ok(()) }
     /// ```
-    pub async fn get(
-        &self,
-        keyspace: &str,
-        key: impl Into<RecordKey>,
-    ) -> Result<Option<Record>, Error> {
-        let r = match key.into() {
-            RecordKey::Primary(pk) => self.raw.get(keyspace, &pk).await?,
-            RecordKey::Index(IndexKey { index, key }) => {
-                self.raw.get_by(keyspace, &index, &key).await?
-            }
-        };
-        Ok(r.map(Record::from))
+    pub fn get(&self, keyspace: impl Into<String>, key: impl Into<RecordKey>) -> Get {
+        Get {
+            raw: self.raw.clone(),
+            keyspace: keyspace.into(),
+            key: key.into(),
+        }
     }
 
     /// Many records of one keyspace by primary key, all at one snapshot, in
     /// the order of `pks`; `None` where there is none. Any number:
     /// they are asked for in several requests, each with the client's timeout.
-    pub async fn get_many(
-        &self,
-        keyspace: &str,
-        pks: &[Tuple],
-    ) -> Result<Vec<Option<Record>>, Error> {
-        let records = self.raw.get_many(keyspace, pks).await?;
-        Ok(records.into_iter().map(|r| r.map(Record::from)).collect())
+    pub fn get_many<'a>(&self, keyspace: impl Into<String>, pks: &'a [Tuple]) -> GetMany<'a> {
+        GetMany {
+            raw: self.raw.clone(),
+            keyspace: keyspace.into(),
+            pks,
+        }
     }
 
     /// Read the records of `keyspace` in the order of their keys, all at one
@@ -81,6 +76,60 @@ impl Client {
             limit: None,
             at: At::default(),
         }
+    }
+}
+
+/// A read of one record: see [`Client::get`].
+#[must_use = "nothing is read until this is awaited"]
+pub struct Get {
+    raw: raw::Client,
+    keyspace: String,
+    key: RecordKey,
+}
+
+impl Get {
+    timeout!(raw);
+}
+
+impl IntoFuture for Get {
+    type Output = Result<Option<Record>, Error>;
+    type IntoFuture = Call<Option<Record>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let r = match &self.key {
+                RecordKey::Primary(pk) => self.raw.get(&self.keyspace, pk).await?,
+                RecordKey::Index(IndexKey { index, key }) => {
+                    self.raw.get_by(&self.keyspace, index, key).await?
+                }
+            };
+            Ok(r.map(Record::from))
+        })
+    }
+}
+
+/// A read of many records: see [`Client::get_many`].
+#[must_use = "nothing is read until this is awaited"]
+pub struct GetMany<'a> {
+    raw: raw::Client,
+    keyspace: String,
+    pks: &'a [Tuple],
+}
+
+impl GetMany<'_> {
+    timeout!(raw);
+}
+
+impl<'a> IntoFuture for GetMany<'a> {
+    type Output = Result<Vec<Option<Record>>, Error>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
+
+    fn into_future(mut self) -> Self::IntoFuture {
+        Box::pin(async move {
+            self.raw.begin();
+            let records = self.raw.get_many(&self.keyspace, self.pks).await?;
+            Ok(records.into_iter().map(|r| r.map(Record::from)).collect())
+        })
     }
 }
 

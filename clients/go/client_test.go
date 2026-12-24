@@ -135,7 +135,7 @@ func wrote(version uint64) *pb.Response {
 }
 
 func batch(results ...*pb.Response) *pb.Response {
-	return &pb.Response{Result: &pb.Response_WriteMany{WriteMany: &pb.WriteManyResponse{Results: results}}}
+	return &pb.Response{Result: &pb.Response_Batch{Batch: &pb.BatchResponse{Results: results}}}
 }
 
 func connect(t *testing.T, addrs ...string) *Client {
@@ -164,7 +164,7 @@ func TestBatchedWriteEndsAsASingleOneWould(t *testing.T) {
 	calls := 0
 	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
 		calls++
-		n := len(req.GetWriteMany().GetOps())
+		n := len(req.GetBatch().GetOps())
 		switch {
 		case calls == 1 && n == 4:
 			return batch(wrote(1), refused(pb.ErrorCode_UNAVAILABLE),
@@ -324,8 +324,8 @@ func TestRetryOverALimitMayHaveBeenApplied(t *testing.T) {
 		if calls == 1 || calls == 5 {
 			r = refused(pb.ErrorCode_UNAVAILABLE)
 		}
-		if req.GetWriteMany() != nil {
-			return &pb.Response{Result: &pb.Response_WriteMany{WriteMany: &pb.WriteManyResponse{Results: []*pb.Response{r}}}}
+		if req.GetBatch() != nil {
+			return &pb.Response{Result: &pb.Response_Batch{Batch: &pb.BatchResponse{Results: []*pb.Response{r}}}}
 		}
 		return r
 	})
@@ -359,7 +359,7 @@ func TestLargeBatchIsSplit(t *testing.T) {
 	seen := 0
 	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
 		var results []*pb.Response
-		for range req.GetWriteMany().GetOps() {
+		for range req.GetBatch().GetOps() {
 			seen++
 			results = append(results, wrote(uint64(seen)))
 		}
@@ -515,7 +515,7 @@ func TestUnreachableUntilTheContextEnds(t *testing.T) {
 func TestOversizedRequests(t *testing.T) {
 	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
 		var results []*pb.Response
-		for range req.GetWriteMany().GetOps() {
+		for range req.GetBatch().GetOps() {
 			results = append(results, wrote(1))
 		}
 		return batch(results...)
@@ -1281,7 +1281,7 @@ func TestAPageEndsWithItsSubscription(t *testing.T) {
 func TestBatchTakesAnyNumber(t *testing.T) {
 	most := 0
 	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
-		results := make([]*pb.Response, len(req.GetWriteMany().GetOps()))
+		results := make([]*pb.Response, len(req.GetBatch().GetOps()))
 		most = max(most, len(results))
 		for i := range results {
 			results[i] = wrote(1)
@@ -1366,7 +1366,7 @@ func TestBatchOfReadsAndWrites(t *testing.T) {
 // spec: R-API-8
 func TestBatchGoesToAllRangesAtOnce(t *testing.T) {
 	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
-		if req.GetWriteMany().GetOps()[0].GetDelete().Keyspace == "k" {
+		if req.GetBatch().GetOps()[0].GetDelete().Keyspace == "k" {
 			return nil
 		}
 		return batch(wrote(1))

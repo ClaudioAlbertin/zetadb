@@ -115,7 +115,7 @@ use zeta_client::{BatchOutcome, Client, Component, Condition, Error, Event, Op, 
                   SubscribeFrom, Timestamp, TxnPart, index_key, key};
 ```
 
-A call with options is a builder: the options are methods, and awaiting it runs
+Reads and writes are builders: their options are methods, and awaiting one runs
 it. A builder that is never awaited does nothing, and the compiler warns about
 it.
 
@@ -289,8 +289,14 @@ Every call has a deadline, 5 seconds unless you choose another. The
 deadline covers the whole call, retries included:
 
 ```rust
-let quick = db.with_timeout(Duration::from_millis(500));
+let user = db.get("users", key![1]).timeout(Duration::from_millis(500)).await?; // this call
+let quick = db.with_timeout(Duration::from_millis(500)); // every call of this handle
 ```
+
+Every call takes `timeout`, except scans, subscriptions and the calls of
+`admin()`, which use their handle's. It limits the call as a whole. With a
+handle's timeout, `get_many`, `delete_range` and the reads of a batch have it
+for each request: see [bulk operations](#bulk-operations).
 
 `with_timeout`, `with_read_mode`, `with_zone` and `with_trace` return new handles
 that share the original's connections and session; they are cheap.
@@ -1044,7 +1050,7 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
   the same record, and reads can see different moments: `get_many` reads as of
   one. A batch may be of any size. The client sends it in as few
   requests as it fits in, to all nodes concerned at once. The writes share the
-  client's timeout, and each request that reads has it. To load more
+  client's timeout, and each request that reads has it. To write more
   than can be written in that time, use several batches.
 - `get_many` asks for 1000 records at a time, each time with the handle's
   timeout. All come from the first answer's snapshot, so one that takes

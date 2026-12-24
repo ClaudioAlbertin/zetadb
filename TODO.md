@@ -99,13 +99,12 @@ How to use it:
   expired records to be stored still, and the leader may have deleted them all
   by the time it scans.
 - T-107 · 2026-12-24 · Benchmark a batch of writes against the same writes
-  sent side by side, then see whether the server should take a `write_many`
+  sent side by side, then see whether the server should take a batch's writes
   as one unit instead of as one request for each write (E-0237).
 - T-071 · 2026-12-21 · Bulk operations (R-API-8, E-0157), left out of
   the first cut: no test resends a batch after an unknown outcome to
   show each write applies once; no simulator runs batches or range
-  deletes under faults; ingesting sorted runs that bypass
-  the log waits for a measurement. Also untested: scans served by a load balancer
+  deletes under faults. Also untested: scans served by a load balancer
   in front of the nodes, where the client cannot keep a scan's pages on
   one node (E-0158).
 - T-064 · 2026-12-19 · Build CDC as a state feed (E-0131,
@@ -356,6 +355,26 @@ How to use it:
   least three runs.
 ## Next
 
+- T-120 · 2026-12-24 · **Filters on scans**, asked for by the owner: a
+  scan takes conditions that its results must also meet. They only cut
+  down what the named index and bounds already return. A filter never
+  selects another index and never needs statistics: there is no planner
+  (§2, R-DATA-6). Within that, cheaper ways to skip records are welcome.
+  To be designed first, as a spec change:
+  - **What a condition can look at.** The server knows a record's primary
+    key, its keys in every index, version and expiry. Values stay opaque
+    (§2, R-DATA-3), so filtering on a field needs that field in a key.
+  - **Cost.** A condition on the scanned key or the primary key can be
+    decided from the index entry, before the record is read. One on another
+    index's keys needs the record, but not its value where that is stored
+    apart. A condition on a later component of the scanned key might skip
+    ahead to the next possible key rather than visit every entry.
+  - **Bounds.** A filter that matches little must not make a page read
+    without end (R-LAT-3): a page ends after so many entries visited, and may
+    be empty yet have a cursor, as with expired records (R-API-9).
+  - **Where else it applies:** counts, range deletes and change feeds, or
+    scans alone at first.
+  - Both clients, the model and the simulators.
 - T-073 · 2026-12-21 · Storage prototypes (E-0163): the owner picks from
   `proposals/ssd-storage-directions.md` §4. A3 (point reads of blobs)
   is done (E-0164); a form of A1 (compaction parts, for value rewrites
@@ -737,8 +756,11 @@ How to use it:
     have to grant nothing until every lock the old one gave has expired,
     and tokens would need another source.
   - **Renewal.** By `set_ttl`, which is built (R-API-10).
-  - **Waiting** for a lock: polling at first. Change feeds report an expiry
-    late (R-CDC-3).
+  - **Waiting** for a lock: [waiting-writes.md](proposals/waiting-writes.md)
+    proposes it for any write with a condition, and waits for the owner. It
+    also shows that data in Zeta needs no fencing token: the transaction
+    that writes it requires the lock's version. A token is only for what
+    lies outside Zeta.
 - T-114 · 2026-12-24 · Lower what additional ranges cost, asked for by the
   owner, so that a cluster can start with many. Idle, with every range on
   each of three nodes, a node used about 1% of a core and 18 MB with 1
@@ -799,8 +821,8 @@ How to use it:
   leaves `Overloaded` out; E-0199 chose to retry). And a connection that
   never sends a whole first frame is under no limit or timeout
   (`handle_conn`). If the resend of a batch is refused as a whole,
-  `write_many` reports a write of unknown outcome at once, where a single
-  write would ask until its deadline (`write_many_in`). A step of
+  a batch reports a write of unknown outcome at once, where a single
+  write would ask until its deadline (`batch_in`). A step of
   `delete_range` that ran in part can answer `NotLeader` or `Overloaded`;
   trying again is safe, but the count returned is then too low.
 
@@ -939,3 +961,8 @@ How to use it:
   unknown outcome: 86 of 438,050, and 64 of 555,727 before replica placement.
   All its steps complete, and the ledger adds up. Either count those apart, or give
   the transfers one range.
+- T-124 · 2026-12-24 · Measure what replica placement costs. In one run each of
+  `scripts/k8s-smoke.sh`, W7 did 1,441 transfers a second with it and 1,831
+  before it (p99 89 ms and 60 ms, the longest 1.24 s and 0.56 s). One run on a
+  laptop, with nodes being stopped and other work beside it, proves nothing
+  either way. Compare both builds on a steady cluster of three nodes, W7 first.

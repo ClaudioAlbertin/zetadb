@@ -478,7 +478,7 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 	// A batch's writes each carry an origin, a range delete's step only
 	// deletes what is there, and creating what exists already succeeds: safe
 	// to send again (R-API-4, R-API-8).
-	case *pb.Request_RegisterSession, *pb.Request_WriteMany, *pb.Request_DeleteRange,
+	case *pb.Request_RegisterSession, *pb.Request_Batch, *pb.Request_DeleteRange,
 		*pb.Request_CreateKeyspace, *pb.Request_CreateIndex:
 		retryAfterSend = true
 	}

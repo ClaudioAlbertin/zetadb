@@ -338,23 +338,8 @@ Still to do:
   changes it without sending the value again (R-API-10, E-0214). Left, if
   anyone needs it: a default time to live per keyspace.
 
-- **Bulk operations.** Batched gets and writes, bulk load through the
-  log and range deletes in bounded steps are done (R-API-8, E-0157).
-  Left: ingesting sorted runs that bypass the log, if a measurement ever
-  shows the log is the bottleneck. The original note:
-  - **Batched requests:** many gets, or many independent writes, in one
-    request, each with its own result. Writes are not atomic as a group;
-    atomicity is the `txn` API's job (stage 3). This saves a round trip per
-    operation, and the server already proposes many writes as one log entry.
-  - **Bulk load:** importing a large dataset quickly, for example by building
-    sorted runs or snapshots offline and ingesting them, instead of millions
-    of individual writes. This matters for migrating off Postgres.
-  - **Bulk delete or update by range or index prefix:** with bounded work
-    per step, so it never blocks foreground traffic (R-LAT-3).
-
-  Open questions: how bulk load interacts with replication, CDC and
-  secondary indexes; and whether bulk load bypasses the
-  Raft log, as TiKV's SST ingestion does.
+- **Bulk operations.** Done: batched gets and writes, and range deletes in
+  bounded steps (R-API-8, E-0157).
 
 - **Regions (R-HA-6, Q-24).** Replicas spread over regions need little
   beyond placement and timeouts derived from measured round trips. Standby

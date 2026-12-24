@@ -371,13 +371,13 @@ func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, err
 	return txnOutcomeFromPB(resp.GetTxn(), ops)
 }
 
-// writeMany performs independent writes, and returns each one's result in the
+// writeBatch performs independent writes, and returns each one's result in the
 // order of ops. Each is applied at most once. All share the client's timeout:
 // the writes of each range go in requests of about 4 MiB, one after another,
 // and those of all ranges at once, so that none waits for another's leader.
 // The writes of a keyspace this client has not met go on their own, once it is
 // looked up.
-func (c *Client) writeMany(ctx context.Context, ops []WriteOp) []BatchResult {
+func (c *Client) writeBatch(ctx context.Context, ops []WriteOp) []BatchResult {
 	deadline := c.deadline(ctx)
 	results := make([]*BatchResult, len(ops))
 	type group struct {
@@ -404,7 +404,7 @@ func (c *Client) writeMany(ctx context.Context, ops []WriteOp) []BatchResult {
 		wg.Go(func() {
 			rng, err := c.rangeOf(ctx, deadline, ops[writes[0].at].keyspace)
 			if err == nil {
-				err = c.writeManyIn(ctx, rng, writes, results, deadline)
+				err = c.writeBatchIn(ctx, rng, writes, results, deadline)
 			}
 			if err != nil {
 				// The writes answered before it keep their answers.

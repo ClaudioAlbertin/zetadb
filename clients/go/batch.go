@@ -81,7 +81,7 @@ func (c *Client) Batch(ctx context.Context, ops ...BatchOp) []BatchResult {
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		for i, r := range c.writeMany(ctx, writes) {
+		for i, r := range c.writeBatch(ctx, writes) {
 			out[writesAt[i]] = r
 		}
 	})

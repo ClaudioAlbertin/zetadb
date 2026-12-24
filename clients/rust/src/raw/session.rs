@@ -69,7 +69,7 @@ impl Client {
     /// Each write is retried, and fails, as one sent alone would be
     /// ([`Client::call_in_session`]). After an error, the writes without a
     /// result in `out` never ran.
-    pub(super) async fn write_many_in(
+    pub(super) async fn batch_in(
         &self,
         range: u32,
         ops: &[(usize, pb::request::Op)],
@@ -118,7 +118,7 @@ impl Client {
             // origins, after a growing pause (R-LAT-4).
             let mut pause = Duration::from_millis(5);
             while !batch.is_empty() {
-                let op = pb::request::Op::WriteMany(pb::WriteManyRequest {
+                let op = pb::request::Op::Batch(pb::BatchRequest {
                     ops: batch.iter().map(|w| w.request.clone()).collect(),
                 });
                 let mut maybe_executed = false;
@@ -126,9 +126,7 @@ impl Client {
                     .send(op, range, None, deadline, &mut maybe_executed)
                     .await;
                 let results = match r {
-                    Ok((pb::response::Result::WriteMany(a), _))
-                        if a.results.len() == batch.len() =>
-                    {
+                    Ok((pb::response::Result::Batch(a), _)) if a.results.len() == batch.len() => {
                         a.results
                     }
                     // The later batches have not been sent, and go on: this
@@ -322,7 +320,7 @@ impl Session {
     }
 }
 
-/// A write of a [`Client::write_many`] that has no answer yet.
+/// A write of a [`Client::batch`] that has no answer yet.
 struct BatchedWrite<'a> {
     /// The write, and its place in the caller's list.
     op: &'a (usize, pb::request::Op),

@@ -101,7 +101,7 @@ impl Target for Zeta {
         let space = |tenant| ks(self.keyspaces, tenant);
         match *op {
             Op::Read(id) => c
-                .get(&space(id / PER_TENANT), key![id])
+                .get(space(id / PER_TENANT), key![id])
                 .await
                 .map(|r| assert!(r.is_some(), "missing {id}")),
             Op::Insert(id) => c

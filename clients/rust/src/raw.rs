@@ -71,6 +71,11 @@ pub struct Node {
 pub struct Client {
     shared: Arc<Shared>,
     pub(crate) timeout: Duration,
+    /// Whether that is one call's own, which limits all its requests together.
+    /// Otherwise each has it anew.
+    one_call: bool,
+    /// When that one call ends, once it has begun.
+    ends: Option<Instant>,
     read_mode: ReadMode,
     /// Where the client runs, if it said ([`Client::with_zone`]).
     zone: Option<Arc<str>>,
@@ -172,6 +177,8 @@ impl Client {
                 seq_freed: Notify::new(),
             }),
             timeout: Duration::from_secs(5),
+            one_call: false,
+            ends: None,
             read_mode: ReadMode::Strong,
             zone: None,
             trace: Bytes::new(),
@@ -191,8 +198,27 @@ impl Client {
     pub fn with_timeout(&self, timeout: Duration) -> Client {
         Client {
             timeout: timeout.min(MAX_TIMEOUT),
+            one_call: false,
+            ends: None,
             ..self.clone()
         }
+    }
+
+    /// Have the call this handle was made for take at most `timeout`, from
+    /// its [`Client::begin`] on.
+    pub(crate) fn time_call(&mut self, timeout: Duration) {
+        self.timeout = timeout.min(MAX_TIMEOUT);
+        self.one_call = true;
+    }
+
+    /// The call this handle was made for begins.
+    pub(crate) fn begin(&mut self) {
+        self.ends = self.one_call.then(|| Instant::now() + self.timeout);
+    }
+
+    /// When a request made now ends.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.ends.unwrap_or_else(|| Instant::now() + self.timeout)
     }
 
     /// A handle whose reads use `mode` (R-CONS-3). It shares this one's
@@ -424,8 +450,8 @@ impl Client {
     /// all ranges at once, so that none waits for another's leader. The
     /// writes of a keyspace this client has not met go on their own, once it
     /// is looked up.
-    pub async fn write_many(&self, ops: &[WriteOp]) -> Vec<Result<WriteOutcome, Error>> {
-        let deadline = Instant::now() + self.timeout;
+    pub async fn batch(&self, ops: &[WriteOp]) -> Vec<Result<WriteOutcome, Error>> {
+        let deadline = self.deadline();
         // By range, or by keyspace if its range is not known yet.
         let mut groups: std::collections::BTreeMap<_, Vec<(usize, pb::request::Op)>> =
             std::collections::BTreeMap::new();
@@ -464,10 +490,10 @@ impl Client {
         let ops: Vec<_> = ops.into_iter().enumerate().collect();
         let mut out = vec![None; ops.len()];
         let r = match self.range(&ops[0].1, deadline).await {
-            Ok(range) => self.write_many_in(range, &ops, &mut out, deadline).await,
+            Ok(range) => self.batch_in(range, &ops, &mut out, deadline).await,
             Err(e) => Err(e),
         };
-        // Invariant: `write_many_in` answers every operation it was given,
+        // Invariant: `batch_in` answers every operation it was given,
         // or fails. The writes answered before that keep their answers.
         let missing = || Err(r.clone().expect_err("every write answered"));
         let results = out.into_iter().map(|r| r.unwrap_or_else(missing));
@@ -865,9 +891,9 @@ pub(crate) mod tests {
                 _ => error(Error::LimitExceeded("value size")),
             };
             match op {
-                pb::request::Op::WriteMany(w) => {
+                pb::request::Op::Batch(w) => {
                     assert_eq!(w.ops.len(), 1);
-                    pb::response::Result::WriteMany(pb::WriteManyResponse {
+                    pb::response::Result::Batch(pb::BatchResponse {
                         results: vec![pb::Response {
                             result: Some(r),
                             ..Default::default()
@@ -889,9 +915,9 @@ pub(crate) mod tests {
         assert!(matches!(r, Err(Error::UnknownOutcome(_))), "{r:?}");
         assert_eq!(c.write(&op).await, refused);
         let op = [op];
-        let r = c.write_many(&op).await;
+        let r = c.batch(&op).await;
         assert_eq!(r[0], refused);
-        let r = c.write_many(&op).await;
+        let r = c.batch(&op).await;
         assert!(matches!(r[0], Err(Error::UnknownOutcome(_))), "{r:?}");
     }
 
@@ -990,7 +1016,7 @@ pub(crate) mod tests {
         };
         let mut calls = 0;
         let addr = fake_server(move |op| {
-            let pb::request::Op::WriteMany(w) = op else {
+            let pb::request::Op::Batch(w) = op else {
                 panic!("unexpected {op:?}");
             };
             calls += 1;
@@ -1008,7 +1034,7 @@ pub(crate) mod tests {
                 (3, 2) => vec![written(2), written(3)],
                 other => panic!("unexpected batch {other:?}"),
             };
-            pb::response::Result::WriteMany(pb::WriteManyResponse {
+            pb::response::Result::Batch(pb::BatchResponse {
                 results: results
                     .into_iter()
                     .map(|r| pb::Response {
@@ -1027,7 +1053,7 @@ pub(crate) mod tests {
                 cond: None,
             })
             .collect();
-        let out = c.write_many(&ops).await;
+        let out = c.batch(&ops).await;
         assert!(out[0].is_ok(), "{out:?}");
         assert!(matches!(out[1], Err(Error::UnknownOutcome(_))), "{out:?}");
         assert!(out[2].is_ok(), "{out:?}");
@@ -1134,7 +1160,7 @@ pub(crate) mod tests {
             cond: None,
             ttl_ms: None,
         });
-        let out = c.write_many(&ops).await;
+        let out = c.batch(&ops).await;
         assert!(matches!(out[0], Err(Error::UnknownOutcome(_))), "{out:?}");
         assert_eq!(out[1], Err(Error::DeadlineExceeded));
     }
@@ -1199,7 +1225,7 @@ pub(crate) mod tests {
                 pb::response::Result::Write(wire::write_outcome_to_pb(WriteOutcome::Written {
                     version: 1,
                 }));
-            pb::response::Result::WriteMany(pb::WriteManyResponse {
+            pb::response::Result::Batch(pb::BatchResponse {
                 results: [written, busy(), lost()]
                     .map(|r| pb::Response {
                         result: Some(r),
@@ -1217,7 +1243,7 @@ pub(crate) mod tests {
                 cond: None,
             })
             .collect();
-        let out = c.write_many(&ops).await;
+        let out = c.batch(&ops).await;
         assert!(out[0].is_ok(), "{out:?}");
         // Refused both times: it did not run.
         assert!(matches!(out[1], Err(Error::Overloaded { .. })), "{out:?}");
@@ -1419,7 +1445,7 @@ pub(crate) mod tests {
             Asked::Get(g) if g.pk.as_ref() == Some(&long) => refused(),
             Asked::Get(g) => Answer::Get(found(g.pk)),
             Asked::GetBy(_) => Answer::Get(found(Some(wire::tuple_to_pb(&key!["indexed"])))),
-            Asked::WriteMany(_) => Answer::WriteMany(pb::WriteManyResponse {
+            Asked::Batch(_) => Answer::Batch(pb::BatchResponse {
                 results: vec![pb::Response {
                     result: Some(written()),
                     ..Default::default()
@@ -1462,14 +1488,14 @@ pub(crate) mod tests {
         use crate::{Op, key};
         let addr = fake_node(
             |op| {
-                let pb::request::Op::WriteMany(w) = op else {
+                let pb::request::Op::Batch(w) = op else {
                     panic!("{op:?}")
                 };
                 let Some(pb::request::Op::Delete(d)) = &w.ops[0].op else {
                     panic!("{w:?}")
                 };
                 (d.keyspace != "k").then(|| {
-                    pb::response::Result::WriteMany(pb::WriteManyResponse {
+                    pb::response::Result::Batch(pb::BatchResponse {
                         results: vec![pb::Response {
                             result: Some(written()),
                             ..Default::default()
@@ -1495,7 +1521,7 @@ pub(crate) mod tests {
         use crate::{Op, key};
         let addr = fake_node(
             |_| {
-                Some(pb::response::Result::WriteMany(pb::WriteManyResponse {
+                Some(pb::response::Result::Batch(pb::BatchResponse {
                     results: vec![pb::Response {
                         result: Some(written()),
                         ..Default::default()

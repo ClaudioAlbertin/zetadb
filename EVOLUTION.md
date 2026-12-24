@@ -7768,6 +7768,23 @@ Eight seeds of the extended tier failed for one of the two reasons, or most
 likely did (T-091, T-093). None is a regression test: the simulator has changed
 since, and all pass today without the fix too. Direct tests take their place.
 
+## E-0254 · 2026-12-24 · Decision · A single call takes its own timeout in Rust
+
+Affects: R-API-3, R-WIRE-6.
+
+Go gives each call its timeout with a context. Rust had only `with_timeout`,
+which makes a handle. The owner asked for a way per call.
+
+- **An option on the call**, `db.get(..).timeout(..)`, as other options are. For
+  that, `get` and `get_many` are builders now, as writes were.
+- **It limits the whole call**, as a context does. A handle's timeout is given
+  anew to each request of `get_many` and `delete_range` and to each request of
+  a batch that reads, so that they can take as long as they need.
+- **Not on scans, subscriptions and admin calls.** The first two are loops of
+  many calls, and the last are rare: they use the handle's.
+- **Go stays as it is.** One difference remains: a context cannot outlast what
+  `WithTimeout` set, while the option in Rust replaces what `with_timeout` set.
+
 ## E-0255 · 2026-12-24 · Fix · The check for returned nodes looks only at leaders that have applied the removal
 
 Affects: R-REPL-4b, R-VER-2. Human-approved (T-095). Only the simulator.
@@ -8220,3 +8237,45 @@ as its own candidacy, so a first version that only reset the timer kept the rang
 without a leader for as long as the snapshot took. Now the replica forgets a leader
 that it no longer hears. And it drops a snapshot that its log has passed, which a
 new leader with a longer log may bring about, rather than wait for it.
+
+## E-0270 · 2026-12-24 · Decision · No bulk load
+
+Affects: R-API-8. Follows E-0157.
+
+The owner dropped bulk load. It was never built as something of its own: the
+spec used the name for many `write_many` batches, which remain, and the
+roadmap kept open an import of sorted runs that bypasses the log. Neither is
+mentioned there any more.
+
+## E-0271 · 2026-12-24 · Decision · `write_many` is called `batch` everywhere
+
+Affects: R-API-8, the wire protocol. Follows E-0237.
+
+The clients' API already had only `batch`, while the protocol's request, the
+Rust client's `raw` layer, the server and the metric label `op` still said
+`write_many`. The owner wants one name, so all of them say `batch` now. The
+protocol's `BatchRequest` carries only a batch's writes; its reads travel as
+`get_many` and `get_by`, as before. Field numbers are unchanged.
+
+## E-0272 · 2026-12-24 · Decision · The quick tier compiles with a profile of its own
+
+Affects: SPEC §10.1.
+
+The quick tier had come to take several minutes, nearly all of it compiling.
+Every test program was built as a release is, with thin LTO and one codegen
+unit, and each program repeats that work for all it links. After a change to
+`zeta-core`, building the tests took 93 s, and all Rust tests ran in about
+80 s.
+
+- **A profile `quick`**, without LTO, with 16 codegen units and incremental:
+  the same build takes about 20 s, and from nothing 2.5 minutes instead of 4.
+  The simulators, the model-based tests and the LSM tests run as fast, within
+  6%. Debug assertions stay off, as in a release.
+- **The full tier still tests a release**, by `PROFILE=release`. What only
+  LTO brings out is found there, at the end of a session.
+- **Seeds in parallel.** `an_idle_range_deletes_what_has_expired` alone took
+  28 s, one seed after another. It and its neighbour now run their seeds on
+  all cores. The seeds and the checks are the same.
+- **Splitting the tier does not help.** `cargo test --workspace --exclude x`
+  resolves features differently from the whole workspace, so it compiles most
+  crates again.

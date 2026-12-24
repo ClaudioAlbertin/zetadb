@@ -890,7 +890,7 @@ async fn a_client_recovers_from_an_evicted_session() {
             ttl_ms: None,
         })
         .collect();
-    for r in batches.write_many(&ops).await {
+    for r in batches.batch(&ops).await {
         assert!(r.is_ok(), "{r:?}");
     }
     assert!(c.get("k", &tuple![4u64]).await.unwrap().is_some());
@@ -3826,7 +3826,7 @@ async fn get_many_reads_records_in_order() {
             ttl_ms: None,
         })
         .collect();
-    let written = c.write_many(&ops).await;
+    let written = c.batch(&ops).await;
     assert_eq!(written.len(), ops.len());
     assert!(written.iter().all(Result::is_ok));
     let long: Vec<Tuple> = (0..300u64).map(|i| tuple![i, vec![1u8; 60_000]]).collect();
@@ -3841,7 +3841,7 @@ async fn get_many_reads_records_in_order() {
             ttl_ms: None,
         })
         .collect();
-    for r in c.write_many(&ops).await {
+    for r in c.batch(&ops).await {
         r.unwrap();
     }
     let got = c.get_many("k", &long).await.unwrap();
@@ -3856,7 +3856,7 @@ async fn get_many_reads_records_in_order() {
 async fn load(c: &Client, ops: impl Iterator<Item = WriteOp>) {
     let ops: Vec<WriteOp> = ops.collect();
     for part in ops.chunks(1000) {
-        for r in c.write_many(part).await {
+        for r in c.batch(part).await {
             r.unwrap();
         }
     }
@@ -3901,7 +3901,7 @@ async fn batched_writes_load_and_range_deletes() {
             ttl_ms: None,
         },
     ];
-    let r = c.write_many(&ops).await;
+    let r = c.batch(&ops).await;
     assert!(r[0].is_ok() && r[1].is_ok() && r[3].is_ok(), "{r:?}");
     assert!(matches!(r[2], Err(Error::ConditionFailed { .. })), "{r:?}");
     assert_eq!(
@@ -4133,7 +4133,7 @@ async fn bulk_writes_of_any_total_size_go_through() {
     // Twice the largest request, in small values and in large ones.
     load(&c, (0..1600).map(|i| put(i, 10 << 10))).await;
     let large: Vec<WriteOp> = (0..16).map(|i| put(i, 1 << 20)).collect();
-    for r in c.write_many(&large).await {
+    for r in c.batch(&large).await {
         r.unwrap();
     }
     let r = c.get("k", &tuple![15u64]).await.unwrap().unwrap();
@@ -4152,9 +4152,7 @@ async fn bulk_writes_of_any_total_size_go_through() {
         }
     });
     assert_eq!(c.txn(&txn).await, Err(too_large.clone()));
-    let r = c
-        .write_many(&[put(1, 1), put(2, 11 << 20), put(3, 1)])
-        .await;
+    let r = c.batch(&[put(1, 1), put(2, 11 << 20), put(3, 1)]).await;
     assert!(r[0].is_ok() && r[2].is_ok(), "{r:?}");
     assert_eq!(r[1], Err(too_large));
     reads.await.unwrap();
@@ -4265,7 +4263,7 @@ async fn the_maximum_value_size_is_a_setting() {
         c.write(&put(ks, 1, max, None)).await.unwrap();
         c.write(&put(ks, 1, max, Some(max))).await.unwrap();
         for r in c
-            .write_many(&[put(ks, 2, max, None), put(ks, 3, max, None)])
+            .batch(&[put(ks, 2, max, None), put(ks, 3, max, None)])
             .await
         {
             r.unwrap();
@@ -4284,7 +4282,7 @@ async fn the_maximum_value_size_is_a_setting() {
 
         for op in [put(ks, 1, max + 1, None), put(ks, 1, 1, Some(max + 1))] {
             assert_eq!(c.write(&op).await, Err(refused.clone()));
-            let r = c.write_many(std::slice::from_ref(&op)).await;
+            let r = c.batch(std::slice::from_ref(&op)).await;
             assert_eq!(r, [Err(refused.clone())]);
             let one = c.txn(&txn(vec![op.clone()])).await;
             assert_eq!(one, Err(refused.clone()));
@@ -4388,7 +4386,7 @@ async fn the_maximum_key_size_is_a_setting() {
         };
         for op in ops(max) {
             c.write(&op).await.unwrap();
-            c.write_many(std::slice::from_ref(&op)).await[0]
+            c.batch(std::slice::from_ref(&op)).await[0]
                 .as_ref()
                 .unwrap();
             for ops in [vec![op.clone()], vec![put(other, tuple![2u64], None), op]] {
@@ -4398,7 +4396,7 @@ async fn the_maximum_key_size_is_a_setting() {
         }
         for op in ops(max + 1) {
             assert_eq!(c.write(&op).await, Err(refused.clone()));
-            let r = c.write_many(std::slice::from_ref(&op)).await;
+            let r = c.batch(std::slice::from_ref(&op)).await;
             assert_eq!(r, [Err(refused.clone())]);
             for ops in [vec![op.clone()], vec![put(other, tuple![2u64], None), op]] {
                 assert_eq!(c.txn(&txn(ops)).await, Err(refused.clone()));
@@ -4557,7 +4555,7 @@ async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
         op: Some(single.clone()),
         ..Default::default()
     };
-    let batch = pb::request::Op::WriteMany(pb::WriteManyRequest {
+    let batch = pb::request::Op::Batch(pb::BatchRequest {
         ops: vec![request.clone(), request],
     });
     let txn = pb::request::Op::Txn(wire::txn_to_pb(&Txn {
@@ -4705,7 +4703,7 @@ async fn clients_follow_a_change_of_the_request_size() {
     let server = start_again(|| cfg(1 << 20)).await;
     let start = std::time::Instant::now();
     assert_eq!(c.write(&put(LARGE)).await, refused);
-    let r = c.write_many(&[put(1), put(LARGE), put(2), put(3)]).await;
+    let r = c.batch(&[put(1), put(LARGE), put(2), put(3)]).await;
     assert!(r[0].is_ok() && r[2].is_ok() && r[3].is_ok(), "{r:?}");
     assert_eq!(r[1], refused);
     assert!(start.elapsed() < Duration::from_secs(3));
@@ -5032,7 +5030,7 @@ async fn a_batch_is_redirected_as_one_write_is() {
         ..Default::default()
     };
     for _ in 0..200 {
-        let batch = pb::request::Op::WriteMany(pb::WriteManyRequest {
+        let batch = pb::request::Op::Batch(pb::BatchRequest {
             ops: vec![write(1), write(2)],
         });
         let r = raw_call_flags(&mut s, None, batch, true).await;
@@ -5384,7 +5382,7 @@ async fn a_few_other_requests_are_exported() {
             cond: None,
         })
         .collect();
-    assert!(traced.write_many(&ops).await.iter().all(Result::is_ok));
+    assert!(traced.batch(&ops).await.iter().all(Result::is_ok));
     let long = "k".repeat(100_000);
     assert!(traced.get(&long, &tuple![1u64]).await.is_err());
     server.stop().await;
@@ -5393,7 +5391,7 @@ async fn a_few_other_requests_are_exported() {
     let puts = all.iter().filter(|s| s.name == "put k").count();
     assert!((1..=5 * seconds).contains(&puts), "{puts} in {seconds} s");
     assert!(all.iter().all(|s| s.name.len() < 300));
-    let batch = all.iter().find(|s| s.name.starts_with("write_many"));
+    let batch = all.iter().find(|s| s.name.starts_with("batch"));
     let batch = batch.expect("the batch");
     let within = |parent: &[u8], name: &str| {
         let of_it = |s: &&opentelemetry_proto::tonic::trace::v1::Span| {
@@ -5442,7 +5440,7 @@ async fn a_hanging_collector_holds_up_nothing() {
     while metric(&admin_get(admin, "/metrics").await.1, dropped) == 0 {
         assert!(n < 1_000, "nothing was dropped");
         n += 1;
-        assert!(traced.write_many(&ops).await.iter().all(Result::is_ok));
+        assert!(traced.batch(&ops).await.iter().all(Result::is_ok));
     }
     let start = std::time::Instant::now();
     server.stop().await;
@@ -6616,9 +6614,9 @@ async fn a_write_can_depend_on_a_value() {
         cond: Some(is(v)),
     };
     // In a batch, whose writes run in no particular order.
-    let r = c.write_many(&[del(b"open")]).await;
+    let r = c.batch(&[del(b"open")]).await;
     assert_eq!(r, [Err(failed(Some(version)))]);
-    let r = c.write_many(&[del(b"paid")]).await;
+    let r = c.batch(&[del(b"paid")]).await;
     assert_eq!(r, [Ok(WriteOutcome::Deleted { existed: true })]);
 
     // The longest value there can be, and one byte more.
@@ -6715,7 +6713,7 @@ async fn a_time_to_live_changes_on_its_own() {
     };
     let day = 24 * 3_600_000;
     let r = c
-        .write_many(&[set(ks, Some(day)), set(&names[1], Some(day))])
+        .batch(&[set(ks, Some(day)), set(&names[1], Some(day))])
         .await;
     assert_eq!(r[0], Ok(WriteOutcome::Written { version }));
     assert!(matches!(r[1], Err(Error::ConditionFailed { .. })));
@@ -6848,7 +6846,7 @@ async fn scans_and_range_deletes_pass_over_expired_records() {
         let ops: Vec<_> = (start..start + 1_000)
             .map(|pk| put(pk, Some(TTL.as_millis() as u64)))
             .collect();
-        let results = c.write_many(&ops).await;
+        let results = c.batch(&ops).await;
         assert!(results.iter().all(Result::is_ok));
     }
     tokio::time::sleep(TTL).await;

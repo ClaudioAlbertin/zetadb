@@ -9,7 +9,7 @@ use zeta_core::limits::MAX_BATCH_OPS;
 use zeta_core::{Error as Core, IndexKey, Record as CoreRecord, Tuple};
 
 use crate::writes::kind::Kind;
-use crate::{Client, Error, Op, Record, RecordKey, Write, WriteOutcome, raw};
+use crate::{Client, Error, Op, Record, RecordKey, Write, WriteOutcome, raw, timeout};
 
 /// Reads of one [`Batch`] in flight at once.
 const READS_IN_FLIGHT: usize = 64;
@@ -97,6 +97,8 @@ impl<K: Kind> From<Write<K>> for BatchOp {
 }
 
 impl Batch {
+    timeout!(client.raw);
+
     /// Also do this.
     pub fn op(self, op: impl Into<BatchOp>) -> Self {
         self.ops([op])
@@ -108,7 +110,8 @@ impl Batch {
         self
     }
 
-    async fn run(self) -> Vec<Result<BatchOutcome, Error>> {
+    async fn run(mut self) -> Vec<Result<BatchOutcome, Error>> {
+        self.client.raw.begin();
         let n = self.ops.len();
         let (mut writes, mut writes_at) = (Vec::new(), Vec::new());
         let mut by_pk: BTreeMap<String, Vec<(usize, Tuple)>> = BTreeMap::new();

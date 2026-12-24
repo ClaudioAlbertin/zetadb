@@ -1846,27 +1846,27 @@ func (x *GetManyRequest) GetPks() []*Tuple {
 // each item is a request of its own, with its own origin, holding a put,
 // add_keys, remove_keys, delete, add or set_ttl. At most 1024,
 // as many as a session has numbers for.
-type WriteManyRequest struct {
+type BatchRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Ops           []*Request             `protobuf:"bytes,1,rep,name=ops,proto3" json:"ops,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *WriteManyRequest) Reset() {
-	*x = WriteManyRequest{}
+func (x *BatchRequest) Reset() {
+	*x = BatchRequest{}
 	mi := &file_zeta_v1_zeta_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *WriteManyRequest) String() string {
+func (x *BatchRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*WriteManyRequest) ProtoMessage() {}
+func (*BatchRequest) ProtoMessage() {}
 
-func (x *WriteManyRequest) ProtoReflect() protoreflect.Message {
+func (x *BatchRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_zeta_v1_zeta_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1878,12 +1878,12 @@ func (x *WriteManyRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use WriteManyRequest.ProtoReflect.Descriptor instead.
-func (*WriteManyRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use BatchRequest.ProtoReflect.Descriptor instead.
+func (*BatchRequest) Descriptor() ([]byte, []int) {
 	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{21}
 }
 
-func (x *WriteManyRequest) GetOps() []*Request {
+func (x *BatchRequest) GetOps() []*Request {
 	if x != nil {
 		return x.Ops
 	}
@@ -2553,7 +2553,7 @@ type Request struct {
 	//	*Request_Changes
 	//	*Request_Nodes
 	//	*Request_GetMany
-	//	*Request_WriteMany
+	//	*Request_Batch
 	//	*Request_DeleteRange
 	//	*Request_SetTtl
 	//	*Request_Cross
@@ -2792,10 +2792,10 @@ func (x *Request) GetGetMany() *GetManyRequest {
 	return nil
 }
 
-func (x *Request) GetWriteMany() *WriteManyRequest {
+func (x *Request) GetBatch() *BatchRequest {
 	if x != nil {
-		if x, ok := x.Op.(*Request_WriteMany); ok {
-			return x.WriteMany
+		if x, ok := x.Op.(*Request_Batch); ok {
+			return x.Batch
 		}
 	}
 	return nil
@@ -2896,8 +2896,8 @@ type Request_GetMany struct {
 	GetMany *GetManyRequest `protobuf:"bytes,26,opt,name=get_many,json=getMany,proto3,oneof"`
 }
 
-type Request_WriteMany struct {
-	WriteMany *WriteManyRequest `protobuf:"bytes,27,opt,name=write_many,json=writeMany,proto3,oneof"`
+type Request_Batch struct {
+	Batch *BatchRequest `protobuf:"bytes,27,opt,name=batch,proto3,oneof"`
 }
 
 type Request_DeleteRange struct {
@@ -2945,7 +2945,7 @@ func (*Request_Nodes) isRequest_Op() {}
 
 func (*Request_GetMany) isRequest_Op() {}
 
-func (*Request_WriteMany) isRequest_Op() {}
+func (*Request_Batch) isRequest_Op() {}
 
 func (*Request_DeleteRange) isRequest_Op() {}
 
@@ -4584,27 +4584,27 @@ func (x *GetManyResponse) GetRecords() []*GetResponse {
 }
 
 // Each operation's response, in order: a write result or an error.
-type WriteManyResponse struct {
+type BatchResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Results       []*Response            `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *WriteManyResponse) Reset() {
-	*x = WriteManyResponse{}
+func (x *BatchResponse) Reset() {
+	*x = BatchResponse{}
 	mi := &file_zeta_v1_zeta_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *WriteManyResponse) String() string {
+func (x *BatchResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*WriteManyResponse) ProtoMessage() {}
+func (*BatchResponse) ProtoMessage() {}
 
-func (x *WriteManyResponse) ProtoReflect() protoreflect.Message {
+func (x *BatchResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_zeta_v1_zeta_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -4616,12 +4616,12 @@ func (x *WriteManyResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use WriteManyResponse.ProtoReflect.Descriptor instead.
-func (*WriteManyResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use BatchResponse.ProtoReflect.Descriptor instead.
+func (*BatchResponse) Descriptor() ([]byte, []int) {
 	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{54}
 }
 
-func (x *WriteManyResponse) GetResults() []*Response {
+func (x *BatchResponse) GetResults() []*Response {
 	if x != nil {
 		return x.Results
 	}
@@ -5140,7 +5140,7 @@ type Response struct {
 	//	*Response_Changes
 	//	*Response_Nodes
 	//	*Response_GetMany
-	//	*Response_WriteMany
+	//	*Response_Batch
 	//	*Response_DeleteRange
 	Result        isResponse_Result `protobuf_oneof:"result"`
 	unknownFields protoimpl.UnknownFields
@@ -5304,10 +5304,10 @@ func (x *Response) GetGetMany() *GetManyResponse {
 	return nil
 }
 
-func (x *Response) GetWriteMany() *WriteManyResponse {
+func (x *Response) GetBatch() *BatchResponse {
 	if x != nil {
-		if x, ok := x.Result.(*Response_WriteMany); ok {
-			return x.WriteMany
+		if x, ok := x.Result.(*Response_Batch); ok {
+			return x.Batch
 		}
 	}
 	return nil
@@ -5370,8 +5370,8 @@ type Response_GetMany struct {
 	GetMany *GetManyResponse `protobuf:"bytes,12,opt,name=get_many,json=getMany,proto3,oneof"`
 }
 
-type Response_WriteMany struct {
-	WriteMany *WriteManyResponse `protobuf:"bytes,13,opt,name=write_many,json=writeMany,proto3,oneof"`
+type Response_Batch struct {
+	Batch *BatchResponse `protobuf:"bytes,13,opt,name=batch,proto3,oneof"`
 }
 
 type Response_DeleteRange struct {
@@ -5400,7 +5400,7 @@ func (*Response_Nodes) isResponse_Result() {}
 
 func (*Response_GetMany) isResponse_Result() {}
 
-func (*Response_WriteMany) isResponse_Result() {}
+func (*Response_Batch) isResponse_Result() {}
 
 func (*Response_DeleteRange) isResponse_Result() {}
 
@@ -5608,8 +5608,8 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x02pk\x18\x02 \x01(\v2\x0e.zeta.v1.TupleR\x02pk\"N\n" +
 	"\x0eGetManyRequest\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12 \n" +
-	"\x03pks\x18\x02 \x03(\v2\x0e.zeta.v1.TupleR\x03pks\"6\n" +
-	"\x10WriteManyRequest\x12\"\n" +
+	"\x03pks\x18\x02 \x03(\v2\x0e.zeta.v1.TupleR\x03pks\"2\n" +
+	"\fBatchRequest\x12\"\n" +
 	"\x03ops\x18\x01 \x03(\v2\x10.zeta.v1.RequestR\x03ops\"x\n" +
 	"\x12DeleteRangeRequest\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12$\n" +
@@ -5656,7 +5656,7 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\n" +
 	"bounded_ms\x18\x02 \x01(\rH\x00R\tboundedMs\x12\x15\n" +
 	"\x05as_of\x18\x03 \x01(\x06H\x00R\x04asOfB\x06\n" +
-	"\x04mode\"\x96\n" +
+	"\x04mode\"\x89\n" +
 	"\n" +
 	"\aRequest\x12\x1d\n" +
 	"\n" +
@@ -5686,9 +5686,8 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\btopology\x18\x16 \x01(\v2\x18.zeta.v1.TopologyRequestH\x00R\btopology\x123\n" +
 	"\achanges\x18\x18 \x01(\v2\x17.zeta.v1.ChangesRequestH\x00R\achanges\x12-\n" +
 	"\x05nodes\x18\x19 \x01(\v2\x15.zeta.v1.NodesRequestH\x00R\x05nodes\x124\n" +
-	"\bget_many\x18\x1a \x01(\v2\x17.zeta.v1.GetManyRequestH\x00R\agetMany\x12:\n" +
-	"\n" +
-	"write_many\x18\x1b \x01(\v2\x19.zeta.v1.WriteManyRequestH\x00R\twriteMany\x12@\n" +
+	"\bget_many\x18\x1a \x01(\v2\x17.zeta.v1.GetManyRequestH\x00R\agetMany\x12-\n" +
+	"\x05batch\x18\x1b \x01(\v2\x15.zeta.v1.BatchRequestH\x00R\x05batch\x12@\n" +
 	"\fdelete_range\x18\x1c \x01(\v2\x1b.zeta.v1.DeleteRangeRequestH\x00R\vdeleteRange\x121\n" +
 	"\aset_ttl\x18\x1d \x01(\v2\x16.zeta.v1.SetTtlRequestH\x00R\x06setTtl\x12-\n" +
 	"\x05cross\x18\x17 \x01(\v2\x15.zeta.v1.CrossRequestH\x00R\x05crossB\x04\n" +
@@ -5807,8 +5806,8 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\vGetResponse\x12'\n" +
 	"\x06record\x18\x01 \x01(\v2\x0f.zeta.v1.RecordR\x06record\"A\n" +
 	"\x0fGetManyResponse\x12.\n" +
-	"\arecords\x18\x01 \x03(\v2\x14.zeta.v1.GetResponseR\arecords\"@\n" +
-	"\x11WriteManyResponse\x12+\n" +
+	"\arecords\x18\x01 \x03(\v2\x14.zeta.v1.GetResponseR\arecords\"<\n" +
+	"\rBatchResponse\x12+\n" +
 	"\aresults\x18\x01 \x03(\v2\x11.zeta.v1.ResponseR\aresults\"S\n" +
 	"\x13DeleteRangeResponse\x12\x18\n" +
 	"\adeleted\x18\x01 \x01(\rR\adeleted\x12\"\n" +
@@ -5855,7 +5854,7 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\asent_to\x18\x05 \x01(\tR\x06sentTo\x12\x12\n" +
 	"\x04node\x18\x06 \x01(\x04R\x04node\x12%\n" +
 	"\x06within\x18\a \x03(\v2\r.zeta.v1.SpanR\x06withinB\b\n" +
-	"\x06_range\"\xdc\x05\n" +
+	"\x06_range\"\xcf\x05\n" +
 	"\bResponse\x12\x0e\n" +
 	"\x02ts\x18\t \x01(\x06R\x02ts\x12\x0e\n" +
 	"\x02id\x18\x0f \x01(\x06R\x02id\x12'\n" +
@@ -5871,9 +5870,8 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\achanges\x18\n" +
 	" \x01(\v2\x18.zeta.v1.ChangesResponseH\x00R\achanges\x12.\n" +
 	"\x05nodes\x18\v \x01(\v2\x16.zeta.v1.NodesResponseH\x00R\x05nodes\x125\n" +
-	"\bget_many\x18\f \x01(\v2\x18.zeta.v1.GetManyResponseH\x00R\agetMany\x12;\n" +
-	"\n" +
-	"write_many\x18\r \x01(\v2\x1a.zeta.v1.WriteManyResponseH\x00R\twriteMany\x12A\n" +
+	"\bget_many\x18\f \x01(\v2\x18.zeta.v1.GetManyResponseH\x00R\agetMany\x12.\n" +
+	"\x05batch\x18\r \x01(\v2\x16.zeta.v1.BatchResponseH\x00R\x05batch\x12A\n" +
 	"\fdelete_range\x18\x0e \x01(\v2\x1c.zeta.v1.DeleteRangeResponseH\x00R\vdeleteRangeB\b\n" +
 	"\x06result\"t\n" +
 	"\x05Frame\x12,\n" +
@@ -5947,7 +5945,7 @@ var file_zeta_v1_zeta_proto_goTypes = []any{
 	(*TxnOp)(nil),                  // 20: zeta.v1.TxnOp
 	(*GetRequest)(nil),             // 21: zeta.v1.GetRequest
 	(*GetManyRequest)(nil),         // 22: zeta.v1.GetManyRequest
-	(*WriteManyRequest)(nil),       // 23: zeta.v1.WriteManyRequest
+	(*BatchRequest)(nil),           // 23: zeta.v1.BatchRequest
 	(*DeleteRangeRequest)(nil),     // 24: zeta.v1.DeleteRangeRequest
 	(*GetByRequest)(nil),           // 25: zeta.v1.GetByRequest
 	(*ScanRequest)(nil),            // 26: zeta.v1.ScanRequest
@@ -5980,7 +5978,7 @@ var file_zeta_v1_zeta_proto_goTypes = []any{
 	(*TxnResponse)(nil),            // 53: zeta.v1.TxnResponse
 	(*GetResponse)(nil),            // 54: zeta.v1.GetResponse
 	(*GetManyResponse)(nil),        // 55: zeta.v1.GetManyResponse
-	(*WriteManyResponse)(nil),      // 56: zeta.v1.WriteManyResponse
+	(*BatchResponse)(nil),          // 56: zeta.v1.BatchResponse
 	(*DeleteRangeResponse)(nil),    // 57: zeta.v1.DeleteRangeResponse
 	(*ScanItem)(nil),               // 58: zeta.v1.ScanItem
 	(*ScanResponse)(nil),           // 59: zeta.v1.ScanResponse
@@ -6030,7 +6028,7 @@ var file_zeta_v1_zeta_proto_depIdxs = []int32{
 	13,  // 36: zeta.v1.TxnOp.set_ttl:type_name -> zeta.v1.SetTtlRequest
 	4,   // 37: zeta.v1.GetRequest.pk:type_name -> zeta.v1.Tuple
 	4,   // 38: zeta.v1.GetManyRequest.pks:type_name -> zeta.v1.Tuple
-	31,  // 39: zeta.v1.WriteManyRequest.ops:type_name -> zeta.v1.Request
+	31,  // 39: zeta.v1.BatchRequest.ops:type_name -> zeta.v1.Request
 	8,   // 40: zeta.v1.DeleteRangeRequest.start:type_name -> zeta.v1.Bound
 	8,   // 41: zeta.v1.DeleteRangeRequest.end:type_name -> zeta.v1.Bound
 	4,   // 42: zeta.v1.GetByRequest.key:type_name -> zeta.v1.Tuple
@@ -6061,7 +6059,7 @@ var file_zeta_v1_zeta_proto_depIdxs = []int32{
 	27,  // 67: zeta.v1.Request.changes:type_name -> zeta.v1.ChangesRequest
 	45,  // 68: zeta.v1.Request.nodes:type_name -> zeta.v1.NodesRequest
 	22,  // 69: zeta.v1.Request.get_many:type_name -> zeta.v1.GetManyRequest
-	23,  // 70: zeta.v1.Request.write_many:type_name -> zeta.v1.WriteManyRequest
+	23,  // 70: zeta.v1.Request.batch:type_name -> zeta.v1.BatchRequest
 	24,  // 71: zeta.v1.Request.delete_range:type_name -> zeta.v1.DeleteRangeRequest
 	13,  // 72: zeta.v1.Request.set_ttl:type_name -> zeta.v1.SetTtlRequest
 	32,  // 73: zeta.v1.Request.cross:type_name -> zeta.v1.CrossRequest
@@ -6088,7 +6086,7 @@ var file_zeta_v1_zeta_proto_depIdxs = []int32{
 	52,  // 94: zeta.v1.TxnResponse.failed:type_name -> zeta.v1.TxnFailure
 	50,  // 95: zeta.v1.GetResponse.record:type_name -> zeta.v1.Record
 	54,  // 96: zeta.v1.GetManyResponse.records:type_name -> zeta.v1.GetResponse
-	63,  // 97: zeta.v1.WriteManyResponse.results:type_name -> zeta.v1.Response
+	63,  // 97: zeta.v1.BatchResponse.results:type_name -> zeta.v1.Response
 	8,   // 98: zeta.v1.DeleteRangeResponse.next:type_name -> zeta.v1.Bound
 	4,   // 99: zeta.v1.ScanItem.key:type_name -> zeta.v1.Tuple
 	50,  // 100: zeta.v1.ScanItem.record:type_name -> zeta.v1.Record
@@ -6108,7 +6106,7 @@ var file_zeta_v1_zeta_proto_depIdxs = []int32{
 	29,  // 114: zeta.v1.Response.changes:type_name -> zeta.v1.ChangesResponse
 	46,  // 115: zeta.v1.Response.nodes:type_name -> zeta.v1.NodesResponse
 	55,  // 116: zeta.v1.Response.get_many:type_name -> zeta.v1.GetManyResponse
-	56,  // 117: zeta.v1.Response.write_many:type_name -> zeta.v1.WriteManyResponse
+	56,  // 117: zeta.v1.Response.batch:type_name -> zeta.v1.BatchResponse
 	57,  // 118: zeta.v1.Response.delete_range:type_name -> zeta.v1.DeleteRangeResponse
 	31,  // 119: zeta.v1.Frame.request:type_name -> zeta.v1.Request
 	63,  // 120: zeta.v1.Frame.response:type_name -> zeta.v1.Response
@@ -6191,7 +6189,7 @@ func file_zeta_v1_zeta_proto_init() {
 		(*Request_Changes)(nil),
 		(*Request_Nodes)(nil),
 		(*Request_GetMany)(nil),
-		(*Request_WriteMany)(nil),
+		(*Request_Batch)(nil),
 		(*Request_DeleteRange)(nil),
 		(*Request_SetTtl)(nil),
 		(*Request_Cross)(nil),
@@ -6226,7 +6224,7 @@ func file_zeta_v1_zeta_proto_init() {
 		(*Response_Changes)(nil),
 		(*Response_Nodes)(nil),
 		(*Response_GetMany)(nil),
-		(*Response_WriteMany)(nil),
+		(*Response_Batch)(nil),
 		(*Response_DeleteRange)(nil),
 	}
 	file_zeta_v1_zeta_proto_msgTypes[62].OneofWrappers = []any{

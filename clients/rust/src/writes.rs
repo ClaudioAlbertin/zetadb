@@ -9,7 +9,7 @@ use zeta_core::{self as core, Condition, IndexKey, Tuple, WriteOp};
 
 use crate::raw;
 use crate::reads::with_prefix;
-use crate::{Call, Client, DeleteError, Error, RecordKey, TxnFailure, TxnPart};
+use crate::{Call, Client, DeleteError, Error, RecordKey, TxnFailure, TxnPart, timeout};
 
 /// The kinds of [`Write`], and what each takes. A write has a method only if
 /// its kind takes that option.
@@ -338,6 +338,10 @@ impl<On> Write<kind::Increment, On> {
     }
 }
 
+impl<K: Kind> Write<K, Client> {
+    timeout!(on.raw);
+}
+
 impl<K: Kind> IntoFuture for Write<K, Client> {
     type Output = Result<K::Output, Error>;
     type IntoFuture = Call<K::Output>;
@@ -383,6 +387,8 @@ pub struct Txn {
 }
 
 impl Txn {
+    timeout!(raw);
+
     /// Apply it only if `cond` holds for a record, which it need not write.
     /// All requirements are checked before any operation.
     pub fn require(
@@ -477,7 +483,7 @@ impl Client {
     /// Independent writes, each with its result, in the order of `ops`.
     pub(crate) async fn write_batch(&self, ops: Vec<Op>) -> Vec<Result<WriteOutcome, Error>> {
         let (ops, names): (Vec<_>, Vec<_>) = ops.into_iter().map(|o| (o.op, o.names)).unzip();
-        let results = self.raw.write_many(&ops).await;
+        let results = self.raw.batch(&ops).await;
         let named = results.into_iter().zip(names);
         named
             .map(|(r, n)| r.map(WriteOutcome::from).map_err(|e| n.failure(e)))
@@ -517,6 +523,8 @@ pub struct DeleteRange {
 }
 
 impl DeleteRange {
+    timeout!(raw);
+
     /// The records whose primary keys begin with these components, as in
     /// [`Scan::key_prefix`](crate::Scan::key_prefix). An empty prefix is
     /// refused, as every key begins with it: to delete every record, use
@@ -538,7 +546,7 @@ impl IntoFuture for DeleteRange {
     type Output = Result<u64, DeleteError>;
     type IntoFuture = Call<u64, DeleteError>;
 
-    fn into_future(self) -> Self::IntoFuture {
+    fn into_future(mut self) -> Self::IntoFuture {
         Box::pin(async move {
             let Some((start, end)) = self.range else {
                 let m = "a delete of no named range, or of an empty prefix";
@@ -547,6 +555,7 @@ impl IntoFuture for DeleteRange {
                     deleted: 0,
                 });
             };
+            self.raw.begin();
             let done = self.raw.delete_range(&self.keyspace, start, end).await;
             done.map_err(|(deleted, e)| DeleteError {
                 error: e.into(),

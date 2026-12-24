@@ -21,7 +21,7 @@
 - Reads come in four modes: strong, session, bounded and as of. Any
   replica that is fresh enough serves the last three, and clients can
   prefer replicas in their own zone. Scans hold their snapshot across
-  pages. Bulk reads, writes, loads and range deletes exist (R-API-8).
+  pages. Bulk reads, writes and range deletes exist (R-API-8).
 - Records can be given a time to live, after which no read or write finds
   them, and the range's log deletes them in the background (R-API-9).
   `set_ttl` changes it without the value (R-API-10).
@@ -802,8 +802,8 @@ Bulk requests reuse the ordinary paths:
 | Request | How it runs |
 |---|---|
 | `get_many` | Reads its keys from one snapshot, stopping at 4 MiB of records; the client continues at the same timestamp. |
-| `write_many` | Runs each item as a request of its own, all at once, so the replica batches them. Each item has its own origin and result. |
-| `delete_range` | One step, on the leader, scans up to 1000 keys and deletes them as a `write_many`. The answer says how many it deleted and where the next step starts. |
+| `batch` | Runs each item as a request of its own, all at once, so the replica batches them. Each item has its own origin and result. |
+| `delete_range` | One step, on the leader, scans up to 1000 keys and deletes them as a `batch`. The answer says how many it deleted and where the next step starts. |
 
 ### 3.4 Read path
 
@@ -1900,7 +1900,7 @@ a varint takes 8 or 9 bytes.
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
 | `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone, change the replication factor |
 | `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
-| `write_many` | 27 | up to 1024 single writes, as many as a session has numbers, each with its own origin; one response per item |
+| `batch` | 27 | up to 1024 single writes, as many as a session has numbers, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |
 | `set_ttl` | 29 | a write like `put`; `ttl_ms` unset means never (R-API-10) |
 
@@ -1949,7 +1949,7 @@ refuses or delays work instead of running out of memory.
 | Delete marker purge | per range, about once a second, 1024 feed entries visited or twice what the commit added; while some are left, in each batch of writes twice what it added (at least 32) and in each `Advance` 2000; 16 MiB of keys | the rest wait for the next entry |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
-| Bulk requests | 1024 writes per `write_many`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `write_many` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
+| Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
@@ -2068,8 +2068,10 @@ multiplies the seed count (the full tier uses 20); `ZETA_SEED_BASE=b`
 starts the seeds at `b` rather than 0. A seed the extended tier found
 failing stays in its test's fixed set, through `seeds_with` (R-VER-2).
 
-**Tiers** (SPEC §10.1): `scripts/test-quick.sh` (about 30 s today),
-`scripts/test-full.sh` (the quick tier plus the scaled tests), and, on
+**Tiers** (SPEC §10.1): `scripts/test-quick.sh`, built with the Cargo profile
+`quick`, which compiles much faster than `release` and runs about as fast
+(E-0272); `scripts/test-full.sh` (the quick tier's checks on a `release`
+build, plus the scaled tests); and, on
 request only, `scripts/test-extended.sh`, which reruns the randomized
 tests on fresh seed ranges for `HOURS`. The accelerated soak (R-PERF-3)
 has no script yet.
