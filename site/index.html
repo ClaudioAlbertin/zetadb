@@ -280,12 +280,34 @@ details .in{padding:20px 22px 22px}
 
 
 /* engineering */
-.tech{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:30px 48px;margin-top:38px}
-.tech>div{padding-top:18px;border-top:1px solid var(--line)}
-.tech p,.dst p{font-size:15.5px;color:var(--mute)}
-.dst{margin-top:40px;padding:24px 28px 26px;border:1px solid rgba(76,111,255,.45);border-radius:12px;background:linear-gradient(rgba(76,111,255,.09),rgba(76,111,255,.02))}
-.dst p{max-width:54em}
-@media(max-width:760px){.tech{grid-template-columns:1fr;gap:24px}.dst{padding:20px}}
+#node{margin-top:36px}
+#node .tabs{padding:16px 20px;border-bottom:1px solid var(--line)}
+.nb{display:grid;grid-template-columns:minmax(0,1.32fr) minmax(0,1fr)}
+.nd{padding:22px 20px;background:var(--bg);display:flex;flex-direction:column;gap:10px;justify-content:center}
+.nd .env{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:10px}
+.nd .mid{display:grid;grid-template-columns:minmax(0,1fr) 104px;gap:10px}
+.nd .core{position:relative;border:1px solid #2c3240;border-radius:10px;padding:14px 12px 12px;display:flex;flex-direction:column;gap:12px}
+.nd .ct{position:absolute;top:-9px;left:12px;padding:0 6px;background:var(--bg);font:500 11.5px/18px var(--mono);color:var(--acc);opacity:0}
+.nd .lay small{display:block;font:400 11.5px/1 var(--mono);color:var(--dim);margin-bottom:6px}
+.nd .g3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.nd .g3.j{gap:0}.nd .j .c{border-radius:0;min-height:38px}.nd .j .c+.c{border-left:0}.nd .j .c:first-child{border-radius:7px 0 0 7px}.nd .j .c:last-child{border-radius:0 7px 7px 0}.nd .j b{display:none}
+.nd .prs{display:grid;gap:10px}
+.nd .c{border:1px solid var(--line);border-radius:7px;background:var(--bg2);padding:7px 9px;min-height:54px;min-width:0;opacity:.5;display:flex;flex-direction:column;justify-content:center;transition:opacity .35s,border-color .35s,background-color .35s}
+.nd .env .c{min-height:38px;flex-direction:row;align-items:center;justify-content:space-between;gap:8px}
+.nd .c b{font:500 13px/1.35 var(--sans);color:var(--paper)}
+.nd .c span{font:400 11.5px/1.45 var(--mono);color:var(--mute)}
+.nd .c em{display:inline-block;font-style:normal;border:1px solid rgba(76,111,255,.55);border-radius:4px;padding:0 5px;margin:2px 3px 0 0;color:var(--paper)}
+.nd .c.on{opacity:1;border-color:var(--acc);background:#171d33}
+.nd .core{transition:border-color .35s}.nd .core.on{border-color:var(--acc);border-style:dashed}.nd .core.on .ct{opacity:1}
+.sts{display:grid;border-left:1px solid var(--line)}
+.sts ol{grid-area:1/1;list-style:none;margin:0;padding:12px;display:flex;flex-direction:column;justify-content:center;gap:4px;counter-reset:n}
+.sts ol.hid{visibility:hidden}
+.sts button{display:block;width:100%;text-align:left;background:none;border:0;border-left:2px solid transparent;border-radius:0 8px 8px 0;padding:11px 14px;cursor:pointer;font:400 14.5px/1.55 var(--sans);color:var(--mute);transition:background-color .35s,border-color .35s}
+.sts b{display:block;font-weight:600;font-size:15.5px;color:var(--paper)}
+.sts .on button{border-left-color:var(--acc);background:rgba(76,111,255,.08)}
+.sts button:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
+@media(max-width:860px){.nb{grid-template-columns:1fr}.sts{border-left:0;border-top:1px solid var(--line)}.nd{padding:16px 14px}}
+@media(max-width:480px){#node .tabs{padding:14px}.nd .mid{grid-template-columns:1fr}.nd .prs{grid-template-columns:1fr 1fr}.nd .c{padding:6px 7px}.nd .c span{font-size:11px}.nd .core{padding:14px 9px 9px}}
 .stack{font:400 13px var(--mono);color:var(--dim);margin-top:28px}
 
 .more{font-size:14.5px;color:var(--mute);margin-top:24px}
@@ -598,20 +620,32 @@ for ev, err := range sub.Events(ctx) {
 
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
-  <h2>How it works inside.</h2>
-  <p class="sub">Few moving parts: no query planner, no coordinator service, no clock servers. That leaves less that can stall, fail or need tuning.</p>
-
-  <div class="tech">
-    <div><h3>Transactions without row locks</h3><p>Within a range, a transaction is a single entry in the replicated log. Its conditions are checked and its writes applied in one step, so a record that everyone updates at once stays fast.</p></div>
-    <div><h3>Serializable across machines</h3><p>Hybrid logical clocks order transactions that span ranges, on ordinary hardware. If the node running one dies, another finishes or undoes it.</p></div>
-    <div><h3>Change feeds that match exactly</h3><p>A feed is updated in the same commit as the data. At every watermark, a cache or search index built from it is an exact copy of the database at that moment.</p></div>
-    <div><h3>One log, one engine</h3><p>The replication log is also the write-ahead log, so data isn't logged twice. It feeds a storage engine built for Zeta, which writes 1.2 to 2.2 times as fast as RocksDB in our tests.</p></div>
+  <h2>Inside a node.</h2>
+  <p class="sub">Every node is the same single process. Each range of keys is its own Raft group with its own leader, and all the ranges on a node share one log and one storage engine.</p>
+  <div class="model" id="node">
+    <div class="tabs" role="group" aria-label="Follow"><button type="button" aria-pressed="true">Write</button><button type="button" aria-pressed="false">Read</button><button type="button" aria-pressed="false">Transaction</button><button type="button" aria-pressed="false">Simulation</button></div>
+    <div class="nb">
+      <div class="nd" aria-hidden="true">
+        <div class="env"><div class="c" data-p="net"><b>network</b><span>requests</span></div><div class="c" data-p="clk"><b>clock</b><span>time</span></div></div>
+        <div class="mid">
+          <div class="core"><i class="ct"></i>
+            <div class="lay"><small>ranges</small><div class="g3"><div class="c" data-p="r0"><b>range 1</b><span></span></div><div class="c" data-p="r1"><b>range 2</b><span></span></div><div class="c" data-p="r2"><b>range 3</b><span></span></div></div></div>
+            <div class="lay"><small>one log</small><div class="g3 j"><div class="c" data-p="l0"><b></b><span></span></div><div class="c" data-p="l1"><b></b><span></span></div><div class="c" data-p="l2"><b></b><span></span></div></div></div>
+            <div class="lay"><small>one engine</small><div class="g3"><div class="c" data-p="mem"><b>memtable</b><span></span></div><div class="c" data-p="run"><b>sorted runs</b><span>keys, small values</span></div><div class="c" data-p="blob"><b>blob files</b><span>large values</span></div></div></div>
+          </div>
+          <div class="prs"><div class="c" data-p="n1"><b>node 2</b><span></span></div><div class="c" data-p="n2"><b>node 3</b><span></span></div></div>
+        </div>
+        <div class="env"><div class="c" data-p="dsk"><b>disk</b><span></span></div></div>
+      </div>
+      <div class="sts">
+        <ol><li><button type="button"><b>Batch</b><span>Each range's leader packs every operation that is waiting into one Raft entry, up to 1,024 at a time.</span></button></li><li><button type="button"><b>Replicate and sync at once</b><span>One disk sync can cover every range on the node. A write commits when two of three nodes have it on disk, even if the leader's own disk is the slowest.</span></button></li><li><button type="button"><b>Compute on apply</b><span>The log holds operations, so each “+1” is worked out here, in log order, on every replica. A hot counter needs no locks. The log is also the engine's write-ahead log, so nothing is logged twice.</span></button></li></ol>
+        <ol class="hid"><li><button type="button"><b>Skip the queue</b><span>A read runs on its own task against a snapshot of the engine, past the log and the threads that write.</span></button></li><li><button type="button"><b>Prove leadership locally</b><span>The leader holds a lease that ends before any other node can be elected. It checks the lease before and after reading, so a strong read normally sends no message to another node.</span></button></li><li><button type="button"><b>Or ask any replica</b><span>Each replica knows the timestamp up to which its copy is complete. Any of them can serve a consistent view of the recent past.</span></button></li></ol>
+        <ol class="hid"><li><button type="button"><b>One range, one entry</b><span>Conditions and writes travel as a single log entry and are checked and applied together, in one consensus round and without locks.</span></button></li><li><button type="button"><b>Several ranges, in parallel</b><span>Each range logs its part. The client gets its answer once all parts are prepared, ordered by hybrid logical clocks instead of a timestamp server.</span></button></li><li><button type="button"><b>No single point to lose</b><span>The parts are replicated like any other write. If the node running the transaction dies, another reads them and finishes or undoes it.</span></button></li></ol>
+        <ol class="hid"><li><button type="button"><b>A deterministic core</b><span>Ranges, log, transactions and engine run without threads, clocks or sockets of their own. All of that is handed to them.</span></button></li><li><button type="button"><b>Swap the world around it</b><span>Tests put the same code on a simulated network, disk and clock, a whole cluster in one process, then add crashes, torn writes, partitions and clock drift.</span></button></li><li><button type="button"><b>Check, and replay</b><span>Client histories must be linearizable and match a reference model. One seed decides everything, so any run can be replayed exactly.</span></button></li></ol>
+        </div>
+    </div>
   </div>
-
-  <div class="dst"><h3>Tested by deterministic simulation</h3>
-    <p>Whole clusters of Zeta's real code run on a simulated clock, disk and network. Machines crash, writes tear, messages get lost and networks split, in combinations that would take years to meet in production. Every run is checked for lost writes, stale reads and copies that disagree, and can be replayed exactly from a single number.</p></div>
-
-  <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a> and the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">benchmarks</a>.</p>
+  <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a> and the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">benchmarks</a>.</p>
   <div class="stack">Rust · raft-rs · protobuf · tokio · jemalloc</div>
 </div></section>
 
@@ -767,6 +801,38 @@ for ev, err := range sub.Events(ctx) {
       d.open=true;var to=open?d.offsetHeight:su.offsetHeight+d.offsetHeight-d.clientHeight;
       var me=an=d.animate([{height:from+'px'},{height:to+'px'}],{duration:open?180:140,easing:'cubic-bezier(.2,.7,.2,1)',fill:'forwards'});
       me.open=open;me.onfinish=function(){d.open=open;an=null;me.cancel()}})});
+
+  /* inside a node: each tab is a path in three steps, each step lights the parts it uses */
+  (function(){var m=$('#node'),tb=[].slice.call($$('.tabs button',m)),ol=[].slice.call($$('.sts ol',m)),core=$('.core',m),c={},t=0,k=0,hold=0,seen=false;
+    [].forEach.call($$('[data-p]',m),function(e){c[e.dataset.p]=e});
+    function ch(l){return l.map(function(x){return '<em>'+x+'</em>'}).join('')}
+    var D={net:'requests',clk:'time',r0:'leader',r1:'follower',r2:'leader',l0:'',l1:'',l2:'',mem:'views = 40',run:'keys, small values',blob:'large values',n1:'',n2:'',dsk:''};
+    var o0=ch(['+1','+1','+1']),o1=ch(['put','del']),o2=ch(['put']);
+    var S=[
+      [{on:'r0 r1 r2',r0:o0,r1:o1,r2:o2},
+       {on:'l0 l1 l2 n1 n2 dsk',r0:o0,r1:o1,r2:o2,l0:o0,l1:o1,l2:o2,n1:'on disk ✓',n2:'on disk ✓',dsk:'one sync, still running'},
+       {on:'mem',l0:o0,l1:o1,l2:o2,n1:'on disk ✓',n2:'on disk ✓',dsk:'synced ✓',mem:'views = 43'}],
+      [{on:'net mem run blob',net:'get views'},
+       {on:'r0 clk mem',net:'get views',r0:'lease held ✓',clk:'lease still valid'},
+       {on:'n1 n2',net:'get views, up to 5 s old',n1:'complete to 12:04:07',n2:'complete to 12:04:06'}],
+      [{on:'r0 l0 mem',r0:ch(['txn']),l0:ch(['txn']),mem:'applied as one'},
+       {on:'r0 r1 l0 l1 net',net:'answered',r0:ch(['part A']),r1:ch(['part B']),l0:ch(['part A']),l1:ch(['part B'])},
+       {on:'n1 n2 l0 l1',l0:ch(['part A']),l1:ch(['part B']),n1:'takes over',n2:'has both parts'}],
+      [{on:'core'},
+       {on:'core net clk dsk n1 n2',net:'simulated: partition',clk:'simulated: drift',dsk:'simulated: torn write',n1:'crashed',n2:'cut off'},
+       {on:'core net clk dsk n1 n2',net:'seed 8231',clk:'seed 8231',dsk:'seed 8231',n1:'same state ✓',n2:'same state ✓'}]];
+    function draw(){var st=S[t][k],on=st.on.split(' ');
+      Object.keys(c).forEach(function(p){c[p].classList.toggle('on',on.indexOf(p)>=0);var h=st[p]==null?D[p]:st[p],e=$('span',c[p]);if(e.innerHTML!==h)e.innerHTML=h});
+      core.classList.toggle('on',on.indexOf('core')>=0);
+      tb.forEach(function(b,i){b.setAttribute('aria-pressed',i===t)});
+      ol.forEach(function(l,i){l.className=i===t?'':'hid';[].forEach.call(l.children,function(li,j){li.className=i===t&&j===k?'on':''})})}
+    $('.ct',m).textContent='deterministic core';
+    tb.forEach(function(b,i){b.onclick=function(){t=i;k=0;hold=Date.now()+3000;draw()}});
+    ol.forEach(function(l){[].forEach.call(l.children,function(li,j){$('button',li).onclick=function(){k=j;hold=Date.now()+15000;draw()}})});
+    draw();
+    if(!RM&&'IntersectionObserver' in window){
+      new IntersectionObserver(function(es){seen=es[es.length-1].isIntersecting},{threshold:.4}).observe(m);
+      setInterval(function(){if(!seen||document.hidden||Date.now()<hold||m.querySelector(':focus-visible'))return;k=(k+1)%3;draw()},4000)}})();
 
   /* reveal on scroll */
   if('IntersectionObserver' in window&&!RM){
