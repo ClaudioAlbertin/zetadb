@@ -668,11 +668,13 @@ for ev, err := range sub.Events(ctx) {
 
   /* syntax highlighting */
   var TOK=/(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*"|`[^`]*`)|\b(if|else|for|range|switch|case|return|func|var|nil|true|false)\b|(\bzeta\.)|\b([A-Z][A-Za-z0-9]*)\b|(-?\b\d+\b)/g;
+  /* shell: comments and line ends, strings, (no keywords), the command, its flags; continued lines are indented */
+  var SH=/((?:^|\s)#[^\n]*|\\$)|("[^"\n]*"|'[^'\n]*')|((?!))|^([a-z][\w-]*)|(\s--?[a-z][\w-]*)/gm;
   function esc(t){return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
-  function hl(src){var out='',last=0,m;TOK.lastIndex=0;
-    while((m=TOK.exec(src))){out+=esc(src.slice(last,m.index));var c=m[1]?'c':m[2]?'s':m[3]?'y':m[4]?'m':m[5]?'t':'n';out+='<span class="'+c+'">'+esc(m[0])+'</span>';last=TOK.lastIndex}
+  function hl(src,re){var out='',last=0,m;re=re||TOK;re.lastIndex=0;
+    while((m=re.exec(src))){out+=esc(src.slice(last,m.index));var c=m[1]?'c':m[2]?'s':m[3]?'y':m[4]?'m':m[5]?'t':'n';out+='<span class="'+c+'">'+esc(m[0])+'</span>';last=re.lastIndex}
     return out+esc(src.slice(last))}
-  $$('pre code:not(.sh)').forEach(function(e){e.innerHTML=hl(e.textContent)});
+  $$('pre code').forEach(function(e){e.innerHTML=hl(e.textContent,e.className==='sh'?SH:TOK)});
 
   /* data model: what each way to read finds, in the order it reads it */
   (function(){var m=$('#dm'),body=$('tbody',m),trs=[].slice.call($$('tr',body)),bs=$$('.tabs button',m);
