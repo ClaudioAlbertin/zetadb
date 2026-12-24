@@ -148,6 +148,9 @@ message Led {
   // The slots of the nodes that hold the range: its voters', but not one
   // that lost its data and is copying it again.
   repeated uint64 holders = 5;
+  // The slots with a voter that the leader has not heard from lately. A node
+  // copying its data again may be live, but not its old voter.
+  repeated uint64 silent = 6;
 }
 
 // The first frame a node sends on a connection to a peer. The peer accepts
@@ -190,11 +193,15 @@ message PeerProbeReply {
   // The slots the cluster is founded with: those the answering node
   // founded with (STATE_FOUNDING), or would found with (STATE_EMPTY). A
   // node founds only with peers that agree on them.
-  repeated uint64 voters = 3;
+  repeated uint64 founders = 3;
   // Set only by the meta range's leader: the asker's slot is removed from
   // the cluster (R-REPL-4b). A node removed while it was down learns it
   // this way, since nothing replicates to it any more.
   bool removed = 4;
+  // The replication factor and the range count it is founded with, on which
+  // founders must agree too: with the slots, they say who votes where.
+  uint32 replication_factor = 5;
+  uint32 ranges = 6;
 }
 
 // What Zeta's replicas exchange besides Raft's own messages. A snapshot is

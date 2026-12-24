@@ -7,9 +7,10 @@
 
 **Current state (2026-12-24): stages 3, 4 and 5 in progress.**
 
-- A cluster has one node or several, normally 3, and a fixed number of
-  ranges. Each range is its own Raft group; all ranges on a node share
-  one log and one engine.
+- A cluster has one node or several, normally 3 or more, and a fixed number
+  of ranges. Each range is its own Raft group, on `--replication-factor`
+  nodes (3 by default); all ranges on a node share one log and one engine.
+  Replicas do not move to nodes added later yet (T-056).
   Range splits do not exist yet (see ROADMAP).
 - Transactions work within a range and across ranges. Every commit has
   an HLC timestamp, and the engine keeps versions (MVCC), so data can be
@@ -70,7 +71,7 @@
 |---|---|
 | keyspace | A named table of records, each with a primary key and optional index keys. |
 | range | A contiguous slice of the keyspace that one Raft group replicates. Today a range holds whole keyspaces. |
-| replica | One node's copy of one range. Every node holds a replica of every range. |
+| replica | One node's copy of one range. A range has as many as the replication factor says, each on a node of its own; the meta range has one on every node. |
 | leader | The replica that Raft elected for a range. It proposes all of the range's writes. |
 | lease | A time window in which a leader knows no other replica can be elected, so it can serve strong reads on its own. |
 | read gate | A per-range flag the replica thread publishes so a strong read can check the lease without waiting for that thread. |
@@ -448,9 +449,12 @@ flowchart TD
   RN --> LG
 ```
 
-Across a 3-node cluster, the same ranges appear on every node, and each
+In a cluster of three nodes, the same ranges appear on every node; in a
+larger one, each range is on three of them
+(`membership::founding_members`, E-0259), and a node keeps an empty
+replica object, with id 0, for each range it does not hold. A
 range's three replicas form one Raft group. Leaders are spread so that
-range `r` prefers voter `r mod n`:
+range `r` prefers the node at place `r mod n` of the cluster's `n` nodes:
 
 ```mermaid
 flowchart LR
@@ -1202,7 +1206,8 @@ node that stops uncleanly forgets some. Raft assumes it never does, so
 Peers are configured by slot (`--id`, `--peers`, or derived from the
 StatefulSet). A replica id is the slot in its low 16 bits plus an
 incarnation above them, recorded in the data directory's `NODE` file
-(R-REPL-4a). It is the first id of the node's replicas; from then on each
+(R-REPL-4a), with what a founder founded the cluster with: its slots and
+the replication factor. It is the first id of the node's replicas; from then on each
 range's log says which one it holds (E-0251). Connections, addresses and leader hints are keyed by slot,
 so every replica of a slot is reached at its address. Raft messages for
 another replica of this node's own slot are dropped.
@@ -1220,10 +1225,12 @@ flowchart TD
   S["node starts with empty data"] --> B["bind the listener"]
   B --> P["probe every peer<br/>(a probe, one exchange<br/>on a connection of its own)"]
   P --> Q{"answers?"}
-  Q -->|"all answer empty or founding"| F["found the cluster:<br/>every slot's incarnation 0 is a voter"]
+  Q -->|"all answer empty or founding, with<br/>the same slots, factor and ranges"| F["record that it is a founder, and of what"]
+  F --> E["wait until every founder has recorded it"]
+  E --> C["create its ranges, each with its first<br/>members, of incarnation 0"]
   Q -->|"one answers formed"| J["join: random incarnation, no voters"]
   Q -->|"not yet"| P
-  J --> A["probe its peers once a second with its id and address,<br/>until it is its slot's only voter in every range"]
+  J --> A["probe its peers once a second with its id and address,<br/>until it is its slot's only member<br/>in every range it is to hold"]
 ```
 
 While deciding, a node answers probes itself, so nodes starting together
@@ -1238,8 +1245,11 @@ decide together.
   `zeta_replica::membership::plan_member_change` (shared with the
   simulator) for the ranges it leads, and proposes at most one change per
   range:
-  1. add an announced replica (an announcement counts for 5 s) as a learner;
-  2. promote it once it is within 64 entries of the leader's last index;
+  1. add an announced replica (an announcement counts for 5 s) as a learner,
+     if its slot has one to replace or the range is on too few nodes;
+  2. promote a learner once it is within 64 entries of the leader's last
+     index, if its slot has a voter to replace or too few nodes vote. In the
+     meta range, which is on every node, up to five do;
   3. remove a voter the leader no longer hears from, once another voter of
      its slot is active.
 - The status page lists each range's voters and learners.
@@ -1247,8 +1257,9 @@ decide together.
 #### Leader placement and hand-off (R-PART-3, R-HA-4)
 
 - Leaders spread over nodes by a fixed preference (`Store::balance`,
-  called on every pass of a replica thread): range `r` prefers voter
-  `r mod n` in id order. Its leader hands over once it has led for three
+  called on every pass of a replica thread): range `r` prefers the
+  node at place `r mod n` by slot, or the next with a voter
+  (`membership::preferred_leader`). Its leader hands over once it has led for three
   election timeouts and the preferred node is active and caught up.
 - A node that is stopping hands off instead (`hand_off`), retrying until
   it leads nothing. A stopped node closes incoming peer connections, so
@@ -1297,10 +1308,12 @@ stateDiagram-v2
   clears its own flag each election timeout). The planner, the hand-off
   and the removal check all use this.
 - **Checking a removal.** When the meta range's leader takes a removal, it
-  checks it against its voters: the nodes left must hold a live majority.
-  It checks against the committed table only, so two removals at once can
-  each pass; the planner's own check per voter then keeps every range's
-  quorum, and the second removal waits.
+  checks it against its members: most of the nodes left must be live, and
+  most of those that vote there. Every other range on one of the removed nodes must
+  have a leader and a live majority, now and on the nodes left to it, by what
+  the leaders announced (`leads::spares`): who holds the range, and which
+  voters they do not hear from. The leader takes one removal at a
+  time. The planner checks again per voter.
 - **Taking replicas out.** The planner never adds or promotes a removed
   slot's replica, and removes its replicas one at a time while a live
   majority stays. A leader on a removed node transfers its leadership
@@ -1902,7 +1915,8 @@ flowchart LR
 **Range simulation** (`ranges_sim.rs`, E-0082). Three nodes, each a
 `Store` of three ranges.
 
-- Setup: the same keyspace name in each range, installed by a hand-made
+- Setup: three nodes with every range, and again five nodes with three
+  replicas of each. The same keyspace name in each range, installed by a hand-made
   `InstallCatalog` (the ranges are not numbered 0..n, so the directory's
   placement does not apply). Small logs, so lagging ranges install
   snapshots of their own span. Node clocks up to 250 ms apart. Each node

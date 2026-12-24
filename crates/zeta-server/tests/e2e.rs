@@ -1650,7 +1650,8 @@ async fn any_node_forwards_to_the_range_leader() {
 
 /// A node started with another range count is refused by its peers, and
 /// refuses them: it would place keyspaces in other ranges. The others,
-/// a quorum, run without it.
+/// a quorum, run without it. (Nodes that would found a cluster together wait
+/// until they agree.)
 // spec: R-PART-5, R-WIRE-1
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_with_another_range_count_is_kept_out() {
@@ -1658,29 +1659,84 @@ async fn a_node_with_another_range_count_is_kept_out() {
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
-    let mut starts = Vec::new();
-    for id in 1..=3 {
-        let cfg = Config {
-            ranges: if id == 3 { 2 } else { 3 },
-            ..node_config(id, &peers, &data)
-        };
-        starts.push((id, cfg));
-    }
-    let nodes = start_nodes(starts).await;
+    let cfg = |id, ranges| Config {
+        ranges,
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id, 3))).collect()).await;
+    range_leaders(&nodes, 4).await;
+    nodes.remove(&3).unwrap().kill();
+    std::fs::remove_dir_all(data.join("n3")).unwrap();
+    let other = start_again(|| cfg(3, 2)).await;
     let leaders = range_leaders(&nodes, 4).await;
     assert!(leaders.iter().all(|l| *l != 3), "{leaders:?}");
     // Long enough for many heartbeats: node 3 hears none of them.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     for r in 0..2 {
-        assert_eq!(
-            nodes[&3].leader_of(r),
-            0,
-            "node 3 learned range {r}'s leader"
-        );
+        assert_eq!(other.leader_of(r), 0, "node 3 learned range {r}'s leader");
     }
     let c = Client::connect(peers[&1].parse().unwrap()).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
     c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
+}
+
+/// Nodes that found a cluster wait until each has recorded that it does,
+/// before any votes: here nodes 1 and 2 did, and the others start late, with
+/// a node more than those two counted on. They go by what is recorded, and
+/// the new node joins. Were the late ones to join, a range on two of them
+/// could never elect a leader. No node starts with another replication
+/// factor than the cluster's.
+// spec: R-REPL-4a, R-K8S-6, R-HA-1
+#[tokio::test(flavor = "multi_thread")]
+async fn founders_that_start_late_still_found_the_cluster() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=6)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id: u64, of: u64| {
+        let of = peers.range(..=of).map(|(k, v)| (*k, v.clone())).collect();
+        Config {
+            ranges: 5,
+            ..node_config(id, &of, &data)
+        }
+    };
+    let mut tasks = Vec::new();
+    for id in [1, 2] {
+        let dir = data.join(format!("n{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!("{id}\nreplicas 3\nfounders 1 2 3 4 5\n");
+        std::fs::write(dir.join("NODE"), text).unwrap();
+        tasks.push((id, tokio::spawn(Server::start(cfg(id, 5)))));
+    }
+    // Several election timeouts.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(tasks.iter().all(|(_, t)| !t.is_finished()), "did not wait");
+    for id in 3..=6 {
+        tasks.push((id, tokio::spawn(Server::start(cfg(id, 6)))));
+    }
+    let mut nodes = BTreeMap::new();
+    for (id, t) in tasks {
+        nodes.insert(id, t.await.unwrap().unwrap());
+    }
+    range_leaders(&nodes, 6).await;
+    for (id, n) in &nodes {
+        let founded = n.id() == *id;
+        assert_eq!(founded, *id != 6, "node {id}: {}", n.id());
+    }
+
+    nodes.remove(&5).unwrap().kill();
+    let other = |id: u64| Config {
+        replication_factor: 5,
+        ..cfg(id, 6)
+    };
+    let refused = |r: Result<Server, zeta_core::Error>| {
+        let e = r.err().expect("started").to_string();
+        assert!(e.contains("--replication-factor 3, not 5"), "{e}");
+    };
+    refused(start_again_result(|| other(5)).await);
+    // Nor with empty data.
+    std::fs::remove_dir_all(data.join("n5")).unwrap();
+    refused(start_again_result(|| other(5)).await);
 }
 
 /// Losing a node that leads some ranges and follows others, by a crash and
@@ -2396,6 +2452,8 @@ async fn a_cluster_grows_by_a_node() {
     let three: BTreeMap<u64, String> = peers.range(1..=3).map(|(k, v)| (*k, v.clone())).collect();
     let cfg = |id, peers: &BTreeMap<u64, String>| Config {
         ranges: 2,
+        // Room for the fourth node in every range.
+        replication_factor: 4,
         admin: Some("127.0.0.1:0".parse().unwrap()),
         ..node_config(id, peers, &data)
     };
@@ -2415,6 +2473,170 @@ async fn a_cluster_grows_by_a_node() {
     let c = Client::connect(nodes[&4].addr).await.unwrap();
     write_range(&c, 300, 400).await;
     check_values(&c, 400).await;
+}
+
+/// Five nodes with three replicas of each range: every node serves every
+/// request, whatever it holds; losing a node loses nothing, nor does losing
+/// its disk; and a node that is added when every range has its replicas
+/// serves without any.
+// spec: R-HA-1, R-PART-6, R-REPL-4a, R-WIRE-2, R-CONS-3, R-K8S-5
+#[tokio::test(flavor = "multi_thread")]
+async fn ranges_are_on_some_of_the_nodes() {
+    use zeta_client::raw::ReadMode;
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=6)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let five: BTreeMap<u64, String> = peers.range(1..=5).map(|(k, v)| (*k, v.clone())).collect();
+    let cfg = |id, peers: &BTreeMap<u64, String>| Config {
+        ranges: 5,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..node_config(id, peers, &data)
+    };
+    let mut nodes = start_nodes((1..=5).map(|id| (id, cfg(id, &five))).collect()).await;
+    for n in nodes.values() {
+        wait_ready(n, "a founder").await;
+    }
+    let founded = [
+        vec![1, 2, 3, 4, 5],
+        vec![2, 3, 4],
+        vec![3, 4, 5],
+        vec![1, 4, 5],
+        vec![1, 2, 5],
+        vec![1, 2, 3],
+    ];
+    for n in nodes.values() {
+        wait_for_holders(n.addr, &founded).await;
+    }
+    // Only its own ranges show in a node's metrics.
+    let (_, page) = admin_get(nodes[&1].admin_addr.unwrap(), "/metrics").await;
+    let shown = |name: &str| -> Vec<String> {
+        let of = page.lines().filter(|l| l.starts_with(name));
+        of.map(|l| l[name.len()..].to_string()).collect()
+    };
+    assert_eq!(shown("zeta_range_has_leader{").len(), 6, "{page}");
+    let applied = shown("zeta_range_applied_index{range=");
+    let ranges: Vec<&str> = applied.iter().map(|l| &l[1..2]).collect();
+    assert_eq!(ranges, ["0", "3", "4", "5"], "{page}");
+
+    // A keyspace in each range.
+    let ks = |i: usize| format!("k{i}");
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds[..5]).await.unwrap();
+    for i in 0..5 {
+        c.create_keyspace(&ks(i), &[]).await.unwrap();
+    }
+    let mut round = 0u64;
+    // Through each node alone: a write, a strong and a session read and a
+    // scan in every range, and a transaction across all of them.
+    let mut serve = async |nodes: &BTreeMap<u64, Server>, what: &str| {
+        for (id, n) in nodes {
+            round += 1;
+            let value = round.to_be_bytes().to_vec();
+            let c = Client::connect(n.addr).await.unwrap();
+            let session = c.with_read_mode(ReadMode::Session);
+            for i in 0..5 {
+                let at = format!("{what}: node {id}, {}", ks(i));
+                let put = c.put(&ks(i), tuple![1u64], value.clone()).await;
+                put.unwrap_or_else(|e| panic!("{at}: {e}"));
+                for c in [&c, &session] {
+                    let got = c.get(&ks(i), &tuple![1u64]).await;
+                    let got = got.unwrap_or_else(|e| panic!("{at}: {e}")).unwrap();
+                    assert_eq!(got.value, value, "{at}");
+                    let all = ScanRequest::prefix(ks(i), None, tuple![], 10);
+                    let page = c.scan(&all).await.unwrap_or_else(|e| panic!("{at}: {e}"));
+                    assert_eq!(page.items[0].record.value, value, "{at}");
+                }
+            }
+            let puts = (0..5).map(|i| WriteOp::Put {
+                keyspace: ks(i),
+                pk: tuple![2u64],
+                value: value.clone(),
+                keys: None,
+                cond: None,
+                ttl_ms: None,
+            });
+            let txn = Txn {
+                ops: puts.collect(),
+                ..Txn::default()
+            };
+            let done = c.txn(&txn).await;
+            let done = done.unwrap_or_else(|e| panic!("{what}: node {id}: {e}"));
+            assert!(matches!(done, TxnOutcome::Committed(_)), "{what}: {done:?}");
+        }
+    };
+    serve(&nodes, "all up").await;
+
+    // Any one node may go, with its disk.
+    nodes.remove(&1).unwrap().kill();
+    serve(&nodes, "node 1 down").await;
+    std::fs::remove_dir_all(data.join("n1")).unwrap();
+    let back = Server::start(cfg(1, &five)).await.unwrap();
+    wait_ready(&back, "the node that lost its disk").await;
+    wait_for_holders(back.addr, &founded).await;
+    nodes.insert(1, back);
+    serve(&nodes, "node 1 back").await;
+    nodes.remove(&2).unwrap().kill();
+    serve(&nodes, "node 2 down").await;
+    nodes.insert(2, start_again(|| cfg(2, &five)).await);
+    wait_ready(&nodes[&2], "the restarted node").await;
+
+    // Two nodes down, and range 1 with them: one alone of its three cannot
+    // go on, so neither is removed, though most nodes are live.
+    for id in [2, 3] {
+        nodes.remove(&id).unwrap().kill();
+    }
+    for i in 0.. {
+        assert!(i < 1000, "the dead nodes stay live");
+        if let Ok(n) = c.nodes().await
+            && n.iter().filter(|n| n.live).count() == 3
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut refused = String::new();
+    for _ in 0..2000 {
+        refused = match c.remove_nodes(&[2, 3]).await {
+            Err(e) => e.to_string(),
+            Ok(n) => panic!("removed: {n:?}"),
+        };
+        if refused.contains("range 1 has no live leader") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(refused.contains("range 1 has no live leader"), "{refused}");
+    for id in [2, 3] {
+        nodes.insert(id, start_again(|| cfg(id, &peers)).await);
+        wait_ready(&nodes[&id], "back").await;
+    }
+
+    // A sixth node: no range lacks a replica.
+    let sixth = Server::start(cfg(6, &peers)).await.unwrap();
+    wait_ready(&sixth, "the added node").await;
+    wait_for_holders(sixth.addr, &founded).await;
+    nodes.insert(6, sixth);
+    serve(&nodes, "with a sixth node").await;
+
+    // A range is not left without a node. One node gone makes room for the
+    // one that has no ranges yet.
+    let e = c.remove_nodes(&[1, 2, 3]).await.expect_err("refused");
+    assert!(e.to_string().contains("range 5"), "{e}");
+    c.remove_nodes(&[1]).await.unwrap();
+    let after = [
+        vec![2, 3, 4, 5, 6],
+        vec![2, 3, 4],
+        vec![3, 4, 5],
+        vec![4, 5, 6],
+        vec![2, 5, 6],
+        vec![2, 3, 6],
+    ];
+    nodes.remove(&1).unwrap().kill();
+    for n in nodes.values() {
+        wait_for_holders(n.addr, &after).await;
+    }
+    serve(&nodes, "node 1 replaced by node 6").await;
 }
 
 /// A read in a mode on node `addr`, asked not to be forwarded if `no_forward`.
@@ -2919,6 +3141,7 @@ async fn nodes_are_removed_evacuated_and_admitted() {
         ranges: 2,
         admin: Some("127.0.0.1:0".parse().unwrap()),
         zone: Some(zone(id)),
+        replication_factor: 4,
         ..node_config(id, &peers, &data)
     };
     let mut nodes = start_nodes((1..=4).map(|id| (id, cfg(id))).collect()).await;
@@ -2966,8 +3189,18 @@ async fn nodes_are_removed_evacuated_and_admitted() {
     .await;
     refused(c.remove_nodes(&[1, 2]).await, "not a majority");
 
-    // Its zone is evacuated though it is down.
-    let n = c.evacuate_zone("c").await.unwrap();
+    // Its zone is evacuated though it is down, once the ranges it led have
+    // other leaders: until then most of their nodes could be down.
+    let mut n = c.evacuate_zone("c").await;
+    for _ in 0..1000 {
+        match &n {
+            Err(e) if e.to_string().contains("no live leader") => {}
+            _ => break,
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        n = c.evacuate_zone("c").await;
+    }
+    let n = n.unwrap();
     assert!(n.iter().any(|n| n.slot == 4 && n.removed), "{n:?}");
     wait("node 4 left", |n| {
         n.iter().any(|n| n.slot == 4 && !n.member)

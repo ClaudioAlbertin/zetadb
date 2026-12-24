@@ -482,8 +482,8 @@ pub struct RangeStatus {
     /// When the first append or heartbeat arrived, in nanoseconds on the
     /// server's clock, plus one; 0 if none has.
     pub contact_since: AtomicU64,
-    /// 1 once this node's replica is a voter of the range, and the only
-    /// one of its slot (E-0114).
+    /// 1 once this node's replica is a voter of the range, or a learner of
+    /// the meta range, and the only one of its slot (E-0114).
     pub member: AtomicU64,
     /// The range's voters and learners as this node knows them, updated
     /// when they change.

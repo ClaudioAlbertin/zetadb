@@ -281,7 +281,7 @@ impl Db {
         self.held.store(held, std::sync::atomic::Ordering::Release);
     }
 
-    fn held(&self) -> bool {
+    pub fn held(&self) -> bool {
         self.held.load(std::sync::atomic::Ordering::Acquire)
     }
 

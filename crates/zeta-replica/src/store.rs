@@ -24,6 +24,7 @@ use zeta_core::lsm::Lsm;
 use zeta_core::vfs::Vfs;
 
 use crate::log::{LogStore, LogWriter, SharedLog};
+use crate::membership::Members;
 use crate::replica::{Replica, ReplicaConfig};
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -76,12 +77,14 @@ pub struct Store {
 
 impl Store {
     /// Open ranges `ranges` of the node whose state machine is in `vfs`
-    /// and whose log is in `log_vfs` (which may be the same), each with
-    /// `cfg` (its seed varied by range), with log writes made durable by
-    /// `writer`.
+    /// and whose log is in `log_vfs` (which may be the same), with log
+    /// writes made durable by `writer`. Each is opened with `cfg`, but its
+    /// seed varied by range, and with the range's own members instead: of a
+    /// new range that does not name node `cfg.id`, the node holds no
+    /// replica.
     pub fn open(
         cfg: &ReplicaConfig,
-        ranges: &[u32],
+        ranges: &[(u32, Members)],
         vfs: Arc<dyn Vfs>,
         log_vfs: Arc<dyn Vfs>,
         writer: Arc<dyn LogWriter>,
@@ -89,8 +92,11 @@ impl Store {
         let engine = Arc::new(Lsm::open(vfs.clone(), "state", cfg.db.clone()).map_err(io_err)?);
         let log: SharedLog = LogStore::open(log_vfs, cfg.tuning.segment_bytes, writer.clone())?;
         let mut replicas = BTreeMap::new();
-        for &r in ranges {
+        for (r, members) in ranges {
+            let r = *r;
             let mut c = cfg.clone();
+            c.id = members.held_by(cfg.id);
+            c.members = members.clone();
             c.seed = cfg.seed ^ (u64::from(r) << 32);
             replicas.insert(
                 r,
@@ -104,7 +110,7 @@ impl Store {
                 queue: VecDeque::new(),
             })),
             engine,
-            own: ranges.to_vec(),
+            own: ranges.iter().map(|(r, _)| *r).collect(),
             replicas: Arc::new(replicas),
         })
     }
@@ -150,12 +156,13 @@ impl Store {
     }
 
     /// Hand each range this node leads to its preferred leader once that
-    /// is safe ([`Replica::balance`]): range `r`'s is voter `r` modulo the
-    /// voter count, so leaders spread evenly over nodes (R-PART-3). Cheap;
-    /// call it once per pass. Returns the number of transfers started.
-    pub fn balance(&mut self) -> usize {
+    /// is safe ([`Replica::balance`]), so that leaders spread evenly over the
+    /// cluster's nodes, `nodes`, given in the order of their slots
+    /// (R-PART-3). Cheap; call it once per pass. Returns the number of
+    /// transfers started.
+    pub fn balance(&mut self, nodes: &[u64]) -> usize {
         self.replicas_mut()
-            .filter_map(|(r, mut x)| x.balance(u64::from(r)).then_some(()))
+            .filter_map(|(r, mut x)| x.balance(r, nodes).then_some(()))
             .count()
     }
 

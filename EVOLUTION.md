@@ -7881,3 +7881,55 @@ replicas should be, not where they are.
 
 **Holding the range before being near.** A node nearby without the data has to
 pass the read on, perhaps to another zone, so it is a detour and not a shortcut.
+
+## E-0259 · 2026-12-24 · Decision · More nodes than replicas, from the start
+
+Affects: R-HA-1, R-PART-5, R-PART-6, R-REPL-4a, R-REPL-4b, R-K8S-4, R-K8S-5,
+T-056. Changes the protocol between nodes and the `NODE` file. The owner decided
+on `proposals/replica-placement.md`; this is its second stage.
+
+A cluster is founded with each range on `--replication-factor` nodes, 3 by
+default. The setting is needed: how many losses to survive, and at what cost,
+only the operator can say. It replaces the rule that every node holds
+everything, so a cluster of four or more nodes that used to keep a copy on
+each now keeps three.
+
+**Founders must agree on more.** Who votes in a range now follows from the
+slots, the factor and the range count, so probes compare all three. A founder
+also writes them down with its identity. It could otherwise be stopped before it
+created its ranges, be started with another factor, and create them with other
+voters than its peers did; two groups without a common member could then each
+elect a leader.
+
+**And wait for each other.** A node with empty data joins a cluster that has
+formed, as it could be one that voted and forgot it. When every node held
+every range, a formed cluster had a majority of all founders, so a founder that
+came late could safely join. With ranges on some of the nodes, two founders of
+five can form one range and leave another, placed on two late ones, without a
+majority for good. So a founder creates its ranges only once all have recorded
+that they are founders. A node whose peers changed before that goes by what the
+others recorded; it used to join.
+
+**Leaders** were spread by voter `r mod 3` in id order. Together with
+consecutive placement this gave some of six nodes four ranges to lead and
+others none, so the choice now goes by the cluster's nodes.
+
+**Removing nodes** used to need a majority of the meta range only, which had
+the same members as every range. Now each range they hold needs a leader and a
+live majority, before and after: with nodes 2 and 3 of a range on 2, 3 and 4 down
+and removed, nobody could change its members again.
+
+**No table yet.** The planner that adds replicas only learned how many a range
+should have: it adds a joining node where its slot has a replica to replace,
+or where a range is on too few nodes. That covers founding, small clusters that
+grow to the factor, and lost disks. The table of placements comes with moves,
+which need it.
+
+**The meta range** is on every node, but five vote at most, and an odd number:
+the fourth of four voters makes no further loss bearable, and makes each
+majority larger. The node list calls every node with a replica of it a member,
+as it did when all of them voted.
+
+**Readiness** asks only about the ranges a node is to hold, and only until it
+was ready once: a node with none to hold would otherwise turn unready when
+another node's removal gives it one.

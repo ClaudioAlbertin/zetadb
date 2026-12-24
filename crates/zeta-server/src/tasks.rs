@@ -22,8 +22,8 @@ const LEAST_RETENTION_MS: u64 = 60_000;
 
 /// Keep change feeds' delete markers within `--cdc-retention-size`
 /// (R-CDC-5): while all those on this node take more, its leaders propose
-/// as short a retention as leaves the newest that fit. A node has every
-/// range, so whichever leads one finds about the same.
+/// as short a retention as leaves the newest that fit. A replica goes by
+/// what its leader's node finds, which may hold other ranges (T-119).
 pub(crate) async fn limit_deletions(ctx: Arc<Ctx>) {
     let configured = ctx.cfg.retention_ms();
     let mut said = false;

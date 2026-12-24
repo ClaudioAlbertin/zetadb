@@ -853,12 +853,13 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
     let table = ctx.dbs[meta].nodes();
     let s = &ctx.status[meta];
     // Invariant: no code panics while holding these locks.
-    let voters = s.members.lock().expect("members lock poisoned").0.clone();
+    let members = s.members.lock().expect("members lock poisoned").clone();
+    let members = [members.0, members.1].concat();
     let live = s.live.lock().expect("live lock poisoned").clone();
     let mut slots: BTreeSet<u64> = table.keys().copied().collect();
     slots.extend(ctx.cfg.peers.keys());
     slots.extend(ctx.book.snapshot().into_keys());
-    slots.extend(voters.iter().map(|&v| slot_of(v)));
+    slots.extend(members.iter().map(|&v| slot_of(v)));
     slots.insert(ctx.cfg.id);
     let nodes = slots
         .into_iter()
@@ -869,7 +870,7 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
                 addr: ctx.peer_addr(slot).unwrap_or_default(),
                 zone: info.map(|n| n.zone.clone()).unwrap_or_default(),
                 removed: info.is_some_and(|n| n.removed),
-                member: voters.iter().any(|&v| slot_of(v) == slot),
+                member: members.iter().any(|&v| slot_of(v) == slot),
                 // This node is live: it is answering.
                 live: slot == ctx.cfg.id || live.iter().any(|&v| slot_of(v) == slot),
             }

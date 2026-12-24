@@ -22,7 +22,8 @@ type Node struct {
 	Zone string
 	// Removed from the cluster.
 	Removed bool
-	// Member: a voter of the meta range.
+	// Member: it has a replica of the meta range, as every node of the
+	// cluster does once it has joined.
 	Member bool
 	// Live: the meta range's leader heard from it recently.
 	Live bool
@@ -35,8 +36,9 @@ func (a Admin) Nodes(ctx context.Context) ([]Node, error) {
 
 // RemoveNodes removes nodes from the cluster for good: every range takes
 // their replicas out, one change at a time, and never adds them back until
-// they are admitted again. It is refused if the nodes left would not hold a
-// live majority. It returns the nodes after the change.
+// they are admitted again. It is refused while a range has no leader,
+// or if the nodes left would not hold a live majority of the cluster or of a
+// range. It returns the nodes after the change.
 func (a Admin) RemoveNodes(ctx context.Context, slots ...uint64) ([]Node, error) {
 	return a.nodes(ctx, &pb.NodesRequest{Action: pb.NodesRequest_REMOVE, Slots: slots})
 }

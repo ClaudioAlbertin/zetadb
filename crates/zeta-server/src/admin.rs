@@ -148,7 +148,7 @@ async fn respond(stream: &mut TcpStream, code: u16, kind: &str, body: &str) -> s
 
 /// Ready means caught up and able to serve (R-K8S-5): every range has a
 /// leader this node knows of, and the node has, at least once since it
-/// started, applied every range up to its leader's commit index.
+/// started, applied every range it holds up to its leader's commit index.
 ///
 /// A follower learns that index from the leader's appends, or a lower
 /// bound from a snapshot's index; heartbeats carry only the part of it
@@ -160,9 +160,9 @@ async fn respond(stream: &mut TcpStream, code: u16, kind: &str, body: &str) -> s
 /// Once caught up, a node stays caught up: falling behind under load must
 /// not take it out of service, which would move its load to the others.
 ///
-/// A node that joined with empty data is ready only once it is a voter of
-/// every range and has replaced the replica it succeeds (E-0114): until
-/// then that dead replica still counts towards each quorum, and a rolling
+/// A node that joined with empty data is ready only once it is settled in
+/// every range it is to hold ([`Ctx::unsettled`], E-0114): until then the
+/// dead replica it replaces still counts towards each quorum, and a rolling
 /// restart that moved on would stop the cluster.
 ///
 /// With `--ack memory`, a node recovering from an unclean stop is not
@@ -182,27 +182,24 @@ pub(crate) fn readiness(ctx: &Ctx) -> Result<(), String> {
             "recovering from an unclean stop: it may lack writes it acknowledged (E-0189)".into(),
         );
     }
-    for (r, l) in ctx.leaders.iter().enumerate() {
-        if l.load(Ordering::Acquire) == 0 {
-            return Err(format!("range {r} has no leader that this node knows of"));
-        }
-    }
-    if let Some(r) = ctx
-        .status
-        .iter()
-        .position(|s| s.member.load(Ordering::Relaxed) != 1)
-    {
-        return Err(format!(
-            "this node's replica {} is not yet the only voter of its slot in range {r}",
-            ctx.id
-        ));
+    if let Some(r) = (0..ctx.cfg.all_ranges()).find(|&r| ctx.leader(r) == 0) {
+        return Err(format!("range {r} has no leader that this node knows of"));
     }
     if ctx.caught_up.load(Ordering::Relaxed) {
         return Ok(());
     }
+    if let Some(r) = ctx.unsettled() {
+        return Err(format!(
+            "this node's replica {} is not yet the only member of its slot in range {r}",
+            ctx.id
+        ));
+    }
     let now = ctx.started_ns();
     let settle = 2 * ctx.cfg.tuning.election_ticks as u64 * ctx.cfg.tick.as_nanos() as u64;
     for (r, s) in ctx.status.iter().enumerate() {
+        if s.member.load(Ordering::Relaxed) != 1 {
+            continue; // Not this node's.
+        }
         let applied = s.applied.load(Ordering::Relaxed);
         let target = if ctx.leads(r as u32) {
             s.commit.load(Ordering::Relaxed)
@@ -274,12 +271,15 @@ fn status(ctx: &Ctx) -> String {
         "\n{:>5}  {:>6}  {:>9}  {:>6}  {:>10}  {:>10}  {:>10}  {:>5}",
         "range", "leader", "role", "term", "commit", "applied", "last", "lease"
     );
-    for (r, (l, s)) in ctx.leaders.iter().zip(ctx.status.iter()).enumerate() {
-        let leader = l.load(Ordering::Relaxed);
+    for (r, s) in ctx.status.iter().enumerate() {
+        let leader = ctx.leader(r as u32);
         let role = if leader == 0 {
             "no leader"
         } else if ctx.leads(r as u32) {
             "leader"
+        } else if !ctx.is_member(r as u32) {
+            let _ = writeln!(out, "{r:>5}  {leader:>6}  not here");
+            continue;
         } else {
             "follower"
         };

@@ -53,6 +53,7 @@ fn main() {
                     << 20
             }
             "--ranges" => cfg.ranges = val().parse().unwrap_or_else(|_| usage("bad --ranges")),
+            "--replication-factor" => cfg.replication_factor = count(&a, &val()),
             "--cdc-retention" => {
                 let d = zeta_server::parse_duration(&val())
                     .filter(|d| *d >= std::time::Duration::from_secs(60))
@@ -181,6 +182,7 @@ fn main() {
             node = cfg.id,
             zone = cfg.zone,
             ranges = cfg.ranges,
+            replication_factor = cfg.replication_factor,
             version = env!("CARGO_PKG_VERSION"),
             "listening"
         );
@@ -251,7 +253,7 @@ fn init_logs(level: LevelFilter) -> tracing_appender::non_blocking::WorkerGuard 
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cdc-retention-size SIZE] [--max-key-size SIZE] [--max-value-size SIZE] [--max-connections N] [--max-requests N] [--max-requests-per-connection N] [--max-waiting-size SIZE] [--max-feed-reads N] [--write-buffer-size SIZE] [--follower-log-size SIZE] [--history DURATION] [--scan-idle-timeout DURATION] [--scan-max-age DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--trace-collector URL] [--log-level error|warn|info|debug] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--replication-factor N] [--changes on|off] [--cdc-retention DURATION] [--cdc-retention-size SIZE] [--max-key-size SIZE] [--max-value-size SIZE] [--max-connections N] [--max-requests N] [--max-requests-per-connection N] [--max-waiting-size SIZE] [--max-feed-reads N] [--write-buffer-size SIZE] [--follower-log-size SIZE] [--history DURATION] [--scan-idle-timeout DURATION] [--scan-max-age DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--trace-collector URL] [--log-level error|warn|info|debug] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
     );
     std::process::exit(2)
 }

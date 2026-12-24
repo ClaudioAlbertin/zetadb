@@ -2,11 +2,13 @@
 //! node without one knows too, each leader tells every node which ranges
 //! it leads, on each change and once a second (R-WIRE-2, E-0256).
 
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
+use zeta_core::Error;
 use zeta_proto::ipb;
 use zeta_replica::membership::slot_of;
 
@@ -67,7 +69,7 @@ impl Announced {
 
     /// The node that last announced itself as the range's leader, if
     /// lately; else 0.
-    fn leader(&self, range: u32, now: Instant) -> u64 {
+    pub(crate) fn leader(&self, range: u32, now: Instant) -> u64 {
         self.read(range, |led, at| {
             let lately = now.duration_since(at) < ANNOUNCED_FOR;
             if lately { led.node } else { 0 }
@@ -84,6 +86,17 @@ impl Announced {
     /// announced; empty if none did.
     pub(crate) fn holders(&self, range: u32) -> Vec<u64> {
         self.read(range, |led, _| led.holders.clone())
+    }
+
+    /// The slots of the nodes with a voter of the range, and those with one
+    /// its leader did not hear from, as it last announced.
+    pub(crate) fn voting(&self, range: u32) -> (Vec<u64>, BTreeSet<u64>) {
+        self.read(range, |led, _| {
+            let silent: BTreeSet<u64> = led.silent.iter().copied().collect();
+            let all = led.holders.iter().chain(&silent).copied();
+            let all: BTreeSet<u64> = all.collect();
+            (all.into_iter().collect(), silent)
+        })
     }
 }
 
@@ -117,6 +130,17 @@ impl Ctx {
         holding(&members.0, &members.1)
     }
 
+    /// The slots with a voter of the range that this node, its leader, has
+    /// not heard from lately.
+    fn silent(&self, range: u32) -> Vec<u64> {
+        let s = &self.status[range as usize];
+        // Invariant: no code panics while holding these locks.
+        let voters = s.members.lock().expect("members lock poisoned").0.clone();
+        let live = s.live.lock().expect("live lock poisoned");
+        let silent = voters.iter().filter(|v| !live.contains(v));
+        silent.map(|v| slot_of(*v)).collect()
+    }
+
     /// The address of the node leading the range, if it is known and
     /// another one.
     pub(crate) fn leader_addr(&self, range: u32) -> Option<String> {
@@ -139,6 +163,7 @@ pub(crate) async fn announce_leads(ctx: Arc<Ctx>) {
                 term: ctx.status[range as usize].term.load(Ordering::Acquire),
                 catalog_version: ctx.dbs[range as usize].catalog_version(),
                 holders: ctx.holding(range),
+                silent: ctx.silent(range),
             })
             // Still leading: or the term may be its successor's.
             .filter(|l| ctx.leads(l.range))
@@ -157,6 +182,44 @@ pub(crate) async fn announce_leads(ctx: Arc<Ctx>) {
         // Whether it changed or the time was up.
         let _ = tokio::time::timeout(ANNOUNCE_EVERY, ctx.announced.changed.notified()).await;
     }
+}
+
+/// Refuse to remove the nodes `remove` if a range with voters on the nodes
+/// `holders` could not do without them (R-REPL-4b). It needs a leader, `led`, and a live
+/// majority, now, or its members cannot change any more; and a live majority
+/// of the nodes it keeps. `gone(slot)` is whether a node is removed, now or
+/// before; `up` are the nodes whose voter is live. Who holds a range is unknown until a
+/// leader of it announced so.
+pub(crate) fn spares(
+    range: u32,
+    holders: &[u64],
+    led: bool,
+    remove: &[u64],
+    gone: impl Fn(u64) -> bool,
+    up: &BTreeSet<u64>,
+) -> Result<(), Error> {
+    if !holders.is_empty() && !holders.iter().any(|s| remove.contains(s)) {
+        return Ok(());
+    }
+    let live = |of: &[u64]| of.iter().filter(|s| up.contains(s)).count();
+    let left: Vec<u64> = holders.iter().copied().filter(|s| !gone(*s)).collect();
+    let refused = if !led || live(holders) * 2 <= holders.len() {
+        format!(
+            "range {range} has no live leader, so most of its nodes may be down, \
+             and removing one could lose it; try again once it has one"
+        )
+    } else if left.is_empty() {
+        format!("that would remove every node that holds range {range}")
+    } else if live(&left) * 2 <= left.len() {
+        format!(
+            "that would leave range {range} on {} live of {} nodes, not a majority",
+            live(&left),
+            left.len()
+        )
+    } else {
+        return Ok(());
+    };
+    Err(Error::InvalidArgument(refused))
 }
 
 /// The slots of the nodes holding a range with these replicas: its voters',
@@ -188,6 +251,37 @@ mod tests {
         assert_eq!(holding(&[1, 2, new], &[]), [1, 2, 3]);
     }
 
+    /// Nodes 2 and 3 are down, or were just removed.
+    // spec: R-REPL-4b
+    #[test]
+    fn a_removal_spares_a_live_majority_of_each_range() {
+        let refused = |holders: &[u64], led, remove: &[u64], up: &[u64]| {
+            let gone = |s: u64| remove.contains(&s) || s == 9;
+            let up = up.iter().copied().collect();
+            spares(1, holders, led, remove, gone, &up)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        let none = "no live leader";
+        assert_eq!(refused(&[2, 3, 4], true, &[2], &[1, 2, 3, 4]), "");
+        // The dead one is what a range can do without.
+        assert_eq!(refused(&[2, 3, 4], true, &[2], &[1, 3, 4]), "");
+        assert!(refused(&[2, 3, 4], true, &[4], &[1, 3, 4]).contains("1 live of 2"));
+        // Node 4 lost its disk and is still copying: its old voter counts.
+        assert!(refused(&[2, 3, 4], true, &[2], &[1, 2, 3]).contains("1 live of 2"));
+        // Its last leader is up, but leads no more: one of three is live.
+        assert!(refused(&[2, 3, 4], false, &[2, 3], &[1, 4]).contains(none));
+        assert!(refused(&[2, 3, 4], true, &[2, 3], &[1, 4]).contains(none));
+        // That is nothing to a node that does not hold it.
+        assert_eq!(refused(&[2, 3, 4], false, &[5], &[1, 4]), "");
+        // Unless nobody said who does.
+        assert!(refused(&[], false, &[5], &[1, 4]).contains(none));
+        assert!(refused(&[2, 3], true, &[2, 3], &[1, 2, 3]).contains("every node"));
+        // Node 9 was removed before, and is not out yet.
+        assert!(refused(&[2, 9], true, &[2], &[1, 2, 9]).contains("every node"));
+    }
+
     fn led(range: u32, node: u64, term: u64) -> ipb::Leads {
         ipb::Leads {
             ranges: vec![ipb::Led {
@@ -196,6 +290,7 @@ mod tests {
                 term,
                 catalog_version: term,
                 holders: vec![node],
+                silent: vec![node + 1],
             }],
         }
     }
@@ -214,6 +309,7 @@ mod tests {
         a.hear(led(1, 3, 6));
         assert_eq!((a.leader(1, now()), a.installed_version(1)), (3, 6));
         assert_eq!((a.holders(1), a.holders(0)), (vec![3], vec![]));
+        assert_eq!(a.voting(1), (vec![3, 4], [4].into()));
         a.hear(led(2, 3, 6));
         assert_eq!(a.leader(0, now()), 0);
         // It has not repeated it, and what is installed stays installed.

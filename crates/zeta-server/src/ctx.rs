@@ -17,6 +17,7 @@ use zeta_replica::membership::slot_of;
 use crate::config::Config;
 use crate::datadir::Recovery;
 use crate::export::Exporter;
+use crate::join::Founding;
 use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, spawn_peer};
@@ -94,9 +95,8 @@ pub(crate) struct Ctx {
     /// `Ack::Memory`: how many ranges are still recovering from an
     /// unclean stop; such a node is not ready (E-0189).
     pub(crate) recovery: Option<Arc<Recovery>>,
-    /// Range 0's voters when the node started: the slots it founded the
-    /// cluster with, if it did.
-    pub(crate) founders: Vec<u64>,
+    /// What the node founded the cluster with, if it did.
+    pub(crate) founding: Founding,
     pub(crate) book: Arc<PeerBook>,
     /// The link to each peer this node started with, by slot; the rest are
     /// in `book`.
@@ -283,20 +283,36 @@ impl Ctx {
                 .nodes()
                 .get(&p.slot)
                 .is_some_and(|n| n.removed);
-        ipb::PeerProbeReply {
-            state: state as i32,
-            id: self.id,
-            voters: self.founders.clone(),
-            removed,
-        }
+        self.founding.reply(state, self.id, removed)
     }
 
-    /// Whether this node's replica is a voter in every range, and the only
-    /// member of its slot: it has replaced whatever replica it succeeds.
-    pub(crate) fn settled(&self) -> bool {
-        self.status
-            .iter()
-            .all(|s| s.member.load(Ordering::Relaxed) == 1)
+    /// A range this node is still to become a settled member of: a voter, or
+    /// a learner of the meta range, and the only replica of its slot, so that
+    /// it has replaced whatever replica it succeeds.
+    pub(crate) fn unsettled(&self) -> Option<u32> {
+        let settled = |r: u32| self.status[r as usize].member.load(Ordering::Relaxed) == 1;
+        (0..self.cfg.all_ranges()).find(|&r| !settled(r) && self.belongs(r))
+    }
+
+    /// Whether this node is to hold the range: every node holds the meta
+    /// range. Any other is on as many nodes as the replication factor says,
+    /// so a node that joined gets one that is on fewer, or on this node's
+    /// former self.
+    fn belongs(&self, range: u32) -> bool {
+        if range == layout::META_RANGE {
+            return true;
+        }
+        let holders = self.announced.holders(range);
+        self.dbs[range as usize].held()
+            && (holders.len() < self.cfg.replication_factor || holders.contains(&self.cfg.id))
+    }
+
+    /// Whether this node's replica is a member of the range.
+    pub(crate) fn is_member(&self, range: u32) -> bool {
+        // Invariant: no code panics while holding this lock.
+        let members = &self.status[range as usize].members;
+        // A replica knows its range's members once it is one.
+        !members.lock().expect("members lock poisoned").0.is_empty()
     }
 }
 

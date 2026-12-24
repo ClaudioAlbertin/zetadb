@@ -520,12 +520,10 @@ How to use it:
   workload, at one and three nodes. The owner asked for this so we never
   keep a design that is slower than the simple one. Needs benchmarking to
   resume.
-- T-056 · 2026-12-18 · Replica placement: every node holds a replica of
-  every range, so growing raises the replication factor, and four nodes
-  in three zones no longer survive losing the zone with two of them
-  (R-REPL-4a). Place three (or five) replicas per range across zones and
-  move them when nodes join; joint consensus helps there, since a move
-  keeps the old replica alive. Needs a spec decision.
+- T-056 · 2026-12-18 · Replica placement. A cluster is founded with each
+  range on as many nodes as the replication factor says (E-0259). Left:
+  moving replicas, so that added nodes take some over, removed ones hand
+  theirs on, and zones are considered; and changing the factor.
 - T-051 · 2026-12-18 · Membership changes. Done: one change at a time
   (E-0113), a node that lost its data rejoining as a new replica,
   growing a cluster (E-0114), an identity marker in the log directory
@@ -916,3 +914,9 @@ How to use it:
   stall there also stops Raft ticks (A4 moves throttling above the
   engine). Measured under W2 at 16 in flight (E-0105): it never waited;
   the tail comes from file-system stalls instead.
+- T-119 · 2026-12-24 · `--cdc-retention-size` limits what deletions take on
+  a node by the retention its leaders propose, but a node's replicas go by
+  other nodes' leaders. Now that nodes hold different ranges, one whose
+  ranges have the most deletions can stay above its size. Each node could
+  announce the retention that would fit, and leaders take the shortest of
+  their range's nodes.

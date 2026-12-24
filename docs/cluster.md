@@ -60,12 +60,17 @@ range. Clients connect to any of them. A cluster of three survives the
 loss of any one node, or of one zone, without losing an acknowledged
 write.
 
+The first start needs every node: none serves until all have agreed to form
+the cluster with the same peers and settings. If one of them is gone for good
+by then, start another with its id and an empty data directory.
+
 Options fixed when the cluster is created (set them the same on every
 node):
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--ranges N` | 12 | How many ranges keyspaces are spread over, each with its own leader. Each new keyspace goes whole to the range holding the fewest. More ranges let more nodes lead writes at once. It cannot change after the cluster is created, until ranges split by themselves (planned). |
+| `--replication-factor N` | 3 | On how many nodes each range is kept, or on all of them if there are fewer. It cannot change yet after the cluster is created: a node refuses to start with another. With 3, any one node may be lost; with 5, any two. More nodes than that spread the ranges between them: see [more nodes than replicas](#more-nodes-than-replicas). |
 | `--changes on\|off` | on | Whether a keyspace created without saying keeps a change feed. |
 | `--cdc-retention DURATION` | 24h | How long change feeds keep deletions, e.g. `90m`, `7d`; at least `1m`. A consumer away longer gets `CursorExpired` and reads the whole state again. |
 | `--cdc-retention-size SIZE` | none | About how much the deletions kept may take on each node, before compression, e.g. `10GiB`; the oldest go first. A deletion takes about twice its key and 60 bytes. With both settings, whichever keeps less applies; with this one alone, there is no limit in time. The last minute is always kept, and a node can be over the size for a while: the clean-up passes the feed's entries for live records too, so the first one after a large load takes longest. `zeta_change_feed_deletion_bytes` shows what they take, and `zeta_change_feed_oldest_deletion_seconds` how far back they go. |
@@ -112,6 +117,20 @@ Run the process under a supervisor that restarts it (systemd, for
 example). It stops gracefully on SIGTERM: it hands leadership of its
 ranges to a peer first, so clients see no errors.
 
+### More nodes than replicas
+
+A cluster may have more nodes than each range has replicas. Of five nodes
+with the default factor of 3, each then holds three fifths of the ranges, so
+the cluster stores and serves more than three nodes could. Clients need not
+know: every node serves every request, and passes on what it does not hold.
+With `R` ranges and a factor of `F`, up to `R × F` nodes hold data, 36 by
+default; create a cluster that is to have more with more `--ranges`.
+
+For now, ranges are spread when the cluster is created and do not move
+afterwards. So create it with all of its nodes: one that is added later only
+takes over from nodes that were removed. Zones are not considered yet either: a
+zone with several nodes can hold two replicas of a range.
+
 ## Kubernetes
 
 The Helm chart in `deploy/helm/zeta` runs a cluster as one StatefulSet:
@@ -139,7 +158,8 @@ The chart sets up:
 - a **client Service**;
 - a **PodDisruptionBudget** of one, so drains and upgrades take down
   one node at a time and every range keeps a majority;
-- **topology spread** of at most one pod per zone and per node;
+- **topology spread**: pods spread evenly over zones, and at most one per
+  node;
 - a **ServiceAccount** allowed to read nodes and nothing else, so each
   pod can read its node's zone label;
 - **probes** on the admin endpoint (below).
@@ -151,6 +171,7 @@ Values:
 | `replicas` | 3 | Nodes. Can grow, never shrink (the chart refuses). |
 | `storage.size`, `storage.className` | 10Gi, the cluster default | Each node's volume. |
 | `ranges` | 12 | Fixed at creation; the chart refuses a change. |
+| `replicationFactor` | 3 | On how many nodes each range is kept. Fixed at creation; the chart refuses a change. |
 | `changes` | true | Change feeds on by default for new keyspaces. |
 | `cdcRetention` | unset (24h) | How long change feeds keep deletions (`--cdc-retention`). |
 | `cdcRetentionSize` | unset (no limit) | How much they may take on each node (`--cdc-retention-size`). |
@@ -170,7 +191,7 @@ The admin endpoint (port 8400) answers plain HTTP:
 | Path | Answers |
 |---|---|
 | `/healthz` | 200 while the process runs. It never checks replication, so a slow or cut-off node is not restarted for it. Use it for liveness. |
-| `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and is the only voter of its slot in every range (a node that replaced a lost disk is not ready until its old self is removed), and with `--ack memory` has recovered from an unclean stop; 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
+| `/readyz` | 200 once the node has caught up since it started, knows every range's leader, and is the only member of its slot in every range it is to hold (a node that replaced a lost disk is not ready until its old self is removed), and with `--ack memory` has recovered from an unclean stop; 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
 | `/metrics` | Prometheus metrics. [deploy/observability](../deploy/observability/README.md) has a Grafana dashboard for them, the traces and the logs, and a cluster to try it with. |
 | `/status` (or `/`) | A readable summary: the node, its ranges, their leaders and progress, and its storage. Range 0, here and in the metrics, is the meta range: it holds the definitions of the keyspaces, and comes on top of `--ranges`. |
 
@@ -391,11 +412,9 @@ before then can lose them.
 **Growing the cluster.** On Kubernetes, raise `replicas`. Outside it,
 start the new node with the next id and the full peer list including
 itself, then restart the existing nodes one at a time with the new list
-so they can reach it. The new node joins every range, copies its data
-from the others, and becomes a voter once caught up. For now every node
-holds a replica of every range, so growing adds copies rather than
-spreading data. Grow by one node per zone at a time, so that no zone
-ever holds half the nodes.
+so they can reach it. The new node takes a replica of every range that has
+fewer than `--replication-factor` of them. If none has, it holds no data for
+now, but serves like any other node.
 
 **Removing nodes.** A node that is down is still a member: the cluster
 waits for it. To take nodes out for good, name them by slot:
@@ -405,11 +424,17 @@ zeta --server zeta-0.zeta-peers:7400 nodes remove 5 4
 ```
 
 Every range takes their replicas out, one at a time. Zeta refuses a
-removal that would leave the remaining nodes without a live majority.
-`zeta nodes` lists the nodes with their zones and states. A removed
-node stays out: it reports not ready, and refuses to start on its old
-data. To bring one back, run `zeta nodes admit SLOT`, then start it with
-an empty data directory; it joins as a new replica. On Kubernetes, the
+removal while a range on those nodes has no leader, or one that would
+leave the cluster or a range without a live majority of its remaining
+nodes. So wait a few seconds after a node went down. If a range has lost
+most of its nodes, bring one of them back first: only they have its
+data. Until then other removals may be refused too, as Zeta may not know
+which nodes that range is on. For now a range that lost a replica gets
+another only on a node added later, so add one for each node you remove.
+`zeta nodes` lists the nodes with their zones and states. A removed node
+stays out: it reports not ready, and refuses to start on its old data.
+To bring one back, run `zeta nodes admit SLOT`, then start it with an
+empty data directory; it joins as a new replica. On Kubernetes, the
 chart still refuses to lower `replicas`, so pods of removed nodes keep
 running, unready, until that is solved (T-068). `zeta` is in the image:
 `kubectl exec zeta-0 -- zeta nodes`. The image has no shell; for one,
@@ -424,8 +449,8 @@ it will not return, remove its nodes:
 zeta zone evacuate eu-west-1b --surviving
 ```
 
-The surviving nodes already hold every range. To restore the replica
-count, add nodes in another zone (`--to` says which; they join as any
+It is refused in the same cases as removing the nodes one by one. To restore
+the replica count, add nodes in another zone (`--to` says which; they join as any
 new node does).
 
 **A lost disk.** A node whose data is gone (a failed disk, a deleted
@@ -448,8 +473,8 @@ otherwise (`--cdc-retention`, `--cdc-retention-size`).
 
 - Backups and point-in-time recovery.
 - Ranges that split and move by themselves; until then the range count
-  is fixed when the cluster is created, and every node holds every
-  range.
+  is fixed when the cluster is created, and so is which nodes hold each
+  range, but for nodes that replace removed ones.
 - Shrinking a Kubernetes cluster through the chart (T-068).
 - The gRPC gateway (R-WIRE-5).
 - Authentication and TLS: run Zeta on a private network only.

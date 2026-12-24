@@ -156,8 +156,9 @@ const (
 	// List the nodes; changes nothing.
 	NodesRequest_LIST NodesRequest_Action = 0
 	// Remove the nodes `slots` names: every range takes their replicas
-	// out and never adds them back. Refused if the nodes left would not
-	// hold a live majority.
+	// out and never adds them back. Refused while a range has no leader,
+	// or if the nodes left would not hold a live majority of the cluster or
+	// of a range.
 	NodesRequest_REMOVE NodesRequest_Action = 1
 	// Admit the removed nodes `slots` names again.
 	NodesRequest_ADMIT NodesRequest_Action = 2
@@ -3990,7 +3991,8 @@ type Node struct {
 	Zone string `protobuf:"bytes,3,opt,name=zone,proto3" json:"zone,omitempty"`
 	// Removed from the cluster.
 	Removed bool `protobuf:"varint,4,opt,name=removed,proto3" json:"removed,omitempty"`
-	// A voter of the meta range.
+	// It has a replica of the meta range, as every node of the cluster does
+	// once it has joined.
 	Member bool `protobuf:"varint,5,opt,name=member,proto3" json:"member,omitempty"`
 	// The meta range's leader heard from it recently.
 	Live          bool `protobuf:"varint,6,opt,name=live,proto3" json:"live,omitempty"`

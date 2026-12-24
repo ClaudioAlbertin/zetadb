@@ -9,7 +9,7 @@ use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 use zeta_replica::log::InlineWriter;
-use zeta_replica::membership::SLOT_BITS;
+use zeta_replica::membership::{Members, SLOT_BITS};
 use zeta_replica::raft::prelude::{Message, MessageType};
 use zeta_replica::store::Store;
 use zeta_replica::*;
@@ -20,11 +20,7 @@ const KS: &str = "k";
 fn config(id: u64) -> ReplicaConfig {
     ReplicaConfig {
         id,
-        voters: if id < 1 << SLOT_BITS {
-            vec![1, 2, 3]
-        } else {
-            vec![]
-        },
+        members: Members::default(), // Each range's own.
         db: DbOptions {
             memtable_bytes: 4 << 10,
             max_frozen: 2,
@@ -50,9 +46,14 @@ fn config(id: u64) -> ReplicaConfig {
 }
 
 fn open(id: u64, vfs: &SimVfs) -> Store {
+    let members = if id < 1 << SLOT_BITS {
+        Members::voters(vec![1, 2, 3])
+    } else {
+        Members::default()
+    };
     Store::open(
         &config(id),
-        &[0, RANGE],
+        &[(0, members.clone()), (RANGE, members)],
         Arc::new(vfs.clone()),
         Arc::new(vfs.clone()),
         Arc::new(InlineWriter::default()),

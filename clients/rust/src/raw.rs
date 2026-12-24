@@ -44,7 +44,8 @@ pub struct Node {
     pub zone: String,
     /// Removed from the cluster.
     pub removed: bool,
-    /// A voter of the meta range.
+    /// It has a replica of the meta range, as every node of the cluster does
+    /// once it has joined.
     pub member: bool,
     /// The meta range's leader heard from it recently.
     pub live: bool,
@@ -275,8 +276,9 @@ impl Client {
 
     /// Remove nodes from the cluster for good: every range takes their
     /// replicas out and never adds them back, until they are admitted
-    /// again (R-REPL-4b). Refused if the nodes left would not hold a live
-    /// majority. Returns the nodes after the change; their replicas leave
+    /// again (R-REPL-4b). Refused while a range has no
+    /// leader, or if the nodes left would not hold a live majority of the
+    /// cluster or of a range. Returns the nodes after the change; their replicas leave
     /// soon after, one change at a time.
     pub async fn remove_nodes(&self, slots: &[u64]) -> Result<Vec<Node>, Error> {
         self.nodes_call(pb::nodes_request::Action::Remove, slots.to_vec(), "")

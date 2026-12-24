@@ -18,8 +18,9 @@ impl Admin {
 
     /// Remove nodes from the cluster for good: every range takes their
     /// replicas out, one change at a time, and never adds them back until
-    /// they are admitted again. Refused if the nodes left would not hold a
-    /// live majority. Returns the nodes after the change.
+    /// they are admitted again. Refused while a range has no
+    /// leader, or if the nodes left would not hold a live majority of the
+    /// cluster or of a range. Returns the nodes after the change.
     pub async fn remove_nodes(&self, slots: &[u64]) -> Result<Vec<Node>, Error> {
         Ok(self.raw.remove_nodes(slots).await?)
     }

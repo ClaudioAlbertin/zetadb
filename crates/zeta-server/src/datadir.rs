@@ -9,6 +9,7 @@ use std::time::Duration;
 use zeta_core::Error;
 
 use crate::config::Config;
+use crate::join::NODE_FILE;
 use crate::{logwriter, unavailable};
 
 /// `Ack::Memory` (E-0189): a graceful stop waits for the log to be
@@ -141,13 +142,17 @@ pub(crate) fn check_ranges(cfg: &Config) -> Result<(), Error> {
         Err(e) => return Err(unavailable(e)),
     };
     match existing {
-        Some(n) if n != cfg.ranges => Err(Error::InvalidArgument(format!(
-            "the data in {} has {n} ranges, not {}",
-            cfg.data.display(),
-            cfg.ranges
-        ))),
-        Some(_) => Ok(()),
-        None => {
+        // A node that is still to found or join a cluster may be started again
+        // with other settings.
+        Some(n) if n != cfg.ranges && (has_data(cfg) || cfg.data.join(NODE_FILE).exists()) => {
+            Err(Error::InvalidArgument(format!(
+                "the data in {} has {n} ranges, not {}",
+                cfg.data.display(),
+                cfg.ranges
+            )))
+        }
+        Some(n) if n == cfg.ranges => Ok(()),
+        _ => {
             use std::io::Write;
             std::fs::create_dir_all(&cfg.data).map_err(unavailable)?;
             let tmp = cfg.data.join("RANGES.tmp");

@@ -202,7 +202,9 @@ Still to do:
   definitions through their own logs (E-0144). In progress: more nodes
   than replicas ([proposal](proposals/replica-placement.md), T-056). Any
   node can already answer for a range it holds no replica of (E-0256), and
-  clients know which nodes hold each range (E-0258).
+  clients know which nodes hold each range (E-0258). A cluster is founded
+  with each range on `--replication-factor` nodes (E-0259); left are
+  replicas that move as nodes come and go.
   Next: splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
@@ -290,10 +292,9 @@ Still to do:
 - **Operations.**
   - Rebalancing, and leader balancing by zone and load (leaders already
     spread over nodes by a fixed preference, E-0089).
-  - `zeta zone evacuate` (R-HA-5): done while every node holds every
-    range (E-0150), with both `--surviving` and `--to` removing the
-    zone's nodes; with placed replicas (T-056) it must also rebuild the
-    zone's replicas elsewhere.
+  - `zeta zone evacuate` (R-HA-5): done (E-0150), with both
+    `--surviving` and `--to` removing the zone's nodes, but for
+    rebuilding the zone's replicas elsewhere (T-056).
   - Graceful drains.
 - **Interfaces.** Metrics, the status endpoint and the gRPC gateway (R-OBS-*,
   R-WIRE-3, R-WIRE-5). Begun (E-0108): the admin endpoint serves

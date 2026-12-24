@@ -1,6 +1,6 @@
 //! The Zeta server: one node of a cluster of ranges, each its own Raft
-//! group, all fixed when the cluster is created. Every node holds a
-//! replica of every range.
+//! group, all fixed when the cluster is created, on as many nodes as the
+//! replication factor says. The meta range is on every node.
 //!
 //! A request's way through the node (ARCHITECTURE §3):
 //! 1. A connection's task (`net`) reads its frame and starts a task for
@@ -62,6 +62,7 @@ use tokio::sync::Semaphore;
 use zeta_core::lsm::pace::Pacer;
 use zeta_core::{Db, Error, layout};
 use zeta_replica::ReplicaConfig;
+use zeta_replica::membership::{Members, founding_members};
 use zeta_replica::store::Store;
 
 use crate::cross::sweep_stale;
@@ -70,7 +71,7 @@ use crate::datadir::{
     CleanStop, REMOVED_FILE, check_log_dir, check_ranges, forgetful, pair_log_dir, removed_error,
 };
 use crate::export::Exporter;
-use crate::join::{announce, identity};
+use crate::join::{Identity, announce, identity};
 use crate::leads::{Announced, announce_leads};
 use crate::logs::Limiter;
 use crate::net::{accept_connections, spawn_peer};
@@ -138,14 +139,16 @@ impl Server {
         // it decides to found one: listen first (E-0114).
         let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
         let addr = listener.local_addr().map_err(unavailable)?;
-        let id = identity(&cfg, &listener).await?;
-        // A node that founds the cluster creates its ranges with every
-        // slot's first replica as voters; one that joins creates them with
-        // none, and waits to be added (R-REPL-4).
-        let voters = if id == cfg.id {
-            cfg.slots()
-        } else {
-            Vec::new()
+        let Identity { id, founding } = identity(&cfg, &listener).await?;
+        // A node that founds the cluster creates its ranges with their
+        // first members; one that joins creates them with none, and waits to
+        // be added (R-REPL-4).
+        let founded = |r| {
+            if id == cfg.id {
+                founding_members(r, &founding.slots, founding.factor)
+            } else {
+                Members::default()
+            }
         };
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -194,7 +197,7 @@ impl Server {
             }
         })
         .map_err(unavailable)?;
-        let ranges: Vec<u32> = (0..cfg.all_ranges()).collect();
+        let ranges: Vec<_> = (0..cfg.all_ranges()).map(|r| (r, founded(r))).collect();
         // The node's clock for commit timestamps (R-TXN-7): the system
         // clock, in milliseconds.
         let hlc = Arc::new(zeta_core::hlc::Hlc::new(Arc::new(|| {
@@ -208,7 +211,7 @@ impl Server {
         let store = Store::open(
             &ReplicaConfig {
                 id,
-                voters,
+                members: Members::default(), // Each range's own.
                 db: cfg.db.clone(),
                 tuning,
                 seed,
@@ -228,13 +231,14 @@ impl Server {
             .replica(0)
             // Invariant: the store opened every range asked for.
             .expect("range 0 is open")
-            .voters();
+            .conf();
+        let stored = [stored.0, stored.1].concat();
         for &v in &stored {
             if v != id && !cfg.peers.contains_key(&slot_of(v)) {
                 tracing::warn!(
-                    voter = v,
+                    replica = v,
                     node = slot_of(v),
-                    "a voter has no address: this node cannot reach it"
+                    "a member has no address: this node cannot reach it"
                 );
             }
         }
@@ -250,7 +254,7 @@ impl Server {
             });
         let (dbs, gates) = ranges
             .iter()
-            .map(|&r| {
+            .map(|&(r, _)| {
                 // Invariant: the store opened every range asked for.
                 let x = store.replica(r).expect("opened above");
                 (x.db().clone(), x.read_gate())
@@ -263,8 +267,6 @@ impl Server {
         if meta.nodes().get(&cfg.id).is_some_and(|n| n.removed) {
             return Err(removed_error(cfg.id));
         }
-        let mut founders = stored;
-        founders.sort_unstable();
         // The clock of read gates and the pacer.
         let epoch = Instant::now();
         let gauges = Arc::new(metrics::Gauges::new(threads as usize));
@@ -326,7 +328,7 @@ impl Server {
             formed: AtomicBool::new(formed),
             log: writer.clone(),
             recovery: recovery.clone(),
-            founders,
+            founding,
             book: Arc::default(),
             slow_log: Limiter::every(1),
             exporter: exporter.clone(),
@@ -334,8 +336,8 @@ impl Server {
             cfg,
         });
         driver::spawn_threads(&ctx, store, rxs, wake_queued, &peer_tx, single)?;
-        // A joining node keeps telling its peers it is there until it is a
-        // voter in every range (E-0114).
+        // A joining node keeps telling its peers it is there until it is
+        // settled in every range it is to hold (E-0114).
         let announce = (id != slot_of(id)).then(|| tokio::spawn(announce(ctx.clone())));
         // Every node asks its peers now and then whether it was removed:
         // one removed while down hears it from nobody else.

@@ -55,6 +55,10 @@ pub struct Config {
     /// refuses to start on data written with another count. Provisional:
     /// splits (M4) replace it.
     pub ranges: u32,
+    /// How many nodes hold a replica of each range (R-HA-1), or all nodes
+    /// if there are fewer. The cluster is founded with it: give every node
+    /// the same.
+    pub replication_factor: usize,
     /// Replica threads: 0 (the default) for one per core, up to one per
     /// range (R-PERF-4). Not a setting operators see; tests fix it.
     pub replica_threads: u32,
@@ -191,6 +195,11 @@ impl Config {
                 "the trace collector's address is wrong: {why}"
             )));
         }
+        if self.replication_factor == 0 {
+            return Err(Error::InvalidArgument(
+                "the replication factor is at least 1".into(),
+            ));
+        }
         let slots = self.slots();
         if !slots.contains(&self.id) || slots.iter().any(|&s| s == 0 || s != slot_of(s)) {
             return Err(Error::InvalidArgument(format!(
@@ -222,6 +231,7 @@ impl Default for Config {
             tick: Duration::from_millis(100),
             tuning: Tuning::default(),
             ranges: 12,
+            replication_factor: 3,
             replica_threads: 0,
             admin: None,
             changes: true,

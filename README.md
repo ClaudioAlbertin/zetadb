@@ -11,8 +11,8 @@ to be equally practical to self-host on Kubernetes and to offer as a
 managed cloud service.
 
 **Status: early development, not ready for use.** A cluster runs on one
-node or three, with a fixed set of replicated ranges (every node holds a
-copy of each), transactions across them, four read modes served by any
+node or several, with a fixed set of ranges, each replicated on three of
+them, transactions across ranges, four read modes served by any
 fresh-enough replica, change feeds, a Helm chart, and commands to remove
 nodes and evacuate a zone. Ranges do not yet split or move by
 themselves, and there are no backups. See [ROADMAP.md](ROADMAP.md).

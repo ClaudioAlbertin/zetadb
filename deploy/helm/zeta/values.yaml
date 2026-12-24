@@ -6,10 +6,15 @@ storage:
   className: ""
   size: 10Gi
 
-# Nodes in the cluster: 3 replicates every range three times. It may grow
-# (each new node joins every range, and the pods restart one at a time to
-# learn its address) but not shrink.
+# Nodes in the cluster. It may grow (the pods restart one at a time to learn
+# the new node's address) but not shrink.
 replicas: 3
+
+# On how many nodes each range is kept, or on all of them if there are fewer;
+# fixed when the cluster is created. With more nodes than that, the ranges are
+# spread over them, for now only when the cluster is created: a node added
+# later holds data only if ranges are on too few nodes.
+replicationFactor: 3
 
 # Ranges that keyspaces are spread over, fixed when the cluster is created
 # (provisional, until ranges split by themselves). Zeta's own meta range,
@@ -44,8 +49,8 @@ image:
 
 resources: {}
 
-# How strictly pods spread over zones and nodes. DoNotSchedule keeps at
-# most one replica per zone (R-HA-1); a single-zone or single-node test
+# How strictly pods spread over zones and nodes. DoNotSchedule keeps
+# them even, with at most one pod per node; a single-zone or single-node test
 # cluster needs ScheduleAnyway.
 spread:
   zones: DoNotSchedule

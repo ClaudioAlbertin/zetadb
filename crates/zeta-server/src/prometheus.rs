@@ -410,9 +410,9 @@ type RangeMetric<'a> = (
     &'a dyn Fn(usize) -> Option<Value>,
 );
 
-/// Each range's state on this node. The number of ranges is fixed when the
-/// cluster is created, one unless asked otherwise, so a series for each is
-/// affordable.
+/// The state of each range this node holds, and who leads the others. The
+/// number of ranges is fixed when the cluster is created, so a series for each
+/// is affordable.
 fn ranges(ctx: &Ctx, page: &mut Page) {
     let wall_ms = crate::cross::now_ms();
     let leads = |r: usize| ctx.leads(r as u32);
@@ -444,7 +444,7 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
             "zeta_range_has_leader",
             Gauge,
             "Whether this node knows a leader of the range. Without one it takes no writes.",
-            &|r| flag(ctx.leaders[r].load(Ordering::Relaxed) != 0),
+            &|r| flag(ctx.leader(r as u32) != 0),
         ),
         (
             "zeta_range_is_leader",
@@ -534,6 +534,10 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
     for (name, kind, help, get) in metrics {
         page.family(name, kind, help);
         for r in 0..ctx.dbs.len() {
+            // The rest says nothing of a range that is only on other nodes.
+            if name != "zeta_range_has_leader" && !ctx.is_member(r as u32) {
+                continue;
+            }
             if let Some(v) = get(r) {
                 page.sample(&[("range", &r)], v);
             }

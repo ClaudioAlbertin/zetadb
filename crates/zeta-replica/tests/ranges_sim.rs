@@ -2,7 +2,8 @@
 //! sharing each node's engine and log ([`zeta_replica::store::Store`],
 //! R-STOR-5, step M2 of proposals/multi-raft.md).
 //!
-//! Three nodes hold three ranges each. Every range has a keyspace of the
+//! Three nodes hold every range each, or five nodes hold three of each
+//! range's replicas (R-HA-1). Every range has a keyspace of the
 //! same name, so the same name has a different id in each. Clients read
 //! and overwrite a few keys per range while the network delays, drops,
 //! duplicates and partitions messages, and nodes crash with torn and lost
@@ -42,11 +43,13 @@ use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 use zeta_proto::ipb;
 use zeta_replica::log::{LogJob, LogWriter};
+use zeta_replica::membership::{Members, founding_members};
 use zeta_replica::raft::prelude::Message;
 use zeta_replica::store::Store;
 use zeta_replica::*;
 
-const NODES: u64 = 3;
+/// Nodes that hold a replica of each range, except range 0: all vote there.
+const FACTOR: usize = 3;
 /// Range 0 holds keyspaces here like the others, unlike a cluster's meta
 /// range (R-PART-6): to this crate it is a range like any.
 const RANGES: [u32; 3] = [0, 1, 5];
@@ -178,7 +181,7 @@ fn set_retention(store: &mut Store, seed: u64, id: u64) {
 fn config(id: u64, seed: u64, clock: &Clock) -> ReplicaConfig {
     ReplicaConfig {
         id,
-        voters: (1..=NODES).collect(),
+        members: Members::default(), // Each range's own.
         // Tiny memtables, so freezes and flushes happen all the time.
         db: DbOptions {
             memtable_bytes: 4 << 10,
@@ -204,6 +207,15 @@ fn config(id: u64, seed: u64, clock: &Clock) -> ReplicaConfig {
         hlc: node_hlc(clock, seed, id),
         ack: zeta_replica::Ack::Disk,
     }
+}
+
+/// Each range and the members it is founded with, in a cluster of `nodes`.
+fn founded(nodes: u64) -> Vec<(u32, Members)> {
+    let slots = (1..=nodes).collect();
+    ALL_RANGES
+        .iter()
+        .map(|&r| (r, founding_members(r, &slots, FACTOR)))
+        .collect()
 }
 
 /// Log writes completed at moments the simulation picks (E-0048); lost or
@@ -462,8 +474,14 @@ struct Sim {
 
 impl Sim {
     fn new(seed: u64) -> Sim {
+        Sim::of(FACTOR as u64, seed)
+    }
+
+    /// A cluster of `nodes` nodes.
+    fn of(nodes: u64, seed: u64) -> Sim {
+        let count = nodes;
         let clock: Clock = Arc::new(AtomicU64::new(WALL_START_MS));
-        let nodes = (1..=NODES)
+        let nodes = (1..=count)
             .map(|id| {
                 let vfs = SimVfs::new();
                 let log_vfs = if seed.is_multiple_of(2) {
@@ -474,7 +492,7 @@ impl Sim {
                 let writer = Arc::new(QueueWriter::default());
                 let mut store = Store::open(
                     &config(id, seed, &clock),
-                    &ALL_RANGES,
+                    &founded(count),
                     Arc::new(vfs.clone()),
                     Arc::new(log_vfs.clone()),
                     writer.clone(),
@@ -497,7 +515,7 @@ impl Sim {
             .flat_map(|r| std::iter::repeat_n(*r, CLIENTS_PER_RANGE))
             .map(|range| Client {
                 range,
-                guess: rng.range(1, NODES + 1),
+                guess: rng.range(1, count + 1),
                 waiting: None,
                 next_at: 0,
                 session: 0,
@@ -539,6 +557,18 @@ impl Sim {
         }
     }
 
+    /// How many nodes there are.
+    fn count(&self) -> u64 {
+        self.nodes.len() as u64
+    }
+
+    /// The nodes holding a replica of `range`.
+    fn holders(&self, range: u32) -> Vec<u64> {
+        let all = founded(self.count());
+        let of = all.into_iter().find(|(r, _)| *r == range);
+        of.expect("a range of the cluster").1.voters
+    }
+
     fn cut(&self, a: u64, b: u64) -> bool {
         matches!(self.isolated, Some((n, until)) if self.now < until && (a == n || b == n))
     }
@@ -567,6 +597,7 @@ impl Sim {
     /// Let node `id` do all pending work and route what it produced.
     fn process(&mut self, id: u64) {
         let seed = self.seed;
+        let nodes: Vec<u64> = (1..=self.nodes.len() as u64).collect();
         let Some(store) = self.store(id) else { return };
         let mut outs = Vec::new();
         for (r, mut x) in store.replicas_mut() {
@@ -577,7 +608,7 @@ impl Sim {
         store
             .maintain()
             .unwrap_or_else(|e| panic!("seed {seed}: node {id}: {e}"));
-        let transfers = store.balance() as u64;
+        let transfers = store.balance(&nodes) as u64;
         // The freeze rule must not let the shared memtable grow without
         // bound (one pass's writes past twice its size, at most).
         let e = store.engine();
@@ -628,7 +659,7 @@ impl Sim {
     }
 
     fn answered(&mut self, t: Token, res: Result<Option<u64>, Error>) {
-        let now = self.now;
+        let (now, count) = (self.now, self.count());
         let Some(c) = self
             .clients
             .iter_mut()
@@ -671,7 +702,7 @@ impl Sim {
             }
             Err(e) => {
                 if matches!(e, Error::NotLeader { .. }) {
-                    c.guess = node % NODES + 1;
+                    c.guess = node % count + 1;
                 }
                 // A failed read is left out; a failed write may have
                 // happened, unless the replica refused it outright.
@@ -684,14 +715,14 @@ impl Sim {
 
     fn start_requests(&mut self) {
         for c in 0..self.clients.len() {
-            let now = self.now;
+            let (now, count) = (self.now, self.count());
             let cl = &mut self.clients[c];
             if let Some((_, _, deadline, _, _)) = cl.waiting {
                 if now >= deadline {
                     // Unknown outcome: a write stays in the history with no
                     // return; a read is left out.
                     let (_, node, _, h, _) = cl.waiting.take().unwrap();
-                    cl.guess = node % NODES + 1;
+                    cl.guess = node % count + 1;
                     if matches!(
                         self.history[&(self.places[h].0, self.places[h].1)][self.places[h].2].input,
                         RegOp::Get
@@ -815,13 +846,13 @@ impl Sim {
             return;
         }
         if self.isolated.is_none_or(|(_, until)| self.now >= until) && self.rng.chance(1, 1500) {
-            let n = self.rng.range(1, NODES + 1);
+            let n = self.rng.range(1, self.count() + 1);
             self.isolated = Some((n, self.now + self.rng.range(100, 800)));
         }
         if self.rng.chance(1, 1200) {
-            let i = self.rng.below(NODES as usize);
+            let i = self.rng.below(self.nodes.len());
             let up = self.nodes.iter().filter(|n| n.store.is_some()).count();
-            if self.nodes[i].store.is_some() && up == NODES as usize {
+            if up == self.nodes.len() {
                 self.crashes += 1;
                 let id = i as u64 + 1;
                 for m in &mut self.moves {
@@ -859,6 +890,7 @@ impl Sim {
     }
 
     fn restart_due(&mut self) {
+        let founded = founded(self.count());
         for i in 0..self.nodes.len() {
             let n = &mut self.nodes[i];
             if n.store.is_none() && (self.now >= n.restart_at || !self.faults) {
@@ -868,7 +900,7 @@ impl Sim {
                 n.store = Some(
                     Store::open(
                         &cfg,
-                        &ALL_RANGES,
+                        &founded,
                         Arc::new(n.vfs.clone()),
                         Arc::new(n.log_vfs.clone()),
                         n.writer.clone(),
@@ -889,7 +921,7 @@ impl Sim {
         self.restart_due();
         self.faults_step();
         if self.now.is_multiple_of(TICK_MS) {
-            for id in 1..=NODES {
+            for id in 1..=self.count() {
                 let fresh = self.fresh;
                 if let Some(s) = self.store(id) {
                     for (_, mut x) in s.replicas_mut() {
@@ -923,7 +955,7 @@ impl Sim {
                 NetMsg::Peer(m) => x.step_peer(m),
             }
         }
-        for id in 1..=NODES {
+        for id in 1..=self.count() {
             let i = (id - 1) as usize;
             let Some(store) = self.nodes[i].store.as_ref() else {
                 continue;
@@ -955,7 +987,7 @@ impl Sim {
         }
         let c = self.rng.below(self.clients.len());
         let key = self.rng.below(KEYS as usize) as u64;
-        let id = self.rng.range(1, NODES + 1);
+        let id = self.rng.range(1, self.count() + 1);
         let (range, session) = (self.clients[c].range, self.clients[c].session);
         // Mostly `session`; else `bounded` by up to 1.5 s of the clock, or
         // `as_of` a timestamp near the replica's resolved one, either side.
@@ -1101,7 +1133,7 @@ impl Sim {
             .find(|&k| !c.feeds[k].done)
             .unwrap();
         c.next = i + 1;
-        let node = self.rng.range(1, NODES + 1);
+        let node = self.rng.range(1, self.count() + 1);
         let limit = self.rng.range(1, 8) as u32;
         let f = &c.feeds[i];
         let req = ChangesRequest {
@@ -1175,7 +1207,7 @@ impl Sim {
         let seed = self.seed;
         for (i, f) in c.feeds.iter().enumerate() {
             let mut want = None;
-            for id in 1..=NODES {
+            for id in self.holders(f.range) {
                 let Some(x) = self.store(id).and_then(|s| s.replica(f.range)) else {
                     continue;
                 };
@@ -1255,7 +1287,7 @@ impl Sim {
 
     /// The node leading `range`, if one is up and leads it.
     fn leader(&mut self, range: u32) -> Option<u64> {
-        (1..=NODES).find(|id| {
+        (1..=self.count()).find(|id| {
             self.store(*id)
                 .and_then(|s| s.replica(range))
                 .is_some_and(|x| x.is_leader())
@@ -1319,7 +1351,7 @@ impl Sim {
         if !self.clients_on || active >= TRANSFERS || !self.rng.chance(1, 20) {
             return;
         }
-        let node = self.rng.range(1, NODES + 1);
+        let node = self.rng.range(1, self.count() + 1);
         if self.store(node).is_none() {
             return;
         }
@@ -1539,7 +1571,7 @@ impl Sim {
                     continue;
                 }
                 let propose = self.now.is_multiple_of(50);
-                for id in 1..=NODES {
+                for id in self.holders(*r) {
                     let Some(mut x) = self.store(id).and_then(|s| s.replica_mut(*r)) else {
                         continue;
                     };
@@ -1603,8 +1635,8 @@ impl Sim {
     }
 }
 
-fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
-    let mut sim = Sim::new(seed);
+fn run(nodes: u64, seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
+    let mut sim = Sim::of(nodes, seed);
     sim.create_schema();
     sim.clients_on = true;
     sim.consumer = Some(Consumer::new());
@@ -1622,13 +1654,15 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     for _ in 0..500 {
         sim.step();
     }
-    let ctx = format!("seed {seed}");
+    let ctx = format!("{nodes} nodes, seed {seed}");
     check_transfers(&mut sim, &ctx);
     // The feed consumer catches up with every write, checked against the
     // database at each watermark on the way (R-VER-7).
     let goal = RANGES
         .iter()
-        .flat_map(|r| (1..=NODES).map(move |id| (*r, id)))
+        .flat_map(|r| sim.holders(*r).into_iter().map(move |id| (*r, id)))
+        .collect::<Vec<_>>()
+        .into_iter()
         .map(|(r, id)| sim.store(id).unwrap().replica(r).unwrap().db().commit_ts())
         .max()
         .unwrap();
@@ -1656,7 +1690,7 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     // retention their own leaders proposed with (R-CDC-5).
     for r in RANGES {
         let mut seen: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        for id in 1..=NODES {
+        for id in sim.holders(r) {
             let x = sim.store(id).unwrap().replica(r).unwrap();
             let markers: Vec<u64> = [KS.to_string(), acct_ks(r)]
                 .iter()
@@ -1673,7 +1707,7 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
         }
     }
     for r in ALL_RANGES {
-        for id in 1..=NODES {
+        for id in sim.holders(r) {
             let x = sim.store(id).unwrap().replica(r).unwrap();
             let resolved = x.db().resolved_ts().unwrap();
             // The change feed matches the records, cross-range parts
@@ -1697,17 +1731,18 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
             );
         }
     }
-    // Settled, every range is led by its preferred node: voter r mod 3 in
-    // id order (R-PART-3).
+    // Settled, every range is led by its preferred node: the first it was
+    // founded on (R-PART-3).
     for r in ALL_RANGES {
-        let want = 1 + u64::from(r) % NODES;
+        let want = 1 + u64::from(r) % sim.count();
+        assert!(sim.holders(r).contains(&want));
         let led = sim.store(want).unwrap().replica(r).unwrap().is_leader();
         assert!(led, "{ctx}: range {r} is not led by node {want}");
     }
     // The shared log stays bounded, the quiet range included: the ranges
     // keep at most their limits' worth of entries (twice, for snapshot
     // fetches and lagging followers), in a few segments.
-    for id in 1..=NODES {
+    for id in 1..=sim.count() {
         use zeta_core::vfs::Vfs;
         let segments = sim.nodes[(id - 1) as usize]
             .log_vfs
@@ -1740,7 +1775,7 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
         // timestamp (E-0130), so wait for a moment when every replica has
         // applied the same entries before comparing them.
         for _ in 0..1_000 {
-            let applied: Vec<_> = (1..=NODES)
+            let applied: Vec<_> = (sim.holders(r).into_iter())
                 .map(|id| sim.store(id).unwrap().replica(r).unwrap().applied())
                 .collect();
             if applied.windows(2).all(|w| w[0] == w[1]) {
@@ -1749,7 +1784,7 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
             sim.step();
         }
         let mut first: Option<(Applied, Vec<Option<u64>>)> = None;
-        for id in 1..=NODES {
+        for id in sim.holders(r) {
             let x = sim.store(id).unwrap().replica(r).unwrap();
             installs += x.snapshots_installed();
             let vals: Vec<Option<u64>> = (0..KEYS)
@@ -1783,7 +1818,7 @@ fn run(seed: u64) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     // as the history still holds it (R-CONS-4).
     let mut rechecked = 0;
     for (r, k, ts, v) in std::mem::take(&mut sim.snapshots) {
-        for id in 1..=NODES {
+        for id in sim.holders(r) {
             let x = sim.store(id).unwrap().replica(r).unwrap();
             let Ok(at) = x.db().at(ts) else { continue };
             let got = at
@@ -1887,7 +1922,7 @@ fn an_idle_range_deletes_what_has_expired() {
             for _ in 0..100 {
                 sim.step();
             }
-            for id in 1..=NODES {
+            for id in sim.holders(range) {
                 assert_eq!(stored(&mut sim, id), 0, "{ctx}: on node {id}");
             }
         }
@@ -1911,7 +1946,7 @@ fn an_idle_range_purges_a_burst_of_deletions() {
         }
         let range = RANGES[1];
         let leader = sim.leader(range).expect("a settled range has a leader");
-        for id in 1..=NODES {
+        for id in sim.holders(range) {
             let store = sim.store(id).unwrap();
             store.replica_mut(range).unwrap().set_cdc_retention(1_000);
         }
@@ -1962,7 +1997,7 @@ fn an_idle_range_purges_a_burst_of_deletions() {
             sim.step();
         }
         let mut applied = Vec::new();
-        for id in 1..=NODES {
+        for id in sim.holders(range) {
             assert_eq!(markers(&mut sim, id), 0, "{ctx}: on node {id}");
             let x = sim.store(id).unwrap().replica(range).unwrap();
             assert!(!x.db().purge_behind(), "{ctx}: on node {id}");
@@ -1994,12 +2029,9 @@ fn check_transfers(sim: &mut Sim, ctx: &str) {
     }
     for (k, m) in sim.moves.iter().enumerate() {
         let anchor = m.moves[0].0;
-        let x = sim.nodes[0]
-            .store
-            .as_ref()
-            .unwrap()
-            .replica(anchor)
-            .unwrap();
+        let id = sim.holders(anchor)[0];
+        let store = sim.nodes[(id - 1) as usize].store.as_ref();
+        let x = store.unwrap().replica(anchor).unwrap();
         let log = x
             .db()
             .get(&acct_ks(anchor), &tuple![LOG_PK + k as u64])
@@ -2019,8 +2051,8 @@ fn check_transfers(sim: &mut Sim, ctx: &str) {
         }
         recorded.push(done);
     }
-    for id in 1..=NODES {
-        for r in RANGES {
+    for r in RANGES {
+        for id in sim.holders(r) {
             let x = sim.store(id).unwrap().replica(r).unwrap();
             assert_eq!(
                 x.db().lock_count(),
@@ -2045,10 +2077,21 @@ fn check_transfers(sim: &mut Sim, ctx: &str) {
 // spec: R-STOR-5, R-VER-2, R-VER-3, R-HA-1, R-TXN-6, R-API-9
 #[test]
 fn ranges_sharing_nodes_stay_consistent_under_faults() {
+    stay_consistent_under_faults(3, 16);
+}
+
+/// The same with more nodes than each range has replicas.
+// spec: R-HA-1, R-REPL-4c, R-VER-2, R-VER-3, R-TXN-6
+#[test]
+fn ranges_on_some_of_the_nodes_stay_consistent_under_faults() {
+    stay_consistent_under_faults(5, 16);
+}
+
+fn stay_consistent_under_faults(nodes: u64, runs: u64) {
     let (mut installs, mut crashes, mut ops, mut transfers) = (0, 0, 0, 0);
     let mut stats: BTreeMap<&'static str, u64> = BTreeMap::new();
-    for seed in seeds(16) {
-        let (i, c, o, t, st) = run(seed);
+    for seed in seeds(runs) {
+        let (i, c, o, t, st) = run(nodes, seed);
         for (k, v) in st {
             *stats.entry(k).or_default() += v;
         }

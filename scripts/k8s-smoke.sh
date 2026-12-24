@@ -142,8 +142,8 @@ h upgrade zeta deploy/helm/zeta --reuse-values --set replicas=4 --wait --timeout
   fail "growing the cluster"
 k rollout status statefulset zeta --timeout=5m >/dev/null || fail "rollout after growing"
 members=$(status zeta-0 | awk '/^range  voters/ {t = 1; next} t && NF == 0 {exit} t {print NF - 1}' | sort -u)
-[[ "$members" == 4 ]] || fail "ranges do not have four voters: $(status zeta-0)"
-say "   four voters in every range after $(($(date +%s) - since))s"
+[[ "$members" == 3 ]] || fail "ranges do not have three voters: $(status zeta-0)"
+say "   ready, with three voters in every range, after $(($(date +%s) - since))s"
 bench_running
 
 say "waiting for the load to finish"

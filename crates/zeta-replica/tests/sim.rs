@@ -145,7 +145,7 @@ impl NetMsg {
 // A node's Raft id: its slot (1..=NODES), plus how many times its disks
 // were wiped as its incarnation ([`slot_of`]). A wiped node comes back as
 // a new replica that joins the group (E-0113), as the server's nodes do.
-use zeta_replica::membership::{SLOT_BITS, must_hand_off, plan_member_change, slot_of};
+use zeta_replica::membership::{Members, SLOT_BITS, must_hand_off, plan_member_change, slot_of};
 
 /// Seeds that run with `Ack::Memory` (E-0185).
 fn acks_memory(seed: u64) -> bool {
@@ -156,10 +156,10 @@ fn config(id: u64, seed: u64, ack: zeta_replica::Ack) -> ReplicaConfig {
     ReplicaConfig {
         id,
         // A wiped node joins with no configuration of its own.
-        voters: if id == slot_of(id) {
-            (1..=NODES).collect()
+        members: if id == slot_of(id) {
+            Members::voters((1..=NODES).collect())
         } else {
-            Vec::new()
+            Members::default()
         },
         // Tiny memtables and cache, so flushes, merges and evictions happen
         // all the time.
@@ -1253,6 +1253,8 @@ impl Sim {
             return;
         }
         let change = plan_member_change(
+            1, // One like any other, on every node.
+            NODES as usize,
             &voters,
             &learners,
             view,

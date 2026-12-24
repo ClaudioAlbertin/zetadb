@@ -1,7 +1,7 @@
 //! A replica thread: it owns the replicas of some of the node's ranges,
 //! takes inputs from its queue, and routes what the replicas put out.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc as smpsc};
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ use crate::cross::now_ms;
 use crate::ctx::{Ctx, Members, PeerBook};
 use crate::datadir::{REMOVED_FILE, Recovery, write_file};
 use crate::join::ANNOUNCE_TTL;
-use crate::leads::Announced;
+use crate::leads::{Announced, spares};
 use crate::logs::Limiter;
 use crate::net::{Peer, PeerMsg};
 use crate::queue::{Admission, Answer, Input, ReplyTx, Times};
@@ -70,6 +70,10 @@ struct Driver {
     /// This node's replica of the meta range, whose directory the ranges
     /// this thread leads install from (R-PART-6).
     meta: Arc<Db>,
+    /// The cluster's nodes, the meta range's members, by slot.
+    nodes: Vec<u64>,
+    /// The last removal of nodes proposed; done once it is not `waiting`.
+    removing: Option<Token>,
     /// Each range's last install proposed: after how many installs, and
     /// when.
     installs: HashMap<u32, (u64, Instant)>,
@@ -194,6 +198,8 @@ impl Driver {
             heard: HashMap::new(),
             marked_removed: false,
             meta: ctx.dbs[layout::META_RANGE as usize].clone(),
+            nodes: Vec::new(),
+            removing: None,
             installs: HashMap::new(),
             single,
             waiting: HashMap::new(),
@@ -291,7 +297,7 @@ impl Driver {
                 self.hand_off();
             } else {
                 // Spread range leaders over the nodes (R-PART-3).
-                self.store.balance();
+                self.store.balance(&self.nodes);
                 self.reconcile();
                 self.install_catalogs();
             }
@@ -346,6 +352,16 @@ impl Driver {
             .map(|(slot, (id, _))| (*slot, *id))
             .collect();
         let removed = self.meta.removed_nodes();
+        {
+            let meta = &self.status[layout::META_RANGE as usize].members;
+            // Invariant: no code panics while holding this lock.
+            let meta = meta.lock().expect("members lock poisoned");
+            self.nodes.clear();
+            self.nodes
+                .extend(meta.0.iter().chain(&meta.1).map(|&v| slot_of(v)));
+        }
+        self.nodes.sort_unstable();
+        self.nodes.dedup();
         let retention = self.cdc_retention.load(Ordering::Relaxed);
         if !self.marked_removed && removed.contains(&self.cfg.id) {
             match write_file(&self.cfg.data, REMOVED_FILE, "removed from the cluster\n") {
@@ -370,7 +386,9 @@ impl Driver {
             let me = x.id();
             x.set_cdc_retention(retention);
             let (voters, learners) = x.conf();
-            let settled = voters.contains(&me)
+            // Not every node votes in the meta range.
+            let learns = range == layout::META_RANGE && learners.contains(&me);
+            let settled = (voters.contains(&me) || learns)
                 && !voters
                     .iter()
                     .chain(&learners)
@@ -451,6 +469,8 @@ impl Driver {
             let last = x.last_index();
             let addrs = &self.addrs;
             if let Some(c) = plan_member_change(
+                range,
+                self.cfg.replication_factor,
                 &voters,
                 &learners,
                 &announced,
@@ -594,6 +614,9 @@ impl Driver {
             Input::Nodes(range, req, reply) => match self.node_change(range, req) {
                 Ok(c) => {
                     let t = self.token(Waiter::Write(reply, Instant::now()));
+                    if matches!(c, NodeChange::Remove(_)) {
+                        self.removing = Some(t);
+                    }
                     self.propose(range, Proposal::Nodes(t, c));
                 }
                 Err(e) => {
@@ -636,10 +659,12 @@ impl Driver {
         }
     }
 
-    /// The change a node request asks of the table of nodes, checked
-    /// against it and, for a removal, against the meta range's voters as
-    /// this leader sees them (R-REPL-4b): the nodes left must hold a live
-    /// majority. A follower checks nothing: its proposal fails anyway.
+    /// The change a node request asks of the table of nodes, checked against
+    /// it. A removal must leave the cluster working (R-REPL-4b): most of the
+    /// nodes left must be live, most of those that vote in the meta range, and
+    /// most of those that hold each other range, by what its leader announced.
+    /// Without a live leader a range has no majority, or nobody knows. A
+    /// follower checks nothing: its proposal fails anyway.
     fn node_change(&mut self, range: u32, req: pb::NodesRequest) -> Result<NodeChange, Error> {
         use pb::nodes_request::Action;
         if req.slots.len() > zeta_core::db::MAX_NODE_CHANGE {
@@ -649,6 +674,7 @@ impl Driver {
         let now = Instant::now();
         let window = self.live_window();
         let heard = self.heard.clone();
+        let removing = self.removing.is_some_and(|t| self.waiting.contains_key(&t));
         let x = self.replica(range);
         let me = x.id();
         let action = req.action();
@@ -705,30 +731,59 @@ impl Driver {
         }) {
             return Err(Error::InvalidArgument(format!("there is no node {s}")));
         }
+        // Its nodes are not in the table yet, so the checks would miss them.
+        if removing {
+            return Err(Error::InvalidArgument(
+                "other nodes are being removed just now; try again".into(),
+            ));
+        }
         let gone = |v: u64| {
             let s = slot_of(v);
             remove.contains(&s) || table.get(&s).is_some_and(|n| n.removed)
         };
-        let left = voters.iter().filter(|&&v| !gone(v)).count();
-        let live = voters
+        let live = |v: u64| {
+            v == me
+                || heard
+                    .get(&v)
+                    .is_some_and(|t| now.duration_since(*t) < window)
+        };
+        // Of the nodes these replicas are on, those left and those live.
+        let left = |ids: &[u64]| -> (usize, usize) {
+            let mut nodes = BTreeMap::<u64, bool>::new();
+            for &v in ids.iter().filter(|&&v| !gone(v)) {
+                *nodes.entry(slot_of(v)).or_default() |= live(v);
+            }
+            (nodes.len(), nodes.values().filter(|l| **l).count())
+        };
+        // Every node is a member of the meta range, whose leader this is.
+        let everyone = [voters.clone(), learners].concat();
+        let up: BTreeSet<u64> = everyone
             .iter()
-            .filter(|&&v| {
-                !gone(v)
-                    && (v == me
-                        || heard
-                            .get(&v)
-                            .is_some_and(|t| now.duration_since(*t) < window))
-            })
-            .count();
-        if left == 0 {
-            return Err(Error::InvalidArgument(
-                "that would remove every node of the cluster".into(),
-            ));
+            .filter(|&&v| live(v))
+            .map(|&v| slot_of(v))
+            .collect();
+        for (ids, of) in [
+            (everyone, "nodes"),
+            (voters, "nodes that vote in the meta range"),
+        ] {
+            let (left, live) = left(&ids);
+            if left == 0 {
+                return Err(Error::InvalidArgument(format!(
+                    "that would remove all {of} of the cluster"
+                )));
+            }
+            if live * 2 <= left {
+                return Err(Error::InvalidArgument(format!(
+                    "that would leave {live} live of {left} {of}, not a majority"
+                )));
+            }
         }
-        if live * 2 <= left {
-            return Err(Error::InvalidArgument(format!(
-                "that would leave {live} live of {left} nodes, not a majority"
-            )));
+        drop(x);
+        for r in 1..self.cfg.all_ranges() {
+            let leader = self.announced.leader(r, now);
+            let (holders, silent) = self.announced.voting(r);
+            let up: BTreeSet<u64> = up.difference(&silent).copied().collect();
+            spares(r, &holders, up.contains(&leader), &remove, gone, &up)?;
         }
         Ok(NodeChange::Remove(remove))
     }

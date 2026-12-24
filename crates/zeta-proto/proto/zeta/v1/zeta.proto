@@ -446,8 +446,9 @@ message NodesRequest {
     // List the nodes; changes nothing.
     LIST = 0;
     // Remove the nodes `slots` names: every range takes their replicas
-    // out and never adds them back. Refused if the nodes left would not
-    // hold a live majority.
+    // out and never adds them back. Refused while a range has no leader,
+    // or if the nodes left would not hold a live majority of the cluster or
+    // of a range.
     REMOVE = 1;
     // Admit the removed nodes `slots` names again.
     ADMIT = 2;
@@ -474,7 +475,8 @@ message Node {
   string zone = 3;
   // Removed from the cluster.
   bool removed = 4;
-  // A voter of the meta range.
+  // It has a replica of the meta range, as every node of the cluster does
+  // once it has joined.
   bool member = 5;
   // The meta range's leader heard from it recently.
   bool live = 6;

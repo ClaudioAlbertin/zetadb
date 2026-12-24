@@ -1,17 +1,21 @@
 {{- $name := include "zeta.fullname" . -}}
-{{- /* The voters are derived from the cluster's size, so it cannot change
-       once the cluster exists (R-K8S-2); neither can the range count. */ -}}
+{{- /* The first voters are derived from the cluster's size (R-K8S-2). The
+       range count and the replication factor are fixed. */ -}}
 {{- $existing := lookup "apps/v1" "StatefulSet" .Release.Namespace $name -}}
 {{- if $existing -}}
 {{- $was := index ($existing.metadata.annotations | default dict) "zeta.dev/cluster-size" | default "" -}}
-{{- /* A cluster grows: each new node joins every range (R-REPL-4). It
-       does not shrink: no node leaves the ranges' members. */ -}}
+{{- /* A cluster grows (R-REPL-4). It does not shrink: the chart cannot
+       tell whether the nodes were removed from it (T-068). */ -}}
 {{- if and $was (lt (int .Values.replicas) (int $was)) -}}
 {{- fail (printf "the cluster has replicas=%s; it can grow but not shrink" $was) -}}
 {{- end -}}
 {{- $ranges := index ($existing.metadata.annotations | default dict) "zeta.dev/ranges" | default "" -}}
 {{- if and $ranges (ne $ranges (toString .Values.ranges)) -}}
 {{- fail (printf "the cluster was created with ranges=%s; it cannot change" $ranges) -}}
+{{- end -}}
+{{- $factor := index ($existing.metadata.annotations | default dict) "zeta.dev/replication-factor" | default "" -}}
+{{- if and $factor (ne $factor (toString .Values.replicationFactor)) -}}
+{{- fail (printf "the cluster was created with replicationFactor=%s; it cannot change" $factor) -}}
 {{- end -}}
 {{- end -}}
 apiVersion: apps/v1
@@ -23,6 +27,7 @@ metadata:
   annotations:
     zeta.dev/cluster-size: {{ .Values.replicas | quote }}
     zeta.dev/ranges: {{ .Values.ranges | quote }}
+    zeta.dev/replication-factor: {{ .Values.replicationFactor | quote }}
 spec:
   serviceName: {{ $name }}-peers
   replicas: {{ .Values.replicas }}
@@ -87,6 +92,8 @@ spec:
             - /data
             - --ranges
             - {{ .Values.ranges | quote }}
+            - --replication-factor
+            - {{ .Values.replicationFactor | quote }}
             - --changes
             - {{ ternary "on" "off" .Values.changes | quote }}
             {{- with .Values.cdcRetention }}

@@ -1078,9 +1078,14 @@ The system tolerates, with no data loss:
   `proposals/multi-raft.md`, E-0084). Until R-PART-2:
   - **Count.** A cluster has a fixed number of ranges for keyspaces, set
     when it is created (default 12), and the meta range beside them
-    (R-PART-6). Every node holds a replica of every range, each
-    range its own Raft group. A node refuses to start on data written with
+    (R-PART-6). Each range is its own Raft group, on as many nodes as
+    the replication factor says (R-HA-1). A node refuses to start on data written with
     another count.
+  - **First replicas** (E-0259). Range r is founded on consecutive nodes,
+    in the order of their slots, starting with the one at place r modulo
+    their number. The nodes that found a cluster do not know each other's
+    zones yet, so until replicas move (T-056) R-HA-1's rule about zones
+    does not hold for them.
   - **Placement.** A keyspace lives wholly in one range, which the meta
     range chooses when the keyspace is created (R-PART-6). Its records,
     index entries and catalog entry are in that range, so a write never
@@ -1101,8 +1106,10 @@ The system tolerates, with no data loss:
     (R-API-6): a client registers a session in each range it writes to.
     Versions are unique and increasing per record (R-DATA-2), counted per
     range, and not comparable across ranges.
-  - **Leaders.** Range r's preferred leader is voter r modulo the voter
-    count, in id order, so leaders spread evenly over nodes (R-PART-3).
+  - **Leaders.** Range r's preferred leader is the voter on the node at
+    place r modulo the number of nodes, in the order of their slots, or else
+    on the next node after it that has one, so leaders spread evenly over
+    nodes (R-PART-3).
     A leader that has held a range for three election timeouts hands it
     to the preferred node once that node is active and has the whole
     log. Zones are not considered yet.
@@ -1112,6 +1119,11 @@ The system tolerates, with no data loss:
   keyspace's definition (its id, indexes and change-feed setting) and so
   the range it lives in. It never holds a keyspace itself. There is one
   meta range, and it never splits.
+  - **Members** (E-0259). Every node has a replica of the meta range. Up to
+    five of them vote, or as many as the replication factor if that is more;
+    the others are learners. One of those becomes a voter when there are too
+    few, but none if that made an even number of three or more: it would
+    only make each majority larger. A removal can leave an even number.
   - **Schema changes** go to the meta range, and nowhere else. Creating
     a keyspace places it in the range that holds the fewest keyspaces,
     the lowest-numbered on a tie, and gives it the next id of that
@@ -1134,7 +1146,9 @@ The system tolerates, with no data loss:
 
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 
-- **R-HA-1** Replication factor 3 by default, placed so that **every zone
+- **R-HA-1** Replication factor 3 by default (`--replication-factor`), or a
+  replica on every node of a smaller cluster. It is fixed when the cluster is
+  created, for now (T-056): a node refuses to start with another. Placed so that **every zone
   holds at most one replica** of each range. A write is acknowledged only after
   a majority of replicas has made it durable. Losing one zone therefore loses
   no acknowledged write: **RPO = 0**. (The opt-in relaxed durability of
@@ -1171,26 +1185,36 @@ The system tolerates, with no data loss:
     peers, by which they reach it) plus an incarnation: 0 for the nodes
     that create the cluster, a random one for a node that joins it. A
     node records its identity in its data. A node whose data is empty
-    asks every peer before it starts: if any belongs to a cluster that
-    has formed (some range has moved past the term it was created in, so
-    some replica may have voted), or is founding it with other slots,
-    it joins as a new replica; if every peer answers and all would found
-    it with the same slots, it helps create the cluster; otherwise it
-    asks again. A
+    asks every peer before it starts:
+    - If any belongs to a cluster that has formed (some range has moved past
+      the term it was created in, so some replica may have voted), it joins
+      as a new replica.
+    - If every peer answers, and all would found the cluster with the same
+      slots, replication factor and range count, which together say who
+      votes where, it is a founder. It records these with its identity.
+      If a peer has recorded other slots already, this node among them, it
+      goes by those instead (E-0259).
+    - Otherwise it asks again.
+
+    A founder creates its ranges, by what it recorded, only once every
+    founder has recorded the same, or the cluster has formed. So before any
+    range has a leader, all of its founders are sure to take part, however
+    late they start. A
     node that joined announces its identity and address to its peers,
-    often until it is a voter of every range and the only member of its
-    slot, rarely afterwards. Each range's leader adds an announced
-    replica as a learner and makes it a voter once it has nearly caught
-    up. Removal never depends on announcements, which may be stale: a
+    often until it is settled in every range it is to hold, as a voter (or a
+    learner of the meta range) and the only member of its slot, and rarely
+    afterwards. A range's leader adds an announced replica as a learner if
+    the range has another replica of that slot, or is on fewer nodes than
+    the replication factor says, or is the meta range; and makes it a voter
+    once it has nearly caught up. Removal never depends on announcements, which may be stale: a
     voter is removed only while another voter of its slot is active and
     it is not, and a learner only while it is inactive and not its
-    slot's announced replica. A node added to grow the cluster joins the
+    slot's announced replica (a founder's, which is never announced, only
+    once another replica of its slot takes its place). A node added to grow the cluster joins the
     same way. A member leaves for good only by an explicit removal
     (R-REPL-4b): a missing node looks the same as a removed one. Until
-    replicas are placed (ROADMAP stage 5), every node holds a replica of
-    every range, so growing raises the replication factor, and a cluster
-    survives losing a zone only while no zone holds half of its nodes:
-    grow by one node per zone at a time.
+    replicas move (T-056), a node added when every range has its replicas
+    holds only the meta range, and serves by passing requests on.
   - **R-REPL-4b** [PROPOSED] **Removing nodes** (E-0150). The meta range
     keeps a table of nodes by slot: whether each was removed, and the
     zone it reported (R-K8S-3). `zeta nodes remove SLOT...` marks nodes
@@ -1200,8 +1224,10 @@ The system tolerates, with no data loss:
     voter only while the voters left would hold a live majority (heard
     from within two election timeouts). A leader on a removed node hands
     its leadership to another voter first; it never removes itself. A
-    removal is refused if the nodes left would not hold a live majority
-    or would be none; removing down to one node is allowed. A removed
+    removal is refused unless most of the nodes left are live, and most of
+    those of them that vote in the meta range, and unless every other
+    range on a node to be removed has a leader and a live majority, now and
+    on the nodes left to it; removing down to one node is allowed. One removal is made at a time. A removed
     node is never ready, and once it learns of its removal it marks its
     data and refuses to start on it. It learns it by applying the change,
     or, if it was down then, from the meta range's leader, which every
@@ -1393,11 +1419,10 @@ The system tolerates, with no data loss:
     in a new zone, or in the surviving zones, which temporarily allows two
     replicas per zone. Nodes in a new zone become eligible as soon as they
     join through discovery.
-  - [PROPOSED] While every node holds every range (R-REPL-4a), an
-    evacuation removes every node that reported the zone (R-REPL-4b),
-    even nodes that are down, and both forms do the same: the surviving
-    nodes hold every range already, and nodes started in a new zone join
-    as any new node does.
+  - [PROPOSED] Until replicas move (T-056), an evacuation removes every
+    node that reported the zone (R-REPL-4b), even nodes that are down, and
+    both forms do the same. A range that lost a replica gets another only
+    on a node that joins, as any new node does.
   - Evacuation runs on a priority budget that is higher than normal
     rebalancing but still bounded by R-LAT-3.
   - [OPEN] Also offer RF=5 across 3 zones (2-2-1), which survives a zone loss
@@ -1451,14 +1476,14 @@ The system tolerates, with no data loss:
   restart a node because it is slow, which would turn a latency problem into an
   availability problem.
   - [PROPOSED] Ready: the node knows every range's leader, and since it
-    started it has at least once applied every range up to its leader's
-    commit index, as the leader's appends (or a snapshot's index) carry
+    started it has at least once applied every range it holds up to its
+    leader's commit index, as the leader's appends (or a snapshot's index) carry
     it, after hearing from
     that leader for at least the longest election timeout. It then stays
     caught up: falling behind under load does not make it unready, which
     would only move its load onto the others. A node that joined
-    (R-REPL-4a) is ready only once it is a voter of every range and the
-    only member of its slot: until then the replica it replaces still
+    (R-REPL-4a) is ready only once it is settled in every range it is to
+    hold: until then the replica it replaces still
     counts towards each quorum, and a rollout that moved on to the next
     pod could stop a range. Alive: the admin endpoint
     answers; it never looks at replication or latency. A node replaying
@@ -1475,7 +1500,7 @@ The system tolerates, with no data loss:
   only when a node's data is created: afterwards its voters come from its
   data (R-REPL-3), so restarting with another size changes no range's
   voters. A pod beyond the size is refused. A larger size adds nodes,
-  which join every range (R-REPL-4a), and a pod that lost its volume
+  which join as R-REPL-4a says, and a pod that lost its volume
   rejoins as a new replica; the chart refuses to shrink a cluster or
   change its range count. Pods start in parallel, and the
   headless Service publishes them before they are ready, since no member

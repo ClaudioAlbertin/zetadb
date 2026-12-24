@@ -70,6 +70,7 @@ use zeta_core::{
 use zeta_proto::{self as wire, ipb};
 
 use crate::log::{INIT_INDEX, INIT_TERM, InlineWriter, LogWriter, RaftLog};
+use crate::membership::{Members, preferred_leader};
 
 /// Identifies a client request across the replica boundary.
 pub type Token = u64;
@@ -115,16 +116,20 @@ impl Default for Tuning {
     }
 }
 
+fn conf_state(m: &Members) -> ConfState {
+    ConfState::from((m.voters.clone(), m.learners.clone()))
+}
+
 #[derive(Clone, Debug)]
 pub struct ReplicaConfig {
     /// The replica's id when the group is created here, 0 if this node is
     /// to hold no replica of it. Afterwards its log says which one the node
     /// holds, or whether it was deleted, and this is ignored (E-0251).
     pub id: u64,
-    /// Every voter, including this replica, when the group is created.
-    /// Afterwards its log's configuration holds and this is ignored
-    /// (E-0110).
-    pub voters: Vec<u64>,
+    /// The members, including this replica, when the group is created; none
+    /// for a replica that joins it. Afterwards its log's configuration holds
+    /// and this is ignored (E-0110).
+    pub members: Members,
     pub db: DbOptions,
     pub tuning: Tuning,
     /// Seed for election timeouts (deterministic under simulation).
@@ -588,7 +593,7 @@ impl Replica {
         let db = Db::open(vfs.clone(), "state", cfg.db.clone());
         let db = Arc::new(db.map_err(io_err)?);
         // The voters only when the log has no configuration yet (E-0110).
-        let conf = ConfState::from((cfg.voters.clone(), vec![]));
+        let conf = conf_state(&cfg.members);
         let log = crate::log::LogStore::open(log_vfs, cfg.tuning.segment_bytes, writer)?;
         let log = RaftLog::found(log, 1, cfg.id, conf)?;
         Self::open_parts(cfg, db, log, false)
@@ -607,12 +612,11 @@ impl Replica {
         let db = Arc::new(Db::open_range(engine, range).map_err(io_err)?);
         // The voters only when the log has no configuration yet (E-0110),
         // and only for a replica: without one the group has no members here.
-        let voters = if cfg.id == 0 {
-            Vec::new()
+        let conf = if cfg.id == 0 {
+            ConfState::default()
         } else {
-            cfg.voters.clone()
+            conf_state(&cfg.members)
         };
-        let conf = ConfState::from((voters, vec![]));
         let log = RaftLog::found(log, u64::from(range) + 1, cfg.id, conf)?;
         Self::open_parts(cfg, db, log, true)
     }
@@ -1690,28 +1694,27 @@ impl Replica {
         self.fix_election_timeout();
     }
 
-    /// Hand leadership to this range's preferred leader, the voter at
-    /// `slot` modulo the voter count in id order, so that leaders spread
-    /// evenly over nodes (R-PART-3). Every node computes the same choice,
-    /// so leadership never moves back and forth. Only a leader of some
+    /// Hand leadership to the preferred leader of `range`, this one, in a
+    /// cluster of `nodes` ([`preferred_leader`]), so that leaders spread
+    /// evenly over nodes (R-PART-3). Nodes that know the same nodes compute
+    /// the same choice, so leadership does not move back and forth. Only a
+    /// leader of some
     /// standing does it (`BALANCE_AFTER_ELECTIONS` election timeouts), and
     /// only to a voter that is active and holds the whole log: one that
     /// just stopped has stopped counting as active by then, and a
     /// caught-up one takes over at once, so writes pause only briefly.
     /// Returns whether a transfer started.
-    pub fn balance(&mut self, slot: u64) -> bool {
+    pub fn balance(&mut self, range: u32, nodes: &[u64]) -> bool {
         if !self.is_leader()
             || self.transferring()
             || self.led_ticks < BALANCE_AFTER_ELECTIONS * self.tuning.election_ticks as u64
         {
             return false;
         }
-        let mut voters: Vec<u64> = self.node.raft.prs().conf().voters().ids().iter().collect();
-        if voters.len() < 2 {
+        let voters: Vec<u64> = self.node.raft.prs().conf().voters().ids().iter().collect();
+        let Some(to) = preferred_leader(range, &voters, nodes) else {
             return false;
-        }
-        voters.sort_unstable();
-        let to = voters[(slot % voters.len() as u64) as usize];
+        };
         let last = self.node.raft.raft_log.last_index();
         let ready = self
             .node
@@ -2779,7 +2782,7 @@ mod tests {
     fn an_entry_of_one_transaction_from_older_logs_still_applies() {
         let cfg = ReplicaConfig {
             id: 1,
-            voters: vec![1],
+            members: Members::voters(vec![1]),
             db: DbOptions::default(),
             tuning: Tuning::default(),
             seed: 1,
@@ -2841,7 +2844,7 @@ mod tests {
         let forgetful = || {
             let cfg = ReplicaConfig {
                 id: 1,
-                voters: vec![1, 2, 3],
+                members: Members::voters(vec![1, 2, 3]),
                 db: DbOptions::default(),
                 tuning: Tuning::default(),
                 seed: 1,
@@ -2937,7 +2940,7 @@ mod tests {
     fn a_leader_does_not_count_what_a_node_forgot() {
         let cfg = ReplicaConfig {
             id: 1,
-            voters: vec![1, 2, 3, 4, 5],
+            members: Members::voters(vec![1, 2, 3, 4, 5]),
             db: DbOptions::default(),
             tuning: Tuning::default(),
             seed: 1,
@@ -3005,7 +3008,7 @@ mod tests {
         let vfs: Arc<dyn zeta_core::vfs::Vfs> = Arc::new(SimVfs::new());
         let cfg = |hlc: &Arc<zeta_core::hlc::Hlc>| ReplicaConfig {
             id: 1,
-            voters: vec![1],
+            members: Members::voters(vec![1]),
             db: DbOptions::default(),
             tuning: Tuning::default(),
             seed: 1,
@@ -3057,7 +3060,7 @@ mod tests {
         let w = wall.clone();
         let cfg = ReplicaConfig {
             id: 1,
-            voters: vec![1],
+            members: Members::voters(vec![1]),
             db: DbOptions::default(),
             tuning: Tuning::default(),
             seed: 1,
