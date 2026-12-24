@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use zeta_core::limits::{DEFAULT_MAX_VALUE_BYTES, MAX_VALUE_BYTES};
+use zeta_core::limits::{
+    DEFAULT_MAX_KEY_BYTES, DEFAULT_MAX_VALUE_BYTES, MAX_KEY_BYTES, MAX_VALUE_BYTES,
+};
 use zeta_core::{DbOptions, Error, layout};
 use zeta_replica::membership::slot_of;
 use zeta_replica::{Ack, Tuning};
@@ -68,6 +70,9 @@ pub struct Config {
     /// being changed.
     pub cdc_retention: Option<Duration>,
     pub cdc_retention_bytes: Option<u64>,
+    /// The longest key a request may store, primary or index, as encoded
+    /// (R-DATA-8), up to [`MAX_KEY_BYTES`]. Checked like the next one.
+    pub max_key_bytes: usize,
     /// The longest value a request may write or compare with (R-DATA-8), up
     /// to [`MAX_VALUE_BYTES`]. The node that runs the request checks it, so
     /// give every node the same. The sizes of requests and of the budgets
@@ -150,6 +155,11 @@ impl Config {
                 "the change feed retention must be at least a minute".into(),
             ));
         }
+        if !(1..=MAX_KEY_BYTES).contains(&self.max_key_bytes) {
+            return Err(Error::InvalidArgument(format!(
+                "the maximum key size must be at most {MAX_KEY_BYTES} bytes, and not zero"
+            )));
+        }
         if !(1..=MAX_VALUE_BYTES).contains(&self.max_value_bytes) {
             return Err(Error::InvalidArgument(format!(
                 "the maximum value size must be at most {} MiB, and not zero",
@@ -199,6 +209,7 @@ impl Default for Config {
             zone: None,
             cdc_retention: None,
             cdc_retention_bytes: None,
+            max_key_bytes: DEFAULT_MAX_KEY_BYTES,
             max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
             ack: Ack::Disk,
         }
@@ -255,17 +266,17 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     Some(Duration::from_secs(secs))
 }
 
-/// Parse a size such as `512KiB`, `2MiB` or `1GiB`; `2Mi`, as Kubernetes
-/// writes it, is the same.
+/// Parse a size such as `512B`, `64KiB`, `2MiB` or `1GiB`; `2Mi`, as
+/// Kubernetes writes it, is the same.
 pub fn parse_size(s: &str) -> Option<usize> {
-    let s = s.strip_suffix('B').unwrap_or(s);
     let split = s.find(|c: char| !c.is_ascii_digit())?;
     let (n, unit) = s.split_at(split);
     let unit = match unit {
-        "Ki" => 1 << 10,
-        "Mi" => 1 << 20,
-        "Gi" => 1 << 30,
-        "Ti" => 1 << 40,
+        "B" => 1,
+        "Ki" | "KiB" => 1 << 10,
+        "Mi" | "MiB" => 1 << 20,
+        "Gi" | "GiB" => 1 << 30,
+        "Ti" | "TiB" => 1 << 40,
         _ => return None,
     };
     n.parse::<usize>().ok()?.checked_mul(unit)
@@ -307,13 +318,14 @@ mod tests {
         for bad in ["", "h", "10", "10x", "1.5h", "-1h"] {
             assert_eq!(parse_duration(bad), None, "{bad}");
         }
+        assert_eq!(parse_size("65535B"), Some(65_535));
         assert_eq!(parse_size("512KiB"), Some(512 << 10));
         assert_eq!(parse_size("2MiB"), Some(2 << 20));
         assert_eq!(parse_size("2Mi"), Some(2 << 20));
         assert_eq!(parse_size("1GiB"), Some(1 << 30));
         assert_eq!(parse_size("3Ti"), Some(3 << 40));
         for bad in [
-            "", "MiB", "10", "2MB", "2M", "1.5MiB", "-1MiB", "+1MiB", "1B",
+            "", "MiB", "10", "2MB", "2M", "1.5MiB", "-1MiB", "+1MiB", "+1B", "B",
         ] {
             assert_eq!(parse_size(bad), None, "{bad}");
         }

@@ -61,6 +61,13 @@ fn main() {
             "--cdc-retention-size" => {
                 cfg.cdc_retention_bytes = Some(size(&a, &val()) as u64);
             }
+            "--max-key-size" => {
+                cfg.max_key_bytes = zeta_server::parse_size(&val())
+                    .filter(|n| (1..=zeta_core::limits::MAX_KEY_BYTES).contains(n))
+                    .unwrap_or_else(|| {
+                        usage("bad --max-key-size: e.g. 512B, 4KiB; at most 65535B")
+                    });
+            }
             "--max-value-size" => {
                 cfg.max_value_bytes = zeta_server::parse_size(&val())
                     .filter(|n| (1..=zeta_core::limits::MAX_VALUE_BYTES).contains(n))
@@ -188,7 +195,7 @@ fn count(flag: &str, v: &str) -> usize {
 /// The value of `flag`, a size of at least 1 KiB.
 fn size(flag: &str, v: &str) -> usize {
     zeta_server::parse_size(v)
-        .filter(|n| *n > 0)
+        .filter(|n| *n >= 1 << 10)
         .unwrap_or_else(|| usage(&format!("bad {flag}: e.g. 512KiB, 64MiB, 2GiB")))
 }
 
@@ -220,7 +227,7 @@ fn init_logs() -> tracing_appender::non_blocking::WorkerGuard {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cdc-retention-size SIZE] [--max-value-size SIZE] [--max-connections N] [--max-requests N] [--max-requests-per-connection N] [--max-waiting-size SIZE] [--max-feed-reads N] [--write-buffer-size SIZE] [--follower-log-size SIZE] [--history DURATION] [--scan-idle-timeout DURATION] [--scan-max-age DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--changes on|off] [--cdc-retention DURATION] [--cdc-retention-size SIZE] [--max-key-size SIZE] [--max-value-size SIZE] [--max-connections N] [--max-requests N] [--max-requests-per-connection N] [--max-waiting-size SIZE] [--max-feed-reads N] [--write-buffer-size SIZE] [--follower-log-size SIZE] [--history DURATION] [--scan-idle-timeout DURATION] [--scan-max-age DURATION] [--cache-mb N] [--max-batch N] [--admin ADDR|off] [--ack disk|memory] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
     );
     std::process::exit(2)
 }

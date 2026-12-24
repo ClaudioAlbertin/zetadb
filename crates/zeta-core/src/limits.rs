@@ -1,11 +1,14 @@
 //! Limits (SPEC §2.3). Requests over a limit are rejected, never truncated.
-//! What applications meet is limited only by what the formats can hold.
+//! What applications meet is limited only by what the formats can hold, but
+//! for the sizes of a key and a value, which are settings.
 
 use crate::error::{Error, Result};
 
 /// The longest encoded key, primary or index: a record holds the length of
-/// each of its index keys in two bytes.
+/// each of its index keys in two bytes. The limit in force is a setting,
+/// checked on requests, as for [`MAX_VALUE_BYTES`].
 pub const MAX_KEY_BYTES: usize = u16::MAX as usize;
+pub const DEFAULT_MAX_KEY_BYTES: usize = 1 << 10;
 /// The longest name, whose length a catalog entry holds in two bytes.
 pub const MAX_NAME_BYTES: usize = u16::MAX as usize;
 /// An index's id has two bytes, and 0 is the primary key.
