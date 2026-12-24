@@ -738,14 +738,14 @@ for ev, err := range sub.Events(ctx) {
         !ok?(on.length?'Paused. One site can\'t know if its value is the latest.':'Paused until two sites are back.'):off.length?'Site '+'ABC'[lead[off[0]]]+' took over '+ks[off[0]]+' in a second or two. The rest never stopped.':'The site that leads a keyspace answers with the latest value.',
         ok?(off.length?'Either site':'Any site')+' answers, at most as far behind as you allow.':on.length?'Site '+names(on)+' answers until its copy is older than you allow.':'Paused until a site is back.'];
       t.forEach(function(x,i){dd[i].textContent=x;dd[i].parentNode.className=ok||(i===2&&on.length)?'':'no'})}
-    /* while nobody interacts: one site down, back, two down, back, and so on; it holds under the pointer or the keyboard focus, and for a while after a click */
-    var tour=[[1,1,1],[0,1,1],[1,1,1],[1,0,0]],k=0,hold=0,over=false,seen=false,say0=$('.say',m);
-    el.forEach(function(e,i){$('button',e).onclick=function(){hold=Date.now()+20000;say0.setAttribute('aria-live','polite');up[i]=up[i]?0:1;draw()}});
-    m.addEventListener('pointerenter',function(e){over=e.pointerType==='mouse'});m.addEventListener('pointerleave',function(){over=false});
+    /* while nobody interacts: one site down, back, two down, back, and so on; it holds for a moment after the pointer moves over it, for longer after a click, and under the keyboard focus */
+    var tour=[[1,1,1],[0,1,1],[1,1,1],[1,0,0]],k=0,hold=0,seen=false,say0=$('.say',m);
+    el.forEach(function(e,i){$('button',e).onclick=function(){hold=Date.now()+10000;say0.setAttribute('aria-live','polite');up[i]=up[i]?0:1;draw()}});
+    m.addEventListener('pointermove',function(e){if(e.pointerType==='mouse')hold=Math.max(hold,Date.now()+3000)});
     draw();
     if(!RM&&'IntersectionObserver' in window){
-      new IntersectionObserver(function(es){seen=es[es.length-1].isIntersecting},{threshold:.6}).observe(m);
-      setInterval(function(){if(!seen||over||document.hidden||Date.now()<hold||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
+      new IntersectionObserver(function(es){seen=es[es.length-1].isIntersecting},{threshold:.4}).observe(m);
+      setInterval(function(){if(!seen||document.hidden||Date.now()<hold||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
         say0.removeAttribute('aria-live');k=(k+1)%tour.length;up=tour[k].slice();draw()},4500)}})();
 
   /* latency over time: the window slides over two equal periods, so the newest value enters at the right edge, under the dots */
