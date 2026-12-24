@@ -488,7 +488,7 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 			if left = time.Until(deadline); left <= 0 {
 				return nil, gaveUp()
 			}
-			attempt := &pb.Request{Origin: req.Origin, Read: req.Read, Op: req.Op}
+			attempt := &pb.Request{Origin: req.Origin, Read: req.Read, Trace: c.trace, Op: req.Op}
 			resp, ce = cn.call(ctx, attempt, left)
 		}
 		if ce == nil {

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -197,7 +197,7 @@ impl Conn {
             err,
         };
         // Asking is not sending the request itself.
-        let answer = self.call(op, None, None, timeout).await;
+        let answer = self.call(op, None, None, Bytes::new(), timeout).await;
         let t = match answer.map_err(|e| CallError { sent: false, ..e })? {
             (pb::response::Result::Topology(t), _) => t,
             _ => {
@@ -227,6 +227,7 @@ impl Conn {
         op: pb::request::Op,
         origin: Option<Origin>,
         read: Option<pb::ReadMode>,
+        trace: Bytes,
         timeout: Duration,
     ) -> Result<(pb::response::Result, u64), CallError> {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -241,6 +242,7 @@ impl Conn {
             timeout_ms: timeout.as_millis().clamp(1, u32::MAX as u128) as u32,
             origin: origin.map(wire::origin_to_pb),
             read,
+            trace,
             op: Some(op),
             ..Default::default()
         };

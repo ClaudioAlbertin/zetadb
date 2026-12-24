@@ -80,7 +80,7 @@ Other flags:
 | `--max-key-size SIZE` | The longest key a client may store, primary or index, once encoded, e.g. `512B`, `4KiB`; 1 KiB by default, at most `65535B` (the most a record can hold). Each index entry of a record repeats its primary key, and every write of a record writes all its index keys again. Give every node the same; it can change with a rolling restart. After lowering it, records with longer keys can still be read, deleted and given another time to live, but a write that names a longer key is refused. |
 | `--max-value-size SIZE` | The longest value a client may write, or compare with in a condition, e.g. `512KiB`, `2MiB`; 1 MiB by default, at most 1000 MiB (the most a protobuf message can carry with an equally long value to compare). The largest request and the memory for waiting requests grow with it. Give every node the same. It can change at any time with a rolling restart; until every node has it, a write near the limit may be taken by one node and refused by another. Lowering it leaves longer values that are already stored readable. A large value is copied several times in memory on each node, and holds up everything behind it on its connections, heartbeats between nodes included: one that takes longer than about a second to send can make the cluster change leaders, and never get through. Clients may need a longer deadline than 5 seconds. |
 | `--peer-service SVC --cluster-size N [--pod-name NAME]` | Instead of `--id` and `--peers`, for a StatefulSet: the node's id and its peers' addresses follow from the pod's name (by default `HOSTNAME`) and the headless service. The chart sets these. |
-| `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in process memory, and each node writes and fsyncs it as soon as it can, at most about 1280 log writes behind (`zeta_log_unsynced_jobs`); from 512 behind, new writes are slowed (`zeta_paced_writes_total`). Writes are much faster. A graceful stop (SIGTERM, as in a rolling restart) writes everything to disk first, waiting up to 5 seconds, and records that in a `CLEAN` file in the data directory; it loses nothing unless the disk fails to answer in time, when the next start is treated as unclean. Acknowledged writes can be lost when a majority fails at once and at least one of those nodes stops uncleanly (a crash, an OOM kill, `kill -9`, a power loss): with three nodes, one node crashing while another is down or cut off. After an unclean stop, a node takes no part in elections until it has caught up from the leader, and reports not ready meanwhile; if no leader comes for ten election timeouts it votes again, so that a cluster most of whose nodes crashed can recover, accepting the loss. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
+| `--ack disk\|memory` | What a write waits for before it is acknowledged. `disk` (the default): a majority of nodes has fsynced it, so no acknowledged write is ever lost. `memory`: a majority holds it in process memory, and each node writes and fsyncs it as soon as it can, at most about 1280 log writes behind (`zeta_log_unsynced_bytes`); from 512 behind, new writes are slowed (the stage `pacing` of `zeta_request_stage_duration_seconds`). Writes are much faster. A graceful stop (SIGTERM, as in a rolling restart) writes everything to disk first, waiting up to 5 seconds, and records that in a `CLEAN` file in the data directory; it loses nothing unless the disk fails to answer in time, when the next start is treated as unclean. Acknowledged writes can be lost when a majority fails at once and at least one of those nodes stops uncleanly (a crash, an OOM kill, `kill -9`, a power loss): with three nodes, one node crashing while another is down or cut off. After an unclean stop, a node takes no part in elections until it has caught up from the leader, and reports not ready meanwhile; if no leader comes for ten election timeouts it votes again, so that a cluster most of whose nodes crashed can recover, accepting the loss. Use the same value on every node: a write is only as safe as the majority that acknowledged it. Provisional: it is meant to become a per-keyspace choice. Not in the Helm chart yet. |
 
 What a node takes on, and how long it keeps things. The defaults suit most
 clusters; nodes may differ while you change them with a rolling restart:
@@ -104,7 +104,7 @@ Sizes are written `512B`, `512KiB`, `64MiB`, `2GiB`, and durations `30s`, `5m`,
 
 A node learns its zone from the environment variable `ZETA_ZONE`, or
 under Kubernetes from its node's `topology.kubernetes.io/zone` label. It
-shows the zone on `/status` and as `zeta_node_zone` in its metrics.
+shows the zone on `/status` and as a label of `zeta_node_info` in its metrics.
 
 Run the process under a supervisor that restarts it (systemd, for
 example). It stops gracefully on SIGTERM: it hands leadership of its
@@ -172,84 +172,174 @@ The admin endpoint (port 8400) answers plain HTTP:
 | `/metrics` | Prometheus metrics. |
 | `/status` (or `/`) | A readable summary: the node, its ranges, their leaders and progress, and its storage. |
 
-Main metrics:
+### Metrics
 
-- `zeta_request_duration_seconds` (histogram) and
-  `zeta_request_errors_total`, by operation and error code: latency and
-  error rate as clients see them.
-- `zeta_range_leader{range}`: each range's leader as this node knows
-  it, 0 if none. A range with no leader for more than a few seconds
-  cannot take writes.
-- `zeta_range_*{range}`: each range's replication progress on this
-  node.
-- `zeta_ready`: the same as `/readyz`.
-- `zeta_admitted_requests` and `zeta_admitted_bytes`: requests
-  queued for the replica threads, and their bytes with those of writes
-  waiting to be paced.
-- `zeta_storage_*`: memtable, level sizes and compaction debt (with
-  `--ack memory`, also how far the log is ahead of its fsyncs, which
-  `zeta_log_unsynced_jobs` shows on its own). When
-  `zeta_storage_debt_pressure` rises, writes are being slowed so that
-  compaction keeps up. A high value under steady load means the disk is
-  too slow for the write rate.
-- `zeta_storage_held_snapshots`: snapshots that running scans hold,
-  whose history the node keeps until each scan finishes or goes idle
-  for a minute (`--scan-idle-timeout`).
-- `zeta_change_feed_deletion_bytes` and
-  `zeta_change_feed_oldest_deletion_seconds`: what the deletions kept for
-  change feeds take, and how long ago the oldest was made.
-- `zeta_paced_writes_total` and `zeta_paced_seconds_total`: writes
-  delayed by that slowing, and for how long.
-- `zeta_storage_background_seconds_total` against
-  `zeta_storage_background_workers`: how much of the background budget
-  flushes and merges use. A rate near the worker count means compaction
-  is saturated.
-- `zeta_replica_queue_depth{thread}`: inputs waiting for each replica
-  thread when it last drained its queue. Persistently high values mean
-  the node's cores are the bottleneck.
-- `zeta_range_resolved_lag_seconds{range}`: how far each range's
-  resolved timestamp trails the clock, and so how stale a change feed or
-  a follower read of it can be. Normally about a second; growing values
-  mean the range cannot advance, for example because it has no leader.
-- `zeta_range_expiry_lag_seconds{range}`: how long the range's earliest
-  expired record has been waiting to be deleted, 0 if none is. Requests
-  never see such a record; until it is deleted it only takes up space,
-  and change feeds have not reported it gone. Normally about a second at
-  most. It grows when very many records expire at once, until the range
-  has deleted them, and while the range has no leader. Records that a
-  cross-range transaction holds locked do not count.
-- `zeta_range_cross_locks{range}`: keys each range holds locked for
-  cross-range transactions not yet resolved. Normally near zero between
-  bursts; a count that stays up for more than a few seconds means
-  transactions whose coordinator vanished, which the node recovers in
-  the background.
-- `zeta_cross_recoveries_total`: recoveries of cross-range transactions
-  this node started: after a step whose outcome it could not learn, for
-  a transaction one gave way to, or for a lock whose holder seemed gone.
-  A steady rise means either contention between cross-range
-  transactions on the same keys, or coordinators losing touch with
-  ranges (nodes failing, a network dropping messages).
-- `zeta_log_unsynced_jobs`: with `--ack memory`, log writes this node
-  has acknowledged but not yet fsynced, which an unclean stop could take
-  from it. Always 0 with `--ack disk`.
-- `zeta_recovering_ranges`: with `--ack memory`, how many of this node's
-  ranges are still recovering after an unclean stop; the node is not
-  ready until it is 0. One that stays above 0 means a range cannot reach
-  its leader. Always 0 with `--ack disk`.
+Durations are histograms in seconds, sizes are in bytes, and what only grows
+ends in `_total`. Nothing on the page is an average or a quantile, so the
+nodes of a cluster can be added up. Series with a `range` label exist once
+for each range on each node.
+
+**Is the cluster healthy?**
+
+| Metric | Says |
+|---|---|
+| `zeta_ready` | 1 if the node is ready to serve, as `/readyz` says. |
+| `zeta_range_has_leader{range}` | 1 if this node knows a leader of the range. A range without one for more than a few seconds takes no writes. |
+| `zeta_range_is_leader{range}` | 1 on the node that leads the range. |
+| `zeta_range_voters{range}`, `zeta_range_live_voters{range}` | On the node that leads the range: how many replicas vote, and how many of them it hears from. Fewer live than voting means a replica is down or cut off; with only a bare majority left, the next failure stops the range. |
+| `zeta_range_term{range}` | Rises with each election. One that keeps rising means nodes lose touch with each other, or are held up for a second at a time. |
+| `zeta_range_commit_index{range}`, `zeta_range_applied_index{range}`, `zeta_range_last_index{range}` | The last log entry that a majority is known to hold, that this node has applied, and that it holds. |
+| `zeta_range_resolved_lag_seconds{range}` | How far the range's resolved timestamp trails the clock, and so how stale a change feed or a follower read of it can be. Normally about a second; growing values mean the range cannot advance, for example because it has no leader. |
+| `zeta_peer_connected{peer}` | 1 while this node is connected to that other node, by its id. A node that was [removed](#routine-operations) has none. |
+| `zeta_recovering_ranges` | With `--ack memory`, how many of this node's ranges are still recovering from an unclean stop. The node is not ready until it is 0; one that stays above 0 means a range cannot reach its leader. |
+| `zeta_node_info{node,zone}`, `zeta_build_info{version}` | Always 1: which node this is, and what it runs. |
+| `process_start_time_seconds` | When the server started. A change is a restart. |
+
+A follower is behind by the entries between its leader's commit index and
+its own applied index:
+
+```
+max by (range) (zeta_range_commit_index) - on (range) group_right zeta_range_applied_index
+```
+
+A follower that falls too far behind is sent the whole range instead:
+`zeta_range_snapshots_installed_total{range}` counts how often this node was.
+It rises when a node joins or returns after long; one that keeps rising means
+a node that cannot keep up.
+
+**What do clients see?**
+
+| Metric | Says |
+|---|---|
+| `zeta_request_duration_seconds{op}` | A histogram of the time from reading a request to its answer, by operation. A request forwarded from another node counts on both. |
+| `zeta_request_errors_total{op,code}` | Errors by operation and code. `not_leader` is routine: a client asked another node than the leader, and goes there next. |
+
+**Where does the time of a request go?**
+
+`zeta_request_stage_duration_seconds{stage}` is a histogram of the time that
+requests spent in each stage. A request counts only in the stages it went
+through. The writes of a batch, and the steps of a transaction across ranges,
+count one by one.
+
+| Stage | The request waits |
+|---|---|
+| `pacing` | until storage or a queue keeps up, as writes are slowed before they are refused. |
+| `queue` | for a replica thread to take it. |
+| `commit` | for a majority of nodes to have it on disk, this one included. |
+| `apply` | for its entry, and those before it, to be applied. |
+| `read` | for the read itself, from memory and disk. |
+| `lease` | for a majority to confirm that this node still leads. Strong reads need that only while the leader has no lease, as right after an election. |
+| `lock` | for a transaction across ranges to let go of a key. |
+| `resolve` | for the timestamp that the read asked for to be reached here. |
+| `install` | for a keyspace just created to reach its range. |
+| `network` | for the trip to another node and back, without what that node spent. |
+
+To see which stage takes the time, compare the rates of their sums:
+
+```
+sum by (stage) (rate(zeta_request_stage_duration_seconds_sum[5m]))
+```
+
+If it is `commit`, compare how long each node takes to sync its log
+(`zeta_disk_operation_duration_seconds{dir="log",op="sync"}`): if none of a
+majority is slow, the time goes to the network between them. A single slow
+request is explained in the [logs](#logs).
+
+**What does it refuse, and how close is it to that?**
+
+A node that has too much to do refuses requests with `Overloaded` rather than
+queue them without bound. Clients try again for as long as their deadline
+allows.
+
+| Metric | Says |
+|---|---|
+| `zeta_refused_total{reason}` | Requests refused, and steps of larger ones, by the limit reached (below). |
+| `zeta_client_connections`, `zeta_client_max_connections` | Connections from clients, and `--max-connections`. |
+| `zeta_requests`, `zeta_max_requests` | Requests in hand, and `--max-requests`. |
+| `zeta_waiting_bytes`, `zeta_waiting_max_bytes` | Bytes of requests that wait for a replica thread or until storage keeps up, and `--max-waiting-size`. |
+| `zeta_feed_reads`, `zeta_feed_max_reads` | Pages of change feeds being read, and `--max-feed-reads`. |
+| `zeta_connection_waits_total` | Times a connection was not read further because it had `--max-requests-per-connection` requests in hand. Nothing is refused, but such a client waits: it needs more connections, or a higher limit. |
+
+| Reason | Means |
+|---|---|
+| `connections`, `requests`, `waiting_bytes`, `feed_reads` | The limit of that name above. Raise it if the node has processor time, memory and disk to spare. |
+| `queue` | The replica threads do not keep up. |
+| `pacing` | Storage does not keep up, so far that the write would not have finished by its deadline. |
+| `replication` | Too much is waiting for a majority of nodes to store it: the others, or the network to them, do not keep up. |
+| `forwarding` | Too many requests wait to be sent on to the leader of their range. |
+
+**Where is the bottleneck?**
+
+| Metric | Says |
+|---|---|
+| `zeta_queued_requests` | Requests waiting for a replica thread. |
+| `zeta_replica_thread_busy_seconds_total{thread}` | A replica thread runs the writes of its ranges. A rate near 1 means the thread, and so a core, is the limit. |
+| `zeta_storage_debt_pressure` | How far storage is behind. From 1 on, writes are slowed so that compaction keeps up (with `--ack memory`, so that the log does too). A high value under steady load means the disk is too slow for the write rate. |
+| `zeta_storage_background_seconds_total{work}`, `zeta_storage_background_workers` | The time spent on flushes and on compactions, and the threads there are for both. Compaction runs on one thread at a time, so a rate near 1 for it means it is at its limit. |
+| `zeta_storage_write_stalls_total` | Log entries that had to wait for a flush or a compaction. Pacing should keep it at 0: one that rises means that writes stop and go. |
+| `zeta_disk_operation_duration_seconds{dir,op}` | A histogram of the time each `read`, `write` and `sync` took, for the files of the data and of the log. Every write waits for a `sync` of the log on a majority of nodes, unless `--ack memory`: a slow one here is the disk's doing. |
+| `zeta_disk_read_bytes_total{dir}`, `zeta_disk_written_bytes_total{dir}` | What was read and written. The log's counts as `log` even where both share a directory. |
+| `zeta_storage_cache_hits_total`, `zeta_storage_cache_misses_total` | Blocks and large values that reads found in the cache, and those they had to read from files. Many misses with slow reads call for more memory for the cache. |
+| `zeta_network_received_bytes_total{link}`, `zeta_network_sent_bytes_total{link}` | Bytes exchanged with `clients` and with other `nodes`. |
+| `zeta_peer_messages_dropped_total{reason}` | Replication messages dropped, which are sent again if still needed. `unreachable` is routine while a node is down. `send_queue` and `receive_queue` mean that the network, or this node, does not keep up; `clock_ahead` that another node's clock is wrong. |
+| `zeta_forwarded_requests_total` | Requests sent on to the leader of their range, each one a trip between nodes more. The clients of this repository find the leader themselves, so few of theirs are. |
+| `process_cpu_seconds_total`, `zeta_cpus` | Processor time used, and the cores there are. A rate near their number means the processor is the limit. |
+
+**What does it hold, and what does upkeep cost?**
+
+| Metric | Says |
+|---|---|
+| `zeta_storage_memtable_bytes`, `zeta_storage_frozen_memtables` | Writes collected in memory, and full write buffers waiting to be written out. |
+| `zeta_storage_level_bytes{level}`, `zeta_storage_level_runs{level}` | The size and number of sorted files in each level. |
+| `zeta_disk_free_bytes{dir}`, `zeta_disk_size_bytes{dir}` | Space left on the disk that holds the data, and that holds the log, and its size. A node that runs out stops. |
+| `zeta_storage_flushed_bytes_total`, `zeta_storage_compacted_bytes_total` | Bytes written out of memory for the first time, and those that compaction wrote again. The second over the first is what compaction costs for each byte stored. |
+| `zeta_storage_blob_bytes`, `zeta_storage_blob_live_bytes` | The size of the files that hold large values, and how much of it is in use. |
+| `zeta_storage_cache_bytes`, `zeta_storage_cache_max_bytes` | What the cache holds, and what it may hold. |
+| `process_resident_memory_bytes`, `process_open_fds`, `process_max_fds` | Memory the server holds, its open files and connections, and how many it may have. The first two on Linux only. |
+| `zeta_range_log_bytes{range}` | Entries of the range that this node's log keeps, for replicas that are behind and for a restart. |
+| `zeta_storage_held_snapshots` | Snapshots that running scans hold, whose history the node keeps until each scan finishes or is idle for a minute (`--scan-idle-timeout`). |
+| `zeta_change_feed_deletion_bytes`, `zeta_change_feed_deletion_max_bytes`, `zeta_change_feed_oldest_deletion_seconds` | What the deletions kept for change feeds take, what they may take (with `--cdc-retention-size`), and how old the oldest is. |
+| `zeta_range_expiry_lag_seconds{range}` | How long the range's earliest expired record has waited to be deleted, 0 if none does. Requests never see such a record; until it is deleted it takes up space, and change feeds have not reported it gone. Normally about a second at most. It grows when very many records expire at once, and while the range has no leader. Records that a cross-range transaction holds locked do not count. |
+| `zeta_range_expired_records_total{range}` | Expired records this node deleted. Every replica deletes the same ones. |
+| `zeta_range_cross_locks{range}` | Keys locked for cross-range transactions not yet resolved. Normally near zero between bursts. A count that stays up for more than a few seconds means transactions whose coordinator vanished, which the node recovers in the background. |
+| `zeta_cross_retries_total` | Cross-range transactions started again, as each gave way to an older one that wanted the same keys. |
+| `zeta_cross_recoveries_total` | Recoveries of cross-range transactions this node started: after a step whose outcome it could not learn, for a transaction one gave way to, or for a lock whose holder seemed gone. A steady rise means contention between such transactions on the same keys, or coordinators losing touch with ranges. |
+| `zeta_log_unsynced_bytes` | With `--ack memory`, what this node has acknowledged but not yet made durable, which an unclean stop could take from it. |
 
 ### Logs
 
 Each node writes structured logs to stderr: one JSON object per line,
 with `timestamp`, `level`, `message` and fields such as `range`, `node`
-or `error`. Lines that repeat in a loop are limited to one a second, and
-a node that writes faster than its log is read drops lines rather than
+(a node's id) or `error`. What load or a lasting fault would repeat is logged
+only now and then, with the number of lines left out as `skipped`, and a node that writes faster than its log is read drops lines rather than
 slowing down.
 
-When a node is overloaded it refuses work with `Overloaded` rather than
-queueing it without bound: past `--max-requests` client requests in hand at
-once, when its write queue or pacing is full, or, for a new client
-connection, past `--max-connections` of them. Connections from other nodes do not count. A rising rate of that error in
-`zeta_request_errors_total` means the cluster needs more capacity.
+The levels say what to do:
+
+- `ERROR`: something is broken and needs you: a failed disk, a wrong setting.
+- `WARN`: the node goes on, but look into it if it lasts: `lost the connection
+  to a node`, `cannot connect to a node`, `refusing requests` (with the `reason`,
+  as in `zeta_refused_total`, and how many it `refused` since the last such line), `the log's disk is slow`, `a replica thread was
+  held up`, or an unclean stop.
+- `INFO`: what the node does, to put other events in order: when it starts,
+  connects to a node, starts or stops `leading a range`, installs a copy of a
+  range, changes a range's members, and stops.
+
+A request that takes 100 ms or more is logged as `slow request`. Time spent
+waiting for a timestamp that the reader asked for does not count. At most one a second is logged, and
+`skipped` says how many were not. The line has the operation (`op`), the
+`keyspace` and `range`, the time it took (`ms`) and what it was spent on
+(`stages`, the names above, with `other` for the rest), the client's address
+(`from`) and the `error` it ended with, if any. For a batch or a transaction,
+`stages` follows the parts that its answer waited for. A transaction that ran out
+of time names a range it still waited for (`no_answer_from_range`): look
+for the same `trace` in the log of that range's leader, if it was reached.
+
+A request that was sent on to another node says which (`sent_to`), how long that
+node took (`there_ms`) and on what (`there`); `stages` then has only the rest.
+The two nodes' lines share a `trace` id. An application can choose the id, so that its own traces and these lines
+lead to each other: `with_trace_id` in [Rust](client-rust.md#connecting),
+`WithTraceID` in [Go](client-go.md#connecting-contexts-and-deadlines).
 
 ## Routine operations
 

@@ -38,6 +38,7 @@ mod memtable;
 mod merge;
 pub mod pace;
 mod run;
+mod stats;
 mod view;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -52,6 +53,7 @@ pub use compaction::{Compaction, RunSink, Splitter};
 use manifest::Manifest;
 use memtable::Memtable;
 use run::{BlobRef, BlockCache, Run, RunWriter, blob_name};
+pub use stats::{CacheStats, EngineStats, Work};
 pub use view::{ReadView, Savepoint, WriteView};
 
 #[derive(Clone, Debug)]
@@ -165,6 +167,14 @@ fn level_bytes(runs: &[Arc<Run>]) -> u64 {
     runs.iter().map(|r| r.size).sum()
 }
 
+/// What writing `new` out of `inputs` wrote: the runs, and the blob files
+/// made for them, not those the inputs pointed into already.
+fn new_bytes(new: &[Arc<Run>], inputs: &[Arc<Run>]) -> u64 {
+    let old = |num| inputs.iter().any(|r| r.blobs.iter().any(|b| b.num == num));
+    let blobs = new.iter().flat_map(|r| &r.blobs).filter(|b| !old(b.num));
+    level_bytes(new) + blobs.map(|b| b.bytes).sum::<u64>()
+}
+
 /// Runs in `runs` (one level, in key order) that may hold keys in
 /// `[lo, hi]`.
 fn overlapping(runs: &[Arc<Run>], lo: &[u8], hi: &[u8]) -> Vec<Arc<Run>> {
@@ -252,6 +262,7 @@ pub struct Lsm {
     /// `u64::MAX` if none. Read without the lock on every write.
     pin_floor: AtomicU64,
     pin_expiry: AtomicU64,
+    stats: stats::Stats,
 }
 
 /// Snapshots held at once at most: a pin beyond it is refused, and that
@@ -445,6 +456,7 @@ impl Lsm {
             pins: Mutex::new(BTreeMap::new()),
             pin_floor: AtomicU64::new(u64::MAX),
             pin_expiry: AtomicU64::new(u64::MAX),
+            stats: stats::Stats::default(),
         };
         if live == 0 {
             // A new engine writes its (empty) manifest at once, so its
@@ -703,6 +715,9 @@ impl Lsm {
     /// bounded.
     pub fn make_room(&self) -> Result<()> {
         let max = self.opts.max_frozen;
+        if self.frozen() > max || self.version().l0.len() >= L0_STALL {
+            self.stats.write_stalls.fetch_add(1, Ordering::Relaxed);
+        }
         while self.frozen() > max {
             // Wait for the oldest flush in progress, which is the next to
             // install. Only with none in progress, flush one here: starting
@@ -751,15 +766,30 @@ impl Lsm {
     /// disjoint runs and key ranges. Returns whether there was anything to
     /// do.
     pub fn background_work(&self) -> Result<bool> {
+        Ok(self.background_step()?.is_some())
+    }
+
+    /// As [`Lsm::background_work`], saying what was done, if anything.
+    pub fn background_step(&self) -> Result<Option<Work>> {
         self.free_retired();
         if self.flush_one()? {
-            return Ok(true);
+            return Ok(Some(Work::Flush));
         }
         let busy = self.claimed.lock().expect("claim lock poisoned").jobs.len();
         if busy >= BACKGROUND_COMPACTIONS {
-            return Ok(false);
+            return Ok(None);
         }
-        self.compact_one()
+        Ok(self.compact_one()?.then_some(Work::Compaction))
+    }
+
+    /// What the engine has done since it was opened (R-OBS-1).
+    pub fn stats(&self) -> EngineStats {
+        self.stats.read(self.cache.stats())
+    }
+
+    /// The most the block cache holds.
+    pub fn cache_max_bytes(&self) -> usize {
+        self.opts.cache_bytes
     }
 
     /// Free the replaced versions nothing but `retired` holds, outside its
@@ -1069,6 +1099,10 @@ impl Lsm {
             levels: v.levels.clone(),
             durable_tag: tag,
         })?;
+        let written = new_bytes(&new, &[]);
+        self.stats
+            .flushed_bytes
+            .fetch_add(written, Ordering::Relaxed);
         Ok(true)
     }
 

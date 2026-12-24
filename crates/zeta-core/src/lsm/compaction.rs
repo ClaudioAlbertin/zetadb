@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::ops::Bound;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::error::Result;
 use crate::vfs::Vfs;
@@ -13,7 +14,7 @@ use super::merge::{Merge, Retain};
 use super::run::{
     BlobWriter, MIN_BLOB, Raw, Run, RunCursor, RunWriter, blob_name, blob_target, read_blob,
 };
-use super::{BlobFile, Lsm, Version, attach_blobs, blob_live, run, run_name, se};
+use super::{BlobFile, Lsm, Version, attach_blobs, blob_live, new_bytes, run, run_name, se};
 
 /// Releases a flush's claim on its memtable when the flush ends, and wakes
 /// whoever waits for one.
@@ -299,6 +300,9 @@ impl Compaction<'_> {
             return Ok(());
         }
         lsm.commit_or_remove(&new, install)?;
+        lsm.stats
+            .compacted_bytes
+            .fetch_add(new_bytes(&new, inputs), Ordering::Relaxed);
         for r in inputs {
             lsm.vfs.remove(&run_name(&lsm.prefix, r.num)).map_err(se)?;
         }

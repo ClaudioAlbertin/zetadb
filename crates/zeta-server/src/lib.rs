@@ -35,13 +35,17 @@ mod datadir;
 mod driver;
 mod forward;
 mod join;
+mod logs;
 mod logwriter;
 mod metrics;
 mod net;
+mod process;
+mod prometheus;
 mod queue;
 mod read;
 mod request;
 mod tasks;
+mod trace;
 pub mod vfs;
 pub mod zone;
 
@@ -64,6 +68,7 @@ use crate::datadir::{
     CleanStop, REMOVED_FILE, check_log_dir, check_ranges, forgetful, pair_log_dir, removed_error,
 };
 use crate::join::{announce, identity};
+use crate::logs::Limiter;
 use crate::net::{accept_connections, spawn_peer};
 use crate::queue::{Admission, Input, RAFT_HEADROOM, Router};
 use crate::tasks::{check_removed, limit_deletions, report_zone};
@@ -114,12 +119,15 @@ impl Server {
             return Err(removed_error(cfg.id));
         }
         check_ranges(&cfg)?;
-        let vfs: Arc<dyn zeta_core::vfs::Vfs> =
-            Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
-        let log_vfs: Arc<dyn zeta_core::vfs::Vfs> = match &cfg.log_dir {
-            Some(dir) => Arc::new(vfs::DirVfs::open(dir).map_err(unavailable)?),
-            None => vfs.clone(),
-        };
+        // One for the log even in the same directory, so that each counts
+        // and times its own work (R-OBS-1).
+        let vfs = Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
+        let log_dir = cfg.log_dir.as_ref().unwrap_or(&cfg.data);
+        let log_vfs = Arc::new(vfs::DirVfs::open(log_dir).map_err(unavailable)?);
+        let disks = [
+            ("data", vfs.disk().clone()),
+            ("log", log_vfs.disk().clone()),
+        ];
         // Peers ask a node with empty data whether a cluster exists before
         // it decides to found one: listen first (E-0114).
         let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
@@ -219,7 +227,7 @@ impl Server {
             if v != id && !cfg.peers.contains_key(&slot_of(v)) {
                 tracing::warn!(
                     voter = v,
-                    slot = slot_of(v),
+                    node = slot_of(v),
                     "a voter has no address: this node cannot reach it"
                 );
             }
@@ -253,10 +261,14 @@ impl Server {
         founders.sort_unstable();
         // The clock of read gates and the pacer.
         let epoch = Instant::now();
+        let gauges = Arc::new(metrics::Gauges::new(threads as usize));
         let mut peer_tx = BTreeMap::new();
         for (&id, a) in &cfg.peers {
             if id != cfg.id {
-                peer_tx.insert(id, spawn_peer(a.clone(), cfg.ranges, hlc.clone()));
+                peer_tx.insert(
+                    id,
+                    spawn_peer(id, a.clone(), cfg.ranges, hlc.clone(), gauges.clone()),
+                );
             }
         }
         let leaders: Arc<Vec<_>> = Arc::new(ranges.iter().map(|_| AtomicU64::new(0)).collect());
@@ -274,9 +286,10 @@ impl Server {
             gates,
             leaders: leaders.clone(),
             quorum_debt: Arc::new((0..threads).map(|_| Default::default()).collect()),
-            forwarder: forward::Forwarder::new(cfg.ranges),
+            forwarder: forward::Forwarder::new(cfg.ranges, gauges.clone()),
             metrics: metrics::Metrics::default(),
-            gauges: Arc::new(metrics::Gauges::new(threads as usize)),
+            gauges: gauges.clone(),
+            disks,
             status: Arc::new(ranges.iter().map(|_| Default::default()).collect()),
             caught_up: AtomicBool::new(false),
             removed: AtomicBool::new(false),
@@ -284,6 +297,7 @@ impl Server {
             deletion_bytes: AtomicU64::new(0),
             deletion_age: AtomicU64::new(0),
             started: Instant::now(),
+            started_ms: cross::now_ms(),
             id,
             members: Arc::default(),
             formed: AtomicBool::new(formed),
@@ -291,6 +305,8 @@ impl Server {
             recovery: recovery.clone(),
             founders,
             book: Arc::default(),
+            slow_log: Limiter::every(1),
+            links: peer_tx.iter().map(|(s, p)| (*s, p.up.clone())).collect(),
             cfg,
         });
         driver::spawn_threads(&ctx, store, rxs, wake_queued, &peer_tx, single)?;
@@ -407,13 +423,4 @@ impl Server {
 fn fatal(e: &dyn std::fmt::Display) {
     tracing::error!(error = %e, "fatal storage error");
     std::thread::sleep(Duration::from_millis(100));
-}
-
-/// Rate-limit a log line repeated in a loop (R-OBS-2): true at most once a
-/// second per `last`, which holds the second it last said yes.
-fn once_per_second(last: &AtomicU64) -> bool {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    last.swap(now, Ordering::Relaxed) != now
 }

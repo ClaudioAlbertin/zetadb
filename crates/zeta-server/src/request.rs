@@ -21,6 +21,7 @@ use crate::read::{
     Expiring, FeedPermit, Fresh, Many, Mode, current_read, fresh, read_mode, read_permit, redirect,
     strong_read,
 };
+use crate::trace::{self, Stage};
 use crate::{metrics, unavailable};
 
 /// Execute one request; `op` is set to its operation's index in
@@ -82,7 +83,8 @@ async fn run_waiting(
                 if now >= deadline {
                     return Err(Error::DeadlineExceeded);
                 }
-                tokio::time::sleep(unresolved.min(deadline - now)).await;
+                let pause = tokio::time::sleep(unresolved.min(deadline - now));
+                trace::wait(Stage::Resolve, pause).await;
                 unresolved = (unresolved * 2).min(MAX_LOCK_PAUSE);
             }
             Err(Error::KeyspaceNotFound(k)) if !confirmed && !ctx.installing(&k) => {
@@ -112,7 +114,8 @@ async fn run_waiting(
                         "keyspace {k} is not yet installed in its range"
                     )));
                 }
-                tokio::time::sleep(INSTALL_PAUSE.min(deadline - now)).await;
+                let pause = tokio::time::sleep(INSTALL_PAUSE.min(deadline - now));
+                trace::wait(Stage::Install, pause).await;
             }
             r => return r,
         }
@@ -144,16 +147,17 @@ async fn wait_installed(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), 
                 "keyspace {name} is defined, but not yet installed in its range"
             )));
         }
-        tokio::time::sleep(INSTALL_PAUSE.min(deadline - now)).await;
+        let pause = tokio::time::sleep(INSTALL_PAUSE.min(deadline - now));
+        trace::wait(Stage::Install, pause).await;
     }
 }
 
 /// A response without an id, which its connection fills in.
 fn response(ts: u64, result: pb::response::Result) -> pb::Response {
     pb::Response {
-        id: 0,
         ts,
         result: Some(result),
+        ..Default::default()
     }
 }
 
@@ -330,7 +334,7 @@ impl Call<'_> {
         respond: impl FnOnce(T) -> pb::Response,
     ) -> Result<pb::Response, Error> {
         let read = match fresh(self.ctx, self.db, self.range, self.mode, cursor)? {
-            Fresh::At(snapshot) => at(snapshot)?,
+            Fresh::At(snapshot) => trace::time(Stage::Read, || at(snapshot))?,
             // A scan's later pages read at their cursor's timestamp.
             Fresh::Strong if cursor.is_some() => {
                 strong_read(self.ctx, self.range, self.deadline, strong).await?
@@ -449,8 +453,8 @@ impl Call<'_> {
         // On a budget, so that feeds never crowd out foreground requests
         // (R-CDC-6). The permit covers the read only, not a forward.
         let read = {
-            let _permit = FeedPermit::take(&self.ctx.feed_reads, self.ctx.cfg.max_feed_reads)?;
-            self.db.changes(&req)
+            let _permit = FeedPermit::take(self.ctx)?;
+            trace::time(Stage::Read, || self.db.changes(&req))
         };
         match read {
             // A page reports its watermark, not a timestamp.
@@ -712,21 +716,24 @@ async fn write_many_inner(
     }
     let mut set = tokio::task::JoinSet::new();
     let n = ops.len();
+    let trace_id = trace::id();
     for (i, op) in ops.into_iter().enumerate() {
         let ctx = ctx.clone();
         // As a request of its own: it waits for locks and installs too.
         set.spawn(async move {
             let again = op.clone();
-            let r = Box::pin(run_waiting(&ctx, op, no_forward, deadline, move || {
+            let run = Box::pin(run_waiting(&ctx, op, no_forward, deadline, move || {
                 Ok(again.clone())
-            }))
-            .await;
-            (i, r)
+            }));
+            let (r, part) = trace::follow(&ctx.metrics, trace_id, run).await;
+            (i, r, part)
         });
     }
     let mut out: Vec<Option<pb::Response>> = vec![None; n];
     while let Some(r) = set.join_next().await {
-        let (i, r) = r.map_err(|e| Error::Unavailable(format!("a batched write failed: {e}")))?;
+        let (i, r, part) =
+            r.map_err(|e| Error::Unavailable(format!("a batched write failed: {e}")))?;
+        trace::part_done(part);
         out[i] = Some(r.unwrap_or_else(|e| error_response(&e)));
     }
     // Invariant: every task above sent its index once.

@@ -253,11 +253,26 @@ its periodic work. The rest:
 
 - **Admin endpoint** (`admin.rs`, R-WIRE-3): health, readiness, Prometheus
   metrics and a status page, on a port of its own.
-- **Metrics** (`metrics.rs`): per-thread shards of atomic request
-  counters, plus node gauges for replica queues, storage background time
-  and write pacing.
+- **Metrics** (R-OBS-1): `metrics.rs` has what is counted as it happens:
+  per-thread shards of atomic request counters, histograms with one set of
+  buckets for all, and node-wide counters. `prometheus.rs` renders the page
+  from those and from the state it can read when asked. The engine counts
+  its own work and never times it, as it has no clock; `vfs.rs` times every
+  access to a file, for the data and the log apart; `process.rs` reads what
+  the process uses. A test checks each
+  metric's name, that its labels are among those allowed, and that
+  [docs/cluster.md](docs/cluster.md) mentions it.
+- **Request stages** (`trace.rs`, R-OBS-4, R-OBS-5): each request has a
+  timeline in a task-local value, to which whatever runs it adds the time
+  spent waiting, so that no function passes it on. Parts that run side by side
+  have their own, and the request keeps the slowest part's. A replica thread
+  answers a write with the times it took it, found it committed and applied
+  it. A node that sends a request on puts the trace id in `Request.trace`, and
+  gets the other node's stages back in `Response.timing`. A slow request is
+  logged from its timeline.
 - **Logs** (R-OBS-2): structured JSON lines on stderr, through `tracing`
-  and a lossy background writer.
+  and a lossy background writer. `logs.rs` limits the lines that would
+  repeat, and says once when the link to a node goes and comes.
 - **Zone** (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or the zone label of the
   pod's Kubernetes node, read from the API server at startup.
 - **Deletions** (E-0228): a task adds up what the change feeds' deletions
@@ -559,8 +574,8 @@ The numbered points below give the details.
      thread.
    - With `--ack memory` (E-0185, E-0189), the writer reports each job
      as written once it is queued, at most 1024 jobs (plus the batch
-     being written and one job waiting to be queued) ahead of the disk (the `zeta_log_unsynced_jobs`
-     metric), and the replica counts it as persisted then, unless it
+     being written and one job waiting to be queued) ahead of the disk (the bytes in them:
+     `zeta_log_unsynced_bytes`), and the replica counts it as persisted then, unless it
      changed the term or vote or installed a snapshot. A graceful stop
      waits up to 5 s for the queue to be durable and then leaves a `CLEAN`
      file; past that it leaves none, and the next start is forgetful. The freeze rule still uses the synced log. How Raft copes
@@ -1514,7 +1529,7 @@ The client's `subscribe` reads several keyspaces a page at a time (256
 entries per page), each page from the next node in turn. It polls with a
 pause doubling up to 200 ms while nothing comes. One page at most is read at a
 time, in a task of its own: a caller that gives up on an event before the page
-is here leaves it to the next call (E-0239).
+is here leaves it to the next call (E-0244).
 
 A watermark is only meaningful if every keyspace stands at it. Each
 keyspace is exact at its own watermark only, and a feed holds each

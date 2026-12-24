@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use prost::Message;
 use tokio::sync::Notify;
 use zeta_core::limits::MAX_BATCH_OPS;
@@ -66,6 +67,8 @@ pub struct Client {
     read_mode: ReadMode,
     /// Where the client runs, if it said ([`Client::with_zone`]).
     zone: Option<Arc<str>>,
+    /// What its requests are part of ([`Client::with_trace_id`]).
+    trace: Bytes,
 }
 
 /// How fresh a read must be (R-CONS-3). Every mode but `Strong` may be
@@ -162,6 +165,7 @@ impl Client {
             timeout: Duration::from_secs(5),
             read_mode: ReadMode::Strong,
             zone: None,
+            trace: Bytes::new(),
         };
         // Learn the ranges, and fail fast if no seed is reachable at all.
         let mut last = None;
@@ -188,6 +192,14 @@ impl Client {
     pub fn with_read_mode(&self, mode: ReadMode) -> Client {
         Client {
             read_mode: mode,
+            ..self.clone()
+        }
+    }
+
+    /// A handle whose requests carry this trace id (R-OBS-5).
+    pub fn with_trace_id(&self, id: [u8; 16]) -> Client {
+        Client {
+            trace: Bytes::copy_from_slice(&id),
             ..self.clone()
         }
     }
@@ -673,6 +685,14 @@ pub(crate) mod tests {
     /// changes, or returns false for no answer at all.
     pub(crate) async fn fake_node(
         mut answer: impl FnMut(pb::request::Op) -> Option<pb::response::Result> + Send + 'static,
+        edit: impl FnMut(&mut pb::TopologyResponse) -> bool + Send + 'static,
+    ) -> std::net::SocketAddr {
+        fake_node_seeing(move |op, _| answer(op), edit).await
+    }
+
+    /// As `fake_node`, but `answer` is also given the request's trace id.
+    async fn fake_node_seeing(
+        mut answer: impl FnMut(pb::request::Op, Bytes) -> Option<pb::response::Result> + Send + 'static,
         mut edit: impl FnMut(&mut pb::TopologyResponse) -> bool + Send + 'static,
     ) -> std::net::SocketAddr {
         use pb::request::Op;
@@ -729,7 +749,7 @@ pub(crate) mod tests {
                             pb::response::Result::Topology(t)
                         }
                         Op::RegisterSession(_) => pb::response::Result::Ok(pb::Empty {}),
-                        op => match answer(op) {
+                        op => match answer(op, req.trace) {
                             Some(r) => r,
                             None => continue,
                         },
@@ -745,6 +765,46 @@ pub(crate) mod tests {
             }
         });
         addr
+    }
+
+    /// Every request of a handle carries its trace id, and the original
+    /// handle's carry none.
+    // spec: R-OBS-5
+    #[tokio::test]
+    async fn a_trace_id_is_sent() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let seen = got.clone();
+        let answer = move |op, trace| {
+            seen.lock().unwrap().push(trace);
+            Some(match op {
+                pb::request::Op::Get(_) => {
+                    pb::response::Result::Get(pb::GetResponse { record: None })
+                }
+                _ => pb::response::Result::Write(pb::WriteResult::default()),
+            })
+        };
+        let addr = fake_node_seeing(answer, |_| true).await;
+        let c = Client::connect(addr).await.unwrap();
+        let traced = c
+            .with_trace_id([7; 16])
+            .with_timeout(Duration::from_secs(1));
+        let op = WriteOp::Delete {
+            keyspace: "k".into(),
+            pk: tuple![1u64],
+            cond: None,
+        };
+        traced.write(&op).await.unwrap();
+        assert_eq!(traced.get("k", &tuple![1u64]).await, Ok(None));
+        c.write(&op).await.unwrap();
+        let got = got.lock().unwrap();
+        assert_eq!(
+            got[..],
+            [
+                Bytes::from(vec![7; 16]),
+                Bytes::from(vec![7; 16]),
+                Bytes::new()
+            ]
+        );
     }
 
     /// A node checks limits before it looks for a remembered reply, and may

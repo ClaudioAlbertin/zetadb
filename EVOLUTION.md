@@ -7344,7 +7344,154 @@ the change feed, and in block indexes that stay in memory.
 - **Sizes can be given in bytes** (`65535B`), as the most is not a whole
   number of KiB.
 
-## E-0239 · 2026-12-24 · Discovery · A request outlives the call that waits for it, in a subscription
+## E-0239 · 2026-12-24 · Decision · Metrics answer an operator's questions
+
+Affects: R-OBS-1. Changes E-0108 and E-0147.
+
+The owner asked which metrics are missing, which should not exist, and
+whether the labels are right. Each metric now has to answer a question that
+an operator has: is the cluster healthy, what do clients see, where is the
+bottleneck, what is refused, what does upkeep cost. The guide lists them by
+question.
+
+Gone or changed:
+
+- **`zeta_node_id`, `zeta_node_zone`, `zeta_range_leader`** had an id as
+  their value, or one series per kind of label, which can be neither added up
+  nor compared. There is one `zeta_node_info`, and for each range whether
+  this node leads it and whether it knows a leader: "no node leads the range"
+  is then a sum.
+- **`zeta_range_lease_ticks`** was in ticks, which mean nothing outside the
+  code. The status page says whether the lease is held.
+- **`zeta_replica_queue_depth`** was the length of a queue at the moment it
+  was last emptied, and 0 whenever nothing arrived for a tick, so a scrape
+  saw almost anything. How busy each replica thread is says whether the
+  thread is the limit.
+- **`zeta_log_unsynced_jobs`** counted batches of no fixed size: it is in
+  bytes now.
+- **`zeta_uptime_seconds`** is `process_start_time_seconds`, the name that
+  dashboards know.
+- **`zeta_admitted_*`** said what the code does, not what waits:
+  `zeta_queued_requests` and `zeta_waiting_bytes`.
+
+All histograms have the same buckets, from 10 µs: a read from memory takes
+less than the 100 µs that the first one held before.
+
+**A series for each range is affordable now**, as their number is fixed and
+is 1 by default. It will not be once ranges split and a node has thousands
+(T-110).
+
+A test reads the page of a running server and fails for a metric without
+help, with a name or label outside the conventions, or missing from the
+guide.
+
+## E-0240 · 2026-12-24 · Decision · Metrics for the disk, the cache and the process
+
+Affects: R-OBS-1. Continues E-0239.
+
+"Is it the disk or the processor?" had no answer on the page.
+
+- **The disk is timed at the file system interface** (`vfs.rs`), for every
+  read, write and sync, not at each place that uses it. The log and the data
+  each have their own `DirVfs`, even in one directory, so that the time of
+  the log's fsync, which every write waits for, is not mixed with that of
+  compaction's. A timer around an access costs about 50 ns, against
+  microseconds for the access itself **[unmeasured]**.
+- **The engine counts, and its caller times.** The engine is in the core and
+  has no clock (R-EXEC-3): it says whether it flushed or compacted, and the
+  thread that asked times it.
+- **Compaction's lookups do not count for the cache.** It reads every block
+  once, so counting it would make a good cache look bad whenever data is
+  written. The counts are kept under the lock that a lookup takes anyway.
+- **Only the leader reports a range's voters**, as only it knows whom it
+  hears from. "Fewer live voters than voters" then holds once for each range.
+- **Left out:** how many flushes and compactions ran, and the bytes that
+  compaction read. No one would act on them.
+
+Memory and open files come from `/proc`, so they are missing on macOS.
+
+## E-0241 · 2026-12-24 · Decision · A refusal says which limit it met
+
+Affects: R-OBS-1, R-LAT-2. Continues E-0240.
+
+A client learns only that a node is overloaded, and until now so did the
+operator: eight different limits gave one error.
+
+- **Every refusal goes through one function** (`Gauges::refuse`), which takes
+  the reason and makes the error, so that a new limit cannot forget to count.
+- **Each limit an operator can set is next to its use**, on the page itself:
+  an alert on "90% of the limit" needs no copy of the settings.
+- **A connection at its own limit is counted too.** It refuses nothing, it
+  only stops reading, so a client with too few connections looked like a slow
+  server.
+- **Dropped messages between nodes are counted by reason, not by node.** The
+  messages carry no sender, and whether a node can be reached is a metric of
+  its own (`zeta_peer_connected`), with one series for each node.
+- **Bytes are counted for clients and for nodes, not by operation**: the
+  size of requests by operation says little that a client does not know, and
+  would need every answer measured before it is written.
+
+## E-0242 · 2026-12-24 · Decision · Requests are timed by stage, and slow ones explained
+
+Affects: R-OBS-4, R-OBS-5, R-WIRE-1. Changes the wire protocol (allowed until
+the first release).
+
+The metrics said that a request was slow, never why.
+
+- **Stages are named for what a request waits for**, not for functions, so
+  that the name says where to look. The stage is the only label: with the
+  operation too there would be ten times as many series, for a question that
+  the slow request's log line answers better.
+- **"Commit" is one stage**, though it covers this node's fsync and those of
+  the others. Telling them apart needs times from the replication code. The
+  disk metrics of each node give the same answer.
+- **The timeline is a task-local value.** Passed as an argument, it went
+  through some twenty functions. Background work has none, and records nothing.
+- **Parts that run side by side** (a batch's writes, a transaction's steps)
+  each have a timeline. Added up they would exceed the time the request
+  took, so the log line follows those that the answer waited for: the slowest
+  of the ones that overlap, then what came after it.
+- **A step still out at the deadline is only named by its range.** What it
+  waits for is known to its own task, which may be stuck; that range's leader
+  logs the rest under the same trace id.
+- **Nodes tell each other durations, not times of day**, as their clocks
+  differ. The network's share is the trip less what the other node reports.
+  Clients are not told: it costs bytes in each answer, and they have a use for
+  it only when it is slow, when the log has it.
+- **A log line instead of spans.** Exported spans need a collector, its
+  address (a setting) and a sampling rule, and cost something on each request.
+  The line costs nothing until a request is slow, and needs only the logs.
+  The trace id is the one an application's own tracing has, so an exporter
+  can be added without another change to the protocol (T-111).
+- **Slow is 100 ms, fixed.** Well above what a write takes across zones. As
+  only one line a second is written, the bound needs no tuning.
+- **Removed:** `zeta_paced_writes_total` and `zeta_paced_seconds_total`. The
+  stage `pacing` has both, and how they are spread.
+
+## E-0243 · 2026-12-24 · Decision · What the logs say, and how often
+
+Affects: R-OBS-2, R-OBS-3.
+
+A node was silent about what mattered most: it did not log that it lost
+another node, that it led a range or stopped to, that it refused requests, or
+that its disk hung.
+
+- **Events, not counts.** What happens often is a metric. A line marks a
+  change, or a limit reached, so that the two can be read side by side.
+- **An outage is two lines**, one when a connection that stood for a second
+  is lost and one when another has. A node that is dialed every second for an
+  hour, or that turns the connection away each time, adds none.
+- **Refusals are logged every 10 s for each reason**, with how many there
+  were. The first is logged at once.
+- **No line for a range without a leader.** Every node would log it for every
+  range at each election. `zeta_range_has_leader` shows it, and how long.
+- **The bounds are fixed**: 500 ms for a sync of the log, and half an election
+  timeout for a pass of a replica thread, since after a whole one the
+  followers elect another leader.
+- **The level stays INFO**, without a setting: below it there is nothing
+  yet that an operator would want to turn on.
+
+## E-0244 · 2026-12-24 · Discovery · A request outlives the call that waits for it, in a subscription
 
 Affects: R-CDC-1, R-WIRE-6. Completes E-0235.
 

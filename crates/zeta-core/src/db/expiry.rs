@@ -109,6 +109,7 @@ pub(super) fn expire(
             .ok_or_else(|| bad("an entry of no keyspace", ks, &pk_enc))?;
         let feed = def.changes.then_some(ts);
         delete_record(w, def, &pk_enc, &current, Some(at), feed, n)?;
+        n.expired += 1;
     }
     Ok(())
 }

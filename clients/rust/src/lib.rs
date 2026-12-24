@@ -62,7 +62,8 @@ pub type Call<T, E = Error> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>
 
 /// A handle to a Zeta cluster. It is cheap to clone, and any number of tasks
 /// can use it at once: clones, and handles made with [`Client::with_timeout`],
-/// [`Client::with_read_mode`] and [`Client::with_zone`], share its connections and session. The
+/// [`Client::with_read_mode`], [`Client::with_zone`] and
+/// [`Client::with_trace_id`], share its connections and session. The
 /// connections close with the last of them.
 ///
 /// Every call ends after the client's timeout, 5 seconds unless
@@ -110,6 +111,16 @@ impl Client {
     pub fn with_zone(&self, zone: &str) -> Client {
         Client {
             raw: self.raw.with_zone(zone),
+        }
+    }
+
+    /// A handle whose requests carry `id`, the trace id of whatever they are
+    /// part of, as W3C Trace Context and OpenTelemetry have it. A node that
+    /// logs one of them as slow names it, so that the line can be found from
+    /// the trace, and the trace from the line.
+    pub fn with_trace_id(&self, id: [u8; 16]) -> Client {
+        Client {
+            raw: self.raw.with_trace_id(id),
         }
     }
 

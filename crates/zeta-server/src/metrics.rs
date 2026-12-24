@@ -1,17 +1,21 @@
-//! Prometheus metrics (R-OBS-1): a latency histogram per operation, errors
-//! by operation and code, and each range's replication state, rendered in
-//! Prometheus's text format by the admin endpoint (R-WIRE-3).
+//! What a node counts and measures (R-OBS-1): latency by operation, errors
+//! by operation and code, and each range's replication state.
+//! [`crate::prometheus`] renders it.
 //!
 //! Recording costs a few relaxed atomic adds and no allocation (R-EXEC-2).
 //! Each thread records into its own shard, so threads serving requests do
 //! not contend on the same cache lines; rendering sums the shards.
 
 use std::cell::Cell;
-use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use zeta_core::Error;
 use zeta_proto::pb::request::Op;
+
+use crate::logs::Limiter;
+use crate::prometheus::Page;
+use crate::trace::{STAGES, Spent};
 
 /// Operation names, the `op` label. The last is a request without a
 /// decodable operation.
@@ -95,43 +99,127 @@ const CODES: [&str; 22] = [
     "cursor_expired",
 ];
 
-/// Upper bounds of the latency buckets, in microseconds: 100 µs to 10 s,
-/// in steps of 1, 2.5 and 5.
-const BOUNDS_US: [u64; 16] = [
-    100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
-    1_000_000, 2_500_000, 5_000_000, 10_000_000,
+/// An error's name, as the `code` label has it. One that this build does not
+/// know is unspecified.
+pub fn code_name(code: i32) -> &'static str {
+    CODES[code_index(code)]
+}
+
+fn code_index(code: i32) -> usize {
+    let i = usize::try_from(code).ok().filter(|&i| i < CODES.len());
+    i.unwrap_or(0)
+}
+
+/// Upper bounds of the buckets of every histogram, in nanoseconds: 10 µs,
+/// about what a read from memory takes, to 10 s, in steps of 1, 2.5 and 5.
+/// One set for all, so that they can be compared and added up.
+pub const BOUNDS_NS: [u64; 19] = [
+    10_000,
+    25_000,
+    50_000,
+    100_000,
+    250_000,
+    500_000,
+    1_000_000,
+    2_500_000,
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    5_000_000_000,
+    10_000_000_000,
 ];
+
+/// Durations, counted by bucket.
+#[derive(Debug, Default)]
+pub struct Histogram {
+    /// One count per bucket of [`BOUNDS_NS`], plus one for longer.
+    buckets: [AtomicU64; BOUNDS_NS.len() + 1],
+    sum_ns: AtomicU64,
+}
+
+impl Histogram {
+    pub fn observe(&self, took: Duration) {
+        let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        let b = BOUNDS_NS.partition_point(|&bound| bound < ns);
+        self.buckets[b].fetch_add(1, Ordering::Relaxed);
+        self.sum_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// What one or more histograms held when read.
+#[derive(Default)]
+pub struct Totals {
+    pub buckets: [u64; BOUNDS_NS.len() + 1],
+    pub sum_ns: u64,
+}
+
+impl Totals {
+    pub fn add(&mut self, h: &Histogram) {
+        for (b, n) in self.buckets.iter_mut().zip(&h.buckets) {
+            *b += n.load(Ordering::Relaxed);
+        }
+        self.sum_ns += h.sum_ns.load(Ordering::Relaxed);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.buckets.iter().sum()
+    }
+}
 
 /// Shards: threads beyond this many share them, which costs contention,
 /// not correctness.
 const SHARDS: usize = 16;
 
+/// One `T` for each thread that records, on cache lines of its own.
+#[derive(Debug)]
+pub struct Sharded<T>(Box<[Padded<T>]>);
+
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct Padded<T>(T);
+
+impl<T: Default> Default for Sharded<T> {
+    fn default() -> Self {
+        Sharded((0..SHARDS).map(|_| Padded::default()).collect())
+    }
+}
+
+impl<T> Sharded<T> {
+    /// This thread's.
+    pub fn here(&self) -> &T {
+        &self.0[shard_index()].0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().map(|p| &p.0)
+    }
+}
+
+impl Sharded<Histogram> {
+    pub fn totals(&self) -> Totals {
+        let mut t = Totals::default();
+        self.iter().for_each(|h| t.add(h));
+        t
+    }
+}
+
 #[derive(Default)]
 struct OpCounts {
-    /// One count per bucket of [`BOUNDS_US`], plus one for slower.
-    buckets: [AtomicU64; BOUNDS_US.len() + 1],
-    sum_us: AtomicU64,
+    took: Histogram,
     errors: [AtomicU64; CODES.len()],
 }
 
-/// One thread's counts, on cache lines of its own.
-#[repr(align(128))]
-#[derive(Default)]
-struct Shard {
-    ops: [OpCounts; OPS.len()],
-}
-
 /// Request metrics, shared by every thread that serves requests.
+#[derive(Default)]
 pub struct Metrics {
-    shards: Box<[Shard]>,
-}
-
-impl Default for Metrics {
-    fn default() -> Self {
-        Metrics {
-            shards: (0..SHARDS).map(|_| Shard::default()).collect(),
-        }
-    }
+    ops: Sharded<[OpCounts; OPS.len()]>,
+    stages: Sharded<[Histogram; STAGES.len()]>,
 }
 
 /// The shard this thread records into, assigned on first use.
@@ -152,126 +240,215 @@ impl Metrics {
     /// Count one request of operation `op` that took `took`, and failed
     /// with error code `code` (the wire's `ErrorCode`) if `Some`.
     pub fn record(&self, op: usize, took: Duration, code: Option<i32>) {
-        let c = &self.shards[shard_index()].ops[op.min(INVALID)];
-        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
-        let b = BOUNDS_US.partition_point(|&bound| bound < us);
-        c.buckets[b].fetch_add(1, Ordering::Relaxed);
-        c.sum_us.fetch_add(us, Ordering::Relaxed);
+        let c = &self.ops.here()[op.min(INVALID)];
+        c.took.observe(took);
         if let Some(code) = code {
-            // A code this build does not know counts as unspecified.
-            let i = usize::try_from(code)
-                .ok()
-                .filter(|&i| i < CODES.len())
-                .unwrap_or(0);
-            c.errors[i].fetch_add(1, Ordering::Relaxed);
+            c.errors[code_index(code)].fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Append the request metrics in Prometheus's text format. Operations
-    /// never seen are left out.
-    pub fn render(&self, out: &mut String) {
-        out.push_str(
-            "# HELP zeta_request_duration_seconds Time from reading a request off its connection to its reply, by operation.\n\
-             # TYPE zeta_request_duration_seconds histogram\n",
-        );
-        let mut errors = Vec::new();
-        for (op, name) in OPS.iter().enumerate() {
-            let mut buckets = [0u64; BOUNDS_US.len() + 1];
-            let mut sum_us = 0u64;
-            for s in self.shards.iter() {
-                let c = &s.ops[op];
-                for (b, n) in buckets.iter_mut().zip(&c.buckets) {
-                    *b += n.load(Ordering::Relaxed);
-                }
-                sum_us += c.sum_us.load(Ordering::Relaxed);
-                for (code, n) in c.errors.iter().enumerate() {
-                    let n = n.load(Ordering::Relaxed);
-                    if n > 0 {
-                        errors.push((op, code, n));
-                    }
-                }
-            }
-            let count: u64 = buckets.iter().sum();
-            if count == 0 {
-                continue;
-            }
-            let mut cumulative = 0;
-            for (b, n) in buckets.iter().enumerate() {
-                cumulative += n;
-                let le = match BOUNDS_US.get(b) {
-                    Some(&us) => format_seconds(us),
-                    None => "+Inf".to_string(),
-                };
-                let _ = writeln!(
-                    out,
-                    "zeta_request_duration_seconds_bucket{{op=\"{name}\",le=\"{le}\"}} {cumulative}"
-                );
-            }
-            let _ = writeln!(
-                out,
-                "zeta_request_duration_seconds_sum{{op=\"{name}\"}} {}",
-                format_seconds(sum_us)
-            );
-            let _ = writeln!(
-                out,
-                "zeta_request_duration_seconds_count{{op=\"{name}\"}} {count}"
-            );
+    /// Count the stages a request, or a part of one, went through.
+    pub(crate) fn record_stages(&self, spent: &Spent) {
+        let stages = self.stages.here();
+        for (i, took) in spent.stages() {
+            stages[i].observe(took);
         }
-        out.push_str(
-            "# HELP zeta_request_errors_total Requests answered with an error, by operation and code.\n\
-             # TYPE zeta_request_errors_total counter\n",
+    }
+
+    /// Append the request metrics. Operations never seen are left out.
+    pub fn render(&self, page: &mut Page) {
+        page.family(
+            "zeta_request_duration_seconds",
+            "histogram",
+            "Time from reading a request off its connection to its reply, by operation. \
+             One that another node forwarded counts at both.",
         );
-        // Several shards saw the same pair: add them up.
-        errors.sort_unstable();
-        let mut i = 0;
-        while i < errors.len() {
-            let (op, code, mut n) = errors[i];
-            i += 1;
-            while i < errors.len() && errors[i].0 == op && errors[i].1 == code {
-                n += errors[i].2;
-                i += 1;
+        let mut errors = [[0u64; CODES.len()]; OPS.len()];
+        for (op, name) in OPS.iter().enumerate() {
+            let mut took = Totals::default();
+            for ops in self.ops.iter() {
+                let c = &ops[op];
+                took.add(&c.took);
+                for (sum, n) in errors[op].iter_mut().zip(&c.errors) {
+                    *sum += n.load(Ordering::Relaxed);
+                }
             }
-            let _ = writeln!(
-                out,
-                "zeta_request_errors_total{{op=\"{}\",code=\"{}\"}} {n}",
-                OPS[op], CODES[code]
-            );
+            if took.count() > 0 {
+                page.histogram("zeta_request_duration_seconds", &[("op", name)], &took);
+            }
+        }
+        let name = "zeta_request_stage_duration_seconds";
+        page.family(
+            name,
+            "histogram",
+            "How long requests spent in each stage, each counted in those it went through \
+             (R-OBS-4). The writes of a batch and the steps of a transaction count one by one.",
+        );
+        for (i, stage) in STAGES.iter().enumerate() {
+            let mut took = Totals::default();
+            self.stages.iter().for_each(|s| took.add(&s[i]));
+            if took.count() > 0 {
+                page.histogram(name, &[("stage", stage)], &took);
+            }
+        }
+        page.family(
+            "zeta_request_errors_total",
+            "counter",
+            "Requests answered with an error, by operation and code.",
+        );
+        for (op, name) in OPS.iter().enumerate() {
+            for (code, n) in CODES.iter().zip(errors[op]).filter(|(_, n)| *n > 0) {
+                let labels: [(_, &dyn std::fmt::Display); 2] = [("op", name), ("code", code)];
+                page.sample("zeta_request_errors_total", &labels, n);
+            }
         }
     }
 }
 
-/// Microseconds as seconds, exactly, without trailing zeros.
-pub fn format_seconds(us: u64) -> String {
-    let (s, frac) = (us / 1_000_000, us % 1_000_000);
-    if frac == 0 {
-        return s.to_string();
+/// Why a request was refused with `Overloaded` (R-LAT-2), or a write was.
+#[derive(Clone, Copy)]
+pub enum Refused {
+    /// The node has its most client connections.
+    Connections,
+    /// It has its most requests in hand.
+    Requests,
+    /// The replica threads' queues are full.
+    Queue,
+    /// Writes waiting take their most memory.
+    WaitingBytes,
+    /// Storage is so far behind that the write would wait too long.
+    Pacing,
+    /// Its most change feed pages are being read.
+    FeedReads,
+    /// Too much waits to be sent to the range's leader.
+    Forwarding,
+    /// Too much is in the log that a majority does not hold yet.
+    Replication,
+}
+
+/// The `reason` label of each [`Refused`], in its order.
+pub const REFUSED: [&str; 8] = [
+    "connections",
+    "requests",
+    "queue",
+    "waiting_bytes",
+    "pacing",
+    "feed_reads",
+    "forwarding",
+    "replication",
+];
+
+/// Why a Raft message to or from another node was dropped. Raft sends
+/// again what it still needs.
+#[derive(Clone, Copy)]
+pub enum Dropped {
+    /// The node it was for could not be reached.
+    Unreachable,
+    /// Too much waits to be sent to that node.
+    SendQueue,
+    /// Too much waits for this node's replica thread.
+    ReceiveQueue,
+    /// The sender's clock is too far ahead (R-TXN-7).
+    ClockAhead,
+}
+
+/// The `reason` label of each [`Dropped`], in its order.
+pub const DROPPED: [&str; 4] = ["unreachable", "send_queue", "receive_queue", "clock_ahead"];
+
+/// Whom bytes are exchanged with, the `link` label.
+#[derive(Clone, Copy)]
+pub enum Link {
+    Clients,
+    Nodes,
+}
+
+/// The `link` label of each [`Link`], in its order.
+pub const LINKS: [&str; 2] = ["clients", "nodes"];
+
+/// Bytes read from and written to connections, by [`Link`].
+#[derive(Debug, Default)]
+pub struct Traffic {
+    pub received: [AtomicU64; LINKS.len()],
+    pub sent: [AtomicU64; LINKS.len()],
+}
+
+impl Sharded<Traffic> {
+    pub fn received(&self, link: Link, bytes: usize) {
+        self.here().received[link as usize].fetch_add(bytes as u64, Ordering::Relaxed);
     }
-    let f = format!("{frac:06}");
-    format!("{s}.{}", f.trim_end_matches('0'))
+
+    pub fn sent(&self, link: Link, bytes: usize) {
+        self.here().sent[link as usize].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
 }
 
 /// Node-wide gauges and counters that the replica, storage and network
 /// threads update with relaxed atomic stores (R-OBS-1).
 pub struct Gauges {
-    /// Each replica thread's input queue as it last drained it: how many
-    /// inputs were waiting.
-    pub queue_depth: Vec<AtomicU64>,
-    /// Nanoseconds the storage workers spent on background work (flushes
-    /// and merges), summed over the workers.
-    pub storage_busy_ns: AtomicU64,
-    /// Writes that write pacing delayed (R-LAT-4), and how long in all.
-    pub paced: AtomicU64,
-    pub paced_ns: AtomicU64,
+    /// Nanoseconds each replica thread spent on its passes, rather than
+    /// waiting for input.
+    pub replica_busy_ns: Vec<AtomicU64>,
+    /// Nanoseconds the storage workers spent on flushes, and on
+    /// compactions, summed over the workers.
+    pub flush_ns: AtomicU64,
+    pub compaction_ns: AtomicU64,
+    refused: [AtomicU64; REFUSED.len()],
+    refusing: [Limiter; REFUSED.len()],
+    dropped: [AtomicU64; DROPPED.len()],
+    pub traffic: Sharded<Traffic>,
+    /// Requests sent on to the leader of their range.
+    pub forwarded: AtomicU64,
+    /// Times a connection was not read further until one of its requests
+    /// was answered.
+    pub conn_waits: AtomicU64,
+    /// Attempts at cross-range transactions started again.
+    pub cross_retries: AtomicU64,
 }
 
 impl Gauges {
     pub fn new(threads: usize) -> Gauges {
         Gauges {
-            queue_depth: (0..threads).map(|_| AtomicU64::new(0)).collect(),
-            storage_busy_ns: AtomicU64::new(0),
-            paced: AtomicU64::new(0),
-            paced_ns: AtomicU64::new(0),
+            replica_busy_ns: (0..threads).map(|_| AtomicU64::new(0)).collect(),
+            flush_ns: AtomicU64::new(0),
+            compaction_ns: AtomicU64::new(0),
+            refused: Default::default(),
+            refusing: std::array::from_fn(|_| Limiter::every(10)),
+            dropped: Default::default(),
+            traffic: Sharded::default(),
+            forwarded: AtomicU64::new(0),
+            conn_waits: AtomicU64::new(0),
+            cross_retries: AtomicU64::new(0),
         }
+    }
+
+    /// Refuse a request: counted, logged now and then, and the error to
+    /// answer it with.
+    pub fn refuse(&self, why: Refused, retry_after_ms: Option<u32>) -> Error {
+        self.refused[why as usize].fetch_add(1, Ordering::Relaxed);
+        if let Some(skipped) = self.refusing[why as usize].allow() {
+            tracing::warn!(
+                reason = REFUSED[why as usize],
+                refused = skipped + 1,
+                "refusing requests: a limit is reached"
+            );
+        }
+        Error::Overloaded { retry_after_ms }
+    }
+
+    pub fn dropped(&self, why: Dropped) {
+        self.dropped[why as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many were refused, by reason.
+    pub fn refusals(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        let counts = self.refused.iter().map(|n| n.load(Ordering::Relaxed));
+        REFUSED.into_iter().zip(counts)
+    }
+
+    /// How many messages were dropped, by reason.
+    pub fn drops(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        let counts = self.dropped.iter().map(|n| n.load(Ordering::Relaxed));
+        DROPPED.into_iter().zip(counts)
     }
 }
 
@@ -288,6 +465,10 @@ pub struct RangeStatus {
     pub applied: AtomicU64,
     pub last_index: AtomicU64,
     pub lease: AtomicU64,
+    /// Bytes of its entries this node's log holds, and snapshots of the
+    /// range it installed since it started. Updated once a tick.
+    pub log_bytes: AtomicU64,
+    pub snapshots_installed: AtomicU64,
     /// The highest commit index a leader's append or heartbeat carried.
     pub leader_commit: AtomicU64,
     /// When the first append or heartbeat arrived, in nanoseconds on the
@@ -308,6 +489,13 @@ pub struct RangeStatus {
 mod tests {
     use super::*;
 
+    fn rendered(m: &Metrics) -> String {
+        let mut page = Page::new();
+        m.render(&mut page);
+        page.finish()
+    }
+
+    // spec: R-OBS-1
     #[test]
     fn renders_cumulative_buckets_and_errors() {
         let m = Metrics::default();
@@ -318,8 +506,7 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(|| m.record(6, Duration::from_micros(300), Some(9)));
         });
-        let mut out = String::new();
-        m.render(&mut out);
+        let out = rendered(&m);
         assert!(out.contains("zeta_request_duration_seconds_bucket{op=\"get\",le=\"0.0001\"} 1\n"));
         assert!(
             out.contains("zeta_request_duration_seconds_bucket{op=\"get\",le=\"0.00025\"} 1\n")
@@ -346,16 +533,7 @@ mod tests {
         // An unknown code counts as unspecified.
         let m = Metrics::default();
         m.record(0, Duration::ZERO, Some(99));
-        let mut out = String::new();
-        m.render(&mut out);
+        let out = rendered(&m);
         assert!(out.contains("code=\"unspecified\"} 1"), "{out}");
-    }
-
-    #[test]
-    fn formats_seconds_exactly() {
-        assert_eq!(format_seconds(100), "0.0001");
-        assert_eq!(format_seconds(2_500_000), "2.5");
-        assert_eq!(format_seconds(10_000_000), "10");
-        assert_eq!(format_seconds(0), "0");
     }
 }

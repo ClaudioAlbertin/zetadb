@@ -630,6 +630,8 @@ fn an_entry_deletes_a_bounded_number_the_earliest_first() {
     l.advance(10_005);
     assert_eq!(l.stored(), 0);
     assert_eq!(l.db.next_expiry_ms(), u64::MAX);
+    // It counts them (R-OBS-1).
+    assert_eq!(l.db.expired_records(), 2_500);
 }
 
 /// An entry stops once it has read 4 MiB of expired records, however few

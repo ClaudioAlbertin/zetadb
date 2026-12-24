@@ -1777,3 +1777,66 @@ fn level_zero_waits_for_a_batch_worth_its_cost() {
     flush_runs(&lsm, 4, 1, 50, 100);
     assert_eq!(lsm.levels()[0].0, 0, "at 4 runs: {:?}", lsm.levels());
 }
+
+/// The engine counts what flushes and compactions write, how its cache
+/// does and which writes had to wait.
+// spec: R-OBS-1
+#[test]
+fn the_engine_counts_its_work() {
+    use zeta_core::lsm::Work;
+    let opts = LsmOptions {
+        max_frozen: 1,
+        ..LsmOptions::default()
+    };
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "s", opts).unwrap();
+    // Small values, and one large enough for a blob file.
+    let fill = |tag: u64| {
+        lsm.write(|w| {
+            for i in 0..200u64 {
+                w.insert(format!("k{i:04}").as_bytes(), &tag.to_be_bytes())?;
+            }
+            w.insert(format!("big{tag}").as_bytes(), &vec![tag as u8; 100_000])
+        })
+        .unwrap();
+        lsm.freeze(tag);
+    };
+    assert_eq!(lsm.background_step().unwrap(), None);
+    assert_eq!(lsm.stats(), Default::default());
+    for tag in 1..=4 {
+        fill(tag);
+        assert_eq!(lsm.background_step().unwrap(), Some(Work::Flush));
+    }
+    let s = lsm.stats();
+    assert!((400_000..500_000).contains(&s.flushed_bytes), "{s:?}");
+    assert_eq!((s.compacted_bytes, s.write_stalls), (0, 0));
+
+    // Compaction rewrites the runs, not the blob files they point into,
+    // and what it reads says nothing about the cache.
+    lsm.advance_horizon(u64::MAX, 0);
+    assert_eq!(lsm.background_step().unwrap(), Some(Work::Compaction));
+    let c = lsm.stats();
+    assert_eq!(c.flushed_bytes, s.flushed_bytes);
+    assert!((1..100_000).contains(&c.compacted_bytes), "{c:?}");
+    assert_eq!(
+        (c.cache.hits, c.cache.misses),
+        (s.cache.hits, s.cache.misses)
+    );
+
+    // The first read of a block misses, the next one hits.
+    let before = lsm.stats().cache;
+    lsm.read().get(b"k0001").unwrap().unwrap();
+    let miss = lsm.stats().cache;
+    assert_eq!(miss.misses, before.misses + 1);
+    assert!(miss.bytes > 0);
+    lsm.read().get(b"k0001").unwrap().unwrap();
+    let hit = lsm.stats().cache;
+    assert_eq!((hit.hits, hit.misses), (miss.hits + 1, miss.misses));
+
+    // Two memtables wait where one may: the writer flushes one itself.
+    fill(5);
+    lsm.make_room().unwrap();
+    assert_eq!(lsm.stats().write_stalls, 0);
+    fill(6);
+    lsm.make_room().unwrap();
+    assert_eq!(lsm.stats().write_stalls, 1);
+}

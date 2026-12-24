@@ -646,12 +646,10 @@ async fn raw_call_flags(
 ) -> zeta_proto::pb::Response {
     use zeta_proto::{self as wire, pb};
     let req = pb::Request {
-        id: 0,
-        no_forward: false,
         timeout_ms: 5000,
         origin: origin.map(wire::origin_to_pb),
-        read: None,
         op: Some(op),
+        ..Default::default()
     };
     raw_request(s, &req, no_forward).await
 }
@@ -1960,15 +1958,17 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
         assert_eq!(code, 200);
         // 0 for a moment if a range's leadership moves meanwhile.
         assert!(m.contains("\nzeta_ready "), "{m}");
-        assert!(m.contains("zeta_range_leader{range=\"1\"}"), "{m}");
+        assert!(m.contains("zeta_range_has_leader{range=\"1\"}"), "{m}");
         // Queues, background work, pacing and how far each range's
         // resolved timestamp trails the clock (R-OBS-1).
         for series in [
-            "zeta_replica_queue_depth{thread=\"0\"} ",
-            "\nzeta_storage_background_seconds_total ",
+            "\nzeta_queued_requests ",
+            "\nzeta_waiting_bytes ",
+            "zeta_replica_thread_busy_seconds_total{thread=\"0\"} ",
+            "\nzeta_storage_background_seconds_total{work=\"flush\"} ",
+            "\nzeta_storage_cache_hits_total ",
+            "\nzeta_disk_free_bytes{dir=\"log\"} ",
             "\nzeta_storage_background_workers 3\n",
-            "\nzeta_paced_writes_total ",
-            "\nzeta_paced_seconds_total ",
             "zeta_range_resolved_lag_seconds{range=\"1\"} ",
         ] {
             assert!(m.contains(series), "{series} missing from {m}");
@@ -1983,9 +1983,42 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
             .map(|v| v.trim().parse::<u64>().unwrap())
             .sum()
     };
+    // Each range's leader, and only it, says how many replicas vote and
+    // how many of those it hears from. A change of leader takes a moment.
+    let mut voters = Vec::new();
+    for _ in 0..500 {
+        voters.clear();
+        for n in nodes.values() {
+            let (_, m) = admin_get(n.admin_addr.unwrap(), "/metrics").await;
+            let of = |l: &str| {
+                l.starts_with("zeta_range_voters") || l.starts_with("zeta_range_live_voters")
+            };
+            voters.extend(m.lines().filter(|l| of(l)).map(str::to_string));
+        }
+        voters.sort();
+        if voters.len() == 4 && voters.iter().all(|l| l.ends_with(" 3")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        voters,
+        [
+            "zeta_range_live_voters{range=\"0\"} 3",
+            "zeta_range_live_voters{range=\"1\"} 3",
+            "zeta_range_voters{range=\"0\"} 3",
+            "zeta_range_voters{range=\"1\"} 3",
+        ]
+    );
     // At least the ten puts: one sent to a node that just lost its range's
     // leadership is answered `NOT_LEADER` and sent again.
     let puts = total("zeta_request_duration_seconds_count{op=\"put\"}");
+    // Each write waited for a thread, a majority and its turn to be applied
+    // (R-OBS-4), and the client's trip to the node is not among the stages.
+    for stage in ["queue", "commit", "apply"] {
+        let series = format!("zeta_request_stage_duration_seconds_count{{stage=\"{stage}\"}}");
+        assert!(total(&series) >= 10, "{stage}: {metrics:?}");
+    }
     let redirected = total("zeta_request_errors_total{op=\"put\",code=\"not_leader\"}");
     assert_eq!(puts - redirected, 10, "{metrics:?}");
     assert_eq!(
@@ -2016,6 +2049,67 @@ fn metric(page: &str, series: &str) -> u64 {
         .parse()
         .unwrap()
 }
+
+/// Every metric says what it is, is named as Prometheus names them, has
+/// only labels with few values known in advance, and is in the guide.
+// spec: R-OBS-1
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_are_well_formed_and_documented() {
+    let server = Server::start(Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 10).await;
+    assert!(c.get("missing", &tuple![1u64]).await.is_err());
+    let (_, page) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
+    let guide = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/cluster.md");
+    let guide = std::fs::read_to_string(guide).unwrap();
+    let mut kinds = BTreeMap::new();
+    let mut current = "";
+    for l in page.lines() {
+        if let Some(help) = l.strip_prefix("# HELP ") {
+            let (name, text) = help.split_once(' ').unwrap();
+            assert!(text.ends_with('.'), "{l}");
+            assert!(
+                guide.contains(&format!("`{name}")),
+                "{name} is not in the guide"
+            );
+            current = name;
+        } else if let Some(kind) = l.strip_prefix("# TYPE ") {
+            let (name, kind) = kind.split_once(' ').unwrap();
+            assert_eq!(name, current, "its help comes first");
+            assert!(kinds.insert(name, kind).is_none(), "{name} comes twice");
+            assert_eq!(kind == "counter", name.ends_with("_total"), "{l}");
+            assert!(kind != "histogram" || name.ends_with("_seconds"), "{l}");
+        } else {
+            let (series, value) = l.rsplit_once(' ').unwrap();
+            assert!(value.parse::<f64>().unwrap() >= 0.0, "{l}");
+            let (name, labels) = series.split_once('{').unwrap_or((series, ""));
+            let part = name.strip_prefix(current).unwrap_or_else(|| panic!("{l}"));
+            let histogram = kinds[current] == "histogram";
+            assert!(
+                part.is_empty() || histogram && ["_bucket", "_sum", "_count"].contains(&part),
+                "{l}"
+            );
+            for label in labels.trim_end_matches('}').split_terminator("\",") {
+                let (label, _) = label.split_once("=\"").unwrap();
+                assert!(METRIC_LABELS.contains(&label), "{l}");
+            }
+        }
+    }
+    server.kill();
+}
+
+/// The labels metrics may have: none has a value for each key, keyspace,
+/// session or client.
+const METRIC_LABELS: [&str; 15] = [
+    "code", "dir", "le", "level", "link", "node", "op", "peer", "range", "reason", "stage",
+    "thread", "version", "work", "zone",
+];
 
 /// A node that restarts behind is not ready until it has applied what its
 /// leader had committed: knowing the leader, and applying what the node
@@ -2200,12 +2294,10 @@ async fn raw_read(
     use zeta_proto::pb;
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     let req = pb::Request {
-        id: 0,
-        no_forward: false,
         timeout_ms: 5000,
-        origin: None,
         read: Some(pb::ReadMode { mode: Some(mode) }),
         op: Some(op),
+        ..Default::default()
     };
     raw_request(&mut s, &req, no_forward).await
 }
@@ -2672,7 +2764,10 @@ async fn a_node_reports_its_zone() {
     let (_, status) = admin_get(admin, "/status").await;
     assert!(status.contains("zone eu-west-1b"), "{status}");
     let (_, m) = admin_get(admin, "/metrics").await;
-    assert!(m.contains("zeta_node_zone{zone=\"eu-west-1b\"} 1"), "{m}");
+    assert!(
+        m.contains("zeta_node_info{node=\"1\",zone=\"eu-west-1b\"} 1"),
+        "{m}"
+    );
     server.kill();
     let server = Server::start(Config {
         admin: Some("127.0.0.1:0".parse().unwrap()),
@@ -2684,7 +2779,7 @@ async fn a_node_reports_its_zone() {
     let (_, status) = admin_get(admin, "/status").await;
     assert!(status.contains("zone unknown"), "{status}");
     let (_, m) = admin_get(admin, "/metrics").await;
-    assert!(!m.contains("zeta_node_zone"), "{m}");
+    assert!(m.contains(",zone=\"\"} 1"), "{m}");
 }
 
 /// Nodes report their zones; removing nodes is refused when the nodes
@@ -2797,6 +2892,18 @@ async fn nodes_are_removed_evacuated_and_admitted() {
     assert!(body.contains("removed"), "{body}");
     // Two voters left, both live.
     write_range(&c, 300, 400).await;
+    // The others no longer count it among the nodes to reach (R-OBS-1).
+    let admin = nodes[&1].admin_addr.unwrap();
+    let mut page = String::new();
+    for _ in 0..500 {
+        page = admin_get(admin, "/metrics").await.1;
+        if !page.contains("zeta_peer_connected{peer=\"3\"}") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!page.contains("zeta_peer_connected{peer=\"3\"}"), "{page}");
+    assert!(page.contains("zeta_peer_connected{peer=\"2\"} 1"), "{page}");
 
     // It refuses to start with the data it has, admitted or not.
     nodes.remove(&3).unwrap().kill();
@@ -3878,7 +3985,9 @@ async fn a_forwarded_request_may_be_over_the_leaders_limit() {
         .await
         .unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
-    let high = leader % 3 + 1;
+    // Not node 1: once it is back, the range's leadership returns to it
+    // (R-PART-3), and it would take the large value itself.
+    let high = if leader == 2 { 3 } else { 2 };
     nodes.remove(&high).unwrap().stop().await;
     let cfg = || Config {
         max_value_bytes: 16 << 20,
@@ -4060,8 +4169,10 @@ async fn malformed_frames_close_the_connection() {
 // spec: R-LAT-2
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_past_the_node_limit_are_refused_at_once() {
+    logged();
     let server = Server::start(Config {
         input_queue: 4,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
         ..single_node_config()
     })
     .await
@@ -4095,6 +4206,27 @@ async fn requests_past_the_node_limit_are_refused_at_once() {
     }
     assert!(served > 0, "nothing served");
     assert!(refused > 0, "nothing refused past a limit of 4");
+    // The metrics say how many, and why (R-OBS-1).
+    let (_, page) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
+    let counted = metric(&page, "zeta_refused_total{reason=\"requests\"}");
+    // So does the status page, and the log, but not once for each (R-OBS-2).
+    let (_, status) = admin_get(server.admin_addr.unwrap(), "/status").await;
+    assert!(
+        status.contains(&format!("{counted} by requests")),
+        "{status}"
+    );
+    let logs = String::from_utf8(logged().lock().unwrap().clone()).unwrap();
+    let lines = logs.lines().filter(|l| l.contains("refusing requests"));
+    let lines = lines
+        .filter(|l| l.contains("\"reason\":\"requests\""))
+        .count();
+    assert!(
+        (1..=5).contains(&lines),
+        "{lines} lines for {counted} refusals"
+    );
+    assert!(counted >= refused, "{counted} of {refused}");
+    assert_eq!(metric(&page, "zeta_max_requests"), 4);
+    assert_eq!(metric(&page, "zeta_refused_total{reason=\"queue\"}"), 0);
     // Every refused and served request gave its place back: one at a
     // time, the node serves again.
     for _ in 0..20 {
@@ -4110,6 +4242,7 @@ async fn connections_past_the_limit_are_refused() {
     use zeta_proto::pb;
     let server = Server::start(Config {
         max_client_conns: 2,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
         ..single_node_config()
     })
     .await
@@ -4130,6 +4263,14 @@ async fn connections_past_the_limit_are_refused() {
     };
     let e = zeta_proto::error_from_pb(e);
     assert!(matches!(e, Error::Overloaded { .. }), "{e:?}");
+    let (_, page) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
+    for (series, n) in [
+        ("zeta_refused_total{reason=\"connections\"}", 1),
+        ("zeta_client_connections", 2),
+        ("zeta_client_max_connections", 2),
+    ] {
+        assert_eq!(metric(&page, series), n, "{series}");
+    }
     // Those within the limit are still served.
     raw_call_on(&mut open[0], None, ask()).await;
     drop(open.pop());
@@ -4155,22 +4296,24 @@ async fn peers_are_served_past_the_client_connection_limit() {
         .map(|id| {
             let cfg = Config {
                 max_client_conns: 1,
+                admin: Some("127.0.0.1:0".parse().unwrap()),
                 ..node_config(id, &peers, &data)
             };
             (id, cfg)
         })
         .collect();
-    let nodes = start_nodes(starts).await;
+    let mut nodes = start_nodes(starts).await;
     let leader = wait_for_leader(&nodes).await;
     let mut held = tokio::net::TcpStream::connect(nodes[&leader].addr)
         .await
         .unwrap();
     let ask = || pb::request::Op::Topology(pb::TopologyRequest::default());
     raw_call_on(&mut held, None, ask()).await;
-    let follower = nodes.keys().find(|id| **id != leader).unwrap();
-    let mut s = tokio::net::TcpStream::connect(nodes[follower].addr)
+    let follower = *nodes.keys().find(|id| **id != leader).unwrap();
+    let mut s = tokio::net::TcpStream::connect(nodes[&follower].addr)
         .await
         .unwrap();
+    let mut forwarded = false;
     for _ in 0..500 {
         let create = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
             name: "k".into(),
@@ -4178,7 +4321,8 @@ async fn peers_are_served_past_the_client_connection_limit() {
         });
         let r = raw_call_on(&mut s, None, create).await;
         let Some(pb::response::Result::Error(e)) = r.result else {
-            return;
+            forwarded = true;
+            break;
         };
         // Until this node hears from the leader, it has nowhere to forward
         // to.
@@ -4186,7 +4330,44 @@ async fn peers_are_served_past_the_client_connection_limit() {
         assert!(matches!(e, Error::NotLeader { .. }), "{e:?}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the request was never forwarded");
+    assert!(forwarded, "the request was never forwarded");
+
+    // The metrics tell links to nodes from those to clients, and say which
+    // node is out of reach (R-OBS-1).
+    let admin = nodes[&follower].admin_addr.unwrap();
+    let (_, page) = admin_get(admin, "/metrics").await;
+    for series in [
+        "zeta_forwarded_requests_total",
+        "zeta_network_sent_bytes_total{link=\"nodes\"}",
+        "zeta_network_received_bytes_total{link=\"nodes\"}",
+        "zeta_network_sent_bytes_total{link=\"clients\"}",
+        "zeta_network_received_bytes_total{link=\"clients\"}",
+    ] {
+        assert!(metric(&page, series) > 0, "{series}");
+    }
+    let to_leader = format!("zeta_peer_connected{{peer=\"{leader}\"}}");
+    // Its own link to the leader may still wait to be dialed again: the nodes
+    // did not all listen when it first was.
+    let mut up = false;
+    for _ in 0..500 {
+        let (_, page) = admin_get(admin, "/metrics").await;
+        up = metric(&page, &to_leader) == 1;
+        if up {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(up, "never connected to the leader");
+    nodes.remove(&leader).unwrap().kill();
+    for _ in 0..500 {
+        let (_, page) = admin_get(admin, "/metrics").await;
+        let dropped = "zeta_peer_messages_dropped_total{reason=\"unreachable\"}";
+        if metric(&page, &to_leader) == 0 && metric(&page, dropped) > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the lost node still counts as connected");
 }
 
 /// A batch sent to a node that cannot lead any of it is redirected as a
@@ -4237,6 +4418,188 @@ async fn a_batch_is_redirected_as_one_write_is() {
     panic!("the batch was never redirected");
 }
 
+/// The log lines of every server this process runs, as `main` writes them.
+fn logged() -> &'static std::sync::Mutex<Vec<u8>> {
+    static LINES: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+    static SET: std::sync::Once = std::sync::Once::new();
+    struct To;
+    impl std::io::Write for To {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            LINES.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    SET.call_once(|| {
+        tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .with_writer(|| To)
+            .init();
+    });
+    &LINES
+}
+
+/// A slow request can be explained from the logs alone: the node it was
+/// sent to and the one that ran it each say where its time went, under the
+/// trace id its client gave it. Here it waits for a transaction's lock. The
+/// time a node spent is told to other nodes only.
+// spec: R-OBS-5
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
+    use zeta_proto::pb;
+    logged();
+    let (peers, data) = three_peers();
+    let starts = (1..=3)
+        .map(|id| (id, node_config(id, &peers, &data)))
+        .collect();
+    let nodes = start_nodes(starts).await;
+    let c = Client::connect(nodes[&1].addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let range = placed(nodes[&1].addr, "k").await;
+    let leader = wait_for_leader_of(&nodes, range).await;
+    let put = |value: u8| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![1u64],
+        value: vec![value],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    // Prepared, and never resolved while this test runs. A write tries again
+    // and again, at the cost of a commit each time.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let prepare = CrossOp::Prepare {
+        id: 77,
+        anchor: range,
+        age: now.as_millis() as u64,
+        part: Txn {
+            conditions: vec![],
+            ops: vec![put(1)],
+        },
+        participants: vec![range],
+    };
+    let op = pb::request::Op::Cross(zeta_proto::cross_to_pb(&prepare, range));
+    let r = raw_call(nodes[&leader].addr, None, op).await;
+    assert!(
+        matches!(r.result, Some(pb::response::Result::Cross(_))),
+        "{r:?}"
+    );
+
+    // Each node logs one slow request a second, so give each its turn.
+    let lines = |trace: &str| -> Vec<String> {
+        let all = String::from_utf8(logged().lock().unwrap().clone()).unwrap();
+        all.lines()
+            .filter(|l| l.contains(trace))
+            .map(String::from)
+            .collect()
+    };
+    let follower = *nodes.keys().find(|id| **id != leader).unwrap();
+    let mut s = tokio::net::TcpStream::connect(nodes[&follower].addr)
+        .await
+        .unwrap();
+    let (mut n, mut found) = (0u8, Vec::new());
+    while found.len() < 2 {
+        assert!(n < 10, "{found:?}");
+        n += 1;
+        let req = pb::Request {
+            // Less than after which a waiter has the holder recovered.
+            timeout_ms: 150,
+            trace: vec![n; 16].into(),
+            op: Some(zeta_proto::write_op_to_pb(&put(2))),
+            ..Default::default()
+        };
+        let r = raw_request(&mut s, &req, false).await;
+        assert!(r.timing.is_none(), "{r:?}");
+        found = lines(&format!("\"trace\":\"{}\"", format!("{n:02x}").repeat(16)));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let (sent, ran): (Vec<_>, Vec<_>) = found.iter().partition(|l| l.contains("\"sent_to\""));
+    let field = |l: &str, name: &str| -> String {
+        let (_, after) = l.split_once(&format!("\"{name}\":\"")).expect(name);
+        after.split('"').next().unwrap().to_string()
+    };
+    let (sent, ran) = (sent[0], ran[0]);
+    for l in [sent, ran] {
+        assert_eq!(
+            (field(l, "op"), field(l, "keyspace")),
+            ("put".into(), "k".into())
+        );
+        assert!(l.contains(&format!("\"range\":{range},")), "{l}");
+        assert!(!field(l, "error").is_empty(), "{l}");
+    }
+    assert_eq!(field(sent, "sent_to"), peers[&leader]);
+    for stage in ["commit ", "lock "] {
+        assert!(field(ran, "stages").contains(stage), "{ran}");
+        assert!(field(sent, "there").contains(stage), "{sent}");
+        // What the other node spent is not this one's.
+        assert!(!field(sent, "stages").contains(stage), "{sent}");
+    }
+
+    // The client library sends an id too. Its first write also opens a
+    // session, which is not to take part of the time.
+    let other = WriteOp::Delete {
+        keyspace: "k".into(),
+        pk: tuple![2u64],
+        cond: None,
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    c.write(&other).await.unwrap();
+    let c = c.with_timeout(Duration::from_millis(150));
+    let r = c.with_trace_id([0xab; 16]).write(&put(3)).await;
+    assert!(r.is_err(), "{r:?}");
+    let ab = "ab".repeat(16);
+    assert!(
+        lines(&ab).iter().any(|l| l.contains("lock ")),
+        "{:?}",
+        lines(&ab)
+    );
+}
+
+/// An operator learns from the logs of the others that a node went away and
+/// came back: a line for each, however often it is dialed in between.
+// spec: R-OBS-2
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outage_of_a_node_is_logged_once() {
+    logged();
+    let (peers, data) = three_peers();
+    let starts = (1..=3)
+        .map(|id| (id, node_config(id, &peers, &data)))
+        .collect();
+    let mut nodes = start_nodes(starts).await;
+    wait_for_leader(&nodes).await;
+    let addr = format!("\"addr\":\"{}\"", peers[&3]);
+    let lines = |what: &str| {
+        let all = String::from_utf8(logged().lock().unwrap().clone()).unwrap();
+        let of_it = |l: &&str| l.contains(&addr) && l.contains(what);
+        all.lines().filter(of_it).count()
+    };
+    // Said by both of the others.
+    let wait_for = async |what: &str, n: usize| {
+        for _ in 0..1000 {
+            if lines(what) >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(lines(what), n, "{what}");
+    };
+    wait_for("connected to a node", 2).await;
+    nodes.remove(&3).unwrap().kill();
+    wait_for("lost the connection", 2).await;
+    // Dialed about ten times.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(lines("lost the connection"), 2);
+    assert_eq!(lines("cannot connect"), 0);
+    let mut again = start_nodes(vec![(3, node_config(3, &peers, &data))]).await;
+    nodes.append(&mut again);
+    wait_for("connected to a node", 4).await;
+}
+
 /// Transactions across ranges slow down with storage as other writes do:
 /// with memtables that fill faster than they are flushed, some wait.
 // spec: R-LAT-4, R-TXN-6
@@ -4261,6 +4624,7 @@ async fn cross_range_transactions_are_paced() {
     }
     let admin = server.admin_addr.unwrap();
     // No other write runs, so any that was paced is one of these.
+    const PACED: &str = "zeta_request_stage_duration_seconds_count{stage=\"pacing\"} ";
     for round in 0..100u64 {
         let mut tasks = tokio::task::JoinSet::new();
         for i in 0..32u64 {
@@ -4284,7 +4648,7 @@ async fn cross_range_transactions_are_paced() {
             assert!(matches!(r, Ok(TxnOutcome::Committed(_))), "{r:?}");
         }
         let (_, m) = admin_get(admin, "/metrics").await;
-        if metric(&m, "zeta_paced_writes_total") > 0 {
+        if m.contains(PACED) {
             return;
         }
     }

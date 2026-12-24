@@ -74,6 +74,8 @@ pub struct Db {
     /// How many keys cross-range transactions hold locked (R-TXN-6), for
     /// readers: a view taken with none skips the lock table.
     locks: LockCount,
+    /// Expired records deleted since the database was opened (R-OBS-1).
+    expired: std::sync::atomic::AtomicU64,
 }
 
 /// How many keys cross-range transactions hold locked, for readers to skip
@@ -175,6 +177,7 @@ impl WriterState {
             version: self.last_version,
             next_expiry_ms: self.next_expiry_ms,
             expiry_passed_locked: self.expiry_passed_locked,
+            expired: 0,
         }
     }
 
@@ -255,6 +258,7 @@ impl Db {
             catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),
             locks: LockCount::new(state.locks),
             writer: Mutex::new(state),
+            expired: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -347,6 +351,19 @@ impl Db {
     /// counter, so this is the database's logical write clock.
     pub fn last_version(&self) -> u64 {
         self.lock_writer().last_version
+    }
+
+    /// Expired records this database has deleted since it was opened
+    /// (R-API-9, R-OBS-1).
+    pub fn expired_records(&self) -> u64 {
+        self.expired.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn count_expired(&self, n: u64) {
+        if n > 0 {
+            self.expired
+                .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Whether delete markers past the retention are left to purge, which

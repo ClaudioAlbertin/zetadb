@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc as smpsc};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, oneshot};
-use zeta_core::lsm::Lsm;
+use tokio::sync::oneshot;
 use zeta_core::lsm::pace::Debt;
+use zeta_core::lsm::{Lsm, Work};
 use zeta_core::{Db, Error, NodeChange, layout};
 use zeta_proto::pb;
 use zeta_replica::membership::{must_hand_off, plan_member_change, slot_of};
@@ -21,11 +21,12 @@ use crate::cross::now_ms;
 use crate::ctx::{Ctx, Members, PeerBook};
 use crate::datadir::{REMOVED_FILE, Recovery, write_file};
 use crate::join::ANNOUNCE_TTL;
-use crate::net::PeerMsg;
-use crate::queue::{Admission, Input, ReplyTx};
+use crate::logs::Limiter;
+use crate::net::{Peer, PeerMsg};
+use crate::queue::{Admission, Answer, Input, ReplyTx, Times};
 use crate::read::FRESH_WANTED_FOR_MS;
 use crate::request::INSTALL_RETRY;
-use crate::{fatal, metrics, once_per_second, unavailable};
+use crate::{fatal, metrics, unavailable};
 
 /// Owns the node's ranges; runs on its own thread.
 struct Driver {
@@ -47,7 +48,7 @@ struct Driver {
     store: Store,
     /// Connections and addresses by slot ([`slot_of`]): every replica of a
     /// slot is reached at its address.
-    peers: BTreeMap<u64, mpsc::Sender<PeerMsg>>,
+    peers: BTreeMap<u64, Peer>,
     addrs: BTreeMap<u64, String>,
     /// This node's replica id.
     id: u64,
@@ -87,13 +88,16 @@ struct Driver {
     next_maintain: Instant,
     /// The clock of the read gates.
     epoch: Instant,
+    /// For the log line of a pass that took long.
+    held_up: Limiter,
 }
 
 /// Writes proposed together in one log entry.
 type Batch = Vec<(Token, Prepared)>;
 
 enum Waiter {
-    Write(ReplyTx),
+    /// Taken from the queue at this time.
+    Write(ReplyTx, Instant),
     Read(oneshot::Sender<Result<(), Error>>),
 }
 
@@ -106,12 +110,16 @@ pub(crate) const STORAGE_WORKERS: usize = 3;
 fn storage_loop(engine: &Lsm, stop: &AtomicBool, gauges: &metrics::Gauges) {
     while !stop.load(Ordering::Relaxed) {
         let began = Instant::now();
-        match engine.background_work() {
-            Ok(true) => {
+        match engine.background_step() {
+            Ok(Some(work)) => {
+                let spent = match work {
+                    Work::Flush => &gauges.flush_ns,
+                    Work::Compaction => &gauges.compaction_ns,
+                };
                 let ns = began.elapsed().as_nanos() as u64;
-                gauges.storage_busy_ns.fetch_add(ns, Ordering::Relaxed);
+                spent.fetch_add(ns, Ordering::Relaxed);
             }
-            Ok(false) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(e) => {
                 tracing::error!(error = %e, "storage background work failed");
                 std::thread::sleep(Duration::from_secs(1));
@@ -128,7 +136,7 @@ pub(crate) fn spawn_threads(
     store: Store,
     inputs: Vec<smpsc::Receiver<Input>>,
     wake_queued: Vec<Arc<AtomicBool>>,
-    peers: &BTreeMap<u64, mpsc::Sender<PeerMsg>>,
+    peers: &BTreeMap<u64, Peer>,
     single: bool,
 ) -> Result<(), Error> {
     let threads = inputs.len();
@@ -157,7 +165,7 @@ impl Driver {
         ctx: &Ctx,
         store: Store,
         wake_queued: Arc<AtomicBool>,
-        peers: BTreeMap<u64, mpsc::Sender<PeerMsg>>,
+        peers: BTreeMap<u64, Peer>,
         single: bool,
         (thread, threads): (usize, usize),
     ) -> Driver {
@@ -200,6 +208,7 @@ impl Driver {
             },
             next_maintain: Instant::now(),
             epoch: ctx.epoch,
+            held_up: Limiter::every(10),
             cfg,
         }
     }
@@ -250,6 +259,7 @@ impl Driver {
         loop {
             let wait = self.next_tick.saturating_duration_since(Instant::now());
             let got = rx.recv_timeout(wait);
+            let began = Instant::now();
             // Account for all the time that passed (including any stall in
             // the last round) before the replica sees any input: the lease
             // depends on it (E-0036).
@@ -262,21 +272,16 @@ impl Driver {
                     }
                     // Drain whatever else is waiting, so it shares one
                     // proposal and one fsync.
-                    let mut drained = 1;
                     while let Ok(i) = rx.try_recv() {
                         if matches!(i, Input::Kill) {
                             return;
                         }
-                        drained += 1;
                         if let Some(ack) = self.input(i) {
                             shutdown = Some((ack, Instant::now() + Duration::from_secs(3)));
                         }
                     }
-                    self.gauges.queue_depth[self.thread].store(drained, Ordering::Relaxed);
                 }
-                Err(smpsc::RecvTimeoutError::Timeout) => {
-                    self.gauges.queue_depth[self.thread].store(0, Ordering::Relaxed);
-                }
+                Err(smpsc::RecvTimeoutError::Timeout) => {}
                 Err(smpsc::RecvTimeoutError::Disconnected) => return,
             }
             self.flush_batches();
@@ -290,6 +295,20 @@ impl Driver {
                 self.install_catalogs();
             }
             self.ready();
+            let took = began.elapsed();
+            self.gauges.replica_busy_ns[self.thread]
+                .fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+            // As long again, and followers would elect another leader.
+            if took >= self.cfg.tick * self.cfg.tuning.election_ticks as u32 / 2
+                && let Some(skipped) = self.held_up.allow()
+            {
+                tracing::warn!(
+                    thread = self.thread,
+                    ms = took.as_millis() as u64,
+                    skipped,
+                    "a replica thread was held up: its ranges stood still meanwhile"
+                );
+            }
             if let Some((ack, until)) = &shutdown
                 && (self.single || !self.leads_any() || Instant::now() >= *until)
             {
@@ -335,9 +354,9 @@ impl Driver {
                     tracing::warn!("this node was removed from the cluster");
                 }
                 Err(e) => {
-                    static MARK_FAILED: AtomicU64 = AtomicU64::new(0);
-                    if once_per_second(&MARK_FAILED) {
-                        tracing::error!(error = %e, "cannot mark the data as removed");
+                    static LOG: Limiter = Limiter::every(1);
+                    if let Some(skipped) = LOG.allow() {
+                        tracing::error!(error = %e, skipped, "cannot mark the data as removed");
                     }
                 }
             }
@@ -363,6 +382,14 @@ impl Driver {
                 }
             }
             s.member.store(u64::from(settled), Ordering::Relaxed);
+            s.log_bytes.store(x.log_bytes(), Ordering::Relaxed);
+            let installed = x.snapshots_installed();
+            if s.snapshots_installed.swap(installed, Ordering::Relaxed) < installed {
+                tracing::info!(
+                    range,
+                    "installed a copy of the range: its log no longer had what this node lacked"
+                );
+            }
             if !x.is_leader() || self.single {
                 // Only a leader knows whom it hears from.
                 // Invariant: no code panics while holding this lock.
@@ -463,7 +490,12 @@ impl Driver {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!(range, error = %e, "cannot compare a range's catalog"),
+                Err(e) => {
+                    static LOG: Limiter = Limiter::every(10);
+                    if let Some(skipped) = LOG.allow() {
+                        tracing::warn!(range, error = %e, skipped, "cannot compare a range's catalog");
+                    }
+                }
             }
         }
     }
@@ -532,14 +564,15 @@ impl Driver {
                 deadline,
                 reply,
             } => {
-                if deadline <= Instant::now() {
-                    let _ = reply.send(Err(Error::DeadlineExceeded));
+                let now = Instant::now();
+                if deadline <= now {
+                    let _ = reply.send(Answer::refused(Error::DeadlineExceeded, now));
                     return None;
                 }
-                self.batch(range, op, bytes, reply);
+                self.batch(range, op, bytes, Waiter::Write(reply, now));
             }
             Input::CreateKeyspace(range, name, idx, changes, reply) => {
-                let t = self.token(Waiter::Write(reply));
+                let t = self.token(Waiter::Write(reply, Instant::now()));
                 let ranges = self.cfg.ranges;
                 self.propose(
                     range,
@@ -547,20 +580,20 @@ impl Driver {
                 );
             }
             Input::CreateIndex(range, ks, idx, reply) => {
-                let t = self.token(Waiter::Write(reply));
+                let t = self.token(Waiter::Write(reply, Instant::now()));
                 self.propose(range, Proposal::CreateIndex(t, ks, idx));
             }
             Input::RegisterSession(range, id, reply) => {
-                let t = self.token(Waiter::Write(reply));
+                let t = self.token(Waiter::Write(reply, Instant::now()));
                 self.propose(range, Proposal::RegisterSession(t, id));
             }
             Input::Nodes(range, req, reply) => match self.node_change(range, req) {
                 Ok(c) => {
-                    let t = self.token(Waiter::Write(reply));
+                    let t = self.token(Waiter::Write(reply, Instant::now()));
                     self.propose(range, Proposal::Nodes(t, c));
                 }
                 Err(e) => {
-                    let _ = reply.send(Err(e));
+                    let _ = reply.send(Answer::refused(e, Instant::now()));
                 }
             },
             Input::Read(range, reply) => {
@@ -728,12 +761,12 @@ impl Driver {
 
     /// Queue a write or a transaction for the range's next entry, which
     /// the pass proposes once it has drained its inputs (group commit).
-    fn batch(&mut self, range: u32, op: Prepared, bytes: usize, reply: ReplyTx) {
+    fn batch(&mut self, range: u32, op: Prepared, bytes: usize, waiter: Waiter) {
         let (batch, batch_bytes) = &self.batches[range as usize];
         if batch.len() >= self.cfg.max_batch || batch_bytes + bytes > self.cfg.max_batch_bytes {
             self.flush_batch(range);
         }
-        let t = self.token(Waiter::Write(reply));
+        let t = self.token(waiter);
         let (batch, batch_bytes) = &mut self.batches[range as usize];
         batch.push((t, op));
         *batch_bytes += bytes;
@@ -775,6 +808,7 @@ impl Driver {
             next_maintain,
             next_tick,
             epoch,
+            id,
             cfg,
             ..
         } = self;
@@ -782,8 +816,8 @@ impl Driver {
         for (range, mut x) in store.replicas_mut() {
             let mut send = |msgs: Vec<RaftMessage>| {
                 for m in msgs {
-                    if let Some(tx) = peers.get(&slot_of(m.to)) {
-                        let _ = tx.try_send(PeerMsg::Raft(range, m));
+                    if let Some(p) = peers.get(&slot_of(m.to)) {
+                        p.send(PeerMsg::Raft(range, m));
                     }
                 }
             };
@@ -791,9 +825,20 @@ impl Driver {
             // `NotLeader` among them gets the leader known before this
             // call; the ones after it, below, the leader known after.
             let hint = addrs.get(&slot_of(x.leader_id())).cloned();
+            // What is found committed below is known to be from here on.
+            let committed = Instant::now();
+            let answer = |result, taken| Answer {
+                result,
+                times: Times {
+                    taken,
+                    committed,
+                    applied: Instant::now(),
+                },
+            };
             let mut reply = |t: Token, _: u64, r: Result<Reply, Error>| {
-                if let Some(Waiter::Write(tx)) = waiting.remove(&t) {
-                    let _ = tx.send(r.map_err(|e| with_hint(e, &hint)));
+                if let Some(Waiter::Write(tx, taken)) = waiting.remove(&t) {
+                    let r = r.map_err(|e| with_hint(e, &hint));
+                    let _ = tx.send(answer(r, taken));
                 }
             };
             if let Err(e) = x.handle_ready_with(Some(&mut send), Some(&mut reply)) {
@@ -810,7 +855,14 @@ impl Driver {
             s.applied.store(x.applied(), Ordering::Relaxed);
             s.last_index.store(x.last_index(), Ordering::Relaxed);
             s.lease.store(x.lease_ticks_left(), Ordering::Relaxed);
-            leaders[range as usize].store(x.leader_id(), Ordering::Release);
+            let leader = x.leader_id();
+            let was = leaders[range as usize].swap(leader, Ordering::Release);
+            if leader != was && leader == *id {
+                tracing::info!(range, term = x.term(), "leading a range");
+            } else if leader != was && was == *id {
+                let next = (leader != 0).then_some(leader);
+                tracing::info!(range, term = x.term(), next, "no longer leading a range");
+            }
             let stale = s.stale_reads_at.load(Ordering::Relaxed);
             x.want_fresh(stale != 0 && now_ms().saturating_sub(stale) < FRESH_WANTED_FOR_MS);
             x.publish_read_gate(zeta_replica::lease_until(
@@ -827,18 +879,18 @@ impl Driver {
             let fix = |e: Error| with_hint(e, &hint);
             let out = x.take_output();
             for m in out.messages {
-                if let Some(tx) = peers.get(&slot_of(m.to)) {
-                    let _ = tx.try_send(PeerMsg::Raft(range, m));
+                if let Some(p) = peers.get(&slot_of(m.to)) {
+                    p.send(PeerMsg::Raft(range, m));
                 }
             }
             for m in out.peer_messages {
-                if let Some(tx) = peers.get(&slot_of(m.to)) {
-                    let _ = tx.try_send(PeerMsg::Peer(range, m));
+                if let Some(p) = peers.get(&slot_of(m.to)) {
+                    p.send(PeerMsg::Peer(range, m));
                 }
             }
             for (t, _, r) in out.replies {
-                if let Some(Waiter::Write(tx)) = waiting.remove(&t) {
-                    let _ = tx.send(r.map_err(fix));
+                if let Some(Waiter::Write(tx, taken)) = waiting.remove(&t) {
+                    let _ = tx.send(answer(r.map_err(fix), taken));
                 }
             }
             for (t, r) in out.reads {

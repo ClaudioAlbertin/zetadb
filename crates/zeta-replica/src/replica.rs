@@ -772,6 +772,11 @@ impl Replica {
         self.forgotten
     }
 
+    /// Bytes of its entries this node's log holds.
+    pub fn log_bytes(&self) -> u64 {
+        self.node.store().entry_bytes()
+    }
+
     /// How many snapshots this replica has installed since it opened.
     pub fn snapshots_installed(&self) -> u64 {
         self.snapshots_installed

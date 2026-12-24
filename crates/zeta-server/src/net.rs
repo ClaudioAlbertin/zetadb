@@ -1,9 +1,10 @@
 //! Connections: frames, the links to the other nodes, and a connection's
 //! task on the serving side.
 
-use std::sync::atomic::AtomicU64;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, mpsc as smpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use protobuf::Message as _;
@@ -19,9 +20,11 @@ use zeta_replica::raft::prelude::Message as RaftMessage;
 
 use crate::ctx::Ctx;
 use crate::join::{MAX_PROBE_FRAME, send_probe_reply};
+use crate::logs::{Limiter, LinkLog};
+use crate::metrics::{Dropped, Gauges, Link, Refused};
 use crate::queue::{Input, Working};
 use crate::request::execute;
-use crate::{metrics, once_per_second};
+use crate::{metrics, trace};
 
 /// A message to another node, for one range.
 pub(crate) enum PeerMsg {
@@ -117,15 +120,47 @@ pub(crate) async fn dial_peer(addr: &str) -> std::io::Result<TcpStream> {
     Ok(s)
 }
 
+/// The sending end of the link to another node.
+#[derive(Clone)]
+pub(crate) struct Peer {
+    tx: mpsc::Sender<PeerMsg>,
+    gauges: Arc<Gauges>,
+    /// Whether it is connected.
+    pub(crate) up: Arc<AtomicBool>,
+}
+
+impl Peer {
+    /// Queue a message, or drop it if too many wait: Raft sends again what
+    /// it still needs.
+    pub(crate) fn send(&self, m: PeerMsg) {
+        if self.tx.try_send(m).is_err() {
+            self.gauges.dropped(Dropped::SendQueue);
+        }
+    }
+}
+
 /// The write buffer an outgoing peer connection keeps: enough for what a
 /// busy one gathers for a write, and for an append.
 const PEER_BUFFER: usize = 16 << 20;
 
-/// An outgoing connection to one peer, reconnecting as needed. Each
+/// An outgoing connection to one peer, `node`, reconnecting as needed. Each
 /// connection starts with a hello naming this node's range count.
-pub(crate) fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Sender<PeerMsg> {
+pub(crate) fn spawn_peer(
+    node: u64,
+    addr: String,
+    ranges: u32,
+    hlc: Arc<Hlc>,
+    gauges: Arc<Gauges>,
+) -> Peer {
     let (tx, mut rx) = mpsc::channel::<PeerMsg>(4096);
+    let up = Arc::new(AtomicBool::new(false));
+    let peer = Peer {
+        tx,
+        gauges: gauges.clone(),
+        up: up.clone(),
+    };
     tokio::spawn(async move {
+        let mut log = LinkLog::new(node, &addr);
         let mut backoff = Duration::from_millis(20);
         let mut buf = BytesMut::with_capacity(256 << 10);
         loop {
@@ -134,9 +169,12 @@ pub(crate) fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Send
                 // that accepts and closes at once (one refusing this node's
                 // hello, say) must not be redialed in a tight loop.
                 Ok(s) => s,
-                Err(_) => {
+                Err(e) => {
+                    log.failed(&e);
                     // Drop what queued up while unreachable: it is stale.
-                    while rx.try_recv().is_ok() {}
+                    while rx.try_recv().is_ok() {
+                        gauges.dropped(Dropped::Unreachable);
+                    }
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(1));
                     continue;
@@ -148,6 +186,9 @@ pub(crate) fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Send
             );
             let (mut rd, mut wr) = stream.split();
             let mut scratch = [0u8; 64];
+            up.store(true, Relaxed);
+            let settled = tokio::time::sleep(LinkLog::SETTLED);
+            tokio::pin!(settled);
             loop {
                 tokio::select! {
                     m = rx.recv() => {
@@ -161,11 +202,15 @@ pub(crate) fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Send
                         }
                         if wr.write_all(&buf).await.is_err() {
                             wire::clear_buffer(&mut buf, PEER_BUFFER);
+                            up.store(false, Relaxed);
+                            log.lost();
                             break;
                         }
+                        gauges.traffic.sent(Link::Nodes, buf.len());
                         wire::clear_buffer(&mut buf, PEER_BUFFER);
                         backoff = Duration::from_millis(20);
                     }
+                    _ = &mut settled, if log.unsettled() => log.settled(),
                     // The peer never writes on this connection, so a read
                     // returns only once it closed it or it broke. A peer
                     // that restarted elsewhere (a pod with a new address)
@@ -175,6 +220,8 @@ pub(crate) fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Send
                     r = rd.read(&mut scratch) => {
                         if matches!(r, Ok(0) | Err(_)) {
                             wire::clear_buffer(&mut buf, PEER_BUFFER);
+                            up.store(false, Relaxed);
+                            log.lost();
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(Duration::from_secs(1));
                             break;
@@ -184,16 +231,17 @@ pub(crate) fn spawn_peer(addr: String, ranges: u32, hlc: Arc<Hlc>) -> mpsc::Send
             }
         }
     });
-    tx
+    peer
 }
 
 /// Log a peer's timestamp refused for being `ahead` ms ahead of this
 /// node's clock, at most once a second: a bad clock sends many.
 fn clock_jump(ahead: u64) {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    if once_per_second(&LAST) {
+    static LOG: Limiter = Limiter::every(1);
+    if let Some(skipped) = LOG.allow() {
         tracing::warn!(
             ahead_ms = ahead,
+            skipped,
             "dropped a peer message: its clock is ahead of ours"
         );
     }
@@ -227,7 +275,7 @@ pub(crate) fn error_response(e: &Error) -> pb::Response {
     }
 }
 
-static ACCEPT_FAILED: AtomicU64 = AtomicU64::new(0);
+static ACCEPT_FAILED: Limiter = Limiter::every(1);
 
 /// Accept connections and serve each on a task of its own. They belong to
 /// this task: stopping it (a stop or a kill) closes them, as the end of the
@@ -238,12 +286,12 @@ pub(crate) async fn accept_connections(listener: TcpListener, ctx: Arc<Ctx>) {
     loop {
         tokio::select! {
             r = listener.accept() => match r {
-                Ok((stream, _)) => {
-                    conns.spawn(handle_conn(stream, ctx.clone()));
+                Ok((stream, from)) => {
+                    conns.spawn(handle_conn(stream, from, ctx.clone()));
                 }
                 Err(e) => {
-                    if once_per_second(&ACCEPT_FAILED) {
-                        tracing::warn!(error = %e, "accepting a connection failed");
+                    if let Some(skipped) = ACCEPT_FAILED.allow() {
+                        tracing::warn!(error = %e, skipped, "accepting a connection failed");
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
@@ -260,7 +308,7 @@ pub(crate) async fn accept_connections(listener: TcpListener, ctx: Arc<Ctx>) {
 const KEEPALIVE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
+async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
     let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(
         &socket2::TcpKeepalive::new()
@@ -287,9 +335,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
             Ok(permit) => Some(permit),
             Err(_) => {
                 let mut buf = BytesMut::new();
-                let e = Error::Overloaded {
-                    retry_after_ms: None,
-                };
+                let e = ctx.gauges.refuse(Refused::Connections, None);
                 let op = metrics::op_index(req.op.as_ref());
                 ctx.metrics
                     .record(op, Duration::ZERO, Some(wire::error_to_pb(&e).code));
@@ -300,11 +346,16 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
         },
         _ => None,
     };
+    let link = match _client {
+        Some(_) => Link::Clients,
+        None => Link::Nodes,
+    };
     let mut first = Some(first);
     let (rd, mut wr) = stream.into_split();
     let mut rd = BufReader::with_capacity(256 << 10, rd);
     let (resp_tx, mut resp_rx) =
         mpsc::channel::<(u64, pb::Response)>(ctx.cfg.max_inflight_per_conn);
+    let gauges = ctx.gauges.clone();
     let writer = tokio::spawn(async move {
         let mut buf = BytesMut::with_capacity(64 << 10);
         while let Some((id, resp)) = resp_rx.recv().await {
@@ -319,6 +370,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
             if wr.write_all(&buf).await.is_err() {
                 return;
             }
+            gauges.traffic.sent(link, buf.len());
             wire::clear_buffer(&mut buf, 1 << 20);
         }
     });
@@ -340,6 +392,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
                 (frame, raw)
             }
         };
+        ctx.gauges.traffic.received(link, raw.len());
         let req = match frame {
             Body::Request(req) => req,
             Body::Hello(hello) => {
@@ -347,11 +400,16 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
                     // A configuration error, which no retry repairs: refuse
                     // the peer rather than let the two place keyspaces
                     // differently.
-                    tracing::error!(
-                        peer_ranges = hello.ranges,
-                        ranges = ctx.cfg.ranges,
-                        "a peer has another range count: every node of a cluster needs the same --ranges"
-                    );
+                    // The peer tries again at once, and forever.
+                    static LOG: Limiter = Limiter::every(10);
+                    if let Some(skipped) = LOG.allow() {
+                        tracing::error!(
+                            peer_ranges = hello.ranges,
+                            ranges = ctx.cfg.ranges,
+                            skipped,
+                            "a peer has another range count: every node of a cluster needs the same --ranges"
+                        );
+                    }
                     break;
                 }
                 hello_ok = true;
@@ -366,6 +424,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
                 // One whose clock is too far ahead is dropped, as a lost
                 // message (R-TXN-7).
                 if let Err(ahead) = ctx.hlc.receive(m.hlc) {
+                    ctx.gauges.dropped(Dropped::ClockAhead);
                     clock_jump(ahead);
                     continue;
                 }
@@ -380,7 +439,10 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
                 match input {
                     Some(i) => match ctx.input.try_send(i) {
                         // A full queue drops the message; Raft retransmits.
-                        Ok(()) | Err(smpsc::TrySendError::Full(_)) => {}
+                        Ok(()) => {}
+                        Err(smpsc::TrySendError::Full(_)) => {
+                            ctx.gauges.dropped(Dropped::ReceiveQueue);
+                        }
                         // This node stopped: close, so the peer reconnects
                         // to whatever replaces it.
                         Err(smpsc::TrySendError::Disconnected(_)) => break,
@@ -392,8 +454,15 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
             // Anything else here breaks the protocol: drop the connection.
             _ => break,
         };
-        let Ok(permit) = inflight.clone().acquire_owned().await else {
-            break;
+        let permit = match inflight.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                ctx.gauges.conn_waits.fetch_add(1, Relaxed);
+                let Ok(p) = inflight.clone().acquire_owned().await else {
+                    break;
+                };
+                p
+            }
         };
         // Past the node's limit, refuse at once rather than queue behind
         // the requests already in hand (R-LAT-2). The connection's own
@@ -401,9 +470,7 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
         // would otherwise wait without bound, as latency.
         let Some(working) = Working::take(&ctx) else {
             let op = metrics::op_index(req.op.as_ref());
-            let e = wire::error_to_pb(&Error::Overloaded {
-                retry_after_ms: None,
-            });
+            let e = wire::error_to_pb(&ctx.gauges.refuse(Refused::Requests, None));
             ctx.metrics.record(op, Duration::ZERO, Some(e.code));
             let resp = pb::Response {
                 id: 0,
@@ -420,19 +487,22 @@ async fn handle_conn(mut stream: TcpStream, ctx: Arc<Ctx>) {
         let resp_tx = resp_tx.clone();
         tokio::spawn(async move {
             let _working = working;
-            let start = Instant::now();
             let mut op = metrics::INVALID;
-            let id = req.id;
-            let resp = execute(&ctx, req, raw, &mut op)
-                .await
-                .unwrap_or_else(|e| error_response(&e));
+            let (id, trace_id) = (req.id, trace::id_from_wire(&req.trace));
+            let run = execute(&ctx, req, raw.clone(), &mut op);
+            let (r, done) = trace::follow(&ctx.metrics, trace_id, run).await;
+            let mut resp = r.unwrap_or_else(|e| error_response(&e));
             let code = match &resp.result {
                 Some(pb::response::Result::Error(e)) => Some(e.code),
                 _ => None,
             };
-            ctx.metrics.record(op, start.elapsed(), code);
+            ctx.metrics.record(op, done.took(), code);
+            if let Link::Nodes = link {
+                resp.timing = Some(done.timing());
+            }
             let _ = resp_tx.send((id, resp)).await;
             drop(permit);
+            trace::log_if_slow(&ctx, from, op, &raw, code, &done);
         });
     }
     drop(resp_tx);
@@ -449,12 +519,22 @@ mod tests {
     #[tokio::test]
     async fn a_peer_that_closed_its_end_is_redialed_without_traffic() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _tx = super::spawn_peer(
+        let tx = super::spawn_peer(
+            2,
             l.local_addr().unwrap().to_string(),
             1,
             Arc::new(zeta_core::hlc::Hlc::logical()),
+            Arc::new(Gauges::new(1)),
         );
         let (first, _) = l.accept().await.unwrap();
+        // It says so while it is connected (R-OBS-1).
+        for _ in 0..200 {
+            if tx.up.load(Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(tx.up.load(Relaxed));
         drop(first);
         let again = tokio::time::timeout(Duration::from_secs(2), l.accept()).await;
         assert!(again.is_ok(), "the closed connection was not redialed");
@@ -467,9 +547,11 @@ mod tests {
     async fn a_peer_that_keeps_closing_is_redialed_with_backoff() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let _tx = super::spawn_peer(
+            2,
             l.local_addr().unwrap().to_string(),
             1,
             Arc::new(zeta_core::hlc::Hlc::logical()),
+            Arc::new(Gauges::new(1)),
         );
         let mut accepted = 0;
         let end = tokio::time::Instant::now() + Duration::from_millis(1000);

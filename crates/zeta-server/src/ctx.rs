@@ -5,19 +5,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 use zeta_core::hlc::Hlc;
 use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{Db, layout};
 use zeta_proto::ipb;
 use zeta_replica::ReadGate;
+use zeta_replica::log::LogWriter as _;
 use zeta_replica::membership::slot_of;
 
 use crate::config::Config;
 use crate::datadir::Recovery;
-use crate::net::{PeerMsg, spawn_peer};
+use crate::logs::Limiter;
+use crate::net::{Peer, spawn_peer};
 use crate::queue::{Admission, Router};
-use crate::{forward, logwriter, metrics};
+use crate::{forward, logwriter, metrics, vfs};
 
 pub(crate) struct Ctx {
     /// Each range's state, by range id.
@@ -53,6 +55,9 @@ pub(crate) struct Ctx {
     /// Request metrics for the admin endpoint (R-OBS-1).
     pub(crate) metrics: metrics::Metrics,
     pub(crate) gauges: Arc<metrics::Gauges>,
+    /// The directories of the data and of the log, which may be the same,
+    /// and what was done in each.
+    pub(crate) disks: [(&'static str, Arc<vfs::Disk>); 2],
     /// Each range's replication state, as its replica thread last
     /// published it (R-OBS-3).
     pub(crate) status: Arc<Vec<metrics::RangeStatus>>,
@@ -68,8 +73,9 @@ pub(crate) struct Ctx {
     pub(crate) deletion_bytes: AtomicU64,
     /// How many seconds ago the oldest of them was made.
     pub(crate) deletion_age: AtomicU64,
-    /// When the server started.
+    /// When the server started, also as milliseconds of wall-clock time.
     pub(crate) started: Instant,
+    pub(crate) started_ms: u64,
     /// This node's replica id ([`slot_of`]).
     pub(crate) id: u64,
     /// The node's clock (R-TXN-7).
@@ -88,6 +94,11 @@ pub(crate) struct Ctx {
     /// cluster with, if it did.
     pub(crate) founders: Vec<u64>,
     pub(crate) book: Arc<PeerBook>,
+    /// Whether this node is connected to each peer it started with, by
+    /// slot; the rest are in `book`.
+    pub(crate) links: BTreeMap<u64, Arc<AtomicBool>>,
+    /// For the log line of a slow request.
+    pub(crate) slow_log: Limiter,
     pub(crate) cfg: Config,
 }
 
@@ -105,13 +116,13 @@ pub(crate) struct PeerBook {
     /// Bumped on each addition: replica threads copy the book only when
     /// it changed.
     pub(crate) generation: AtomicU64,
-    peers: std::sync::Mutex<BTreeMap<u64, (String, mpsc::Sender<PeerMsg>)>>,
+    peers: std::sync::Mutex<BTreeMap<u64, (String, Peer)>>,
 }
 
 impl PeerBook {
     /// Connect to a slot's address, unless it is known already. Runs on
     /// the server's runtime.
-    fn learn(&self, slot: u64, addr: &str, ranges: u32, hlc: &Arc<Hlc>) {
+    fn learn(&self, slot: u64, addr: &str, ctx: &Ctx) {
         // Invariant: no code panics while holding this lock.
         let mut peers = self.peers.lock().expect("peer book lock poisoned");
         match peers.get(&slot) {
@@ -119,12 +130,18 @@ impl PeerBook {
             None if peers.len() >= MAX_LEARNED_PEERS => return,
             _ => {}
         }
-        tracing::info!(slot, addr = %addr, "learned a peer's address");
+        tracing::info!(node = slot, addr = %addr, "learned a peer's address");
         peers.insert(
             slot,
             (
                 addr.to_string(),
-                spawn_peer(addr.to_string(), ranges, hlc.clone()),
+                spawn_peer(
+                    slot,
+                    addr.to_string(),
+                    ctx.cfg.ranges,
+                    ctx.hlc.clone(),
+                    ctx.gauges.clone(),
+                ),
             ),
         );
         self.generation.fetch_add(1, Ordering::Release);
@@ -136,7 +153,7 @@ impl PeerBook {
         peers.get(&slot).map(|(a, _)| a.clone())
     }
 
-    pub(crate) fn snapshot(&self) -> BTreeMap<u64, (String, mpsc::Sender<PeerMsg>)> {
+    pub(crate) fn snapshot(&self) -> BTreeMap<u64, (String, Peer)> {
         // Invariant: no code panics while holding this lock.
         self.peers.lock().expect("peer book lock poisoned").clone()
     }
@@ -154,6 +171,17 @@ impl Ctx {
         self.recovery
             .as_ref()
             .map_or(0, |r| r.recovering.load(Ordering::Acquire))
+    }
+
+    /// How far this node's storage and log are behind, for write pacing
+    /// (R-LAT-4).
+    pub(crate) fn storage_debt(&self) -> Debt {
+        // One engine holds every range.
+        let mut debt = self.dbs[layout::META_RANGE as usize].storage_debt();
+        let (lag, max) = self.log.lag();
+        debt.log_unsynced = lag as usize;
+        debt.max_log_unsynced = max as usize;
+        debt
     }
 
     /// The range holding keyspace `name`, as this node's replica of the
@@ -226,7 +254,7 @@ impl Ctx {
         {
             if p.slot != self.cfg.id && !p.addr.is_empty() && !self.cfg.peers.contains_key(&p.slot)
             {
-                self.book.learn(p.slot, &p.addr, self.cfg.ranges, &self.hlc);
+                self.book.learn(p.slot, &p.addr, self);
             }
             // Invariant: no code panics while holding this lock.
             self.members
