@@ -11,6 +11,7 @@ use zeta_proto::{ipb, pb};
 use crate::ctx::Ctx;
 use crate::datadir::{REMOVED_FILE, write_file};
 use crate::join::probe_all;
+use crate::logs::Limiter;
 use crate::request::run;
 
 /// How often a node looks at how much its change feeds' deletions take.
@@ -61,7 +62,12 @@ fn deletion_sizes(ctx: &Ctx) -> BTreeMap<u64, u64> {
             Ok(s) => s
                 .into_iter()
                 .for_each(|(m, n)| *sizes.entry(m).or_default() += n),
-            Err(e) => tracing::warn!(error = %e, "cannot tell how much deletions take"),
+            Err(e) => {
+                static LOG: Limiter = Limiter::every(10);
+                if let Some(skipped) = LOG.allow() {
+                    tracing::warn!(error = %e, skipped, "cannot tell how much deletions take");
+                }
+            }
         }
     }
     sizes

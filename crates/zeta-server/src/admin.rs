@@ -24,6 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use crate::ctx::Ctx;
+use crate::logs::Limiter;
 use crate::prometheus;
 use zeta_core::layout;
 
@@ -60,7 +61,10 @@ fn spawn(listener: TcpListener, ctx: Arc<Ctx>) -> tokio::task::JoinHandle<()> {
             let stream = match listener.accept().await {
                 Ok((s, _)) => s,
                 Err(e) => {
-                    tracing::warn!(error = %e, "accepting an admin connection failed");
+                    static LOG: Limiter = Limiter::every(1);
+                    if let Some(skipped) = LOG.allow() {
+                        tracing::warn!(error = %e, skipped, "accepting an admin connection failed");
+                    }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -250,10 +254,15 @@ fn status(ctx: &Ctx) -> String {
             } else {
                 ""
             };
-            let _ = writeln!(out, "  {id:>3}  {addr}{me}");
+            let up = ctx.links.get(id).map(|up| up.load(Ordering::Relaxed));
+            let _ = writeln!(out, "  {id:>3}  {addr}{me}{}", link(up));
         }
-        for (id, (addr, _)) in ctx.book.snapshot() {
-            let _ = writeln!(out, "  {id:>3}  {addr}  (joined since this node started)");
+        for (id, (addr, peer)) in ctx.book.snapshot() {
+            let up = link(Some(peer.up.load(Ordering::Relaxed)));
+            let _ = writeln!(
+                out,
+                "  {id:>3}  {addr}  (joined since this node started){up}"
+            );
         }
     }
     let _ = writeln!(
@@ -320,11 +329,37 @@ fn status(ctx: &Ctx) -> String {
             );
         }
     }
+    let mib = |bytes: usize| bytes as f64 / (1 << 20) as f64;
+    let conns = ctx.cfg.max_client_conns;
     let _ = writeln!(
         out,
-        "admitted: {} requests, {:.1} MiB",
+        "requests: {} in hand of at most {}, {} queued, {:.1} of {:.1} MiB waiting",
+        ctx.requests.load(Ordering::Relaxed),
+        ctx.cfg.input_queue,
         ctx.admission.count.load(Ordering::Relaxed),
-        ctx.admission.bytes.load(Ordering::Relaxed) as f64 / (1 << 20) as f64
+        mib(ctx.admission.bytes.load(Ordering::Relaxed)),
+        mib(ctx.admission.max_bytes),
     );
+    let _ = writeln!(
+        out,
+        "client connections: {} of at most {conns}",
+        conns.saturating_sub(ctx.client_conns.available_permits())
+    );
+    let _ = write!(out, "refused since the start:");
+    let mut none = true;
+    for (reason, n) in ctx.gauges.refusals().filter(|(_, n)| *n > 0) {
+        let _ = write!(out, "{} {n} by {reason}", if none { "" } else { "," });
+        none = false;
+    }
+    let _ = writeln!(out, "{}", if none { " none" } else { "" });
     out
+}
+
+/// Whether the link to another node is up; nothing for this one.
+fn link(up: Option<bool>) -> &'static str {
+    match up {
+        Some(true) => "  connected",
+        Some(false) => "  not connected",
+        None => "",
+    }
 }

@@ -16,9 +16,10 @@ use zeta_replica::membership::slot_of;
 
 use crate::config::Config;
 use crate::datadir::Recovery;
+use crate::logs::Limiter;
 use crate::net::{Peer, spawn_peer};
 use crate::queue::{Admission, Router};
-use crate::{Limiter, forward, logwriter, metrics, vfs};
+use crate::{forward, logwriter, metrics, vfs};
 
 pub(crate) struct Ctx {
     /// Each range's state, by range id.
@@ -129,12 +130,13 @@ impl PeerBook {
             None if peers.len() >= MAX_LEARNED_PEERS => return,
             _ => {}
         }
-        tracing::info!(slot, addr = %addr, "learned a peer's address");
+        tracing::info!(node = slot, addr = %addr, "learned a peer's address");
         peers.insert(
             slot,
             (
                 addr.to_string(),
                 spawn_peer(
+                    slot,
                     addr.to_string(),
                     ctx.cfg.ranges,
                     ctx.hlc.clone(),

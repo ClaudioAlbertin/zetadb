@@ -310,9 +310,20 @@ allows.
 
 Each node writes structured logs to stderr: one JSON object per line,
 with `timestamp`, `level`, `message` and fields such as `range`, `node`
-or `error`. Lines that repeat in a loop are limited to one a second, and
-a node that writes faster than its log is read drops lines rather than
+(a node's id) or `error`. What load or a lasting fault would repeat is logged
+only now and then, with the number of lines left out as `skipped`, and a node that writes faster than its log is read drops lines rather than
 slowing down.
+
+The levels say what to do:
+
+- `ERROR`: something is broken and needs you: a failed disk, a wrong setting.
+- `WARN`: the node goes on, but look into it if it lasts: `lost the connection
+  to a node`, `cannot connect to a node`, `refusing requests` (with the `reason`,
+  as in `zeta_refused_total`, and how many it `refused` since the last such line), `the log's disk is slow`, `a replica thread was
+  held up`, or an unclean stop.
+- `INFO`: what the node does, to put other events in order: when it starts,
+  connects to a node, starts or stops `leading a range`, installs a copy of a
+  range, changes a range's members, and stops.
 
 A request that takes 100 ms or more is logged as `slow request`, unless it only
 waited for the timestamp it asked for. At most one a second is logged, and

@@ -205,6 +205,12 @@ pub(crate) fn forgetful(cfg: &Config) -> Result<(bool, Arc<Recovery>), Error> {
     };
     let forgetful = has_data(cfg) && !was_clean;
     let recovering = if forgetful { u64::from(cfg.ranges) } else { 0 };
+    if forgetful {
+        tracing::warn!(
+            "this node did not stop cleanly, so it may lack writes it acknowledged: \
+             not ready until it has them from the leaders"
+        );
+    }
     Ok((
         forgetful,
         Arc::new(Recovery {
@@ -226,9 +232,12 @@ impl Recovery {
     }
 
     pub(crate) fn recovered(&self) {
-        let _ = self
+        let before = self
             .recovering
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if before == Ok(1) {
+            tracing::info!("recovered from the unclean stop");
+        }
     }
 }
 

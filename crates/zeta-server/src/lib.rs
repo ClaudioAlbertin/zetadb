@@ -35,6 +35,7 @@ mod datadir;
 mod driver;
 mod forward;
 mod join;
+mod logs;
 mod logwriter;
 mod metrics;
 mod net;
@@ -67,6 +68,7 @@ use crate::datadir::{
     CleanStop, REMOVED_FILE, check_log_dir, check_ranges, forgetful, pair_log_dir, removed_error,
 };
 use crate::join::{announce, identity};
+use crate::logs::Limiter;
 use crate::net::{accept_connections, spawn_peer};
 use crate::queue::{Admission, Input, RAFT_HEADROOM, Router};
 use crate::tasks::{check_removed, limit_deletions, report_zone};
@@ -225,7 +227,7 @@ impl Server {
             if v != id && !cfg.peers.contains_key(&slot_of(v)) {
                 tracing::warn!(
                     voter = v,
-                    slot = slot_of(v),
+                    node = slot_of(v),
                     "a voter has no address: this node cannot reach it"
                 );
             }
@@ -265,7 +267,7 @@ impl Server {
             if id != cfg.id {
                 peer_tx.insert(
                     id,
-                    spawn_peer(a.clone(), cfg.ranges, hlc.clone(), gauges.clone()),
+                    spawn_peer(id, a.clone(), cfg.ranges, hlc.clone(), gauges.clone()),
                 );
             }
         }
@@ -303,7 +305,7 @@ impl Server {
             recovery: recovery.clone(),
             founders,
             book: Arc::default(),
-            slow_log: Limiter::default(),
+            slow_log: Limiter::every(1),
             links: peer_tx.iter().map(|(s, p)| (*s, p.up.clone())).collect(),
             cfg,
         });
@@ -421,33 +423,4 @@ impl Server {
 fn fatal(e: &dyn std::fmt::Display) {
     tracing::error!(error = %e, "fatal storage error");
     std::thread::sleep(Duration::from_millis(100));
-}
-
-/// Rate-limits a log line that repeats under load to one a second, and
-/// counts those left out (R-OBS-2).
-#[derive(Default)]
-struct Limiter {
-    /// The second it last allowed one.
-    last: AtomicU64,
-    skipped: AtomicU64,
-}
-
-impl Limiter {
-    /// Whether to log now, and then how many were skipped since the last.
-    fn allow(&self) -> Option<u64> {
-        if once_per_second(&self.last) {
-            return Some(self.skipped.swap(0, Ordering::Relaxed));
-        }
-        self.skipped.fetch_add(1, Ordering::Relaxed);
-        None
-    }
-}
-
-/// Rate-limit a log line repeated in a loop (R-OBS-2): true at most once a
-/// second per `last`, which holds the second it last said yes.
-fn once_per_second(last: &AtomicU64) -> bool {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    last.swap(now, Ordering::Relaxed) != now
 }

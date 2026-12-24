@@ -21,11 +21,12 @@ use crate::cross::now_ms;
 use crate::ctx::{Ctx, Members, PeerBook};
 use crate::datadir::{REMOVED_FILE, Recovery, write_file};
 use crate::join::ANNOUNCE_TTL;
+use crate::logs::Limiter;
 use crate::net::{Peer, PeerMsg};
 use crate::queue::{Admission, Answer, Input, ReplyTx, Times};
 use crate::read::FRESH_WANTED_FOR_MS;
 use crate::request::INSTALL_RETRY;
-use crate::{fatal, metrics, once_per_second, unavailable};
+use crate::{fatal, metrics, unavailable};
 
 /// Owns the node's ranges; runs on its own thread.
 struct Driver {
@@ -87,6 +88,8 @@ struct Driver {
     next_maintain: Instant,
     /// The clock of the read gates.
     epoch: Instant,
+    /// For the log line of a pass that took long.
+    held_up: Limiter,
 }
 
 /// Writes proposed together in one log entry.
@@ -205,6 +208,7 @@ impl Driver {
             },
             next_maintain: Instant::now(),
             epoch: ctx.epoch,
+            held_up: Limiter::every(10),
             cfg,
         }
     }
@@ -291,8 +295,20 @@ impl Driver {
                 self.install_catalogs();
             }
             self.ready();
+            let took = began.elapsed();
             self.gauges.replica_busy_ns[self.thread]
-                .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                .fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+            // As long again, and followers would elect another leader.
+            if took >= self.cfg.tick * self.cfg.tuning.election_ticks as u32 / 2
+                && let Some(skipped) = self.held_up.allow()
+            {
+                tracing::warn!(
+                    thread = self.thread,
+                    ms = took.as_millis() as u64,
+                    skipped,
+                    "a replica thread was held up: its ranges stood still meanwhile"
+                );
+            }
             if let Some((ack, until)) = &shutdown
                 && (self.single || !self.leads_any() || Instant::now() >= *until)
             {
@@ -338,9 +354,9 @@ impl Driver {
                     tracing::warn!("this node was removed from the cluster");
                 }
                 Err(e) => {
-                    static MARK_FAILED: AtomicU64 = AtomicU64::new(0);
-                    if once_per_second(&MARK_FAILED) {
-                        tracing::error!(error = %e, "cannot mark the data as removed");
+                    static LOG: Limiter = Limiter::every(1);
+                    if let Some(skipped) = LOG.allow() {
+                        tracing::error!(error = %e, skipped, "cannot mark the data as removed");
                     }
                 }
             }
@@ -367,8 +383,13 @@ impl Driver {
             }
             s.member.store(u64::from(settled), Ordering::Relaxed);
             s.log_bytes.store(x.log_bytes(), Ordering::Relaxed);
-            s.snapshots_installed
-                .store(x.snapshots_installed(), Ordering::Relaxed);
+            let installed = x.snapshots_installed();
+            if s.snapshots_installed.swap(installed, Ordering::Relaxed) < installed {
+                tracing::info!(
+                    range,
+                    "installed a copy of the range: its log no longer had what this node lacked"
+                );
+            }
             if !x.is_leader() || self.single {
                 // Only a leader knows whom it hears from.
                 // Invariant: no code panics while holding this lock.
@@ -469,7 +490,12 @@ impl Driver {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!(range, error = %e, "cannot compare a range's catalog"),
+                Err(e) => {
+                    static LOG: Limiter = Limiter::every(10);
+                    if let Some(skipped) = LOG.allow() {
+                        tracing::warn!(range, error = %e, skipped, "cannot compare a range's catalog");
+                    }
+                }
             }
         }
     }
@@ -782,6 +808,7 @@ impl Driver {
             next_maintain,
             next_tick,
             epoch,
+            id,
             cfg,
             ..
         } = self;
@@ -828,7 +855,14 @@ impl Driver {
             s.applied.store(x.applied(), Ordering::Relaxed);
             s.last_index.store(x.last_index(), Ordering::Relaxed);
             s.lease.store(x.lease_ticks_left(), Ordering::Relaxed);
-            leaders[range as usize].store(x.leader_id(), Ordering::Release);
+            let leader = x.leader_id();
+            let was = leaders[range as usize].swap(leader, Ordering::Release);
+            if leader != was && leader == *id {
+                tracing::info!(range, term = x.term(), "leading a range");
+            } else if leader != was && was == *id {
+                let next = (leader != 0).then_some(leader);
+                tracing::info!(range, term = x.term(), next, "no longer leading a range");
+            }
             let stale = s.stale_reads_at.load(Ordering::Relaxed);
             x.want_fresh(stale != 0 && now_ms().saturating_sub(stale) < FRESH_WANTED_FOR_MS);
             x.publish_read_gate(zeta_replica::lease_until(

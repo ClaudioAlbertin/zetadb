@@ -14,11 +14,16 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use zeta_replica::log::{LogJob, LogWriter};
 
+use crate::logs::Limiter;
+
 /// Jobs waiting for the thread. A full queue blocks the replica thread:
 /// it cannot get further ahead of the disk than this.
 const QUEUE: usize = 1024;
 /// At most this many jobs share one fsync.
 const MAX_BATCH: usize = 256;
+/// A write and fsync of the log that takes this long is worth a line: a
+/// disk at its limit, or a failing one.
+const SLOW: std::time::Duration = std::time::Duration::from_millis(500);
 /// How long a peak of the log's lag counts for write pacing: the pacer's
 /// adjustment period.
 const PEAK_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
@@ -124,6 +129,7 @@ impl ThreadWriter {
 
 fn run(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: &dyn Fn()) {
     let mut batch = Vec::with_capacity(MAX_BATCH);
+    let slow = Limiter::every(10);
     while let Ok(first) = rx.recv() {
         if shared.stop.load(Ordering::Acquire) {
             return;
@@ -135,7 +141,18 @@ fn run(rx: smpsc::Receiver<LogJob>, shared: &Shared, wake: &dyn Fn()) {
                 Err(_) => break,
             }
         }
+        let start = std::time::Instant::now();
         let result = write_batch(&batch);
+        let took = start.elapsed();
+        if took >= SLOW
+            && let Some(skipped) = slow.allow()
+        {
+            tracing::warn!(
+                ms = took.as_millis() as u64,
+                skipped,
+                "the log's disk is slow: writes wait for it"
+            );
+        }
         let last = batch.last().map_or(0, |j| j.number);
         let bytes: u64 = batch.iter().map(|j| j.data.len() as u64).sum();
         batch.clear();

@@ -4157,6 +4157,7 @@ async fn malformed_frames_close_the_connection() {
 // spec: R-LAT-2
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_past_the_node_limit_are_refused_at_once() {
+    logged();
     let server = Server::start(Config {
         input_queue: 4,
         admin: Some("127.0.0.1:0".parse().unwrap()),
@@ -4196,6 +4197,21 @@ async fn requests_past_the_node_limit_are_refused_at_once() {
     // The metrics say how many, and why (R-OBS-1).
     let (_, page) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
     let counted = metric(&page, "zeta_refused_total{reason=\"requests\"}");
+    // So does the status page, and the log, but not once for each (R-OBS-2).
+    let (_, status) = admin_get(server.admin_addr.unwrap(), "/status").await;
+    assert!(
+        status.contains(&format!("{counted} by requests")),
+        "{status}"
+    );
+    let logs = String::from_utf8(logged().lock().unwrap().clone()).unwrap();
+    let lines = logs.lines().filter(|l| l.contains("refusing requests"));
+    let lines = lines
+        .filter(|l| l.contains("\"reason\":\"requests\""))
+        .count();
+    assert!(
+        (1..=5).contains(&lines),
+        "{lines} lines for {counted} refusals"
+    );
     assert!(counted >= refused, "{counted} of {refused}");
     assert_eq!(metric(&page, "zeta_max_requests"), 4);
     assert_eq!(metric(&page, "zeta_refused_total{reason=\"queue\"}"), 0);
@@ -4519,6 +4535,46 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
         "{:?}",
         lines(&ab)
     );
+}
+
+/// An operator learns from the logs of the others that a node went away and
+/// came back: a line for each, however often it is dialed in between.
+// spec: R-OBS-2
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outage_of_a_node_is_logged_once() {
+    logged();
+    let (peers, data) = three_peers();
+    let starts = (1..=3)
+        .map(|id| (id, node_config(id, &peers, &data)))
+        .collect();
+    let mut nodes = start_nodes(starts).await;
+    wait_for_leader(&nodes).await;
+    let addr = format!("\"addr\":\"{}\"", peers[&3]);
+    let lines = |what: &str| {
+        let all = String::from_utf8(logged().lock().unwrap().clone()).unwrap();
+        let of_it = |l: &&str| l.contains(&addr) && l.contains(what);
+        all.lines().filter(of_it).count()
+    };
+    // Said by both of the others.
+    let wait_for = async |what: &str, n: usize| {
+        for _ in 0..1000 {
+            if lines(what) >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(lines(what), n, "{what}");
+    };
+    wait_for("connected to a node", 2).await;
+    nodes.remove(&3).unwrap().kill();
+    wait_for("lost the connection", 2).await;
+    // Dialed about ten times.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(lines("lost the connection"), 2);
+    assert_eq!(lines("cannot connect"), 0);
+    let mut again = start_nodes(vec![(3, node_config(3, &peers, &data))]).await;
+    nodes.append(&mut again);
+    wait_for("connected to a node", 4).await;
 }
 
 /// Transactions across ranges slow down with storage as other writes do:

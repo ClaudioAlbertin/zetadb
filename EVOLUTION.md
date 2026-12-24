@@ -7463,3 +7463,26 @@ The metrics said that a request was slow, never why.
   only one line a second is written, the bound needs no tuning.
 - **Removed:** `zeta_paced_writes_total` and `zeta_paced_seconds_total`. The
   stage `pacing` has both, and how they are spread.
+
+## E-0243 · 2026-12-24 · Decision · What the logs say, and how often
+
+Affects: R-OBS-2, R-OBS-3.
+
+A node was silent about what mattered most: it did not log that it lost
+another node, that it led a range or stopped to, that it refused requests, or
+that its disk hung.
+
+- **Events, not counts.** What happens often is a metric. A line marks a
+  change, or a limit reached, so that the two can be read side by side.
+- **An outage is two lines**, one when a connection that stood for a second
+  is lost and one when another has. A node that is dialed every second for an
+  hour, or that turns the connection away each time, adds none.
+- **Refusals are logged every 10 s for each reason**, with how many there
+  were. The first is logged at once.
+- **No line for a range without a leader.** Every node would log it for every
+  range at each election. `zeta_range_has_leader` shows it, and how long.
+- **The bounds are fixed**: 500 ms for a sync of the log, and half an election
+  timeout for a pass of a replica thread, since after a whole one the
+  followers elect another leader.
+- **The level stays INFO**, without a setting: below it there is nothing
+  yet that an operator would want to turn on.

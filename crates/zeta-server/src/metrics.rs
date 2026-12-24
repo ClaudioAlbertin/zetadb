@@ -13,6 +13,7 @@ use std::time::Duration;
 use zeta_core::Error;
 use zeta_proto::pb::request::Op;
 
+use crate::logs::Limiter;
 use crate::prometheus::Page;
 use crate::trace::{STAGES, Spent};
 
@@ -392,6 +393,7 @@ pub struct Gauges {
     pub flush_ns: AtomicU64,
     pub compaction_ns: AtomicU64,
     refused: [AtomicU64; REFUSED.len()],
+    refusing: [Limiter; REFUSED.len()],
     dropped: [AtomicU64; DROPPED.len()],
     pub traffic: Sharded<Traffic>,
     /// Requests sent on to the leader of their range.
@@ -410,6 +412,7 @@ impl Gauges {
             flush_ns: AtomicU64::new(0),
             compaction_ns: AtomicU64::new(0),
             refused: Default::default(),
+            refusing: std::array::from_fn(|_| Limiter::every(10)),
             dropped: Default::default(),
             traffic: Sharded::default(),
             forwarded: AtomicU64::new(0),
@@ -418,9 +421,17 @@ impl Gauges {
         }
     }
 
-    /// Refuse a request: counted, and the error to answer it with.
+    /// Refuse a request: counted, logged now and then, and the error to
+    /// answer it with.
     pub fn refuse(&self, why: Refused, retry_after_ms: Option<u32>) -> Error {
         self.refused[why as usize].fetch_add(1, Ordering::Relaxed);
+        if let Some(skipped) = self.refusing[why as usize].allow() {
+            tracing::warn!(
+                reason = REFUSED[why as usize],
+                refused = skipped + 1,
+                "refusing requests: a limit is reached"
+            );
+        }
         Error::Overloaded { retry_after_ms }
     }
 

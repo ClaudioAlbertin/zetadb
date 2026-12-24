@@ -163,8 +163,12 @@ fn main() {
         };
         tracing::info!(
             addr = %server.addr,
+            admin = server.admin_addr.map(tracing::field::display),
             data = %cfg.data.display(),
             node = cfg.id,
+            zone = cfg.zone,
+            ranges = cfg.ranges,
+            version = env!("CARGO_PKG_VERSION"),
             "listening"
         );
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -175,6 +179,7 @@ fn main() {
         }
         tracing::info!("stopping: handing off leadership");
         server.stop().await;
+        tracing::info!("stopped");
         true
     });
     // Dropping the guard writes out the lines still queued.

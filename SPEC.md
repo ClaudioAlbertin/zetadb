@@ -1474,6 +1474,10 @@ The system tolerates, with no data loss:
     described in docs/cluster.md.
 - **R-OBS-2** Structured logs. Logging on the hot path is rate-limited and
   never blocks.
+  - [PROPOSED] (E-0243) A line says what an operator can act on, or needs to
+    put events in order. WARN is for what may need attention if it lasts,
+    ERROR for what does. A line left out by a rate limit is counted, and an
+    outage is logged when it starts and when it ends, not while it lasts.
 - **R-OBS-4** [PROPOSED] (E-0242) The time a request takes is measured by
   **stage**, each named for what the request waits for: pacing, the queue,
   commit, apply, the read, confirming the lease, a lock, a timestamp to be

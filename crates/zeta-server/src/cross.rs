@@ -13,6 +13,7 @@ use zeta_replica::Reply;
 use zeta_replica::membership::slot_of;
 
 use crate::ctx::Ctx;
+use crate::logs::Limiter;
 use crate::queue::{WRITE_COST, write};
 use crate::trace::{self, Finished, Stage};
 use crate::{unavailable, unknown_outcome};
@@ -80,7 +81,10 @@ pub(crate) async fn sweep_stale(ctx: Arc<Ctx>) {
                     *cursor = resume;
                 }
                 Err(e) => {
-                    tracing::warn!(range, error = %e, "cannot look for abandoned transactions");
+                    static LOG: Limiter = Limiter::every(10);
+                    if let Some(skipped) = LOG.allow() {
+                        tracing::warn!(range, error = %e, skipped, "cannot look for abandoned transactions");
+                    }
                     *cursor = None;
                 }
             }
