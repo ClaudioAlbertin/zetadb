@@ -103,7 +103,7 @@ db.txn()
     .await?;
 ```
 
-The same operations go to `WriteMany` and `Load` (now `WriteAll`, E-0236).
+The same operations go to `WriteMany` and `Load` (now both `Batch`, E-0237).
 
 **Reads.** `Get` takes a primary key or a key of a unique index, so there is
 no `GetBy`; so does the `Require` of a transaction. Writes take a primary key

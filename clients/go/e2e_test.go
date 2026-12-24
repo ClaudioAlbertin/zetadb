@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"iter"
 	"net"
 	"os"
 	"os/exec"
@@ -217,7 +216,7 @@ func TestRequestSizeFollowsTheSetting(t *testing.T) {
 		cl.nodes[0] = cmd
 	}
 	begin := time.Now()
-	out := c.WriteMany(ctx, put(1, nil), put(2, large), put(3, nil))
+	out := c.Batch(ctx, put(1, nil), put(2, large), put(3, nil))
 	ok(t, out[0].Err)
 	is(t, out[1].Err, zeta.ErrLimitExceeded)
 	ok(t, out[2].Err)
@@ -269,7 +268,11 @@ func TestPutInsertUpdate(t *testing.T) {
 
 	// The errors have the same names in a batch and in a transaction.
 	insert, update := zeta.InsertOp("k", pk, nil), zeta.UpdateOp("k", zeta.Key(2), nil)
-	out := c.WriteMany(ctx, insert, update)
+	out := c.Batch(ctx, insert, update, zeta.GetOp("k", pk), zeta.GetOp("k", zeta.Key("no such record")))
+	if r := out[2]; r.Err != nil || string(r.Record.Value) != "q" {
+		t.Errorf("%+v", r)
+	}
+	is(t, out[3].Err, zeta.ErrNotFound)
 	is(t, out[0].Err, zeta.ErrAlreadyExists)
 	is(t, out[1].Err, zeta.ErrNotFound)
 	_, err = c.Txn(ctx, insert)
@@ -336,7 +339,7 @@ func TestSetTTL(t *testing.T) {
 
 	set := func(ttl time.Duration) zeta.WriteOp { return zeta.SetTTLOp("k", pk, ttl, zeta.IfVersion(version)) }
 	missing := zeta.SetTTLOp("k", zeta.Key("none"), time.Hour)
-	out := c.WriteMany(ctx, set(24*time.Hour), missing)
+	out := c.Batch(ctx, set(24*time.Hour), missing)
 	ok(t, out[0].Err)
 	is(t, out[1].Err, zeta.ErrNotFound)
 	expires(reported(), 24*time.Hour)
@@ -376,7 +379,7 @@ func TestIfValue(t *testing.T) {
 	for _, v := range []string{"open", "pai", "paid ", ""} {
 		is(t, put("sent", v), zeta.ErrConditionFailed)
 	}
-	out := c.WriteMany(ctx, zeta.PutOp("k", pk, nil, zeta.IfValue([]byte("open"))))
+	out := c.Batch(ctx, zeta.PutOp("k", pk, nil, zeta.IfValue([]byte("open"))))
 	is(t, out[0].Err, zeta.ErrConditionFailed)
 	remove := func(when string) error {
 		_, err := c.Txn(ctx, zeta.Require("k", pk, zeta.IfValue([]byte(when))), zeta.DeleteOp("k", pk))
@@ -420,12 +423,16 @@ func TestTransactions(t *testing.T) {
 	must(c.Get(ctx, "c", zeta.Key(1)))(t) // An aborted transaction deleted nothing.
 }
 
-func rows(n int, value []byte) iter.Seq[zeta.WriteOp] {
-	return func(yield func(zeta.WriteOp) bool) {
-		for i := range n {
-			if !yield(zeta.PutOp([]string{"x", "y"}[i%2], zeta.Key(uint64(i%3), uint64(i)), value)) {
-				return
-			}
+// load writes n records with this value, in batches.
+func load(t *testing.T, c *zeta.Client, n int, value []byte) {
+	t.Helper()
+	var ops []zeta.BatchOp
+	for i := range n {
+		ops = append(ops, zeta.PutOp([]string{"x", "y"}[i%2], zeta.Key(uint64(i%3), uint64(i)), value))
+	}
+	for part := range slices.Chunk(ops, 1000) {
+		for _, r := range c.Batch(t.Context(), part...) {
+			ok(t, r.Err)
 		}
 	}
 }
@@ -436,17 +443,10 @@ func TestBulkAndScans(t *testing.T) {
 	c, ctx := start(t, 1, 3).connect(t), t.Context()
 	ok(t, c.CreateKeyspace(ctx, "x"))
 	ok(t, c.CreateKeyspace(ctx, "y"))
-	// 6000 records of 2 KiB: a batch of 1000 fits no single small frame.
-	if n := must(c.WriteAll(ctx, rows(6000, make([]byte, 2<<10))))(t); n != 6000 {
-		t.Fatal(n)
-	}
-	// Batches that exceed a frame, with large values.
-	if n := must(c.WriteAll(ctx, rows(40, make([]byte, 512<<10))))(t); n != 40 {
-		t.Fatal(n)
-	}
-	// A failed write ends a WriteAll.
-	_, err := c.WriteAll(ctx, slices.Values([]zeta.WriteOp{zeta.UpdateOp("x", zeta.Key("z"), nil)}))
-	is(t, err, zeta.ErrNotFound)
+	// 6000 records of 2 KiB.
+	load(t, c, 6000, make([]byte, 2<<10))
+	// More than a request holds, in large values.
+	load(t, c, 40, make([]byte, 512<<10))
 
 	// More than one response holds: the first 20 are large.
 	var pks []zeta.Tuple
@@ -498,7 +498,7 @@ func TestBulkAndScans(t *testing.T) {
 	if len(first.Items) != 600 || len(second.Items) != 400 || second.Cursor != nil || first.TS != second.TS {
 		t.Fatal(len(first.Items), len(second.Items), second.Cursor, first.TS, second.TS)
 	}
-	_, err = c.WithReadMode(zeta.ReadAsOf(zeta.TimestampAt(time.Now().Add(-time.Hour)))).Get(ctx, "x", pks[0])
+	_, err := c.WithReadMode(zeta.ReadAsOf(zeta.TimestampAt(time.Now().Add(-time.Hour)))).Get(ctx, "x", pks[0])
 	is(t, err, zeta.ErrSnapshotExpired)
 
 	if n := must(c.DeleteRange(ctx, "x", zeta.KeyPrefix(uint64(1))))(t); n != 999 {

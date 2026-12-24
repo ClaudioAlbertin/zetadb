@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"math"
 	"net"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -174,7 +176,7 @@ func TestBatchedWriteEndsAsASingleOneWould(t *testing.T) {
 		t.Errorf("unexpected call %d of %d writes", calls, n)
 		return batch()
 	})
-	out := connect(t, addr).WriteMany(t.Context(), deletes(4)...)
+	out := connect(t, addr).Batch(t.Context(), batchOf(deletes(4))...)
 	if out[0].Err != nil || !errors.Is(out[1].Err, ErrUnknownOutcome) || out[2].Err != nil || out[3].Err != nil {
 		t.Fatalf("%+v", out)
 	}
@@ -192,7 +194,7 @@ func TestBatchKeepsTheAnswersItHas(t *testing.T) {
 		first = false
 		return batch(wrote(1), refused(pb.ErrorCode_OVERLOADED), refused(pb.ErrorCode_UNAVAILABLE))
 	})
-	out := connect(t, addr).WriteMany(t.Context(), deletes(3)...)
+	out := connect(t, addr).Batch(t.Context(), batchOf(deletes(3))...)
 	// The second was refused both times: it did not run. The third may have
 	// run the first time.
 	if out[0].Err != nil || !errors.Is(out[1].Err, ErrOverloaded) || !errors.Is(out[2].Err, ErrUnknownOutcome) {
@@ -278,7 +280,7 @@ func TestUnsentWritesOfABatchAreKnownNotToHaveRun(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return refused(pb.ErrorCode_UNAVAILABLE) })
 	c := connect(t, addr).WithTimeout(500 * time.Millisecond)
 	big := make([]byte, 3<<20)
-	out := c.WriteMany(t.Context(),
+	out := c.Batch(t.Context(),
 		PutOp("k", Key(1), big), PutOp("k", Key(2), big))
 	if !errors.Is(out[0].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, ErrDeadlineExceeded) {
 		t.Fatal(out)
@@ -331,7 +333,7 @@ func TestRetryOverALimitMayHaveBeenApplied(t *testing.T) {
 		}
 	}
 	for _, want := range []error{ErrLimitExceeded, ErrUnknownOutcome} {
-		if out := c.WriteMany(t.Context(), op); !errors.Is(out[0].Err, want) {
+		if out := c.Batch(t.Context(), op); !errors.Is(out[0].Err, want) {
 			t.Error(out)
 		}
 	}
@@ -364,7 +366,7 @@ func TestLargeBatchIsSplit(t *testing.T) {
 	for i := range ops {
 		ops[i] = PutOp("k", Key(i), make([]byte, 1<<20))
 	}
-	out := connect(t, addr).WriteMany(t.Context(), ops...)
+	out := connect(t, addr).Batch(t.Context(), batchOf(ops)...)
 	for i, r := range out {
 		if r.Err != nil || r.Version != uint64(i+1) {
 			t.Fatalf("write %d: %+v", i, r)
@@ -517,7 +519,7 @@ func TestOversizedRequests(t *testing.T) {
 	})
 	c := connect(t, addr)
 	huge := PutOp("k", Key(1), make([]byte, defaultRequestBytes))
-	out := c.WriteMany(t.Context(), DeleteOp("k", Key(1)), huge, DeleteOp("k", Key(1)))
+	out := c.Batch(t.Context(), DeleteOp("k", Key(1)), huge, DeleteOp("k", Key(1)))
 	if out[0].Err != nil || !errors.Is(out[1].Err, ErrLimitExceeded) || out[2].Err != nil {
 		t.Fatal(out[0].Err, out[1].Err, out[2].Err)
 	}
@@ -606,7 +608,7 @@ func TestCanceledBatch(t *testing.T) {
 		cancel()
 		return nil
 	})
-	out := connect(t, addr).WriteMany(ctx, deletes(3)...)
+	out := connect(t, addr).Batch(ctx, batchOf(deletes(3))...)
 	if out[0].Err != nil || !errors.Is(out[1].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, context.Canceled) ||
 		!errors.Is(out[2].Err, context.Canceled) {
 		t.Fatalf("%+v", out)
@@ -820,29 +822,6 @@ func TestScansCrossShortPages(t *testing.T) {
 	}
 }
 
-// WriteAll says which of its writes failed, and how many it knows were applied.
-// spec: R-API-8
-func TestWriteAllSaysWhatFailed(t *testing.T) {
-	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
-		var results []*pb.Response
-		for _, op := range req.GetWriteMany().GetOps() {
-			if op.GetPut() != nil {
-				results = append(results, refused(pb.ErrorCode_CONDITION_FAILED))
-			} else {
-				results = append(results, wrote(1))
-			}
-		}
-		return batch(results...)
-	})
-	ops := deletes(700)
-	ops[600] = InsertOp("k", Key(1), nil)
-	n, err := connect(t, addr).WriteAll(t.Context(), slices.Values(ops))
-	var failed *WriteAllError
-	if !errors.As(err, &failed) || failed.Position != 600 || !errors.Is(err, ErrAlreadyExists) || n != 699 {
-		t.Fatal(n, err)
-	}
-}
-
 // Keys are equal as the database sees them.
 // spec: R-DATA-4
 func TestTupleEqual(t *testing.T) {
@@ -987,7 +966,7 @@ func TestBadRequestsAreRefused(t *testing.T) {
 // spec: R-API-8
 func TestMalformedWriteFailsAlone(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return batch(wrote(1), wrote(2)) })
-	out := connect(t, addr).WriteMany(t.Context(),
+	out := connect(t, addr).Batch(t.Context(),
 		DeleteOp("k", Key(1)), DeleteOp("k", Key(int8(1))), WriteOp{}, DeleteOp("k", Key(2)))
 	if out[0].Err != nil || out[3].Version != 2 ||
 		!errors.Is(out[1].Err, ErrInvalidArgument) || !errors.Is(out[2].Err, ErrInvalidArgument) {
@@ -1068,30 +1047,6 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	reached(near, [3]int{0, 30, 0})
 }
 
-// Batches in flight when a write of a WriteAll fails go through, and count.
-func TestWriteAllCountsBatchesInFlight(t *testing.T) {
-	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
-		var results []*pb.Response
-		wait := 50 * time.Millisecond
-		for _, op := range req.GetWriteMany().GetOps() {
-			if op.GetPut() != nil {
-				wait = 0
-				results = append(results, refused(pb.ErrorCode_CONDITION_FAILED))
-			} else {
-				results = append(results, wrote(1))
-			}
-		}
-		time.Sleep(wait) // The one that fails is answered first.
-		return batch(results...)
-	})
-	ops := deletes(2500)
-	ops[600] = InsertOp("k", Key(1), nil)
-	n, err := connect(t, addr).WriteAll(t.Context(), slices.Values(ops))
-	if !errors.Is(err, ErrAlreadyExists) || n != 2499 {
-		t.Fatal(n, err)
-	}
-}
-
 // Times outside of what a timestamp holds become the nearest one.
 func TestTimestampAt(t *testing.T) {
 	now := time.UnixMilli(1_700_000_000_123)
@@ -1154,9 +1109,9 @@ func TestImpatientLoopsGetTheEvents(t *testing.T) {
 	}
 }
 
-// WriteMany takes more writes than a session has numbers.
+// Batch takes more writes than a session has numbers.
 // spec: R-API-8
-func TestWriteManyTakesAnyNumber(t *testing.T) {
+func TestBatchTakesAnyNumber(t *testing.T) {
 	most := 0
 	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
 		results := make([]*pb.Response, len(req.GetWriteMany().GetOps()))
@@ -1166,13 +1121,113 @@ func TestWriteManyTakesAnyNumber(t *testing.T) {
 		}
 		return batch(results...)
 	})
-	out := connect(t, addr).WriteMany(t.Context(), deletes(2500)...)
+	out := connect(t, addr).Batch(t.Context(), batchOf(deletes(2500))...)
 	if len(out) != 2500 || most > sessionWindow {
 		t.Fatal(len(out), most)
 	}
 	for _, r := range out {
 		if r.Err != nil || r.Version != 1 {
 			t.Fatal(r)
+		}
+	}
+}
+
+func batchOf(writes []WriteOp) []BatchOp {
+	var ops []BatchOp
+	for _, w := range writes {
+		ops = append(ops, w)
+	}
+	return ops
+}
+
+// Reads and writes in one batch each have the result they would have alone,
+// in its place.
+// spec: R-API-8
+func TestBatchOfReadsAndWrites(t *testing.T) {
+	var e encoder
+	found := func(pk *pb.Tuple) *pb.GetResponse {
+		if proto.Equal(pk, e.tuple(Key(404))) {
+			return &pb.GetResponse{}
+		}
+		return &pb.GetResponse{Record: &pb.Record{Pk: pk}}
+	}
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		switch op := req.Op.(type) {
+		case *pb.Request_GetMany:
+			many := &pb.GetManyResponse{}
+			for _, pk := range op.GetMany.Pks {
+				if proto.Equal(pk, e.tuple(Key("long"))) {
+					return refused(pb.ErrorCode_LIMIT_EXCEEDED)
+				}
+				many.Records = append(many.Records, found(pk))
+			}
+			return &pb.Response{Result: &pb.Response_GetMany{GetMany: many}}
+		case *pb.Request_Get:
+			if proto.Equal(op.Get.Pk, e.tuple(Key("long"))) {
+				return refused(pb.ErrorCode_LIMIT_EXCEEDED)
+			}
+			return &pb.Response{Result: &pb.Response_Get{Get: found(op.Get.Pk)}}
+		case *pb.Request_GetBy:
+			return &pb.Response{Result: &pb.Response_Get{Get: found(e.tuple(Key("indexed")))}}
+		}
+		return batch(wrote(7))
+	})
+	c := connect(t, addr)
+	for _, bad := range []struct {
+		key RecordKey
+		err error
+	}{{Key(1), nil}, {Key(int8(1)), ErrInvalidArgument}, {Key("long"), ErrLimitExceeded}, {nil, ErrInvalidArgument}} {
+		out := c.Batch(t.Context(), GetOp("k", Key(2)), PutOp("k", Key(2), nil), GetOp("k", bad.key), nil,
+			GetOp("k", Key(404)), GetOp("k", IndexKey("i", 1)), GetOp("far", Key(3)))
+		for i, want := range map[int]Tuple{0: Key(2), 5: Key("indexed"), 6: Key(3)} {
+			if r := out[i]; r.Err != nil || !r.Record.PK.Equal(want) {
+				t.Errorf("%v: %d: %+v", bad.key, i, r)
+			}
+		}
+		if out[1].Err != nil || out[1].Version != 7 || !errors.Is(out[2].Err, bad.err) ||
+			!errors.Is(out[3].Err, ErrInvalidArgument) || !errors.Is(out[4].Err, ErrNotFound) {
+			t.Errorf("%v: %+v", bad.key, out)
+		}
+	}
+	if out := c.Batch(t.Context()); len(out) != 0 {
+		t.Error(out)
+	}
+}
+
+// A range that does not answer holds up only its own operations.
+// spec: R-API-8
+func TestBatchGoesToAllRangesAtOnce(t *testing.T) {
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		if req.GetWriteMany().GetOps()[0].GetDelete().Keyspace == "k" {
+			return nil
+		}
+		return batch(wrote(1))
+	})
+	c := connect(t, addr).WithTimeout(300 * time.Millisecond)
+	out := c.Batch(t.Context(), DeleteOp("k", Key(1)), DeleteOp("far", Key(1)))
+	if !errors.Is(out[0].Err, ErrUnknownOutcome) || out[1].Err != nil {
+		t.Errorf("%+v", out)
+	}
+}
+
+// Keyspaces that cannot be located hold up only their own writes.
+// spec: R-API-8
+func TestBatchDoesNotWaitForALookup(t *testing.T) {
+	addr, _ := fakeNode(t, func(*pb.Request) *pb.Response { return batch(wrote(1)) },
+		func(top *pb.TopologyResponse) bool {
+			return !slices.ContainsFunc(top.Placements, func(p *pb.Placement) bool {
+				return strings.HasPrefix(p.GetKeyspace(), "lost")
+			})
+		})
+	c := connect(t, addr).WithTimeout(300 * time.Millisecond)
+	var ops []BatchOp
+	for i := range 20 {
+		ops = append(ops, DeleteOp(fmt.Sprint("lost", i), Key(1)))
+	}
+	out := c.Batch(t.Context(), append(ops, DeleteOp("k", Key(1)))...)
+	for i, r := range out {
+		if (r.Err != nil) != (i < 20) {
+			t.Errorf("%d: %+v", i, r)
 		}
 	}
 }

@@ -121,7 +121,7 @@ struct LiveNodes {
 
 /// About how much of a bulk write goes in one request: well below what a
 /// server accepts, and no more than one log entry takes.
-pub(crate) const BATCH_BYTES: usize = 4 << 20;
+const BATCH_BYTES: usize = 4 << 20;
 /// The longest a request may take, about 49 days: what the protocol can say.
 const MAX_TIMEOUT: Duration = Duration::from_millis(u32::MAX as u64);
 
@@ -364,33 +364,58 @@ impl Client {
     /// the order of `ops` (R-API-8). Not atomic as a group: use
     /// [`Client::txn`] for that. Each is executed at most once (R-API-6).
     /// Any number, but all share this handle's timeout: the writes of each
-    /// range go in requests of about 4 MiB, one after another.
+    /// range go in requests of about 4 MiB, one after another, and those of
+    /// all ranges at once, so that none waits for another's leader. The
+    /// writes of a keyspace this client has not met go on their own, once it
+    /// is looked up.
     pub async fn write_many(&self, ops: &[WriteOp]) -> Vec<Result<WriteOutcome, Error>> {
         let deadline = Instant::now() + self.timeout;
-        let mut by_range: std::collections::BTreeMap<u32, Vec<(usize, pb::request::Op)>> =
+        // By range, or by keyspace if its range is not known yet.
+        let mut groups: std::collections::BTreeMap<_, Vec<(usize, pb::request::Op)>> =
             std::collections::BTreeMap::new();
-        let mut out: Vec<Option<Result<WriteOutcome, Error>>> = Vec::new();
-        out.resize_with(ops.len(), || None);
         for (i, op) in ops.iter().enumerate() {
             let op = wire::write_op_to_pb(op);
-            match self.range(&op, deadline).await {
-                Ok(range) => by_range.entry(range).or_default().push((i, op)),
-                Err(e) => out[i] = Some(Err(e)), // It alone.
+            let ks = wire::request_keyspace(&op).unwrap_or_default();
+            let range = self.placement(ks);
+            let unknown = range.is_none().then(|| ks.to_string());
+            groups.entry((range, unknown)).or_default().push((i, op));
+        }
+        let mut flight = tokio::task::JoinSet::new();
+        for ops in groups.into_values() {
+            let c = self.clone();
+            flight.spawn(async move { c.write_group(ops, deadline).await });
+        }
+        let mut out: Vec<Option<Result<WriteOutcome, Error>>> = Vec::new();
+        out.resize_with(ops.len(), || None);
+        while let Some(done) = flight.join_next().await {
+            for (i, r) in joined(done) {
+                out[i] = Some(r);
             }
         }
-        for (range, ops) in by_range {
-            if let Err(e) = self.write_many_in(range, &ops, &mut out, deadline).await {
-                // The writes answered before it keep their answers.
-                for (i, _) in &ops {
-                    out[*i].get_or_insert_with(|| Err(e.clone()));
-                }
-            }
-        }
+        // None: its task was canceled with the runtime.
+        let lost = || Err(Error::UnknownOutcome("a batched write was lost".into()));
+        out.into_iter().map(|r| r.unwrap_or_else(lost)).collect()
+    }
+
+    /// Writes that all go to the first one's range, each with its place and
+    /// its result.
+    async fn write_group(
+        &self,
+        ops: Vec<(usize, pb::request::Op)>,
+        deadline: Instant,
+    ) -> Vec<(usize, Result<WriteOutcome, Error>)> {
+        let (places, ops): (Vec<_>, Vec<_>) = ops.into_iter().unzip();
+        let ops: Vec<_> = ops.into_iter().enumerate().collect();
+        let mut out = vec![None; ops.len()];
+        let r = match self.range(&ops[0].1, deadline).await {
+            Ok(range) => self.write_many_in(range, &ops, &mut out, deadline).await,
+            Err(e) => Err(e),
+        };
         // Invariant: `write_many_in` answers every operation it was given,
-        // or fails.
-        out.into_iter()
-            .map(|r| r.expect("every write answered"))
-            .collect()
+        // or fails. The writes answered before that keep their answers.
+        let missing = || Err(r.clone().expect_err("every write answered"));
+        let results = out.into_iter().map(|r| r.unwrap_or_else(missing));
+        places.into_iter().zip(results).collect()
     }
 
     /// Delete every record of `keyspace` whose primary key falls within
@@ -615,6 +640,15 @@ fn put_op(keyspace: &str, pk: Tuple, value: impl Into<Vec<u8>>, ttl_ms: Option<u
 /// A time to live as sent; one too long for the field ends never, too.
 fn ttl_ms(ttl: Duration) -> u64 {
     ttl.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+/// What a task returned: nothing if it was canceled with the runtime. Its
+/// panic goes on here.
+pub(crate) fn joined<T: Default>(done: Result<T, tokio::task::JoinError>) -> T {
+    match done {
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        done => done.unwrap_or_default(),
+    }
 }
 
 #[cfg(test)]
@@ -1211,5 +1245,123 @@ pub(crate) mod tests {
         let put = crate::Op::put("k", crate::key![1], "").ttl(Duration::from_micros(9));
         let r = c.txn().op(put).await;
         assert!(matches!(r, Err(crate::Error::InvalidArgument(_))), "{r:?}");
+    }
+
+    /// Reads and writes in one batch each have the result they would have
+    /// alone, in its place.
+    // spec: R-API-8
+    #[tokio::test]
+    async fn batch_of_reads_and_writes() {
+        use crate::{BatchOutcome as Did, Op, index_key, key};
+        use pb::request::Op as Asked;
+        use pb::response::Result as Answer;
+        let found = |pk: Option<pb::Tuple>| pb::GetResponse {
+            record: (pk != Some(wire::tuple_to_pb(&key![404]))).then(|| pb::Record {
+                pk,
+                ..Default::default()
+            }),
+        };
+        let long = wire::tuple_to_pb(&key!["long"]);
+        let refused = || Answer::Error(wire::error_to_pb(&Error::LimitExceeded("key size")));
+        let addr = fake_server(move |op| match op {
+            Asked::GetMany(g) if g.pks.contains(&long) => refused(),
+            Asked::GetMany(g) => Answer::GetMany(pb::GetManyResponse {
+                records: g.pks.into_iter().map(|k| found(Some(k))).collect(),
+            }),
+            Asked::Get(g) if g.pk.as_ref() == Some(&long) => refused(),
+            Asked::Get(g) => Answer::Get(found(g.pk)),
+            Asked::GetBy(_) => Answer::Get(found(Some(wire::tuple_to_pb(&key!["indexed"])))),
+            Asked::WriteMany(_) => Answer::WriteMany(pb::WriteManyResponse {
+                results: vec![pb::Response {
+                    result: Some(written()),
+                    ..Default::default()
+                }],
+            }),
+            op => panic!("{op:?}"),
+        })
+        .await;
+        let c = crate::Client::connect([addr]).await.unwrap();
+        let bad = Err(crate::Error::LimitExceeded("key size"));
+        for (third, want) in [(key![1], Ok(Some(key![1]))), (key!["long"], bad)] {
+            let out = c
+                .batch()
+                .op(Op::get("k", key![2]))
+                .op(Op::put("k", key![2], ""))
+                .op(Op::get("k", third))
+                .op(Op::get("k", key![404]))
+                .op(Op::get("k", index_key("i", key![1])))
+                .op(Op::get("far", key![3]))
+                .await;
+            assert!(matches!(out[1], Ok(Did::Write(_))), "{out:?}");
+            let pk = |i: usize| match out[i].clone() {
+                Ok(Did::Read(r)) => Ok(r.map(|r| r.pk)),
+                Ok(w) => panic!("{w:?}"),
+                Err(e) => Err(e),
+            };
+            assert_eq!(pk(0), Ok(Some(key![2])));
+            assert_eq!(pk(2), want);
+            assert_eq!(pk(3), Ok(None));
+            assert_eq!(pk(4), Ok(Some(key!["indexed"])));
+            assert_eq!(pk(5), Ok(Some(key![3])));
+        }
+        assert_eq!(c.batch().await, []);
+    }
+
+    /// A range that does not answer holds up only its own operations.
+    // spec: R-API-8
+    #[tokio::test]
+    async fn batch_goes_to_all_ranges_at_once() {
+        use crate::{Op, key};
+        let addr = fake_node(
+            |op| {
+                let pb::request::Op::WriteMany(w) = op else {
+                    panic!("{op:?}")
+                };
+                let Some(pb::request::Op::Delete(d)) = &w.ops[0].op else {
+                    panic!("{w:?}")
+                };
+                (d.keyspace != "k").then(|| {
+                    pb::response::Result::WriteMany(pb::WriteManyResponse {
+                        results: vec![pb::Response {
+                            result: Some(written()),
+                            ..Default::default()
+                        }],
+                    })
+                })
+            },
+            |_| true,
+        )
+        .await;
+        let c = crate::Client::connect([addr]).await.unwrap();
+        let c = c.with_timeout(Duration::from_millis(300));
+        let ops = ["k", "far"].map(|k| Op::delete(k, key![1]));
+        let out = c.batch().ops(ops).await;
+        let lost = matches!(out[0], Err(crate::Error::UnknownOutcome(_)));
+        assert!(lost && out[1].is_ok(), "{out:?}");
+    }
+
+    /// Keyspaces that cannot be located hold up only their own writes.
+    // spec: R-API-8
+    #[tokio::test]
+    async fn batch_does_not_wait_for_a_lookup() {
+        use crate::{Op, key};
+        let addr = fake_node(
+            |_| {
+                Some(pb::response::Result::WriteMany(pb::WriteManyResponse {
+                    results: vec![pb::Response {
+                        result: Some(written()),
+                        ..Default::default()
+                    }],
+                }))
+            },
+            |t| !t.placements.iter().any(|p| p.keyspace.starts_with("lost")),
+        )
+        .await;
+        let c = crate::Client::connect([addr]).await.unwrap();
+        let c = c.with_timeout(Duration::from_millis(300));
+        let lost = (0..20).map(|i| Op::delete(format!("lost{i}"), key![1]));
+        let out = c.batch().ops(lost).op(Op::delete("k", key![1])).await;
+        assert!(out[..20].iter().all(Result::is_err), "{out:?}");
+        assert!(out[20].is_ok(), "{out:?}");
     }
 }

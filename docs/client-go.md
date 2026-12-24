@@ -120,7 +120,7 @@ connections and session; they are cheap.
 Ending a write early, by its context or its deadline, does not undo it. If
 it may already have reached a node, the call fails with `ErrUnknownOutcome`:
 it may or may not have been applied. After any other error it was not, except
-in part by `WriteAll` and `DeleteRange`. See
+in part by `DeleteRange`. See
 [unknown outcomes](client.md#retries-sessions-and-unknown-outcomes).
 
 ## Keys
@@ -382,28 +382,34 @@ for ev, err := range sub.Events(ctx) {
 
 ```go
 records, err := db.GetMany(ctx, "users", pks)   // any number, at one snapshot; nil where missing
-results := db.WriteMany(ctx,                    // any number, each with its own outcome or Err
+results := db.Batch(ctx,                        // any number of independent operations, each with its result
+	zeta.GetOp("users", zeta.Key(42)),
 	zeta.PutOp("orders", zeta.Key(42, 1), order),
 	zeta.DeleteOp("carts", zeta.Key(42)))
-written, err := db.WriteAll(ctx, seq)           // any number, from an iter.Seq[zeta.WriteOp]
 deleted, err := db.DeleteRange(ctx, "orders", zeta.KeyPrefix(42))
 ```
 
 The writes are the operations of a transaction: `zeta.PutOp(…)` and so on.
-A slice of them goes in as `ops...`.
-None of these calls is atomic as a whole, and writes run in no particular
-order, not even two of the same record. In `WriteMany` each write fails alone,
-so look at each result's `Err`: the call has no error of its own. `WriteAll` stops at the first write that fails, with a `*WriteAllError` that
-says which. After an error, it and the deletes also return how many writes
-they know were applied. `DeleteRange` takes a `KeyPrefix` or `KeyRange`, as a
-scan does, but refuses an empty prefix; to delete everything, use
-`zeta.KeyRange(zeta.Unbounded(), zeta.Unbounded())`.
+None of these calls is atomic as a whole.
 
-All the writes of a `WriteMany` share the client's timeout. Each request of a
-`GetMany` (1000 keys), each batch of a `WriteAll` and each step of a delete has
-it anew, and the context applies to the whole. A `GetMany` that takes longer
-than the history is kept fails with `ErrSnapshotExpired`. `WriteAll` works on several batches at once,
-so the values it is given must not share a buffer that is used again. See
+- The operations of a `Batch` are independent: each does what it would do
+  alone. Look at each result's `Err`, as the call has none of its own; a
+  `GetOp` of a missing record has `ErrNotFound`, like `Get`. A `GetOp`'s
+  record is in `Record`, and what a write did in `Version`, `Existed` and
+  `Value`. None is sure to see another's effect, and reads can see different
+  moments: `GetMany` reads as of one. A list goes in as `ops...`, from a
+  `[]zeta.BatchOp`.
+- `DeleteRange` takes a `KeyPrefix` or `KeyRange`, as a scan does, but refuses
+  an empty prefix; to delete everything, use
+  `zeta.KeyRange(zeta.Unbounded(), zeta.Unbounded())`. It returns how many it
+  knows were deleted, after an error too.
+
+All the writes of a `Batch` share the client's timeout. Each request that
+reads (1000 keys) and each step of a delete has it anew, and the context
+applies to the whole. To load more than can be written in that time, use
+several batches. A `GetMany` that takes longer
+than the history is kept fails with `ErrSnapshotExpired`.
+See
 [Bulk operations](client.md#bulk-operations).
 
 ## Managing nodes

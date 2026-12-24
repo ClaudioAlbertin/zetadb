@@ -7244,3 +7244,31 @@ Rejected:
 - **`Get` and `Put` that take many values.** A put of many looks atomic and
   is not, and a get of one would return a list.
 - **`delete_many`, a list of keys.** `write_many` does it, with conditions.
+
+## E-0237 · 2026-12-24 · Decision · A batch is independent operations, reads included
+
+Affects: R-API-8, R-WIRE-6. Supersedes E-0236 on `write_many` and `write_all`,
+and on the one call for reads and writes that it rejected.
+
+The owner asked what still set a batch of writes apart from one that also
+reads. Little: every write already had its own result and no order. So the
+clients have `batch`, whose operations are independent, and that is all it
+promises. `write_many` stays as a request of the protocol.
+
+- **`get_many` stays**, as it does promise more: one snapshot.
+- **`write_all` is gone** from both clients, on the owner's decision. It wrote
+  a stream of any length in batches with a deadline each. A batch takes any
+  number of writes, but they share one deadline and are all in memory, so a
+  load of very many records is a loop of batches in the application.
+- **A batch goes to all its ranges at once.** The writes went to one range
+  after another, so a batch over several nodes took longer than the same
+  calls made side by side. They are not limited to some ranges at a time:
+  the writes share a deadline, so ranges that do not answer would use it up
+  for those that wait. Keyspaces are looked up at the same time, for the same
+  reason.
+- **A bad key fails alone.** `get_many` fails as a whole, so the client then
+  reads the keys of that request one by one.
+- **The protocol and the server are as they were.** The server runs each
+  write of a batch as a request of its own. Taking them as one unit might
+  save work for each, and the clients' API would not change; a benchmark has
+  to show it first.

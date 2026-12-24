@@ -13,9 +13,8 @@ import (
 // it applies to by the methods it has, so that the compiler refuses it on the
 // others.
 
-// WriteOp is one write, for [Client.Txn], [Client.WriteMany] and
-// [Client.WriteAll]. [PutOp], [InsertOp] and the others make one from what the
-// calls of the same names take. It is atomic, including its changes to
+// WriteOp is one write, for [Client.Txn] and [Client.Batch]. [PutOp],
+// [InsertOp] and the others make one from what the calls of the same names take. It is atomic, including its changes to
 // indexes.
 type WriteOp struct {
 	kind     opKind
@@ -284,13 +283,6 @@ type WriteOutcome struct {
 	Value int64
 }
 
-// WriteResult is what became of one write of a [Client.WriteMany].
-type WriteResult struct {
-	// WriteOutcome is what it did, if Err is nil.
-	WriteOutcome
-	Err error
-}
-
 // EncodeNumber returns n as [Client.Increment] reads and writes it in a value:
 // eight bytes, little-endian.
 func EncodeNumber(n int64) []byte {
@@ -361,31 +353,4 @@ func (op WriteOp) failure(err error) error {
 		named.kind = ErrNotFound
 	}
 	return &named
-}
-
-// longestValue is the length of the longest value that op carries, to write
-// or to compare.
-func (op WriteOp) longestValue() int { return max(len(op.value), len(op.cond.value)) }
-
-// keysSize is about how many bytes the keys that op carries take.
-func (op WriteOp) keysSize() int {
-	size := op.pk.size()
-	for _, k := range op.keys {
-		size += len(k.Index) + 8 + k.Key.size()
-	}
-	return size
-}
-
-// size is about how many bytes t takes in a request.
-func (t Tuple) size() int {
-	size := 9 * len(t) // A component that is no string, at most about this.
-	for _, c := range t {
-		switch c := c.(type) {
-		case string:
-			size += len(c)
-		case []byte:
-			size += len(c)
-		}
-	}
-	return size
 }

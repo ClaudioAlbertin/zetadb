@@ -3,18 +3,13 @@
 use std::future::IntoFuture;
 use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
-use std::pin::Pin;
 use std::time::Duration;
 
-use zeta_core::limits::MAX_BATCH_OPS;
 use zeta_core::{self as core, Condition, IndexKey, Tuple, WriteOp};
 
-use crate::raw::{self, BATCH_BYTES};
+use crate::raw;
 use crate::reads::with_prefix;
-use crate::{Call, Client, DeleteError, Error, RecordKey, TxnFailure, TxnPart, WriteAllError};
-
-/// Batches of a [`Client::write_all`] in flight at once.
-const BATCHES_IN_FLIGHT: usize = 4;
+use crate::{Call, Client, DeleteError, Error, RecordKey, TxnFailure, TxnPart};
 
 /// The kinds of [`Write`], and what each takes. A write has a method only if
 /// its kind takes that option.
@@ -111,8 +106,8 @@ impl Names {
 
 /// One write, to which its options are added. From a [`Client`], such as
 /// `db.put(..)`, it runs when it is awaited. From [`Op`], such as
-/// `Op::put(..)`, it goes into a [`Txn`], [`Client::write_many`] or
-/// [`Client::write_all`]. It is atomic, including its changes to indexes.
+/// `Op::put(..)`, it goes into a [`Txn`] or a
+/// [`Client::batch`]. It is atomic, including its changes to indexes.
 #[must_use = "a write does nothing until it is awaited, or given to a transaction or batch"]
 pub struct Write<K, On = ()> {
     op: WriteOp,
@@ -479,112 +474,14 @@ impl Client {
         }
     }
 
-    /// Many single writes, in any keyspaces, each with its own result in the
-    /// order they are added:
-    ///
-    /// ```no_run
-    /// # use zeta_client::*;
-    /// # async fn f(db: Client) -> Result<(), Error> {
-    /// let results = db
-    ///     .write_many()
-    ///     .op(Op::put("orders", key![42, 1], "paid"))
-    ///     .op(Op::delete("carts", key![42]))
-    ///     .await;
-    /// for r in results {
-    ///     r?;
-    /// }
-    /// # Ok(()) }
-    /// ```
-    ///
-    /// They run in no particular order, not even two of the same record, and
-    /// are not atomic as a group: use [`Client::txn`] for either. Each is
-    /// applied at most once. Any number, but all share the client's timeout:
-    /// the writes of each range go in requests of about 4 MiB, one after
-    /// another. For very many, use [`Client::write_all`].
-    ///
-    /// A write that failed has its error in its result, so look at each. The
-    /// call itself has none to return.
-    pub fn write_many(&self) -> WriteMany {
-        WriteMany {
-            client: self.clone(),
-            ops: Vec::new(),
-            names: Vec::new(),
-        }
-    }
-
-    async fn write_batch(
-        &self,
-        ops: Vec<WriteOp>,
-        names: Vec<Names>,
-    ) -> Vec<Result<WriteOutcome, Error>> {
+    /// Independent writes, each with its result, in the order of `ops`.
+    pub(crate) async fn write_batch(&self, ops: Vec<Op>) -> Vec<Result<WriteOutcome, Error>> {
+        let (ops, names): (Vec<_>, Vec<_>) = ops.into_iter().map(|o| (o.op, o.names)).unzip();
         let results = self.raw.write_many(&ops).await;
         let named = results.into_iter().zip(names);
         named
             .map(|(r, n)| r.map(WriteOutcome::from).map_err(|e| n.failure(e)))
             .collect()
-    }
-
-    /// Perform any number of writes, in no particular order: batches of up to
-    /// 1000 and a few megabytes, some in flight at once, each
-    /// with the client's timeout. Returns how many. It stops at the first
-    /// write that fails; the writes before it, and some after, may have been
-    /// applied.
-    pub async fn write_all(
-        &self,
-        ops: impl IntoIterator<Item = impl Into<Op>>,
-    ) -> Result<u64, WriteAllError> {
-        let size = |op: &Op| op.op.size() + 128;
-        let mut ops = ops.into_iter().map(Into::<Op>::into).peekable();
-        let mut flight = tokio::task::JoinSet::new();
-        let (mut taken, mut written) = (0u64, 0u64);
-        let mut failed: Option<(u64, Error)> = None;
-        loop {
-            while failed.is_none() && flight.len() < BATCHES_IN_FLIGHT {
-                let (mut batch, mut names) = (Vec::new(), Vec::new());
-                let mut bytes = 0;
-                while batch.len() < MAX_BATCH_OPS
-                    && let Some(op) =
-                        ops.next_if(|op| batch.is_empty() || bytes + size(op) <= BATCH_BYTES)
-                {
-                    bytes += size(&op);
-                    batch.push(op.op);
-                    names.push(op.names);
-                }
-                if batch.is_empty() {
-                    break;
-                }
-                let (c, first) = (self.clone(), taken);
-                taken += batch.len() as u64;
-                flight.spawn(async move { (first, c.write_batch(batch, names).await) });
-            }
-            // After a failure, the batches in flight still finish, so that
-            // what they wrote is counted.
-            let Some(done) = flight.join_next().await else {
-                return match failed {
-                    None => Ok(written),
-                    Some((position, error)) => Err(WriteAllError {
-                        position,
-                        error,
-                        written,
-                    }),
-                };
-            };
-            let (first, results) = match done {
-                Ok(done) => done,
-                // Its task was canceled with the runtime, or it panicked.
-                Err(e) => {
-                    let e = Error::UnknownOutcome(format!("a batch failed: {e}"));
-                    (0, vec![Err(e)])
-                }
-            };
-            for (at, r) in (first..).zip(results) {
-                match r {
-                    Ok(_) => written += 1,
-                    Err(e) if failed.is_none() => failed = Some((at, e)),
-                    Err(_) => {}
-                }
-            }
-        }
     }
 
     /// Delete the records of a part of a keyspace, as named by
@@ -607,40 +504,6 @@ impl Client {
             keyspace: keyspace.into(),
             range: None,
         }
-    }
-}
-
-/// Many single writes: see [`Client::write_many`].
-#[must_use = "writes do nothing until they are awaited"]
-pub struct WriteMany {
-    client: Client,
-    ops: Vec<WriteOp>,
-    names: Vec<Names>,
-}
-
-impl WriteMany {
-    /// Also do this.
-    pub fn op(self, op: impl Into<Op>) -> Self {
-        self.ops([op])
-    }
-
-    /// Also do these.
-    pub fn ops(mut self, ops: impl IntoIterator<Item = impl Into<Op>>) -> Self {
-        for op in ops {
-            let Op { op, names } = op.into();
-            self.ops.push(op);
-            self.names.push(names);
-        }
-        self
-    }
-}
-
-impl IntoFuture for WriteMany {
-    type Output = Vec<Result<WriteOutcome, Error>>;
-    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
-
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(async move { self.client.write_batch(self.ops, self.names).await })
     }
 }
 

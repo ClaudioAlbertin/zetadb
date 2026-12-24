@@ -3080,8 +3080,18 @@ async fn get_many_reads_records_in_order() {
     );
 }
 
+/// Write all of `ops`, in batches.
+async fn load(c: &Client, ops: impl Iterator<Item = WriteOp>) {
+    let ops: Vec<WriteOp> = ops.collect();
+    for part in ops.chunks(1000) {
+        for r in c.write_many(part).await {
+            r.unwrap();
+        }
+    }
+}
+
 /// Independent writes in one request per range, each with its own
-/// result; a bulk load; deleting a prefix in steps (R-API-8).
+/// result; many of them; deleting a prefix in steps (R-API-8).
 // spec: R-API-8, R-API-4
 #[tokio::test(flavor = "multi_thread")]
 async fn batched_writes_load_and_range_deletes() {
@@ -3133,19 +3143,15 @@ async fn batched_writes_load_and_range_deletes() {
     assert!(c.get("a", &tuple![2u64]).await.unwrap().is_none());
 
     // A load of 5000 records, in five groups, each with a unique key.
-    let n = c
-        .api()
-        .write_all((0..5000u64).map(|i| WriteOp::Put {
-            keyspace: "a".into(),
-            pk: tuple![i % 5, i],
-            value: i.to_be_bytes().to_vec(),
-            keys: Some(vec![IndexKey::new("email", tuple![format!("u{i}")])]),
-            cond: None,
-            ttl_ms: None,
-        }))
-        .await
-        .unwrap();
-    assert_eq!(n, 5000);
+    let ops = (0..5000u64).map(|i| WriteOp::Put {
+        keyspace: "a".into(),
+        pk: tuple![i % 5, i],
+        value: i.to_be_bytes().to_vec(),
+        keys: Some(vec![IndexKey::new("email", tuple![format!("u{i}")])]),
+        cond: None,
+        ttl_ms: None,
+    });
+    load(&c, ops).await;
     let count = |start: std::ops::Bound<Tuple>, end: std::ops::Bound<Tuple>| {
         let c = c.clone();
         async move {
@@ -3241,7 +3247,7 @@ async fn a_range_delete_step_ending_on_a_prefix_misses_nothing() {
         .chain([put(tuple![1u64])])
         .chain((0..5u64).map(|j| put(tuple![1u64, j])))
         .chain([put(tuple![2u64])]);
-    assert_eq!(c.api().write_all(ops).await.unwrap(), 1006);
+    load(&c, ops).await;
     use std::ops::Bound::Unbounded;
     assert_eq!(
         c.delete_range("v", Unbounded, Unbounded).await.unwrap(),
@@ -3353,12 +3359,7 @@ async fn bulk_writes_of_any_total_size_go_through() {
         ttl_ms: None,
     };
     // Twice the largest request, in small values and in large ones.
-    let n = c
-        .api()
-        .write_all((0..1600).map(|i| put(i, 10 << 10)))
-        .await
-        .unwrap();
-    assert_eq!(n, 1600);
+    load(&c, (0..1600).map(|i| put(i, 10 << 10))).await;
     let large: Vec<WriteOp> = (0..16).map(|i| put(i, 1 << 20)).collect();
     for r in c.write_many(&large).await {
         r.unwrap();
@@ -3421,7 +3422,7 @@ async fn pages_of_large_records_fit_in_a_response() {
     let ops = (0..256)
         .map(|i| put(i, 100 << 10, 0))
         .chain((256..576).map(|i| put(i, 1, 64)));
-    assert_eq!(c.api().write_all(ops).await.unwrap(), 576);
+    load(&c, ops).await;
     let timely = |f| tokio::time::timeout(Duration::from_secs(4), f);
 
     let pks: Vec<Tuple> = (0..576u64).map(|i| tuple![i]).collect();
@@ -5395,7 +5396,8 @@ async fn later_pages_find_nothing_that_expired_before_the_first() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_public_api() {
     use zeta_client::{
-        Client, Error, Op, ScanCursor, TxnFailure, TxnPart, WriteOutcome, index_key, key,
+        BatchOutcome, Client, Error, Op, ScanCursor, TxnFailure, TxnPart, WriteOutcome, index_key,
+        key,
     };
     let server = Server::start(single_node_config()).await.unwrap();
     let db = Client::connect([server.addr]).await.unwrap();
@@ -5496,25 +5498,33 @@ async fn the_public_api() {
     // In bulk.
     db.create_keyspace("n").index("mod").await.unwrap();
     let ops = (0..2500).map(|i| Op::insert("n", key![i % 5, i], "").index_key("mod", key![i % 2]));
-    assert_eq!(db.write_all(ops).await, Ok(2500));
+    let inserted = db.batch().ops(ops).await;
+    assert!(inserted.len() == 2500 && inserted.iter().all(Result::is_ok));
     let ops = (2500..5000).map(|i| match i {
         3700 => Op::from(Op::insert("n", key![0, 0], "")),
         i => Op::put("n", key![7, i], "").into(),
     });
-    let e = db.write_all(ops).await.unwrap_err();
-    assert_eq!(e.position, 3700 - 2500);
-    assert!(matches!(e.error, Error::AlreadyExists(_)), "{e}");
-    assert_eq!(
-        e.written, 2499,
-        "its batch, and those in flight, go through"
-    );
+    for (i, r) in (2500..).zip(db.batch().ops(ops).await) {
+        let refused = matches!(r, Err(Error::AlreadyExists(_)));
+        assert!(
+            refused == (i == 3700) && refused == r.is_err(),
+            "{i}: {r:?}"
+        );
+    }
     let many = db
-        .write_many()
+        .batch()
         .op(Op::update("n", key![99], ""))
         .op(Op::delete("n", key![0, 0]))
+        .op(Op::get("n", key![1, 1]))
+        .op(Op::get("n", key![99]))
         .await;
     assert_eq!(many[0], Err(Error::NotFound));
-    assert_eq!(many[1], Ok(WriteOutcome::Deleted { existed: true }));
+    let deleted = WriteOutcome::Deleted { existed: true };
+    assert_eq!(many[1], Ok(BatchOutcome::Write(deleted)));
+    let one = db.get("n", key![1, 1]).await.unwrap();
+    assert!(one.is_some());
+    assert_eq!(many[2], Ok(BatchOutcome::Read(one)));
+    assert_eq!(many[3], Ok(BatchOutcome::Read(None)));
     let delete = || db.delete_range("n");
     assert_eq!(delete().key_prefix(key![7]).await, Ok(2499));
     for unnamed in [delete(), delete().key_prefix(key![])] {
@@ -5523,10 +5533,7 @@ async fn the_public_api() {
     }
     assert_eq!(delete().key_range(..key![1]).await, Ok(499));
     db.create_keyspace("list").await.unwrap();
-    let list = |n| {
-        db.write_many()
-            .ops((0..n).map(|i| Op::put("list", key![i], "")))
-    };
+    let list = |n| db.batch().ops((0..n).map(|i| Op::put("list", key![i], "")));
     let written = list(2500).await;
     assert!(written.len() == 2500 && written.iter().all(Result::is_ok));
     assert_eq!(db.delete_range("list").key_range(..).await, Ok(2500));

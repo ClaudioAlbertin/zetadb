@@ -84,7 +84,7 @@ impl Client {
         Ok(false)
     }
 
-    fn placement(&self, keyspace: &str) -> Option<u32> {
+    pub(super) fn placement(&self, keyspace: &str) -> Option<u32> {
         self.shared
             .placements
             .lock()

@@ -230,7 +230,7 @@ Still to do:
   uniform and Zipf skew, a no-overdraft condition and an idempotency key,
   batch sizes reported. W7 runs it with uniform accounts and W7z with
   Zipf skew (E-0076, BENCHMARKS.md); client-side batches exist now
-  (`write_many`, E-0157) and are still to be benchmarked.
+  (`batch`, E-0157, E-0237) and are still to be benchmarked.
   The benchmark can now also load a target at a fixed rate and search
   for its rated capacity, the most throughput within a p99 target
   (R-PERF-5, E-0160), and W8 places orders across stock and customers

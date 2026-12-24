@@ -268,7 +268,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 | `scan(ks, index_or_primary, range, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
 | `txn(conds[], ops[])` | Atomic multi-record transaction (§3.3). |
 | `get_many(ks, pks[])` | Many records at one snapshot (R-API-8). |
-| `write_many(ops[])` | Many independent single operations, each with its own result (R-API-8). |
+| `batch(ops[])` | Many independent operations, reads and writes, each with its own result (R-API-8). The clients build it on the protocol's `write_many`, and on the reads above. |
 | `delete_range(ks, start, end)` | Delete every record in a primary-key range or prefix, in bounded steps (R-API-8). |
 | `subscribe(...)` | Change data capture stream (§3.5). |
 
@@ -409,11 +409,15 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     idempotent within the client's session (R-API-6). The client sends one
     request per range, or several where one would be too large
     (R-WIRE-1) or have more writes than a session has numbers.
-  - **Bulk load** (`write_all` in the clients) is `write_many` in large batches, several in flight at
-    once, through the Raft log like any write. Replication, secondary
-    indexes and change feeds (§3.5) treat loaded records like any others.
-    Nothing bypasses the log until a measurement shows the log is the
-    bottleneck.
+  - **Batches of independent operations.** The clients' `batch` takes reads
+    and writes of any records. Each does what it would do alone and has its
+    own result: the operations have no order, no common snapshot and no
+    common outcome. The client sends them as `get_many`, `get_by` and
+    `write_many`, to every range concerned at once.
+  - **Bulk load** is many such batches, through the Raft log like any
+    write. Replication, secondary indexes and change feeds (§3.5) treat
+    loaded records like any others. Nothing bypasses the log until a
+    measurement shows the log is the bottleneck.
   - **Range delete.** `delete_range(ks, start, end)` deletes the records
     whose primary keys fall within the bounds, with the prefix semantics
     of `scan` (R-DATA-6), so a prefix deletes every key that starts with

@@ -19,7 +19,9 @@
 
 use std::time::Duration;
 
-use zeta_client::{Client, Error, Op as Write, TxnPart, decode_number, encode_number, key};
+use zeta_client::{
+    BatchOp, Client, Error, Op as Write, TxnPart, decode_number, encode_number, key,
+};
 
 use super::{Ledger, Shop, Target, kv};
 use crate::cli::Config;
@@ -189,7 +191,12 @@ impl Target for Zeta {
                 ]
             })
             .chain((0..CUSTOMERS).map(|i| put(CUSTOMERS_KS, i, int(OPENING_CREDIT))));
-        self.clients[0].write_all(ops).await.expect("open the shop");
+        let ops: Vec<BatchOp> = ops.map(BatchOp::from).collect();
+        for part in ops.chunks(1000) {
+            for r in self.clients[0].batch().ops(part.iter().cloned()).await {
+                r.expect("open the shop");
+            }
+        }
     }
 
     async fn shop(&self) -> Shop {

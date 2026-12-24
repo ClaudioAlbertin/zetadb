@@ -111,7 +111,7 @@ out their imports. Between them they use:
 
 ```rust
 use std::time::{Duration, SystemTime};
-use zeta_client::{Client, Component, Condition, Error, Event, Op, ReadMode, Record,
+use zeta_client::{BatchOutcome, Client, Component, Condition, Error, Event, Op, ReadMode, Record,
                   SubscribeFrom, Timestamp, TxnPart, index_key, key};
 ```
 
@@ -334,7 +334,7 @@ db.create_keyspace("orders").index("user").index("status").await?;
 A new index starts empty. Records already in the keyspace are not in it
 until you give them keys in it, with `add_index_keys` (below). This is quick,
 since it changes no value, and you can do it in the background with
-`write_all`.
+batches.
 
 Each keyspace keeps a change feed unless created without one. A feed
 costs each write about as much as one more index; a keyspace that
@@ -843,9 +843,9 @@ reach your code:
   applied. With `DeadlineExceeded` and `Unavailable`, no attempt ran,
   and you can simply try again.
 
-`write_all` and `delete_range` make many writes, so after any
-error some may have been applied. A range delete can simply be called
-again.
+`delete_range` deletes in steps, so after any error some records may be
+gone. It can simply be called again. The writes of a `batch` each have their
+own outcome.
 
 After an `UnknownOutcome`, your own retry is a new request, which the
 server cannot match to the old one. Make it safe with a condition: an
@@ -979,59 +979,54 @@ time.
 Many operations in one call save round trips. None of them is atomic
 as a whole; use a [transaction](#transactions) for that:
 
-| | Transaction | `write_many`, `write_all` |
+| | Transaction | `batch` |
 |---|---|---|
-| If one write fails | Nothing is applied. | It fails alone; `write_all` then stops. |
-| Order | As given; each write sees those before it. | None, not even for one record. |
-| Conditions | On each write, and with `require` on records it does not write. | On each write. |
+| Holds | writes, and conditions on other records | reads and writes |
+| If one fails | Nothing is applied. | It fails alone. |
+| Order | As given; each write sees those before it. | None. |
 | Size | One request: 10 MiB, unless values may be larger. | Any. |
-| Deadline | One. | One for a `write_many`; one for each batch of a `write_all`. |
-| If an answer is lost | Sent again safely, but not across ranges. | Sent again safely. |
+| Returns | One outcome for all | A result for each |
 
 ```rust
 // Any number of records of one keyspace, all at one snapshot, in the order
 // asked; None where a record is missing. Uses the handle's read mode.
 let users = db.get_many("users", &[key![1], key![2]]).await?;
 
-// Any number of single writes, in any keyspaces, each with its own result.
+// Any number of independent operations, each with its own result.
 let results = db
-    .write_many()
+    .batch()
+    .op(Op::get("users", key![42]))
     .op(Op::put("orders", key![42, 1], order))
     .op(Op::delete("carts", key![42]))
     .await;
 for r in results {
-    r?; // a failed condition fails that write alone
+    match r? { // an operation that failed did so alone
+        BatchOutcome::Read(user) => {}       // an Option<Record>, as from `get`
+        BatchOutcome::Write(outcome) => {}   // a WriteOutcome: the version, …
+    }
 }
-
-// Any number of writes: batches of 1000, a few at once.
-let written = db.write_all(rows.map(|r| Op::put("orders", r.key, r.value))).await?;
 
 // Every order of tenant 42.
 let deleted = db.delete_range("orders").key_prefix(key![42]).await?;
 ```
 
 The writes are those of a transaction: `Op::put(…)` and so on.
-`write_many().ops(list)` adds a whole list. To mix kinds in one list, turn each
-into an `Op`: `Op::from(Op::delete("orders", key![1]))`.
+`batch().ops(list)` adds a whole list. To mix kinds in one list, turn each
+into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
+`BatchOp` if there are reads among them.
 
-- `write_many` returns a list with one `Result` per write, each with the
-  meaning it has for a single write. It has no error of its own, so look at
-  each.
-  Each write in a batch is applied at most once, like a single write,
-  even when the client sends the batch again. The writes run in no
-  particular order, not even two of the same record. A batch may be of
-  any size: the client splits it into several requests, which share the
-  call's deadline. For very many writes use `write_all`, whose batches have a
-  deadline each.
+- The operations of a `batch` are independent: each does what it would do
+  alone, and has its own result. The batch has no error of its own, so look
+  at each. None waits for another or is sure to see its effect, not even one of
+  the same record, and reads can see different moments: `get_many` reads as of
+  one. A batch may be of any size. The client sends it in as few
+  requests as it fits in, to all nodes concerned at once. The writes share the
+  client's timeout, and each request that reads has it. To load more
+  than can be written in that time, use several batches.
 - `get_many` asks for 1000 records at a time, each time with the handle's
   timeout. All come from the first answer's snapshot, so one that takes
   longer than the history is kept (30 seconds) fails with
   `SnapshotExpired`.
-- `write_all` stops at the first write that fails, with a `WriteAllError`: the
-  `position` of the write, its `error`, and how many are known to be
-  `written`. Those are the writes before it and maybe some after it. On
-  success it returns how many it wrote. Its records go through the
-  same path as any write: indexes and change feeds see them as usual.
 - `delete_range(keyspace)` takes a `key_prefix` or `key_range`, as a scan
   does. It refuses to run without one, or with an empty prefix; to delete
   everything, use `key_range(..)`. It deletes in steps of up to
@@ -1059,8 +1054,8 @@ does the same from a shell; see [running a Zeta cluster](cluster.md).
 
 ## Errors
 
-Calls fail with `zeta_client::Error`. (`write_all` and `delete_range` have errors
-of their own, which hold one; `?` turns them into it.) They fall into a few
+Calls fail with `zeta_client::Error`. (`delete_range` has an error
+of its own, which holds one; `?` turns it into it.) They fall into a few
 groups:
 
 | Error | Meaning | What to do |

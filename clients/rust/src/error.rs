@@ -40,7 +40,7 @@ pub enum Error {
     Unavailable(String),
     /// A write may or may not have been applied: it was sent, and no answer
     /// came. After any other error it was not, except in part by
-    /// [`Client::write_all`](crate::Client::write_all) and range deletes.
+    /// range deletes.
     UnknownOutcome(String),
     Storage(String),
     Corruption(String),
@@ -75,16 +75,6 @@ pub struct TxnFailure {
 pub enum TxnPart {
     Requirement(usize),
     Op(usize),
-}
-
-/// What [`Client::write_all`](crate::Client::write_all) fails with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WriteAllError {
-    /// The failed write's place among those given, from 0.
-    pub position: u64,
-    pub error: Error,
-    /// How many writes are known to have been applied.
-    pub written: u64,
 }
 
 /// What a range delete fails with.
@@ -175,24 +165,6 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-impl fmt::Display for WriteAllError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} (write {})", self.error, self.position)
-    }
-}
-
-impl std::error::Error for WriteAllError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-
-impl From<WriteAllError> for Error {
-    fn from(e: WriteAllError) -> Error {
-        e.error
-    }
-}
 
 impl fmt::Display for DeleteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -18,7 +18,7 @@ import (
 // so how many requests a client may have in flight in one.
 const sessionWindow = 1024
 
-// maxBatchBytes is about how much of a WriteMany goes in one request, so
+// maxBatchBytes is about how much of a batch goes in one request, so
 // that large values never fill a frame.
 const maxBatchBytes = 4 << 20
 
@@ -206,7 +206,7 @@ func (c *Client) callInSession(ctx context.Context, keyspace string, req *pb.Req
 	}
 }
 
-// batchedWrite is a write of a WriteMany that has no answer yet.
+// batchedWrite is a write of a batch that has no answer yet.
 type batchedWrite struct {
 	// at is its place in the caller's list.
 	at  int
@@ -222,7 +222,7 @@ type batchedWrite struct {
 // concurrent batches never wait on each other's (R-API-6, R-API-8). Each
 // write is retried, and fails, as one sent alone would be. After an error,
 // the writes without a result in out never ran.
-func (c *Client) writeManyIn(ctx context.Context, rng uint32, rest []*batchedWrite, out []*WriteResult, deadline time.Time) error {
+func (c *Client) writeManyIn(ctx context.Context, rng uint32, rest []*batchedWrite, out []*BatchResult, deadline time.Time) error {
 	for len(rest) > 0 {
 		h, err := c.takeSeq(ctx, rng, deadline)
 		if err != nil {
@@ -250,7 +250,7 @@ func (c *Client) writeManyIn(ctx context.Context, rng uint32, rest []*batchedWri
 
 // sendBatch sends one batch until each write has its result, except those
 // it returns: their session expired before they ran.
-func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrite, out []*WriteResult, deadline time.Time) (expired []*batchedWrite) {
+func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrite, out []*BatchResult, deadline time.Time) (expired []*batchedWrite) {
 	// Writes without an answer yet go again, with the same origins, after a
 	// growing pause (R-LAT-4).
 	pause := 5 * time.Millisecond
@@ -270,7 +270,7 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 			// The later batches have not been sent, and go on: this one may
 			// be too large, for example.
 			for _, w := range batch {
-				out[w.at] = &WriteResult{Err: err}
+				out[w.at] = &BatchResult{Err: err}
 				if (maybeExecuted || w.maybeExecuted) && !errors.Is(err, ErrUnknownOutcome) {
 					out[w.at].Err = c.unanswered(ctx)
 				}
@@ -282,11 +282,11 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 		for i, w := range batch {
 			w.maybeExecuted = w.maybeExecuted || maybeExecuted
 			if o := results[i].GetWrite(); o != nil {
-				out[w.at] = &WriteResult{WriteOutcome: outcomeFromPB(o)}
+				out[w.at] = &BatchResult{WriteOutcome: outcomeFromPB(o)}
 				continue
 			}
 			if results[i].GetError() == nil {
-				out[w.at] = &WriteResult{Err: unexpectedAnswer()}
+				out[w.at] = &BatchResult{Err: unexpectedAnswer()}
 				continue
 			}
 			e := errorFromPB(results[i].GetError())
@@ -325,7 +325,7 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 					final = refusedUnanswered(e.Message)
 				}
 			}
-			out[w.at] = &WriteResult{Err: final}
+			out[w.at] = &BatchResult{Err: final}
 		}
 		if len(again) == 0 {
 			return expired

@@ -14,7 +14,6 @@ package zeta
 
 import (
 	"context"
-	"iter"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,15 +22,13 @@ import (
 )
 
 const (
-	// maxBatchOps is how many keys one request of a GetMany asks for, and how
-	// many writes a WriteAll gives to one WriteMany, at most.
+	// maxBatchOps is how many keys one request of a GetMany asks for, at
+	// most.
 	maxBatchOps = 1000
 
 	defaultTimeout = 5 * time.Second
 	// maxTimeout is the longest the protocol can carry, about 49 days.
 	maxTimeout = (1<<32 - 1) * time.Millisecond
-	// batchesInFlight is how many batches of a WriteAll are in flight at once.
-	batchesInFlight = 4
 )
 
 // Client is a handle to a Zeta cluster. Any number of goroutines can use it
@@ -340,124 +337,58 @@ func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, err
 	return txnOutcomeFromPB(resp.GetTxn(), ops)
 }
 
-// WriteMany performs many single writes, in any keyspaces, and returns each
-// one's result in the order of ops:
-//
-//	db.WriteMany(ctx, zeta.PutOp("orders", zeta.Key(42, 1), order), zeta.DeleteOp("carts", zeta.Key(42)))
-//
-// They run in no particular order, not even
-// two of the same record, and are not atomic as a group: use [Client.Txn] for
-// either. Each write is applied at most once. Any number, but all share the
-// client's timeout: the writes of each range go in requests of about 4 MiB,
-// one after another. For very many, use [Client.WriteAll].
-//
-// A write that failed has its error in its result, so look at each. The call
-// itself has none to return.
-func (c *Client) WriteMany(ctx context.Context, ops ...WriteOp) []WriteResult {
+// writeMany performs independent writes, and returns each one's result in the
+// order of ops. Each is applied at most once. All share the client's timeout:
+// the writes of each range go in requests of about 4 MiB, one after another,
+// and those of all ranges at once, so that none waits for another's leader.
+// The writes of a keyspace this client has not met go on their own, once it is
+// looked up.
+func (c *Client) writeMany(ctx context.Context, ops []WriteOp) []BatchResult {
 	deadline := c.deadline(ctx)
-	results := make([]*WriteResult, len(ops))
-	byRange := make(map[uint32][]*batchedWrite)
-	var ranges []uint32
+	results := make([]*BatchResult, len(ops))
+	type group struct {
+		rng     uint32
+		unknown string // The keyspace, if its range is not known yet.
+	}
+	groups := make(map[group][]*batchedWrite)
 	for i, op := range ops {
 		var e encoder
 		req := e.write(op).alone
-		var rng uint32
-		err := e.err
-		if err == nil {
-			rng, err = c.rangeOf(ctx, deadline, op.keyspace)
-		}
-		if err != nil {
-			results[i] = &WriteResult{Err: err} // It alone.
+		if e.err != nil {
+			results[i] = &BatchResult{Err: e.err} // It alone.
 			continue
 		}
-		if byRange[rng] == nil {
-			ranges = append(ranges, rng)
+		var g group
+		var ok bool
+		if g.rng, ok = c.shared.placement(op.keyspace); !ok {
+			g.unknown = op.keyspace
 		}
-		byRange[rng] = append(byRange[rng], &batchedWrite{at: i, req: req})
+		groups[g] = append(groups[g], &batchedWrite{at: i, req: req})
 	}
-	for _, rng := range ranges {
-		if err := c.writeManyIn(ctx, rng, byRange[rng], results, deadline); err != nil {
-			// The writes answered before it keep their answers.
-			for _, w := range byRange[rng] {
-				if results[w.at] == nil {
-					results[w.at] = &WriteResult{Err: err}
+	var wg sync.WaitGroup
+	for _, writes := range groups {
+		wg.Go(func() {
+			rng, err := c.rangeOf(ctx, deadline, ops[writes[0].at].keyspace)
+			if err == nil {
+				err = c.writeManyIn(ctx, rng, writes, results, deadline)
+			}
+			if err != nil {
+				// The writes answered before it keep their answers.
+				for _, w := range writes {
+					if results[w.at] == nil {
+						results[w.at] = &BatchResult{Err: err}
+					}
 				}
 			}
-		}
+		})
 	}
-	out := make([]WriteResult, len(ops))
+	wg.Wait()
+	out := make([]BatchResult, len(ops))
 	for i, r := range results {
 		out[i] = *r // Invariant: each write was answered, or failed above.
 		out[i].Err = ops[i].failure(out[i].Err)
 	}
 	return out
-}
-
-// WriteAll performs any number of writes, in no particular order: batches of
-// up to 1000 and a few megabytes, some in flight at once, each with the
-// client's timeout. It stops at the first write that fails, with a
-// [*WriteAllError]; the writes before it, and some after, may have been applied.
-// It returns how many it knows were, whether it fails or not. What ops yields
-// must not change until WriteAll returns: a buffer used again for the next value
-// would spoil the last.
-func (c *Client) WriteAll(ctx context.Context, ops iter.Seq[WriteOp]) (written uint64, err error) {
-	next, stop := iter.Pull(ops)
-	defer stop()
-	type result struct {
-		written uint64
-		err     error
-	}
-	results := make(chan result, batchesInFlight)
-	var taken uint64 // How many are in a batch.
-	var op WriteOp   // Taken from ops, and in no batch yet, if waiting.
-	more, waiting := true, false
-	inFlight := 0
-	for {
-		for more && err == nil && inFlight < batchesInFlight {
-			var batch []WriteOp
-			for size := 0; len(batch) < maxBatchOps; waiting = false {
-				if !waiting {
-					if op, more = next(); !more {
-						break
-					}
-					waiting = true
-				}
-				size += op.longestValue() + op.keysSize() + 128
-				if len(batch) > 0 && size > maxBatchBytes {
-					break // It begins the next batch.
-				}
-				batch = append(batch, op)
-			}
-			if len(batch) == 0 {
-				break
-			}
-			first := taken
-			taken += uint64(len(batch))
-			inFlight++
-			go func() {
-				var r result
-				for i, w := range c.WriteMany(ctx, batch...) {
-					if w.Err == nil {
-						r.written++
-					} else if r.err == nil {
-						r.err = &WriteAllError{Position: first + uint64(i), Err: w.Err}
-					}
-				}
-				results <- r
-			}()
-		}
-		if inFlight == 0 {
-			return written, err
-		}
-		r := <-results
-		inFlight--
-		written += r.written
-		if r.err != nil && err == nil {
-			// The batches in flight still finish, so that what they wrote is
-			// counted.
-			err = r.err
-		}
-	}
 }
 
 // DeleteRange deletes the records of a part of a keyspace, which is a

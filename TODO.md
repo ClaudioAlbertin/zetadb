@@ -94,12 +94,17 @@ How to use it:
   capacities, then run Zeta and Postgres at 80% of the lower (E-0162).
   Smaller gaps: one p99 per window cannot show R-LAT-1's "at all times"
   (per-second percentiles would).
+- T-108 · 2026-12-24 · `scans_and_range_deletes_pass_over_expired_records`
+  (`crates/zeta-server/tests/e2e.rs`) can fail on a busy machine: it expects
+  expired records to be stored still, and the leader may have deleted them all
+  by the time it scans.
+- T-107 · 2026-12-24 · Benchmark a batch of writes against the same writes
+  sent side by side, then see whether the server should take a `write_many`
+  as one unit instead of as one request for each write (E-0237).
 - T-071 · 2026-12-21 · Bulk operations (R-API-8, E-0157), left out of
   the first cut: no test resends a batch after an unknown outcome to
   show each write applies once; no simulator runs batches or range
-  deletes under faults; `write_many` sends each range's batch one after
-  another rather than at once; `write_all` stops at the first failed write
-  rather than collecting failures; ingesting sorted runs that bypass
+  deletes under faults; ingesting sorted runs that bypass
   the log waits for a measurement. Also untested: the change feed's disk
   budget (E-0153), which shortens only the ranges a node with a full
   disk leads, not those it follows; and scans served by a load balancer

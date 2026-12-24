@@ -24,6 +24,7 @@
 //! `docs/client.md` in Zeta's repository is the guide.
 
 mod admin;
+mod batch;
 mod error;
 #[doc(hidden)]
 pub mod raw;
@@ -38,12 +39,13 @@ use std::pin::Pin;
 use std::time::Duration;
 
 pub use admin::{Admin, Node};
-pub use error::{DeleteError, Error, TxnFailure, TxnPart, WriteAllError};
+pub use batch::{Batch, BatchOp, BatchOutcome};
+pub use error::{DeleteError, Error, TxnFailure, TxnPart};
 pub use reads::{Scan, ScanCursor, ScanItem, ScanPage};
 pub use schema::{CreateIndex, CreateKeyspace};
 pub use subscribe::{Change, Cursor, Event, Subscribe, SubscribeFrom, Subscription, Watermark};
 pub use types::{ReadMode, Record, RecordKey, Timestamp, index_key};
-pub use writes::{DeleteRange, Op, Txn, Write, WriteMany, WriteOutcome, kind};
+pub use writes::{DeleteRange, Op, Txn, Write, WriteOutcome, kind};
 #[doc(hidden)]
 pub use zeta_core::tuple;
 pub use zeta_core::{Component, Condition, IndexKey, Tuple, decode_number, encode_number};

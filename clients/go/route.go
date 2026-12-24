@@ -73,15 +73,20 @@ func (c *Client) askTopology(ctx context.Context, deadline time.Time, keyspaces 
 	return nil, unavailable("unexpected response to a topology request")
 }
 
+// placement returns the range that holds keyspace, if this client knows it.
+func (s *shared) placement(keyspace string) (uint32, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.placements[keyspace]
+	return r, ok
+}
+
 // rangeOf returns the range that holds keyspace. One this client has not
 // met yet is looked up first; one no node knows goes to the meta range,
 // which answers for it (R-PART-6).
 func (c *Client) rangeOf(ctx context.Context, deadline time.Time, keyspace string) (uint32, error) {
 	s := c.shared
-	s.mu.Lock()
-	r, ok := s.placements[keyspace]
-	s.mu.Unlock()
-	if ok {
+	if r, ok := s.placement(keyspace); ok {
 		return r, nil
 	}
 	// A node that cannot be asked is an error, so that the request is not

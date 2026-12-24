@@ -42,8 +42,8 @@ pub const MAX_SCAN_BYTES: usize = 4 << 20;
 pub(crate) const EMPTY_ENTRY_BYTES: usize = 64;
 /// Expired records that a scan's page passes over at most.
 pub(crate) const MAX_PASSED: u32 = 1000;
-/// Records in one step of `delete_range`, and in one batch of a bulk load
-/// or a `get_many` (R-API-8): how large calls are split up.
+/// Records in one step of `delete_range`, and in one request of a
+/// `get_many` (R-API-8): how large calls are split up.
 pub const MAX_BATCH_OPS: usize = 1000;
 
 /// Client sessions remembered at once (R-API-6, SPEC §2.3).
