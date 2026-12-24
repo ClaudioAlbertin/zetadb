@@ -12,6 +12,7 @@ import (
 	"time"
 
 	zeta "github.com/ClaudioAlbertin/zetadb/clients/go"
+	"github.com/ClaudioAlbertin/zetadb/clients/go/internal/testserver"
 )
 
 // TestMain runs a server for the examples, which cannot start or skip one
@@ -58,7 +59,7 @@ func serveExamples(bin string) (stop func(), err error) {
 	addr := l.Addr().String()
 	l.Close()
 	server := exec.Command(bin, "--listen", addr, "--data", filepath.Join(dir, "data"), "--admin", "off")
-	if err := server.Start(); err != nil {
+	if err := testserver.Start(server); err != nil {
 		return stop, err
 	}
 	stop = func() {

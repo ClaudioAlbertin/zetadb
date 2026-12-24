@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/ClaudioAlbertin/zetadb/clients/go/internal/testserver"
 )
 
 // The tour works, also a second time on the same data.
@@ -22,7 +24,7 @@ func TestTour(t *testing.T) {
 	addr := l.Addr().String()
 	l.Close()
 	server := exec.Command(bin, "--listen", addr, "--admin", "off", "--data", filepath.Join(t.TempDir(), "data"))
-	if err := server.Start(); err != nil {
+	if err := testserver.Start(server); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { server.Process.Kill(); server.Wait() })

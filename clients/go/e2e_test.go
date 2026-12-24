@@ -16,6 +16,7 @@ import (
 	"time"
 
 	zeta "github.com/ClaudioAlbertin/zetadb/clients/go"
+	"github.com/ClaudioAlbertin/zetadb/clients/go/internal/testserver"
 )
 
 // These tests run against real servers: ZETA_SERVER names the binary, as
@@ -57,7 +58,7 @@ func start(t *testing.T, n, ranges int) *cluster {
 		cmd := exec.Command(bin, args...)
 		log := &strings.Builder{}
 		cmd.Stdout, cmd.Stderr = log, log
-		if err := cmd.Start(); err != nil {
+		if err := testserver.Start(cmd); err != nil {
 			t.Fatal(err)
 		}
 		cl.nodes = append(cl.nodes, cmd)
@@ -212,7 +213,7 @@ func TestRequestSizeFollowsTheSetting(t *testing.T) {
 		old.Process.Kill()
 		old.Wait()
 		cmd := exec.Command(old.Path, append(old.Args[1:len(old.Args):len(old.Args)], args...)...)
-		ok(t, cmd.Start())
+		ok(t, testserver.Start(cmd))
 		t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
 		cl.nodes[0] = cmd
 	}

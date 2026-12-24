@@ -8321,3 +8321,17 @@ The owner wants to plan work on a board and to start an agent from it.
   themselves, nor be limited to the owner's.
 - **Only the owner's account counts,** as the repository is public.
 - **At most two agents at once.**
+
+## E-0275 · 2026-12-24 · Fix · Test servers die with their test process
+
+Affects: the Go client's tests.
+
+Eighteen `zeta-server` processes were found still running a day after the test
+runs that started them. Go runs no cleanup when a test binary passes its time
+limit, panics or is killed.
+
+The tests now start servers through `clients/go/internal/testserver`, which
+also tells a watcher shell their process ids. The shell holds a pipe to the
+test process and kills those servers when it closes, which the system does
+however the process ends. It needs nothing from the server, so no flag was
+added for tests alone.
