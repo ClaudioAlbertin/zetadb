@@ -1,7 +1,8 @@
 # Proposal: an idle cluster that writes nothing
 
-Date: 2026-12-25. Status: proposal, not built. It changes replication, so it
-needs the owner's approval.
+Date: 2026-12-25. Status: **set aside.** The owner liked none of the options
+and wants to think it over. Nothing is built, and nothing here is to be built
+until the owner returns to it.
 
 Worked out between two Claude Opus agents and GPT-6.3 Astra: three designs
 written independently, two rounds of attacks, then a round to make it simpler,
@@ -146,9 +147,32 @@ by itself, and the entry once a second stays until the last:
    sends no follower read to the leader, and that entries come back when a
    follower or the leader is lost, and stop when it returns.
 
-## 8. For the owner
+## 8. A much simpler alternative
 
-Build steps 1 and 2, then report before replication changes?
+The owner found the rules above too complicated. One rule could replace them:
+**when no node has had a request for a minute, stop the entries; the next request
+starts them again.** Nodes tell each other when they last had one, in messages
+they send anyway. Everything else stays as it is today **[analysis]**. Nobody has
+attacked this one.
 
-Recommended: yes. Step 1 fixes a bug, and step 2 decides cheaply whether the
-rest stays this simple. Neither touches replication.
+- It adds no new way to decide that data is fresh: without entries, followers
+  find their data too old and pass the read on, as they do today.
+- A request anywhere keeps all ranges awake, so follower reads of data that is
+  only ever read stay local.
+- After a quiet minute, `bounded` reads at followers may go to the leader for up
+  to about a second.
+- A node left alone by an outage in a quiet spell cannot serve `bounded` reads,
+  which today it can until the bound has passed, nor `as_of` a time in the spell.
+- A cluster that is only read still writes once a second.
+- Expired records stay on disk, hidden, until the cluster is used again.
+
+## 9. Where it stands
+
+| Option | Against it |
+|---|---|
+| Leave the entry once a second | An unused cluster writes to disk for ever. |
+| §3: freshness on heartbeats, one target, cleanup by the clock, the snapshot check | Several rules to get right, for a small write a second. |
+| §8: stop after a quiet minute | A cluster that is only read still writes; the first follower reads after a pause go to the leader. |
+| Entries only on demand, range by range | Follower reads depend on the leader wherever nothing was written lately. The owner rejected it. |
+
+Issue #116, found on the way, is a bug of its own and does not wait for this.

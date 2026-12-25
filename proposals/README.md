@@ -27,4 +27,4 @@ replaced.
 | [replica-placement.md](replica-placement.md) | More nodes than replicas: a replication factor, placement kept in the meta range, moving replicas, stages; questions for the owner | 2026-12-24 |
 | [waiting-writes.md](waiting-writes.md) | Writes and transactions that wait until their conditions hold, instead of failing and being tried again: a list in the leader's memory, locks and read-decide-write built on it; a question for the owner | 2026-12-24 |
 | [scan-filters.md](scan-filters.md) | Filters on scans: a further span that a record must also be in; what it costs, skipping within an index later; a question for the owner | 2026-12-24 |
-| [idle-writes.md](idle-writes.md) | An idle cluster that writes nothing: freshness on heartbeats, log entries only for promises someone needs; limits, order of work; a question for the owner | 2026-12-25 |
+| [idle-writes.md](idle-writes.md) | An idle cluster that writes nothing: freshness on heartbeats, log entries only for promises someone needs; limits, a simpler alternative; set aside until the owner returns to it | 2026-12-25 |
