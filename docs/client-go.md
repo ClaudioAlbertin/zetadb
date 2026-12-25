@@ -310,7 +310,8 @@ next, err := db.ScanPage(ctx, "orders", zeta.KeyPrefix(42), page.Cursor, zeta.Li
 ```
 
 A nil `Cursor` says that there is no more. See [Scans](client-rust.md#scans) for how
-bounds act on prefixes, and how long a scan can pause.
+bounds act on prefixes, and how long a scan can pause before it fails with
+`ErrSnapshotExpired`.
 
 ## Transactions
 

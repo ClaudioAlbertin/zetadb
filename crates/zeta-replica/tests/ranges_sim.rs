@@ -18,6 +18,9 @@
 //! itself in its anchor's range. A coordinator dies with its node, and
 //! whoever waits too long on a transaction's lock recovers it.
 //!
+//! In a fourth kind of run, each range also has a client that sends batches
+//! and range deletes (R-API-8), and sends each again until it is answered.
+//!
 //! What the checker proves, for every run:
 //! - **Linearizability per key** (R-VER-3): what clients saw of each key,
 //!   plus a final read, has a valid order under a register model. Writes
@@ -35,11 +38,16 @@
 //!   what clients saw of a few cells in every range, in reads, writes,
 //!   cross-range transactions and snapshots, but for the anomaly of
 //!   R-CONS-7 (`ranges_sim/cells.rs`).
+//! - **Bulk operations**: each write of a batch takes effect exactly once,
+//!   however often the batch was sent, and a repeated answer is the first
+//!   one. A range delete leaves nothing within its bounds but what was
+//!   written behind its steps, and touches nothing outside them.
 //!
 //! `ZETA_SEED=n` reproduces a run; `ZETA_TEST_SCALE=k` runs k times as many
 //! seeds.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -88,6 +96,24 @@ const LEASE_PK: u64 = 1 << 33;
 const LEASES: usize = 8;
 /// How long a cross-range step waits for its reply.
 const STEP_MS: u64 = 300;
+
+/// Records that one step of a range delete deletes at most, as
+/// `MAX_BATCH_OPS` in the server: few, so that deletes take many steps.
+const DELETE_STEP: u32 = 3;
+/// How long a bulk client waits for an answer before it sends again.
+const BULK_WAIT_MS: u64 = 400;
+
+fn bulk_ks(range: u32) -> String {
+    format!("b{range}")
+}
+
+/// The keys a bulk client writes: some extend others, which a range
+/// delete's steps must not skip (E-0158).
+fn bulk_keys() -> Vec<Tuple> {
+    (0..3u64)
+        .flat_map(|g| std::iter::once(tuple![g]).chain((0..5u64).map(move |i| tuple![g, i])))
+        .collect()
+}
 
 fn acct_ks(range: u32) -> String {
     format!("a{range}")
@@ -493,7 +519,113 @@ impl Consumer {
     }
 }
 
+/// One write of a batch.
+struct BulkWrite {
+    pk: Tuple,
+    op: WriteOp,
+    seq: u64,
+    /// The token of its latest attempt, while that is unanswered.
+    sent: Option<Token>,
+    result: Option<Result<WriteOutcome, Error>>,
+    /// The result an earlier answer gave, which was lost on its way.
+    lost: Option<Result<WriteOutcome, Error>>,
+}
+
+/// A range delete under way (R-API-8).
+struct BulkDelete {
+    /// Where the current step starts.
+    start: Bound<Tuple>,
+    end: Bound<Tuple>,
+    /// Whether the current step was sent before, and may have run in part.
+    again: bool,
+    phase: DeletePhase,
+}
+
+enum DeletePhase {
+    /// The next step is to be sent.
+    Idle,
+    /// Waiting to read, as a strong read does.
+    Reading(Token),
+    /// Deleting what it read: the deletes without an answer, how many
+    /// records the others deleted, and where the next step starts.
+    Deleting(Vec<Token>, u64, Option<Tuple>),
+}
+
+/// A client of one range that sends batches and range deletes, as the
+/// client libraries and the server run them between them. Nobody else writes
+/// to its keyspace, so it knows what every answer must be.
+struct Bulk {
+    range: u32,
+    guess: u64,
+    /// The node it asked last.
+    asked: u64,
+    /// Its session's registration, until it is answered (R-API-6).
+    registering: Option<Token>,
+    registered: bool,
+    next_seq: u64,
+    /// When to send again, if no answer comes.
+    deadline: u64,
+    batch: Vec<BulkWrite>,
+    delete: Option<BulkDelete>,
+    /// What its keyspace holds, by every answer so far.
+    model: BTreeMap<Tuple, i64>,
+}
+
+impl Bulk {
+    fn new(range: u32) -> Bulk {
+        Bulk {
+            range,
+            guess: 1,
+            asked: 1,
+            registering: None,
+            registered: false,
+            next_seq: 0,
+            deadline: 0,
+            batch: Vec::new(),
+            delete: None,
+            model: BTreeMap::new(),
+        }
+    }
+
+    /// Its session, one per range.
+    fn origin(&self, seq: u64) -> Origin {
+        let session = 0xb01c_0000 + u128::from(self.range);
+        Origin { session, seq }
+    }
+
+    /// Give up on the attempt at a delete step under way, if any: some of
+    /// its deletes may have run, or may yet.
+    fn stop_step(&mut self) {
+        if let Some(d) = &mut self.delete {
+            d.again |= matches!(d.phase, DeletePhase::Deleting(..));
+            d.phase = DeletePhase::Idle;
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.batch.is_empty() && self.delete.is_none()
+    }
+}
+
+/// Whether `pk` is within a scan's bounds, which take a shorter key as a
+/// prefix (R-DATA-6).
+fn within(pk: &Tuple, start: &Bound<Tuple>, end: &Bound<Tuple>) -> bool {
+    let from = match start {
+        Bound::Included(s) => pk >= s,
+        Bound::Unbounded => true,
+        Bound::Excluded(_) => unreachable!("not drawn"),
+    };
+    from && match end {
+        Bound::Included(e) => pk <= e || pk.0.starts_with(&e.0),
+        Bound::Excluded(e) => pk < e,
+        Bound::Unbounded => true,
+    }
+}
+
 struct Sim {
+    /// Clients that send batches and range deletes, and their draws.
+    bulk: Vec<Bulk>,
+    bulk_rng: SimRng,
     rng: SimRng,
     /// Draws the times to live of clients' puts (R-API-9).
     ttl_rng: SimRng,
@@ -604,6 +736,8 @@ impl Sim {
             })
             .collect();
         Sim {
+            bulk: Vec::new(),
+            bulk_rng: SimRng::new(seed ^ 0x6275_6c6b),
             rng,
             // Its own generator, so that seeds replay the rest unchanged.
             ttl_rng: SimRng::new(seed ^ 0x7474_6c00),
@@ -720,6 +854,9 @@ impl Sim {
                 self.send(r, NetMsg::Peer(m));
             }
             for (t, _, res) in out.replies {
+                if self.bulk_answered(r, t, &res) {
+                    continue;
+                }
                 if self.steps.get(&t).is_some_and(|s| s.sent) {
                     let step = self.steps.remove(&t).unwrap();
                     let res = match res {
@@ -737,6 +874,9 @@ impl Sim {
             }
             for (t, res) in out.reads {
                 if self.cells_read(id, t, &res) {
+                    continue;
+                }
+                if self.bulk_read(id, r, t, &res) {
                     continue;
                 }
                 let res = res.map(|()| self.read_value(id, r, t));
@@ -941,6 +1081,442 @@ impl Sim {
         }
     }
 
+    /// Every bulk client's next move: send again what was not answered in
+    /// time, or go on once all was.
+    fn bulk_step(&mut self) {
+        for b in 0..self.bulk.len() {
+            let waiting = {
+                let c = &self.bulk[b];
+                let deleting = c.delete.as_ref().map(|d| &d.phase);
+                c.registering.is_some()
+                    || c.batch.iter().any(|w| w.sent.is_some())
+                    || !matches!(deleting, None | Some(DeletePhase::Idle))
+            };
+            if waiting {
+                if self.now < self.bulk[b].deadline {
+                    continue;
+                }
+                // Unanswered: ask the next node. What was sent may have run.
+                let count = self.count();
+                let c = &mut self.bulk[b];
+                c.guess = c.asked % count + 1;
+                c.registering = None;
+                for w in &mut c.batch {
+                    w.sent = None;
+                }
+                c.stop_step();
+                self.stat("bulk requests unanswered");
+            }
+            if !self.bulk_rng.chance(1, 5) {
+                continue;
+            }
+            if !self.bulk[b].registered {
+                self.bulk_register(b);
+            } else if !self.bulk[b].batch.is_empty() {
+                self.bulk_batch(b);
+            } else if self.bulk[b].delete.is_some() {
+                // Now and then a batch comes between two steps. What it
+                // writes behind them stays, what it writes ahead goes.
+                let between = self.bulk[b].delete.as_ref().is_some_and(|d| !d.again);
+                if self.clients_on && between && self.bulk_rng.chance(1, 4) {
+                    self.new_batch(b);
+                    self.stat("batches between delete steps");
+                    self.bulk_batch(b);
+                } else {
+                    self.bulk_delete(b);
+                }
+            } else if self.clients_on {
+                if self.bulk_rng.chance(1, 5) {
+                    self.new_delete(b);
+                    self.bulk_delete(b);
+                } else {
+                    self.new_batch(b);
+                    self.bulk_batch(b);
+                }
+            }
+        }
+    }
+
+    fn token(&mut self) -> Token {
+        self.next_token += 1;
+        self.next_token - 1
+    }
+
+    /// Hand a request of bulk client `b` to the replica it takes for the
+    /// leader. A node that is down does not answer.
+    fn bulk_send(&mut self, b: usize, send: impl FnOnce(&mut Replica)) {
+        let c = &mut self.bulk[b];
+        c.deadline = self.now + BULK_WAIT_MS;
+        c.asked = c.guess;
+        let (node, range) = (c.guess, c.range);
+        if let Some(mut x) = self.store(node).and_then(|s| s.replica_mut(range)) {
+            send(&mut x);
+        }
+        self.process(node);
+    }
+
+    fn bulk_register(&mut self, b: usize) {
+        let t = self.token();
+        self.bulk[b].registering = Some(t);
+        let session = self.bulk[b].origin(0).session;
+        self.bulk_send(b, |x| x.propose(Proposal::RegisterSession(t, session)));
+    }
+
+    /// A batch of new writes to different keys: a batch's writes run in no
+    /// particular order.
+    fn new_batch(&mut self, b: usize) {
+        let mut keys = bulk_keys();
+        let rng = &mut self.bulk_rng;
+        let n = rng.range(1, keys.len() as u64 + 1);
+        let c = &mut self.bulk[b];
+        for _ in 0..n {
+            let pk = keys.swap_remove(rng.below(keys.len()));
+            let keyspace = bulk_ks(c.range);
+            let key = pk.clone();
+            // Each would have another result if it ran a second time.
+            let op = match rng.below(8) {
+                0..=4 => WriteOp::Add {
+                    keyspace,
+                    pk,
+                    delta: 1,
+                    min: None,
+                    max: None,
+                    cond: None,
+                    ttl_ms: None,
+                },
+                5 | 6 => WriteOp::Put {
+                    keyspace,
+                    pk,
+                    value: encode_number(1_000 * c.next_seq as i64).to_vec(),
+                    keys: None,
+                    cond: Some(Condition::NotExists),
+                    ttl_ms: None,
+                },
+                _ => WriteOp::Delete {
+                    keyspace,
+                    pk,
+                    cond: None,
+                },
+            };
+            c.batch.push(BulkWrite {
+                pk: key,
+                op,
+                seq: c.next_seq,
+                sent: None,
+                result: None,
+                lost: None,
+            });
+            c.next_seq += 1;
+        }
+    }
+
+    /// Send the batch's writes that have no result yet, each with the
+    /// origin it always had. Now and then an earlier copy of the request
+    /// arrives along with it, so that both are in one log entry.
+    fn bulk_batch(&mut self, b: usize) {
+        let twice = self.bulk_rng.chance(1, 8);
+        let apart = self.bulk_rng.chance(1, 2);
+        let mut items = Vec::new();
+        for i in 0..self.bulk[b].batch.len() {
+            let t = self.token();
+            let c = &mut self.bulk[b];
+            let origin = c.origin(c.batch[i].seq);
+            let w = &mut c.batch[i];
+            if w.result.is_some() {
+                continue;
+            }
+            w.sent = Some(t);
+            items.push((t, Prepared::new(BatchOp::Write(w.op.clone()), Some(origin))));
+        }
+        if twice {
+            // Nobody waits for the copy's answers.
+            let copy: Vec<_> = items.iter().map(|(_, p)| (0, p.clone())).collect();
+            items.splice(0..0, copy);
+            self.stat("batches sent twice at once");
+        }
+        // The server's tasks may reach the replica in several groups.
+        let rest = items.split_off(if apart { items.len() / 2 } else { 0 });
+        self.bulk_send(b, |x| {
+            for part in [items, rest] {
+                if !part.is_empty() {
+                    x.propose(Proposal::Write(part));
+                }
+            }
+        });
+    }
+
+    fn new_delete(&mut self, b: usize) {
+        let keys = bulk_keys();
+        let rng = &mut self.bulk_rng;
+        let (g, h) = (rng.range(0, 3), rng.range(0, 3));
+        let (start, end) = match rng.below(4) {
+            0 => (Bound::Unbounded, Bound::Unbounded),
+            1 | 2 => (Bound::Included(tuple![g]), Bound::Included(tuple![g])),
+            _ => {
+                let from = keys[rng.below(keys.len())].clone();
+                (Bound::Included(from), Bound::Excluded(tuple![h + 1]))
+            }
+        };
+        self.bulk[b].delete = Some(BulkDelete {
+            start,
+            end,
+            again: false,
+            phase: DeletePhase::Idle,
+        });
+    }
+
+    /// Send one step of the range delete: as the server does, it first
+    /// gets leave for a strong read.
+    fn bulk_delete(&mut self, b: usize) {
+        let t = self.token();
+        // Invariant: only called with a delete under way.
+        self.bulk[b].delete.as_mut().unwrap().phase = DeletePhase::Reading(t);
+        self.bulk_send(b, |x| x.read(t));
+    }
+
+    /// Node `id` may read for a step: it picks the records and proposes to
+    /// delete each, as the server does. False if `t` is no bulk client's.
+    fn bulk_read(&mut self, id: u64, range: u32, t: Token, res: &Result<(), Error>) -> bool {
+        let Some(b) = self.bulk.iter().position(|c| {
+            let phase = c.delete.as_ref().map(|d| &d.phase);
+            matches!(phase, Some(DeletePhase::Reading(w)) if *w == t)
+        }) else {
+            return false;
+        };
+        let ctx = format!("seed {}: bulk client of range {range}", self.seed);
+        if let Err(e) = res {
+            self.bulk_refused(b, e);
+            return true;
+        }
+        let d = self.bulk[b].delete.as_ref().unwrap();
+        let req = ScanRequest {
+            keyspace: bulk_ks(range),
+            index: None,
+            start: d.start.clone(),
+            end: d.end.clone(),
+            reverse: false,
+            limit: DELETE_STEP,
+            cursor: None,
+        };
+        let db = self.store(id).unwrap().replica(range).unwrap().db().clone();
+        let page = db.scan(&req).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        let next = page.cursor.map(|c| Db::scan_cursor_pk(&c).unwrap());
+        let mut sent = Vec::new();
+        let mut items = Vec::new();
+        for i in page.items {
+            let t = self.token();
+            let op = WriteOp::Delete {
+                keyspace: bulk_ks(range),
+                pk: i.record.pk,
+                cond: None,
+            };
+            sent.push(t);
+            items.push((t, Prepared::new(BatchOp::Write(op), None)));
+        }
+        let none = sent.is_empty();
+        let d = self.bulk[b].delete.as_mut().unwrap();
+        d.phase = DeletePhase::Deleting(sent, 0, next);
+        if none {
+            self.bulk_deleted(b);
+        } else {
+            let mut x = self.store(id).and_then(|s| s.replica_mut(range)).unwrap();
+            x.propose(Proposal::Write(items));
+        }
+        true
+    }
+
+    /// A step is done: what its bounds held is gone from the model.
+    fn bulk_deleted(&mut self, b: usize) {
+        let c = &mut self.bulk[b];
+        let d = c.delete.as_mut().unwrap();
+        let phase = std::mem::replace(&mut d.phase, DeletePhase::Idle);
+        let DeletePhase::Deleting(_, deleted, next) = phase else {
+            unreachable!("only a step that deletes is done");
+        };
+        let ctx = format!("seed {}: range delete in range {}", self.seed, c.range);
+        // Up to where the next step starts, that key included.
+        let upto = |k: &Tuple| next.as_ref().is_none_or(|n| k <= n);
+        let gone: Vec<Tuple> = (c.model.keys())
+            .filter(|k| within(k, &d.start, &d.end) && upto(k))
+            .cloned()
+            .collect();
+        // An attempt whose answer was lost may have deleted some already.
+        let had = gone.len() as u64;
+        assert!(
+            deleted == had || (d.again && deleted < had),
+            "{ctx}: a step deleted {deleted} records of {had}, sent before: {}",
+            d.again
+        );
+        for k in &gone {
+            c.model.remove(k);
+        }
+        let again = std::mem::take(&mut d.again);
+        match next {
+            Some(n) => d.start = Bound::Included(n),
+            None => {
+                c.delete = None;
+                self.stat("range deletes");
+            }
+        }
+        *self.stats.entry("records deleted by range").or_default() += had;
+        self.stat("delete steps");
+        if again {
+            self.stat("delete steps sent again");
+        }
+    }
+
+    /// Bulk client `b` was refused, or cannot tell what became of what it
+    /// sent: it sends that again shortly.
+    fn bulk_refused(&mut self, b: usize, e: &Error) {
+        let count = self.count();
+        assert!(
+            matches!(
+                e,
+                Error::NotLeader { .. } | Error::Unavailable(_) | Error::Overloaded { .. }
+            ),
+            "seed {}: bulk client {b}: {e}",
+            self.seed
+        );
+        let c = &mut self.bulk[b];
+        if matches!(e, Error::NotLeader { .. }) {
+            c.guess = c.asked % count + 1;
+        }
+        c.stop_step();
+    }
+
+    /// Take the answer to a bulk client's proposal. False if `t` is none.
+    fn bulk_answered(&mut self, range: u32, t: Token, res: &Result<Reply, Error>) -> bool {
+        let ours = |c: &Bulk| {
+            let phase = c.delete.as_ref().map(|d| &d.phase);
+            c.registering == Some(t)
+                || c.batch.iter().any(|w| w.sent == Some(t))
+                || matches!(phase, Some(DeletePhase::Deleting(sent, ..)) if sent.contains(&t))
+        };
+        let Some(b) = self.bulk.iter().position(ours) else {
+            return false;
+        };
+        let retry = matches!(
+            res,
+            Err(Error::NotLeader { .. } | Error::Unavailable(_) | Error::Overloaded { .. })
+        );
+        let c = &mut self.bulk[b];
+        assert_eq!(c.range, range);
+        if c.registering.is_some() {
+            c.registering = None;
+            match res {
+                Ok(_) => c.registered = true,
+                Err(e) => self.bulk_refused(b, e),
+            }
+            return true;
+        }
+        if let Some(w) = c.batch.iter_mut().find(|w| w.sent == Some(t)) {
+            w.sent = None;
+            match res {
+                Err(e) if retry => self.bulk_refused(b, e),
+                Ok(Reply::Write(o)) => w.result = Some(Ok(o.clone())),
+                Ok(o) => panic!("seed {}: a write answered {o:?}", self.seed),
+                Err(e) => w.result = Some(Err(e.clone())),
+            }
+            if self.bulk[b].batch.iter().all(|w| w.result.is_some()) {
+                self.bulk_batch_done(b);
+            }
+            return true;
+        }
+        match res {
+            Ok(Reply::Write(WriteOutcome::Deleted { existed })) => {
+                let d = c.delete.as_mut().unwrap();
+                if let DeletePhase::Deleting(sent, deleted, _) = &mut d.phase {
+                    sent.retain(|s| *s != t);
+                    *deleted += u64::from(*existed);
+                    if sent.is_empty() {
+                        self.bulk_deleted(b);
+                    }
+                }
+            }
+            Err(e) => self.bulk_refused(b, e),
+            Ok(o) => panic!("seed {}: a delete answered {o:?}", self.seed),
+        }
+        true
+    }
+
+    /// Every write of the batch has its result. A quarter of the time the
+    /// answer is lost on its way, so that the client sends all of it again.
+    fn bulk_batch_done(&mut self, b: usize) {
+        let lost = self.bulk_rng.chance(1, 4);
+        let c = &mut self.bulk[b];
+        let ctx = format!("seed {}: batch in range {}", self.seed, c.range);
+        let mut repeated = 0;
+        for w in &c.batch {
+            if let Some(first) = &w.lost {
+                assert_eq!(
+                    w.result.as_ref(),
+                    Some(first),
+                    "{ctx}: {:?}, sent again, was answered otherwise",
+                    w.op
+                );
+                repeated += 1;
+            }
+        }
+        if lost {
+            for w in &mut c.batch {
+                w.lost = w.result.take();
+            }
+            *self.stats.entry("answers repeated").or_default() += repeated;
+            self.stat("batches whose answer was lost");
+            return;
+        }
+        let mut refused = 0;
+        for w in std::mem::take(&mut c.batch) {
+            let had = c.model.get(&w.pk).copied();
+            let pk = &w.pk;
+            let right = match (&w.op, w.result.as_ref().unwrap()) {
+                (WriteOp::Add { .. }, Ok(WriteOutcome::Added { value, .. })) => {
+                    c.model.insert(pk.clone(), *value);
+                    *value == had.unwrap_or(0) + 1
+                }
+                (WriteOp::Put { value, .. }, Ok(WriteOutcome::Written { .. })) => {
+                    c.model.insert(pk.clone(), decode_number(value).unwrap());
+                    had.is_none()
+                }
+                (WriteOp::Put { .. }, Err(Error::ConditionFailed { .. })) => {
+                    refused += 1;
+                    had.is_some()
+                }
+                (WriteOp::Delete { .. }, Ok(WriteOutcome::Deleted { existed })) => {
+                    c.model.remove(pk);
+                    *existed == had.is_some()
+                }
+                _ => false,
+            };
+            assert!(
+                right,
+                "{ctx}: {:?} of a record holding {had:?} gave {:?}",
+                w.op, w.result
+            );
+        }
+        *self.stats.entry("answers repeated").or_default() += repeated;
+        *self.stats.entry("batched writes refused").or_default() += refused;
+        self.stat("batches");
+    }
+
+    /// Every replica holds what the bulk clients know to be there.
+    fn check_bulk(&mut self, ctx: &str) {
+        for b in 0..self.bulk.len() {
+            let c = &self.bulk[b];
+            assert!(c.idle(), "{ctx}: range {}'s bulk client is stuck", c.range);
+            let (range, model) = (c.range, c.model.clone());
+            for id in self.holders(range) {
+                let x = self.store(id).unwrap().replica(range).unwrap();
+                let all = ScanRequest::prefix(bulk_ks(range), None, tuple![], 1_000);
+                let held = x.db().scan(&all).unwrap().items.into_iter();
+                let held: BTreeMap<Tuple, i64> = held
+                    .map(|i| (i.record.pk, decode_number(&i.record.value).unwrap()))
+                    .collect();
+                assert_eq!(held, model, "{ctx}: range {range} on node {id}");
+            }
+        }
+    }
+
     fn faults_step(&mut self) {
         if !self.faults {
             return;
@@ -1106,6 +1682,7 @@ impl Sim {
         self.check_agree();
         self.place();
         self.start_requests();
+        self.bulk_step();
         self.session_read();
         self.start_transfer();
         self.cells_step();
@@ -1972,6 +2549,7 @@ impl Sim {
 
     /// Create the keyspace in every range, through each range's leader.
     fn create_schema(&mut self) {
+        let bulk = !self.bulk.is_empty();
         let mut done = [false; RANGES.len()];
         for _ in 0..20_000 {
             if done.iter().all(|d| *d) {
@@ -2005,10 +2583,14 @@ impl Sim {
                             let sys = zeta_core::layout::system_ks(*r);
                             let def = |id, name: &str| KeyspaceDef::new(id, name, &[], true);
                             let after = x.db().catalog_installs();
+                            let mut defs = vec![def(sys + 1, KS), def(sys + 2, &ks)];
+                            if bulk {
+                                defs.push(def(sys + 3, &bulk_ks(*r)));
+                            }
                             x.propose_install(&CatalogInstall {
                                 after,
                                 version: 1,
-                                defs: vec![def(sys + 1, KS), def(sys + 2, &ks)],
+                                defs,
                             });
                         } else if x.db().get(&ks, &tuple![0u64]).ok().flatten().is_none() {
                             // Each account once, with its funds: a copy
@@ -2051,9 +2633,13 @@ fn run(
     nodes: u64,
     moving: bool,
     cells: bool,
+    bulk: bool,
     seed: u64,
 ) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     let mut sim = Sim::of(nodes, seed, moving);
+    if bulk {
+        sim.bulk = RANGES.iter().map(|r| Bulk::new(*r)).collect();
+    }
     sim.create_schema();
     sim.cells = cells.then(|| cells::Cells::new(seed));
     sim.clients_on = true;
@@ -2087,6 +2673,21 @@ fn run(
         sim.step();
     }
     let ctx = format!("{nodes} nodes, seed {seed}");
+    if bulk && moving {
+        // Bulk writes make the ranges' states many chunks long, so a replica
+        // that moves late takes seconds to catch up, and until then its
+        // leader keeps the log behind the snapshot (E-0077). Wait until
+        // nothing has moved for longer than a leader keeps an idle snapshot.
+        let mut steady = 0;
+        for i in 0.. {
+            if steady == 2_000 {
+                break;
+            }
+            assert!(i < 20_000, "{ctx}: replicas keep moving");
+            sim.step();
+            steady = if sim.settled() { steady + 1 } else { 0 };
+        }
+    }
     check_transfers(&mut sim, &ctx);
     sim.cells_check(&ctx);
     // The feed consumer catches up with every write, checked against the
@@ -2257,6 +2858,7 @@ fn run(
             });
         }
     }
+    sim.check_bulk(&ctx);
     // Every session read's snapshot, read again on every replica, as far
     // as the history still holds it (R-CONS-4).
     let mut rechecked = 0;
@@ -2538,7 +3140,7 @@ fn ranges_that_move_stay_consistent_under_faults() {
 }
 
 /// What clients see across ranges has one order, but for the anomaly that
-/// R-CONS-7 permits, which some runs have (E-0282).
+/// R-CONS-7 permits, which some runs have (E-0283).
 // spec: R-CONS-1, R-CONS-4, R-CONS-7, R-TXN-7, R-VER-3
 #[test]
 fn what_clients_see_across_ranges_has_one_order() {
@@ -2553,11 +3155,49 @@ fn what_clients_see_across_ranges_on_more_nodes_has_one_order() {
     stay_consistent_under_faults(5, false, true, 16);
 }
 
+/// Batches and range deletes under the same faults, on nodes that keep
+/// their replicas and on nodes whose replicas move. A batch goes again
+/// whenever its outcome is unknown, and each of its writes must have run
+/// exactly once; a range delete must miss nothing that was there before
+/// it, whichever node leads when a step runs.
+// spec: R-API-8, R-API-6, R-API-5, R-HA-1, R-PART-7, R-VER-2
+#[test]
+fn bulk_operations_stay_exact_under_faults() {
+    let total = std::sync::Mutex::new(BTreeMap::<&'static str, u64>::new());
+    for_each_seed(16, |seed| {
+        let moving = seed % 2 == 1;
+        let (_, crashes, _, _, stats) = run(if moving { 6 } else { 3 }, moving, false, true, seed);
+        let mut total = total.lock().unwrap();
+        for (k, v) in stats.into_iter().chain([("crashes", crashes)]) {
+            *total.entry(k).or_default() += v;
+        }
+    });
+    let total = total.into_inner().unwrap();
+    eprintln!("bulk operations: {total:?}");
+    if std::env::var("ZETA_SEED").is_err() {
+        for k in [
+            "crashes",
+            "batches",
+            "batched writes refused",
+            "batches sent twice at once",
+            "batches whose answer was lost",
+            "answers repeated",
+            "bulk requests unanswered",
+            "range deletes",
+            "delete steps sent again",
+            "records deleted by range",
+            "batches between delete steps",
+        ] {
+            assert!(total.get(k).is_some_and(|n| *n > 0), "{k}: none");
+        }
+    }
+}
+
 fn stay_consistent_under_faults(nodes: u64, moving: bool, cells: bool, runs: u64) {
     let (mut installs, mut crashes, mut ops, mut transfers) = (0, 0, 0, 0);
     let mut stats: BTreeMap<&'static str, u64> = BTreeMap::new();
     for seed in seeds(runs) {
-        let (i, c, o, t, st) = run(nodes, moving, cells, seed);
+        let (i, c, o, t, st) = run(nodes, moving, cells, false, seed);
         for (k, v) in st {
             *stats.entry(k).or_default() += v;
         }

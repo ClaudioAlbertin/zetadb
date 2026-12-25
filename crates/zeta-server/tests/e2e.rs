@@ -3997,6 +3997,468 @@ async fn batched_writes_load_and_range_deletes() {
     assert_eq!(count(Unbounded, Unbounded).await, 2000);
 }
 
+/// The next whole frame from a node, prefix included; `None` once the
+/// connection closes.
+async fn next_frame(
+    rd: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Option<(Vec<u8>, zeta_proto::pb::frame::Body)> {
+    use prost::Message;
+    use tokio::io::AsyncReadExt;
+    let mut prefix = zeta_proto::FramePrefix::default();
+    let mut raw = Vec::new();
+    let len = loop {
+        raw.push(rd.read_u8().await.ok()?);
+        if let Some(n) = prefix.push(*raw.last().unwrap()).unwrap() {
+            break n as usize;
+        }
+    };
+    let start = raw.len();
+    raw.resize(start + len, 0);
+    rd.read_exact(&mut raw[start..]).await.ok()?;
+    let body = zeta_proto::pb::Frame::decode(&raw[start..]).unwrap().body;
+    Some((raw, body.unwrap()))
+}
+
+/// A proxy in front of `node` that loses the first `n` answers that `lose`
+/// picks: it closes the connection instead, once the node has done what it
+/// was asked. Returns its address, and how many answers it has yet to lose.
+async fn losing_answers(
+    node: std::net::SocketAddr,
+    n: u64,
+    lose: fn(&zeta_proto::pb::response::Result) -> bool,
+) -> (std::net::SocketAddr, Arc<AtomicU64>) {
+    use tokio::io::AsyncWriteExt;
+    use zeta_proto::pb::frame::Body;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let left = Arc::new(AtomicU64::new(n));
+    let count = left.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = l.accept().await {
+            let left = count.clone();
+            tokio::spawn(async move {
+                let server = tokio::net::TcpStream::connect(node).await.unwrap();
+                let (mut from_client, mut to_client) = client.into_split();
+                let (from_server, mut to_server) = server.into_split();
+                let requests = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+                });
+                let mut from_server = tokio::io::BufReader::new(from_server);
+                while let Some((raw, body)) = next_frame(&mut from_server).await {
+                    let lost = matches!(&body, Body::Response(r)
+                        if r.result.as_ref().is_some_and(lose));
+                    let one_less = |n: u64| n.checked_sub(1);
+                    let relaxed = Ordering::Relaxed;
+                    if lost && left.try_update(relaxed, relaxed, one_less).is_ok()
+                        || to_client.write_all(&raw).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                requests.abort();
+            });
+        }
+    });
+    (addr, left)
+}
+
+/// A batch whose answer is lost goes again, more than once if need be, and
+/// each of its writes has run once: every one has the result, and leaves the
+/// record, that a single run gives. A step of a range delete whose answer is
+/// lost goes again too: nothing is missed, only the count is too low.
+// spec: R-API-8, R-API-6, R-API-5
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_sent_again_applies_each_write_once() {
+    use zeta_proto::pb::response::Result as R;
+    let server = Server::start(single_node_config()).await.unwrap();
+    let direct = Client::connect(server.addr).await.unwrap();
+    direct.create_keyspace("k", &[]).await.unwrap();
+    let put = |i: u64, cond| WriteOp::Put {
+        keyspace: "k".into(),
+        pk: tuple![i],
+        value: encode_number(7).to_vec(),
+        keys: None,
+        cond,
+        ttl_ms: None,
+    };
+    let add = |i: u64| WriteOp::Add {
+        keyspace: "k".into(),
+        pk: tuple![i],
+        delta: 1,
+        min: None,
+        max: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let delete = |i: u64| WriteOp::Delete {
+        keyspace: "k".into(),
+        pk: tuple![i],
+        cond: None,
+    };
+    // A third each to insert, to count up and to delete, and one that must
+    // fail its condition each time.
+    load(&direct, (200..301).map(|i| put(i, None))).await;
+    let ops: Vec<WriteOp> = (0..100)
+        .map(|i| put(i, Some(Condition::NotExists)))
+        .chain((100..200).map(add))
+        .chain((200..300).map(delete))
+        .chain([put(300, Some(Condition::NotExists))])
+        .collect();
+    let (addr, left) = losing_answers(server.addr, 3, |r| matches!(r, R::Batch(_))).await;
+    let c = Client::connect(addr).await.unwrap();
+    let results = c.batch(&ops).await;
+    assert_eq!(left.load(Ordering::Relaxed), 0, "three answers were lost");
+    for (i, r) in results.iter().enumerate() {
+        let once = match i {
+            0..100 => matches!(r, Ok(WriteOutcome::Written { .. })),
+            100..200 => matches!(r, Ok(WriteOutcome::Added { value: 1, .. })),
+            200..300 => matches!(r, Ok(WriteOutcome::Deleted { existed: true })),
+            _ => matches!(r, Err(Error::ConditionFailed { .. })),
+        };
+        assert!(once, "write {i}: {r:?}");
+    }
+    for i in 0..301u64 {
+        let got = direct.get("k", &tuple![i]).await.unwrap();
+        let got = got.map(|r| decode_number(&r.value).unwrap());
+        let want = [Some(7), Some(1), None, Some(7)][i as usize / 100];
+        assert_eq!(got, want, "record {i}");
+    }
+
+    // Two steps' worth of records, and one past the end.
+    load(&direct, (1_000..2_501).map(|i| put(i, None))).await;
+    let (addr, left) = losing_answers(server.addr, 1, |r| matches!(r, R::DeleteRange(_))).await;
+    let c = Client::connect(addr).await.unwrap();
+    use std::ops::Bound::{Excluded, Included};
+    let bounds = (Included(tuple![1_000u64]), Excluded(tuple![2_500u64]));
+    let deleted = c.delete_range("k", bounds.0, bounds.1).await.unwrap();
+    assert_eq!(left.load(Ordering::Relaxed), 0, "an answer was lost");
+    assert_eq!(deleted, 500, "those of the lost answer are not counted");
+    let rest = ScanRequest {
+        start: Included(tuple![1_000u64]),
+        ..ScanRequest::prefix("k", None, tuple![], 10)
+    };
+    let page = c
+        .scan(&ScanRequest {
+            end: std::ops::Bound::Unbounded,
+            ..rest
+        })
+        .await
+        .unwrap();
+    let left: Vec<_> = page.items.into_iter().map(|i| i.record.pk).collect();
+    assert_eq!(left, [tuple![2_500u64]]);
+}
+
+/// Batches in flight while the leader crashes: the client sends each again,
+/// so that every write succeeds, and none runs twice. One that did would fail
+/// its `NotExists` condition, or count twice. Range deletes go on too, and
+/// miss nothing.
+// spec: R-API-8, R-API-6, R-API-5, R-HA-3
+#[tokio::test(flavor = "multi_thread")]
+async fn batches_in_flight_survive_a_leader_crash_exactly_once() {
+    let (peers, data) = three_peers();
+    let starts = (1..=3).map(|id| (id, node_config(id, &peers, &data)));
+    let mut nodes = start_nodes(starts.collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    let c = c.with_timeout(Duration::from_secs(20));
+    c.create_keyspace("k", &[]).await.unwrap();
+    const WRITERS: u64 = 8;
+    const BATCHES: u64 = 40;
+    const EACH: u64 = 50;
+    let quarter = Arc::new(tokio::sync::Barrier::new(WRITERS as usize + 1));
+    let mut tasks = Vec::new();
+    for t in 0..WRITERS {
+        let (c, quarter) = (c.clone(), quarter.clone());
+        tasks.push(tokio::spawn(async move {
+            for b in 0..BATCHES {
+                if b == BATCHES / 4 {
+                    quarter.wait().await;
+                }
+                let put = |i| WriteOp::Put {
+                    keyspace: "k".into(),
+                    pk: tuple![t, b, i],
+                    value: vec![1],
+                    keys: None,
+                    cond: Some(Condition::NotExists),
+                    ttl_ms: None,
+                };
+                let count = WriteOp::Add {
+                    keyspace: "k".into(),
+                    pk: tuple!["count"],
+                    delta: 1,
+                    min: None,
+                    max: None,
+                    cond: None,
+                    ttl_ms: None,
+                };
+                let ops: Vec<WriteOp> = (0..EACH).map(put).chain([count]).collect();
+                for (i, r) in c.batch(&ops).await.into_iter().enumerate() {
+                    r.unwrap_or_else(|e| panic!("writer {t}, batch {b}, write {i}: {e}"));
+                }
+            }
+        }));
+    }
+    // Three steps each, one delete after another until the writers are done.
+    let deleting = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let deleter = tokio::spawn({
+        let (c, deleting) = (c.clone(), deleting.clone());
+        async move {
+            let mut round = 0u64;
+            while deleting.load(Ordering::Relaxed) {
+                let put = |i| WriteOp::Put {
+                    keyspace: "k".into(),
+                    pk: tuple!["old", round, i],
+                    value: vec![1],
+                    keys: None,
+                    cond: None,
+                    ttl_ms: None,
+                };
+                load(&c, (0..2_500u64).map(put)).await;
+                let all = std::ops::Bound::Included(tuple!["old", round]);
+                c.delete_range("k", all.clone(), all).await.unwrap();
+                let left = ScanRequest::prefix("k", None, tuple!["old", round], 10);
+                let left = c.scan(&left).await.unwrap().items;
+                assert!(left.is_empty(), "round {round}: {left:?}");
+                round += 1;
+            }
+            round
+        }
+    });
+    quarter.wait().await;
+    let leader = wait_for_leader(&nodes).await;
+    nodes.remove(&leader).unwrap().kill();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    deleting.store(false, Ordering::Relaxed);
+    assert!(deleter.await.unwrap() > 0);
+    let count = c.get("k", &tuple!["count"]).await.unwrap().unwrap();
+    assert_eq!(
+        decode_number(&count.value),
+        Some((WRITERS * BATCHES) as i64)
+    );
+    for t in 0..WRITERS {
+        let mut all = ScanRequest::prefix("k", None, tuple![t], 1000);
+        let mut n = 0;
+        loop {
+            let page = c.scan(&all).await.unwrap();
+            n += page.items.len() as u64;
+            all.cursor = page.cursor;
+            if all.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(n, BATCHES * EACH, "writer {t}");
+    }
+}
+
+/// A load balancer in front of `nodes`: each connection goes to the next
+/// node in turn.
+async fn balancer(nodes: Vec<std::net::SocketAddr>) -> std::net::SocketAddr {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        for node in nodes.into_iter().cycle() {
+            let Ok((mut client, _)) = l.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut server = tokio::net::TcpStream::connect(node).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    addr
+}
+
+/// One page of three records of a scan of `k`, on a connection of its own,
+/// with its timestamp and the numbers it found.
+async fn scan_page(
+    to: std::net::SocketAddr,
+    mode: Option<zeta_proto::pb::read_mode::Mode>,
+    cursor: bytes::Bytes,
+) -> Result<(u64, Vec<u64>, bytes::Bytes), Error> {
+    use pb::response::Result as R;
+    use zeta_proto::{self as wire, pb};
+    let mut s = tokio::net::TcpStream::connect(to).await.unwrap();
+    let all = Some(wire::bound_to_pb(&std::ops::Bound::Unbounded));
+    let req = pb::Request {
+        timeout_ms: 5000,
+        read: mode.map(|m| pb::ReadMode { mode: Some(m) }),
+        op: Some(pb::request::Op::Scan(pb::ScanRequest {
+            keyspace: "k".into(),
+            start: all.clone(),
+            end: all,
+            limit: 3,
+            cursor,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let r = raw_request(&mut s, &req, false).await;
+    match r.result {
+        Some(R::Scan(p)) => {
+            let value = |i: pb::ScanItem| i.record.unwrap().value[..].try_into().unwrap();
+            let values = p.items.into_iter().map(|i| u64::from_be_bytes(value(i)));
+            Ok((r.ts, values.collect(), p.cursor))
+        }
+        Some(R::Error(e)) => Err(wire::error_from_pb(e)),
+        r => panic!("{r:?}"),
+    }
+}
+
+/// So loose that a follower always serves the read itself.
+const ANY_AGE: zeta_proto::pb::read_mode::Mode = zeta_proto::pb::read_mode::Mode::BoundedMs(60_000);
+
+/// Wait until a node has the state at `ts`, without a scan, which would
+/// have it hold a snapshot.
+async fn caught_up(node: std::net::SocketAddr, ts: u64) {
+    use zeta_proto::{self as wire, pb};
+    for _ in 0..500 {
+        let get = pb::request::Op::Get(pb::GetRequest {
+            keyspace: "k".into(),
+            pk: Some(wire::tuple_to_pb(&tuple![0u64])),
+        });
+        if raw_read(node, ANY_AGE, get, true).await.ts >= ts {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the node never caught up");
+}
+
+/// The first page of a scan from a node itself, once it has the state at
+/// `ts`.
+async fn first_page_from(node: std::net::SocketAddr, ts: u64) -> (u64, Vec<u64>, bytes::Bytes) {
+    for _ in 0..500 {
+        let page = scan_page(node, Some(ANY_AGE), Default::default())
+            .await
+            .unwrap();
+        if page.0 >= ts {
+            return page;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the node never caught up");
+}
+
+/// Behind a load balancer a client cannot keep a scan's pages on one node
+/// (E-0158). Its pages are still of one snapshot, whichever nodes serve them
+/// and in whichever mode, and each node that serves one holds it.
+// spec: R-CONS-2, R-CONS-3, R-WIRE-2
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_behind_a_load_balancer_reads_one_snapshot() {
+    use zeta_proto::pb::read_mode::Mode;
+    let (peers, data) = three_peers();
+    let cfg = |id| Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..node_config(id, &peers, &data)
+    };
+    let nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let leader = wait_for_settled_leader(&nodes).await;
+    let c = Client::connect(nodes[&leader].addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    let lb = balancer(nodes.values().map(|n| n.addr).collect()).await;
+    let delete = async |pk| {
+        let op = WriteOp::Delete {
+            keyspace: "k".into(),
+            pk,
+            cond: None,
+        };
+        c.write(&op).await.unwrap();
+    };
+    for mode in ["strong", "session", "bounded", "as of"] {
+        // Until every node has it: a bounded read may be of a state before.
+        write_range(&c, 0, 20).await;
+        let written = c.session_ts();
+        for n in nodes.values() {
+            caught_up(n.addr, written).await;
+        }
+        let how = match mode {
+            "strong" => None,
+            "session" => Some(Mode::Session(written)),
+            "bounded" => Some(ANY_AGE),
+            _ => Some(Mode::AsOf(written)),
+        };
+        let (ts, mut seen, mut cursor) = scan_page(lb, how, Default::default()).await.unwrap();
+        let mut pages = 1u64;
+        while !cursor.is_empty() {
+            // Between any two pages: other values, a deletion and an insert.
+            for i in 0..20u64 {
+                let v = (1_000 + pages).to_be_bytes();
+                c.put("k", tuple![i], v).await.unwrap();
+            }
+            delete(tuple![19u64]).await;
+            c.put("k", tuple![7u64, pages], [0; 8]).await.unwrap();
+            let (at, found, next) = scan_page(lb, how, cursor).await.unwrap();
+            assert_eq!(at, ts, "{mode}: page {pages}");
+            seen.extend(found);
+            cursor = next;
+            pages += 1;
+        }
+        assert!(pages > 3, "every node was asked for a page");
+        assert_eq!(seen, (0..20).collect::<Vec<u64>>(), "{mode}");
+        for i in 1..pages {
+            delete(tuple![7u64, i]).await;
+        }
+    }
+    for (id, n) in &nodes {
+        let (_, m) = admin_get(n.admin_addr.unwrap(), "/metrics").await;
+        assert!(metric(&m, "zeta_storage_held_snapshots") > 0, "node {id}");
+    }
+}
+
+/// What a scan loses behind a load balancer is the hold on its snapshot:
+/// past the history window, a node that has not served it before refuses to
+/// go on, rather than return another state. A strong scan goes on
+/// through any node while the leader stays, as it serves all of the pages.
+// spec: R-CONS-2, R-CONS-3, R-WIRE-2
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_that_changes_nodes_has_only_the_history_window() {
+    let (peers, data) = three_peers();
+    let cfg = |id| {
+        let mut cfg = node_config(id, &peers, &data);
+        cfg.db.history_ms = 10_000; // The least there is.
+        cfg
+    };
+    let nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let leader = wait_for_settled_leader(&nodes).await;
+    let c = Client::connect(nodes[&leader].addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 20).await;
+    let led_by = leader;
+    let leader = nodes[&leader].addr;
+    let mut followers = nodes.values().map(|n| n.addr).filter(|a| *a != leader);
+    let (one, other) = (followers.next().unwrap(), followers.next().unwrap());
+
+    let (ts, _, relaxed) = first_page_from(one, c.session_ts()).await;
+    // Another snapshot, so that the leader does not hold the first.
+    write_range(&c, 0, 20).await;
+    let (strong_ts, _, strong) = scan_page(leader, None, Default::default()).await.unwrap();
+    assert!(strong_ts > ts);
+    let until = std::time::Instant::now() + Duration::from_secs(11);
+    while std::time::Instant::now() < until {
+        for i in 0..20u64 {
+            c.put("k", tuple![i], [9; 8]).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (at, found, _) = scan_page(one, Some(ANY_AGE), relaxed.clone())
+        .await
+        .unwrap();
+    assert_eq!((at, found), (ts, vec![3, 4, 5]), "the node that held it");
+    for to in [other, leader] {
+        let refused = scan_page(to, Some(ANY_AGE), relaxed.clone()).await;
+        assert_eq!(refused.unwrap_err(), Error::SnapshotExpired);
+    }
+    let leads = wait_for_leader(&nodes).await;
+    assert_eq!(leads, led_by, "this test needs the leader to stay");
+    for to in [one, other, leader] {
+        let (at, found, _) = scan_page(to, None, strong.clone()).await.unwrap();
+        assert_eq!((at, found), (strong_ts, vec![3, 4, 5]), "a strong scan");
+    }
+}
+
 /// A range delete whose step ends on a key that longer keys extend still
 /// deletes those: the next step starts at the key, not after its prefix
 /// (R-API-8, R-DATA-4).

@@ -1988,8 +1988,8 @@ flowchart LR
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | Serializability checker | `zeta-core/src/serialize.rs` | what must come before what, from the versions and writers that clients saw and from real time between accesses that share a range, forms no cycle (R-CONS-1). It lets the R-CONS-7 anomaly pass, and can tell whether a history has it |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
-| Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: retries, sessions, batches and how calls end; against real ones, under the race detector: every operation, and exact counts through the loss of a node; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; records that expire |
+| Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: retries, sessions, batches and how calls end; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 
 **Replication simulation** (`sim.rs`). Three replicas of one range.
@@ -2047,7 +2047,17 @@ flowchart LR
   conditions on a few cells in each range, and read all of them in one
   snapshot, on three nodes and on five. Messages carry the sender's clock
   here, as the server's do (R-TXN-7). The serializability checker finds one
-  order for all they saw, but for the R-CONS-7 anomaly (E-0282).
+  order for all they saw, but for the R-CONS-7 anomaly (E-0283).
+- Bulk operations (R-API-8, E-0282), in runs of their own, with three nodes
+  or with replicas that move: one more client per range sends batches and range
+  deletes, each again until it is answered. Some answers are lost after the
+  fact, and some requests arrive twice at once. Nobody else writes to its
+  keyspace, so it knows what every answer must be, and in the end every replica
+  must hold what it expects. The simulator picks and deletes a step's records
+  the way the server does, but the server's own code for it (`delete_range` in
+  `request.rs`) does not run there. End-to-end tests run it, through a lost
+  answer and a leader's crash. Neither has an attempt that the client gave up on
+  start deleting late (#120).
 - Expiry (R-API-9): a third of the puts have a time to live. Each such
   expiry is one more possible operation in the key's history, not before
   its time, and once clients stop none may remain. Clients also change
@@ -2120,7 +2130,10 @@ has no script yet.
   `INFLIGHT` (requests out on each connection, default 1), `VALUE_SIZES` (run one after
   another; `RECORDS` follows to keep the data near 200 MiB) and
   `WORKLOADS` in the environment; each database's setup is a file in
-  `scripts/bench/targets/`.
+  `scripts/bench/targets/`. `ZETA_BIN` names a directory of prebuilt
+  binaries to run instead of building this checkout, to compare server
+  builds (local runs only); `scripts/bench/test.sh`, in the quick tier,
+  checks that with a stand-in for Docker.
 - Remote benchmarks: `scripts/bench/do.sh session [targets]` creates
   DigitalOcean droplets for the database nodes (three if a target needs
   them, else one) and one for the load generator, runs
