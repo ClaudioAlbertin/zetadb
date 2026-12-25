@@ -40,7 +40,7 @@ maxValueSize: ""
 settings: {}
 
 image:
-  # Published by CI (.github/workflows/image.yml).
+  # Published by CI (.github/workflows/release-image.yml).
   repository: ghcr.io/claudioalbertin/zetadb
   # Defaults to the chart's appVersion, which CI sets to the image it
   # publishes the chart with. In the repository that is a version not yet

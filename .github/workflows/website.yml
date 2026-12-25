@@ -2,12 +2,12 @@
 # job only uploads the folder. If the site ever needs a build step, add it
 # before the upload and upload its output folder instead (the framework is
 # SolidJS, see site/README.md).
-name: site
+name: Website
 
 on:
   push:
     branches: [main]
-    paths: ["site/**", ".github/workflows/pages.yml"]
+    paths: ["site/**", ".github/workflows/website.yml"]
   workflow_dispatch:
 
 permissions:
@@ -21,6 +21,7 @@ concurrency:
 
 jobs:
   deploy:
+    name: Publish
     runs-on: ubuntu-latest
     environment:
       name: github-pages

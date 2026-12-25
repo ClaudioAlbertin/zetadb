@@ -1,4 +1,4 @@
-name: Dependabot auto-merge
+name: Dependency updates
 
 # Dependabot PRs (including major bumps) are merged automatically once the
 # required status checks pass. `gh pr merge --auto` only enables auto-merge;
@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   automerge:
+    name: Merge when checks pass
     if: github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5

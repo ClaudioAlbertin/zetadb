@@ -1,4 +1,4 @@
-name: Image
+name: Release image
 
 # Builds the zeta-server image (deploy/Dockerfile) and publishes it to the
 # GitHub Container Registry as ghcr.io/claudioalbertin/zetadb:
@@ -33,7 +33,7 @@ env:
 
 jobs:
   build:
-    name: build ${{ matrix.arch }}
+    name: Build (${{ matrix.arch }})
     strategy:
       matrix:
         include:
@@ -79,7 +79,7 @@ jobs:
           retention-days: 1
 
   publish:
-    name: tag, push the chart
+    name: Publish image and chart
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -6,7 +6,7 @@ has no relative asset paths, so it works under a GitHub Pages project subpath.
 
 ## Hosting
 
-`.github/workflows/pages.yml` uploads this folder to GitHub Pages whenever
+`.github/workflows/website.yml` uploads this folder to GitHub Pages whenever
 `site/` changes on `main`. One-time setup by a repository admin: Settings →
 Pages → Source: **GitHub Actions**. Pages is free for public repositories.
 
