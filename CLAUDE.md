@@ -48,16 +48,11 @@ measured.
 1. **Spec first.** A change to behaviour, a format, a guarantee or an
    architectural decision updates SPEC.md **in the same change** as the code.
    A behaviour change with no spec change is a bug.
-2. **Record what would otherwise be lost.** Most changes need no
-   EVOLUTION.md entry. Append one only for something that matters beyond the
-   change and is recorded nowhere else:
-   - how a decision in the spec was reached, and what was rejected;
+2. **Record the why.** Append an entry to EVOLUTION.md for:
+   - how we reached a decision in the spec, and what we rejected;
    - a benchmark or experiment result that informs a later choice;
    - an insight or dead end that someone would otherwise repeat;
    - a reversal.
-
-   A bug fix, rename, refactor, test or CI change usually needs none: its
-   commit message says why. Keep an entry to a few lines.
    **Keep the roadmap, architecture and user docs current in the same
    commit.** A commit that builds a ROADMAP.md item marks it (done, or
    what is left) and updates the stage table if the stage's status
