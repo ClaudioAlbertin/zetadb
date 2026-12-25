@@ -1749,6 +1749,47 @@ async fn founders_that_start_late_still_found_the_cluster() {
     assert_eq!(c.replication_factor().await.unwrap(), 3);
 }
 
+/// A node that still waits for the other founders keeps a link that a peer
+/// opened already, and serves it once it has started. It closed it before, so
+/// nodes that started together lost connections (E-0292).
+// spec: R-REPL-4a, R-WIRE-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_opened_while_a_node_starts_is_kept() {
+    use tokio::io::AsyncWriteExt;
+    use zeta_proto::ipb::{self, node_frame::Body};
+    use zeta_proto::pb;
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=2)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let first = tokio::spawn(Server::start(node_config(1, &peers, &data)));
+    let mut link = loop {
+        match tokio::net::TcpStream::connect(&peers[&1]).await {
+            Ok(s) => break s,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+    // One range and the meta range.
+    let hello = node_frame(Body::Hello(ipb::PeerHello { ranges: 2 }));
+    // The node cannot go on before node 2 starts.
+    assert!(
+        !closes_after(&mut link, &hello).await,
+        "the link was closed"
+    );
+    assert!(!first.is_finished(), "did not wait");
+    let _second = Server::start(node_config(2, &peers, &data)).await.unwrap();
+    let _first = first.await.unwrap().unwrap();
+    // Any answer shows that it is served.
+    let req = pb::Request {
+        timeout_ms: 1000,
+        ..Default::default()
+    };
+    let answer = raw_request(&mut link, &req, true);
+    let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+    answer.expect("the link is not served");
+    link.shutdown().await.unwrap();
+}
+
 /// The replication factor of a running cluster goes up and down, and beyond
 /// the number of nodes, while clients write; a node alone has one too.
 // spec: R-HA-1, R-PART-7

@@ -1226,7 +1226,8 @@ so every replica of a slot is reached at its address. Raft messages for
 another replica of this node's own slot are dropped.
 
 Each peer connection opens with a hello frame carrying the
-sender's range count, and a node refuses a peer whose count differs.
+sender's range count, sent as soon as it is connected, and a node refuses a
+peer whose count differs.
 
 #### Starting with empty data
 
@@ -1246,8 +1247,10 @@ flowchart TD
   J --> A["probe its peers once a second with its id and address,<br/>until it is its slot's only member<br/>in the meta range, and no range counts<br/>on a replica it lost"]
 ```
 
-While deciding, a node answers probes itself, so nodes starting together
-decide together.
+While deciding and waiting, a node answers probes itself, so nodes starting
+together decide together. One of them goes on first and links to the others, so
+a link that arrives then is kept, at most 64, and served once the node has
+started (E-0292).
 
 #### Joining (R-REPL-4)
 
@@ -1939,6 +1942,7 @@ refuses or delays work instead of running out of memory.
 | Log-writer queue | 1024 jobs, at most 256 per fsync | the replica thread blocks |
 | Log acknowledged but not fsynced (`--ack memory` only) | the queue's 1024 jobs plus one batch; pacing starts at 512 | the replica thread blocks on the full queue |
 | Queued client request bytes | 256 MiB per node (`--max-waiting-size`), or two of the largest requests if that is more, in the input queue or waiting in the pacer | `Overloaded` |
+| Links from peers kept while the node starts | 64 (`EARLY_LINKS`), and 64 connections at once whose first frame it reads | connection closed; the peer dials again |
 | Peer send queue | 4096 messages | dropped; Raft retransmits |
 | Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |
 | Raft in flight | 256 appends, 256 MiB uncommitted, or two of the largest requests if that is more | proposals rejected |

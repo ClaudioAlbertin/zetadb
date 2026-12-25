@@ -19,7 +19,7 @@ use zeta_proto::{self as wire, MAX_MESSAGE_BYTES, ipb, pb};
 use zeta_replica::raft::prelude::Message as RaftMessage;
 
 use crate::ctx::Ctx;
-use crate::join::{MAX_PROBE_FRAME, send_probe_reply};
+use crate::join::{EarlyLink, MAX_PROBE_FRAME, send_probe_reply};
 use crate::leads::Announced;
 use crate::logs::{Limiter, LinkLog};
 use crate::metrics::{Dropped, Gauges, Link, Refused};
@@ -44,6 +44,10 @@ pub(crate) fn node_frame(body: Body) -> ipb::NodeFrame {
 pub(crate) fn decode_node_frame(body: Bytes) -> Option<Body> {
     <ipb::NodeFrame as prost::Message>::decode(body).ok()?.body
 }
+
+/// The first frame on a connection, which says what it is for: decoded, and
+/// as it came.
+pub(crate) type First = (Body, Bytes);
 
 /// Read the next frame on a connection (R-WIRE-1): its encoded `Frame`.
 /// `limit` gives the largest accepted for the frame's first byte, the tag
@@ -123,6 +127,15 @@ pub(crate) async fn dial_peer(addr: &str) -> std::io::Result<TcpStream> {
     Ok(s)
 }
 
+/// Dial `addr` and send `hello` at once, not with the first message: a peer
+/// that is still starting keeps the link only once it knows that it is one
+/// (E-0292).
+async fn open_link(addr: &str, hello: &[u8]) -> std::io::Result<TcpStream> {
+    let mut s = dial_peer(addr).await?;
+    s.write_all(hello).await?;
+    Ok(s)
+}
+
 /// The sending end of the link to another node.
 #[derive(Clone)]
 pub(crate) struct Peer {
@@ -167,9 +180,14 @@ pub(crate) fn spawn_peer(
         let mut log = LinkLog::new(node, &addr);
         let mut backoff = Duration::from_millis(20);
         let mut buf = BytesMut::with_capacity(256 << 10);
+        let mut hello = BytesMut::new();
+        wire::encode_frame(
+            &mut hello,
+            &node_frame(Body::Hello(ipb::PeerHello { ranges })),
+        );
         loop {
-            let mut stream = match dial_peer(&addr).await {
-                // The backoff resets only once a write succeeds: a peer
+            let mut stream = match open_link(&addr, &hello).await {
+                // The backoff resets only once a message is written: a peer
                 // that accepts and closes at once (one refusing this node's
                 // hello, say) must not be redialed in a tight loop.
                 Ok(s) => s,
@@ -184,10 +202,7 @@ pub(crate) fn spawn_peer(
                     continue;
                 }
             };
-            wire::encode_frame(
-                &mut buf,
-                &node_frame(Body::Hello(ipb::PeerHello { ranges })),
-            );
+            gauges.traffic.sent(Link::Nodes, hello.len());
             let (mut rd, mut wr) = stream.split();
             let mut scratch = [0u8; 64];
             up.store(true, Relaxed);
@@ -288,13 +303,19 @@ static ACCEPT_FAILED: Limiter = Limiter::every(1);
 /// this task: stopping it (a stop or a kill) closes them, as the end of the
 /// process would. Otherwise a stopped node's connections would keep
 /// answering for it.
-pub(crate) async fn accept_connections(listener: TcpListener, ctx: Arc<Ctx>) {
+///
+/// `early` has the links that were opened while the node was starting.
+pub(crate) async fn accept_connections(
+    listener: TcpListener,
+    mut early: mpsc::Receiver<EarlyLink>,
+    ctx: Arc<Ctx>,
+) {
     let mut conns = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             r = listener.accept() => match r {
                 Ok((stream, from)) => {
-                    conns.spawn(handle_conn(stream, from, ctx.clone()));
+                    conns.spawn(handle_conn(stream, from, None, ctx.clone()));
                 }
                 Err(e) => {
                     if let Some(skipped) = ACCEPT_FAILED.allow() {
@@ -303,6 +324,9 @@ pub(crate) async fn accept_connections(listener: TcpListener, ctx: Arc<Ctx>) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             },
+            Some(l) = early.recv() => {
+                conns.spawn(handle_conn(l.stream, l.from, Some(l.hello), ctx.clone()));
+            }
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
         }
     }
@@ -315,7 +339,8 @@ pub(crate) async fn accept_connections(listener: TcpListener, ctx: Arc<Ctx>) {
 const KEEPALIVE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
+/// Serve a connection, whose first frame is `first` if it was read already.
+async fn handle_conn(mut stream: TcpStream, from: SocketAddr, first: Option<First>, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
     let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(
         &socket2::TcpKeepalive::new()
@@ -324,11 +349,17 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
     );
     let max_request = ctx.cfg.max_request_bytes();
     let limit = |t| node_frame_limit(t, false, max_request);
-    let Some(first) = read_frame(&mut stream, limit).await else {
-        return;
-    };
-    let Some(first) = decode_node_frame(first.clone()).map(|b| (b, first)) else {
-        return;
+    let first = match first {
+        Some(first) => first,
+        None => {
+            let Some(raw) = read_frame(&mut stream, limit).await else {
+                return;
+            };
+            let Some(body) = decode_node_frame(raw.clone()) else {
+                return;
+            };
+            (body, raw)
+        }
     };
     // A probe comes alone on a connection of its own (E-0114).
     if let Body::Probe(ask) = &first.0 {
@@ -560,6 +591,27 @@ mod tests {
         drop(first);
         let again = tokio::time::timeout(Duration::from_secs(2), l.accept()).await;
         assert!(again.is_ok(), "the closed connection was not redialed");
+    }
+
+    /// A link says hello at once, before there is a message for the peer: one
+    /// that is still starting keeps it for that (E-0292).
+    // spec: R-WIRE-1
+    #[tokio::test]
+    async fn a_link_says_hello_without_traffic() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _tx = super::spawn_peer(
+            2,
+            l.local_addr().unwrap().to_string(),
+            7,
+            Arc::new(zeta_core::hlc::Hlc::logical()),
+            Arc::new(Gauges::new(1)),
+            Arc::new(Announced::new(1)),
+        );
+        let (mut s, _) = l.accept().await.unwrap();
+        let first = read_frame(&mut s, |_| MAX_PROBE_FRAME);
+        let first = tokio::time::timeout(Duration::from_secs(2), first).await;
+        let first = first.expect("silent").and_then(decode_node_frame);
+        assert!(matches!(first, Some(Body::Hello(h)) if h.ranges == 7));
     }
 
     /// A peer that accepts and closes every connection at once is redialed

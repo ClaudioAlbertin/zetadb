@@ -8605,3 +8605,31 @@ too rare here, and `sim.rs` tests that case.
 **The drift bound.** SPEC now states the 1% that E-0156 suggested and the
 simulator tests. Nothing detects a clock beyond it, so the fallback that
 R-HA-2 asks for then does not exist (#118).
+
+## E-0292 · 2026-12-25 · Discovery · Nodes that started together closed each other's links
+
+Affects: R-REPL-4a, R-OBS-2, R-WIRE-1. Follows E-0114, E-0247, E-0259.
+
+When three nodes founded a cluster together, some logged `lost the connection
+to a node` a second later (#93), in 12 of 20 tries on one machine, and in none of
+20 since the fix. The guess
+was a listener that goes away. It does not: the node uses one listener from
+the start.
+
+- **The cause.** A founder goes on once it sees that all have recorded that they
+  are founders. It asks again after a pause that grows to a second, so one of
+  them learns it first and links to the others while they still wait. A waiting
+  node accepted the link, but only to answer a probe on it: it closed the
+  connection when the first frame was something else, or after two seconds.
+- **Why a second later.** The hello went out with the first message, an election's,
+  about a second after connecting. By then the link counted as standing, so its
+  loss was logged, and that first message was lost with it.
+- **Now the waiting node keeps the link** and serves it once it has started. What
+  the peer sends meanwhile waits in the socket. At most 64 are kept, since a peer
+  may restart many times while a founder is missing.
+- **The hello goes out at once.** A waiting node cannot tell a silent connection
+  from a stray one, and closes both after two seconds.
+- **A client that connects is still turned away** during this time: it does
+  better to try another node than to wait for one that may not start for long. A
+  request that another node forwards comes after a hello, so it now waits, up to
+  its deadline.

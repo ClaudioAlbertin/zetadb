@@ -676,7 +676,9 @@ keeps the guarantee of R-CONS-1.
     the sender's HLC (R-TXN-7) and holds either a Raft message (raft-rs's
     own encoding, as `bytes`) or one of Zeta's replication messages. A
     node opens each connection to a peer with a hello naming its range
-    count; the peer closes a connection whose count differs from its own,
+    count, sent without waiting for a first message, since a peer that is
+    starting closes a silent connection (R-REPL-4a); the peer closes a
+    connection whose count differs from its own,
     or that sends replica messages before a hello, since nodes with
     different counts would place keyspaces in different ranges. A probe
     comes alone on a connection of its own, and is answered with one
@@ -1247,7 +1249,9 @@ The system tolerates, with no data loss:
     A founder creates its ranges, by what it recorded, only once every
     founder has recorded the same, or the cluster has formed. So before any
     range has a leader, all of its founders are sure to take part, however
-    late they start. A
+    late they start. While a node asks or waits, others may be ready and connect
+    to it: it keeps these connections, up to a limit, and serves them once it has
+    started (E-0292). A
     node that joined announces its identity and address to its peers,
     often until it is settled in the meta range, as a voter or a learner and the
     only member of its slot, and until no range counts on a replica that it lost
