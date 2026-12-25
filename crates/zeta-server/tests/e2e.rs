@@ -907,23 +907,26 @@ async fn transfers_with_atomic_add() {
     let (_server, c) = start().await;
     c.create_keyspace("accounts", &[]).await.unwrap();
     let (_, balance) = c
-        .add("accounts", tuple![1u64], 100, None, None)
+        .increment("accounts", tuple![1u64], 100, None, None)
         .await
         .unwrap();
     assert_eq!(balance, 100, "a missing record counts as zero");
     let a = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();
     assert!(a.keys.is_empty(), "created with no keys");
     assert_eq!(
-        c.add("accounts", tuple![1u64], -101, Some(0), None).await,
+        c.increment("accounts", tuple![1u64], -101, Some(0), None)
+            .await,
         Err(Error::OutOfRange { value: 100 })
     );
     assert_eq!(
-        c.add("accounts", tuple![1u64], i64::MAX, None, None).await,
+        c.increment("accounts", tuple![1u64], i64::MAX, None, None)
+            .await,
         Err(Error::OutOfRange { value: 100 }),
         "never wraps"
     );
     assert!(matches!(
-        c.add("accounts", tuple![1u64], 1, Some(5), Some(4)).await,
+        c.increment("accounts", tuple![1u64], 1, Some(5), Some(4))
+            .await,
         Err(Error::InvalidArgument(_))
     ));
     let again = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();
@@ -972,7 +975,7 @@ async fn transfers_with_atomic_add() {
         .await
         .unwrap();
     let (version, balance) = c
-        .add("accounts", tuple![1u64], 1, None, Some(6))
+        .increment("accounts", tuple![1u64], 1, None, Some(6))
         .await
         .unwrap();
     assert_eq!(balance, 6);
@@ -982,7 +985,7 @@ async fn transfers_with_atomic_add() {
         .await
         .unwrap();
     assert!(matches!(
-        c.add("accounts", tuple![1u64], 1, None, None).await,
+        c.increment("accounts", tuple![1u64], 1, None, None).await,
         Err(Error::InvalidArgument(_))
     ));
     let a = c.get("accounts", &tuple![1u64]).await.unwrap().unwrap();

@@ -8481,3 +8481,16 @@ may still run after a later attempt was answered (#120).
 - **Behind a load balancer** a strong scan is as good as elsewhere while the leader
   stays, since it serves every page. One in another mode loses only the hold: past the history
   window, a node that has not served it before answers `SnapshotExpired`.
+
+## E-0283 · 2026-12-25 · Decision · `add` is `increment` in the protocol too
+
+E-0230 renamed `Add` to `Increment` in the client APIs, as beside `Insert` it
+sounds like adding a record, and left the protocol alone. The owner asked for
+the protocol to follow: `IncrementRequest`, the `increment` fields of
+`Request`, `TxnOp` and the log's operation, `WriteResult.incremented`, and the
+server's `op="increment"` metric label. Affects R-API-7.
+
+- **Field numbers are unchanged**, so the bytes on the wire and in the log are
+  the same. Only generated names and the metric label differ.
+- **The engine keeps `WriteOp::Add`** and `WriteOutcome::Added`: they are not
+  part of the protocol.

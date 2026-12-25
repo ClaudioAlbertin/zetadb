@@ -90,11 +90,11 @@ message PutRequest {
   optional uint64 ttl_ms = 7;
 }
 
-// Add `delta` to a record whose value is a 64-bit integer, eight bytes
-// little-endian; a missing record counts as zero. The sum must lie in
+// Add `delta`, which may be negative, to a record whose value is a 64-bit
+// integer, eight bytes little-endian; a missing record counts as zero. The sum must lie in
 // [min, max], a missing bound being the end of the 64-bit range
 // (SPEC R-API-7).
-message AddRequest {
+message IncrementRequest {
   reserved 3;
   string keyspace = 1;
   Tuple pk = 2;
@@ -165,7 +165,7 @@ message TxnOp {
     AddKeysRequest add_keys = 2;
     RemoveKeysRequest remove_keys = 3;
     DeleteRequest delete = 4;
-    AddRequest add = 5;
+    IncrementRequest increment = 5;
     SetTtlRequest set_ttl = 6;
   }
 }
@@ -184,7 +184,7 @@ message GetManyRequest {
 
 // Many single writes of one range, each with its own result (R-API-8):
 // each item is a request of its own, with its own origin, holding a put,
-// add_keys, remove_keys, delete, add or set_ttl. At most 1024,
+// add_keys, remove_keys, delete, increment or set_ttl. At most 1024,
 // as many as a session has numbers for.
 message BatchRequest {
   repeated Request ops = 1;
@@ -304,7 +304,7 @@ message Request {
     ScanRequest scan = 18;
     TxnRequest txn = 19;
     RegisterSessionRequest register_session = 20;
-    AddRequest add = 21;
+    IncrementRequest increment = 21;
     TopologyRequest topology = 22;
     ChangesRequest changes = 24;
     NodesRequest nodes = 25;
@@ -521,9 +521,9 @@ message WriteResult {
   uint64 version = 1;  // the record's version; 0 for deletes
   bool deleted = 2;    // true for deletes
   bool existed = 3;    // deletes only: whether a record existed
-  bool added = 4;      // true for adds
+  bool incremented = 4; // true for increments
   reserved 5;
-  sint64 value = 6;    // adds only: the value after it
+  sint64 value = 6;    // increments only: the value after it
 }
 
 // Which part of a transaction failed: a condition or an operation, by its
@@ -623,7 +623,7 @@ message Error {
   // CONDITION_FAILED only.
   optional uint64 current_version = 3;
   reserved 4;
-  // OUT_OF_RANGE only: the value before the add.
+  // OUT_OF_RANGE only: the value before the increment.
   optional sint64 value = 5;
   // OVERLOADED only: about how long to wait before retrying, when the
   // server can tell (R-LAT-2).

@@ -321,8 +321,8 @@ func (e *encoder) write(op WriteOp) writeRequest {
 		m := &pb.DeleteRequest{Keyspace: op.keyspace, Pk: pk, Cond: cond}
 		return writeRequest{&pb.Request{Op: &pb.Request_Delete{Delete: m}}, &pb.TxnOp{Op: &pb.TxnOp_Delete{Delete: m}}}
 	case opIncrement:
-		m := &pb.AddRequest{Keyspace: op.keyspace, Pk: pk, Delta: op.delta, Min: op.min, Max: op.max, Cond: cond, TtlMs: ttl}
-		return writeRequest{&pb.Request{Op: &pb.Request_Add{Add: m}}, &pb.TxnOp{Op: &pb.TxnOp_Add{Add: m}}}
+		m := &pb.IncrementRequest{Keyspace: op.keyspace, Pk: pk, Delta: op.delta, Min: op.min, Max: op.max, Cond: cond, TtlMs: ttl}
+		return writeRequest{&pb.Request{Op: &pb.Request_Increment{Increment: m}}, &pb.TxnOp{Op: &pb.TxnOp_Increment{Increment: m}}}
 	case opAddIndexKeys:
 		m := &pb.AddKeysRequest{Keyspace: op.keyspace, Pk: pk, Keys: e.keys(op.keys), Cond: cond}
 		return writeRequest{&pb.Request{Op: &pb.Request_AddKeys{AddKeys: m}}, &pb.TxnOp{Op: &pb.TxnOp_AddKeys{AddKeys: m}}}
