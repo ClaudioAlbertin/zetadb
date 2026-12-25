@@ -7554,12 +7554,11 @@ async fn page_sizes(c: &Client, keyspace: &str, limit: u32) -> Vec<usize> {
 
 /// Scans and range deletes go past more expired records than a page may
 /// pass over.
-// spec: R-API-9, R-API-8
+// spec: R-API-9, R-API-8, R-CONS-3, R-TXN-10
 #[tokio::test(flavor = "multi_thread")]
 async fn scans_and_range_deletes_pass_over_expired_records() {
-    // Long enough to write them all. Right after, most are still stored:
-    // the leader deletes a thousand at a time.
-    const TTL: Duration = Duration::from_millis(1_000);
+    use zeta_client::raw::ReadMode;
+    use zeta_core::hlc;
     let server = Server::start(single_node_config()).await.unwrap();
     let c = Client::connect(server.addr).await.unwrap();
     let ks = "cache";
@@ -7572,6 +7571,44 @@ async fn scans_and_range_deletes_pass_over_expired_records() {
         cond: None,
         ttl_ms,
     };
+    let live = [5_000, 5_001];
+    for pk in live {
+        c.write(&put(pk, None)).await.unwrap();
+    }
+
+    // As of the moment they expire, a page's worth of expired records is
+    // stored, however slow the machine. One transaction writes them all, so
+    // they expire at once. The range is idle from then on, so its next
+    // entry, the first that can delete any, comes a second later (R-TXN-10):
+    // the time to live must be shorter.
+    const SHORT: Duration = Duration::from_millis(500);
+    let txn = Txn {
+        conditions: vec![],
+        ops: (0..1_000)
+            .map(|pk| put(pk, Some(SHORT.as_millis() as u64)))
+            .collect(),
+    };
+    let mut expiry = None;
+    for _ in 0..10 {
+        let outcome = c.txn(&txn).await.unwrap();
+        assert!(matches!(outcome, TxnOutcome::Committed(_)), "{outcome:?}");
+        // The timestamp reported may be later than the commit's, even past
+        // that next entry if the answer took so long. Then write them again.
+        let written = c.with_read_mode(ReadMode::AsOf(c.session_ts()));
+        if let Some(r) = written.get(ks, &tuple![0u64]).await.unwrap() {
+            expiry = r.expires_at_ms;
+            break;
+        }
+    }
+    let expiry = expiry.expect("the records were gone each time");
+    tokio::time::sleep(SHORT).await;
+    let then = c.with_read_mode(ReadMode::AsOf(hlc::from_millis(expiry)));
+    assert_eq!(page_sizes(&then, ks, 10).await, [0, 2]);
+
+    // A range delete, which reads the latest state, while the leader deletes
+    // the expired records a thousand at a time. It most likely meets a page
+    // of nothing else, but that is up to timing, so nothing here checks it.
+    const TTL: Duration = Duration::from_millis(1_000);
     for start in (0..5_000u64).step_by(1_000) {
         let ops: Vec<_> = (start..start + 1_000)
             .map(|pk| put(pk, Some(TTL.as_millis() as u64)))
@@ -7580,12 +7617,9 @@ async fn scans_and_range_deletes_pass_over_expired_records() {
         assert!(results.iter().all(Result::is_ok));
     }
     tokio::time::sleep(TTL).await;
-    for pk in [5_000, 5_001] {
+    for pk in live {
         c.write(&put(pk, None)).await.unwrap();
     }
-    let pages = page_sizes(&c, ks, 10).await;
-    assert_eq!(pages.iter().sum::<usize>(), 2);
-    assert!(pages.contains(&0), "pages of nothing but expired records");
     let everything = std::ops::Bound::Unbounded;
     let deleted = c.delete_range(ks, everything.clone(), everything).await;
     assert_eq!(deleted.unwrap(), 2);

@@ -8507,3 +8507,23 @@ index with what the client was told before.
 The reads run in seeds of their own. They need timestamps that follow the clock,
 and those bring entries that move only time (E-0130), which would have changed
 what every seed in the other test's regression list does.
+
+## E-0284 · 2026-12-24 · Fix · A test of expired records reads as of their expiry
+
+Affects: `scans_and_range_deletes_pass_over_expired_records`.
+
+The test wrote 5000 records, let them expire and expected a strong scan to meet
+a page of nothing but expired ones. On a busy machine it failed now and then:
+the leader deletes a thousand per entry, and may be done before the scan. That
+expectation was the test's own; R-API-9 does not say how long expired records
+stay stored, so the spec is unchanged.
+
+A scan as of the moment the records expire does not depend on timing. One
+transaction writes them, so they expire together, and with nothing else to
+write the range has no entry until a second after it (R-TXN-10). With a shorter
+time to live, no entry can have deleted any by then, and the history kept for
+reads at a timestamp shows them even once they are deleted.
+
+A range delete reads the latest state, so that it meets such a page cannot be
+guaranteed here. The test runs it right after the records expire, which makes
+it likely, and checks only what it deleted.
