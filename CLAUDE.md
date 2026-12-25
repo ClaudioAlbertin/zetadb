@@ -48,10 +48,16 @@ measured.
 1. **Spec first.** A change to behaviour, a format, a guarantee or an
    architectural decision updates SPEC.md **in the same change** as the code.
    A behaviour change with no spec change is a bug.
-2. **Record the why.** Each non-obvious decision, discovery, dead end or
-   reversal gets an entry appended to EVOLUTION.md. If you spent more than a few
-   minutes discovering something the next agent would otherwise rediscover,
-   write it down.
+2. **Record what would otherwise be lost.** Most changes need no
+   EVOLUTION.md entry. Append one only for something that matters beyond the
+   change and is recorded nowhere else:
+   - how a decision in the spec was reached, and what was rejected;
+   - a benchmark or experiment result that informs a later choice;
+   - an insight or dead end that someone would otherwise repeat;
+   - a reversal.
+
+   A bug fix, rename, refactor, test or CI change usually needs none: its
+   commit message says why. Keep an entry to a few lines.
    **Keep the roadmap, architecture and user docs current in the same
    commit.** A commit that builds a ROADMAP.md item marks it (done, or
    what is left) and updates the stage table if the stage's status
@@ -148,8 +154,7 @@ Stop and get explicit human approval before any of these:
 **Until the first release**, changes to the on-disk format or the wire
 protocol, and any other backwards-incompatible change, are approved in
 advance: Zeta has never been released or deployed, so no data or client
-depends on the old forms. Still record each one in EVOLUTION.md and keep
-it in its own commit. The other gates above still apply. Remove this
+depends on the old forms. Still keep each one in its own commit. The other gates above still apply. Remove this
 paragraph at the first release.
 
 ## Engineering rules (from SPEC §4, §9 and §10)

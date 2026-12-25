@@ -8,6 +8,10 @@
 
 ## How to write entries
 
+- Write one only for something that matters beyond its change and is recorded
+  nowhere else: how a decision in the spec was reached, a benchmark or
+  experiment result, an insight, a dead end, or a reversal. Most changes need
+  none.
 - Entries are **append-only** and newest last. Never rewrite history. If an
   entry turns out to be wrong, add a new entry that says so and links back.
   The one exception: the owner may ask for an entry to be rewritten or
@@ -21,8 +25,8 @@
   - **Reversal**: we undid an earlier decision. Link to the original entry.
   - **Incident**: a bug that escaped tests. Record the root cause and why the
     tests missed it.
-- Keep each entry short: context, what happened, why, consequences. Link to
-  commits or PRs where they help.
+- Keep each entry to a few lines: what, and why. Link to commits or PRs
+  for the detail.
 
 ---
 
