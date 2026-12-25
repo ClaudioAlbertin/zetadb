@@ -8563,3 +8563,36 @@ Dependabot's pull requests merged seconds after they opened, before CI ran
 - **Skipped as before or more:** scaled tests unless the engine, replication or
   protocol changes; code checks on documents alone; the audit unless
   dependencies change. All of them run weekly.
+
+## E-0287 · 2026-12-25 · Decision · One pacer, without a lock that writes wait for
+
+Affects: R-LAT-4, R-EXEC-1. Follows E-0071.
+
+Every write of every connection took the pacer's mutex, even with nothing to
+pace. A write now reads the rate and takes its turn with atomic operations.
+What changes the rate stays behind a lock, which a write only tries: it is
+needed about once in 100 ms, and whoever finds it taken goes by the rate as it
+is. Given the same writes one after the other, the pacer decides exactly as
+before: checked once against the old code, over 15 million random decisions.
+
+**Not a pacer for each range or thread.** They would follow the one debt of the
+one engine, so each would need a share of the rate, and a burst in one range
+would be refused while others left theirs unused. When each core has its own
+engine (#25), each gets its own debt and pacer. Until then the writes still
+share what the pacer counts, as they do for admission, and brief locks for
+reading the debt: the quorum's, and the engine's version.
+
+**The tests** close what E-0071 left open:
+- A write refused by pacing is answered before its deadline and never executed,
+  against a real server. The test holds the compaction of level 0 to put
+  storage behind. Tiny memtables under full load do so only by chance, and
+  meet the panic of #109.
+- The debt stays below the hard limits: a simulation of the pacer and the real
+  engine, with the disk's bandwidth and the time virtual.
+
+**What the simulation found.** Pacing holds the debt with 240 MB/s of writes on
+a disk of 1 GB/s, but not with twice as many: then writes still stand still for
+a good part of the time (#150). R-LAT-4 now says so. The policy is unchanged
+here, since a better one has to be measured. A model of the disk must let one
+thread flush while another compacts, and install a merge only when it is
+written. A first one did neither, and showed stalls that a node would not have.

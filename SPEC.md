@@ -925,6 +925,9 @@ Latency targets, measured at the server and excluding the client's network hop:
   never wait. The hard
   limits remain only as a backstop. The pacing is deterministic: it
   depends only on the debts, times and write sizes it is given (E-0071).
+  The present policy does not reach this under every load: with far more
+  writes than storage absorbs, the debt still meets the hard limits
+  (E-0287, issue #150).
 
 ### 4.3 Execution model [PROPOSED]
 
