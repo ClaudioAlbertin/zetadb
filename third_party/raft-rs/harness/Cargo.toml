@@ -5,11 +5,10 @@ authors = ["The TiKV Project Developers"]
 license = "Apache-2.0"
 keywords = []
 repository = "https://github.com/pingcap/raft-rs/harness"
-readme = "README.md"
-homepage = "https://github.com/pingcap/raft-rs/harness"
 description = "A testing harness for Raft."
 categories = []
 edition = "2018"
+publish = false
 
 [features]
 default = ["protobuf-codec", "raft/default-logger"]
@@ -27,7 +26,6 @@ rand = "0.9.3"
 slog = "2.2"
 
 [dev-dependencies]
-criterion = "0.3"
 fxhash = "0.2.1"
 lazy_static = "1"
 protobuf = "2"

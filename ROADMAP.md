@@ -79,7 +79,7 @@ moved to stage 4. Main findings:
   The state machine (the tree) commits without fsync, and checkpoints are
   paced and bounded (R-LAT-3). Repeat the stage 1 write benchmarks.
 
-- **Raft core.** Raft via `raft-rs` (R-IMPL-5), inside a node core that does no
+- **Raft core.** Raft via `raft-rs` (R-IMPL-5; from our own copy since E-0286), inside a node core that does no
   I/O of its own and that the simulator drives.
 - **Simulator.** Deterministic simulation of a whole cluster: network, disks,
   clocks, crashes and partitions (R-VER-2).

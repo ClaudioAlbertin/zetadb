@@ -6,7 +6,7 @@ possible, and list every change below.
 
 ## raft-rs
 
-The Raft library (SPEC R-IMPL-5, E-0284). Apache-2.0.
+The Raft library (SPEC R-IMPL-5, E-0286). Apache-2.0.
 
 - **From:** https://github.com/tikv/raft-rs, master at
   `b7a2521ac2fb5a68fab382eb62145f29ae1f4163` (2026-12-08; the last release,
@@ -15,5 +15,9 @@ The Raft library (SPEC R-IMPL-5, E-0284). Apache-2.0.
   changes and nothing else.
 - **Left out:** benchmarks, examples, images, its CI configuration, and a test
   crate for gRPC (`proto/tests/grpcio-prost-downstream`).
+- **Changed in the manifests:** the crates are members of Zeta's workspace, are
+  never published, and lost the sections for what is left out. `raft-proto` uses
+  `protobuf-build` 0.14 instead of 0.16, which compiles protoc from C++ source.
+  So the `prost-codec` feature does not build here.
 - **Taking changes from upstream:** apply them one by one, with their tests,
   each in a commit that names the upstream commit or pull request.

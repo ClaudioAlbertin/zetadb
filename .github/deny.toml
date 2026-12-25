@@ -12,7 +12,7 @@ version = 2
 # Present when this file was written; each is held back by an old dependency
 # of a dependency we cannot bump. Remove an entry once its dependency moves.
 ignore = [
-    # protobuf 2 via raft 0.7 / raft-proto (consensus path: revisit when raft updates).
+    # protobuf 2 via third_party/raft-rs (consensus path: gone once we use its prost codec).
     "RUSTSEC-2024-0437",
     # rustls 0.21, rustls-webpki 0.101, h2 via tonic 0.10 via tikv-client 0.4,
     # which only zeta-bench uses (comparison benchmarks, never linked into Zeta).
@@ -45,7 +45,8 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 
-# Workspace crates are `publish = false`, so their own (MIT) licence is not checked.
+# Workspace crates are `publish = false`, so their own licence is not checked:
+# MIT for ours, Apache-2.0 for third_party/raft-rs.
 [licenses.private]
 ignore = true
 

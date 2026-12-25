@@ -1648,7 +1648,11 @@ is encrypted at rest or left to the volume layer.
   and multi-range batching around it.
   - Choice [PROPOSED]: **`raft-rs`**, the Raft library that TiKV uses in
     production. It is pure state-machine Raft, with pre-vote, check-quorum,
-    learners, joint consensus and ReadIndex.
+    learners, joint consensus and ReadIndex. Zeta builds it from its own copy
+    in `third_party/raft-rs` (E-0286), because it is hardly ever released and
+    fixes for correctness bugs wait there for years. The copy stays as close to
+    the original as it can: it takes fixes that Zeta needs, each with a test,
+    and lists them.
   - Risks to watch in profiling: allocation per message and per log entry,
     which matters for R-EXEC-2; the cost of driving thousands of groups per
     node; and its dependencies (protobuf types, logging).

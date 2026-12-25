@@ -16,6 +16,7 @@ on:
       - "crates/zeta-core/**"
       - "crates/zeta-replica/**"
       - "crates/zeta-proto/**"
+      - "third_party/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"

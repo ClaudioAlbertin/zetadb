@@ -220,7 +220,8 @@ the simulator (§6).
 
 What applications import lives in `clients/`, one folder per language:
 `zeta-client` is `clients/rust`, and `clients/go` a Go module (§2.1). What runs as a program, and the
-libraries behind it, lives in `crates/` (E-0220).
+libraries behind it, lives in `crates/` (E-0220). `third_party/` holds the source of others that
+we build from our own copy: raft-rs, with its tests (E-0286).
 
 ```mermaid
 flowchart BT
@@ -1171,12 +1172,13 @@ limit.
 
 #### Raft settings
 
-- raft-rs 0.7, with check-quorum and pre-vote on and `Safe` read-only
+- raft-rs, from our copy of its master branch in `third_party/raft-rs`
+  (E-0286; `third_party/README.md` lists what we changed), with check-quorum and pre-vote on and `Safe` read-only
   mode.
 - Elections take 10–20 ticks. The server ticks every 100 ms; the tests
   use 10 ms.
 - Election timeouts are drawn from Zeta's seeded generator, not raft-rs's
-  `thread_rng`.
+  thread-local one.
 - A leader that applies its own removal steps down (E-0186): it can be
   elected with the removal in its log before it learns it committed, and
   raft-rs would keep it leader.

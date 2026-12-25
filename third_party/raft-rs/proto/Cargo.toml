@@ -3,10 +3,10 @@ name = "raft-proto"
 version = "0.7.0"
 authors = ["The TiKV Project Developers"]
 edition = "2021"
+publish = false
 license = "Apache-2.0"
 keywords = ["raft", "distributed-systems", "ha"]
 repository = "https://github.com/pingcap/raft-rs"
-homepage = "https://github.com/pingcap/raft-rs"
 documentation = "https://docs.rs/raft-proto"
 description = "Protocol definitions for the rust language implementation of the Raft algorithm."
 categories = ["algorithms", "database-implementations"]
@@ -18,7 +18,7 @@ protobuf-codec = ["protobuf-build/protobuf-codec", "bytes", "protobuf/bytes"]
 prost-codec = ["protobuf-build/prost-codec", "prost", "lazy_static"]
 
 [build-dependencies.protobuf-build]
-version = "0.16.1"
+version = "0.14"
 default-features = false
 
 [dependencies]

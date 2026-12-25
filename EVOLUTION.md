@@ -8454,7 +8454,7 @@ request, so its session still runs the full tier itself. CI's quick tier uses
 the `quick` build profile, where `scripts/test-full.sh` uses `release`; the
 scaled tests use `release` in both.
 
-## E-0283 · 2026-12-25 · Experiment · A Raft of our own would not make Zeta faster
+## E-0285 · 2026-12-25 · Experiment · A Raft of our own would not make Zeta faster
 
 Affects: R-IMPL-5, which stands. Details: `research/building-our-own-consensus.md` §9.
 
@@ -8480,3 +8480,39 @@ and one of its open bugs reaches Zeta. A range's only voter sends entries in a t
 that it could forget in a crash, so a learner beside it can come to hold different
 data (#132). That argues for a vendored copy with fixes (#61), not for a new
 implementation.
+
+## E-0286 · 2026-12-25 · Decision · Zeta builds raft-rs from its own copy
+
+Affects: R-IMPL-5 (the choice of library stands), `third_party/raft-rs`.
+
+The owner chose this after E-0285. A fix that raft-rs does not merge, or merges
+and does not release, can now reach Zeta. The last release, 0.7.0, is of 2023.
+
+**The base is master** at `b7a2521`, not 0.7.0: it holds three years of fixes,
+costs the same (E-0285), and new fixes are written against it. Zeta needed no
+change to build on it. The first commit holds the files as they were upstream, so
+the history of the directory is the list of our changes.
+
+**Its tests came along** and are part of the workspace, so the quick tier runs
+them, a few seconds in all. Benchmarks and examples did not.
+
+**Kept: the rust-protobuf codec, and `protobuf-build` 0.14** where master asks for
+0.16. From 0.15 on, that crate compiles protoc from C++ source
+(`protobuf-src`), used or not, which adds minutes to a clean build. We have a
+protoc already (E-0035). The `prost-codec` feature does not build this way, and
+nothing uses it. Moving to it would drop rust-protobuf 2 and its advisory (E-0041).
+
+**Only what Zeta can reach is fixed.** Of the bugs known to be open upstream:
+
+| raft-rs issue | In Zeta |
+|---|---|
+| 613: a lone voter sends entries of a term it could forget | reachable |
+| 611: a leader applies its own removal | handled in `Replica` (E-0186) |
+| 615: a late snapshot removes acknowledged entries | `Replica` drops such snapshots; no test yet |
+| 616: a snapshot asked for at an uncommitted index | asks only from an index it applied |
+| 610: an election between persisting and applying a snapshot | both happen in one step |
+| 609: a removed node is told to campaign | only a server started alone does so |
+| 595: a ReadIndex message without entries | no node sends one |
+
+**The cost:** advisories name crates by where they come from, so `cargo deny` may
+no longer report one against `raft` itself. Watch upstream's issues instead (#61).
