@@ -1297,6 +1297,14 @@ The system tolerates, with no data loss:
     later take up a newer replica of the same range, which starts empty and
     joins as any other, but from a snapshot no older than the state it
     deleted (E-0260).
+- **R-REPL-5** [PROPOSED] **Nothing leaves before what it rests on**
+  (E-0290). A replica that enters a term asks for no votes, grants none, and
+  sends and acknowledges no entries in it before the term, and its vote in it, are
+  durable, whatever R-STOR-3 allows for entries. A leader
+  may send entries before they are durable themselves, but not before its term
+  is. Otherwise a range's only voter, elected by its own vote, could forget the
+  term in a crash, lead it again with other entries, and leave a learner
+  with the first ones.
 - **R-HA-2** **Leaseholder reads.** Each range has a leaseholder, normally the
   same node as the Raft leader. It serves `strong` reads (R-CONS-1)
   locally, without a consensus round. The lease relies on a bounded
@@ -1655,7 +1663,11 @@ is encrypted at rest or left to the volume layer.
   and multi-range batching around it.
   - Choice [PROPOSED]: **`raft-rs`**, the Raft library that TiKV uses in
     production. It is pure state-machine Raft, with pre-vote, check-quorum,
-    learners, joint consensus and ReadIndex.
+    learners, joint consensus and ReadIndex. Zeta builds it from its own copy
+    in `third_party/raft-rs` (E-0289), because it is hardly ever released and
+    fixes for correctness bugs wait there for years. The copy stays as close to
+    the original as it can: it takes the changes that Zeta needs, fixes each with
+    a test, and lists them.
   - Risks to watch in profiling: allocation per message and per log entry,
     which matters for R-EXEC-2; the cost of driving thousands of groups per
     node; and its dependencies (protobuf types, logging).

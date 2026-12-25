@@ -11,6 +11,5 @@ zeta-core.workspace = true
 zeta-proto.workspace = true
 raft.workspace = true
 slog.workspace = true
-protobuf.workspace = true
 prost.workspace = true
 bytes.workspace = true

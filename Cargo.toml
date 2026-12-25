@@ -1,7 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/zeta-core", "crates/zeta-proto", "crates/zeta-server", "clients/rust",
-    "crates/zeta-replica", "crates/zeta-bench", "crates/zeta-cli"]
+    "crates/zeta-replica", "crates/zeta-bench", "crates/zeta-cli",
+    # Our copy of raft-rs, with its tests (third_party/README.md).
+    "third_party/raft-rs", "third_party/raft-rs/proto", "third_party/raft-rs/harness",
+    "third_party/raft-rs/datadriven"]
 
 [workspace.package]
 version = "0.1.0"
@@ -43,10 +46,10 @@ scylla = "1.10"
 # Needs libfdb_c at link time, so zeta-bench makes it optional (feature "fdb").
 # The API version must match the server image used by scripts/bench/targets/fdb.sh.
 foundationdb = { version = "0.12", default-features = false, features = ["embedded-fdb-include", "fdb-7_4"] }
-# Raft (R-IMPL-5). Default features pull in a global logger; we pass our own.
-raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
+# Raft (R-IMPL-5): our copy (third_party/README.md). Default features pull in a
+# global logger; we pass our own.
+raft = { path = "third_party/raft-rs", default-features = false }
 slog = "2"
-protobuf = "2"
 # Structured logs from the server binary (R-OBS-2): JSON lines written by a
 # background thread that drops lines rather than block.
 tracing = "0.1"
