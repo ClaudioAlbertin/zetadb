@@ -1,0 +1,19 @@
+# Third-party code
+
+Source of others that Zeta builds from its own copy. Each directory keeps its
+licence. Everything here was written elsewhere, so change as little as
+possible, and list every change below.
+
+## raft-rs
+
+The Raft library (SPEC R-IMPL-5, E-0284). Apache-2.0.
+
+- **From:** https://github.com/tikv/raft-rs, master at
+  `b7a2521ac2fb5a68fab382eb62145f29ae1f4163` (2026-12-08; the last release,
+  0.7.0, is of 2023). The first commit that touches this directory holds the
+  files as they were there, so `git log -p third_party/raft-rs` shows our
+  changes and nothing else.
+- **Left out:** benchmarks, examples, images, its CI configuration, and a test
+  crate for gRPC (`proto/tests/grpcio-prost-downstream`).
+- **Taking changes from upstream:** apply them one by one, with their tests,
+  each in a commit that names the upstream commit or pull request.
