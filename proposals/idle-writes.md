@@ -68,6 +68,10 @@ exactly M, once a second at most.
 - A feed poll, or a read `as_of` a time not yet promised, raises M to its node's
   clock. That is all that feeds and such reads need: no record of who is asking.
 - A timestamp sent by a client never raises M.
+- While a leader does not hear from one of its range's replicas, it raises M to
+  its clock, so entries come once a second as today until all are back. A
+  cluster that has lost a node is not settled, and its next loss may leave a
+  node alone. (Added after the rounds; not attacked yet.)
 
 **3. Cleanup.** The leader's clock says when a record or a delete marker is due.
 Markers that an unfinished transaction holds back do not cause entries.
@@ -95,13 +99,14 @@ horizon where it is, and their age counts from when they were taken.
 
 - A node that restarts while cut off refuses `bounded` reads until it reaches
   another. A node that keeps running serves them until the bound has passed.
-- A node left alone cannot serve `as_of` a time between the last entry and the
-  outage, however long the cluster was quiet. Today it can, up to about a second
-  before the outage, but only as far back as the history kept (30 s by default).
-  So the loss is at most those 30 s, in which nothing changed: `bounded`,
-  `session` and `as_of` the last entry give the same data. This cannot be
-  avoided: the others could restart with slow clocks and commit below the time
-  it answered for.
+- If a quiet cluster loses its majority all at once, or a node is cut off from
+  all others at once, a node left alone cannot serve `as_of` a time between the
+  last entry and the outage. If the nodes fail one after the other, it can, up to
+  about a second before the last failure, as today. What is lost is at most the
+  history kept (30 s by default), in which nothing changed: `bounded`, `session`
+  and `as_of` the last entry give the same data. This rest cannot be avoided
+  without writing while quiet: the others could restart with slow clocks and
+  commit below the time it answered for.
 - While a feed is open, or anything is written, every range writes about once a
   second, as today.
 - A replica that lags far behind may fail a scan with `SnapshotExpired`, as
