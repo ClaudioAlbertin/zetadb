@@ -1988,7 +1988,7 @@ flowchart LR
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
 | Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: retries, sessions, batches and how calls end; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp, and at the locks of cross-range transactions whose coordinator died with one range prepared, with all, or with only the anchor told the outcome; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 
 **Replication simulation** (`sim.rs`). Three replicas of one range.
@@ -2005,6 +2005,13 @@ flowchart LR
   reads (each read checked against a window of log indexes),
   convergence, and linearizability of the clients' own history, checked
   black-box. It includes the isolated-leader lease regression (E-0036).
+- Read modes: in seeds of their own, whose timestamps follow the nodes'
+  clocks, clients also read in the `session`, `bounded` and `as_of`
+  modes from random replicas. Each read must be the model's state at its
+  snapshot's log index, that index as recent as the mode promises, and the
+  linearizability checker has it as called when the oldest state it may
+  return was current (E-0283). A read that the replica would send to the
+  leader is left out; the server's own choice is tested end to end.
 - One seed in four runs `Ack::Memory`, with a writer that acknowledges
   jobs as they are queued. A node forgets on a crash only while every
   other node and voter is up, out of recovery and not cut off;
@@ -2090,7 +2097,7 @@ request only, `scripts/test-extended.sh`, which reruns the randomized
 tests on fresh seed ranges for `HOURS`. The accelerated soak (R-PERF-3)
 has no script yet.
 
-**CI** (E-0284): `.github/workflows/checks.yml` splits the two tiers into
+**CI** (E-0286): `.github/workflows/checks.yml` splits the two tiers into
 checks that `main` requires: Code quality (`scripts/lint.sh`), Tests
 (`scripts/test.sh`), three of the scaled tests (`scripts/test-scaled.sh`
 with a group), and Security & licenses (cargo-deny). A check that a pull

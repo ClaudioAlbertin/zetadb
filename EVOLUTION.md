@@ -8482,7 +8482,53 @@ may still run after a later attempt was answered (#120).
   stays, since it serves every page. One in another mode loses only the hold: past the history
   window, a node that has not served it before answers `SnapshotExpired`.
 
-## E-0284 · 2026-12-25 · Decision · One Checks workflow, and merging requires it
+## E-0283 · 2026-12-24 · Decision · How the linearizability checker sees reads that may be stale
+
+Affects: R-VER-2, R-VER-3, R-CONS-3..6, `zeta-replica/tests/sim.rs`.
+
+A read in the `session`, `bounded` or `as_of` mode may return an old state, so
+its own call and return times would make a correct history look wrong. The
+checker needs no change, only other times: the read is called when the oldest
+state it may return was current.
+
+- **`session`:** when the last called of the client's operations that have
+  returned was called. Not when it returned: a write by another client can
+  commit after this one's and be acknowledged before it.
+- **`bounded`:** the bound before the read, and the most that two nodes' clocks
+  can differ by. The bound is measured by the serving node's clock, against
+  timestamps from the leader's, so skew does shift it by that much.
+- **`as_of`:** the call and the return of the operation whose response reported
+  the timestamp. The state at it is one the range had in between.
+
+These times are looser than what the modes promise, so the simulator also
+compares each read with the model's state at its snapshot's log index, and that
+index with what the client was told before.
+
+The reads run in seeds of their own. They need timestamps that follow the clock,
+and those bring entries that move only time (E-0130), which would have changed
+what every seed in the other test's regression list does.
+
+## E-0284 · 2026-12-24 · Fix · A test of expired records reads as of their expiry
+
+Affects: `scans_and_range_deletes_pass_over_expired_records`.
+
+The test wrote 5000 records, let them expire and expected a strong scan to meet
+a page of nothing but expired ones. On a busy machine it failed now and then:
+the leader deletes a thousand per entry, and may be done before the scan. That
+expectation was the test's own; R-API-9 does not say how long expired records
+stay stored, so the spec is unchanged.
+
+A scan as of the moment the records expire does not depend on timing. One
+transaction writes them, so they expire together, and with nothing else to
+write the range has no entry until a second after it (R-TXN-10). With a shorter
+time to live, no entry can have deleted any by then, and the history kept for
+reads at a timestamp shows them even once they are deleted.
+
+A range delete reads the latest state, so that it meets such a page cannot be
+guaranteed here. The test runs it right after the records expire, which makes
+it likely, and checks only what it deleted.
+
+## E-0286 · 2026-12-25 · Decision · One Checks workflow, and merging requires it
 
 Affects: `.github/`, `scripts/`. Changes E-0053 and E-0281.
 

@@ -1,6 +1,6 @@
 name: Checks
 
-# What a pull request must pass (E-0284). The ruleset for main requires each
+# What a pull request must pass (E-0286). The ruleset for main requires each
 # job by its name, "changes" apart: rename or add one there too.
 #
 # A job that a change cannot affect is skipped, which counts as passed. Skip
