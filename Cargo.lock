@@ -2126,7 +2126,7 @@ dependencies = [
  "slog-envlogger",
  "slog-stdlog",
  "slog-term",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
