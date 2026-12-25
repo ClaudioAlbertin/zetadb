@@ -1613,9 +1613,9 @@ per request, and its in-memory stamps change only after the batch commits.
   the outcome is reported unknown, as `Error::UnknownOutcome`, which only
   the client makes.
 
-### 3.9 Atomic add (R-API-7)
+### 3.9 Atomic increment (R-API-7)
 
-`add` treats a record's value as a signed 64-bit integer, eight bytes
+`increment` treats a record's value as a signed 64-bit integer, eight bytes
 little-endian (`types::encode_number`, `decode_number`), for that one
 operation; nothing else in the engine reads values.
 
@@ -1626,13 +1626,13 @@ operation; nothing else in the engine reads values.
   version and the same keys.
 - The reference model has its own version, which decodes the bytes by
   hand and adds in 128-bit integers, so a shared bug cannot hide.
-- `add` runs in the same apply step as every other write, so it is atomic
-  with the change feed (which notes an add that creates a record as a new
+- `increment` runs in the same apply step as every other write, so it is atomic
+  with the change feed (which notes an increment that creates a record as a new
   record) and with cross-range transactions.
-- On the wire, `AddRequest` carries `delta`, `min` and `max`. The sum comes
+- On the wire, `IncrementRequest` carries `delta`, `min` and `max`. The sum comes
   back in `WriteResult.value`, and the value found in `Error.value` for
   `OUT_OF_RANGE`.
-- A transfer is a transaction of two adds on two records, which aborts as
+- A transfer is a transaction of two increments on two records, which aborts as
   a whole if the debit would overdraw.
 
 ### 3.10 Change feeds
@@ -1898,7 +1898,7 @@ a varint takes 8 or 9 bytes.
 | `get`, `get_by`, `scan` | 16–18 | may carry a `ReadMode`: `session` timestamp, `bounded_ms` or `as_of`; none is strong (R-CONS-3) |
 | `txn` | 19 | may carry an `Origin` |
 | `register_session` | 20 | |
-| `add` | 21 | `delta`, `min`, `max` (§3.9) |
+| `increment` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | range count, leaders, nodes holding each range, keyspace ranges |
 | `cross` | 23 | between nodes only: a step of a cross-range transaction |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |

@@ -250,7 +250,7 @@ mean something for it; others do not compile.
 - **`Min(n)`** and **`Max(n)`** bound the sum of an `Increment`, which
   otherwise fails with `ErrOutOfRange`. A missing record counts as zero.
   `EncodeNumber` and `DecodeNumber` convert a number to and from a value. See
-  [atomic add](client-rust.md#atomic-add).
+  [atomic increment](client-rust.md#atomic-increment).
 
 ## Reading
 

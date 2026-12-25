@@ -80,7 +80,7 @@ and gives the application explicit control over how each value can be found.
 
 - SQL, a query language, a query planner or optimizer, ad-hoc queries.
 - Looking inside values. Values are opaque bytes; the database never parses them.
-  The one exception is `add` (R-API-7), which reads a value as a 64-bit
+  The one exception is `increment` (R-API-7), which reads a value as a 64-bit
   integer for that operation alone; no schema says which values are numbers.
 - Server-side scripting or stored procedures.
 - Interactive transactions that hold locks across client round trips (§3.3).
@@ -268,7 +268,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 | `add_keys(ks, pk, keys, cond?)` | Add secondary keys to an existing record. |
 | `remove_keys(ks, pk, keys, cond?)` | Remove secondary keys from a record. |
 | `delete(ks, pk, cond?)` | Removes the record and all its index entries. |
-| `add(ks, pk, delta, min?, max?, cond?, ttl?)` | Add a signed amount to a record whose value is a 64-bit integer, within bounds (R-API-7). If it creates the record, `ttl` sets its expiry (R-API-9). |
+| `increment(ks, pk, delta, min?, max?, cond?, ttl?)` | Add a signed amount to a record whose value is a 64-bit integer, within bounds (R-API-7). If it creates the record, `ttl` sets its expiry (R-API-9). |
 | `set_ttl(ks, pk, ttl?, cond?)` | Set an existing record's time to live, or without `ttl` take it away, leaving value, keys and version as they are (R-API-10). |
 | `get(ks, pk)` | Returns `{value, version, keys, expiry?}` or not-found. |
 | `get_by(ks, index, key)` | Exact lookup on a unique index. |
@@ -287,7 +287,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     2. the condition;
     3. whether the record exists, for `add_keys`, `remove_keys` and
        `set_ttl`, which fail with `NotFound` if it does not;
-    4. the key-count limit after merging, or for `add` that the value is a
+    4. the key-count limit after merging, or for `increment` that the value is a
        number and the result within its bounds;
     5. unique constraints.
 
@@ -378,13 +378,13 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     reported unknown (R-API-5). If its deadline passes after any attempt
     may have run, a write's outcome is reported unknown, never `DEADLINE_EXCEEDED`.
 
-- **R-API-7** [PROPOSED] **Atomic add** (P7, E-0076).
-  - **The operation.** `add` reads the record's value as a signed 64-bit
+- **R-API-7** [PROPOSED] **Atomic increment** (P7, E-0076).
+  - **The operation.** `increment` reads the record's value as a signed 64-bit
     integer, eight bytes little-endian, adds a signed `delta` and writes the
     sum back as the value. The sum must lie in `[min, max]`, inclusive; a
     missing bound is the end of the 64-bit range, so arithmetic never wraps.
     If `min` exceeds `max` the request is refused as an invalid argument.
-  - **A missing record** counts as zero: `add` creates it, with no secondary
+  - **A missing record** counts as zero: `increment` creates it, with no secondary
     keys. A condition (R-API-1) can require the record to exist.
   - **Not a number.** If the record's value is not exactly eight bytes, the
     operation fails as an invalid argument and changes nothing.
@@ -396,8 +396,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   - **Otherwise a value like any other.** `put` sets a number by writing its
     eight bytes, reads return the bytes, and nothing else treats the value
     as a number.
-  - **Transfers.** In a transaction a failed `add` aborts it (R-TXN-8). A
-    transfer is a transaction of two adds on two records, with `min: 0` on
+  - **Transfers.** In a transaction a failed `increment` aborts it (R-TXN-8). A
+    transfer is a transaction of two increments on two records, with `min: 0` on
     the debit: it needs no read and no version condition, so concurrent
     transfers on a hot account never conflict with each other.
 - **R-API-8** [PROPOSED] **Bulk operations** (E-0157). Many operations in
@@ -409,7 +409,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     not-found.
   - **Batches.** `batch(ops[])` runs any number of single operations, reads
     (`get`, `get_by`) and writes (`put`, `add_keys`, `remove_keys`, `delete`,
-    `add`, `set_ttl`), on any records in any keyspaces. Each does what it
+    `increment`, `set_ttl`), on any records in any keyspaces. Each does what it
     would do alone, and succeeds or fails on its own: it has its own result,
     in the order of `ops`. The operations run in no particular order and
     share neither a snapshot nor an outcome; the group is not atomic, which
@@ -431,7 +431,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 - **R-API-9** [PROPOSED] **Expiry** (E-0209, E-0212, E-0213). A record can be given
   a time to live, after which it is gone without a request, for sessions,
   locks, caches, idempotency keys and counters over a window.
-  - **Setting it.** `put`, `add` and `set_ttl` take an optional time to live in
+  - **Setting it.** `put`, `increment` and `set_ttl` take an optional time to live in
     milliseconds. The record's expiry is the wall-clock part of the
     timestamp of the log entry that executes the write, plus the time to
     live: its commit timestamp, or in a cross-range transaction the
@@ -439,15 +439,15 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     live of zero is an invalid argument; one that ends after the last
     timestamp there is never ends.
   - **Changing it.** `put` replaces the expiry along with the value:
-    without a time to live, the record never expires. `add` sets one only
+    without a time to live, the record never expires. `increment` sets one only
     if it creates the record, so a counter's window starts with its first
-    `add` and later ones do not extend it. `add_keys` and `remove_keys`
+    `increment` and later ones do not extend it. `add_keys` and `remove_keys`
     leave it as it is. `set_ttl` changes nothing else (R-API-10). Reads
     return it, as milliseconds since the Unix epoch.
   - **An expired record does not exist.** At a timestamp whose wall-clock
     part has reached a record's expiry, the record is gone: no read
     returns it, no scan or index lookup finds it, `not_exists` holds,
-    `add` starts from zero, and its unique keys are free. The timestamp is
+    `increment` starts from zero, and its unique keys are free. The timestamp is
     the one the operation takes effect at, never a replica's own clock, so
     every replica and every retry agrees:
     - for a write or transaction, the commit timestamp of its log entry;

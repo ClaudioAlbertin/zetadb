@@ -215,7 +215,7 @@ Still to do:
     peer-only steps (T-060).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075).
-  - Atomic add on values that are 64-bit integers (R-API-7), so a
+  - Atomic increment on values that are 64-bit integers (R-API-7), so a
     transfer is one round trip with no conflicts: done (E-0076).
   - Global secondary indexes that stay consistent across ranges (R-DATA-10).
 - **Reads.** Multi-range strong reads, validated by a second pass (R-TXN-9).
@@ -333,7 +333,7 @@ Still to do:
 
 ## Later, not scheduled
 
-- **Expiry (TTL).** Done, per record: a `put` or `add` can give a record
+- **Expiry (TTL).** Done, per record: a `put` or `increment` can give a record
   a time to live, after which no read or condition finds it, and the log
   deletes it in the background (R-API-9, E-0209, E-0213). `set_ttl`
   changes it without sending the value again (R-API-10, E-0214). Left, if

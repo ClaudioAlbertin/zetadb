@@ -267,7 +267,7 @@ impl Client {
             | Op::AddKeys(_)
             | Op::RemoveKeys(_)
             | Op::Delete(_)
-            | Op::Add(_)
+            | Op::Increment(_)
             | Op::SetTtl(_)
             | Op::Txn(_) => self.call_in_session(op, range, deadline).await,
             Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) | Op::Scan(_) => {
