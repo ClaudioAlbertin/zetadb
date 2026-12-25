@@ -8,6 +8,10 @@
 
 ## How to write entries
 
+- Write one only for something that matters beyond its change and is recorded
+  nowhere else: how a decision in the spec was reached, a benchmark or
+  experiment result, an insight or dead end, or a reversal. Many changes don't
+  need one.
 - Entries are **append-only** and newest last. Never rewrite history. If an
   entry turns out to be wrong, add a new entry that says so and links back.
   The one exception: the owner may ask for an entry to be rewritten or
