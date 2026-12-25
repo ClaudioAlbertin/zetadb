@@ -8540,3 +8540,26 @@ server's `op="increment"` metric label. Affects R-API-7.
   the same. Only generated names and the metric label differ.
 - **The engine keeps `WriteOp::Add`** and `WriteOutcome::Added`: they are not
   part of the protocol.
+
+## E-0286 · 2026-12-25 · Decision · One Checks workflow, and merging requires it
+
+Affects: `.github/`, `scripts/`. Changes E-0053 and E-0281.
+
+The ruleset for `main` had a rule for required checks that named none, so
+Dependabot's pull requests merged seconds after they opened, before CI ran
+(#131). And the names in a pull request said little.
+
+- **One workflow, Checks,** holds what a pull request must pass: Code quality,
+  Tests, Crash recovery, Transaction simulation, Cluster simulation and
+  Security & licenses. `main` requires each, and the repository allows
+  auto-merge, so Dependabot's merge waits for them.
+- **No summary check.** Requiring each job needs no extra one; the price is
+  that renaming or adding a job means changing the ruleset.
+- **Jobs are skipped, not workflows.** A skipped job passes; a workflow left
+  out by a path filter leaves its required check pending for ever.
+- **Run side by side,** lints no longer delay the tests, nor one group of
+  scaled tests another. The repository is public, so runners cost nothing:
+  E-0053 kept CI small for the free plan's minutes.
+- **Skipped as before or more:** scaled tests unless the engine, replication or
+  protocol changes; code checks on documents alone; the audit unless
+  dependencies change. All of them run weekly.
