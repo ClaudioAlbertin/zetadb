@@ -374,7 +374,7 @@ struct Node {
 }
 
 /// How fast or slow a node's clock may run against simulated time: the
-/// bounded drift that the lease margin assumes (R-HA-2, R-HA-2a).
+/// bound that the lease margin assumes (R-HA-2b).
 const MAX_DRIFT_PPM: i64 = 10_000;
 
 impl Node {
@@ -3305,4 +3305,154 @@ fn the_read_gate_closes_before_a_transfer() {
             "seed {seed}: reopened in the transfer's term"
         );
     }
+}
+
+/// A group of one voter and one learner, as a range has while a second
+/// replica is added to its only one. The voter's own vote elects it, before
+/// its new term is durable. If it sends entries of that term and then
+/// crashes, it leads the same term again, puts other entries at the same
+/// indexes, and the learner keeps the first ones: nothing in Raft notices
+/// (raft-rs issue 613). Here the voter's disk is slow and it crashes often,
+/// most of all just after an election; both must apply the same entries.
+///
+/// Only with [`zeta_replica::Ack::Disk`]: with `Ack::Memory`, a lone voter
+/// that stops uncleanly may lose what it committed.
+// spec: R-REPL-5, R-VER-6
+#[test]
+fn a_lone_voter_and_its_learner_apply_the_same_entries() {
+    let (mut forgot, mut caught_up) = (0, 0);
+    for seed in seeds(40) {
+        let (f, c) = lone_voter_run(seed);
+        forgot += f;
+        caught_up += c;
+    }
+    eprintln!("{forgot} terms forgotten in crashes, {caught_up} entries applied by the learner");
+    if std::env::var("ZETA_SEED").is_err() {
+        assert!(forgot > 0, "no voter ever forgot a term it led");
+        assert!(caught_up > 0, "the learner never applied anything");
+    }
+}
+
+/// How often the voter crashed as leader of a term that its log did not
+/// hold afterwards, and how many entries the learner applied.
+fn lone_voter_run(seed: u64) -> (u64, u64) {
+    const STEPS: u64 = 6_000;
+    let mut rng = SimRng::new(seed);
+    let mut disks = [SimVfs::new(), SimVfs::new()];
+    // Nothing here depends on the time of day.
+    let wall = Arc::new(AtomicU64::new(0));
+    let open = |i: usize, disk: &SimVfs, seed: u64| {
+        let mut cfg = config(i as u64 + 1, seed, zeta_replica::Ack::Disk, &wall);
+        cfg.members = Members {
+            voters: vec![1],
+            learners: vec![2],
+        };
+        let w = Arc::new(QueueWriter::default());
+        let vfs = Arc::new(disk.clone());
+        let r = Replica::open_with_writer(cfg, vfs.clone(), vfs, w.clone())
+            .unwrap_or_else(|e| panic!("seed {seed}: open failed: {e}"));
+        (r, w)
+    };
+    let mut nodes = [open(0, &disks[0], seed), open(1, &disks[1], seed)];
+    let mut net: Vec<(u64, NetMsg)> = Vec::new();
+    // What either applied at each index.
+    let mut log: std::collections::BTreeMap<u64, (u64, Vec<u8>)> = Default::default();
+    let (mut forgot, mut learned, mut token) = (0, 0, 0u64);
+    let mut led_since = None;
+    for now in 0..2 * STEPS {
+        // The second half has no faults, so that both can catch up.
+        let faults = now < STEPS;
+        for i in 0..2 {
+            // Mostly the voter, and mostly within a few steps of its
+            // election, while the new term is still being written.
+            let fresh = led_since.is_some_and(|t| now < t + 100);
+            let crash = faults
+                && match i {
+                    0 if fresh => rng.chance(1, 60),
+                    0 => rng.chance(1, 2_000),
+                    _ => rng.chance(1, 1_000),
+                };
+            if crash {
+                let led = nodes[i].0.is_leader().then(|| nodes[i].0.term());
+                nodes[i].1.crash(&mut rng);
+                disks[i] = disks[i].crash(&mut rng);
+                nodes[i] = open(i, &disks[i], seed + now);
+                forgot += u64::from(led.is_some_and(|t| nodes[i].0.term() < t));
+                if i == 0 {
+                    led_since = None;
+                }
+            }
+            let (r, w) = &mut nodes[i];
+            if now % TICK_MS == 0 {
+                r.tick();
+            }
+            // The voter's disk is the slow one: the learner's answers must
+            // reach it before its term is durable, or it has nothing to send.
+            if !faults || i == 1 || rng.chance(1, 100) {
+                w.run_one();
+            }
+            let due = |m: &(u64, NetMsg)| m.0 <= now && m.1.to() == i as u64 + 1;
+            for (_, m) in net.extract_if(.., |m| due(m)) {
+                match m {
+                    NetMsg::Raft(m) => r.step(m),
+                    NetMsg::Peer(m) => r.step_peer(m),
+                }
+            }
+            if i == 0 && r.is_leader() && faults && rng.chance(1, 3) {
+                token += 1;
+                if token == 1 || r.db().catalog_version() == 0 {
+                    r.propose(Proposal::CreateKeyspace(token, KS.into(), vec![], true, 1));
+                } else {
+                    // No two writes are the same.
+                    let op = BatchOp::Write(WriteOp::Put {
+                        keyspace: KS.into(),
+                        pk: Tuple(vec![Component::U64(token % 5)]),
+                        value: token.to_le_bytes().to_vec(),
+                        keys: None,
+                        cond: None,
+                        ttl_ms: None,
+                    });
+                    r.propose(Proposal::Write(vec![(token, Prepared::new(op, None))]));
+                }
+            }
+            let mut early = Vec::new();
+            r.handle_ready_with(Some(&mut |m| early.extend(m)), None)
+                .unwrap_or_else(|e| panic!("seed {seed}: storage error: {e}"));
+            let out = r.take_output();
+            for e in out.applied {
+                learned += i as u64;
+                let entry = (e.term, e.data);
+                let first = log.entry(e.index).or_insert_with(|| entry.clone());
+                assert_eq!(
+                    *first,
+                    entry,
+                    "seed {seed}: node {} applied another entry at {}",
+                    i + 1,
+                    e.index
+                );
+            }
+            let raft = early.into_iter().chain(out.messages).map(NetMsg::Raft);
+            for m in raft.chain(out.peer_messages.into_iter().map(NetMsg::Peer)) {
+                if !faults || !rng.chance(1, 100) {
+                    net.push((now + rng.range(1, 4), m));
+                }
+            }
+            if i == 0 && r.is_leader() {
+                led_since.get_or_insert(now);
+            }
+        }
+    }
+    let [(voter, _), (learner, _)] = &nodes;
+    assert!(voter.is_leader(), "seed {seed}: no leader at the end");
+    assert_eq!(
+        voter.applied(),
+        learner.applied(),
+        "seed {seed}: the learner did not catch up"
+    );
+    for k in 0..5 {
+        let pk = Tuple(vec![Component::U64(k)]);
+        let value = |r: &Replica| r.db().get(KS, &pk).ok().flatten().map(|r| r.value);
+        assert_eq!(value(voter), value(learner), "seed {seed}: key {k} differs");
+    }
+    (forgot, learned)
 }

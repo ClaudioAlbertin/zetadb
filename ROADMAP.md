@@ -79,7 +79,7 @@ moved to stage 4. Main findings:
   The state machine (the tree) commits without fsync, and checkpoints are
   paced and bounded (R-LAT-3). Repeat the stage 1 write benchmarks.
 
-- **Raft core.** Raft via `raft-rs` (R-IMPL-5), inside a node core that does no
+- **Raft core.** Raft via `raft-rs` (R-IMPL-5; from our own copy since E-0289), inside a node core that does no
   I/O of its own and that the simulator drives.
 - **Simulator.** Deterministic simulation of a whole cluster: network, disks,
   clocks, crashes and partitions (R-VER-2).
@@ -219,14 +219,14 @@ Still to do:
     transfer is one round trip with no conflicts: done (E-0076).
   - Global secondary indexes that stay consistent across ranges (R-DATA-10).
 - **Reads.** Multi-range strong reads, validated by a second pass (R-TXN-9).
-- **Verification.** A strict-serializability checker for cross-range
+- **Verification.** A checker of R-CONS-1 for cross-range
   transactions, with coordinator crashes injected. Today: a model-based
   test of coordinators and recoveries over a faulty network (one range
   per participant, no Raft), and a three-node e2e test that crashes the
   busiest node during transfers, and the ranges simulation over Raft
-  running transfers with coordinators that crash (E-0121). A full
-  strict-serializability checker, beyond balances and outcomes, is still
-  to do.
+  running transfers with coordinators that crash (E-0121), and a checker
+  of what clients see across ranges, beyond balances and outcomes
+  (E-0287).
 - **Simpler alternative.** Compare against one Raft group for the whole
   keyspace, to show the ranges pay for themselves (T-058).
 - **Benchmarks.** W6, and how throughput scales with node count.
@@ -253,8 +253,9 @@ Still to do:
   timestamps and history floors (E-0127), and entries that keep an idle
   range's commit timestamp moving (E-0130), and snapshots that scans
   hold while their pages keep coming (E-0152). Clocks are skewed and
-  drift in the simulators (E-0156). Still to do: the R-CONS-1 checker
-  that allows the R-CONS-7 anomaly.
+  drift in the simulators (E-0156). An R-CONS-1 checker allows the
+  R-CONS-7 anomaly and runs in the range simulator (E-0287). Still to do:
+  two weaknesses found on the way (#116, #117).
 
 - **Snapshots and follower reads.**
   - ~~Closed timestamps~~: done, the resolved timestamp serves (E-0130).

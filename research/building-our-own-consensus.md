@@ -1,6 +1,6 @@
 # Building our own consensus: what Zeta can learn from TigerBeetle, FoundationDB and others
 
-Research note for Zeta, a distributed key-value database in Rust (multi-Raft on raft-rs, one shared fsynced Raft log per node as the only WAL, own LSM, everything under a deterministic simulator, code written by AI agents). Date: 2026-12-17. Consensus changes are human-gated; nothing here is a proposal to merge. Updated 2026-12-16 (later session): section 8 revises scope, verification, effort and risk, and ends with the recommendation of the alternatives research.
+Research note for Zeta, a distributed key-value database in Rust (multi-Raft on raft-rs, one shared fsynced Raft log per node as the only WAL, own LSM, everything under a deterministic simulator, code written by AI agents). Date: 2026-12-17. Consensus changes are human-gated; nothing here is a proposal to merge. Updated 2026-12-16 (later session): section 8 revises scope, verification, effort and risk, and ends with the recommendation of the alternatives research. Updated 2026-12-25: section 9 measures what raft-rs costs Zeta, and so the most a custom core could gain.
 
 ## Method and confidence
 
@@ -161,3 +161,75 @@ Ranked, with the evidence behind each rank.
 | a profile at thousands of ranges per node shows per-group tick cost or allocation in raft-rs dominating after the shared log writer exists | own core, or vendored raft-rs with allocation fixes |
 | leader NIC or message CPU, not fsync, limits a node; or groups with two or more voters per zone ship | simulate and then prototype a delegate (TiKV-style) topology |
 | ReFlex's verified raft-rs port tracks upstream fixes and proves cheap to depend on | adopt the verified port as the pinned revision |
+
+## 9. Update 2026-12-25: how much performance a custom core could gain, measured
+
+The owner asked how much faster Zeta could be with a Raft of its own. Sections 1 and 8 estimated "small; needs a profile". This is the profile. **Answer: at most about 5% of throughput where the replica thread is the limit, and nothing that shows where the disk is.** What would make commits faster lies around the core, and Zeta already owns that part.
+
+### 9.1 Method
+
+- One Mac (M1 Pro, 10 cores), three `zeta-server` processes and the load generator, main at ac6db20, data on a RAM disk. Syncs there cost almost nothing, so batches are small, the Raft core runs as often as it can, and its share is the highest it will be: **this setup favours a custom core**. It says nothing about I/O.
+- `sample` at 1 ms for 6 s on every node. Inlined calls were resolved from debug information, and each sample counted for the innermost frame that belongs to a component. One profile per workload.
+- A microbenchmark of the library alone: three `RawNode`s in one process, driven as `replica.rs` drives them (async ready), with in-memory storage; raft-rs 0.7.0 and master (b7a2521). Beside it a hand-written happy path (terms, progress, quorum commit, fixed headers, shared payload; no elections, conflicts, membership or flow control), a floor that no complete core reaches.
+
+### 9.2 What the library costs
+
+Per commit of one entry, **all three replicas together**, three rounds:
+
+| | raft-rs 0.7.0 | raft-rs master | hand-written happy path |
+|---|---|---|---|
+| core only | 2.1-4.4 us | 2.5-7.3 us | 0.1-0.6 us |
+| with messages encoded and decoded, 1 KiB entry | 6.3-7.1 us | 5.9-7.9 us | 0.2-0.5 us |
+| the same, 32 KiB entry | 11-12 us | 11-13 us | 2.6-4.1 us |
+| the same, 256 KiB entry | 45-61 us | 37-58 us | 14-31 us |
+| allocations (core / with messages) | 17 / 31 | 17 / 31 | 2 / 4 |
+| messages | 8 | 8 | 4 |
+
+So a custom core could be some 10 times cheaper than raft-rs for small entries and 2 to 4 times for large ones, but of a cost of a few microseconds that a whole batch of writes shares. Master is no faster than 0.7.0. An idle group costs 1-3 us per tick for its three replicas, a heartbeat round included: at 10 ticks a second, 10,000 groups would cost 0.1-0.3 of a core, spread over the nodes.
+
+### 9.3 Its share of a real node
+
+Share of the busy time of the replica threads, which run the core:
+
+| Load, 3 nodes | Node | Core | Messages and log entries in protobuf | Applying (engine) | Replica threads busy |
+|---|---|---|---|---|---|
+| W2, 1 KiB, 512 in flight, 50 k/s | leader | 1.5% | 3.1% | 67% | 0.85 core |
+| | follower | 0.7% | 2.0% | 78% | 0.48 core |
+| W2, 1 KiB, 64 in flight, 30 k/s | leader | 4.4% | 2.3% | 52% | 0.35 core |
+| W3, 128 B, 512 in flight, 71 k/s | leader | 1.0% | 0.3% | 76% | 0.76 core |
+| W2, 12 ranges, 50 k/s | one of three, each leading some ranges | 1.6% | 1.0% | 69% | - |
+
+Of a whole node's CPU time, the core is 0.3-1.0% and the protobuf work 0.1-2.6%.
+
+- **Ceiling.** Where the replica thread is close to full (the first and third loads), a core that cost nothing would free 1.3-4.6% of it. The 6.7% of the second load frees a thread that is two thirds idle. Part of the protobuf share is copying the entry into the log, which any core needs.
+- **Latency.** For entries up to 32 KiB, all three replicas' part together is at most 12 us, which is 0.4-1.6% of one log sync on this project's hosts (0.75-2.7 ms, E-0093, E-0097). On a drive with power-loss protection, which may sync in some 50 us **[unverified for Zeta, #44]**, it would be more, but still less than the network and the wake-ups between threads (0.27 ms, E-0093).
+
+**Would fewer messages help?** raft-rs announces each commit in a message of its own, so a lone write takes 8 messages where 4 would do. It has a switch for that (`skip_bcast_commit`: the commit index goes with the next append or heartbeat). Same RAM disk, one range, 1 KiB values, 5 s per run, medians of three interleaved rounds, throughput and p50:
+
+| | W2, 64 in flight | W3, 64 in flight | W2, 512 in flight | W3, 512 in flight |
+|---|---|---|---|---|
+| 3 nodes, as today | 37.9 k (1.6 ms) | 33.9 k (1.6 ms) | 69.0 k (6.6 ms) | 55.2 k (7.7 ms) |
+| 3 nodes, half the messages | 40.1 k (1.5 ms) | 33.7 k (1.6 ms) | 64.4 k (7.6 ms) | 47.5 k (9.3 ms) |
+| 1 node | 64.4 k (1.0 ms) | 59.9 k (1.0 ms) | 93.5 k (5.5 ms) | 89.6 k (5.9 ms) |
+
+No gain at 64 in flight beyond the spread of the runs (W2 34.1-40.2 k against 38.7-40.4 k), and 7-14% less at 512. Why it is slower there was not looked into. Three nodes are well behind one here, but the three share one machine's cores with the load generator, and the core's share above explains almost none of the gap.
+
+### 9.4 What a protocol of our own could add
+
+| Idea | Needs our own core? | For Zeta **[analysis]** |
+|---|---|---|
+| Send before the own fsync, commit without the own disk, apply before persisted, own lease | no | done (E-0036, E-0048); these were the large gains |
+| One heartbeat per pair of nodes; idle ranges that stop ticking | no: TiKV (hibernation) and CockroachDB (both, quiescence **[unverified]**) do it around the core ([tikv.md](tikv.md), [cockroachdb.md](cockroachdb.md)) | the real cost of many ranges is messages and wake-ups (E-0279), not the core: [#87](https://github.com/ClaudioAlbertin/zetadb/issues/87) |
+| Node-level liveness that replaces check-quorum and holds back elections | yes, or a patched raft-rs | CockroachDB measured up to 85% less CPU for *maintaining leases* at scale ([post](https://www.cockroachlabs.com/blog/distributed-database-leader-leases)); Zeta's ranges per node are far below that |
+| Out-of-order acknowledgement and commit ([PolarFS](https://www.cs.purdue.edu/homes/csjgwang/CloudNativeDB/PolarFSVLDB18.pdf): half the latency, twice the bandwidth, on RDMA) | yes | little: a node's ranges share one log stream, so a later entry is never durable before an earlier one |
+| One round trip for writes that commute (CURP, Nezha) | a different protocol, and different clients | saves a round trip between nodes; the only large latency gain on this list, across zones at most. No need measured |
+
+Nobody seems to have published a gain from replacing one Raft library by another. The gains found are from the layer around the core: etcd's asynchronous storage writes (29% less latency, 73% more peak throughput, [etcd-io/raft#8](https://github.com/etcd-io/raft/pull/8)), which Zeta has had since E-0048. CockroachDB saw no change in latency from taking up optimisations of the core itself ([cockroach#89632](https://github.com/cockroachdb/cockroach/pull/89632)). The search was not exhaustive.
+
+### 9.5 Recommendation
+
+1. **Do not write our own core for performance.** R-IMPL-5 asks for a benchmark or profile that shows the library causing real problems; this one shows the opposite. Section 8.3's cost (weeks, and every line human-gated) would buy at most 5%.
+2. **raft-rs being unmaintained is the better argument,** and it is about safety: see [raft-rs.md](raft-rs.md) §3c. The proportionate answer is a vendored copy with the fixes we need (option B), which costs days, keeps the simulator's results and leaves the way to our own core open. *Done the same day (E-0289).*
+3. **For speed, work around the core:** applying is 52-85% of the replica threads' work ([#23](https://github.com/ClaudioAlbertin/zetadb/issues/23), [#24](https://github.com/ClaudioAlbertin/zetadb/issues/24)), then the log's sync ([#32](https://github.com/ClaudioAlbertin/zetadb/issues/32)) and the cost of many ranges (#87).
+
+**What would reopen this:** a profile in which the core and its messages take over 15% of a thread that limits throughput, on a device whose sync takes under about 20 us, or at thousands of ranges per node after heartbeats are coalesced; or a design for node-level liveness that a patched raft-rs cannot carry.

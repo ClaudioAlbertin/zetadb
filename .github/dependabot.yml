@@ -12,6 +12,10 @@ updates:
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # raft-rs's tests rely on the hash function of version 1 (E-0289).
+      - dependency-name: rustc-hash
+        update-types: [version-update:semver-major]
   - package-ecosystem: gomod
     directory: /clients/go
     schedule:
