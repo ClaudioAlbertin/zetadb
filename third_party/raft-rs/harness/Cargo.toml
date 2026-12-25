@@ -1,0 +1,29 @@
+[package]
+name = "harness"
+version = "0.1.0"
+authors = ["The TiKV Project Developers"]
+license = "Apache-2.0"
+keywords = []
+repository = "https://github.com/pingcap/raft-rs/harness"
+description = "A testing harness for Raft."
+categories = []
+edition = "2018"
+publish = false
+
+[features]
+default = ["raft/default-logger"]
+# Enable failpoints
+failpoints = ["fail/failpoints"]
+
+# Make sure to synchronize updates with Raft.
+[dependencies]
+raft = { path = "..", default-features = false }
+raft-proto = { path = "../proto" }
+fail = { version = "0.4", optional = true }
+rand = "0.9.3"
+slog = "2.2"
+
+[dev-dependencies]
+rustc-hash = "1.1"
+lazy_static = "1"
+regex = "1"

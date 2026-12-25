@@ -1751,7 +1751,7 @@ async fn founders_that_start_late_still_found_the_cluster() {
 
 /// A node that still waits for the other founders keeps a link that a peer
 /// opened already, and serves it once it has started. It closed it before, so
-/// nodes that started together lost connections (E-0292).
+/// nodes that started together lost connections (#93).
 // spec: R-REPL-4a, R-WIRE-1
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_opened_while_a_node_starts_is_kept() {

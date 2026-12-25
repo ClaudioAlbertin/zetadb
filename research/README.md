@@ -73,11 +73,11 @@ Design proposals built on these notes live in
 
 | Note | Subject | Updated |
 |---|---|---|
-| [raft-rs.md](raft-rs.md) | raft-rs, the Raft library Zeta uses; main-branch activity and open correctness issues | 2026-12-16 |
+| [raft-rs.md](raft-rs.md) | raft-rs, the Raft library Zeta uses; main-branch activity and open correctness issues; its measured cost | 2026-12-25 |
 | [openraft.md](openraft.md) | openraft, the main Rust alternative | 2026-12-16 |
 | [rust-consensus-crates.md](rust-consensus-crates.md) | The Rust field around raft-rs and openraft: noraft, OmniPaxos, Ursula, newcomers; verification findings in both big libraries | 2026-12-16 |
 | [raft-implementations.md](raft-implementations.md) | etcd/raft, hashicorp/raft, Dragonboat, Ratis, NuRaft, Redpanda's and CockroachDB's Raft; what a Zeta-owned core should copy | 2026-12-16 |
-| [building-our-own-consensus.md](building-our-own-consensus.md) | What writing our own replication would take, and gain; scope, verification, effort; consensus-library recommendation | 2026-12-16 |
+| [building-our-own-consensus.md](building-our-own-consensus.md) | What writing our own replication would take, and gain; scope, verification, effort; consensus-library recommendation; what raft-rs costs, measured | 2026-12-25 |
 | [chained-raft.md](chained-raft.md) | "Chained Raft": relays, delegates, pull-based and pipelined replication (PigPaxos, TiKV follower replication, MongoDB, Ratis, BW-Raft, HotStuff) | 2026-12-16 |
 | [consensus-paxos-family.md](consensus-paxos-family.md) | Multi-Paxos, Flexible Paxos, Mencius, Compartmentalized Paxos, VSR | 2026-12-17 |
 | [consensus-leaderless.md](consensus-leaderless.md) | EPaxos, Atlas, Tempo, Accord, Fast Paxos, CURP, Gryff | 2026-12-17 |

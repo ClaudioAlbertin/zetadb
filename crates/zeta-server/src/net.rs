@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc as smpsc};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use protobuf::Message as _;
+use prost::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
@@ -129,7 +129,7 @@ pub(crate) async fn dial_peer(addr: &str) -> std::io::Result<TcpStream> {
 
 /// Dial `addr` and send `hello` at once, not with the first message: a peer
 /// that is still starting keeps the link only once it knows that it is one
-/// (E-0292).
+/// (#93).
 async fn open_link(addr: &str, hello: &[u8]) -> std::io::Result<TcpStream> {
     let mut s = dial_peer(addr).await?;
     s.write_all(hello).await?;
@@ -272,13 +272,7 @@ fn clock_jump(ahead: u64) {
 fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
     use ipb::replica_message::Kind;
     let (range, kind) = match m {
-        PeerMsg::Raft(r, m) => (
-            r,
-            Kind::Raft(Bytes::from(
-                m.write_to_bytes()
-                    .expect("encoding a raft message into memory cannot fail"),
-            )),
-        ),
+        PeerMsg::Raft(r, m) => (r, Kind::Raft(Bytes::from(m.encode_to_vec()))),
         PeerMsg::Peer(r, m) => (r, Kind::Peer(m)),
         PeerMsg::Leads(l) => (0, Kind::Leads(l)),
     };
@@ -471,7 +465,7 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, first: Option<Firs
                 }
                 use ipb::replica_message::Kind;
                 let input = match m.kind {
-                    Some(Kind::Raft(b)) => RaftMessage::parse_from_bytes(&b)
+                    Some(Kind::Raft(b)) => RaftMessage::decode(&b[..])
                         .map(|m| Input::Raft(range, m))
                         .ok(),
                     Some(Kind::Peer(p)) => Some(Input::Peer(range, p)),
@@ -594,7 +588,7 @@ mod tests {
     }
 
     /// A link says hello at once, before there is a message for the peer: one
-    /// that is still starting keeps it for that (E-0292).
+    /// that is still starting keeps it for that (#93).
     // spec: R-WIRE-1
     #[tokio::test]
     async fn a_link_says_hello_without_traffic() {

@@ -64,7 +64,7 @@ jobs:
               ! matches '^docs/cluster\.md$'; then
               code=false
             fi
-            matches '^(crates/zeta-(core|replica|proto)/|\.cargo/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/(test-scaled|ramdisk)\.sh$|scripts/protoc-compat|\.github/(workflows/checks\.yml$|actions/))' || engine=false
+            matches '^(crates/zeta-(core|replica|proto)/|third_party/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/(test-scaled|ramdisk)\.sh$|\.github/(workflows/checks\.yml$|actions/))' || engine=false
             matches '(^|/)Cargo\.(toml|lock)$|^\.github/(deny\.toml|workflows/checks\.yml)$' || dependencies=false
           fi
           printf '%s\n' "code=$code" "engine=$engine" "dependencies=$dependencies" | tee -a "$GITHUB_OUTPUT"

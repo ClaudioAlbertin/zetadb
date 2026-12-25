@@ -8,6 +8,10 @@
 
 ## How to write entries
 
+- Write one only for something that matters beyond its change and is recorded
+  nowhere else: how a decision in the spec was reached, a benchmark or
+  experiment result, an insight or dead end, or a reversal. Many changes don't
+  need one.
 - Entries are **append-only** and newest last. Never rewrite history. If an
   entry turns out to be wrong, add a new entry that says so and links back.
   The one exception: the owner may ask for an entry to be rewritten or
@@ -8606,30 +8610,122 @@ too rare here, and `sim.rs` tests that case.
 simulator tests. Nothing detects a clock beyond it, so the fallback that
 R-HA-2 asks for then does not exist (#118).
 
-## E-0292 · 2026-12-25 · Discovery · Nodes that started together closed each other's links
+## E-0288 · 2026-12-25 · Experiment · A Raft of our own would not make Zeta faster
 
-Affects: R-REPL-4a, R-OBS-2, R-WIRE-1. Follows E-0114, E-0247, E-0259.
+Affects: R-IMPL-5, which stands. Details: `research/building-our-own-consensus.md` §9.
 
-When three nodes founded a cluster together, some logged `lost the connection
-to a node` a second later (#93), in 12 of 20 tries on one machine, and in none of
-20 since the fix. The guess
-was a listener that goes away. It does not: the node uses one listener from
-the start.
+The owner asked how much performance a custom Raft could bring, as raft-rs is
+hardly maintained. R-IMPL-5 allows one if a profile shows the library causing
+real problems. None had been made of the library itself.
 
-- **The cause.** A founder goes on once it sees that all have recorded that they
-  are founders. It asks again after a pause that grows to a second, so one of
-  them learns it first and links to the others while they still wait. A waiting
-  node accepted the link, but only to answer a probe on it: it closed the
-  connection when the first frame was something else, or after two seconds.
-- **Why a second later.** The hello went out with the first message, an election's,
-  about a second after connecting. By then the link counted as standing, so its
-  loss was logged, and that first message was lost with it.
-- **Now the waiting node keeps the link** and serves it once it has started. What
-  the peer sends meanwhile waits in the socket. At most 64 are kept, since a peer
-  may restart many times while a founder is missing.
-- **The hello goes out at once.** A waiting node cannot tell a silent connection
-  from a stray one, and closes both after two seconds.
-- **A client that connects is still turned away** during this time: it does
-  better to try another node than to wait for one that may not start for long. A
-  request that another node forwards comes after a hello, so it now waits, up to
-  its deadline.
+**Measured** on a RAM disk, where syncs cost almost nothing and the library's
+share is the highest it can be. In three nodes under W2 and W3, raft-rs and the
+protobuf encoding of its messages take 0.5-7% of the replica threads' work, and
+under 5% where such a thread is near its limit. That is the most a core that costs
+nothing could give back. Applying takes 52-85%. A commit costs the library 2-4 us
+over all three replicas, shared by all the writes in its entry, against
+0.75-2.7 ms for a log sync.
+
+**Dead ends.**
+- raft-rs's master branch costs the same as 0.7.0.
+- Halving the messages per commit (`skip_bcast_commit`) gained nothing at 64
+  requests in flight and lost 7-14% at 512.
+
+**What stays true** is that raft-rs is a risk to correctness: fixes do not land,
+and one of its open bugs reaches Zeta. A range's only voter sends entries in a term
+that it could forget in a crash, so a learner beside it can come to hold different
+data (#132). That argues for a vendored copy with fixes (#61), not for a new
+implementation.
+
+## E-0289 · 2026-12-25 · Decision · Zeta builds raft-rs from its own copy
+
+Affects: R-IMPL-5 (the choice of library stands), `third_party/raft-rs`.
+
+The owner chose this after E-0288. A fix that raft-rs does not merge, or merges
+and does not release, can now reach Zeta. The last release, 0.7.0, is of 2023.
+
+**The base is master** at `b7a2521`, not 0.7.0: it holds three years of fixes,
+costs the same (E-0288), and new fixes are written against it. Zeta needed no
+change to build on it. The first commit holds the files as they were upstream, so
+the history of the directory is the list of our changes.
+
+**Its tests came along** and are part of the workspace, so the quick tier runs
+them, a few seconds in all. Benchmarks and examples did not.
+
+**Kept: the rust-protobuf codec, and `protobuf-build` 0.14** where master asks for
+0.16. From 0.15 on, that crate compiles protoc from C++ source
+(`protobuf-src`), used or not, which adds minutes to a clean build. We have a
+protoc already (E-0035). The `prost-codec` feature does not build this way, and
+nothing uses it. Moving to it would drop rust-protobuf 2 and its advisory (E-0041).
+
+**Only what Zeta can reach is fixed.** Of the bugs known to be open upstream:
+
+| raft-rs issue | In Zeta |
+|---|---|
+| 613: a lone voter sends entries of a term it could forget | reachable |
+| 611: a leader applies its own removal | handled in `Replica` (E-0186) |
+| 615: a late snapshot removes acknowledged entries | `Replica` drops such snapshots; no test yet |
+| 616: a snapshot asked for at an uncommitted index | asks only from an index it applied |
+| 610: an election between persisting and applying a snapshot | both happen in one step |
+| 609: a removed node is told to campaign | only a server started alone does so |
+| 595: a ReadIndex message without entries | no node sends one |
+
+**The cost:** advisories name crates by where they come from, so `cargo deny` may
+no longer report one against `raft` itself. Watch upstream's issues instead (#61).
+
+**`fxhash` became `rustc-hash`:** the audit reports unmaintained crates only where
+our workspace depends on them directly, which it does now (RUSTSEC-2025-0057). It is
+version 1, which has the same hash function. raft-rs lists members in the order of its
+hash maps, and with version 2 its own tests fail on another order. Zeta does not
+depend on it.
+
+## E-0290 · 2026-12-25 · Fix · A range's only voter sends nothing of a term it could forget
+
+Affects: R-REPL-5 (new), `third_party/raft-rs/src/raw_node.rs`. raft-rs issue 613, #132.
+
+A leader's messages leave before its own log write, which is safe because its
+term and vote are durable: it wrote them before it asked for votes. A range's
+only voter asks nobody. It wins in the step that starts the election, so its
+entries could reach a learner first. After a crash it led the same term again and
+put other entries at the same indexes. The learner kept the old ones, and
+Raft compares only index and term, so nothing noticed. It takes a replication
+factor of 1, and a replica being added or moved.
+
+**The fix is in our copy of raft-rs**, not in `Replica`: only the library knows
+which ready first carries a new term or vote. Until that one is
+persisted, a leader's messages wait for the log like a follower's. Leaders that
+others elected never wait, so ranges of two voters or more send as before.
+
+**The simulator could not see it:** every simulated range had three voters or
+more. A simulation of one voter and a learner does now. It found nothing until
+only the voter's disk was slow: with both slow, the learner's answers came too late
+for the voter to have anything to send in time. Without the fix, 6 of 40 seeds fail.
+
+## E-0291 · 2026-12-25 · Decision · raft-rs's messages are encoded with prost
+
+Affects: `third_party/raft-rs`, the Raft log's records, R-IMPL-4. Ends E-0035 and
+the first advisory of E-0041.
+
+The owner chose this. raft-rs used rust-protobuf 2, which is no longer maintained
+and can recurse without bound on a crafted message, on the path that parses what
+peers send. `prost` stops at 100 levels, and Zeta's own protocol uses it already.
+rust-protobuf, `protobuf-build` and `scripts/protoc-compat` are gone, and so is
+the other codec: one is enough for a copy that only Zeta uses.
+
+**Not raft-rs's own prost feature as it is:**
+- It makes `bytes` fields `Vec<u8>`, so each clone of an entry, into the log,
+  a message and the apply, would copy its data. They stay `Bytes`.
+- Its accessors panic on an enum value they do not know, so one bad frame from a
+  peer would stop the node. They read the default, as rust-protobuf's did: for a
+  message's type, one that Raft refuses.
+- Its build compiles protoc from C++ source (E-0289). Ours calls `prost-build`.
+
+**The log's records are the same byte for byte.** That took `packed = false` on the
+lists of a configuration's members, which prost would pack. Messages between nodes hold
+the same bytes in another order, which either side reads. A test compares both with
+what rust-protobuf wrote.
+
+**Speed**, in memory, one append: encoding takes 107 -> 82 ns and decoding
+140 -> 101 ns with an entry of 128 bytes, 798 -> 711 and 1572 -> 1280 ns with 16
+of 1 KiB, and the same as before with 256 KiB. Too little to see in a benchmark of Zeta
+(E-0288).

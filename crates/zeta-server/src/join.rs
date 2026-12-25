@@ -387,7 +387,7 @@ async fn every_founder(cfg: &Config, mine: &Founding) -> Result<(), Error> {
 
 /// A link that another node opened before this one was ready to serve it: the
 /// other learned first that all founders are, say. It is served once this node
-/// has started, and what was sent on it waits in the socket (E-0292).
+/// has started, and what was sent on it waits in the socket (#93).
 pub(crate) struct EarlyLink {
     pub(crate) stream: TcpStream,
     pub(crate) from: SocketAddr,
@@ -395,7 +395,8 @@ pub(crate) struct EarlyLink {
     pub(crate) hello: First,
 }
 
-/// How many early links are kept; any more are closed, and dialed again.
+/// How many early links are kept; any more are closed, and dialed again. A peer
+/// may restart many times while a founder is missing.
 pub(crate) const EARLY_LINKS: usize = 64;
 
 /// Wait for `until`, answering peers' probes with `reply` meanwhile, and

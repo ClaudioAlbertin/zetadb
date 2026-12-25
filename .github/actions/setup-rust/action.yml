@@ -1,7 +1,7 @@
 name: Set up Rust and protoc
 description: >-
   Installs the toolchain pinned in rust-toolchain.toml, protoc (needed by
-  raft-proto and zeta-proto; see scripts/protoc-compat) and a cargo cache.
+  raft-proto and zeta-proto) and a cargo cache.
 runs:
   using: composite
   steps:
