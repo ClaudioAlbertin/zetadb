@@ -1,4 +1,4 @@
-name: Board
+name: Issue board
 
 # The issue board starts agents, and says when one needs the owner (E-0274,
 # E-0276):
@@ -29,6 +29,7 @@ env:
 
 jobs:
   start:
+    name: Start an agent
     if: >-
       github.event.action == 'status_changed' &&
       github.event.status.name == 'In progress' &&
@@ -44,6 +45,7 @@ jobs:
           gh issue edit "$NUMBER" --add-label agent
 
   hand-over:
+    name: Hand over to the owner
     if: >-
       github.event.action == 'labeled' &&
       (github.event.label.name == 'needs-you' || github.event.label.name == 'needs-review') &&

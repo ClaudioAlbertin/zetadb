@@ -2054,7 +2054,7 @@ flowchart LR
   conditions on a few cells in each range, and read all of them in one
   snapshot, on three nodes and on five. Messages carry the sender's clock
   here, as the server's do (R-TXN-7). The serializability checker finds one
-  order for all they saw, but for the R-CONS-7 anomaly (E-0286).
+  order for all they saw, but for the R-CONS-7 anomaly (E-0287).
 - Bulk operations (R-API-8, E-0282), in runs of their own, with three nodes
   or with replicas that move: one more client per range sends batches and range
   deletes, each again until it is answered. Some answers are lost after the
@@ -2109,6 +2109,12 @@ request only, `scripts/test-extended.sh`, which reruns the randomized
 tests on fresh seed ranges for `HOURS`. The accelerated soak (R-PERF-3)
 has no script yet.
 
+**CI** (E-0286): `.github/workflows/checks.yml` splits the two tiers into
+checks that `main` requires: Code quality (`scripts/lint.sh`), Tests
+(`scripts/test.sh`), three of the scaled tests (`scripts/test-scaled.sh`
+with a group), and Security & licenses (cargo-deny). A check that a pull
+request cannot affect is skipped.
+
 ## 7. Build and run
 
 - Toolchain pinned in `rust-toolchain.toml`.
@@ -2120,7 +2126,7 @@ has no script yet.
 - Kubernetes: the image is `deploy/Dockerfile` (`docker build -f
   deploy/Dockerfile -t zeta:dev .`), distroless (glibc and libgcc, no
   shell), the chart `deploy/helm/zeta`. CI publishes both to ghcr.io
-  (`.github/workflows/image.yml`). The
+  (`.github/workflows/release-image.yml`). The
   chart has one StatefulSet in parallel pod management, a headless Service
   that publishes pods before they are ready (for peers), a client Service,
   and a PodDisruptionBudget of one. Each pod derives its id and peers from

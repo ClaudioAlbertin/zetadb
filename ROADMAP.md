@@ -226,7 +226,7 @@ Still to do:
   busiest node during transfers, and the ranges simulation over Raft
   running transfers with coordinators that crash (E-0121), and a checker
   of what clients see across ranges, beyond balances and outcomes
-  (E-0286).
+  (E-0287).
 - **Simpler alternative.** Compare against one Raft group for the whole
   keyspace, to show the ranges pay for themselves (T-058).
 - **Benchmarks.** W6, and how throughput scales with node count.
@@ -254,7 +254,7 @@ Still to do:
   range's commit timestamp moving (E-0130), and snapshots that scans
   hold while their pages keep coming (E-0152). Clocks are skewed and
   drift in the simulators (E-0156). An R-CONS-1 checker allows the
-  R-CONS-7 anomaly and runs in the range simulator (E-0286). Still to do:
+  R-CONS-7 anomaly and runs in the range simulator (E-0287). Still to do:
   two weaknesses found on the way (#116, #117).
 
 - **Snapshots and follower reads.**
