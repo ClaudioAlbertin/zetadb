@@ -154,8 +154,9 @@ Stop and get explicit human approval before any of these:
 **Until the first release**, changes to the on-disk format or the wire
 protocol, and any other backwards-incompatible change, are approved in
 advance: Zeta has never been released or deployed, so no data or client
-depends on the old forms. Still keep each one in its own commit. The other gates above still apply. Remove this
-paragraph at the first release.
+depends on the old forms. Still keep each one in
+its own commit. The other gates above still apply. Remove this paragraph at
+the first release.
 
 ## Engineering rules (from SPEC §4, §9 and §10)
 
