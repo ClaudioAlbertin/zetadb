@@ -8563,3 +8563,45 @@ Dependabot's pull requests merged seconds after they opened, before CI ran
 - **Skipped as before or more:** scaled tests unless the engine, replication or
   protocol changes; code checks on documents alone; the audit unless
   dependencies change. All of them run weekly.
+
+## E-0287 · 2026-12-24 · Discovery · What the check across ranges found
+
+Affects: R-CONS-1, R-CONS-7, R-TXN-7, R-VER-3, R-HA-2b.
+
+The range simulator now checks R-CONS-1 across ranges. Records carry
+versions, and every value names the transaction that wrote it, so what clients saw gives
+the order directly, as in Elle, and no search is needed. Real time counts
+between accesses that share a range, which permits exactly the anomaly of
+R-CONS-7. With clocks up to 250 ms apart, 60 of 512 runs had that anomaly
+and none had a violation.
+
+**Clocks must travel with messages.** The simulator's messages carried no
+clock, though the server's do (R-TXN-7). Without it the new check failed on
+seeds 7 and 9: a write after an acknowledged cross-range transaction, to
+another record of one of its ranges, committed below it, and a snapshot had
+the write without the transaction. The load on cells now stamps messages.
+The other tests do not, so that their seeds replay unchanged.
+
+**The code still allows that order (#117).** A participant learns the
+commit timestamp when it resolves its part, after the acknowledgement. What
+hides it is that nodes pull each other's clocks forward all the time. A lost
+or late message leaves a gap. Strong reads cannot see it, as they meet the
+locks, and a condition on a record of the first transaction orders the two.
+Ways out: widen R-CONS-7, or have the coordinator tell the ranges whose
+clocks are behind the commit timestamp before it acknowledges.
+
+**A strong `get_many` over several requests can be stale (#116).** Found by
+reading the code, and reproduced on one `Db`: transaction T prepared x at
+105, and commits at 200 in another range. A first request that does not ask
+for x reads at 110. The second waits for T's lock, then reads x as of 110:
+the value before T, though T was acknowledged before the read began. Neither
+simulator runs such reads.
+
+**Planted bugs.** Snapshots at a different timestamp in each range, and
+strong reads served by any replica, both fail within two seeds. Strong reads by
+whoever thinks it leads, without a lease, passed 16 seeds: an old leader is
+too rare here, and `sim.rs` tests that case.
+
+**The drift bound.** SPEC now states the 1% that E-0156 suggested and the
+simulator tests. Nothing detects a clock beyond it, so the fallback that
+R-HA-2 asks for then does not exist (#118).

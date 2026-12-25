@@ -27,6 +27,9 @@ yet keep data in it that exists nowhere else.
 - **Two ports**: 7400 for clients and peers (one framed protocol for
   both), and the admin endpoint on the client port plus 1000 (8400),
   for health checks, metrics and a status page.
+- **A clock that runs at the right speed**, within 1% of real time, as any
+  ordinary machine's does. Strong reads rely on it, and nothing detects a
+  clock that is further off. Clocks of different nodes need not agree.
 
 Zeta is designed to need no tuning. What requests may take in memory is
 limited, and so is the log each range keeps in memory

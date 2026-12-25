@@ -22,7 +22,7 @@
 //!   refuses votes for `election_ticks` ticks (check-quorum), so no other
 //!   leader can exist before `s + election_ticks`. The lease runs to
 //!   `s + election_ticks - LEASE_MARGIN_TICKS`, assuming tick rates differ by
-//!   less than the margin (bounded clock-rate drift, SPEC §6.1).
+//!   less than the margin (each within 1% of real time, R-HA-2b).
 //! - A replica that just started has forgotten which leader it acknowledged,
 //!   so it refuses votes for its first `election_ticks` ticks.
 //! - Ticks measure **real time**. If the node's thread stalls (a slow fsync,
