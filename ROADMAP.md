@@ -15,7 +15,7 @@ deterministic simulation, grows with the code from the start.
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
 | 3 | Multiple ranges, timestamps and transactions | mostly done (2026-12-18): fixed ranges, routing, cross-range transactions, the meta range; splits to do |
-| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; the read-mode gaps of T-066 to do |
+| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; the checker for the R-CONS-7 anomaly and server push for change feeds to do |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
 
@@ -260,11 +260,12 @@ Still to do:
   - ~~Closed timestamps~~: done, the resolved timestamp serves (E-0130).
   - Follower reads in the `session`, `bounded` and `as_of` modes
     (R-CONS-3..6): mostly done (E-0139), on the wire, tested end to end,
-    and checked in every mode by the range simulator under faults;
+    and checked in every mode by both simulators under faults, in the
+    single-range one by the linearizability checker too (E-0283);
     idle ranges read at followers are advanced every 200 ms (E-0154);
-    reads go to the client's zone once it names it (E-0155); the rest
-    of T-066 remains (the single-range simulator, the leader's fallback
-    on `SnapshotExpired`, a lagging follower).
+    reads go to the client's zone once it names it (E-0155).
+    Left out: the client does not find its own zone, and reports a read's
+    timestamp for a scan page and the session, not for each `get`.
   - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
     at the first page's timestamp (E-0128).
 - **Change data capture** (E-0131): a state feed, the current state then
