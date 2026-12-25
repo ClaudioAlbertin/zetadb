@@ -8754,3 +8754,45 @@ a good part of the time (#150). R-LAT-4 now says so. The policy is unchanged
 here, since a better one has to be measured. A model of the disk must let one
 thread flush while another compacts, and install a merge only when it is
 written. A first one did neither, and showed stalls that a node would not have.
+
+## E-0293 · 2026-12-26 · Discovery · The rest of an idle replica thread's wait for the log's lock
+
+Affects: the log's handles, replica threads.
+
+A second look at an idle node with 256 ranges (E-0279), after a review of the code
+by another model. Half of what its replica threads were seen doing was still
+waiting for the lock of the log that all ranges share, to ask for things that only
+the asking range changes.
+
+- **A handle now knows more without the lock:** the term of the last entry, which
+  raft-rs asks for on every pass and message; the replica held; which
+  change its members reflect, and whether a swap is under way; and the writer.
+- **A flush with nothing to do takes no lock.** A replica flushes after every
+  message, a heartbeat's answer included. It still locks while a compaction's
+  record is on its way to the disk or the segment is full.
+- **Smaller:** a leader asks whether it may start a read round only when it wants
+  to; a pass looks through the queued writes only if there are any, and its loop
+  over the ranges reads the clock once rather than per range while no request
+  waits.
+
+CPU time of an idle node, three on one Mac with 10 replica threads, data on a RAM
+disk, both builds running side by side:
+
+| Ranges | Before | After |
+|---|---|---|
+| 12 | 2.8% of a core | 2.9%, no difference |
+| 64 | 3.8% | 3.3% |
+| 256 | 15.5% | 12.3% |
+
+The figures move by up to a factor of two with what else the Mac does, so only
+builds measured side by side compare.
+
+Tried and dropped:
+
+- **Sending the report of a follower's storage debt inside its answer to a
+  heartbeat.** It costs slightly more: only a third of the answers were ready in
+  the same pass. The others waited for the log write under way, any range's, so
+  the report went by itself.
+- **Letting an answer that wrote nothing wait only for its own range's writes,**
+  with and without the above. No measurable difference (8.5% to 8.7%), so not
+  worth a change to when a replica may answer.

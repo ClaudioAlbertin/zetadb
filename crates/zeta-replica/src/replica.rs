@@ -2258,18 +2258,20 @@ impl Replica {
         if newest.is_none_or(|t| t + election <= self.ticks) {
             self.renewing = false;
         }
-        // raft-rs silently drops ReadIndex requests until the leader has
-        // committed an entry in its own term: wait for that.
-        let can_read = self.is_leader() && self.node.raft.commit_to_current_term();
         if self.node.raft.lead_transferee.is_some() {
             self.revoke_lease_for_transfer();
         }
-        let renew = can_read
-            && !self.renewing
+        let renew = !self.renewing
             && self.transfer_term != self.term()
             && self.node.raft.lead_transferee.is_none()
             && (self.lease.term != self.term() || self.lease.until <= self.ticks + election / 2);
-        if can_read && (!self.new_reads.is_empty() || renew) {
+        // raft-rs silently drops ReadIndex requests until the leader has
+        // committed an entry in its own term: wait for that. Asked last, as
+        // it may take the log's lock, which all of the node's ranges share.
+        if self.is_leader()
+            && (!self.new_reads.is_empty() || renew)
+            && self.node.raft.commit_to_current_term()
+        {
             let ctx = self.next_read_ctx;
             self.next_read_ctx += 1;
             self.renewing = true;
@@ -2507,7 +2509,6 @@ impl Replica {
     /// or installed a snapshot; [`Replica::persisted`], which bounds what
     /// the state machine may make durable, still waits for the fsync.
     fn poll_persisted(&mut self) -> io::Result<()> {
-        // Asking takes the log's lock, which all of the node's ranges share.
         if self.awaited_job().is_none() {
             return Ok(());
         }

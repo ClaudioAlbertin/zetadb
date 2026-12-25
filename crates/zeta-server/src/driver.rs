@@ -105,6 +105,8 @@ struct Driver {
     /// Each range's writes waiting to be proposed together, and their
     /// bytes.
     batches: Vec<(Batch, usize)>,
+    /// Whether any of `batches` may hold a write.
+    batched: bool,
     /// Whether this thread maintains the store (freezes and checkpoints),
     /// and when next: it locks every range, so not on every pass. One
     /// thread does, thread 0.
@@ -344,6 +346,7 @@ impl Driver {
             waiting: HashMap::new(),
             next_token: 1,
             batches: (0..cfg.all_ranges()).map(|_| (Vec::new(), 0)).collect(),
+            batched: false,
             thread,
             maintains: thread == 0,
             // Maintaining stops every thread, so with several it waits
@@ -1070,6 +1073,7 @@ impl Driver {
         let t = self.token(waiter);
         let (batch, batch_bytes) = &mut self.batches[range as usize];
         batch.push((t, op));
+        self.batched = true;
         *batch_bytes += bytes;
     }
 
@@ -1083,6 +1087,9 @@ impl Driver {
     }
 
     fn flush_batches(&mut self) {
+        if !std::mem::take(&mut self.batched) {
+            return;
+        }
         for r in 0..self.batches.len() as u32 {
             self.flush_batch(r);
         }
@@ -1118,6 +1125,7 @@ impl Driver {
         } = self;
         let mut debt: Option<Debt> = None;
         *first_job = None;
+        let began = Instant::now();
         for (range, mut x) in store.replicas_mut() {
             let mut send = |msgs: Vec<RaftMessage>| {
                 for m in msgs {
@@ -1127,8 +1135,13 @@ impl Driver {
                 }
             };
             // Each entry's replies leave as soon as it is applied.
-            // What is found committed below is known to be from here on.
-            let committed = Instant::now();
+            // What is found committed below is known to be from here on. No
+            // clock is read for each range while nobody waits for an answer.
+            let committed = if waiting.is_empty() {
+                began
+            } else {
+                Instant::now()
+            };
             let answer = |result, taken| Answer {
                 result,
                 times: Times {

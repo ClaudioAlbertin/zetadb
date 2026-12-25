@@ -709,9 +709,11 @@ node (`LogStore`) shared by all Raft groups:
 
 - Records carry a group id. Each group reads and appends through its own
   `RaftLog` handle, and one flush makes every group's appends durable.
-- What a replica asks on every pass (its last index, its compaction point,
-  its log's size, whether the log is past its limit) its handle reads
-  without the store's lock (`Bounds`, E-0279).
+- What a replica asks on every pass its handle reads without the store's
+  lock (`Summary`, E-0279, E-0293): its last index and that entry's term, its
+  compaction point, its log's size, which replica it is, which change its
+  members reflect and whether a swap of two is under way, and whether the log is
+  past its limit. A flush with nothing to do takes no lock either.
 - A segment is deleted once no group needs an entry in it.
 - Which replica of the group the node holds, and whether it was deleted, is
   a record too (`KIND_REPLICA`, E-0251), restated in every segment. One that
