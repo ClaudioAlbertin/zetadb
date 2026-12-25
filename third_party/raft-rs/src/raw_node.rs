@@ -300,6 +300,9 @@ pub struct RawNode<T: Storage> {
     records: VecDeque<ReadyRecord>,
     // Index which the given committed entries should start from.
     commit_since_index: u64,
+    // Zeta: number of the last Ready that changed the term or the vote, and is
+    // not known to be persisted. 0 if there is none.
+    unpersisted_vote: u64,
 }
 
 impl<T: Storage> RawNode<T> {
@@ -315,6 +318,7 @@ impl<T: Storage> RawNode<T> {
             max_number: 0,
             records: VecDeque::new(),
             commit_since_index: config.applied,
+            unpersisted_vote: 0,
         };
         rn.prev_hs = rn.raft.hard_state();
         rn.prev_ss = rn.raft.soft_state();
@@ -515,6 +519,7 @@ impl<T: Storage> RawNode<T> {
         if hs != self.prev_hs {
             if hs.vote != self.prev_hs.vote || hs.term != self.prev_hs.term {
                 rd.must_sync = true;
+                self.unpersisted_vote = self.max_number;
             }
             rd.hs = Some(hs);
         }
@@ -552,7 +557,14 @@ impl<T: Storage> RawNode<T> {
 
         // Leader can send messages immediately to make replication concurrently.
         // For more details, check raft thesis 10.2.1.
-        rd.is_persisted_msg = raft.state != StateRole::Leader;
+        //
+        // Zeta: but only once its term and vote are persisted. Those of a leader
+        // that others voted for are, as it asked for the votes after persisting
+        // them. A lone voter wins at once, though. If it sent entries and then
+        // crashed, it could lead the same term again and put other entries at
+        // the same indexes, while a learner keeps the first ones
+        // (https://github.com/tikv/raft-rs/issues/613).
+        rd.is_persisted_msg = raft.state != StateRole::Leader || self.unpersisted_vote != 0;
         rd.light = self.gen_light_ready();
         self.records.push_back(rd_record);
         rd
@@ -624,6 +636,9 @@ impl<T: Storage> RawNode<T> {
     /// [`Self::has_ready`] and [`Self::ready`] should be called later to handle further
     /// updates that become valid after ready being persisted.
     pub fn on_persist_ready(&mut self, number: u64) {
+        if self.unpersisted_vote <= number {
+            self.unpersisted_vote = 0;
+        }
         let (mut index, mut term) = (0, 0);
         let mut snap_index = 0;
         while let Some(record) = self.records.front() {

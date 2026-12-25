@@ -1297,6 +1297,14 @@ The system tolerates, with no data loss:
     later take up a newer replica of the same range, which starts empty and
     joins as any other, but from a snapshot no older than the state it
     deleted (E-0260).
+- **R-REPL-5** [PROPOSED] **Nothing leaves before what it rests on**
+  (E-0287). A replica that enters a term asks for no votes, grants none, and
+  sends and acknowledges no entries in it before the term, and its vote in it, are
+  durable, whatever R-STOR-3 allows for entries. A leader
+  may send entries before they are durable themselves, but not before its term
+  is. Otherwise a range's only voter, elected by its own vote, could forget the
+  term in a crash, lead it again with other entries, and leave a learner
+  with the first ones.
 - **R-HA-2** **Leaseholder reads.** Each range has a leaseholder, normally the
   same node as the Raft leader. It serves `strong` reads (R-CONS-1)
   locally, without a consensus round. The lease relies on a bounded

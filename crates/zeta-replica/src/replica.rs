@@ -1403,7 +1403,7 @@ impl Replica {
     }
 
     /// Ask the leader how far to catch up, unless it still has time to answer:
-    /// Raft drops a question its leader cannot answer yet. The question names
+    /// Raft may lose a question that its leader cannot answer yet. It names
     /// the index this log is `committed` to: up to there it is sure to match
     /// the leader's.
     fn ask_how_far(&mut self, committed: u64) {
@@ -2951,6 +2951,92 @@ mod tests {
     use super::*;
     use zeta_core::vfs::SimVfs;
     use zeta_core::{Txn, WriteOp, tuple};
+
+    /// A log writer that can be stopped: from then on, what it is given
+    /// never becomes durable. With [`Ack::Memory`] it still counts.
+    #[derive(Default)]
+    struct StoppableWriter {
+        stopped: std::sync::atomic::AtomicBool,
+        submitted: std::sync::atomic::AtomicU64,
+        inner: InlineWriter,
+    }
+
+    impl crate::log::LogWriter for StoppableWriter {
+        fn submit(&self, job: crate::log::LogJob) -> io::Result<()> {
+            self.submitted
+                .store(job.number, std::sync::atomic::Ordering::Relaxed);
+            if self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            self.inner.submit(job)
+        }
+
+        fn wait_all(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn completed(&self) -> io::Result<u64> {
+            self.inner.completed()
+        }
+
+        fn written(&self) -> io::Result<u64> {
+            Ok(self.submitted.load(std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    /// A group's only voter elects itself. Until the term it leads is
+    /// durable it sends nothing of that term: after a crash it would lead
+    /// the same term again, and a learner could keep an entry that the
+    /// voter has since replaced by another (E-0287, raft-rs issue 613).
+    // spec: R-REPL-5, R-VER-6
+    #[test]
+    fn a_lone_voter_sends_nothing_of_a_term_it_could_forget() {
+        for ack in [Ack::Disk, Ack::Memory { forgetful: false }] {
+            let cfg = ReplicaConfig {
+                id: 1,
+                members: Members {
+                    voters: vec![1],
+                    learners: vec![2],
+                },
+                db: DbOptions::default(),
+                tuning: Tuning::default(),
+                seed: 1,
+                record_applied: false,
+                hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
+                ack,
+            };
+            let vfs = Arc::new(SimVfs::new());
+            let writer = Arc::new(StoppableWriter::default());
+            let mut r = Replica::open_with_writer(cfg, vfs.clone(), vfs, writer.clone()).unwrap();
+            r.handle_ready().unwrap();
+            writer
+                .stopped
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut sent = Vec::new();
+            for _ in 0..100 {
+                if r.is_leader() {
+                    break;
+                }
+                r.tick();
+                r.handle_ready_with(Some(&mut |m| sent.extend(m)), None)
+                    .unwrap();
+            }
+            assert!(r.is_leader());
+            // As if the learner had answered, so that it is sent the entry.
+            let mut m = Message::default();
+            m.set_msg_type(MessageType::MsgAppendResponse);
+            (m.from, m.to, m.term, m.index) = (2, 1, r.term(), r.last_index());
+            r.step(m);
+            r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
+            r.handle_ready_with(Some(&mut |m| sent.extend(m)), None)
+                .unwrap();
+            sent.extend(r.take_output().messages);
+            assert!(
+                sent.is_empty(),
+                "sent before its term was durable: {sent:?}"
+            );
+        }
+    }
 
     /// Logs written before transactions shared entries hold one
     /// transaction per entry (`Command.txn`); a replica still applies them

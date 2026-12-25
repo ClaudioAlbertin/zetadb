@@ -21,3 +21,7 @@ The Raft library (SPEC R-IMPL-5, E-0286). Apache-2.0.
   So the `prost-codec` feature does not build here.
 - **Taking changes from upstream:** apply them one by one, with their tests,
   each in a commit that names the upstream commit or pull request.
+- **Changed in the code:**
+  - `src/raw_node.rs`: a leader's messages wait until its term and vote are
+    persisted (upstream issue 613, open; E-0287). Tests:
+    `test_lone_voter_leads_same_term_twice` in the harness, from that issue.

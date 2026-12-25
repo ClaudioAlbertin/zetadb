@@ -1983,3 +1983,116 @@ impl Storage for IgnoreSizeHintMemStorage {
         self.inner.snapshot(request_index, to)
     }
 }
+
+/// Storage of a group with one voter (1) and one learner (2).
+fn lone_voter_storage() -> MemStorage {
+    let mut snap = new_snapshot(1, 1, vec![1]);
+    snap.mut_metadata().mut_conf_state().learners = vec![2];
+    let s = new_storage();
+    s.wl().apply_snapshot(snap).unwrap();
+    s
+}
+
+/// Handles every pending Ready of `node`, waiting for each write (`advance`).
+/// Returns the messages it sent; what it applied is added to `applied`.
+fn lone_voter_run(
+    node: &mut RawNode<MemStorage>,
+    s: &MemStorage,
+    applied: &mut Vec<Entry>,
+) -> Vec<Message> {
+    let mut sent = vec![];
+    while node.has_ready() {
+        let mut rd = node.ready();
+        sent.extend(rd.take_messages());
+        applied.extend(rd.take_committed_entries());
+        s.wl().append(rd.entries()).unwrap();
+        if let Some(hs) = rd.hs() {
+            s.wl().set_hardstate(hs.clone());
+        }
+        sent.extend(rd.take_persisted_messages());
+        let mut light = node.advance(rd);
+        sent.extend(light.take_messages());
+        applied.extend(light.take_committed_entries());
+        node.advance_apply();
+    }
+    sent
+}
+
+/// A node that is the only voter writes its log in the background
+/// (`advance_append_async`), sends an entry to its learner, and crashes before
+/// anything is on its disk. It then leads the same term again with another entry.
+#[test]
+fn test_lone_voter_leads_same_term_twice() {
+    let l = default_logger();
+    let config = |id| new_test_config(id, 10, 1);
+    let learner_store = lone_voter_storage();
+    let mut learner = RawNode::new(&config(2), learner_store.clone(), &l).unwrap();
+    let (mut voter_applied, mut learner_applied) = (vec![], vec![]);
+    // Hands the learner `msgs` and returns its answers.
+    let mut deliver = |msgs: Vec<Message>| {
+        msgs.into_iter().for_each(|m| learner.step(m).unwrap());
+        lone_voter_run(&mut learner, &learner_store, &mut learner_applied)
+    };
+
+    // `disk` is what survives a crash. `cache` holds the voter's writes that
+    // are not on disk yet. Nothing below reaches `disk` before the crash.
+    let (disk, cache) = (lone_voter_storage(), lone_voter_storage());
+    let mut voter = RawNode::new(&config(1), cache.clone(), &l).unwrap();
+
+    // The voter leads term 2 at once. Its first Ready has the new term and
+    // vote to write, and messages that may be sent before that write.
+    voter.campaign().unwrap();
+    assert_eq!((voter.raft.state, voter.raft.term), (StateRole::Leader, 2));
+    let mut rd = voter.ready();
+    let msgs = rd.take_messages();
+    cache.wl().append(rd.entries()).unwrap();
+    cache.wl().set_hardstate(rd.hs().unwrap().clone());
+    voter.advance_append_async(rd);
+    for m in deliver(msgs) {
+        voter.step(m).unwrap();
+    }
+
+    // Still nothing on disk: the voter accepts "a" and sends it to the learner.
+    voter.propose(vec![], b"a".to_vec()).unwrap();
+    let mut rd = voter.ready();
+    let msgs = rd.take_messages();
+    cache.wl().append(rd.entries()).unwrap();
+    voter.advance_append_async(rd);
+    deliver(msgs);
+
+    // The voter crashes and restarts from its disk, in term 1.
+    drop(voter);
+    let mut voter = RawNode::new(&config(1), disk.clone(), &l).unwrap();
+    assert_eq!(voter.raft.term, 1);
+
+    // It leads term 2 a second time and accepts "b" at the same index.
+    voter.campaign().unwrap();
+    assert_eq!((voter.raft.state, voter.raft.term), (StateRole::Leader, 2));
+    voter.propose(vec![], b"b".to_vec()).unwrap();
+    loop {
+        let msgs = lone_voter_run(&mut voter, &disk, &mut voter_applied);
+        if msgs.is_empty() {
+            break;
+        }
+        for m in deliver(msgs) {
+            voter.step(m).unwrap();
+        }
+    }
+
+    let show = |es: &[Entry]| -> Vec<(u64, u64, String)> {
+        es.iter()
+            .map(|e| {
+                (
+                    e.index,
+                    e.term,
+                    String::from_utf8_lossy(&e.data).into_owned(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        show(&voter_applied),
+        show(&learner_applied),
+        "(index, term, data) applied by the voter (left) and by the learner (right)"
+    );
+}

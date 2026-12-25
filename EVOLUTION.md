@@ -8516,3 +8516,25 @@ nothing uses it. Moving to it would drop rust-protobuf 2 and its advisory (E-004
 
 **The cost:** advisories name crates by where they come from, so `cargo deny` may
 no longer report one against `raft` itself. Watch upstream's issues instead (#61).
+
+## E-0287 · 2026-12-25 · Fix · A range's only voter sends nothing of a term it could forget
+
+Affects: R-REPL-5 (new), `third_party/raft-rs/src/raw_node.rs`. raft-rs issue 613, #132.
+
+A leader's messages leave before its own log write, which is safe because its
+term and vote are durable: it wrote them before it asked for votes. A range's
+only voter asks nobody. It wins in the step that starts the election, so its
+entries could reach a learner first. After a crash it led the same term again and
+put other entries at the same indexes. The learner kept the old ones, and
+Raft compares only index and term, so nothing noticed. It takes a replication
+factor of 1, and a replica being added or moved.
+
+**The fix is in our copy of raft-rs**, not in `Replica`: only the library knows
+which ready first carries a new term or vote. Until that one is
+persisted, a leader's messages wait for the log like a follower's. Leaders that
+others elected never wait, so ranges of two voters or more send as before.
+
+**The simulator could not see it:** every simulated range had three voters or
+more. A simulation of one voter and a learner does now. It found nothing until
+only the voter's disk was slow: with both slow, the learner's answers came too late
+for the voter to have anything to send in time. Without the fix, 6 of 40 seeds fail.

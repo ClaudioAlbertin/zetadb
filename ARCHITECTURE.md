@@ -1175,6 +1175,9 @@ limit.
 - raft-rs, from our copy of its master branch in `third_party/raft-rs`
   (E-0286; `third_party/README.md` lists what we changed), with check-quorum and pre-vote on and `Safe` read-only
   mode.
+- A leader's messages leave before its log write, except while its own term
+  and vote are not durable: then they wait for it. Only a range's sole voter
+  is ever in that state (R-REPL-5, E-0287).
 - Elections take 10–20 ticks. The server ticks every 100 ms; the tests
   use 10 ms.
 - Election timeouts are drawn from Zeta's seeded generator, not raft-rs's
@@ -2017,6 +2020,9 @@ flowchart LR
   Scenario tests crash a follower before it writes an acknowledged
   entry and either keep or cut off the leader, and elect a voter whose
   removal is in its log (E-0186).
+- A smaller simulation has one voter and one learner (E-0287). The voter's
+  disk is slow and it crashes often, mostly just after electing itself; both
+  must apply the same entries (R-REPL-5).
 - `REGRESSIONS` lists seeds that once found a bug; they run at every
   scale.
 
