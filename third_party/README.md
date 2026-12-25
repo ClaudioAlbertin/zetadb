@@ -6,7 +6,7 @@ possible, and list every change below.
 
 ## raft-rs
 
-The Raft library (SPEC R-IMPL-5, E-0286). Apache-2.0.
+The Raft library (SPEC R-IMPL-5, E-0288). Apache-2.0.
 
 - **From:** https://github.com/tikv/raft-rs, master at
   `b7a2521ac2fb5a68fab382eb62145f29ae1f4163` (2026-12-08; the last release,
@@ -17,7 +17,7 @@ The Raft library (SPEC R-IMPL-5, E-0286). Apache-2.0.
   crate for gRPC (`proto/tests/grpcio-prost-downstream`).
 - **Changed in the manifests:** the crates are members of Zeta's workspace, are
   never published, and lost the sections for what is left out.
-- **`prost` is the only codec** (E-0288). The features that chose one are gone.
+- **`prost` is the only codec** (E-0290). The features that chose one are gone.
   `prost-build` makes the messages, and `proto/src/accessors.rs` holds what
   `protobuf-build` added to them, ours to edit since: a new field needs its
   accessors there. `bytes` fields are `Bytes`, not `Vec<u8>`; an unknown enum
@@ -29,5 +29,5 @@ The Raft library (SPEC R-IMPL-5, E-0286). Apache-2.0.
   each in a commit that names the upstream commit or pull request.
 - **Changed in the code:**
   - `src/raw_node.rs`: a leader's messages wait until its term and vote are
-    persisted (upstream issue 613, open; E-0287). Tests:
+    persisted (upstream issue 613, open; E-0289). Tests:
     `test_lone_voter_leads_same_term_twice` in the harness, from that issue.

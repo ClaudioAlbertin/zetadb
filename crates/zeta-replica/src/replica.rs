@@ -2987,7 +2987,7 @@ mod tests {
     /// A group's only voter elects itself. Until the term it leads is
     /// durable it sends nothing of that term: after a crash it would lead
     /// the same term again, and a learner could keep an entry that the
-    /// voter has since replaced by another (E-0287, raft-rs issue 613).
+    /// voter has since replaced by another (E-0289, raft-rs issue 613).
     // spec: R-REPL-5, R-VER-6
     #[test]
     fn a_lone_voter_sends_nothing_of_a_term_it_could_forget() {

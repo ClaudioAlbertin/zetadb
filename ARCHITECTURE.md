@@ -222,7 +222,7 @@ the simulator (§6).
 What applications import lives in `clients/`, one folder per language:
 `zeta-client` is `clients/rust`, and `clients/go` a Go module (§2.1). What runs as a program, and the
 libraries behind it, lives in `crates/` (E-0220). `third_party/` holds the source of others that
-we build from our own copy: raft-rs, with its tests (E-0286).
+we build from our own copy: raft-rs, with its tests (E-0288).
 
 ```mermaid
 flowchart BT
@@ -1175,11 +1175,11 @@ limit.
 #### Raft settings
 
 - raft-rs, from our copy of its master branch in `third_party/raft-rs`
-  (E-0286; `third_party/README.md` lists what we changed), with check-quorum and pre-vote on and `Safe` read-only
+  (E-0288; `third_party/README.md` lists what we changed), with check-quorum and pre-vote on and `Safe` read-only
   mode.
 - A leader's messages leave before its log write, except while its own term
   and vote are not durable: then they wait for it. Only a range's sole voter
-  is ever in that state (R-REPL-5, E-0287).
+  is ever in that state (R-REPL-5, E-0289).
 - Elections take 10–20 ticks. The server ticks every 100 ms; the tests
   use 10 ms.
 - Election timeouts are drawn from Zeta's seeded generator, not raft-rs's
@@ -1620,9 +1620,9 @@ per request, and its in-memory stamps change only after the batch commits.
   the outcome is reported unknown, as `Error::UnknownOutcome`, which only
   the client makes.
 
-### 3.9 Atomic add (R-API-7)
+### 3.9 Atomic increment (R-API-7)
 
-`add` treats a record's value as a signed 64-bit integer, eight bytes
+`increment` treats a record's value as a signed 64-bit integer, eight bytes
 little-endian (`types::encode_number`, `decode_number`), for that one
 operation; nothing else in the engine reads values.
 
@@ -1633,13 +1633,13 @@ operation; nothing else in the engine reads values.
   version and the same keys.
 - The reference model has its own version, which decodes the bytes by
   hand and adds in 128-bit integers, so a shared bug cannot hide.
-- `add` runs in the same apply step as every other write, so it is atomic
-  with the change feed (which notes an add that creates a record as a new
+- `increment` runs in the same apply step as every other write, so it is atomic
+  with the change feed (which notes an increment that creates a record as a new
   record) and with cross-range transactions.
-- On the wire, `AddRequest` carries `delta`, `min` and `max`. The sum comes
+- On the wire, `IncrementRequest` carries `delta`, `min` and `max`. The sum comes
   back in `WriteResult.value`, and the value found in `Error.value` for
   `OUT_OF_RANGE`.
-- A transfer is a transaction of two adds on two records, which aborts as
+- A transfer is a transaction of two increments on two records, which aborts as
   a whole if the debit would overdraw.
 
 ### 3.10 Change feeds
@@ -1905,7 +1905,7 @@ a varint takes 8 or 9 bytes.
 | `get`, `get_by`, `scan` | 16–18 | may carry a `ReadMode`: `session` timestamp, `bounded_ms` or `as_of`; none is strong (R-CONS-3) |
 | `txn` | 19 | may carry an `Origin` |
 | `register_session` | 20 | |
-| `add` | 21 | `delta`, `min`, `max` (§3.9) |
+| `increment` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | range count, leaders, nodes holding each range, keyspace ranges |
 | `cross` | 23 | between nodes only: a step of a cross-range transaction |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
@@ -1992,11 +1992,11 @@ flowchart LR
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
-| raft-rs | `third_party/raft-rs` | the library's own tests, with ours for what we changed: a lone voter's term, and the bytes, unknown values and nesting that its codec meets (E-0287, E-0288) |
+| raft-rs | `third_party/raft-rs` | the library's own tests, with ours for what we changed: a lone voter's term, and the bytes, unknown values and nesting that its codec meets (E-0289, E-0290) |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
-| Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: retries, sessions, batches and how calls end; against real ones, under the race detector: every operation, and exact counts through the loss of a node; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; records that expire |
+| Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: retries, sessions, batches and how calls end; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp, and at the locks of cross-range transactions whose coordinator died with one range prepared, with all, or with only the anchor told the outcome; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 
 **Replication simulation** (`sim.rs`). Three replicas of one range.
@@ -2013,6 +2013,13 @@ flowchart LR
   reads (each read checked against a window of log indexes),
   convergence, and linearizability of the clients' own history, checked
   black-box. It includes the isolated-leader lease regression (E-0036).
+- Read modes: in seeds of their own, whose timestamps follow the nodes'
+  clocks, clients also read in the `session`, `bounded` and `as_of`
+  modes from random replicas. Each read must be the model's state at its
+  snapshot's log index, that index as recent as the mode promises, and the
+  linearizability checker has it as called when the oldest state it may
+  return was current (E-0283). A read that the replica would send to the
+  leader is left out; the server's own choice is tested end to end.
 - One seed in four runs `Ack::Memory`, with a writer that acknowledges
   jobs as they are queued. A node forgets on a crash only while every
   other node and voter is up, out of recovery and not cut off;
@@ -2023,7 +2030,7 @@ flowchart LR
   Scenario tests crash a follower before it writes an acknowledged
   entry and either keep or cut off the leader, and elect a voter whose
   removal is in its log (E-0186).
-- A smaller simulation has one voter and one learner (E-0287). The voter's
+- A smaller simulation has one voter and one learner (E-0289). The voter's
   disk is slow and it crashes often, mostly just after electing itself; both
   must apply the same entries (R-REPL-5).
 - `REGRESSIONS` lists seeds that once found a bug; they run at every
@@ -2052,6 +2059,16 @@ flowchart LR
   ranges, reading from random replicas and resuming from saved places,
   matches an as-of read at every common watermark, with the funds of
   cross-range transfers adding up (R-VER-7, E-0142).
+- Bulk operations (R-API-8, E-0282), in runs of their own, with three nodes
+  or with replicas that move: one more client per range sends batches and range
+  deletes, each again until it is answered. Some answers are lost after the
+  fact, and some requests arrive twice at once. Nobody else writes to its
+  keyspace, so it knows what every answer must be, and in the end every replica
+  must hold what it expects. The simulator picks and deletes a step's records
+  the way the server does, but the server's own code for it (`delete_range` in
+  `request.rs`) does not run there. End-to-end tests run it, through a lost
+  answer and a leader's crash. Neither has an attempt that the client gave up on
+  start deleting late (#120).
 - Expiry (R-API-9): a third of the puts have a time to live. Each such
   expiry is one more possible operation in the key's history, not before
   its time, and once clients stop none may remain. Clients also change
@@ -2091,6 +2108,12 @@ request only, `scripts/test-extended.sh`, which reruns the randomized
 tests on fresh seed ranges for `HOURS`. The accelerated soak (R-PERF-3)
 has no script yet.
 
+**CI** (E-0286): `.github/workflows/checks.yml` splits the two tiers into
+checks that `main` requires: Code quality (`scripts/lint.sh`), Tests
+(`scripts/test.sh`), three of the scaled tests (`scripts/test-scaled.sh`
+with a group), and Security & licenses (cargo-deny). A check that a pull
+request cannot affect is skipped.
+
 ## 7. Build and run
 
 - Toolchain pinned in `rust-toolchain.toml`.
@@ -2101,7 +2124,7 @@ has no script yet.
 - Kubernetes: the image is `deploy/Dockerfile` (`docker build -f
   deploy/Dockerfile -t zeta:dev .`), distroless (glibc and libgcc, no
   shell), the chart `deploy/helm/zeta`. CI publishes both to ghcr.io
-  (`.github/workflows/image.yml`). The
+  (`.github/workflows/release-image.yml`). The
   chart has one StatefulSet in parallel pod management, a headless Service
   that publishes pods before they are ready (for peers), a client Service,
   and a PodDisruptionBudget of one. Each pod derives its id and peers from
@@ -2118,7 +2141,10 @@ has no script yet.
   `INFLIGHT` (requests out on each connection, default 1), `VALUE_SIZES` (run one after
   another; `RECORDS` follows to keep the data near 200 MiB) and
   `WORKLOADS` in the environment; each database's setup is a file in
-  `scripts/bench/targets/`.
+  `scripts/bench/targets/`. `ZETA_BIN` names a directory of prebuilt
+  binaries to run instead of building this checkout, to compare server
+  builds (local runs only); `scripts/bench/test.sh`, in the quick tier,
+  checks that with a stand-in for Docker.
 - Remote benchmarks: `scripts/bench/do.sh session [targets]` creates
   DigitalOcean droplets for the database nodes (three if a target needs
   them, else one) and one for the load generator, runs

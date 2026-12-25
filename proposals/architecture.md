@@ -44,7 +44,7 @@ raft-rs has pre-vote, check-quorum and joint consensus. Its last release
 is from 2023, but its main branch is active: a December 2026 change queues
 ReadIndex requests on a new leader instead of dropping them (the surprise
 behind E-0036), and its `prost-codec` feature would remove the
-rust-protobuf shim (E-0035; done in E-0288). openraft is the fallback if raft-rs stalls; it
+rust-protobuf shim (E-0035; done in E-0290). openraft is the fallback if raft-rs stalls; it
 has no shared-log multi-group support and would mean rebuilding the
 replica around an async runtime. Writing our own is not justified yet:
 the Jepsen record shows that the layers around a Raft core (membership,

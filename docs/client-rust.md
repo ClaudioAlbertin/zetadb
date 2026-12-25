@@ -408,7 +408,7 @@ The other writes change a part of a record:
 
 | Call | What it does | Returns |
 |---|---|---|
-| `increment` | Adds to a value that holds a number (see [Atomic add](#atomic-add)). | the sum |
+| `increment` | Adds to a value that holds a number (see [Atomic increment](#atomic-increment)). | the sum |
 | `add_index_keys`, `remove_index_keys` | Add or remove index keys of an existing record, without touching its value. | its new version |
 | `set_ttl` | Changes when an existing record expires, and nothing else (see [Records that expire](#records-that-expire)). | its version, which stays |
 
@@ -470,7 +470,7 @@ db.update("order_status", key![1001], "paid").if_value("open").await?;
 It asks what the value is now, not whether it changed: a value that was
 changed and changed back passes, as it would not with `if_version`.
 
-### Atomic add
+### Atomic increment
 
 Counters, balances and stock levels change often and from many clients
 at once. A compare-and-set loop on such a record keeps losing races.
@@ -656,7 +656,9 @@ A few details:
 - The node serving the pages keeps that snapshot while they come less
   than a minute apart, for up to an hour in all. A scan left idle
   longer, or whose node is lost partway, fails with `SnapshotExpired`;
-  start it again from the beginning. The operator can change both times
+  start it again from the beginning. So may one that is not strong if a load
+  balancer sends its pages to different nodes and it takes longer than the
+  history is kept (30 seconds by default). The operator can change both times
   ([settings](cluster.md)).
 
 ## Transactions

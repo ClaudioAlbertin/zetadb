@@ -1020,11 +1020,11 @@ func (x *PutRequest) GetTtlMs() uint64 {
 	return 0
 }
 
-// Add `delta` to a record whose value is a 64-bit integer, eight bytes
-// little-endian; a missing record counts as zero. The sum must lie in
+// Add `delta`, which may be negative, to a record whose value is a 64-bit
+// integer, eight bytes little-endian; a missing record counts as zero. The sum must lie in
 // [min, max], a missing bound being the end of the 64-bit range
 // (SPEC R-API-7).
-type AddRequest struct {
+type IncrementRequest struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
 	Pk       *Tuple                 `protobuf:"bytes,2,opt,name=pk,proto3" json:"pk,omitempty"`
@@ -1039,20 +1039,20 @@ type AddRequest struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *AddRequest) Reset() {
-	*x = AddRequest{}
+func (x *IncrementRequest) Reset() {
+	*x = IncrementRequest{}
 	mi := &file_zeta_v1_zeta_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *AddRequest) String() string {
+func (x *IncrementRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*AddRequest) ProtoMessage() {}
+func (*IncrementRequest) ProtoMessage() {}
 
-func (x *AddRequest) ProtoReflect() protoreflect.Message {
+func (x *IncrementRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_zeta_v1_zeta_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1064,54 +1064,54 @@ func (x *AddRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use AddRequest.ProtoReflect.Descriptor instead.
-func (*AddRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use IncrementRequest.ProtoReflect.Descriptor instead.
+func (*IncrementRequest) Descriptor() ([]byte, []int) {
 	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{10}
 }
 
-func (x *AddRequest) GetKeyspace() string {
+func (x *IncrementRequest) GetKeyspace() string {
 	if x != nil {
 		return x.Keyspace
 	}
 	return ""
 }
 
-func (x *AddRequest) GetPk() *Tuple {
+func (x *IncrementRequest) GetPk() *Tuple {
 	if x != nil {
 		return x.Pk
 	}
 	return nil
 }
 
-func (x *AddRequest) GetCond() *Condition {
+func (x *IncrementRequest) GetCond() *Condition {
 	if x != nil {
 		return x.Cond
 	}
 	return nil
 }
 
-func (x *AddRequest) GetDelta() int64 {
+func (x *IncrementRequest) GetDelta() int64 {
 	if x != nil {
 		return x.Delta
 	}
 	return 0
 }
 
-func (x *AddRequest) GetMin() int64 {
+func (x *IncrementRequest) GetMin() int64 {
 	if x != nil && x.Min != nil {
 		return *x.Min
 	}
 	return 0
 }
 
-func (x *AddRequest) GetMax() int64 {
+func (x *IncrementRequest) GetMax() int64 {
 	if x != nil && x.Max != nil {
 		return *x.Max
 	}
 	return 0
 }
 
-func (x *AddRequest) GetTtlMs() uint64 {
+func (x *IncrementRequest) GetTtlMs() uint64 {
 	if x != nil && x.TtlMs != nil {
 		return *x.TtlMs
 	}
@@ -1598,7 +1598,7 @@ type TxnOp struct {
 	//	*TxnOp_AddKeys
 	//	*TxnOp_RemoveKeys
 	//	*TxnOp_Delete
-	//	*TxnOp_Add
+	//	*TxnOp_Increment
 	//	*TxnOp_SetTtl
 	Op            isTxnOp_Op `protobuf_oneof:"op"`
 	unknownFields protoimpl.UnknownFields
@@ -1678,10 +1678,10 @@ func (x *TxnOp) GetDelete() *DeleteRequest {
 	return nil
 }
 
-func (x *TxnOp) GetAdd() *AddRequest {
+func (x *TxnOp) GetIncrement() *IncrementRequest {
 	if x != nil {
-		if x, ok := x.Op.(*TxnOp_Add); ok {
-			return x.Add
+		if x, ok := x.Op.(*TxnOp_Increment); ok {
+			return x.Increment
 		}
 	}
 	return nil
@@ -1716,8 +1716,8 @@ type TxnOp_Delete struct {
 	Delete *DeleteRequest `protobuf:"bytes,4,opt,name=delete,proto3,oneof"`
 }
 
-type TxnOp_Add struct {
-	Add *AddRequest `protobuf:"bytes,5,opt,name=add,proto3,oneof"`
+type TxnOp_Increment struct {
+	Increment *IncrementRequest `protobuf:"bytes,5,opt,name=increment,proto3,oneof"`
 }
 
 type TxnOp_SetTtl struct {
@@ -1732,7 +1732,7 @@ func (*TxnOp_RemoveKeys) isTxnOp_Op() {}
 
 func (*TxnOp_Delete) isTxnOp_Op() {}
 
-func (*TxnOp_Add) isTxnOp_Op() {}
+func (*TxnOp_Increment) isTxnOp_Op() {}
 
 func (*TxnOp_SetTtl) isTxnOp_Op() {}
 
@@ -1844,7 +1844,7 @@ func (x *GetManyRequest) GetPks() []*Tuple {
 
 // Many single writes of one range, each with its own result (R-API-8):
 // each item is a request of its own, with its own origin, holding a put,
-// add_keys, remove_keys, delete, add or set_ttl. At most 1024,
+// add_keys, remove_keys, delete, increment or set_ttl. At most 1024,
 // as many as a session has numbers for.
 type BatchRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -2548,7 +2548,7 @@ type Request struct {
 	//	*Request_Scan
 	//	*Request_Txn
 	//	*Request_RegisterSession
-	//	*Request_Add
+	//	*Request_Increment
 	//	*Request_Topology
 	//	*Request_Changes
 	//	*Request_Nodes
@@ -2747,10 +2747,10 @@ func (x *Request) GetRegisterSession() *RegisterSessionRequest {
 	return nil
 }
 
-func (x *Request) GetAdd() *AddRequest {
+func (x *Request) GetIncrement() *IncrementRequest {
 	if x != nil {
-		if x, ok := x.Op.(*Request_Add); ok {
-			return x.Add
+		if x, ok := x.Op.(*Request_Increment); ok {
+			return x.Increment
 		}
 	}
 	return nil
@@ -2876,8 +2876,8 @@ type Request_RegisterSession struct {
 	RegisterSession *RegisterSessionRequest `protobuf:"bytes,20,opt,name=register_session,json=registerSession,proto3,oneof"`
 }
 
-type Request_Add struct {
-	Add *AddRequest `protobuf:"bytes,21,opt,name=add,proto3,oneof"`
+type Request_Increment struct {
+	Increment *IncrementRequest `protobuf:"bytes,21,opt,name=increment,proto3,oneof"`
 }
 
 type Request_Topology struct {
@@ -2935,7 +2935,7 @@ func (*Request_Txn) isRequest_Op() {}
 
 func (*Request_RegisterSession) isRequest_Op() {}
 
-func (*Request_Add) isRequest_Op() {}
+func (*Request_Increment) isRequest_Op() {}
 
 func (*Request_Topology) isRequest_Op() {}
 
@@ -4293,11 +4293,11 @@ func (x *Record) GetExpiresAtMs() uint64 {
 
 type WriteResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Version       uint64                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"` // the record's version; 0 for deletes
-	Deleted       bool                   `protobuf:"varint,2,opt,name=deleted,proto3" json:"deleted,omitempty"` // true for deletes
-	Existed       bool                   `protobuf:"varint,3,opt,name=existed,proto3" json:"existed,omitempty"` // deletes only: whether a record existed
-	Added         bool                   `protobuf:"varint,4,opt,name=added,proto3" json:"added,omitempty"`     // true for adds
-	Value         int64                  `protobuf:"zigzag64,6,opt,name=value,proto3" json:"value,omitempty"`   // adds only: the value after it
+	Version       uint64                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`         // the record's version; 0 for deletes
+	Deleted       bool                   `protobuf:"varint,2,opt,name=deleted,proto3" json:"deleted,omitempty"`         // true for deletes
+	Existed       bool                   `protobuf:"varint,3,opt,name=existed,proto3" json:"existed,omitempty"`         // deletes only: whether a record existed
+	Incremented   bool                   `protobuf:"varint,4,opt,name=incremented,proto3" json:"incremented,omitempty"` // true for increments
+	Value         int64                  `protobuf:"zigzag64,6,opt,name=value,proto3" json:"value,omitempty"`           // increments only: the value after it
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4353,9 +4353,9 @@ func (x *WriteResult) GetExisted() bool {
 	return false
 }
 
-func (x *WriteResult) GetAdded() bool {
+func (x *WriteResult) GetIncremented() bool {
 	if x != nil {
-		return x.Added
+		return x.Incremented
 	}
 	return false
 }
@@ -4794,7 +4794,7 @@ type Error struct {
 	Message string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
 	// CONDITION_FAILED only.
 	CurrentVersion *uint64 `protobuf:"varint,3,opt,name=current_version,json=currentVersion,proto3,oneof" json:"current_version,omitempty"`
-	// OUT_OF_RANGE only: the value before the add.
+	// OUT_OF_RANGE only: the value before the increment.
 	Value *int64 `protobuf:"zigzag64,5,opt,name=value,proto3,oneof" json:"value,omitempty"`
 	// OVERLOADED only: about how long to wait before retrying, when the
 	// server can tell (R-LAT-2).
@@ -5545,9 +5545,8 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x04keys\x18\x05 \x03(\v2\x11.zeta.v1.IndexKeyR\x04keys\x12&\n" +
 	"\x04cond\x18\x06 \x01(\v2\x12.zeta.v1.ConditionR\x04cond\x12\x1a\n" +
 	"\x06ttl_ms\x18\a \x01(\x04H\x00R\x05ttlMs\x88\x01\x01B\t\n" +
-	"\a_ttl_ms\"\xf1\x01\n" +
-	"\n" +
-	"AddRequest\x12\x1a\n" +
+	"\a_ttl_ms\"\xf7\x01\n" +
+	"\x10IncrementRequest\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x1e\n" +
 	"\x02pk\x18\x02 \x01(\v2\x0e.zeta.v1.TupleR\x02pk\x12&\n" +
 	"\x04cond\x18\x04 \x01(\v2\x12.zeta.v1.ConditionR\x04cond\x12\x14\n" +
@@ -5592,14 +5591,14 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x06target\"C\n" +
 	"\tUniqueKey\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\tR\x05index\x12 \n" +
-	"\x03key\x18\x02 \x01(\v2\x0e.zeta.v1.TupleR\x03key\"\xb9\x02\n" +
+	"\x03key\x18\x02 \x01(\v2\x0e.zeta.v1.TupleR\x03key\"\xcb\x02\n" +
 	"\x05TxnOp\x12'\n" +
 	"\x03put\x18\x01 \x01(\v2\x13.zeta.v1.PutRequestH\x00R\x03put\x124\n" +
 	"\badd_keys\x18\x02 \x01(\v2\x17.zeta.v1.AddKeysRequestH\x00R\aaddKeys\x12=\n" +
 	"\vremove_keys\x18\x03 \x01(\v2\x1a.zeta.v1.RemoveKeysRequestH\x00R\n" +
 	"removeKeys\x120\n" +
-	"\x06delete\x18\x04 \x01(\v2\x16.zeta.v1.DeleteRequestH\x00R\x06delete\x12'\n" +
-	"\x03add\x18\x05 \x01(\v2\x13.zeta.v1.AddRequestH\x00R\x03add\x121\n" +
+	"\x06delete\x18\x04 \x01(\v2\x16.zeta.v1.DeleteRequestH\x00R\x06delete\x129\n" +
+	"\tincrement\x18\x05 \x01(\v2\x19.zeta.v1.IncrementRequestH\x00R\tincrement\x121\n" +
 	"\aset_ttl\x18\x06 \x01(\v2\x16.zeta.v1.SetTtlRequestH\x00R\x06setTtlB\x04\n" +
 	"\x02op\"H\n" +
 	"\n" +
@@ -5656,7 +5655,7 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\n" +
 	"bounded_ms\x18\x02 \x01(\rH\x00R\tboundedMs\x12\x15\n" +
 	"\x05as_of\x18\x03 \x01(\x06H\x00R\x04asOfB\x06\n" +
-	"\x04mode\"\x89\n" +
+	"\x04mode\"\x9b\n" +
 	"\n" +
 	"\aRequest\x12\x1d\n" +
 	"\n" +
@@ -5681,8 +5680,8 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x06get_by\x18\x11 \x01(\v2\x15.zeta.v1.GetByRequestH\x00R\x05getBy\x12*\n" +
 	"\x04scan\x18\x12 \x01(\v2\x14.zeta.v1.ScanRequestH\x00R\x04scan\x12'\n" +
 	"\x03txn\x18\x13 \x01(\v2\x13.zeta.v1.TxnRequestH\x00R\x03txn\x12L\n" +
-	"\x10register_session\x18\x14 \x01(\v2\x1f.zeta.v1.RegisterSessionRequestH\x00R\x0fregisterSession\x12'\n" +
-	"\x03add\x18\x15 \x01(\v2\x13.zeta.v1.AddRequestH\x00R\x03add\x126\n" +
+	"\x10register_session\x18\x14 \x01(\v2\x1f.zeta.v1.RegisterSessionRequestH\x00R\x0fregisterSession\x129\n" +
+	"\tincrement\x18\x15 \x01(\v2\x19.zeta.v1.IncrementRequestH\x00R\tincrement\x126\n" +
 	"\btopology\x18\x16 \x01(\v2\x18.zeta.v1.TopologyRequestH\x00R\btopology\x123\n" +
 	"\achanges\x18\x18 \x01(\v2\x17.zeta.v1.ChangesRequestH\x00R\achanges\x12-\n" +
 	"\x05nodes\x18\x19 \x01(\v2\x15.zeta.v1.NodesRequestH\x00R\x05nodes\x124\n" +
@@ -5787,12 +5786,12 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\aversion\x18\x03 \x01(\x04R\aversion\x12%\n" +
 	"\x04keys\x18\x04 \x03(\v2\x11.zeta.v1.IndexKeyR\x04keys\x12'\n" +
 	"\rexpires_at_ms\x18\x06 \x01(\x04H\x00R\vexpiresAtMs\x88\x01\x01B\x10\n" +
-	"\x0e_expires_at_msJ\x04\b\x05\x10\x06\"\x8d\x01\n" +
+	"\x0e_expires_at_msJ\x04\b\x05\x10\x06\"\x99\x01\n" +
 	"\vWriteResult\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x04R\aversion\x12\x18\n" +
 	"\adeleted\x18\x02 \x01(\bR\adeleted\x12\x18\n" +
-	"\aexisted\x18\x03 \x01(\bR\aexisted\x12\x14\n" +
-	"\x05added\x18\x04 \x01(\bR\x05added\x12\x14\n" +
+	"\aexisted\x18\x03 \x01(\bR\aexisted\x12 \n" +
+	"\vincremented\x18\x04 \x01(\bR\vincremented\x12\x14\n" +
 	"\x05value\x18\x06 \x01(\x12R\x05valueJ\x04\b\x05\x10\x06\"k\n" +
 	"\n" +
 	"TxnFailure\x12!\n" +
@@ -5934,7 +5933,7 @@ var file_zeta_v1_zeta_proto_goTypes = []any{
 	(*CreateKeyspaceRequest)(nil),  // 9: zeta.v1.CreateKeyspaceRequest
 	(*CreateIndexRequest)(nil),     // 10: zeta.v1.CreateIndexRequest
 	(*PutRequest)(nil),             // 11: zeta.v1.PutRequest
-	(*AddRequest)(nil),             // 12: zeta.v1.AddRequest
+	(*IncrementRequest)(nil),       // 12: zeta.v1.IncrementRequest
 	(*SetTtlRequest)(nil),          // 13: zeta.v1.SetTtlRequest
 	(*AddKeysRequest)(nil),         // 14: zeta.v1.AddKeysRequest
 	(*RemoveKeysRequest)(nil),      // 15: zeta.v1.RemoveKeysRequest
@@ -6002,8 +6001,8 @@ var file_zeta_v1_zeta_proto_depIdxs = []int32{
 	4,   // 10: zeta.v1.PutRequest.pk:type_name -> zeta.v1.Tuple
 	5,   // 11: zeta.v1.PutRequest.keys:type_name -> zeta.v1.IndexKey
 	7,   // 12: zeta.v1.PutRequest.cond:type_name -> zeta.v1.Condition
-	4,   // 13: zeta.v1.AddRequest.pk:type_name -> zeta.v1.Tuple
-	7,   // 14: zeta.v1.AddRequest.cond:type_name -> zeta.v1.Condition
+	4,   // 13: zeta.v1.IncrementRequest.pk:type_name -> zeta.v1.Tuple
+	7,   // 14: zeta.v1.IncrementRequest.cond:type_name -> zeta.v1.Condition
 	4,   // 15: zeta.v1.SetTtlRequest.pk:type_name -> zeta.v1.Tuple
 	7,   // 16: zeta.v1.SetTtlRequest.cond:type_name -> zeta.v1.Condition
 	4,   // 17: zeta.v1.AddKeysRequest.pk:type_name -> zeta.v1.Tuple
@@ -6024,7 +6023,7 @@ var file_zeta_v1_zeta_proto_depIdxs = []int32{
 	14,  // 32: zeta.v1.TxnOp.add_keys:type_name -> zeta.v1.AddKeysRequest
 	15,  // 33: zeta.v1.TxnOp.remove_keys:type_name -> zeta.v1.RemoveKeysRequest
 	16,  // 34: zeta.v1.TxnOp.delete:type_name -> zeta.v1.DeleteRequest
-	12,  // 35: zeta.v1.TxnOp.add:type_name -> zeta.v1.AddRequest
+	12,  // 35: zeta.v1.TxnOp.increment:type_name -> zeta.v1.IncrementRequest
 	13,  // 36: zeta.v1.TxnOp.set_ttl:type_name -> zeta.v1.SetTtlRequest
 	4,   // 37: zeta.v1.GetRequest.pk:type_name -> zeta.v1.Tuple
 	4,   // 38: zeta.v1.GetManyRequest.pks:type_name -> zeta.v1.Tuple
@@ -6054,7 +6053,7 @@ var file_zeta_v1_zeta_proto_depIdxs = []int32{
 	26,  // 62: zeta.v1.Request.scan:type_name -> zeta.v1.ScanRequest
 	17,  // 63: zeta.v1.Request.txn:type_name -> zeta.v1.TxnRequest
 	49,  // 64: zeta.v1.Request.register_session:type_name -> zeta.v1.RegisterSessionRequest
-	12,  // 65: zeta.v1.Request.add:type_name -> zeta.v1.AddRequest
+	12,  // 65: zeta.v1.Request.increment:type_name -> zeta.v1.IncrementRequest
 	41,  // 66: zeta.v1.Request.topology:type_name -> zeta.v1.TopologyRequest
 	27,  // 67: zeta.v1.Request.changes:type_name -> zeta.v1.ChangesRequest
 	45,  // 68: zeta.v1.Request.nodes:type_name -> zeta.v1.NodesRequest
@@ -6157,7 +6156,7 @@ func file_zeta_v1_zeta_proto_init() {
 		(*TxnOp_AddKeys)(nil),
 		(*TxnOp_RemoveKeys)(nil),
 		(*TxnOp_Delete)(nil),
-		(*TxnOp_Add)(nil),
+		(*TxnOp_Increment)(nil),
 		(*TxnOp_SetTtl)(nil),
 	}
 	file_zeta_v1_zeta_proto_msgTypes[25].OneofWrappers = []any{
@@ -6184,7 +6183,7 @@ func file_zeta_v1_zeta_proto_init() {
 		(*Request_Scan)(nil),
 		(*Request_Txn)(nil),
 		(*Request_RegisterSession)(nil),
-		(*Request_Add)(nil),
+		(*Request_Increment)(nil),
 		(*Request_Topology)(nil),
 		(*Request_Changes)(nil),
 		(*Request_Nodes)(nil),

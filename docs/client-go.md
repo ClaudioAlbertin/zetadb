@@ -250,7 +250,7 @@ mean something for it; others do not compile.
 - **`Min(n)`** and **`Max(n)`** bound the sum of an `Increment`, which
   otherwise fails with `ErrOutOfRange`. A missing record counts as zero.
   `EncodeNumber` and `DecodeNumber` convert a number to and from a value. See
-  [atomic add](client-rust.md#atomic-add).
+  [atomic increment](client-rust.md#atomic-increment).
 
 ## Reading
 
@@ -310,7 +310,8 @@ next, err := db.ScanPage(ctx, "orders", zeta.KeyPrefix(42), page.Cursor, zeta.Li
 ```
 
 A nil `Cursor` says that there is no more. See [Scans](client-rust.md#scans) for how
-bounds act on prefixes, and how long a scan can pause.
+bounds act on prefixes, and how long a scan can pause before it fails with
+`ErrSnapshotExpired`.
 
 ## Transactions
 

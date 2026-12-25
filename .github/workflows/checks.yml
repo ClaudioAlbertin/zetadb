@@ -1,0 +1,144 @@
+name: Checks
+
+# What a pull request must pass (E-0286). The ruleset for main requires each
+# job by its name, "changes" apart: rename or add one there too.
+#
+# A job that a change cannot affect is skipped, which counts as passed. Skip
+# jobs, never the workflow: a required check of a workflow that did not run
+# stays pending for ever. Should "changes" fail, everything runs.
+#
+# The jobs run the scripts that developers run, so CI and local runs cannot
+# drift apart. To reproduce a randomized failure locally:
+# ZETA_SEED=<seed from the log> cargo test ...
+
+# Not on every branch push, which would run everything twice for a branch that
+# has a pull request. Weekly, because new advisories appear and more seeds are
+# worth trying without any change to this repository.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 2 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: checks-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  changes:
+    name: Select checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      code: ${{ steps.find.outputs.code }}
+      engine: ${{ steps.find.outputs.engine }}
+      dependencies: ${{ steps.find.outputs.dependencies }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # code: anything but documents. A test reads docs/cluster.md.
+          # engine: what the seeded tests are built from; they are slow, so a
+          # push to main, which a pull request has checked, leaves them out.
+          code=true engine=true dependencies=true
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            engine=false
+          elif [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+            matches() { grep -qE "$1" <<< "$files"; }
+            if ! grep -vE '^(site|research|proposals|docs)/|\.md$' <<< "$files" | grep -q . &&
+              ! matches '^docs/cluster\.md$'; then
+              code=false
+            fi
+            matches '^(crates/zeta-(core|replica|proto)/|third_party/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/(test-scaled|ramdisk)\.sh$|\.github/(workflows/checks\.yml$|actions/))' || engine=false
+            matches '(^|/)Cargo\.(toml|lock)$|^\.github/(deny\.toml|workflows/checks\.yml)$' || dependencies=false
+          fi
+          printf '%s\n' "code=$code" "engine=$engine" "dependencies=$dependencies" | tee -a "$GITHUB_OUTPUT"
+
+  quality:
+    name: Code quality
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - run: scripts/lint.sh
+
+  tests:
+    name: Tests
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      # For the Go client's tests. The version is the oldest it supports.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/go/go.mod
+          cache-dependency-path: clients/go/go.sum
+      - run: scripts/test.sh
+
+  crash-recovery:
+    name: Crash recovery
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.engine != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - run: scripts/test-scaled.sh storage
+
+  transaction-simulation:
+    name: Transaction simulation
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.engine != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - run: scripts/test-scaled.sh transactions
+
+  cluster-simulation:
+    name: Cluster simulation
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.engine != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - run: scripts/test-scaled.sh replication
+
+  # R-IMPL-4: advisories, licenses, bans and sources, with cargo-deny.
+  dependencies:
+    name: Security & licenses
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.dependencies != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --config .github/deny.toml check

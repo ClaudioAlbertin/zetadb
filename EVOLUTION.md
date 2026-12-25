@@ -8454,7 +8454,117 @@ request, so its session still runs the full tier itself. CI's quick tier uses
 the `quick` build profile, where `scripts/test-full.sh` uses `release`; the
 scaled tests use `release` in both.
 
-## E-0285 · 2026-12-25 · Experiment · A Raft of our own would not make Zeta faster
+## E-0282 · 2026-12-24 · Discovery · Bulk operations are tested under faults
+
+Affects: R-API-8, R-API-6, R-CONS-2, R-VER-2. Follows E-0157, E-0158. Only tests.
+
+Nothing had tested batches and range deletes with faults, nor a batch sent again
+after its answer was lost, nor a scan whose pages a load balancer spreads over
+the nodes (#15). Now the range simulator, the end-to-end tests and the Go
+client's do. None of them failed for a bug in bulk operations. Writing them showed
+one that they do not reproduce: a range delete's step that the client gave up on
+may still run after a later attempt was answered (#120).
+
+- **Runs of their own in the simulator.** Bulk clients add log entries, which
+  shifts every later random draw, so in the existing runs the regression seeds
+  would no longer reproduce their bugs.
+- **Exact answers, not a history to search.** Each bulk client has a keyspace to
+  itself and knows what every answer must be, so a write that ran twice or a
+  record that a step missed shows at once. The bugs of E-0158 were put back to
+  try it: resuming after a prefix fails in the first seeds, a step that reads
+  without a permit in about one seed in forty, which the full tier reaches.
+- **Moves take longer with bulk writes.** The state of a range is then many of the
+  simulator's small chunks, and a leader keeps its log while a follower fetches
+  a snapshot (E-0077). The first version took both for errors: forty log segments
+  after four quiet seconds, and a replica without data. These runs wait until
+  nothing has moved for two seconds.
+- **Behind a load balancer** a strong scan is as good as elsewhere while the leader
+  stays, since it serves every page. One in another mode loses only the hold: past the history
+  window, a node that has not served it before answers `SnapshotExpired`.
+
+## E-0283 · 2026-12-24 · Decision · How the linearizability checker sees reads that may be stale
+
+Affects: R-VER-2, R-VER-3, R-CONS-3..6, `zeta-replica/tests/sim.rs`.
+
+A read in the `session`, `bounded` or `as_of` mode may return an old state, so
+its own call and return times would make a correct history look wrong. The
+checker needs no change, only other times: the read is called when the oldest
+state it may return was current.
+
+- **`session`:** when the last called of the client's operations that have
+  returned was called. Not when it returned: a write by another client can
+  commit after this one's and be acknowledged before it.
+- **`bounded`:** the bound before the read, and the most that two nodes' clocks
+  can differ by. The bound is measured by the serving node's clock, against
+  timestamps from the leader's, so skew does shift it by that much.
+- **`as_of`:** the call and the return of the operation whose response reported
+  the timestamp. The state at it is one the range had in between.
+
+These times are looser than what the modes promise, so the simulator also
+compares each read with the model's state at its snapshot's log index, and that
+index with what the client was told before.
+
+The reads run in seeds of their own. They need timestamps that follow the clock,
+and those bring entries that move only time (E-0130), which would have changed
+what every seed in the other test's regression list does.
+
+## E-0284 · 2026-12-24 · Fix · A test of expired records reads as of their expiry
+
+Affects: `scans_and_range_deletes_pass_over_expired_records`.
+
+The test wrote 5000 records, let them expire and expected a strong scan to meet
+a page of nothing but expired ones. On a busy machine it failed now and then:
+the leader deletes a thousand per entry, and may be done before the scan. That
+expectation was the test's own; R-API-9 does not say how long expired records
+stay stored, so the spec is unchanged.
+
+A scan as of the moment the records expire does not depend on timing. One
+transaction writes them, so they expire together, and with nothing else to
+write the range has no entry until a second after it (R-TXN-10). With a shorter
+time to live, no entry can have deleted any by then, and the history kept for
+reads at a timestamp shows them even once they are deleted.
+
+A range delete reads the latest state, so that it meets such a page cannot be
+guaranteed here. The test runs it right after the records expire, which makes
+it likely, and checks only what it deleted.
+
+## E-0285 · 2026-12-25 · Decision · `add` is `increment` in the protocol too
+
+E-0230 renamed `Add` to `Increment` in the client APIs, as beside `Insert` it
+sounds like adding a record, and left the protocol alone. The owner asked for
+the protocol to follow: `IncrementRequest`, the `increment` fields of
+`Request`, `TxnOp` and the log's operation, `WriteResult.incremented`, and the
+server's `op="increment"` metric label. Affects R-API-7.
+
+- **Field numbers are unchanged**, so the bytes on the wire and in the log are
+  the same. Only generated names and the metric label differ.
+- **The engine keeps `WriteOp::Add`** and `WriteOutcome::Added`: they are not
+  part of the protocol.
+
+## E-0286 · 2026-12-25 · Decision · One Checks workflow, and merging requires it
+
+Affects: `.github/`, `scripts/`. Changes E-0053 and E-0281.
+
+The ruleset for `main` had a rule for required checks that named none, so
+Dependabot's pull requests merged seconds after they opened, before CI ran
+(#131). And the names in a pull request said little.
+
+- **One workflow, Checks,** holds what a pull request must pass: Code quality,
+  Tests, Crash recovery, Transaction simulation, Cluster simulation and
+  Security & licenses. `main` requires each, and the repository allows
+  auto-merge, so Dependabot's merge waits for them.
+- **No summary check.** Requiring each job needs no extra one; the price is
+  that renaming or adding a job means changing the ruleset.
+- **Jobs are skipped, not workflows.** A skipped job passes; a workflow left
+  out by a path filter leaves its required check pending for ever.
+- **Run side by side,** lints no longer delay the tests, nor one group of
+  scaled tests another. The repository is public, so runners cost nothing:
+  E-0053 kept CI small for the free plan's minutes.
+- **Skipped as before or more:** scaled tests unless the engine, replication or
+  protocol changes; code checks on documents alone; the audit unless
+  dependencies change. All of them run weekly.
+
+## E-0287 · 2026-12-25 · Experiment · A Raft of our own would not make Zeta faster
 
 Affects: R-IMPL-5, which stands. Details: `research/building-our-own-consensus.md` §9.
 
@@ -8481,15 +8591,15 @@ that it could forget in a crash, so a learner beside it can come to hold differe
 data (#132). That argues for a vendored copy with fixes (#61), not for a new
 implementation.
 
-## E-0286 · 2026-12-25 · Decision · Zeta builds raft-rs from its own copy
+## E-0288 · 2026-12-25 · Decision · Zeta builds raft-rs from its own copy
 
 Affects: R-IMPL-5 (the choice of library stands), `third_party/raft-rs`.
 
-The owner chose this after E-0285. A fix that raft-rs does not merge, or merges
+The owner chose this after E-0287. A fix that raft-rs does not merge, or merges
 and does not release, can now reach Zeta. The last release, 0.7.0, is of 2023.
 
 **The base is master** at `b7a2521`, not 0.7.0: it holds three years of fixes,
-costs the same (E-0285), and new fixes are written against it. Zeta needed no
+costs the same (E-0287), and new fixes are written against it. Zeta needed no
 change to build on it. The first commit holds the files as they were upstream, so
 the history of the directory is the list of our changes.
 
@@ -8517,7 +8627,7 @@ nothing uses it. Moving to it would drop rust-protobuf 2 and its advisory (E-004
 **The cost:** advisories name crates by where they come from, so `cargo deny` may
 no longer report one against `raft` itself. Watch upstream's issues instead (#61).
 
-## E-0287 · 2026-12-25 · Fix · A range's only voter sends nothing of a term it could forget
+## E-0289 · 2026-12-25 · Fix · A range's only voter sends nothing of a term it could forget
 
 Affects: R-REPL-5 (new), `third_party/raft-rs/src/raw_node.rs`. raft-rs issue 613, #132.
 
@@ -8539,7 +8649,7 @@ more. A simulation of one voter and a learner does now. It found nothing until
 only the voter's disk was slow: with both slow, the learner's answers came too late
 for the voter to have anything to send in time. Without the fix, 6 of 40 seeds fail.
 
-## E-0288 · 2026-12-25 · Decision · raft-rs's messages are encoded with prost
+## E-0290 · 2026-12-25 · Decision · raft-rs's messages are encoded with prost
 
 Affects: `third_party/raft-rs`, the Raft log's records, R-IMPL-4. Ends E-0035 and
 the first advisory of E-0041.
@@ -8556,7 +8666,7 @@ the other codec: one is enough for a copy that only Zeta uses.
 - Its accessors panic on an enum value they do not know, so one bad frame from a
   peer would stop the node. They read the default, as rust-protobuf's did: for a
   message's type, one that Raft refuses.
-- Its build compiles protoc from C++ source (E-0286). Ours calls `prost-build`.
+- Its build compiles protoc from C++ source (E-0288). Ours calls `prost-build`.
 
 **The log's records are the same byte for byte.** That took `packed = false` on the
 lists of a configuration's members, which prost would pack. Messages between nodes hold
@@ -8566,4 +8676,4 @@ what rust-protobuf wrote.
 **Speed**, in memory, one append: encoding takes 107 -> 82 ns and decoding
 140 -> 101 ns with an entry of 128 bytes, 798 -> 711 and 1572 -> 1280 ns with 16
 of 1 KiB, and the same as before with 256 KiB. Too little to see in a benchmark of Zeta
-(E-0285).
+(E-0287).
