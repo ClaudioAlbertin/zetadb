@@ -68,10 +68,14 @@ exactly M, once a second at most.
 - A feed poll, or a read `as_of` a time not yet promised, raises M to its node's
   clock. That is all that feeds and such reads need: no record of who is asking.
 - A timestamp sent by a client never raises M.
-- While a leader does not hear from one of its range's replicas, it raises M to
-  its clock, so entries come once a second as today until all are back. A
-  cluster that has lost a node is not settled, and its next loss may leave a
-  node alone. (Added after the rounds; not attacked yet.)
+- A new leader raises M to its clock once. After that it does so once a second
+  while another voter has sent no status message for an election timeout, or is
+  being sent a snapshot, until all are back. Both sets of voters count during a
+  swap, learners do not, and a new voter has one timeout to report. A cluster
+  that has lost a node is not settled: its next loss may leave a node alone.
+  The receipt times are those of `follower_debts`. raft-rs's `recent_active` will
+  not do: it is cleared at every election timeout, just before the leader looks
+  whether to advance, so a healthy cluster would start writing.
 
 **3. Cleanup.** The leader's clock says when a record or a delete marker is due.
 Markers that an unfinished transaction holds back do not cause entries.
@@ -99,14 +103,20 @@ horizon where it is, and their age counts from when they were taken.
 
 - A node that restarts while cut off refuses `bounded` reads until it reaches
   another. A node that keeps running serves them until the bound has passed.
-- If a quiet cluster loses its majority all at once, or a node is cut off from
-  all others at once, a node left alone cannot serve `as_of` a time between the
-  last entry and the outage. If the nodes fail one after the other, it can, up to
-  about a second before the last failure, as today. What is lost is at most the
-  history kept (30 s by default), in which nothing changed: `bounded`, `session`
-  and `as_of` the last entry give the same data. This rest cannot be avoided
-  without writing while quiet: the others could restart with slow clocks and
-  commit below the time it answered for.
+- A node left alone cannot serve `as_of` a time after the last entry it holds.
+  - If the nodes fail one after the other, the leader left notices the first
+    loss and writes again, so the node can serve up to about a second before the
+    last failure, as today. That takes an entry committed between the two
+    failures: about a second to notice a follower's loss, one to two to replace
+    a leader. Slow elections, an unfinished transaction, or a replica that is
+    heard from only now and then can delay or prevent it.
+  - If they fail together, or closer than that, the whole quiet period before is
+    refused, of which today's history covers 30 s by default. Nothing changed in
+    it: `bounded`, `session` and `as_of` the last entry give the same data. This
+    cannot be avoided without writing while quiet: the others could restart with
+    slow clocks and commit below the time the node answered for.
+- While a node is missing, all ranges write once a second, as today, for as long
+  as it takes.
 - While a feed is open, or anything is written, every range writes about once a
   second, as today.
 - A replica that lags far behind may fail a scan with `SnapshotExpired`, as
@@ -132,8 +142,9 @@ by itself, and the entry once a second stays until the last:
 3. Rule 1, checked against real time, with wrong clocks, failed leadership
    transfers and lost majorities. Followers serve more reads from here on.
 4. Rules 2 and 3, then drop the entry once a second. Test that a settled cluster
-   writes zero bytes, and that a read-only one sends no follower read to the
-   leader.
+   writes zero bytes over thousands of election timeouts, that a read-only one
+   sends no follower read to the leader, and that entries come back when a
+   follower or the leader is lost, and stop when it returns.
 
 ## 8. For the owner
 
