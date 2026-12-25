@@ -973,7 +973,10 @@ flowchart TD
   (E-0065).
 - The memtable's size counts everything copied, including copies a
   commit replaced or an aborted commit left, since a live slice keeps its
-  whole chunk (E-0066).
+  whole chunk (E-0066). Each entry adds a flat 144 bytes for the tree. With
+  small values that is too little: the memtable takes about 1.2 times its
+  counted size for random keys, up to 1.45 times for keys in order, and
+  1.7 times in the worst order found (E-0291, `zeta-core/tests/memtable_memory.rs`).
 - Each memtable keeps a small filter of its keys' hashes (two bits in one
   word per key, a bit per 16 bytes of memtable), so a point read of a key
   it lacks skips its lock and tree (E-0169).
@@ -1980,6 +1983,7 @@ flowchart LR
 |---|---|---|
 | Encoding properties | `tuple.rs` unit tests | encoding order = structural order; round-trips |
 | LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, and crashes, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
+| Memtable memory | `zeta-core/tests/memtable_memory.rs` | what a full memtable takes from jemalloc, against the size it counts, for keys in random, ascending and descending order and rewritten, and values from none to 128 KiB (E-0291) |
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging and records that expire |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |

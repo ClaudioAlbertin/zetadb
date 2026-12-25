@@ -19,8 +19,11 @@ pub type Slot = Option<Vec<u8>>;
 pub type Entry = (Vec<u8>, u64, Slot);
 
 /// Rough memory per entry in the map besides its key and value: the key's
-/// handle and inline head (48 bytes), one inline version (48) and the
-/// B-tree nodes' spare room.
+/// handle and inline head (48 bytes), one inline version (56) and the
+/// B-tree nodes' spare room. Measured (E-0291), a new key takes about 170
+/// bytes if keys arrive in random order, 215 in ascending or descending
+/// order and 250 in the worst order found, and a further version of a key
+/// 60 to 100.
 const OVERHEAD: usize = 144;
 
 /// Writers copy keys and values into chunks of this size, and memtables

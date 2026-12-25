@@ -9,7 +9,8 @@ ram=$(scripts/ramdisk.sh)
 [[ -n "$ram" ]] && export TMPDIR="$ram/"
 scripts/gen-go-proto.sh --check
 # Of the whole workspace, as the tests build it, so that neither rebuilds
-# what the other built.
+# what the other built, but for jemalloc and the server: the tests' jemalloc
+# keeps statistics (E-0291).
 cargo build --profile "$PROFILE" --workspace --bin zeta-server
 ZETA_SERVER="$(cargo metadata --format-version 1 --no-deps |
   sed -E 's/.*"target_directory":"([^"]*)".*/\1/')/$PROFILE/zeta-server"

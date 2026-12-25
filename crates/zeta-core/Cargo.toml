@@ -11,3 +11,8 @@ license.workspace = true
 bytes.workspace = true
 crc32c.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+# What the memtable really takes, by the server's allocator (E-0291).
+tikv-jemallocator = { workspace = true, features = ["stats"] }
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats"] }

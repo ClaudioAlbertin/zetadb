@@ -8563,3 +8563,45 @@ Dependabot's pull requests merged seconds after they opened, before CI ran
 - **Skipped as before or more:** scaled tests unless the engine, replication or
   protocol changes; code checks on documents alone; the audit unless
   dependencies change. All of them run weekly.
+
+## E-0291 · 2026-12-25 · Discovery · A memtable of small entries takes up to 1.7 times what it counts
+
+Affects: `lsm/memtable.rs` (`OVERHEAD`, E-0066); R-EXEC-2.
+
+`OVERHEAD`, the 144 bytes a memtable counts per entry besides its key and
+value, was an estimate. `memtable_memory.rs` now fills a 64 MiB memtable with
+16-byte keys and reads from jemalloc, the server's allocator, what that took.
+These are byte counts, so they do not depend on the machine's speed. Real
+memory as a multiple of the counted size:
+
+| Value | Random keys | Ascending or descending | Ascending, before five larger keys | 2000 keys rewritten |
+|---|---|---|---|---|
+| none | 1.18 | 1.44 | 1.67 | 0.48 |
+| 16 B | 1.16 | 1.40 | 1.60 | 0.56 |
+| 100 B | 1.11 | 1.27 | 1.41 | 0.83 |
+| 1000 B | 1.04 | 1.07 | 1.11 | 0.94 |
+| 10 kB | 1.02 | 1.02 | 1.02 | 1.01 |
+| 128 KiB + 1 B | 1.05 | 1.05 | 1.05 | 1.05 |
+
+- **A new key takes about 170 bytes in random order, 215 in order and 250 at
+  worst**, not 144. A leaf holds up to 11 entries of 104 bytes in 1168 bytes,
+  which jemalloc rounds up to 1280. Random inserts leave leaves about 70% full.
+  Inserts in order split a full leaf and never return to the part left behind,
+  which keeps six entries, or five if a few larger keys follow (found in
+  review; ranges that share a memtable could produce it).
+- **A further version of a key takes 60 to 100 bytes**, as it needs no room in
+  the tree, only in the key's list of versions.
+- **Large values** are rounded up to whole pages.
+- **What the figures include:** all of the writer's current 1 MiB chunk, of
+  which the memtable counts only the part used. They leave out the memtable's
+  filter, 512 KiB, which is not counted either.
+
+The constant is unchanged. Raising it makes memtables of small entries freeze
+earlier, so flushes and compactions come more often, and that needs a benchmark
+first (#140). Until then memtables can take up to 1.7 times their counted size.
+The test fails if the ratio reaches 1.8.
+
+The test reads jemalloc's own statistics, through `tikv-jemalloc-ctl`: an
+allocator that counts would need an `unsafe` block. Only tests build jemalloc
+with statistics; the server does not, so the quick tier builds jemalloc and the
+server twice.
