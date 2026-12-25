@@ -2047,7 +2047,7 @@ flowchart LR
   conditions on a few cells in each range, and read all of them in one
   snapshot, on three nodes and on five. Messages carry the sender's clock
   here, as the server's do (R-TXN-7). The serializability checker finds one
-  order for all they saw, but for the R-CONS-7 anomaly (E-0283).
+  order for all they saw, but for the R-CONS-7 anomaly (E-0284).
 - Bulk operations (R-API-8, E-0282), in runs of their own, with three nodes
   or with replicas that move: one more client per range sends batches and range
   deletes, each again until it is answered. Some answers are lost after the
