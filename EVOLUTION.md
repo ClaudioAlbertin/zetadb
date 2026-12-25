@@ -8564,7 +8564,49 @@ Dependabot's pull requests merged seconds after they opened, before CI ran
   protocol changes; code checks on documents alone; the audit unless
   dependencies change. All of them run weekly.
 
-## E-0287 · 2026-12-25 · Experiment · A Raft of our own would not make Zeta faster
+## E-0287 · 2026-12-24 · Discovery · What the check across ranges found
+
+Affects: R-CONS-1, R-CONS-7, R-TXN-7, R-VER-3, R-HA-2b.
+
+The range simulator now checks R-CONS-1 across ranges. Records carry
+versions, and every value names the transaction that wrote it, so what clients saw gives
+the order directly, as in Elle, and no search is needed. Real time counts
+between accesses that share a range, which permits exactly the anomaly of
+R-CONS-7. With clocks up to 250 ms apart, 60 of 512 runs had that anomaly
+and none had a violation.
+
+**Clocks must travel with messages.** The simulator's messages carried no
+clock, though the server's do (R-TXN-7). Without it the new check failed on
+seeds 7 and 9: a write after an acknowledged cross-range transaction, to
+another record of one of its ranges, committed below it, and a snapshot had
+the write without the transaction. The load on cells now stamps messages.
+The other tests do not, so that their seeds replay unchanged.
+
+**The code still allows that order (#117).** A participant learns the
+commit timestamp when it resolves its part, after the acknowledgement. What
+hides it is that nodes pull each other's clocks forward all the time. A lost
+or late message leaves a gap. Strong reads cannot see it, as they meet the
+locks, and a condition on a record of the first transaction orders the two.
+Ways out: widen R-CONS-7, or have the coordinator tell the ranges whose
+clocks are behind the commit timestamp before it acknowledges.
+
+**A strong `get_many` over several requests can be stale (#116).** Found by
+reading the code, and reproduced on one `Db`: transaction T prepared x at
+105, and commits at 200 in another range. A first request that does not ask
+for x reads at 110. The second waits for T's lock, then reads x as of 110:
+the value before T, though T was acknowledged before the read began. Neither
+simulator runs such reads.
+
+**Planted bugs.** Snapshots at a different timestamp in each range, and
+strong reads served by any replica, both fail within two seeds. Strong reads by
+whoever thinks it leads, without a lease, passed 16 seeds: an old leader is
+too rare here, and `sim.rs` tests that case.
+
+**The drift bound.** SPEC now states the 1% that E-0156 suggested and the
+simulator tests. Nothing detects a clock beyond it, so the fallback that
+R-HA-2 asks for then does not exist (#118).
+
+## E-0288 · 2026-12-25 · Experiment · A Raft of our own would not make Zeta faster
 
 Affects: R-IMPL-5, which stands. Details: `research/building-our-own-consensus.md` §9.
 
@@ -8591,15 +8633,15 @@ that it could forget in a crash, so a learner beside it can come to hold differe
 data (#132). That argues for a vendored copy with fixes (#61), not for a new
 implementation.
 
-## E-0288 · 2026-12-25 · Decision · Zeta builds raft-rs from its own copy
+## E-0289 · 2026-12-25 · Decision · Zeta builds raft-rs from its own copy
 
 Affects: R-IMPL-5 (the choice of library stands), `third_party/raft-rs`.
 
-The owner chose this after E-0287. A fix that raft-rs does not merge, or merges
+The owner chose this after E-0288. A fix that raft-rs does not merge, or merges
 and does not release, can now reach Zeta. The last release, 0.7.0, is of 2023.
 
 **The base is master** at `b7a2521`, not 0.7.0: it holds three years of fixes,
-costs the same (E-0287), and new fixes are written against it. Zeta needed no
+costs the same (E-0288), and new fixes are written against it. Zeta needed no
 change to build on it. The first commit holds the files as they were upstream, so
 the history of the directory is the list of our changes.
 
@@ -8633,7 +8675,7 @@ version 1, which has the same hash function. raft-rs lists members in the order 
 hash maps, and with version 2 its own tests fail on another order. Zeta does not
 depend on it.
 
-## E-0289 · 2026-12-25 · Fix · A range's only voter sends nothing of a term it could forget
+## E-0290 · 2026-12-25 · Fix · A range's only voter sends nothing of a term it could forget
 
 Affects: R-REPL-5 (new), `third_party/raft-rs/src/raw_node.rs`. raft-rs issue 613, #132.
 
@@ -8655,7 +8697,7 @@ more. A simulation of one voter and a learner does now. It found nothing until
 only the voter's disk was slow: with both slow, the learner's answers came too late
 for the voter to have anything to send in time. Without the fix, 6 of 40 seeds fail.
 
-## E-0290 · 2026-12-25 · Decision · raft-rs's messages are encoded with prost
+## E-0291 · 2026-12-25 · Decision · raft-rs's messages are encoded with prost
 
 Affects: `third_party/raft-rs`, the Raft log's records, R-IMPL-4. Ends E-0035 and
 the first advisory of E-0041.
@@ -8672,7 +8714,7 @@ the other codec: one is enough for a copy that only Zeta uses.
 - Its accessors panic on an enum value they do not know, so one bad frame from a
   peer would stop the node. They read the default, as rust-protobuf's did: for a
   message's type, one that Raft refuses.
-- Its build compiles protoc from C++ source (E-0288). Ours calls `prost-build`.
+- Its build compiles protoc from C++ source (E-0289). Ours calls `prost-build`.
 
 **The log's records are the same byte for byte.** That took `packed = false` on the
 lists of a configuration's members, which prost would pack. Messages between nodes hold
@@ -8682,4 +8724,4 @@ what rust-protobuf wrote.
 **Speed**, in memory, one append: encoding takes 107 -> 82 ns and decoding
 140 -> 101 ns with an entry of 128 bytes, 798 -> 711 and 1572 -> 1280 ns with 16
 of 1 KiB, and the same as before with 256 KiB. Too little to see in a benchmark of Zeta
-(E-0287).
+(E-0288).

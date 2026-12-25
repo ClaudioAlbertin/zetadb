@@ -229,7 +229,7 @@ Nobody seems to have published a gain from replacing one Raft library by another
 ### 9.5 Recommendation
 
 1. **Do not write our own core for performance.** R-IMPL-5 asks for a benchmark or profile that shows the library causing real problems; this one shows the opposite. Section 8.3's cost (weeks, and every line human-gated) would buy at most 5%.
-2. **raft-rs being unmaintained is the better argument,** and it is about safety: see [raft-rs.md](raft-rs.md) §3c. The proportionate answer is a vendored copy with the fixes we need (option B), which costs days, keeps the simulator's results and leaves the way to our own core open. *Done the same day (E-0288).*
+2. **raft-rs being unmaintained is the better argument,** and it is about safety: see [raft-rs.md](raft-rs.md) §3c. The proportionate answer is a vendored copy with the fixes we need (option B), which costs days, keeps the simulator's results and leaves the way to our own core open. *Done the same day (E-0289).*
 3. **For speed, work around the core:** applying is 52-85% of the replica threads' work ([#23](https://github.com/ClaudioAlbertin/zetadb/issues/23), [#24](https://github.com/ClaudioAlbertin/zetadb/issues/24)), then the log's sync ([#32](https://github.com/ClaudioAlbertin/zetadb/issues/32)) and the cost of many ranges (#87).
 
 **What would reopen this:** a profile in which the core and its messages take over 15% of a thread that limits throughput, on a device whose sync takes under about 20 us, or at thousands of ranges per node after heartbeats are coalesced; or a design for node-level liveness that a patched raft-rs cannot carry.

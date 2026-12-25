@@ -222,7 +222,7 @@ the simulator (§6).
 What applications import lives in `clients/`, one folder per language:
 `zeta-client` is `clients/rust`, and `clients/go` a Go module (§2.1). What runs as a program, and the
 libraries behind it, lives in `crates/` (E-0220). `third_party/` holds the source of others that
-we build from our own copy: raft-rs, with its tests (E-0288).
+we build from our own copy: raft-rs, with its tests (E-0289).
 
 ```mermaid
 flowchart BT
@@ -1175,11 +1175,11 @@ limit.
 #### Raft settings
 
 - raft-rs, from our copy of its master branch in `third_party/raft-rs`
-  (E-0288; `third_party/README.md` lists what we changed), with check-quorum and pre-vote on and `Safe` read-only
+  (E-0289; `third_party/README.md` lists what we changed), with check-quorum and pre-vote on and `Safe` read-only
   mode.
 - A leader's messages leave before its log write, except while its own term
   and vote are not durable: then they wait for it. Only a range's sole voter
-  is ever in that state (R-REPL-5, E-0289).
+  is ever in that state (R-REPL-5, E-0290).
 - Elections take 10–20 ticks. The server ticks every 100 ms; the tests
   use 10 ms.
 - Election timeouts are drawn from Zeta's seeded generator, not raft-rs's
@@ -1992,8 +1992,9 @@ flowchart LR
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
-| raft-rs | `third_party/raft-rs` | the library's own tests, with ours for what we changed: a lone voter's term, and the bytes, unknown values and nesting that its codec meets (E-0289, E-0290) |
+| raft-rs | `third_party/raft-rs` | the library's own tests, with ours for what we changed: a lone voter's term, and the bytes, unknown values and nesting that its codec meets (E-0290, E-0291) |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
+| Serializability checker | `zeta-core/src/serialize.rs` | what must come before what, from the versions and writers that clients saw and from real time between accesses that share a range, forms no cycle (R-CONS-1). It lets the R-CONS-7 anomaly pass, and can tell whether a history has it |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
 | Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: retries, sessions, batches and how calls end; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp, and at the locks of cross-range transactions whose coordinator died with one range prepared, with all, or with only the anchor told the outcome; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
@@ -2030,7 +2031,7 @@ flowchart LR
   Scenario tests crash a follower before it writes an acknowledged
   entry and either keep or cut off the leader, and elect a voter whose
   removal is in its log (E-0186).
-- A smaller simulation has one voter and one learner (E-0289). The voter's
+- A smaller simulation has one voter and one learner (E-0290). The voter's
   disk is slow and it crashes often, mostly just after electing itself; both
   must apply the same entries (R-REPL-5).
 - `REGRESSIONS` lists seeds that once found a bug; they run at every
@@ -2059,6 +2060,12 @@ flowchart LR
   ranges, reading from random replicas and resuming from saved places,
   matches an as-of read at every common watermark, with the funds of
   cross-range transfers adding up (R-VER-7, E-0142).
+- One order across ranges (R-CONS-1, `ranges_sim/cells.rs`), in a test of
+  its own: clients read, write and run cross-range transactions with
+  conditions on a few cells in each range, and read all of them in one
+  snapshot, on three nodes and on five. Messages carry the sender's clock
+  here, as the server's do (R-TXN-7). The serializability checker finds one
+  order for all they saw, but for the R-CONS-7 anomaly (E-0287).
 - Bulk operations (R-API-8, E-0282), in runs of their own, with three nodes
   or with replicas that move: one more client per range sends batches and range
   deletes, each again until it is answered. Some answers are lost after the
@@ -2081,6 +2088,11 @@ flowchart LR
   against the clock (`current_read`), so it holds them only to the log's
   time: a record is gone from some point on and never back. End-to-end
   tests cover the check.
+
+**The serializability checker** needs no search: versions rise and every
+value names its writer, so what clients saw fixes which access comes
+before which, and an order exists unless these form a cycle. A transaction
+whose coordinator died is settled by asking its ranges, as a recovery does.
 
 **The linearizability checker** reads only client-side records, so it can
 check real clusters too. Its search places known outcomes first and
