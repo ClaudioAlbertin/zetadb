@@ -1,9 +1,12 @@
 package zeta_test
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -12,11 +15,15 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	zeta "github.com/ClaudioAlbertin/zetadb/clients/go"
 	"github.com/ClaudioAlbertin/zetadb/clients/go/internal/testserver"
+	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
 
 // These tests run against real servers: ZETA_SERVER names the binary, as
@@ -511,6 +518,247 @@ func TestBulkAndScans(t *testing.T) {
 	}
 	if n := must(c.DeleteRange(ctx, "x", zeta.KeyRange(zeta.Unbounded(), zeta.Unbounded())))(t); n != 2000 {
 		t.Fatal(n)
+	}
+}
+
+// losingAnswers starts a proxy in front of a node that loses the first n
+// answers that lose picks: it closes the connection instead, once the node
+// has done what it was asked. It returns its address, and how many answers it
+// has yet to lose.
+func losingAnswers(t *testing.T, node string, n int64, lose func(*pb.Response) bool) (string, *atomic.Int64) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	ok(t, err)
+	t.Cleanup(func() { l.Close() })
+	left := new(atomic.Int64)
+	left.Store(n)
+	serve := func(client net.Conn) {
+		defer client.Close()
+		server, err := net.Dial("tcp", node)
+		if err != nil {
+			return
+		}
+		defer server.Close()
+		go func() {
+			io.Copy(server, client)
+			server.Close()
+		}()
+		r := bufio.NewReader(server)
+		for {
+			tag, err := r.ReadByte()
+			if err != nil {
+				return
+			}
+			size, err := binary.ReadUvarint(r)
+			if err != nil {
+				return
+			}
+			body := make([]byte, size)
+			if _, err := io.ReadFull(r, body); err != nil {
+				return
+			}
+			var f pb.Frame
+			if err := proto.Unmarshal(body, &f); err != nil {
+				t.Error(err)
+				return
+			}
+			if resp := f.GetResponse(); resp != nil && lose(resp) && left.Add(-1) >= 0 {
+				return
+			}
+			if _, err := client.Write(append(binary.AppendUvarint([]byte{tag}, size), body...)); err != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			client, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go serve(client)
+		}
+	}()
+	return l.Addr().String(), left
+}
+
+// A batch whose answer is lost goes again, more than once if need be, and
+// each of its writes has run once: every one has the result, and leaves the
+// record, that a single run gives. A step of a range delete whose answer is
+// lost goes again too: nothing is missed, only the count is too low.
+// spec: R-API-8, R-API-6, R-API-5
+func TestBatchSentAgain(t *testing.T) {
+	t.Parallel()
+	cl := start(t, 1, 1)
+	direct, ctx := cl.connect(t), t.Context()
+	ok(t, direct.CreateKeyspace(ctx, "k"))
+	seven := zeta.EncodeNumber(7)
+	fill := func(from, to int) {
+		t.Helper()
+		var ops []zeta.BatchOp
+		for i := from; i < to; i++ {
+			ops = append(ops, zeta.PutOp("k", zeta.Key(i), seven))
+		}
+		for _, r := range direct.Batch(ctx, ops...) {
+			ok(t, r.Err)
+		}
+	}
+	// A third each to insert, to count up and to delete, and one that must
+	// fail each time.
+	fill(200, 301)
+	var ops []zeta.BatchOp
+	for i := range 100 {
+		ops = append(ops, zeta.InsertOp("k", zeta.Key(i), seven))
+	}
+	for i := 100; i < 200; i++ {
+		ops = append(ops, zeta.IncrementOp("k", zeta.Key(i), 1))
+	}
+	for i := 200; i < 300; i++ {
+		ops = append(ops, zeta.DeleteOp("k", zeta.Key(i)))
+	}
+	ops = append(ops, zeta.InsertOp("k", zeta.Key(300), seven))
+	addr, left := losingAnswers(t, cl.addrs[0], 3, func(r *pb.Response) bool { return r.GetBatch() != nil })
+	c := must(zeta.Connect(ctx, addr))(t)
+	defer c.Close()
+	results := c.Batch(ctx, ops...)
+	if left.Load() > 0 {
+		t.Fatal("not every answer was lost")
+	}
+	for i, r := range results {
+		once := r.Err == nil
+		switch i / 100 {
+		case 0:
+			once = once && r.Version > 0
+		case 1:
+			once = once && r.Value == 1
+		case 2:
+			once = once && r.Existed
+		case 3:
+			once = errors.Is(r.Err, zeta.ErrAlreadyExists)
+		}
+		if !once {
+			t.Errorf("write %d: %+v", i, r)
+		}
+		rec, err := direct.Get(ctx, "k", zeta.Key(i))
+		if i/100 == 2 {
+			is(t, err, zeta.ErrNotFound)
+			continue
+		}
+		ok(t, err)
+		if n, _ := zeta.DecodeNumber(rec.Value); n != []int64{7, 1, 0, 7}[i/100] {
+			t.Errorf("record %d holds %d", i, n)
+		}
+	}
+
+	// Two steps' worth of records, and one past the end.
+	fill(1000, 2501)
+	addr, left = losingAnswers(t, cl.addrs[0], 1, func(r *pb.Response) bool { return r.GetDeleteRange() != nil })
+	again := must(zeta.Connect(ctx, addr))(t)
+	defer again.Close()
+	from, to := zeta.Included(zeta.Key(1000)), zeta.Excluded(zeta.Key(2500))
+	n := must(again.DeleteRange(ctx, "k", zeta.KeyRange(from, to)))(t)
+	if left.Load() > 0 || n != 500 {
+		t.Fatalf("deleted %d, not counting those of the lost answer", n)
+	}
+	var rest []zeta.Tuple
+	for item, err := range direct.Scan(ctx, "k", zeta.KeyRange(from, zeta.Unbounded())) {
+		ok(t, err)
+		rest = append(rest, item.Record.PK)
+	}
+	if len(rest) != 1 || !rest[0].Equal(zeta.Key(2500)) {
+		t.Fatal(rest)
+	}
+}
+
+// Batches in flight while a node that leads crashes: the client sends each
+// again, so that every write succeeds, and none runs twice. One that did would
+// fail as a second insert, or count twice. Range deletes go on too, and miss
+// nothing.
+// spec: R-API-8, R-API-6, R-API-5, R-HA-3
+func TestBatchFailover(t *testing.T) {
+	t.Parallel()
+	cl := start(t, 3, 3)
+	c, ctx := cl.connect(t), t.Context()
+	// In a range each, which three nodes lead between them.
+	ks := []string{"a", "b", "c"}
+	for _, k := range ks {
+		ok(t, c.CreateKeyspace(ctx, k))
+	}
+	const writers, batches, each = 8, 40, 50
+	var wg sync.WaitGroup
+	quarter := make(chan struct{}, writers)
+	for w := range writers {
+		wg.Go(func() {
+			for b := range batches {
+				if b == batches/4 {
+					quarter <- struct{}{}
+				}
+				var ops []zeta.BatchOp
+				for i := range each {
+					ops = append(ops, zeta.InsertOp(ks[i%len(ks)], zeta.Key(w, b, i), nil))
+				}
+				for _, k := range ks {
+					ops = append(ops, zeta.IncrementOp(k, zeta.Key("count"), 1))
+				}
+				for i, r := range c.Batch(ctx, ops...) {
+					if r.Err != nil {
+						t.Errorf("writer %d, batch %d, write %d: %v", w, b, i, r.Err)
+					}
+				}
+			}
+		})
+	}
+	// Three steps each, one delete after another until the writers are done.
+	stop, deleted := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(deleted)
+		for round := 0; ; round++ {
+			k, old := ks[round%len(ks)], zeta.KeyPrefix("old", round)
+			var ops []zeta.BatchOp
+			for i := range 2500 {
+				ops = append(ops, zeta.PutOp(k, zeta.Key("old", round, i), nil))
+			}
+			for _, r := range c.Batch(ctx, ops...) {
+				if r.Err != nil {
+					t.Errorf("round %d: %v", round, r.Err)
+					return
+				}
+			}
+			if _, err := c.DeleteRange(ctx, k, old); err != nil {
+				t.Errorf("round %d: %v", round, err)
+				return
+			}
+			for item, err := range c.Scan(ctx, k, old) {
+				t.Errorf("round %d: left %+v, %v", round, item, err)
+				return
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	for range writers {
+		<-quarter
+	}
+	cl.nodes[0].Process.Kill()
+	wg.Wait()
+	close(stop)
+	<-deleted
+	records := 0
+	for _, k := range ks {
+		r := must(c.Get(ctx, k, zeta.Key("count")))(t)
+		if n, _ := zeta.DecodeNumber(r.Value); n != writers*batches {
+			t.Errorf("%s counts %d, want %d", k, n, writers*batches)
+		}
+		for _, err := range c.Scan(ctx, k, zeta.KeyRange(zeta.Unbounded(), zeta.Unbounded())) {
+			ok(t, err)
+			records++
+		}
+	}
+	if want := writers*batches*each + len(ks); records != want {
+		t.Errorf("%d records, want %d", records, want)
 	}
 }
 

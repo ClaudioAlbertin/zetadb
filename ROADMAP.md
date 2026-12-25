@@ -261,7 +261,7 @@ Still to do:
   - Follower reads in the `session`, `bounded` and `as_of` modes
     (R-CONS-3..6): mostly done (E-0139), on the wire, tested end to end,
     and checked in every mode by both simulators under faults, in the
-    single-range one by the linearizability checker too (E-0282);
+    single-range one by the linearizability checker too (E-0283);
     idle ranges read at followers are advanced every 200 ms (E-0154);
     reads go to the client's zone once it names it (E-0155).
     Left out: the client does not find its own zone, and reports a read's

@@ -49,6 +49,19 @@ check_mode() {
   done
 }
 
+# With ZETA_BIN, run the binaries in that directory and build nothing.
+use_prebuilt() {
+  [ -n "${ZETA_BIN:-}" ] || return 0
+  local f
+  # libfdb_c.so too: zeta-bench links it, so no target runs without it.
+  for f in zeta-server zeta-bench libfdb_c.so; do
+    [ -f "$ZETA_BIN/$f" ] || { echo "ZETA_BIN: there is no $f in $ZETA_BIN" >&2; exit 2; }
+  done
+  BIN=$ZETA_BIN
+  BUILD=0
+  echo "binaries: $BIN"
+}
+
 # Run at value size $1 (bytes): unless set, RECORDS keeps the data near
 # 200 MiB, as 200,000 records of 1 KiB, so it stays within the cache at
 # every size; and away from 1 KiB only W1-W5 run, the workloads whose

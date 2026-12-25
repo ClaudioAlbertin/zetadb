@@ -656,7 +656,9 @@ A few details:
 - The node serving the pages keeps that snapshot while they come less
   than a minute apart, for up to an hour in all. A scan left idle
   longer, or whose node is lost partway, fails with `SnapshotExpired`;
-  start it again from the beginning. The operator can change both times
+  start it again from the beginning. So may one that is not strong if a load
+  balancer sends its pages to different nodes and it takes longer than the
+  history is kept (30 seconds by default). The operator can change both times
   ([settings](cluster.md)).
 
 ## Transactions
