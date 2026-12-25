@@ -707,6 +707,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fail"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5e43d0f78a42ad591453aedb1d7ae631ce7ee445c7643691055a9ed8d3b01c"
+dependencies = [
+ "log",
+ "once_cell",
+ "rand 0.8.8",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1024,7 +1035,7 @@ dependencies = [
 name = "harness"
 version = "0.1.0"
 dependencies = [
- "fail",
+ "fail 0.5.1",
  "lazy_static",
  "raft",
  "raft-proto",
@@ -2113,7 +2124,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "datadriven",
- "fail",
+ "fail 0.5.1",
  "getset",
  "itertools 0.10.5",
  "raft-proto",
@@ -3015,7 +3026,7 @@ dependencies = [
  "async-trait",
  "derive-new",
  "either",
- "fail",
+ "fail 0.4.0",
  "futures",
  "lazy_static",
  "log",
