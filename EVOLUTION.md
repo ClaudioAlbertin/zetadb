@@ -8454,7 +8454,35 @@ request, so its session still runs the full tier itself. CI's quick tier uses
 the `quick` build profile, where `scripts/test-full.sh` uses `release`; the
 scaled tests use `release` in both.
 
-## E-0282 · 2026-12-24 · Decision · The replica thread no longer frees a write's memory
+## E-0282 · 2026-12-24 · Discovery · Bulk operations are tested under faults
+
+Affects: R-API-8, R-API-6, R-CONS-2, R-VER-2. Follows E-0157, E-0158. Only tests.
+
+Nothing had tested batches and range deletes with faults, nor a batch sent again
+after its answer was lost, nor a scan whose pages a load balancer spreads over
+the nodes (#15). Now the range simulator, the end-to-end tests and the Go
+client's do. None of them failed for a bug in bulk operations. Writing them showed
+one that they do not reproduce: a range delete's step that the client gave up on
+may still run after a later attempt was answered (#120).
+
+- **Runs of their own in the simulator.** Bulk clients add log entries, which
+  shifts every later random draw, so in the existing runs the regression seeds
+  would no longer reproduce their bugs.
+- **Exact answers, not a history to search.** Each bulk client has a keyspace to
+  itself and knows what every answer must be, so a write that ran twice or a
+  record that a step missed shows at once. The bugs of E-0158 were put back to
+  try it: resuming after a prefix fails in the first seeds, a step that reads
+  without a permit in about one seed in forty, which the full tier reaches.
+- **Moves take longer with bulk writes.** The state of a range is then many of the
+  simulator's small chunks, and a leader keeps its log while a follower fetches
+  a snapshot (E-0077). The first version took both for errors: forty log segments
+  after four quiet seconds, and a replica without data. These runs wait until
+  nothing has moved for two seconds.
+- **Behind a load balancer** a strong scan is as good as elsewhere while the leader
+  stays, since it serves every page. One in another mode loses only the hold: past the history
+  window, a node that has not served it before answers `SnapshotExpired`.
+
+## E-0283 · 2026-12-24 · Decision · The replica thread no longer frees a write's memory
 
 Affects: `Prepared` and `Db::apply_batch_from_at`, `queue.rs`, `driver.rs`;
 R-EXEC-2. Follows up what E-0106 left (issue #26).

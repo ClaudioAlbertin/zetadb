@@ -205,7 +205,7 @@ pub enum Proposal {
 ///
 /// Clones share it. Whoever prepared it can keep one until the reply comes:
 /// the replica has let go of its own by then, so the memory is not freed on
-/// the replica thread (E-0282).
+/// the replica thread (E-0283).
 #[derive(Clone, Debug)]
 pub struct Prepared(Arc<PreparedOp>);
 

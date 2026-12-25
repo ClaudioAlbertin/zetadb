@@ -39,6 +39,13 @@
 #                from an application's pool; zeta-bench --help says how
 #                each target handles more)
 #   BUILD=0      skip building, use target/linux/release as it is
+#   ZETA_BIN     run the binaries in this directory instead, and build
+#                nothing: zeta-server, zeta-bench and libfdb_c.so, as
+#                scripts/build-linux.sh leaves them in target/linux/stripped.
+#                To compare server builds, copy that directory per build and
+#                give every copy the same zeta-bench, so that only the server
+#                differs. The results do not name the build; note which file
+#                is whose.
 #   ZETA_ARGS    extra zeta-server flags, for experiments
 #   PG_DEFAULTS=1, RANGES, MARIA_VERSION, FDB_VERSION, TB_VERSION,
 #   TB_TRANSFERS: see the target files.
@@ -51,6 +58,8 @@
 # separate machines, and the network between them has almost no latency.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Absolute, since Docker takes a relative path for a volume's name.
+[ -z "${ZETA_BIN:-}" ] || ZETA_BIN=$(cd "$ZETA_BIN" >/dev/null && pwd)
 cd "$HERE/../.."
 # shellcheck source=lib.sh
 source "$HERE/lib.sh"
@@ -72,6 +81,7 @@ for t in "${targets[@]}"; do
   declare -F "run_$t" >/dev/null || { echo "unknown target $t; the targets are: $ALL_TARGETS" >&2; exit 2; }
 done
 check_mode
+use_prebuilt
 
 [ "${BUILD:-1}" = 0 ] || scripts/build-linux.sh
 start

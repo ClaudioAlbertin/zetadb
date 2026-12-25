@@ -151,7 +151,7 @@ pub(crate) struct Times {
 impl Answer {
     /// A transaction's outcomes move into the `room` its task made for them
     /// (`outcome_room`), so that the replica thread frees what it allocated
-    /// itself (E-0282).
+    /// itself (E-0283).
     pub(crate) fn new(
         mut result: Result<Reply, Error>,
         times: Times,
@@ -233,7 +233,7 @@ pub(crate) enum Input {
     Raft(u32, RaftMessage),
     Peer(u32, ipb::PeerMessage),
     /// A write or a transaction, encoded for the log already by the task
-    /// that received it, which keeps a clone of it to free it (E-0282).
+    /// that received it, which keeps a clone of it to free it (E-0283).
     Write {
         range: u32,
         op: Prepared,
@@ -465,7 +465,7 @@ pub(crate) async fn write(
     }
     let room = outcome_room(&op);
     // Encoded here, on this task, not on the replica thread, and freed here
-    // too: the replica lets go of its clone before it answers (E-0282).
+    // too: the replica lets go of its clone before it answers (E-0283).
     let op = Prepared::new(op, origin);
     let (reply, waiting) = Waiting::new();
     let write = Input::Write {

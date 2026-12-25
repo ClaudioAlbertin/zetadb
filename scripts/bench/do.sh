@@ -48,7 +48,8 @@
 #   DO_CLIENT_SIZE  the load generator, default s-4vcpu-8gb; if it limits a
 #                   run (results report how late it sent requests), give
 #                   it more
-# and run.sh's settings (MODE, WORKLOADS, CONNECTIONS, ...), passed through.
+# and run.sh's settings (MODE, WORKLOADS, CONNECTIONS, ...), passed through,
+# except ZETA_BIN, which works only locally.
 # Each database container may use all but 1 GB of its server's memory and
 # all its CPUs.
 #
@@ -88,6 +89,11 @@ check_targets() {
     [[ " $SINGLE_TARGETS $MULTI_TARGETS " == *" $t "* ]] ||
       die "$t does not run remotely yet; these do: $SINGLE_TARGETS $MULTI_TARGETS"
   done
+}
+
+# run.sh would look for ZETA_BIN's directory on servers that lack it.
+no_prebuilt() {
+  [ -z "${ZETA_BIN:-}" ] || die "ZETA_BIN works only with scripts/bench/run.sh, not on remote servers"
 }
 
 # The firewall on every droplet tagged zeta-bench; created the first time.
@@ -198,6 +204,7 @@ run() {
   [ -s "$BENCH_REMOTE/hosts" ] || die "no servers; create them with: $0 up"
   [ $# -gt 0 ] || set -- zeta3 pgsync
   check_targets "$@"
+  no_prebuilt
   local t
   for t in "$@"; do
     [[ " $SINGLE_TARGETS " == *" $t "* || -n "$(host_ip db3)" ]] || die "$t needs three database servers: $0 up 3"
@@ -279,6 +286,7 @@ print("%d droplets, together $%.4f an hour" % (len(ds), sum(d["size"]["price_hou
 session() {
   [ $# -gt 0 ] || set -- zeta3 pgsync
   check_targets "$@"
+  no_prebuilt
   need_doctl
   # Never delete droplets this session did not create.
   [ -z "$(droplets)" ] || die "droplets tagged $TAG exist already; delete them with: $0 down"
