@@ -224,7 +224,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "regex",
- "rustc-hash",
+ "rustc-hash 2.1.5",
  "shlex",
  "syn 3.0.10",
 ]
@@ -930,15 +930,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fxhash"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c31b6d751ae2c7f11320402d34e41349dd1016f8d5d45e48c4312bc8625af50c"
-dependencies = [
- "byteorder",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1035,12 +1026,12 @@ name = "harness"
 version = "0.1.0"
 dependencies = [
  "fail",
- "fxhash",
  "lazy_static",
  "raft",
  "raft-proto",
  "rand 0.9.5",
  "regex",
+ "rustc-hash 1.1.0",
  "slog",
 ]
 
@@ -2124,12 +2115,12 @@ dependencies = [
  "bytes",
  "datadriven",
  "fail",
- "fxhash",
  "getset",
  "itertools 0.10.5",
  "raft-proto",
  "rand 0.9.5",
  "regex",
+ "rustc-hash 1.1.0",
  "slog",
  "slog-async",
  "slog-envlogger",
@@ -2371,6 +2362,12 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
 ]
+
+[[package]]
+name = "rustc-hash"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"

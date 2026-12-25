@@ -8627,6 +8627,12 @@ nothing uses it. Moving to it would drop rust-protobuf 2 and its advisory (E-004
 **The cost:** advisories name crates by where they come from, so `cargo deny` may
 no longer report one against `raft` itself. Watch upstream's issues instead (#61).
 
+**`fxhash` became `rustc-hash`:** the audit reports unmaintained crates only where
+our workspace depends on them directly, which it does now (RUSTSEC-2025-0057). It is
+version 1, which has the same hash function. raft-rs lists members in the order of its
+hash maps, and with version 2 its own tests fail on another order. Zeta does not
+depend on it.
+
 ## E-0289 · 2026-12-25 · Fix · A range's only voter sends nothing of a term it could forget
 
 Affects: R-REPL-5 (new), `third_party/raft-rs/src/raw_node.rs`. raft-rs issue 613, #132.

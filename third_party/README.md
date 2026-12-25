@@ -25,6 +25,10 @@ The Raft library (SPEC R-IMPL-5, E-0288). Apache-2.0.
   of `ConfState` are `packed = false`, which keeps the bytes that rust-protobuf
   wrote, and its `rustproto` import is gone. Keep both when taking a newer one.
   The harness's tests lost what they had for the other codec.
+- **`rustc-hash` instead of `fxhash`**, which is no longer maintained
+  (RUSTSEC-2025-0057). Version 1 has the same hash function. Version 2 has
+  another, so members would be listed in another order, which upstream's tests
+  rely on.
 - **Taking changes from upstream:** apply them one by one, with their tests,
   each in a commit that names the upstream commit or pull request.
 - **Changed in the code:**
