@@ -2010,7 +2010,7 @@ flowchart LR
   modes from random replicas. Each read must be the model's state at its
   snapshot's log index, that index as recent as the mode promises, and the
   linearizability checker has it as called when the oldest state it may
-  return was current (E-0283). A read that the replica would send to the
+  return was current (E-0284). A read that the replica would send to the
   leader is left out; the server's own choice is tested end to end.
 - One seed in four runs `Ack::Memory`, with a writer that acknowledges
   jobs as they are queued. A node forgets on a crash only while every
