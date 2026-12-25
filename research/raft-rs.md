@@ -1,6 +1,6 @@
 # raft-rs: what Zeta can learn from it
 
-Research note for Zeta, a distributed key-value database in Rust (multi-Raft, one fsynced Raft log per node as the only WAL, own LSM engine, deterministic simulation of everything). Date: 2026-12-17; updated 2026-12-16 (later session: main-branch activity since 0.7.0, open correctness issues, and the verified port; see section 1b and 3b).
+Research note for Zeta, a distributed key-value database in Rust (multi-Raft, one fsynced Raft log per node as the only WAL, own LSM engine, deterministic simulation of everything). Date: 2026-12-17; updated 2026-12-16 (later session: main-branch activity since 0.7.0, open correctness issues, and the verified port; see section 1b and 3b). Updated 2026-12-25: three more open issues (3c), and the library's cost measured (4).
 
 ## Method and confidence
 
@@ -91,7 +91,21 @@ A verification effort ([ReFlex](https://github.com/reflex-prover/reflex), Verus 
 
 Reading: raft-rs's code descends from etcd/raft and inherited etcd's fixes late or not at all (#600). The ReFlex repository carries small patches for these (its `fixes.md`), a possible source for a pinned revision. The maintainers had not commented on #609-#611 on the day they were filed; on #600 only a bot and a contributor offering a port (2026-11-14) had commented.
 
+### 3c. New since then (2026-12-25 update)
+
+No release and no commit on master since 2026-12-08. All issues in 3b are still open. Three more, all with a reproducing test:
+
+| Issue | Defect | Zeta exposure |
+|---|---|---|
+| [#613](https://github.com/tikv/raft-rs/issues/613) | with async ready, a group's only voter sends entries of a term that is not durable yet; after a crash it leads that term again, and it and a learner hold different entries at the same index | **exposed** in ranges with one voter and a learner (replication factor 1, while a replica is added or moved): a unit test saw such an entry leave. Ranges with two or more voters are not. [zetadb#132](https://github.com/ClaudioAlbertin/zetadb/issues/132) |
+| [#615](https://github.com/tikv/raft-rs/issues/615) | while a snapshot request is pending, an older snapshot is installed and can remove an acknowledged entry, so a committed one can be lost | none expected: `Replica::receive_snapshot` drops snapshots below the requested index before raft-rs sees them. Not tested against this case |
+| [#616](https://github.com/tikv/raft-rs/issues/616) | a snapshot requested at an uncommitted index can keep a group from committing | none expected: Zeta asks from an index that the node had applied (`wiped_at`, E-0260), so a committed one |
+
+Fixes are proposed for some ([#617](https://github.com/tikv/raft-rs/pull/617), [#618](https://github.com/tikv/raft-rs/pull/618)); none is merged. **[analysis]** Defects are now found faster than they are fixed upstream, which favours a vendored copy with the fixes we need over a pinned revision.
+
 ## 4. Performance
+
+- **Measured on 2026-12-25** ([building-our-own-consensus.md](building-our-own-consensus.md) §9): 2-4 us of CPU per commit for all three replicas together, 6-13 us with messages of up to 32 KiB encoded and decoded; master is no faster than 0.7.0. In a node under write load, the core and its protobuf work are 0.5-7% of the replica threads' work.
 
 - No published raft-rs benchmarks: the README says building "an appropriate benchmarking suite" is ongoing; the repo has Criterion benches only ([README](https://github.com/tikv/raft-rs)).
 - Indirect numbers: TiKV runs raft-rs inside raftstore; see [tikv.md](tikv.md). Zeta's own cross-database table (BENCHMARKS.md) includes TiKV as a whole system, not the library.

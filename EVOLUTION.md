@@ -8453,3 +8453,30 @@ The spec's rule stands: the full tier passes before a merge. Work committed to `
 request, so its session still runs the full tier itself. CI's quick tier uses
 the `quick` build profile, where `scripts/test-full.sh` uses `release`; the
 scaled tests use `release` in both.
+
+## E-0283 · 2026-12-25 · Experiment · A Raft of our own would not make Zeta faster
+
+Affects: R-IMPL-5, which stands. Details: `research/building-our-own-consensus.md` §9.
+
+The owner asked how much performance a custom Raft could bring, as raft-rs is
+hardly maintained. R-IMPL-5 allows one if a profile shows the library causing
+real problems. None had been made of the library itself.
+
+**Measured** on a RAM disk, where syncs cost almost nothing and the library's
+share is the highest it can be. In three nodes under W2 and W3, raft-rs and the
+protobuf encoding of its messages take 0.5-7% of the replica threads' work, and
+under 5% where such a thread is near its limit. That is the most a core that costs
+nothing could give back. Applying takes 52-85%. A commit costs the library 2-4 us
+over all three replicas, shared by all the writes in its entry, against
+0.75-2.7 ms for a log sync.
+
+**Dead ends.**
+- raft-rs's master branch costs the same as 0.7.0.
+- Halving the messages per commit (`skip_bcast_commit`) gained nothing at 64
+  requests in flight and lost 7-14% at 512.
+
+**What stays true** is that raft-rs is a risk to correctness: fixes do not land,
+and one of its open bugs reaches Zeta. A range's only voter sends entries in a term
+that it could forget in a crash, so a learner beside it can come to hold different
+data (#132). That argues for a vendored copy with fixes (#61), not for a new
+implementation.
