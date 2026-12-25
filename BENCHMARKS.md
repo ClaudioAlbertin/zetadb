@@ -113,6 +113,35 @@ below); whether the build or the host moved it is not known (T-078).
 This is one run, and write cells on this host move by up to 40%
 between runs.
 
+## Zeta alone, three days later (2026-12-24)
+
+Zeta only, at 4d05307, to see what moved since the headline above
+(22e148a). Closed loop, one range, 10 s per workload after 3 s of warm-up;
+the headline ran 20 s after 5 s. Two setups, throughput in operations per
+second and p99 in ms in brackets:
+
+- **Shared:** 64 requests out over 8 connections, as in the headline, where
+  64 clients shared 8 (`CONNECTIONS=8 INFLIGHT=8`). One run,
+  `bench-results/20261224-234019.jsonl`. Only this row compares with the
+  headline.
+- **Own:** 64 connections with one request each, the default since 0b7374c.
+  Median of three runs, `20261224-232833`, `-233217` and `-233557`.
+
+| | W1 | W2 | W3 | W4 | W5 | W7 | W8 |
+|---|---|---|---|---|---|---|---|
+| 1 node, headline | 189.6 k (1.0) | 33.6 k (5.6) | 27.1 k (12) | 5.9 k (22) | 46.8 k (5.6) | 28.4 k (5.2) | 18.3 k (8.5) |
+| 1 node, shared | 147.8 k (1.4) | 25.3 k (9.6) | 27.4 k (7.0) | 6.6 k (19) | 38.8 k (8.0) | 23.5 k (9.0) | 17.7 k (9.2) |
+| 1 node, own | 118.0 k (1.4) | 22.6 k (11) | 23.4 k (7.8) | 5.3 k (19) | 36.2 k (9.1) | 24.0 k (5.9) | 14.7 k (11) |
+| 3 nodes, headline | 189.7 k (1.1) | 19.0 k (9.9) | 13.0 k (16) | 6.1 k (21) | 36.8 k (13) | 17.3 k (13) | 11.4 k (18) |
+| 3 nodes, shared | 134.7 k (1.4) | 15.4 k (18) | 10.5 k (31) | 5.5 k (31) | 34.1 k (8.7) | 11.1 k (23) | 10.7 k (16) |
+| 3 nodes, own | 128.3 k (1.4) | 13.4 k (21) | 10.5 k (18) | 6.0 k (18) | 29.3 k (13) | 15.0 k (12) | 7.3 k (31) |
+
+Under the same load, point reads (W1) are 22% slower on one node and 29%
+on three. Whether the build or the host did it is not known: the builds did
+not run side by side, and two other Zeta clusters and a monitoring stack
+idled on the same VM this time. Writes are mostly lower too, but by no more
+than one run of theirs can differ from the next.
+
 ## Full comparison (2026-12-18)
 
 Every system on W1 to W5 and W7: the full tier's
