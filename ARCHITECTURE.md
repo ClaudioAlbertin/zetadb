@@ -1613,9 +1613,9 @@ per request, and its in-memory stamps change only after the batch commits.
   the outcome is reported unknown, as `Error::UnknownOutcome`, which only
   the client makes.
 
-### 3.9 Atomic add (R-API-7)
+### 3.9 Atomic increment (R-API-7)
 
-`add` treats a record's value as a signed 64-bit integer, eight bytes
+`increment` treats a record's value as a signed 64-bit integer, eight bytes
 little-endian (`types::encode_number`, `decode_number`), for that one
 operation; nothing else in the engine reads values.
 
@@ -1626,13 +1626,13 @@ operation; nothing else in the engine reads values.
   version and the same keys.
 - The reference model has its own version, which decodes the bytes by
   hand and adds in 128-bit integers, so a shared bug cannot hide.
-- `add` runs in the same apply step as every other write, so it is atomic
-  with the change feed (which notes an add that creates a record as a new
+- `increment` runs in the same apply step as every other write, so it is atomic
+  with the change feed (which notes an increment that creates a record as a new
   record) and with cross-range transactions.
-- On the wire, `AddRequest` carries `delta`, `min` and `max`. The sum comes
+- On the wire, `IncrementRequest` carries `delta`, `min` and `max`. The sum comes
   back in `WriteResult.value`, and the value found in `Error.value` for
   `OUT_OF_RANGE`.
-- A transfer is a transaction of two adds on two records, which aborts as
+- A transfer is a transaction of two increments on two records, which aborts as
   a whole if the debit would overdraw.
 
 ### 3.10 Change feeds
@@ -1898,7 +1898,7 @@ a varint takes 8 or 9 bytes.
 | `get`, `get_by`, `scan` | 16–18 | may carry a `ReadMode`: `session` timestamp, `bounded_ms` or `as_of`; none is strong (R-CONS-3) |
 | `txn` | 19 | may carry an `Origin` |
 | `register_session` | 20 | |
-| `add` | 21 | `delta`, `min`, `max` (§3.9) |
+| `increment` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | range count, leaders, nodes holding each range, keyspace ranges |
 | `cross` | 23 | between nodes only: a step of a cross-range transaction |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
@@ -1989,7 +1989,7 @@ flowchart LR
 | Serializability checker | `zeta-core/src/serialize.rs` | what must come before what, from the versions and writers that clients saw and from real time between accesses that share a range, forms no cycle (R-CONS-1). It lets the R-CONS-7 anomaly pass, and can tell whether a history has it |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
 | Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: retries, sessions, batches and how calls end; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp, and at the locks of cross-range transactions whose coordinator died with one range prepared, with all, or with only the anchor told the outcome; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 
 **Replication simulation** (`sim.rs`). Three replicas of one range.
@@ -2006,6 +2006,13 @@ flowchart LR
   reads (each read checked against a window of log indexes),
   convergence, and linearizability of the clients' own history, checked
   black-box. It includes the isolated-leader lease regression (E-0036).
+- Read modes: in seeds of their own, whose timestamps follow the nodes'
+  clocks, clients also read in the `session`, `bounded` and `as_of`
+  modes from random replicas. Each read must be the model's state at its
+  snapshot's log index, that index as recent as the mode promises, and the
+  linearizability checker has it as called when the oldest state it may
+  return was current (E-0283). A read that the replica would send to the
+  leader is left out; the server's own choice is tested end to end.
 - One seed in four runs `Ack::Memory`, with a writer that acknowledges
   jobs as they are queued. A node forgets on a crash only while every
   other node and voter is up, out of recovery and not cut off;
@@ -2047,7 +2054,7 @@ flowchart LR
   conditions on a few cells in each range, and read all of them in one
   snapshot, on three nodes and on five. Messages carry the sender's clock
   here, as the server's do (R-TXN-7). The serializability checker finds one
-  order for all they saw, but for the R-CONS-7 anomaly (E-0284).
+  order for all they saw, but for the R-CONS-7 anomaly (E-0286).
 - Bulk operations (R-API-8, E-0282), in runs of their own, with three nodes
   or with replicas that move: one more client per range sends batches and range
   deletes, each again until it is answered. Some answers are lost after the

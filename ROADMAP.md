@@ -15,7 +15,7 @@ deterministic simulation, grows with the code from the start.
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
 | 3 | Multiple ranges, timestamps and transactions | mostly done (2026-12-18): fixed ranges, routing, cross-range transactions, the meta range; splits to do |
-| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; the read-mode gaps of T-066 to do |
+| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; the checker for the R-CONS-7 anomaly and server push for change feeds to do |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
 
@@ -215,7 +215,7 @@ Still to do:
     peer-only steps (T-060).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075).
-  - Atomic add on values that are 64-bit integers (R-API-7), so a
+  - Atomic increment on values that are 64-bit integers (R-API-7), so a
     transfer is one round trip with no conflicts: done (E-0076).
   - Global secondary indexes that stay consistent across ranges (R-DATA-10).
 - **Reads.** Multi-range strong reads, validated by a second pass (R-TXN-9).
@@ -226,7 +226,7 @@ Still to do:
   busiest node during transfers, and the ranges simulation over Raft
   running transfers with coordinators that crash (E-0121), and a checker
   of what clients see across ranges, beyond balances and outcomes
-  (E-0284).
+  (E-0286).
 - **Simpler alternative.** Compare against one Raft group for the whole
   keyspace, to show the ranges pay for themselves (T-058).
 - **Benchmarks.** W6, and how throughput scales with node count.
@@ -254,18 +254,19 @@ Still to do:
   range's commit timestamp moving (E-0130), and snapshots that scans
   hold while their pages keep coming (E-0152). Clocks are skewed and
   drift in the simulators (E-0156). An R-CONS-1 checker allows the
-  R-CONS-7 anomaly and runs in the range simulator (E-0284). Still to do:
+  R-CONS-7 anomaly and runs in the range simulator (E-0286). Still to do:
   two weaknesses found on the way (#116, #117).
 
 - **Snapshots and follower reads.**
   - ~~Closed timestamps~~: done, the resolved timestamp serves (E-0130).
   - Follower reads in the `session`, `bounded` and `as_of` modes
     (R-CONS-3..6): mostly done (E-0139), on the wire, tested end to end,
-    and checked in every mode by the range simulator under faults;
+    and checked in every mode by both simulators under faults, in the
+    single-range one by the linearizability checker too (E-0283);
     idle ranges read at followers are advanced every 200 ms (E-0154);
-    reads go to the client's zone once it names it (E-0155); the rest
-    of T-066 remains (the single-range simulator, the leader's fallback
-    on `SnapshotExpired`, a lagging follower).
+    reads go to the client's zone once it names it (E-0155).
+    Left out: the client does not find its own zone, and reports a read's
+    timestamp for a scan page and the session, not for each `get`.
   - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
     at the first page's timestamp (E-0128).
 - **Change data capture** (E-0131): a state feed, the current state then
@@ -333,7 +334,7 @@ Still to do:
 
 ## Later, not scheduled
 
-- **Expiry (TTL).** Done, per record: a `put` or `add` can give a record
+- **Expiry (TTL).** Done, per record: a `put` or `increment` can give a record
   a time to live, after which no read or condition finds it, and the log
   deletes it in the background (R-API-9, E-0209, E-0213). `set_ttl`
   changes it without sending the value again (R-API-10, E-0214). Left, if

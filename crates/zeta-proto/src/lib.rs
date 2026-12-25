@@ -437,7 +437,7 @@ pub fn write_op_to_pb(op: &WriteOp) -> pb::request::Op {
             max,
             cond,
             ttl_ms,
-        } => Op::Add(pb::AddRequest {
+        } => Op::Increment(pb::IncrementRequest {
             keyspace: keyspace.clone(),
             pk: Some(tuple_to_pb(pk)),
             delta: *delta,
@@ -493,7 +493,7 @@ pub fn write_op_from_pb(op: pb::request::Op) -> Result<WriteOp, Error> {
             pk: tuple_from_pb(d.pk)?,
             cond: cond_from_pb(d.cond)?,
         },
-        Op::Add(a) => WriteOp::Add {
+        Op::Increment(a) => WriteOp::Add {
             keyspace: a.keyspace,
             pk: tuple_from_pb(a.pk)?,
             delta: a.delta,
@@ -700,7 +700,7 @@ pub fn log_op_from_origin_to_pb(op: &WriteOp, origin: Option<Origin>) -> ipb::Wr
             Op::AddKeys(a) => L::AddKeys(a),
             Op::RemoveKeys(r) => L::RemoveKeys(r),
             Op::Delete(d) => L::Delete(d),
-            Op::Add(a) => L::Add(a),
+            Op::Increment(a) => L::Increment(a),
             Op::SetTtl(s) => L::SetTtl(s),
             _ => unreachable!("write_op_to_pb returns write operations only"),
         }),
@@ -715,7 +715,7 @@ pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
         L::AddKeys(a) => Op::AddKeys(a),
         L::RemoveKeys(r) => Op::RemoveKeys(r),
         L::Delete(d) => Op::Delete(d),
-        L::Add(a) => Op::Add(a),
+        L::Increment(a) => Op::Increment(a),
         L::SetTtl(s) => Op::SetTtl(s),
         L::Txn(_) | L::Cross(_) => {
             return Err(bad("a transaction where a write was expected"));
@@ -734,7 +734,7 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
         Op::AddKeys(p) => &p.keyspace,
         Op::RemoveKeys(p) => &p.keyspace,
         Op::Delete(p) => &p.keyspace,
-        Op::Add(p) => &p.keyspace,
+        Op::Increment(p) => &p.keyspace,
         Op::SetTtl(p) => &p.keyspace,
         Op::Get(g) => &g.keyspace,
         Op::GetMany(g) => &g.keyspace,
@@ -764,7 +764,7 @@ pub fn txn_keyspaces(t: &pb::TxnRequest) -> impl Iterator<Item = &str> {
             T::AddKeys(p) => p.keyspace.as_str(),
             T::RemoveKeys(p) => p.keyspace.as_str(),
             T::Delete(p) => p.keyspace.as_str(),
-            T::Add(p) => p.keyspace.as_str(),
+            T::Increment(p) => p.keyspace.as_str(),
             T::SetTtl(p) => p.keyspace.as_str(),
         })
     });
@@ -943,7 +943,7 @@ pub fn txn_to_pb(t: &Txn) -> pb::TxnRequest {
                     Op::AddKeys(a) => T::AddKeys(a),
                     Op::RemoveKeys(r) => T::RemoveKeys(r),
                     Op::Delete(d) => T::Delete(d),
-                    Op::Add(a) => T::Add(a),
+                    Op::Increment(a) => T::Increment(a),
                     Op::SetTtl(s) => T::SetTtl(s),
                     _ => unreachable!("write_op_to_pb returns write operations only"),
                 }),
@@ -981,7 +981,7 @@ pub fn txn_from_pb(t: pb::TxnRequest) -> Result<Txn, Error> {
                 T::AddKeys(a) => Op::AddKeys(a),
                 T::RemoveKeys(r) => Op::RemoveKeys(r),
                 T::Delete(d) => Op::Delete(d),
-                T::Add(a) => Op::Add(a),
+                T::Increment(a) => Op::Increment(a),
                 T::SetTtl(s) => Op::SetTtl(s),
             })
         })
@@ -1061,7 +1061,7 @@ pub fn write_outcome_to_pb(o: WriteOutcome) -> pb::WriteResult {
         },
         WriteOutcome::Added { version, value } => pb::WriteResult {
             version,
-            added: true,
+            incremented: true,
             value,
             ..Default::default()
         },
@@ -1069,12 +1069,12 @@ pub fn write_outcome_to_pb(o: WriteOutcome) -> pb::WriteResult {
 }
 
 pub fn write_outcome_from_pb(w: pb::WriteResult) -> Result<WriteOutcome, Error> {
-    if w.deleted && w.added {
-        return Err(bad("a write result both deleted and added"));
+    if w.deleted && w.incremented {
+        return Err(bad("a write result both deleted and incremented"));
     }
     Ok(if w.deleted {
         WriteOutcome::Deleted { existed: w.existed }
-    } else if w.added {
+    } else if w.incremented {
         WriteOutcome::Added {
             version: w.version,
             value: w.value,

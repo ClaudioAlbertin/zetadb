@@ -8482,7 +8482,33 @@ may still run after a later attempt was answered (#120).
   stays, since it serves every page. One in another mode loses only the hold: past the history
   window, a node that has not served it before answers `SnapshotExpired`.
 
-## E-0283 · 2026-12-24 · Fix · A test of expired records reads as of their expiry
+## E-0283 · 2026-12-24 · Decision · How the linearizability checker sees reads that may be stale
+
+Affects: R-VER-2, R-VER-3, R-CONS-3..6, `zeta-replica/tests/sim.rs`.
+
+A read in the `session`, `bounded` or `as_of` mode may return an old state, so
+its own call and return times would make a correct history look wrong. The
+checker needs no change, only other times: the read is called when the oldest
+state it may return was current.
+
+- **`session`:** when the last called of the client's operations that have
+  returned was called. Not when it returned: a write by another client can
+  commit after this one's and be acknowledged before it.
+- **`bounded`:** the bound before the read, and the most that two nodes' clocks
+  can differ by. The bound is measured by the serving node's clock, against
+  timestamps from the leader's, so skew does shift it by that much.
+- **`as_of`:** the call and the return of the operation whose response reported
+  the timestamp. The state at it is one the range had in between.
+
+These times are looser than what the modes promise, so the simulator also
+compares each read with the model's state at its snapshot's log index, and that
+index with what the client was told before.
+
+The reads run in seeds of their own. They need timestamps that follow the clock,
+and those bring entries that move only time (E-0130), which would have changed
+what every seed in the other test's regression list does.
+
+## E-0284 · 2026-12-24 · Fix · A test of expired records reads as of their expiry
 
 Affects: `scans_and_range_deletes_pass_over_expired_records`.
 
@@ -8502,7 +8528,20 @@ A range delete reads the latest state, so that it meets such a page cannot be
 guaranteed here. The test runs it right after the records expire, which makes
 it likely, and checks only what it deleted.
 
-## E-0284 · 2026-12-24 · Discovery · What the check across ranges found
+## E-0285 · 2026-12-25 · Decision · `add` is `increment` in the protocol too
+
+E-0230 renamed `Add` to `Increment` in the client APIs, as beside `Insert` it
+sounds like adding a record, and left the protocol alone. The owner asked for
+the protocol to follow: `IncrementRequest`, the `increment` fields of
+`Request`, `TxnOp` and the log's operation, `WriteResult.incremented`, and the
+server's `op="increment"` metric label. Affects R-API-7.
+
+- **Field numbers are unchanged**, so the bytes on the wire and in the log are
+  the same. Only generated names and the metric label differ.
+- **The engine keeps `WriteOp::Add`** and `WriteOutcome::Added`: they are not
+  part of the protocol.
+
+## E-0286 · 2026-12-24 · Discovery · What the check across ranges found
 
 Affects: R-CONS-1, R-CONS-7, R-TXN-7, R-VER-3, R-HA-2b.
 
