@@ -40,4 +40,4 @@ slog-stdlog = "4"
 slog-term = "2.4.0"
 anyhow = "1.0.40"
 datadriven = { path = "datadriven", version = "0.1.0" }
-itertools = "0.10.0"
+itertools = "0.15.0"
