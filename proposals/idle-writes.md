@@ -95,9 +95,13 @@ horizon where it is, and their age counts from when they were taken.
 
 - A node that restarts while cut off refuses `bounded` reads until it reaches
   another. A node that keeps running serves them until the bound has passed.
-- A node left alone cannot serve `as_of` for the last moments before the outage,
-  if the cluster was quiet. This cannot be avoided: the others could restart with
-  slow clocks and commit below the time it answered for.
+- A node left alone cannot serve `as_of` a time between the last entry and the
+  outage, however long the cluster was quiet. Today it can, up to about a second
+  before the outage, but only as far back as the history kept (30 s by default).
+  So the loss is at most those 30 s, in which nothing changed: `bounded`,
+  `session` and `as_of` the last entry give the same data. This cannot be
+  avoided: the others could restart with slow clocks and commit below the time
+  it answered for.
 - While a feed is open, or anything is written, every range writes about once a
   second, as today.
 - A replica that lags far behind may fail a scan with `SnapshotExpired`, as
