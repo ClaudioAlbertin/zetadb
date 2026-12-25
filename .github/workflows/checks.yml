@@ -35,7 +35,7 @@ env:
 
 jobs:
   changes:
-    name: Find what changed
+    name: Select checks
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
