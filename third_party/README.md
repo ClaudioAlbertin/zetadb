@@ -16,9 +16,15 @@ The Raft library (SPEC R-IMPL-5, E-0286). Apache-2.0.
 - **Left out:** benchmarks, examples, images, its CI configuration, and a test
   crate for gRPC (`proto/tests/grpcio-prost-downstream`).
 - **Changed in the manifests:** the crates are members of Zeta's workspace, are
-  never published, and lost the sections for what is left out. `raft-proto` uses
-  `protobuf-build` 0.14 instead of 0.16, which compiles protoc from C++ source.
-  So the `prost-codec` feature does not build here.
+  never published, and lost the sections for what is left out.
+- **`prost` is the only codec** (E-0288). The features that chose one are gone.
+  `prost-build` makes the messages, and `proto/src/accessors.rs` holds what
+  `protobuf-build` added to them, ours to edit since: a new field needs its
+  accessors there. `bytes` fields are `Bytes`, not `Vec<u8>`; an unknown enum
+  value reads as the default, where upstream panics. In `eraftpb.proto`, the lists
+  of `ConfState` are `packed = false`, which keeps the bytes that rust-protobuf
+  wrote, and its `rustproto` import is gone. Keep both when taking a newer one.
+  The harness's tests lost what they had for the other codec.
 - **Taking changes from upstream:** apply them one by one, with their tests,
   each in a commit that names the upstream commit or pull request.
 - **Changed in the code:**

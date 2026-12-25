@@ -8538,3 +8538,32 @@ others elected never wait, so ranges of two voters or more send as before.
 more. A simulation of one voter and a learner does now. It found nothing until
 only the voter's disk was slow: with both slow, the learner's answers came too late
 for the voter to have anything to send in time. Without the fix, 6 of 40 seeds fail.
+
+## E-0288 · 2026-12-25 · Decision · raft-rs's messages are encoded with prost
+
+Affects: `third_party/raft-rs`, the Raft log's records, R-IMPL-4. Ends E-0035 and
+the first advisory of E-0041.
+
+The owner chose this. raft-rs used rust-protobuf 2, which is no longer maintained
+and can recurse without bound on a crafted message, on the path that parses what
+peers send. `prost` stops at 100 levels, and Zeta's own protocol uses it already.
+rust-protobuf, `protobuf-build` and `scripts/protoc-compat` are gone, and so is
+the other codec: one is enough for a copy that only Zeta uses.
+
+**Not raft-rs's own prost feature as it is:**
+- It makes `bytes` fields `Vec<u8>`, so each clone of an entry, into the log,
+  a message and the apply, would copy its data. They stay `Bytes`.
+- Its accessors panic on an enum value they do not know, so one bad frame from a
+  peer would stop the node. They read the default, as rust-protobuf's did: for a
+  message's type, one that Raft refuses.
+- Its build compiles protoc from C++ source (E-0286). Ours calls `prost-build`.
+
+**The log's records are the same byte for byte.** That took `packed = false` on the
+lists of a configuration's members, which prost would pack. Messages between nodes hold
+the same bytes in another order, which either side reads. A test compares both with
+what rust-protobuf wrote.
+
+**Speed**, in memory, one append: encoding takes 107 -> 82 ns and decoding
+140 -> 101 ns with an entry of 128 bytes, 798 -> 711 and 1572 -> 1280 ns with 16
+of 1 KiB, and the same as before with 256 KiB. Too little to see in a benchmark of Zeta
+(E-0285).

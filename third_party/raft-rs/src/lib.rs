@@ -480,12 +480,11 @@ This process is a two-phase process, during the midst of it the peer group's lea
 #![recursion_limit = "128"]
 // TODO: remove this when we update the mininum rust compatible version.
 #![allow(unused_imports)]
-// This is necessary to support prost and rust-protobuf at the same time.
+// Zeta: some conversions were for rust-protobuf.
 #![allow(clippy::useless_conversion)]
 // This lint recommends some bad choices sometimes.
 #![allow(clippy::unnecessary_unwrap)]
-// We use `default` method a lot to be support prost and rust-protobuf at the
-// same time. And reassignment can be optimized by compiler.
+// We use `default` method a lot. And reassignment can be optimized by compiler.
 #![allow(clippy::field_reassign_with_default)]
 
 macro_rules! fatal {

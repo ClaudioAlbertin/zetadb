@@ -34,10 +34,7 @@ use crate::{storage::GetEntriesFor, GetEntriesContext, Raft, SoftState, Status, 
 
 use slog::info;
 
-#[cfg(feature = "protobuf-codec")]
 type Bytes = bytes::Bytes;
-#[cfg(not(feature = "protobuf-codec"))]
-type Bytes = Vec<u8>;
 
 /// Represents a Peer node in the cluster.
 #[derive(Debug, Default)]

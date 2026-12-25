@@ -1,9 +1,6 @@
 syntax = "proto3";
 package eraftpb;
 
-import "rustproto.proto";
-option (rustproto.carllerche_bytes_for_bytes_all) = true;
-
 enum EntryType {
     EntryNormal = 0;
     EntryConfChange = 1;
@@ -122,15 +119,16 @@ enum ConfChangeTransition {
 }
 
 message ConfState {
-    repeated uint64 voters = 1;
-    repeated uint64 learners = 2;
+    // Zeta: not packed, as rust-protobuf 2 wrote them.
+    repeated uint64 voters = 1 [packed = false];
+    repeated uint64 learners = 2 [packed = false];
 
     // The voters in the outgoing config. If not empty the node is in joint consensus.
-    repeated uint64 voters_outgoing = 3;
+    repeated uint64 voters_outgoing = 3 [packed = false];
     // The nodes that will become learners when the outgoing config is removed.
     // These nodes are necessarily currently in nodes_joint (or they would have
     // been added to the incoming config right away).
-    repeated uint64 learners_next = 4;
+    repeated uint64 learners_next = 4 [packed = false];
     // If set, the config is joint and Raft will automatically transition into
     // the final config (i.e. remove the outgoing config) when this is safe.
     bool auto_leave = 5;

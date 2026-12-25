@@ -77,7 +77,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use protobuf::Message as _;
+use prost::Message as _;
 use raft::prelude::{ConfState, Entry, EntryType, HardState};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 use zeta_core::vfs::{Vfs, VfsFile};
@@ -628,7 +628,7 @@ impl LogStore {
     }
 
     fn push_hard(&mut self, g: u64) {
-        let hard = self.group(g).hard.clone();
+        let hard = self.group(g).hard;
         let start = self.begin_record(KIND_HARD, g);
         for v in [hard.term, hard.vote, hard.commit] {
             self.pending.extend_from_slice(&v.to_le_bytes());
@@ -648,8 +648,7 @@ impl LogStore {
         self.pending.extend_from_slice(&index.to_le_bytes());
         self.pending.extend_from_slice(&placed.to_le_bytes());
         // Invariant: encoding a message into a Vec cannot fail.
-        conf.write_to_vec(&mut self.pending)
-            .expect("ConfState encodes");
+        conf.encode(&mut self.pending).expect("ConfState encodes");
         self.end_record(start);
     }
 
@@ -928,7 +927,7 @@ impl RaftLog {
     }
 
     pub fn hard_state(&self) -> HardState {
-        self.lock().group(self.group).hard.clone()
+        self.lock().group(self.group).hard
     }
 
     pub fn first(&self) -> u64 {
@@ -1010,7 +1009,7 @@ impl RaftLog {
             for e in record {
                 let len_at = l.pending.len();
                 l.pending.extend_from_slice(&[0; 4]);
-                e.write_to_vec(&mut l.pending).map_err(io_err)?;
+                e.encode(&mut l.pending).map_err(io_err)?;
                 let n = (l.pending.len() - len_at - 4) as u32;
                 l.pending[len_at..len_at + 4].copy_from_slice(&n.to_le_bytes());
             }
@@ -1261,8 +1260,7 @@ fn replay_record(
             } else {
                 (0, 0)
             };
-            let conf =
-                ConfState::parse_from_bytes(b).map_err(|_| bad("undecodable configuration"))?;
+            let conf = ConfState::decode(b).map_err(|_| bad("undecodable configuration"))?;
             r.conf = Some(conf);
             r.conf_index = index;
             r.conf_placed = placed;
@@ -1284,7 +1282,7 @@ fn replay_record(
                 let l = u32::from_le_bytes(l.try_into().expect("4 bytes")) as usize;
                 let (e, rr) = rr.split_at_checked(l).ok_or_else(|| bad("short entry"))?;
                 rest = rr;
-                let e = Entry::parse_from_bytes(e).map_err(|_| bad("undecodable entry"))?;
+                let e = Entry::decode(e).map_err(|_| bad("undecodable entry"))?;
                 max = e.index;
                 if e.index <= r.snap_index {
                     let Some(gap) = r.gap else {
@@ -1472,9 +1470,8 @@ mod tests {
             term: 2,
             vote: 3,
             commit: 1,
-            ..Default::default()
         };
-        log.set_hard_state(hs.clone());
+        log.set_hard_state(hs);
         log.sync().unwrap();
         let log = open(&vfs);
         assert_eq!(terms(&log), vec![(1, 1), (2, 2)]);
@@ -1725,9 +1722,8 @@ mod tests {
             term: 2,
             vote: 1,
             commit: 30,
-            ..Default::default()
         };
-        b.set_hard_state(hs.clone());
+        b.set_hard_state(hs);
         b.sync().unwrap();
         let segments = || vfs.list().unwrap().len();
         let n = segments();
@@ -1775,7 +1771,7 @@ mod tests {
         }
         let mut ents = 2u32.to_le_bytes().to_vec();
         for e in [ent(1, 3, b"a"), ent(2, 3, b"b")] {
-            let bytes = e.write_to_bytes().unwrap();
+            let bytes = e.encode_to_vec();
             ents.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             ents.extend_from_slice(&bytes);
         }
@@ -1808,7 +1804,7 @@ mod tests {
         let entries = |es: &[Entry]| {
             let mut b = (es.len() as u32).to_le_bytes().to_vec();
             for e in es {
-                let bytes = e.write_to_bytes().unwrap();
+                let bytes = e.encode_to_vec();
                 b.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                 b.extend_from_slice(&bytes);
             }

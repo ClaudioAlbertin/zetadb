@@ -11,16 +11,14 @@ edition = "2018"
 publish = false
 
 [features]
-default = ["protobuf-codec", "raft/default-logger"]
+default = ["raft/default-logger"]
 # Enable failpoints
 failpoints = ["fail/failpoints"]
-protobuf-codec = ["raft/protobuf-codec"]
-prost-codec = ["raft/prost-codec"]
 
 # Make sure to synchronize updates with Raft.
 [dependencies]
 raft = { path = "..", default-features = false }
-raft-proto = { path = "../proto", default-features = false }
+raft-proto = { path = "../proto" }
 fail = { version = "0.4", optional = true }
 rand = "0.9.3"
 slog = "2.2"
@@ -28,5 +26,4 @@ slog = "2.2"
 [dev-dependencies]
 fxhash = "0.2.1"
 lazy_static = "1"
-protobuf = "2"
 regex = "1"

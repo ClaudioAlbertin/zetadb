@@ -1,9 +1,10 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
 #![cfg_attr(feature = "failpoints", allow(dead_code, unused_imports))]
-// We use `default` method a lot to be support prost and rust-protobuf at the
-// same time. And reassignment can be optimized by compiler.
+// We use `default` method a lot. And reassignment can be optimized by compiler.
 #![allow(clippy::field_reassign_with_default)]
+// As in the library: some conversions and clones were for rust-protobuf.
+#![allow(clippy::useless_conversion, clippy::clone_on_copy)]
 
 /// Get the count of macro's arguments.
 ///

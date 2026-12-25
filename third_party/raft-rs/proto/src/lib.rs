@@ -1,11 +1,11 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-// We use `default` method a lot to be support prost and rust-protobuf at the
-// same time. And reassignment can be optimized by compiler.
+// We use `default` method a lot. And reassignment can be optimized by compiler.
 #![allow(clippy::field_reassign_with_default)]
 #![allow(mismatched_lifetime_syntaxes)]
 #![allow(unused_parens)]
 
+mod accessors;
 mod confchange;
 mod confstate;
 
@@ -15,43 +15,12 @@ pub use crate::confchange::{
 pub use crate::confstate::conf_state_eq;
 pub use crate::protos::eraftpb;
 
-/// compatibility utils between `protobuf` and `prost`
-///
-/// To write code that is compatible with both the `protobuf` and `prost` codecs the following
-/// import is often enough:
-/// ```
-/// use raft_proto::protocompat::*;
-/// ```
+/// The encoding's traits and errors, which are those of `prost`, with the
+/// methods of rust-protobuf that this library calls.
 pub mod protocompat {
-    /// A reexport of `[::protobuf]` or `[::prost]` if the `prost-codec` feature is
-    /// enabled.
-    pub use crate::protoimpl::pbcrate;
-    /// A reexport of `[::protobuf::ProtobufError]` or the equivalent type in `[prost]` if the
-    /// `prost-codec` feature is enabled.
-    pub use crate::protoimpl::PbError;
-    /// A reexport of `[::protobuf::Message]` or `[::prost::Message]` if the `prost-codec` feature is
-    /// enabled.
-    pub use crate::protoimpl::PbMessage;
-
-    /// A compatibility layer to bring some protobuf specific methods to the prost message trait
-    ///
-    /// See the documentation of the method of the same name in `[::protobuf::Message]`
-    pub use crate::protoimpl::PbMessageExt;
-
-    /// A reexport of `[::protobuf::ProtobufEnum]` if the `protobuf-codec` feature is
-    /// enabled.
-    ///
-    /// It is an empty trait when using `prost-codec`.
-    pub use crate::protoimpl::ProtobufEnum;
+    pub use crate::protoimpl::{pbcrate, PbError, PbMessage, PbMessageExt};
 }
 
-#[cfg(all(feature = "prost-codec", feature = "protobuf-codec"))]
-compile_error!("`prost-codec` and `protobuf-codec` are mutually exclusive. Enable exactly one.");
-
-#[cfg(not(any(feature = "prost-codec", feature = "protobuf-codec")))]
-compile_error!("Enable one codec feature: `prost-codec` or `protobuf-codec`.");
-
-#[cfg(feature = "prost-codec")]
 mod protoimpl {
     pub use ::prost as pbcrate;
     pub use ::prost::DecodeError as PbError;
@@ -75,16 +44,6 @@ mod protoimpl {
             Ok(self.encode_to_vec())
         }
     }
-    pub trait ProtobufEnum {}
-}
-#[cfg(feature = "protobuf-codec")]
-mod protoimpl {
-    pub use ::protobuf as pbcrate;
-    pub use ::protobuf::Message as PbMessage;
-    pub use ::protobuf::ProtobufEnum;
-    pub use ::protobuf::ProtobufError as PbError;
-    pub trait PbMessageExt: PbMessage {}
-    impl<T: PbMessage> super::protocompat::PbMessageExt for T {}
 }
 
 #[allow(dead_code)]
@@ -93,7 +52,9 @@ mod protoimpl {
 #[allow(renamed_and_removed_lints)]
 #[allow(bare_trait_objects)]
 mod protos {
-    include!(concat!(env!("OUT_DIR"), "/protos/mod.rs"));
+    pub mod eraftpb {
+        include!(concat!(env!("OUT_DIR"), "/eraftpb.rs"));
+    }
 
     use self::eraftpb::Snapshot;
 

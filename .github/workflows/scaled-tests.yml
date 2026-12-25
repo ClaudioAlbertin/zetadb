@@ -19,7 +19,6 @@ on:
       - "third_party/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - ".cargo/**"
       - "rust-toolchain.toml"
       - "scripts/test-scaled.sh"
       - ".github/workflows/scaled-tests.yml"

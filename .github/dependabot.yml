@@ -12,9 +12,6 @@ updates:
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
-    ignore:
-      # Newer ones compile protoc from C++ source (E-0286).
-      - dependency-name: protobuf-build
   - package-ecosystem: gomod
     directory: /clients/go
     schedule:

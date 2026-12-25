@@ -2194,7 +2194,7 @@ impl Replica {
             if let Some(hs) = rd.hs() {
                 let old = log.hard_state();
                 sync |= hs.term != old.term || hs.vote != old.vote;
-                log.set_hard_state(hs.clone());
+                log.set_hard_state(*hs);
             }
             // Durable in the background; messages that acknowledge these
             // writes (a follower's append responses, votes) wait for it.
@@ -2473,7 +2473,7 @@ impl Replica {
         if index <= self.node.store().conf_index() {
             return Ok(());
         }
-        let cc = <ConfChangeV2 as protobuf::Message>::parse_from_bytes(data).map_err(io_err)?;
+        let cc = <ConfChangeV2 as prost::Message>::decode(data).map_err(io_err)?;
         // Changes are checked when proposed (`propose_conf_change`); one
         // that does not apply here would leave this replica's view of the
         // group wrong, so it stops the replica rather than being skipped.
@@ -3259,7 +3259,7 @@ mod tests {
                     single.node_id = 4;
                     cc.mut_changes().push(single);
                     e.set_entry_type(EntryType::EntryConfChangeV2);
-                    e.data = protobuf::Message::write_to_bytes(&cc).unwrap().into();
+                    e.data = prost::Message::encode_to_vec(&cc).into();
                 }
                 m.entries.push(e);
             }

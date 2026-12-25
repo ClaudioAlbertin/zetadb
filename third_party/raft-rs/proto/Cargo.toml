@@ -12,17 +12,9 @@ description = "Protocol definitions for the rust language implementation of the 
 categories = ["algorithms", "database-implementations"]
 build = "build.rs"
 
-[features]
-default = ["protobuf-codec"]
-protobuf-codec = ["protobuf-build/protobuf-codec", "bytes", "protobuf/bytes"]
-prost-codec = ["protobuf-build/prost-codec", "prost", "lazy_static"]
-
-[build-dependencies.protobuf-build]
-version = "0.14"
-default-features = false
+[build-dependencies]
+prost-build = "0.14"
 
 [dependencies]
-bytes = { version = "1", optional = true }
-lazy_static = { version = "1", optional = true }
-prost = { version = "0.14", optional = true }
-protobuf = { version = "2", optional = true }
+bytes = "1"
+prost = "0.14"

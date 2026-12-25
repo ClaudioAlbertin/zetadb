@@ -2096,3 +2096,15 @@ fn test_lone_voter_leads_same_term_twice() {
         "(index, term, data) applied by the voter (left) and by the learner (right)"
     );
 }
+
+/// Zeta: a message of a type that this version does not know, as a peer may
+/// send, reads as `MsgHup`. It must not start an election.
+#[test]
+fn test_raw_node_refuses_unknown_message_type() {
+    let l = default_logger();
+    let mut node = new_raw_node(1, vec![1, 2], 10, 1, new_storage(), &l);
+    let mut m = new_message(2, 1, MessageType::MsgHup, 0);
+    m.msg_type = 99;
+    assert_eq!(node.step(m), Err(Error::StepLocalMsg));
+    assert_eq!(node.raft.state, StateRole::Follower);
+}
