@@ -9079,3 +9079,25 @@ closed loop with 8192 in flight, one or two runs of 2 s each, three for W7 on th
 - **On the SSD, W7z and W8 refuse a part of the requests with any of these limits,** as this load is several
   times what they can do. With 1024 there are fewer than with 512.
 - **Not measured:** real networks, and nodes with more cores (#25).
+
+## E-0303 · 2026-12-26 · Reversal · Answers no longer wait to share a socket write
+
+Affects: R-PERF-1. Reverses a part of #197 that had no entry.
+
+The task that writes a connection's answers let other tasks run once before it wrote, so that
+answers nearly ready went out in the same call. It did so only with less than 16 KiB to
+send, as waiting made index scans 17% slower.
+
+What it gains depends on the cores. Point reads, 64 requests out over 8 connections:
+
+| Server | With the wait | Without |
+|---|---|---|
+| macOS, all cores | 228 k/s | 210 k/s |
+| Container, 2 CPUs (median of 5 in turn) | 160 k/s | 164 k/s |
+
+With 2 CPUs it was slower in 4 of 5 rounds, though it halved the kernel's time per read:
+requests waited longer for less work. A gain only on servers with many cores does not
+justify a rule with a size limit that had to be found by trial. Answers that are ready
+together still share a write.
+
+Whoever tries this again should measure it with 2 CPUs too, not only with all of the host's.
