@@ -8854,7 +8854,22 @@ no prefix, only the position of the byte that tells its keys apart and one
 leaf below it, whose key has the prefix. A search ignores the bytes between
 and compares the whole key once, at the leaf.
 
-**Not measured yet.** This was written on a machine that gives no usable
-numbers. It is expected to help point reads and inserts. Scans and flushes
-may lose, since a B-tree keeps about ten keys side by side and here each is a
-leaf of its own. If the benchmarks show no gain, go back to the B-tree.
+**Measured, on a shared cloud machine with 4 cores,** five interleaved runs per
+build, medians. Only the comparison means anything, not the figures.
+
+The memtable alone, one thread, values of 100 bytes. Every run agreed on the
+direction, but for one flush of ordered keys:
+
+| Change in ops/s | 300 k hashed keys | 300 k ordered keys | 2 M hashed keys |
+|---|---|---|---|
+| Insert | +26% | +51% | +63% |
+| Point read | +36% | +57% | +15% |
+| Scan of 100 keys | -38% | -28% | -41% |
+| Flush | -25% | -7% | -30% |
+
+One node (server and load generator on two cores each, 64 connections with 16
+requests in flight, 10 s): W1 +0%, W2 +4%, W3 -1%, W4 -3%, W7 +3%. The two
+builds' ranges overlap in all five, so none of these is a clear difference.
+
+A B-tree keeps about ten keys side by side; here each key is a leaf of its own,
+which is what scans and flushes pay for.
