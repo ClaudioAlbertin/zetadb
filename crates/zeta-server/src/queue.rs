@@ -382,17 +382,15 @@ async fn pace(ctx: &Ctx, range: u32, bytes: usize, deadline: Instant) -> Result<
     }
     let now = Instant::now();
     let left = deadline.saturating_duration_since(now).as_nanos() as u64;
-    let (wait, backlog) = {
-        let since = now.duration_since(ctx.epoch).as_nanos() as u64;
-        // Invariant: no code panics while holding this lock.
-        let mut pacer = ctx.pacer.lock().expect("pacer lock poisoned");
-        let wait = pacer.admit(since, bytes as u64, debt, left / 2);
-        (wait, pacer.backlog(since))
-    };
-    match wait {
+    let since = now.duration_since(ctx.epoch).as_nanos() as u64;
+    match ctx.pacer.admit(since, bytes as u64, debt, left / 2) {
         // The hint: when the writes admitted so far will have gone.
         None => {
-            let ms = backlog.div_ceil(1_000_000).clamp(1, u32::MAX as u64) as u32;
+            let ms = ctx
+                .pacer
+                .backlog(since)
+                .div_ceil(1_000_000)
+                .clamp(1, u32::MAX as u64) as u32;
             Err(ctx.gauges.refuse(Refused::Pacing, Some(ms)))
         }
         Some(0) => Ok(()),
@@ -616,5 +614,108 @@ mod tests {
             rest,
             [(Stage::Commit as usize, MS), (Stage::Apply as usize, MS)]
         );
+    }
+
+    /// While storage is behind, a write that could not commit by its deadline
+    /// is refused well before it, told when to come back, and never executed;
+    /// those already waiting their turn are still committed.
+    ///
+    /// Storage is behind because the test starts a compaction and holds it.
+    /// Only one runs in the background, so runs pile up in level 0. Tiny memtables under full load would
+    /// do as well, but not every time.
+    // spec: R-LAT-4, R-LAT-2, R-API-5
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_paced_past_its_deadline_is_refused_early_and_never_executed() {
+        use zeta_client::raw::Client;
+        use zeta_core::tuple;
+        const TIMEOUT: Duration = Duration::from_secs(1);
+        const WRITERS: u64 = 256;
+        const ENOUGH: u64 = 200;
+        let name = format!("zeta-paced-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let mut cfg = crate::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            data: dir.clone(),
+            tick: Duration::from_millis(10),
+            ranges: 1,
+            ..crate::Config::default()
+        };
+        // A run for each 256 KiB written.
+        cfg.tuning.checkpoint_bytes = 256 << 10;
+        let server = crate::Server::start(cfg).await.unwrap();
+        let ctx = server.ctx.clone();
+        let c = Client::connect(server.addr).await.unwrap();
+        c.create_keyspace("k", &[]).await.unwrap();
+
+        // The storage threads compact as well, so be there first; if not,
+        // the next compaction will do.
+        let engine = ctx.dbs[0].engine().clone();
+        let (release, released) = smpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            while released.try_recv() == Err(smpsc::TryRecvError::Empty) {
+                if let Some(_held) = engine.start_compaction().unwrap() {
+                    let _ = released.recv();
+                    return;
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        // Every writer goes on, whatever became of its last write.
+        let refused = |ctx: &Ctx| {
+            let mut all = ctx.gauges.refusals();
+            all.find(|(why, _)| *why == "pacing").unwrap().1
+        };
+        let ends = Instant::now() + Duration::from_secs(60);
+        let mut writers = tokio::task::JoinSet::new();
+        for w in 0..WRITERS {
+            let (c, ctx) = (c.with_timeout(TIMEOUT), ctx.clone());
+            writers.spawn(async move {
+                let mut done = Vec::new();
+                while refused(&ctx) < ENOUGH && Instant::now() < ends {
+                    let pk = tuple![w, done.len() as u64];
+                    let began = Instant::now();
+                    let r = c.put("k", pk.clone(), vec![1; 16 << 10]).await;
+                    done.push((pk, r, began, Instant::now()));
+                }
+                done
+            });
+        }
+        let done = writers.join_all().await.concat();
+        let runs = ctx.storage_debt().l0_runs;
+        assert!(refused(&ctx) >= ENOUGH, "too few refused with {runs} runs");
+        drop(release);
+        holder.join().unwrap();
+
+        // Once every write is over, so that none can still be executed.
+        let is_refusal = |r: &Result<_, Error>| matches!(r, Err(Error::Overloaded { .. }));
+        let refusals = done.iter().filter(|(_, r, ..)| is_refusal(r));
+        let first = refusals.map(|(.., end)| *end).min();
+        let first = first.expect("no client heard of a refusal");
+        let mut written_after = 0;
+        for (pk, r, began, end) in done {
+            let stored = c.get("k", &pk).await.unwrap().is_some();
+            match r {
+                Ok(_) => {
+                    assert!(stored, "{pk:?} is lost");
+                    written_after += (end > first) as u32;
+                }
+                Err(Error::Overloaded { retry_after_ms }) => {
+                    assert!(!stored, "{pk:?} was refused and executed");
+                    let took = end - began;
+                    assert!(took < TIMEOUT / 2, "{pk:?} was refused after {took:?}");
+                    assert!(retry_after_ms.is_some(), "no hint when to retry");
+                }
+                Err(Error::DeadlineExceeded) => assert!(!stored, "{pk:?}"),
+                Err(Error::UnknownOutcome(_)) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(
+            written_after > 0,
+            "nothing was written once writes were refused"
+        );
+        drop(server);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

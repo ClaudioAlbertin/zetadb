@@ -283,7 +283,7 @@ impl Server {
             dbs,
             input: input.clone(),
             admission: Arc::new(Admission::new(cfg.request_budget(cfg.max_queued_bytes))),
-            pacer: std::sync::Mutex::new(Pacer::new()),
+            pacer: Pacer::new(),
             epoch,
             gates,
             leaders,
