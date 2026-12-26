@@ -289,8 +289,9 @@ impl Wakers {
     }
 
     /// Log writes up to `done` are durable: wake the threads that wait for one
-    /// of them (E-0279), and thread 0, since maintaining the store waits for
-    /// every range's log.
+    /// of them (E-0279), and thread 0, which maintains the store: other
+    /// threads' writes may have filled the memtable, and it would not look
+    /// before its next tick.
     pub(crate) fn durable(&self, done: u64) {
         self.wake(|i, awaited| i == 0 || awaited.reached(done));
     }

@@ -8833,7 +8833,35 @@ side by side and started in changing order. Single rounds differed by up to two
 points in either direction. A first single round had shown a full point of gain,
 and the next one a loss: at this level one round proves nothing.
 
-## E-0295 · 2026-12-26 · Decision · The memtable's index is an adaptive radix tree
+## E-0295 · 2026-12-26 · Decision · The flush waits for the log, not every range
+
+Affects: R-LAT-1, R-PERF-4. Changes the freeze rule of E-0082 (#30).
+
+The state of a range must not be durable ahead of its log. The store kept to this
+by freezing the shared memtable only at a moment when nothing applied was ahead
+of the log. With many ranges there is hardly such a moment, so past twice its
+size it waited for the log's fsync with every range locked (E-0082), and before
+that it locked every range again and again to look for one. Since E-0103 this
+stopped all replica threads.
+
+Now the store freezes at once and notes the last log write handed over. The
+flush writes its runs, then waits for that log write before the manifest names
+them. The wait is on a storage thread, and by then probably over. A replica thread
+can still meet it where it waits for a flush: to make room past `max_frozen`, or
+to install a snapshot.
+
+The old rule also kept checkpoints apart, by chance. Without it, a range that had
+its flush but had not yet acted on it would have been frozen for again and again,
+so a range now asks only while a freeze would help it.
+
+- **Rejected: waiting before locking the ranges.** By the time they are locked,
+  the threads have applied more that is not yet durable, so a wait under the lock
+  remains.
+- **Not measured.** The share of the old pause in p99 is unknown, and so is the
+  gain. What remains is the time to lock every range, each of which may be in
+  the middle of a pass, with an fsync of its own in rare cases.
+
+## E-0296 · 2026-12-26 · Decision · The memtable's index is an adaptive radix tree
 
 Affects: `lsm/memtable.rs`, `lsm/art.rs`; R-EXEC-2. Replaces the inline key
 heads of E-0100.

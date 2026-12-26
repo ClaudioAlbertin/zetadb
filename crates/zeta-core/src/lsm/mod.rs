@@ -123,11 +123,24 @@ fn se(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
 }
 
+/// Returns once what a frozen memtable holds may become durable
+/// ([`Lsm::freeze_until`]).
+pub type Hold = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
+/// A frozen memtable, the state at `tag`.
+#[derive(Clone)]
+struct Frozen {
+    mem: Arc<Memtable>,
+    tag: u64,
+    /// What its flush waits for before it installs, if anything.
+    hold: Option<Hold>,
+}
+
 /// Everything a reader needs, as of one moment.
 struct Version {
     mem: Arc<Memtable>,
-    /// Frozen memtables with their tags, newest first.
-    frozen: Vec<(Arc<Memtable>, u64)>,
+    /// Frozen memtables, newest first.
+    frozen: Vec<Frozen>,
     /// Level 0: runs flushed from memtables, newest first. Their key ranges
     /// overlap.
     l0: Vec<Arc<Run>>,
@@ -681,12 +694,29 @@ impl Lsm {
     /// background work. Call between writes, never during one: `tag` must
     /// describe every write so far.
     pub fn freeze(&self, tag: u64) {
+        self.freeze_held(tag, None);
+    }
+
+    /// As [`Lsm::freeze`], but the memtable becomes durable only once
+    /// `hold` has returned: its flush calls that before it installs. So the
+    /// caller may freeze writes that must not be durable yet, and the wait
+    /// falls to background work. A writer that has to make room may flush
+    /// too, so `hold` must return without that writer's help.
+    pub fn freeze_until(&self, tag: u64, hold: Hold) {
+        self.freeze_held(tag, Some(hold));
+    }
+
+    fn freeze_held(&self, tag: u64, hold: Option<Hold>) {
         let _w = self.write.lock().expect("write lock poisoned");
         if self.version().mem.is_empty() {
             return;
         }
         self.update(|v| {
-            let mut frozen = vec![(v.mem.clone(), tag)];
+            let mut frozen = vec![Frozen {
+                mem: v.mem.clone(),
+                tag,
+                hold: hold.clone(),
+            }];
             frozen.extend(v.frozen.iter().cloned());
             Version {
                 mem: Arc::new(Memtable::sized(self.opts.memtable_bytes)),
@@ -995,12 +1025,15 @@ impl Lsm {
         new: &[Arc<Run>],
         install: impl Fn(&Version) -> Version,
     ) -> Result<()> {
-        self.commit(install).inspect_err(|_| {
-            for r in new {
-                let _ = self.vfs.remove(&run_name(&self.prefix, r.num));
-            }
-            self.abandon_blobs(new);
-        })
+        self.commit(install).inspect_err(|_| self.discard(new))
+    }
+
+    /// Remove runs that were written but not installed.
+    fn discard(&self, new: &[Arc<Run>]) {
+        for r in new {
+            let _ = self.vfs.remove(&run_name(&self.prefix, r.num));
+        }
+        self.abandon_blobs(new);
     }
 
     /// Bytes at which compaction output is cut into another run: about a
@@ -1023,7 +1056,7 @@ impl Lsm {
     /// level 0. Returns false if there was none, or [`MAX_FLUSHES`] are in
     /// progress already.
     fn flush_one(&self) -> Result<bool> {
-        let (mem, tag) = {
+        let Frozen { mem, tag, hold } = {
             let mut st = self.flushing.lock().expect("flush lock poisoned");
             self.check_failed()?;
             if st.len() >= MAX_FLUSHES {
@@ -1035,12 +1068,12 @@ impl Lsm {
                 .frozen
                 .iter()
                 .rev()
-                .find(|(m, _)| !st.iter().any(|c| Arc::ptr_eq(c, m)))
+                .find(|f| !st.iter().any(|c| Arc::ptr_eq(c, &f.mem)))
                 .cloned()
             else {
                 return Ok(false);
             };
-            st.push(next.0.clone());
+            st.push(next.mem.clone());
             next
         };
         // Release the claim however this ends, and wake those waiting.
@@ -1055,6 +1088,12 @@ impl Lsm {
         let new = self.write_runs(u64::MAX, true, HashSet::new(), |s| {
             mem.for_each_retained(horizon, |k, ts, v| s.add(k, ts, v))
         })?;
+        // The runs are only files until the manifest names them: a crash
+        // before that leaves nothing of them.
+        if let Some(Err(e)) = hold.map(|h| h()) {
+            self.discard(&new);
+            return Err(e);
+        }
         // Install in order: once no older memtable is frozen. Reads see
         // frozen memtables before level 0, and the durable tag only grows.
         {
@@ -1064,13 +1103,13 @@ impl Lsm {
                 let older = v
                     .frozen
                     .iter()
-                    .skip_while(|(m, _)| !Arc::ptr_eq(m, &mem))
+                    .skip_while(|f| !Arc::ptr_eq(&f.mem, &mem))
                     .skip(1);
                 let mut claimed = true;
                 let mut any = false;
-                for (m, _) in older {
+                for f in older {
                     any = true;
-                    claimed &= st.iter().any(|c| Arc::ptr_eq(c, m));
+                    claimed &= st.iter().any(|c| Arc::ptr_eq(c, &f.mem));
                 }
                 if !any {
                     break;
@@ -1079,10 +1118,7 @@ impl Lsm {
                     // An older flush failed, so this one cannot install
                     // yet; it is retried after that one.
                     drop(st);
-                    for r in &new {
-                        let _ = self.vfs.remove(&run_name(&self.prefix, r.num));
-                    }
-                    self.abandon_blobs(&new);
+                    self.discard(&new);
                     return Ok(false);
                 }
                 st = self.flushed.wait(st).expect("flush lock poisoned");
@@ -1093,7 +1129,7 @@ impl Lsm {
             frozen: v
                 .frozen
                 .iter()
-                .filter(|(m, _)| !Arc::ptr_eq(m, &mem))
+                .filter(|f| !Arc::ptr_eq(&f.mem, &mem))
                 .cloned()
                 .collect(),
             l0: new.iter().chain(&v.l0).cloned().collect(),
@@ -1437,7 +1473,7 @@ impl Lsm {
         let v = self.version();
         let hi = hi.map_or(Bound::Unbounded, Bound::Excluded);
         std::iter::once(&v.mem)
-            .chain(v.frozen.iter().map(|(m, _)| m))
+            .chain(v.frozen.iter().map(|f| &f.mem))
             .any(|m| {
                 !m.chunk(Bound::Included(lo), hi, false, u64::MAX, u64::MAX, 1)
                     .is_empty()
