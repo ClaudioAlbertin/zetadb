@@ -45,13 +45,17 @@ on each connection (default 1).
   finds the **rated capacity** (`MODE=slo:MS`): the highest rate whose p99
   is within MS ms, and the latency at 80% of it (R-PERF-5, R-LAT-1).
   A section says which it used.
-- **Remote runs** (from 2026-12-22, `scripts/bench/do.sh`): each database
-  node on its own DigitalOcean droplet (default 4 shared vCPUs, 8 GB,
-  local SSD) and the load generator on another of the same size, created
-  for a session and deleted after it. Containers there may use the whole server
-  but 1 GB, so remote numbers are not comparable with local ones, and the
-  overlay network between servers adds latency of its own. A section says
-  where it ran.
+- **Remote runs** (from 2026-12-22, `scripts/bench/do.sh`): each
+  database node on its own DigitalOcean droplet (default 4 shared vCPUs,
+  8 GB, local SSD) and the load generator on another of the same size,
+  created for a session and deleted after it. Containers there may use
+  the whole server but 1 GB (TigerBeetle's use 3 GB, and TiKV shares its
+  server with its placement driver), so remote numbers are not
+  comparable with local ones, and the overlay network between servers
+  adds latency of its own. For each target that finishes, the run records
+  every server's fsync latency and CPU steal (`bench-results/<time>.servers.ndjson`); steal
+  is averaged over a whole target, with starting and loading, so it
+  understates bursts. A section says where it ran.
 
 Workloads:
 

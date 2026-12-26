@@ -2173,7 +2173,8 @@ request cannot affect is skipped.
   builds (local runs only). Each `zeta-bench` result names its build, in the
   field `build`: the directory of the binaries and the start of
   `zeta-server`'s SHA-256. `scripts/bench/test.sh`, in the quick tier,
-  checks both with a stand-in for Docker.
+  checks both with a stand-in for Docker, and with one for SSH that a
+  remote run places every container and file on the right server.
 - Remote benchmarks: `scripts/bench/do.sh session [targets]` creates
   DigitalOcean droplets for the database nodes (three if a target needs
   them, else one) and one for the load generator, runs
@@ -2185,8 +2186,11 @@ request cannot affect is skipped.
   servers form a Docker swarm whose overlay network carries the
   containers' traffic; `scripts/bench/remote/docker.sh` sends each Docker
   command to the server holding the container it names, so the target
-  scripts run unchanged. Only Zeta, Postgres and Redis run remotely so
-  far.
+  scripts run unchanged. Every target runs remotely; SQLite runs inside
+  the load generator, on that server's disk. Before each target the run
+  measures every server's fsync latency, and across it the CPU steal
+  (time the host gave to others), and writes both, once it finishes, to
+  `bench-results/<time>.servers.ndjson`.
 - Storage engine against other engines, in process: `bench/engines`
   (its own crate, outside the workspace; engines `zeta`, `fjall`,
   `rocksdb`, `rocksdb-blob`, `rocksdb-universal`, `bftree`, and

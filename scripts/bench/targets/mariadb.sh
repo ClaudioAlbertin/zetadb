@@ -52,11 +52,14 @@ run_galera3() {
   local galera=(--wsrep-on=ON --wsrep-provider=/usr/lib/galera/libgalera_smm.so
     --wsrep-cluster-address=gcomm://zeta-maria,zeta-maria2,zeta-maria3 --binlog-format=ROW
     --innodb-autoinc-lock-mode=2 --wsrep-sst-method=mariabackup --wsrep-sst-auth=root:mariadb)
+  # Each names its own address: on remote servers a container also has an
+  # interface that the other servers cannot reach.
   # The first node starts the cluster; the others join it and copy its data.
-  start_maria zeta-maria "${galera[@]}" --wsrep-node-name=n1 --wsrep-new-cluster
+  start_maria zeta-maria "${galera[@]}" --wsrep-node-name=n1 --wsrep-node-address=zeta-maria --wsrep-new-cluster
   maria_up zeta-maria
   for i in 2 3; do
-    start_maria "zeta-maria$i" "${galera[@]}" --wsrep-node-name="n$i"
+    start_maria "zeta-maria$i" "${galera[@]}" --wsrep-node-name="n$i" \
+      --wsrep-node-address="zeta-maria$i"
   done
   wait_for 120 "the Galera cluster to reach 3 nodes" galera_of_three
   sleep 2
