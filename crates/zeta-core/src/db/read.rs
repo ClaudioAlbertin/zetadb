@@ -4,6 +4,7 @@
 use std::ops::Bound;
 
 use crate::catalog::{IndexMeta, KeyspaceDef};
+use crate::coord::op_record;
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::layout::{PREFIX_LEN, PRIMARY_INDEX, SEP};
@@ -11,7 +12,9 @@ use crate::limits::{EMPTY_ENTRY_BYTES, MAX_KEY_BYTES, MAX_PASSED, MAX_SCAN_BYTES
 use crate::lsm::ReadView;
 use crate::record::StoredRecord;
 use crate::tuple::Tuple;
-use crate::types::{IndexKey, Record, ScanItem, ScanPage, ScanRequest};
+use crate::types::{
+    CrossOp, HeldLock, Holder, IndexKey, Record, ScanItem, ScanPage, ScanRequest, Target,
+};
 
 use super::expiry::{expired, first_expiry};
 use super::ops::encode_key;
@@ -105,6 +108,49 @@ impl Db {
     /// The snapshot timestamp a scan cursor reads at (R-CONS-2).
     pub fn scan_cursor_ts(cursor: &[u8]) -> Result<u64> {
         Ok(split_cursor(cursor)?.0)
+    }
+
+    /// A lock that a prepare would meet, without a log entry to find that
+    /// out (R-TXN-6): on a record that its part names, held by another
+    /// transaction. `None` proves nothing: a lock may be on an index key, or
+    /// on its way through the log. With it comes whom to wait for, which
+    /// `ahead` says: the holder or somebody else. A lock for which that is
+    /// nobody does not count.
+    pub fn blocked(
+        &self,
+        op: &CrossOp,
+        ahead: impl Fn(&HeldLock) -> Option<Holder>,
+    ) -> Result<Option<(HeldLock, Holder)>> {
+        let CrossOp::Prepare { id: own, part, .. } = op else {
+            return Ok(None);
+        };
+        let (view, locks) = self.locks.read(&self.store);
+        if !locks {
+            return Ok(None);
+        }
+        let cat = self.catalog();
+        let conditions = part.conditions.iter().filter_map(|c| match &c.target {
+            Target::Pk(pk) => Some((c.keyspace.as_str(), pk)),
+            Target::Unique { .. } => None,
+        });
+        for (keyspace, pk) in conditions.chain(part.ops.iter().map(op_record)) {
+            let Ok(ks) = cat.get(keyspace) else {
+                continue; // The prepare itself says so.
+            };
+            let key = layout::record_key(ks.id, &pk.encode());
+            match self.check_lock(&view, &key) {
+                Err(Error::Locked { anchor, id, age }) if id != *own => {
+                    let holder = Holder { age, id, anchor };
+                    let lock = HeldLock { key, holder };
+                    if let Some(first) = ahead(&lock) {
+                        return Ok(Some((lock, first)));
+                    }
+                }
+                Err(Error::Locked { .. }) => {}
+                r => r?,
+            }
+        }
+        Ok(None)
     }
 
     /// [`Db::get`], with the commit timestamp of the state read

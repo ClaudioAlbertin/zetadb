@@ -586,6 +586,7 @@ pub fn cross_to_pb(op: &CrossOp, range: u32) -> pb::CrossRequest {
         ),
     };
     pb::CrossRequest {
+        only_wait: false,
         range,
         id: id_to_pb(id),
         step: Some(step),

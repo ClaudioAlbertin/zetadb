@@ -12,7 +12,7 @@ use zeta_proto::{self as wire, pb};
 use zeta_replica::Reply;
 use zeta_replica::membership::slot_of;
 
-use crate::cross::{MAX_LOCK_PAUSE, coordinate, wait_for_lock};
+use crate::cross::{MAX_LOCK_PAUSE, coordinate, run_step, wait_for_lock};
 use crate::ctx::Ctx;
 use crate::net::{decode_node_frame, error_response};
 use crate::queue::{Input, ReplyTx, WRITE_COST, ask, write};
@@ -324,9 +324,10 @@ pub(crate) async fn run(
         }
         Op::DeleteRange(d) => call.delete_range(d).await,
         Op::Cross(c) => {
-            let bytes = c.encoded_len() + WRITE_COST;
+            let only_wait = c.only_wait;
             let (_, op) = wire::cross_from_pb(c)?;
-            call.write(BatchOp::Cross(op), None, bytes).await
+            let r = run_step(ctx, range, op, only_wait, deadline).await?;
+            Ok(call.done(r))
         }
         Op::CreateKeyspace(c) => call.create_keyspace(c).await,
         Op::CreateIndex(c) => call.create_index(c).await,

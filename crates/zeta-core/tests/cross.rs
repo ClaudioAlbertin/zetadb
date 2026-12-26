@@ -494,7 +494,7 @@ fn a_part_reading_a_locked_key_gives_way() {
         participants: Vec::new(),
     };
     assert!(matches!(
-        r.cross(creates),
+        r.cross(creates.clone()),
         Ok(CrossOutcome::Prepared { .. })
     ));
     // A younger one needs the record to exist.
@@ -512,6 +512,19 @@ fn a_part_reading_a_locked_key_gives_way() {
         },
         participants: Vec::new(),
     };
+    // Known without the log, for the record a condition names and for one
+    // written, but not to the holder itself.
+    let blocked = |db: &Db, op: &CrossOp| {
+        let met = db.blocked(op, |l| Some(l.holder)).unwrap();
+        met.map(|(l, _)| l.holder.id)
+    };
+    assert_eq!(blocked(&r.db, &needs), Some(1));
+    let mut again = creates.clone();
+    assert_eq!(blocked(&r.db, &again), None);
+    if let CrossOp::Prepare { id, .. } = &mut again {
+        *id = 3;
+    }
+    assert_eq!(blocked(&r.db, &again), Some(1));
     assert!(
         matches!(
             r.cross(needs.clone()),
@@ -530,6 +543,7 @@ fn a_part_reading_a_locked_key_gives_way() {
         ts,
     };
     assert_eq!(r.cross(resolve), Ok(CrossOutcome::Done));
+    assert_eq!(blocked(&r.db, &needs), None);
     assert!(
         matches!(r.cross(needs), Ok(CrossOutcome::Prepared { .. })),
         "once the holder commits, the condition holds"

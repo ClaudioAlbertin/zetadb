@@ -2965,7 +2965,10 @@ type CrossRequest struct {
 	//	*CrossRequest_Resolve
 	//	*CrossRequest_Recover
 	//	*CrossRequest_Forget
-	Step          isCrossRequest_Step `protobuf_oneof:"step"`
+	Step isCrossRequest_Step `protobuf_oneof:"step"`
+	// Only wait, for a while, until the prepare would meet no lock, and do not
+	// run it. The transaction holds nothing yet, so it may wait for any other.
+	OnlyWait      bool `protobuf:"varint,7,opt,name=only_wait,json=onlyWait,proto3" json:"only_wait,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3055,6 +3058,13 @@ func (x *CrossRequest) GetForget() *CrossForget {
 		}
 	}
 	return nil
+}
+
+func (x *CrossRequest) GetOnlyWait() bool {
+	if x != nil {
+		return x.OnlyWait
+	}
+	return false
 }
 
 type isCrossRequest_Step interface {
@@ -5690,14 +5700,15 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\fdelete_range\x18\x1c \x01(\v2\x1b.zeta.v1.DeleteRangeRequestH\x00R\vdeleteRange\x121\n" +
 	"\aset_ttl\x18\x1d \x01(\v2\x16.zeta.v1.SetTtlRequestH\x00R\x06setTtl\x12-\n" +
 	"\x05cross\x18\x17 \x01(\v2\x15.zeta.v1.CrossRequestH\x00R\x05crossB\x04\n" +
-	"\x02op\"\x85\x02\n" +
+	"\x02op\"\xa2\x02\n" +
 	"\fCrossRequest\x12\x14\n" +
 	"\x05range\x18\x01 \x01(\rR\x05range\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\fR\x02id\x121\n" +
 	"\aprepare\x18\x03 \x01(\v2\x15.zeta.v1.CrossPrepareH\x00R\aprepare\x121\n" +
 	"\aresolve\x18\x04 \x01(\v2\x15.zeta.v1.CrossResolveH\x00R\aresolve\x121\n" +
 	"\arecover\x18\x05 \x01(\v2\x15.zeta.v1.CrossRecoverH\x00R\arecover\x12.\n" +
-	"\x06forget\x18\x06 \x01(\v2\x14.zeta.v1.CrossForgetH\x00R\x06forgetB\x06\n" +
+	"\x06forget\x18\x06 \x01(\v2\x14.zeta.v1.CrossForgetH\x00R\x06forget\x12\x1b\n" +
+	"\tonly_wait\x18\a \x01(\bR\bonlyWaitB\x06\n" +
 	"\x04step\"\x85\x01\n" +
 	"\fCrossPrepare\x12\x16\n" +
 	"\x06anchor\x18\x01 \x01(\rR\x06anchor\x12\x10\n" +

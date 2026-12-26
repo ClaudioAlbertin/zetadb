@@ -41,6 +41,9 @@ pub(crate) struct Ctx {
     /// Turns to coordinate a transaction across ranges
     /// (`cross::MAX_COORDINATED`).
     pub(crate) coordinating: Semaphore,
+    /// Who waits for the locks of transactions across ranges, in the ranges
+    /// this node leads.
+    pub(crate) lines: crate::lines::Lines,
     /// Change feed pages being read (R-CDC-6).
     pub(crate) feed_reads: AtomicU64,
     pub(crate) input: Router,

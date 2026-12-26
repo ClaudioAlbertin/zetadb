@@ -271,6 +271,7 @@ Inside `zeta-server`, a request passes through these files in order:
 | `forward.rs` | requests sent on to the range's leader |
 | `read.rs` | read modes, and the permission a strong read needs |
 | `cross.rs` | transactions across ranges: coordination, lock waits, recovery |
+| `lines.rs` | who waits for which lock of a transaction across ranges, and who is next |
 | `queue.rs` | the replica threads' input queues, admission and write pacing |
 | `driver.rs` | a replica thread: proposing, ticking, routing results, members |
 | `logwriter.rs` | the log-writer thread |
@@ -1562,6 +1563,21 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   (`take_turn`), as with thousands they keep giving way to each other
   (E-0298). One whose step gets no proper answer, as from a range without a
   leader, gives its turn back, and takes a new one if it starts again.
+- **Waiting in line** (`lines.rs`, E-0299). A prepare on its way to the log
+  first looks for locks on the records it names (`Db::blocked`), so one that
+  would meet a lock costs no log entry. If it may wait, it joins the line for that key
+  in the leader's memory. A younger one gives way instead, and once its
+  attempt is undone, its coordinator joins the line for the next attempt,
+  with a `CrossRequest` that has `only_wait` set. When the holder's resolve
+  is queued for the log, the first in line goes on, and its prepare lands
+  behind that resolve; the others then wait behind it. First are those that
+  may hold locks elsewhere, the youngest before older ones, so each waits
+  only for younger ones; then those that hold none, the oldest first. A place is given up
+  after 100 ms (`LINE_UP`), so that the coordinator can recover a
+  holder that is gone, and taken again. A lock that the line cannot
+  see, such as on an index key, is found by the prepare in the log, and
+  waited for with pauses: before its third attempt, a transaction pauses
+  for 1 ms before it joins a line, then twice as long each time, up to 8 ms.
 - **Meeting a lock.** A single-range write, transaction or read that
   touches a locked key stops with `Locked`, undone and never remembered.
   The server re-runs it from its request bytes after a pause doubling
@@ -1587,7 +1603,7 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   timestamp (§3.11). A part
   whose reply is lost, or that gave way (wait-die), is recovered by the
   attempt itself. An aborted attempt retries with a new id and the same
-  age. One still undecided at the deadline answers an unknown outcome and
+  age, once it has waited in line where it gave way. One still undecided at the deadline answers an unknown outcome and
   is finished in the background (at most 4096 background tasks per node).
 - **After the reply.** Resolves are sent after the client's answer, so a
   client's next request may meet the transaction's own locks for about
@@ -1946,7 +1962,7 @@ a varint takes 8 or 9 bytes.
 | `register_session` | 20 | |
 | `increment` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | range count, leaders, nodes holding each range, keyspace ranges |
-| `cross` | 23 | between nodes only: a step of a cross-range transaction |
+| `cross` | 23 | between nodes only: a step of a cross-range transaction, or a wait until its prepare would meet no lock |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
 | `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone, change the replication factor |
 | `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
@@ -2002,6 +2018,7 @@ refuses or delays work instead of running out of memory.
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
 | Cross-range transactions coordinated | 512 at once per node (`MAX_COORDINATED`, E-0298) | the others wait their turn, first come, first served, without locks; `Overloaded` after half of their time |
+| Wait in line for a cross-range lock | 100 ms at a time (`LINE_UP`); as many as there are requests in hand | the coordinator hears of the lock, may recover its holder, and joins again |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |

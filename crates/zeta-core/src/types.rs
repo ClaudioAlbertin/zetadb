@@ -102,6 +102,22 @@ pub enum BatchOp {
     Cross(CrossOp),
 }
 
+/// One attempt of a transaction across ranges (R-TXN-6). The older one is
+/// the lesser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Holder {
+    pub age: u64,
+    pub id: u128,
+    pub anchor: u32,
+}
+
+/// A storage key that a transaction across ranges has locked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldLock {
+    pub key: Vec<u8>,
+    pub holder: Holder,
+}
+
 /// One step of a cross-range transaction at one of its ranges (R-TXN-6).
 /// `id` names one attempt of the transaction.
 #[derive(Clone, Debug, PartialEq)]

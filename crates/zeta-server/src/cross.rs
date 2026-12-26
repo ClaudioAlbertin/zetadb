@@ -2,20 +2,22 @@
 //! their locks, and recovering those left behind. The decisions are in
 //! `zeta_core::coord`; this module sends the steps.
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use prost::Message;
 use tokio::sync::SemaphorePermit;
-use zeta_core::{BatchOp, CrossOp, CrossOutcome, Error, TxnOutcome, coord};
+use zeta_core::{BatchOp, CrossOp, CrossOutcome, Error, Holder, TxnOutcome, coord};
 use zeta_proto::{self as wire, pb};
 use zeta_replica::Reply;
 
 use crate::ctx::Ctx;
+use crate::lines::Place;
 use crate::logs::Limiter;
 use crate::metrics::Refused;
-use crate::queue::{WRITE_COST, write};
+use crate::queue::{WRITE_COST, enqueue, outcome};
 use crate::trace::{self, Finished, Stage};
 use crate::{unavailable, unknown_outcome};
 
@@ -193,7 +195,10 @@ async fn send_cross(
     op: CrossOp,
     deadline: Instant,
 ) -> (u32, Result<CrossOutcome, Error>) {
-    (range, cross_retrying(&ctx, range, op, deadline).await)
+    (
+        range,
+        cross_retrying(&ctx, range, op, false, deadline).await,
+    )
 }
 
 /// The longest pause between two tries of a step refused as overloaded.
@@ -208,11 +213,12 @@ async fn cross_retrying(
     ctx: &Ctx,
     range: u32,
     op: CrossOp,
+    only_wait: bool,
     deadline: Instant,
 ) -> Result<CrossOutcome, Error> {
     let mut pause = Duration::from_millis(1);
     loop {
-        match cross_at(ctx, range, &op, deadline).await {
+        match cross_at(ctx, range, &op, only_wait, deadline).await {
             Err(Error::Overloaded { retry_after_ms }) => {
                 let wait = retry_after_ms
                     .map_or(pause, |ms| Duration::from_millis(ms.into()))
@@ -232,6 +238,7 @@ async fn cross_at(
     ctx: &Ctx,
     range: u32,
     op: &CrossOp,
+    only_wait: bool,
     deadline: Instant,
 ) -> Result<CrossOutcome, Error> {
     use pb::response::Result as R;
@@ -255,7 +262,10 @@ async fn cross_at(
                     .saturating_duration_since(Instant::now())
                     .as_millis()
                     .max(1) as u32,
-                op: Some(pb::request::Op::Cross(wire::cross_to_pb(op, range))),
+                op: Some(pb::request::Op::Cross(pb::CrossRequest {
+                    only_wait,
+                    ..wire::cross_to_pb(op, range)
+                })),
                 ..Default::default()
             };
             let r = match ctx.forwarder.forward(&tries[i], req, deadline).await {
@@ -288,13 +298,145 @@ async fn cross_at(
         }
     }
     // Led here, or no leader known: run it here (answered `NotLeader`
-    // if this node does not lead the range).
-    let bytes = wire::cross_to_pb(op, range).encoded_len() + WRITE_COST;
-    // A copy: one refused as overloaded is tried again.
-    let op = BatchOp::Cross(op.clone());
-    match write(ctx, range, op, None, bytes, deadline).await? {
+    // if this node does not lead the range). A copy: one refused as
+    // overloaded is tried again.
+    match run_step(ctx, range, op.clone(), only_wait, deadline).await? {
         Reply::Cross(o) => Ok(o),
         other => Err(unavailable(format!("unexpected reply {other:?}"))),
+    }
+}
+
+/// Run a step on this node's replica of `range`. A prepare first waits in
+/// line for the locks it would meet, without a log entry, and with
+/// `only_wait` that is all.
+pub(crate) async fn run_step(
+    ctx: &Ctx,
+    range: u32,
+    op: CrossOp,
+    only_wait: bool,
+    deadline: Instant,
+) -> Result<Reply, Error> {
+    let (prepares, resolves) = match &op {
+        CrossOp::Prepare { id, .. } => (Some(*id), None),
+        CrossOp::Resolve { id, .. } => (None, Some(*id)),
+        CrossOp::Recover { .. } | CrossOp::Forget { .. } => (None, None),
+    };
+    let ahead = prepares.map(|id| ctx.lines.ahead(range, id));
+    if ctx.leads(range) {
+        if let Some(locked) = line_up(ctx, range, &op, only_wait, deadline).await? {
+            return Ok(Reply::Cross(locked));
+        }
+    } else if only_wait {
+        return Err(Error::NotLeader { leader: None });
+    }
+    if only_wait {
+        // Its next attempt is on the way.
+        if let Some(a) = ahead {
+            a.stay();
+        }
+        return Ok(Reply::Cross(CrossOutcome::Done));
+    }
+    let bytes = wire::cross_to_pb(&op, range).encoded_len() + WRITE_COST;
+    let queued = enqueue(ctx, range, BatchOp::Cross(op), None, bytes, deadline).await?;
+    // Who is next in line for a lock that this releases can follow it into
+    // the log, rather than wait until it is applied.
+    let _going = resolves.map(|id| ctx.lines.go(range, id));
+    let r = outcome(ctx, queued, deadline).await?;
+    if let Reply::Cross(CrossOutcome::Prepared { .. }) = &r
+        && let Some(a) = ahead
+    {
+        a.stay();
+    }
+    Ok(r)
+}
+
+/// How long a prepare waits in line before its coordinator hears of it,
+/// which has the holder recovered if this goes on ([`RECOVER_AFTER`]).
+const LINE_UP: Duration = Duration::from_millis(100);
+
+/// Wait until no other transaction has locked a record that prepare `op`
+/// names, as far as this node knows. Returns the lock it still meets if it
+/// waited for long, or must give way: it is younger than whom it would wait
+/// for, and may hold locks elsewhere (wait-die). With `only_wait` it holds
+/// none.
+async fn line_up(
+    ctx: &Ctx,
+    range: u32,
+    op: &CrossOp,
+    only_wait: bool,
+    deadline: Instant,
+) -> Result<Option<CrossOutcome>, Error> {
+    let CrossOp::Prepare {
+        id, age, anchor, ..
+    } = op
+    else {
+        return Ok(None);
+    };
+    let me = Holder {
+        age: *age,
+        id: *id,
+        anchor: *anchor,
+    };
+    let place = if only_wait {
+        Place::Idle(me)
+    } else {
+        Place::Holding(Reverse(me))
+    };
+    let blocked = || {
+        let db = &ctx.dbs[range as usize];
+        db.blocked(op, |lock| ctx.lines.whom_to_wait_for(range, lock, me.id))
+    };
+    let Some(mut met) = blocked()? else {
+        return Ok(None);
+    };
+    let start = Instant::now();
+    let until = deadline.min(start + LINE_UP);
+    let met = loop {
+        let (lock, ahead) = &met;
+        if !only_wait && *ahead < me || Instant::now() >= until {
+            break Some(*ahead);
+        }
+        // It may be next in another line: who waits behind it goes on.
+        ctx.lines.release(range, me.id);
+        let mut waiter = ctx.lines.join(range, lock, place);
+        match blocked()? {
+            Some(still) if still == met => {
+                let _ = tokio::time::timeout_at(until.into(), waiter.turn()).await;
+            }
+            // Gone since: nobody may be left to call those behind it.
+            now if now.as_ref().is_none_or(|(l, _)| l.holder != lock.holder) => {
+                ctx.lines.release(range, lock.holder.id);
+            }
+            _ => {}
+        }
+        drop(waiter);
+        match blocked()? {
+            Some(next) => met = next,
+            None => break None,
+        }
+    };
+    trace::spent(Stage::Lock, start, start.elapsed());
+    Ok(met.map(|Holder { age, id, anchor }| CrossOutcome::Locked { anchor, id, age }))
+}
+
+/// Wait in line in `range`, where the last attempt gave way, for prepare
+/// `op` of the next one. The transaction holds no locks meanwhile, so it
+/// can wait for anyone without a deadlock.
+async fn wait_in_line(
+    ctx: &Arc<Ctx>,
+    (range, op): (u32, CrossOp),
+    waiting: &mut Option<LockWait>,
+    deadline: Instant,
+) {
+    while Instant::now() < deadline {
+        // Not for long, should that node be silent.
+        let until = deadline.min(Instant::now() + RECOVER_AFTER);
+        match cross_retrying(ctx, range, op.clone(), true, until).await {
+            Ok(CrossOutcome::Locked { anchor, id, age }) => {
+                note_wait(ctx, waiting, (anchor, id), Some(age), range);
+            }
+            _ => return,
+        }
     }
 }
 
@@ -324,12 +466,19 @@ fn spawn_background(f: impl Future<Output = ()> + Send + 'static) -> bool {
 
 /// Hand out resolves in the background, each tried until it lands (a
 /// resolve is idempotent) or its time is up; one never delivered leaves
-/// locks for whoever meets them to recover.
-fn send_in_background(ctx: &Arc<Ctx>, steps: Vec<(u32, CrossOp)>) {
+/// locks for whoever meets them to recover. The future returned is ready
+/// once all of them have ended.
+fn send_in_background(
+    ctx: &Arc<Ctx>,
+    steps: Vec<(u32, CrossOp)>,
+) -> impl Future<Output = ()> + use<> {
     let deadline = Instant::now() + RESOLVE_TIMEOUT;
+    let (running, mut ended) = tokio::sync::mpsc::channel::<()>(1);
     for (range, op) in steps {
         let ctx = ctx.clone();
+        let running = running.clone();
         spawn_background(async move {
+            let _running = running;
             let mut pause = Duration::from_millis(1);
             while send_cross(ctx.clone(), range, op.clone(), deadline)
                 .await
@@ -341,6 +490,10 @@ fn send_in_background(ctx: &Arc<Ctx>, steps: Vec<(u32, CrossOp)>) {
                 pause = (pause * 2).min(RECOVER_AFTER);
             }
         });
+    }
+    async move {
+        // Closed, as nothing is ever sent.
+        ended.recv().await;
     }
 }
 
@@ -369,7 +522,7 @@ fn spawn_step(
             if !delay.is_zero() {
                 trace::wait(Stage::Lock, tokio::time::sleep(delay)).await;
             }
-            cross_retrying(&ctx, range, op, deadline).await
+            cross_retrying(&ctx, range, op, false, deadline).await
         };
         let (r, part) = trace::follow(&ctx.metrics, trace, run).await;
         (step, range, r, part)
@@ -379,13 +532,15 @@ fn spawn_step(
 /// Drive attempt `a` until it decides, or until `deadline` (`None`). If a
 /// range does not answer as it should, as while it has no leader, the attempt
 /// gives back its `turn`: it may wait for long, and must not keep those
-/// between other ranges from running (R-HA-3).
+/// between other ranges from running (R-HA-3). Notes in `gave_way` the range
+/// where it last gave way to another transaction.
 async fn decide(
     ctx: &Arc<Ctx>,
     a: &mut coord::Attempt,
     set: &mut Steps,
     waiting: &mut Option<LockWait>,
     turn: &mut Option<SemaphorePermit<'_>>,
+    gave_way: &mut Option<u32>,
     deadline: Instant,
 ) -> Option<(Result<TxnOutcome, Error>, bool)> {
     let mut recover_pause = Duration::ZERO;
@@ -423,6 +578,7 @@ async fn decide(
                 match holder {
                     Some(h) => {
                         note_wait(ctx, waiting, h, None, range);
+                        *gave_way = Some(range);
                     }
                     None => *turn = None,
                 }
@@ -480,15 +636,26 @@ pub(crate) async fn coordinate(
     // allowing for their clocks to differ from this one: past that, its
     // attempts would be recovered, aborted, as soon as they prepared.
     let deadline = deadline.min(Instant::now() + STALE_AFTER - STALE_MARGIN);
-    let mut pause = Duration::from_millis(1);
+    let mut pause = Duration::ZERO;
     let mut waiting = None;
+    let mut id = new_txn_id(ctx);
     loop {
-        let mut a = coord::Attempt::new(parts.clone(), new_txn_id(ctx), age);
+        let mut a = coord::Attempt::new(parts.clone(), id, age);
+        let mut gave_way = None;
         let mut set = Steps::new();
         for p in a.prepares() {
             spawn_step(&mut set, ctx, Step::Prepare, p, Duration::ZERO, deadline);
         }
-        let decided = decide(ctx, &mut a, &mut set, &mut waiting, &mut turn, deadline).await;
+        let decided = decide(
+            ctx,
+            &mut a,
+            &mut set,
+            &mut waiting,
+            &mut turn,
+            &mut gave_way,
+            deadline,
+        )
+        .await;
         let Some((reply, retry)) = decided else {
             let unsure = a.unsure(now_ms());
             // Its line cannot say what that range does, but names it.
@@ -503,22 +670,39 @@ pub(crate) async fn coordinate(
                 for r in unsure {
                     spawn_step(&mut set, &ctx2, Step::Recover, r, Duration::ZERO, late);
                 }
-                if decide(&ctx2, &mut a, &mut set, &mut None, &mut None, late)
-                    .await
-                    .is_some()
+                if decide(
+                    &ctx2, &mut a, &mut set, &mut None, &mut None, &mut None, late,
+                )
+                .await
+                .is_some()
                 {
-                    send_in_background(&ctx2, a.resolves(now_ms()));
+                    drop(send_in_background(&ctx2, a.resolves(now_ms())));
                 }
             });
             return Err(unknown_outcome());
         };
-        send_in_background(ctx, a.resolves(now_ms()));
+        let resolved = send_in_background(ctx, a.resolves(now_ms()));
+        let reply = reply.map(|o| (o, a.commit_ts().unwrap_or(0)));
         if !retry || Instant::now() + pause >= deadline {
-            return reply.map(|o| (o, a.commit_ts().unwrap_or(0)));
+            return reply;
         }
         ctx.gauges.cross_retries.fetch_add(1, Ordering::Relaxed);
+        id = new_txn_id(ctx);
+        // The line does not see every lock, such as those on index keys, so
+        // pause as well, but not at first, nor once in line: others wait.
         trace::wait(Stage::Lock, tokio::time::sleep(pause)).await;
-        pause = (pause * 2).min(Duration::from_millis(50));
+        pause = (pause * 2).clamp(Duration::from_millis(1), MAX_LOCK_PAUSE);
+        if let Some(range) = gave_way {
+            let next = coord::Attempt::new(parts.clone(), id, age).prepare_for(range);
+            // Or the next attempt would meet this one's locks.
+            let resolved = tokio::time::timeout(LINE_UP, resolved);
+            let line = wait_in_line(ctx, next, &mut waiting, deadline);
+            let _ = tokio::join!(resolved, line);
+        }
+        // It holds nothing, so what came of it is known.
+        if Instant::now() >= deadline {
+            return reply;
+        }
         if turn.is_none() {
             turn = Some(take_turn(ctx, deadline).await?);
         }
@@ -578,7 +762,7 @@ async fn recover(ctx: &Arc<Ctx>, (anchor, id): (u32, u128), met: u32) {
                     .iter()
                     .any(|(_, op)| matches!(op, CrossOp::Resolve { .. }))
                 {
-                    send_in_background(ctx, steps);
+                    drop(send_in_background(ctx, steps));
                     return;
                 }
                 for (range, op) in steps {
@@ -710,6 +894,97 @@ mod tests {
         assert_eq!(ctx.coordinating.available_permits(), MAX_COORDINATED);
         let r = waits.await.unwrap();
         assert!(matches!(r, Err(Error::Unavailable(_))), "{r:?}");
+        drop(server);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Transactions that want the same records run one after another, each
+    /// having given way at most once to who was there first, rather than
+    /// trying again and again.
+    // spec: R-TXN-6
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transaction_that_gave_way_waits_in_line() {
+        let dir = std::env::temp_dir().join(format!("zeta-line-{}", std::process::id()));
+        let server = crate::Server::start(crate::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            data: dir.clone(),
+            tick: Duration::from_millis(10),
+            ranges: 2,
+            ..crate::Config::default()
+        })
+        .await
+        .unwrap();
+        let ctx = server.ctx.clone();
+        let c = Client::connect(server.addr).await.unwrap();
+        for ks in ["a", "b"] {
+            c.create_keyspace(ks, &[]).await.unwrap();
+        }
+        let add = |ks: &str| WriteOp::Add {
+            keyspace: ks.into(),
+            pk: tuple![1u64],
+            delta: 1,
+            min: None,
+            max: None,
+            cond: None,
+            ttl_ms: None,
+        };
+        let txn = Txn {
+            conditions: vec![],
+            ops: vec![add("a"), add("b")],
+        };
+        let later = Instant::now() + Duration::from_secs(5);
+
+        // An older transaction holds the record of `a`.
+        let range = ctx.locate("a").unwrap();
+        let id = new_txn_id(&ctx);
+        let holds = CrossOp::Prepare {
+            id,
+            anchor: range,
+            age: now_ms(),
+            part: Txn {
+                conditions: vec![],
+                ops: vec![add("a")],
+            },
+            participants: vec![range],
+        };
+        let held = run_step(&ctx, range, holds, false, later).await.unwrap();
+        let Reply::Cross(CrossOutcome::Prepared { ts, .. }) = held else {
+            panic!("{held:?}");
+        };
+        let run = || {
+            let (c, txn) = (c.clone(), txn.clone());
+            tokio::spawn(async move { c.txn(&txn).await })
+        };
+        // One still in line at its deadline did nothing, and says so.
+        let hasty = c.with_timeout(Duration::from_millis(100));
+        assert_eq!(hasty.txn(&txn).await, Err(Error::Conflict));
+        let before = ctx.gauges.cross_retries.load(Ordering::Relaxed);
+        let waits = run();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waits.is_finished());
+        let resolve = CrossOp::Resolve {
+            id,
+            commit: true,
+            at: now_ms(),
+            ts,
+        };
+        run_step(&ctx, range, resolve, false, later).await.unwrap();
+        let done = waits.await.unwrap().unwrap();
+        assert!(matches!(done, TxnOutcome::Committed(_)), "{done:?}");
+        let retries = ctx.gauges.cross_retries.load(Ordering::Relaxed);
+        assert_eq!(retries, before + 1);
+
+        // Many at once.
+        let all: Vec<_> = (0..100).map(|_| run()).collect();
+        for t in all {
+            let done = t.await.unwrap().unwrap();
+            assert!(matches!(done, TxnOutcome::Committed(_)), "{done:?}");
+        }
+        for (ks, n) in [("a", 102), ("b", 101)] {
+            let r = c.get(ks, &tuple![1u64]).await.unwrap().unwrap();
+            assert_eq!(zeta_core::decode_number(&r.value), Some(n));
+        }
+        assert!(ctx.lines.is_empty(), "nobody is left in line");
         drop(server);
         let _ = std::fs::remove_dir_all(dir);
     }

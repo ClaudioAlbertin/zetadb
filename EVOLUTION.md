@@ -8939,3 +8939,49 @@ again. W7 with 64 in flight is as fast as before.
   its deadline (#189). And with the whole deadline to wait, those that got a turn in a long
   overload would have had no time left to use it.
 - **Not measured:** an open load above capacity (#189). All runs were closed loops.
+
+## E-0299 · 2026-12-26 · Decision · A transaction that gave way waits in line for the lock
+
+Affects: R-TXN-6.
+
+A transaction across ranges that met an older one's lock undid its attempt,
+paused for 1 to 50 ms and tried everything again, whether or not the lock was
+gone. Under load, an order took about five tries. Now it waits at the leader of
+the range where it gave way, holding nothing. First in line are those that may
+hold locks elsewhere, then the oldest. On a Mac with a RAM disk, medians of 2 or 3 runs:
+
+| Load | Pauses | In line |
+|---|---|---|
+| One node, 6 ranges: W7z (hot accounts), 128 in flight | 8.1 k/s, p99 432 ms | 11.6 k/s, 73 ms |
+| W8, 64 in flight | 4.2 k/s, p99 313 ms | 5.3 k/s, 51 ms |
+| W8, 8192 in flight | 7.2 k/s, 2.4 ms of CPU each | 9.1 k/s, 1.0 ms |
+| W7, 128 in flight | 32.7 k/s, p99 8.8 ms | 31.7 k/s, 8.4 ms |
+| Three nodes, 12 ranges: W7z, 128 in flight | 3.6 k/s, p99 760 ms | 4.4 k/s, 190 ms |
+| W8, 64 in flight | 2.0 k/s, p99 506 ms | 2.2 k/s, 130 ms |
+| W7, 128 in flight | 21.6 k/s, p99 17 ms | 20.8 k/s, 20 ms |
+
+- **Transactions that rarely meet pay 3 to 4%** (W7), about 3% of it CPU. Looking for
+  locks only while somebody waits did not win that back, and cost W7z 12%.
+- **Passing the lock on early is what makes it faster.** With the line alone, p99
+  fell as much, but throughput fell too, by about 10% with hot keys: a lock
+  changed hands only once its release was applied. Now who is next goes on when the release is
+  queued for the log, and its prepare lands right behind it.
+- **Newcomers must join the line** during that handover, if anyone waits. Without this,
+  they found the key free and met the lock in the log, for nearly twice the CPU under
+  overload. Once the release is applied, one can still slip in. It costs a try.
+- **Whoever may hold locks elsewhere goes first, the youngest before older ones.** With
+  the oldest first, younger ones that hold locks waited for older ones, which wait-die
+  forbids, and circles lasted until the 100 ms in line were over.
+- **The next attempt waits until the last one's locks are gone.** Else it met
+  those, gave way to itself, and went on like that.
+- **Dead end: pausing after the wait in line rather than before.** It needs no
+  pause if the line made it wait, but whoever is next then sleeps while the others wait:
+  W7z fell from 11.6 k/s to 7.2 k/s.
+- **Dead end: asking the range where it gave way first, alone, and the others once
+  that has prepared.** It needs no line, as an attempt that holds nothing elsewhere may
+  wait for anyone. But it holds the contended lock for two log writes rather than
+  one: W7z fell to 4.5-5.7 k/s and W8 to 2.2-3.0 k/s. Locking the ranges in a fixed
+  order, which would do away with giving way, has the same cost.
+- **The line decides nothing.** Each prepare still checks the locks as it is applied,
+  so a line that is wrong costs a try, never correctness.
+- **The limit of 512 (E-0298) stays.** Without it, W8 still fails.
