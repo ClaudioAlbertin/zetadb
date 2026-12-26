@@ -1,6 +1,6 @@
 # Proposal: a few ordered logs instead of many ranges and locks
 
-Date: 2026-12-26. Status: **for the owner to decide**; nothing is built. Worked out by Claude Opus 5.6 and GPT-6.3 Astra in four rounds, in which each attacked the other's designs. Both recommend this direction. All of it is **[analysis]** unless a source is given. It builds on [deterministic-databases.md](../research/deterministic-databases.md) §9a and [oceanbase.md](../research/oceanbase.md).
+Date: 2026-12-27. Status: **for the owner to decide**; nothing is built. Worked out by Claude Opus 5.6 and GPT-6.3 Astra in four rounds, in which each attacked the other's designs, and updated on 2026-12-27 after Astra commented on the result. Both recommend this direction. All of it is **[analysis]** unless a source is given. It builds on [deterministic-databases.md](../research/deterministic-databases.md) §9a and [oceanbase.md](../research/oceanbase.md).
 
 ## 1. In short
 
@@ -10,7 +10,7 @@ Three changes to what Zeta does today:
 
 1. **Few groups instead of many ranges.** Data in one group needs no coordination with other groups.
 2. **Order instead of locks** between groups. Popular records stop being limited by the log.
-3. **More cores per group.** Each group gets its own memtable, and later evaluates independent transactions at once.
+3. **Many cores per group.** A group runs transactions that do not depend on each other at the same time, with the result of running them one by one. This matters as much as the other two: with fewer groups, each has to do more.
 
 What stays: the operations and every guarantee, the format of storage files, raft-rs, the shared physical log and the simulator. The clients gain one hint (§4).
 
@@ -43,7 +43,7 @@ A span is a whole keyspace with its indexes, for now. The directory says which g
 
 ### A transaction in one group
 
-One log entry, as today. Its place is the time of its entry. It waits only if a crossing transaction on the same records is, or may still be, before it and is undecided.
+One log entry, as today. Its place is a time of its own: requests that share a log entry get different ones, in their order. It waits only if a crossing transaction on the same records is, or may still be, before it and is undecided.
 
 ### A transaction across groups
 
@@ -74,6 +74,20 @@ sequenceDiagram
 
 **Without competition** this is one round of the log, as today, plus one message. A second round is needed if the place lies beyond the time a group has reserved (below), which happens if clocks differ by more than that; how often is to be measured. **On a popular record** the next transaction no longer waits for the log, only for answers that usually have arrived. **Deadlock is impossible**: finding a place waits for no other transaction, and once places are known, everybody waits only for earlier ones.
 
+### What complete transactions make possible
+
+Zeta's transactions arrive whole and never wait for a client. The design rests on that in five ways:
+
+- **The order comes first.** It can be fixed before anything runs, so there is nothing to fight over and nothing to undo.
+- **One path for everything.** A single write is a transaction with one operation, and one in a single group has one participant, which needs no messages. Dry runs, locks, intents, giving way, waiting lines and retries all go away.
+- **Recovery is running it again.** The same logs give the same result.
+- **What can run at the same time** is mostly visible from the requests.
+- **Records can be loaded early.** The keys are known while the log is still being written, so records that are not in memory can be fetched meanwhile, and no queue stops for the disk. Every replica can do this by itself, as it changes no result.
+
+**Later, if measured to help:** a part that can never be refused, such as a put without conditions or unique keys, needs no answer from its group, so others need not wait for one. The place must still be agreed, and nothing may be shown before it is. Few transfers would gain today, as even adding money can fail, if the sum gets too large.
+
+**Not covered:** an application that reads, decides and then writes on a version condition still tries again when somebody was faster. Only operations that let it send the decision itself would change that, as `increment` with a minimum does. That is a question for the API, not for this proposal; [waiting-writes.md](waiting-writes.md) covers a part of it.
+
 ### Rules that are easy to get wrong
 
 - **Unique keys.** A delete does not name the index entries it removes. Whoever finds a unique key taken therefore also waits for undecided transactions on the record that has it, and then looks again. New keys are always named.
@@ -92,13 +106,27 @@ sequenceDiagram
 
 ### Using all cores
 
-In this order, each only if measured to help:
+Fewer groups would leave cores idle if each ran its log on one thread, as today. The place in the order solves this as well: **a transaction can run as soon as everything before it on the same records is done**. That is the rule for transactions across groups already, so one scheduler serves both. It hands transactions to workers, each of which runs one whole, and publishes the results in order. Until a transaction is published, nobody sees it.
 
-1. several groups on a node, as today;
-2. a memtable for each group, so that groups stop queueing for one lock;
-3. independent transactions of one group evaluated at once, each whole on one core, and published in order. If evaluating is 60% of the work, 8 cores give at most 2.1 times as much; at 80%, 3.3 times.
+- **What limits it** is the part that stays serial. If running transactions is 60% of the work, 8 cores give at most 2.1 times as much; at 80%, 3.3 times. Step 1 measures this share before anything is built.
+- **Installing the results** is the next limit, as all writes of a node go into one memtable. A memtable for each group is the likely answer, but more memtables also mean more flushes, so step 1 decides.
+- **Not planned:** running transactions on a guess and again if it was wrong, which makes the time they take hard to predict; and splitting one transaction over several cores, which needs several hand-overs to replace a record with three indexes. Step 1 can change this if the simple scheduler falls short.
 
-Splitting one transaction over several cores was considered and dropped: replacing a record with three indexes would need several hand-overs.
+### Many at once
+
+Everything two groups tell each other travels in batches: parts, proposals, answers and outcomes. A batch is whatever has gathered while the last one was under way, so nobody waits for one to fill. Each transaction keeps its own result, so a slow one does not hold up others in its batch. A popular record is read once and then kept in memory while its queue is worked through.
+
+### What waits in memory
+
+Undecided transactions live in memory, not in the storage engine, which saves most of the 12 extra writes of a crossing transfer.
+
+| State | After a restart |
+|---|---|
+| Parts, their proposed times and reserved time | From the log. Snapshots contain them, so the log can be cut as usual |
+| Outcomes, until they may be forgotten | From the log and snapshots |
+| Places, other groups' answers, results not yet logged | Asked for or worked out again |
+
+The memory has a limit. When it is reached, a group refuses new crossing transactions as `Overloaded`, and goes on with the rest. It never moves this state to disk.
 
 ## 5. What supports this
 
@@ -118,29 +146,41 @@ For random transfers, waiting limits neither. **No part of this was measured in 
 
 ## 6. What could go wrong
 
-- **It may not be needed.** If placing data together removes most crossings, order between groups gains little. Steps 0 and 3 decide.
+- **It may not be needed.** If placing data together removes most crossings, order between groups gains little. Steps 0, 2 and 5 decide.
 - **A group without a leader** holds up transactions elsewhere that follow its own on the same records, as locks do today. It can also hold back follower reads and change feeds of the groups it shares transactions with. The queue needs a limit, and so does the wait of a read: R-TXN-7 (decided) promises one round of the log, which a chain of undecided transactions can exceed.
 - **Recovery is subtle.** It is the main reason to build it in the simulator first.
 - **Indexes of a divided keyspace.** Which index entry a write removes is known only once the record is read, so the *groups* involved are not known in advance. As long as a keyspace stays whole this cannot happen, but a keyspace then cannot outgrow a group.
+- **Chains.** If A is stuck, a transaction of B and C may wait for one of A and B, and one of C and D for that. Locks can do this too, but giving way sometimes breaks the chain, and here nothing does. The limit on waiting work bounds it; step 5 tests how far it spreads.
 - **More data per group** means more to copy after a failure, and coarser moves.
 
 ## 7. The plan
 
+Grouping comes before order between groups, because it changes how much still crosses, and so what order is worth.
+
 | Step | What | Decides |
 |---|---|---|
 | 0 | Measure 1, 3, 6 and 12 ranges on one build, with W7's two keyspaces together and apart, and a new case with accounts in different ranges (#52) | What crossing costs, and roughly how many groups |
-| 1 | Replay recorded batches without network or Raft: evaluating, installing, a memtable per group, results only | How to use more cores; whether F is worth a thought |
-| 2 | Separate span and group in the code; today's behaviour stays | Nothing: it is needed in every case |
-| 3 | Build order between groups in the simulator, starting with what the model left out (§5), then in the server. Fix #116 and #117 in today's protocol too, for a fair comparison | Whether order replaces locks |
-| 4 | Several spans per group, keyspaces placed together, a memtable per group, then parallel evaluation as step 1 showed | How many groups by default |
-| 5 | Move spans, use new nodes, then split automatically (M4) | Whether capacity grows with nodes |
+| 1 | Replay recorded batches without network or Raft: one thread against the scheduler, one memtable against one per group, records loaded early or not, results only | How to use many cores; whether F is worth a thought |
+| 2 | Separate span and group in the code, then let a group own several spans and place keyspaces together. The locks stay for what still crosses | How much crossing is left |
+| 3 | At the same time: order between groups in the simulator, starting with what the model left out (§5) | Whether the rules are safe, and what the scheduler has to do |
+| 4 | Build the scheduler in the server. Then try one log for everything, on many cores | How many groups by default |
+| 5 | Order between groups in the server, against the locks on the same build, with #116 and #117 fixed in both | Whether order replaces locks |
+| 6 | Move spans, use new nodes, then split automatically (M4) | Whether capacity grows with nodes |
 
-**Step 3 replaces the locks only if** it is safe in the simulator, at least twice as fast on one popular account with random partners, at most 5% slower on random transfers, within an agreed limit for the slowest requests, and unrelated work in a group suffers no more from a stalled partner than today. Then **the lock protocol is deleted**: one mechanism, not two. If not, steps 2, 4 and 5 stand without it.
+**Order replaces the locks only if**, at equal load up to 80% of what today's version can do:
+
+- it is safe in the simulator;
+- one popular account with random partners is at least twice as fast;
+- random transfers lose at most 5% of throughput, and their p99 and p99.9 rise by at most 10%;
+- point reads, transactions in one group and failover are not measurably worse;
+- unrelated work in a group suffers no more from a stalled partner than today.
+
+Then **the lock protocol is deleted**: one mechanism, not two. If not, the other steps stand without it.
 
 ## 8. Questions for the owner
 
 1. **The direction:** B, with A as the fallback? It would change three decided items: one group per range (R-REPL-2), how a keyspace gets its range (R-PART-6), and the bound on how long a read waits (R-TXN-7). It also changes R-PART-1 to R-PART-5, R-PART-7, R-TXN-6, R-TXN-9, R-TXN-10, R-API-6, R-API-9 and R-DATA-11, and touches replication logic. Each comes to you for approval when it is due.
-2. **May splits (M4) wait** until step 5?
+2. **May splits (M4) wait** until step 6?
 3. **Keyspaces stay whole for now?** A keyspace is then limited to what one group can do, as today. Dividing one needs a decision between global indexes and indexes local to each span; local ones cannot keep a unique index unique by themselves.
-4. **Versions come from the place?** A counter in log order cannot stay, because places can differ from the order of the log: a record could go from version 9 back to 8. R-DATA-11 already plans for the commit timestamp to take over. It also puts a record created again above the deleted one. Still to be solved in step 3: numbering several writes to one record within a transaction. This applies only if order replaces locks.
-5. **The limits in step 3:** 2 times, 5%, and what for the slowest requests?
+4. **Versions come from the place?** A counter in log order cannot stay, because places can differ from the order of the log: a record could go from version 9 back to 8. R-DATA-11 already plans for the commit timestamp to take over. It also puts a record created again above the deleted one. A transaction that writes a record several times gives it one version, as nobody can see the states in between: its operations still run one after another, and all report that version. R-DATA-2, which counts every change, would then count every transaction that changes the record. Places also suit many cores: they are known before a transaction runs, while a counter would have to wait for every transaction before it. Astra preferred to keep the counter, in comments on a version of this proposal without the case above.
+5. **The limits in §7:** 2 times, 5% and 10%?
