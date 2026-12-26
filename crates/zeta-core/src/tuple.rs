@@ -365,20 +365,16 @@ fn take8(bytes: &[u8], pos: &mut usize) -> Result<u64> {
 fn decode_escaped(bytes: &[u8], pos: &mut usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
-        let b = *bytes
-            .get(*pos)
-            .ok_or_else(|| corrupt("unterminated bytes component"))?;
-        *pos += 1;
-        if b == 0x00 {
-            if bytes.get(*pos) == Some(&0xFF) {
-                out.push(0x00);
-                *pos += 1;
-            } else {
-                return Ok(out);
-            }
-        } else {
-            out.push(b);
+        let rest = &bytes[*pos..];
+        let zero = rest.iter().position(|b| *b == 0x00);
+        let zero = zero.ok_or_else(|| corrupt("unterminated bytes component"))?;
+        out.extend_from_slice(&rest[..zero]);
+        *pos += zero + 1;
+        if bytes.get(*pos) != Some(&0xFF) {
+            return Ok(out);
         }
+        out.push(0x00);
+        *pos += 1;
     }
 }
 

@@ -274,12 +274,12 @@ fn limits(ctx: &Ctx, page: &mut Page) {
         "zeta_waiting_bytes",
         "Bytes of requests waiting for a replica thread, and of writes held back until \
          storage keeps up.",
-        ctx.admission.bytes.load(Ordering::Relaxed),
+        ctx.admission.bytes(),
     );
     page.gauge(
         "zeta_waiting_max_bytes",
         "How many there may be (--max-waiting-size).",
-        ctx.admission.max_bytes,
+        ctx.admission.max_bytes(),
     );
     page.gauge(
         "zeta_feed_reads",
@@ -362,7 +362,7 @@ fn work(ctx: &Ctx, page: &mut Page) {
     page.gauge(
         "zeta_queued_requests",
         "Requests waiting for a replica thread to take them.",
-        ctx.admission.count.load(Ordering::Relaxed),
+        ctx.admission.count(),
     );
     let g = &ctx.gauges;
     page.family(

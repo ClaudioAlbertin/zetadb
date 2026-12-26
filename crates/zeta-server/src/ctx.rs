@@ -11,6 +11,7 @@ use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{Db, Directory, PlacedReplica, layout};
 use zeta_proto::ipb;
 use zeta_replica::ReadGate;
+use zeta_replica::intake::Admission;
 use zeta_replica::log::LogWriter as _;
 use zeta_replica::membership::slot_of;
 
@@ -22,7 +23,7 @@ use crate::join::Founding;
 use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, spawn_peer};
-use crate::queue::{Admission, Router};
+use crate::queue::Router;
 use crate::read::strong_read;
 use crate::{forward, logwriter, metrics, vfs};
 
@@ -38,6 +39,12 @@ pub(crate) struct Ctx {
     /// another transaction, or for a lock whose holder seemed gone
     /// (R-TXN-6).
     pub(crate) cross_recoveries: AtomicU64,
+    /// Turns to coordinate a transaction across ranges
+    /// (`cross::MAX_COORDINATED`).
+    pub(crate) coordinating: Semaphore,
+    /// Who waits for the locks of transactions across ranges, in the ranges
+    /// this node leads.
+    pub(crate) lines: crate::lines::Lines,
     /// Change feed pages being read (R-CDC-6).
     pub(crate) feed_reads: AtomicU64,
     pub(crate) input: Router,
@@ -198,10 +205,7 @@ impl Ctx {
     /// The range holding keyspace `name`, as this node's replica of the
     /// meta range's directory says (R-PART-6).
     pub(crate) fn locate(&self, name: &str) -> Option<u32> {
-        self.dbs[layout::META_RANGE as usize]
-            .directory()
-            .locate(name)
-            .ok()
+        self.dbs[layout::META_RANGE as usize].locate(name).ok()
     }
 
     /// Whether keyspace `name` of directory `dir` is in place in its range:
@@ -219,10 +223,15 @@ impl Ctx {
             || self.announced.installed_version(range) >= dir.version
     }
 
-    /// Nanoseconds since `epoch`, the clock of the read gates and the
-    /// admin endpoint.
+    /// Nanoseconds since `epoch`, the clock of the read gates, of writes on
+    /// their way in and of the admin endpoint.
     pub(crate) fn started_ns(&self) -> u64 {
-        Instant::now().duration_since(self.epoch).as_nanos() as u64
+        self.since_epoch(Instant::now())
+    }
+
+    /// `at` on that clock; 0 if it was before `epoch`.
+    pub(crate) fn since_epoch(&self, at: Instant) -> u64 {
+        at.duration_since(self.epoch).as_nanos() as u64
     }
 
     /// Whether the cluster this node belongs to has formed: it joined one,

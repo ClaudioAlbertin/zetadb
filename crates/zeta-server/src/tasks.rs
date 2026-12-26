@@ -163,7 +163,10 @@ pub(crate) async fn report_zone(ctx: Arc<Ctx>, zone: String) {
             };
             let deadline = Instant::now() + Duration::from_secs(5);
             // Until the cluster has formed, this fails: try again soon.
-            if run(&ctx, req, false, deadline).await.is_ok() {
+            if run(&ctx, req, false, deadline, None, &mut None)
+                .await
+                .is_ok()
+            {
                 pause = ZONE_REPORT_EVERY;
             }
         }

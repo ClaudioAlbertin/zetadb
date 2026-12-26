@@ -6,19 +6,24 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use prost::Message;
-use zeta_core::{At, BatchOp, Db, Error, Origin, Record, ScanRequest, coord, layout};
+use zeta_core::{
+    At, BatchOp, Db, Error, Holder, Moment, Origin, Record, ScanRequest, coord, layout,
+};
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
 use zeta_replica::Reply;
 use zeta_replica::membership::slot_of;
 
-use crate::cross::{MAX_LOCK_PAUSE, coordinate, wait_for_lock};
+use crate::cross::{
+    MAX_LOCK_PAUSE, coordinate, new_txn_id, now_ms, run_step, wait_gone, wait_turn,
+};
 use crate::ctx::Ctx;
+use crate::lines::Ahead;
 use crate::net::{decode_node_frame, error_response};
-use crate::queue::{Input, ReplyTx, WRITE_COST, ask, write};
+use crate::queue::{Input, ReplyTx, WRITE_COST, ask, enqueue, outcome};
 use crate::read::{
-    Expiring, FeedPermit, Fresh, Many, Mode, current_read, fresh, read_mode, read_permit, redirect,
-    strong_read,
+    Began, Expiring, FeedPermit, Fresh, Many, Mode, current_read, fresh, read_mode, read_permit,
+    redirect, strong_read,
 };
 use crate::trace::{self, Stage};
 use crate::{metrics, unavailable};
@@ -92,17 +97,44 @@ async fn run_waiting(
             }
         }
     }
+    let writes = {
+        use pb::request::Op::*;
+        !matches!(
+            req.op,
+            Some(Get(_) | GetBy(_) | GetMany(_) | Scan(_) | Changes(_) | DeleteRange(_))
+        )
+    };
     let mut req = Some(req);
     let mut waiting = None;
+    let mut me = None;
+    let mut ahead = None;
+    let mut began = None;
     let mut unresolved = Duration::from_millis(1);
     loop {
         let req = match req.take() {
             Some(r) => r,
             None => again()?,
         };
-        match run(ctx, req, no_forward, deadline).await {
-            Err(Error::Locked { anchor, id, age }) => {
-                wait_for_lock(ctx, &mut waiting, (anchor, id), Some(age), range, deadline).await?;
+        match run(ctx, req, no_forward, deadline, ahead.take(), &mut began).await {
+            // A read need not queue: it waits for those that hold locks now,
+            // and not for whoever comes after them.
+            Err(Error::Locked(lock)) if !writes => {
+                if began.is_none() {
+                    began = Some(Began {
+                        moment: ctx.dbs[range as usize].moment()?,
+                        current: false,
+                    });
+                }
+                wait_gone(ctx, range, lock, &mut waiting, deadline).await?;
+            }
+            Err(Error::Locked(lock)) => {
+                let me = *me.get_or_insert_with(|| Holder {
+                    age: now_ms(),
+                    id: new_txn_id(ctx),
+                    anchor: range,
+                });
+                let turn = wait_turn(ctx, range, lock, me, &mut waiting, deadline);
+                ahead = Some(turn.await?);
             }
             Err(Error::NotResolved { .. }) => {
                 let now = Instant::now();
@@ -244,11 +276,16 @@ async fn find(ctx: &Ctx, keyspace: &str, deadline: Instant) -> Result<Place, Err
 }
 
 /// Run one request on this node, or forward it to the leader of its range.
+/// If a write had to wait for a lock, those behind it in line are `ahead`'s
+/// to call: they go on once it is queued. A read that had to wait reads as
+/// of when it `began` to.
 pub(crate) async fn run(
     ctx: &Arc<Ctx>,
     req: pb::Request,
     no_forward: bool,
     deadline: Instant,
+    ahead: Option<Ahead<'_>>,
+    began: &mut Option<Began>,
 ) -> Result<pb::Response, Error> {
     use pb::request::Op;
     let mode = read_mode(&req)?;
@@ -264,6 +301,7 @@ pub(crate) async fn run(
     {
         let range = wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k))?;
         if let Some(addr) = ctx.leader_addr(range) {
+            drop(ahead);
             return ctx.forwarder.forward(&addr, req, deadline).await;
         }
     }
@@ -302,6 +340,8 @@ pub(crate) async fn run(
         original,
         no_forward,
         deadline,
+        ahead,
+        began,
     };
     match op {
         Op::Topology(t) => topology(ctx, t, deadline).await,
@@ -324,9 +364,10 @@ pub(crate) async fn run(
         }
         Op::DeleteRange(d) => call.delete_range(d).await,
         Op::Cross(c) => {
-            let bytes = c.encoded_len() + WRITE_COST;
+            let only_wait = c.only_wait;
             let (_, op) = wire::cross_from_pb(c)?;
-            call.write(BatchOp::Cross(op), None, bytes).await
+            let r = run_step(ctx, range, op, only_wait, deadline).await?;
+            Ok(call.done(r))
         }
         Op::CreateKeyspace(c) => call.create_keyspace(c).await,
         Op::CreateIndex(c) => call.create_index(c).await,
@@ -360,6 +401,10 @@ struct Call<'a> {
     original: Option<pb::Request>,
     no_forward: bool,
     deadline: Instant,
+    /// Has who waits behind this request in line go on, when dropped.
+    ahead: Option<Ahead<'a>>,
+    /// When a strong read met a lock, if it did.
+    began: &'a mut Option<Began>,
 }
 
 impl Call<'_> {
@@ -401,13 +446,13 @@ impl Call<'_> {
     }
 
     /// Read in the request's mode: with `at` from a snapshot this replica
-    /// has, or `strong` from its latest state once that is allowed; or
+    /// has, or that a read which met a lock goes on with, or `strong` from its latest state once that is allowed; or
     /// send the request to the leader. `cursor` is the timestamp a scan
     /// goes on at.
     async fn read<T: Expiring>(
         self,
         cursor: Option<u64>,
-        at: impl FnOnce(At<'_>) -> Result<T, Error>,
+        at: impl Fn(At<'_>) -> Result<T, Error>,
         strong: impl Fn() -> Result<T, Error>,
         respond: impl FnOnce(T) -> pb::Response,
     ) -> Result<pb::Response, Error> {
@@ -418,7 +463,12 @@ impl Call<'_> {
                 strong_read(self.ctx, self.range, self.deadline, strong).await?
             }
             Fresh::Strong => {
-                current_read(self.ctx, self.db, self.range, self.deadline, strong).await?
+                let (ctx, db) = (self.ctx, self.db);
+                let read = |began: Option<&Moment>| match began {
+                    Some(m) => at(db.since(m)?),
+                    None => strong(),
+                };
+                current_read(ctx, db, self.range, self.deadline, self.began, read).await?
             }
             Fresh::Elsewhere => return self.redirect().await,
         };
@@ -512,7 +562,7 @@ impl Call<'_> {
                     .items
                     .into_iter()
                     .map(|i| pb::ScanItem {
-                        key: Some(wire::tuple_to_pb(&i.key)),
+                        key: Some(wire::tuple_into_pb(i.key)),
                         record: Some(wire::record_to_pb(i.record)),
                     })
                     .collect();
@@ -542,7 +592,7 @@ impl Call<'_> {
             )),
             // Behind the cursor or the round's end: the leader waits for
             // it; any other replica sends it there.
-            Err(Error::NotResolved { .. } | Error::Locked { .. }) if !self.leads() => {
+            Err(Error::NotResolved { .. } | Error::Locked(_)) if !self.leads() => {
                 self.redirect().await
             }
             Err(e) => Err(e),
@@ -569,7 +619,12 @@ impl Call<'_> {
         // As a strong read: a new leader that has not yet applied
         // every acknowledged write must not miss its records.
         let db = self.db;
-        let page = strong_read(self.ctx, self.range, self.deadline, || db.scan(&req)).await?;
+        let began = self.began.as_ref();
+        let scan = || match began {
+            Some(b) => db.since(&b.moment)?.scan(&req),
+            None => db.scan(&req),
+        };
+        let page = strong_read(self.ctx, self.range, self.deadline, scan).await?;
         // The next step starts at the last key, not after it: under a
         // scan's prefix bounds, "after (1)" would skip (1, x) too. The
         // key itself is deleted by then, or has expired. Not the last
@@ -680,12 +735,16 @@ impl Call<'_> {
 
     /// Run a write of `bytes`, and answer with its result.
     async fn write(
-        self,
+        mut self,
         op: BatchOp,
         origin: Option<Origin>,
         bytes: usize,
     ) -> Result<pb::Response, Error> {
-        let r = write(self.ctx, self.range, op, origin, bytes, self.deadline).await?;
+        let (ctx, deadline) = (self.ctx, self.deadline);
+        let queued = enqueue(ctx, self.range, op, origin, bytes, deadline).await?;
+        // They land behind it in the log, and it leaves no lock.
+        self.ahead.take();
+        let r = outcome(ctx, queued, deadline).await?;
         Ok(self.done(r))
     }
 

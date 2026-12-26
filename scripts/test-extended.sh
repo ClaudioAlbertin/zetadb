@@ -24,7 +24,8 @@ log="$dir/$(date +%Y%m%d-%H%M%S).log"
 
 core=(cargo test --release --no-fail-fast -p zeta-core --test model_based --test crash --test lsm --test coord
   --test cross --test changes --test ranges --test snapshot --test read_at)
-replica=(cargo test --release --no-fail-fast -p zeta-replica --test sim --test ranges_sim)
+replica=(cargo test --release --no-fail-fast -p zeta-replica --test sim --test ranges_sim
+  --test intake_sim)
 tests() {
   local rc=0
   "${core[@]}" "$@" || rc=$?
