@@ -184,6 +184,89 @@ func TestBatchedWriteEndsAsASingleOneWould(t *testing.T) {
 	}
 }
 
+// A keyspace no node knew yet is looked up again once a session is refused:
+// its writes went to the meta range, which holds the session, and ran where
+// the keyspace is, which does not.
+// spec: R-API-6, R-API-8, R-PART-6
+func TestRefusedSessionLooksTheRangeUpAgain(t *testing.T) {
+	for _, batched := range []bool{false, true} {
+		var lookups, writes atomic.Int32
+		addr, _ := fakeNode(t, func(req *pb.Request) *pb.Response {
+			writes.Add(1)
+			one := wrote(1)
+			if lookups.Load() < 2 {
+				one = refused(pb.ErrorCode_SESSION_EXPIRED)
+			}
+			if n := len(req.GetBatch().GetOps()); n > 0 {
+				return batch(slices.Repeat([]*pb.Response{one}, n)...)
+			}
+			return one
+		}, func(top *pb.TopologyResponse) bool {
+			// Only the second lookup finds the keyspace.
+			for _, p := range top.Placements {
+				if lookups.Add(1) == 1 {
+					p.Range = nil
+				}
+			}
+			return true
+		})
+		c := connect(t, addr)
+		if batched {
+			for _, r := range c.Batch(t.Context(), batchOf([]WriteOp{DeleteOp("far", Key(1)), DeleteOp("far", Key(2))})...) {
+				if r.Err != nil {
+					t.Fatal(r.Err)
+				}
+			}
+		} else if _, err := c.Delete(t.Context(), "far", Key(1)); err != nil {
+			t.Fatal(err)
+		}
+		if lookups.Load() != 2 || writes.Load() != 2 {
+			t.Errorf("batched %v: %d lookups, %d writes", batched, lookups.Load(), writes.Load())
+		}
+		// The refused session is forgotten, the new one is in its range.
+		c.shared.mu.Lock()
+		if len(c.shared.sessions) != 1 || c.shared.sessions[1] == nil {
+			t.Errorf("batched %v: sessions %v", batched, c.shared.sessions)
+		}
+		c.shared.mu.Unlock()
+	}
+}
+
+// While no lookup finds the keyspace, refused writes go again after a growing
+// pause, and at the deadline are known not to have run.
+// spec: R-API-5, R-API-6, R-API-8
+func TestRefusedSessionsAreNotReplacedInAHurry(t *testing.T) {
+	for _, batched := range []bool{false, true} {
+		var writes atomic.Int32
+		addr, _ := fakeNode(t, func(req *pb.Request) *pb.Response {
+			writes.Add(1)
+			if req.GetBatch() != nil {
+				return batch(refused(pb.ErrorCode_SESSION_EXPIRED))
+			}
+			return refused(pb.ErrorCode_SESSION_EXPIRED)
+		}, func(top *pb.TopologyResponse) bool {
+			for _, p := range top.Placements {
+				p.Range = nil
+			}
+			return true
+		})
+		c := connect(t, addr).WithTimeout(300 * time.Millisecond)
+		var err error
+		if batched {
+			err = c.Batch(t.Context(), batchOf([]WriteOp{DeleteOp("far", Key(1))})...)[0].Err
+		} else {
+			_, err = c.Delete(t.Context(), "far", Key(1))
+		}
+		if !errors.Is(err, ErrDeadlineExceeded) || errors.Is(err, ErrUnknownOutcome) {
+			t.Errorf("batched %v: %v", batched, err)
+		}
+		// After 0, 5, 15, 35, 75, 155 ms, and perhaps at the deadline.
+		if n := writes.Load(); n < 2 || n > 7 {
+			t.Errorf("batched %v: %d writes", batched, n)
+		}
+	}
+}
+
 // A batch that is refused as a whole when part of it is sent again keeps
 // the answers it already has.
 // spec: R-API-6, R-API-8

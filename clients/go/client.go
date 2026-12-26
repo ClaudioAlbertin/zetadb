@@ -414,7 +414,7 @@ func (c *Client) writeBatch(ctx context.Context, ops []WriteOp) []BatchResult {
 		wg.Go(func() {
 			rng, err := c.rangeOf(ctx, deadline, ops[writes[0].at].keyspace)
 			if err == nil {
-				err = c.writeBatchIn(ctx, rng, writes, results, deadline)
+				err = c.writeBatchIn(ctx, rng, ops, writes, results, deadline)
 			}
 			if err != nil {
 				// The writes answered before it keep their answers.
