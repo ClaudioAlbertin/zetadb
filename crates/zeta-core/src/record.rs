@@ -8,20 +8,23 @@
 use crate::catalog::Reader;
 use crate::error::{Error, Result};
 
+/// `B` holds bytes: its own, or borrowed ones, so that a record is read
+/// where it is stored, and written from where it came.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredRecord {
+pub struct StoredRecord<B = Vec<u8>> {
     pub version: u64,
     /// (index id, encoded key), sorted and unique.
-    pub keys: Vec<(u16, Vec<u8>)>,
-    pub value: Vec<u8>,
+    pub keys: Vec<(u16, B)>,
+    pub value: B,
     /// Milliseconds since the Unix epoch.
     pub expires_at_ms: Option<u64>,
 }
 
-impl StoredRecord {
+impl<B: AsRef<[u8]>> StoredRecord<B> {
     pub fn encode(&self) -> Vec<u8> {
-        let klen: usize = self.keys.iter().map(|(_, k)| 4 + k.len()).sum();
-        let mut v = Vec::with_capacity(19 + klen + self.value.len());
+        let value = self.value.as_ref();
+        let klen: usize = self.keys.iter().map(|(_, k)| 4 + k.as_ref().len()).sum();
+        let mut v = Vec::with_capacity(19 + klen + value.len());
         v.push(if self.expires_at_ms.is_some() { 2 } else { 1 });
         v.extend_from_slice(&self.version.to_be_bytes());
         if let Some(t) = self.expires_at_ms {
@@ -29,14 +32,17 @@ impl StoredRecord {
         }
         v.extend_from_slice(&(self.keys.len() as u16).to_be_bytes());
         for (idx, k) in &self.keys {
+            let k = k.as_ref();
             v.extend_from_slice(&idx.to_be_bytes());
             v.extend_from_slice(&(k.len() as u16).to_be_bytes());
             v.extend_from_slice(k);
         }
-        v.extend_from_slice(&self.value);
+        v.extend_from_slice(value);
         v
     }
+}
 
+impl StoredRecord {
     /// A stored record's version and expiry, which come first.
     fn decode_head(r: &mut Reader) -> Result<(u64, Option<u64>)> {
         let expires = match r.u8()? {
@@ -54,6 +60,17 @@ impl StoredRecord {
     }
 
     pub fn decode(b: &[u8]) -> Result<StoredRecord> {
+        let r = StoredRecord::decode_in_place(b)?;
+        Ok(StoredRecord {
+            version: r.version,
+            keys: r.keys.iter().map(|(id, k)| (*id, k.to_vec())).collect(),
+            value: r.value.to_vec(),
+            expires_at_ms: r.expires_at_ms,
+        })
+    }
+
+    /// As [`StoredRecord::decode`], without copying anything.
+    pub fn decode_in_place(b: &[u8]) -> Result<StoredRecord<&[u8]>> {
         let mut r = Reader { b, pos: 0 };
         let (version, expires_at_ms) = Self::decode_head(&mut r)?;
         let n = r.u16()?;
@@ -61,9 +78,9 @@ impl StoredRecord {
         for _ in 0..n {
             let idx = r.u16()?;
             let len = r.u16()? as usize;
-            keys.push((idx, r.take(len)?.to_vec()));
+            keys.push((idx, r.take(len)?));
         }
-        let value = r.rest().to_vec();
+        let value = r.rest();
         Ok(StoredRecord {
             version,
             keys,

@@ -469,9 +469,9 @@ pub struct Replica {
     /// Whether reads at followers want this range resolved close to the
     /// clock ([`Replica::want_fresh`]).
     fresh_wanted: bool,
-    /// As leader: each follower's last reported storage debt, and when it
-    /// arrived.
-    follower_debts: BTreeMap<u64, (u64, Debt)>,
+    /// As leader: when a message of each member last arrived, if that was
+    /// within an election timeout.
+    heard: BTreeMap<u64, u64>,
     /// Chunks still to serve this tick, and requests waiting for the next
     /// (one per peer).
     chunk_budget: u32,
@@ -740,8 +740,8 @@ impl Replica {
             advanced_at: 0,
             cdc_retention_ms: 0,
             fresh_wanted: false,
-            follower_debts: BTreeMap::new(),
             chunk_budget: CHUNKS_PER_TICK,
+            heard: BTreeMap::new(),
             deferred_fetches: BTreeMap::new(),
             applied,
             conf_changes: 0,
@@ -850,7 +850,7 @@ impl Replica {
         self.unpersisted.clear();
         self.unsynced.clear();
         self.snapshots_sent.clear();
-        self.follower_debts.clear();
+        self.heard.clear();
         self.deferred_fetches.clear();
         (self.fetch, self.installing, self.fetched) = (None, None, None);
         self.written = 0;
@@ -1053,6 +1053,8 @@ impl Replica {
         } else {
             0
         };
+        let (now, lately) = (self.ticks, self.tuning.election_ticks as u64);
+        self.heard.retain(|_, at| now <= *at + lately);
         self.check_recovered();
         if self.recovering {
             // No campaign while it may lack committed entries.
@@ -1092,55 +1094,17 @@ impl Replica {
         for (from, (index, f)) in std::mem::take(&mut self.deferred_fetches) {
             self.serve_chunk(from, index, f);
         }
-        self.report_debt();
-    }
-
-    /// This node's storage debt: its engine's, and its log's lag behind
-    /// the disk (R-LAT-4).
-    pub fn storage_debt(&self) -> Debt {
-        let (lag, max) = self.node.store().writer().lag();
-        let n = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
-        Debt {
-            log_unsynced: n(lag),
-            max_log_unsynced: n(max),
-            ..self.db.storage_debt()
-        }
-    }
-
-    /// As a follower, tell the leader how far behind this node's storage
-    /// is, once per heartbeat interval.
-    fn report_debt(&mut self) {
-        let leader = self.leader_id();
-        if self.is_leader()
-            || leader == 0
-            || !self
-                .ticks
-                .is_multiple_of(self.tuning.heartbeat_ticks as u64)
-        {
-            return;
-        }
-        let d = self.storage_debt();
-        let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
-        self.out.peer_messages.push(ipb::PeerMessage {
-            from: self.id(),
-            to: leader,
-            index: 0,
-            kind: Some(ipb::peer_message::Kind::Status(ipb::PeerStatus {
-                frozen: n(d.frozen),
-                max_frozen: n(d.max_frozen),
-                l0_runs: n(d.l0_runs),
-                log_unsynced: n(d.log_unsynced),
-                max_log_unsynced: n(d.max_log_unsynced),
-            })),
-        });
     }
 
     /// As leader: the storage debt of the followers a commit waits for.
     /// A commit needs a quorum, so it waits for the healthiest followers
     /// that, with the leader, make one: this is the debt of the worst of
-    /// those. `None` if this replica is not the leader, runs alone, or has
-    /// too few recent reports (within an election timeout).
-    pub fn quorum_debt(&self) -> Option<Debt> {
+    /// those, by `debt`, what is known of the node of a replica. A follower that
+    /// has not answered lately does not count, whatever its node reports: it may
+    /// be one whose data was lost, with its successor on the same node (E-0114).
+    /// `None` if this replica is not the leader or runs alone, or too little is
+    /// known.
+    pub fn quorum_debt(&self, debt: impl Fn(u64) -> Option<Debt>) -> Option<Debt> {
         if !self.is_leader() {
             return None;
         }
@@ -1150,13 +1114,10 @@ impl Replica {
         if need == 0 {
             return None;
         }
-        let fresh = self.tuning.election_ticks as u64;
         let mut debts: Vec<Debt> = voters
             .iter()
-            .filter(|id| *id != me)
-            .filter_map(|id| self.follower_debts.get(&id))
-            .filter(|(at, _)| self.ticks <= at + fresh)
-            .map(|(_, d)| *d)
+            .filter(|id| *id != me && self.heard.contains_key(id))
+            .filter_map(debt)
             .collect();
         if debts.len() < need {
             return None;
@@ -1255,6 +1216,9 @@ impl Replica {
         }
         if t == MessageType::MsgTimeoutNow && self.members_outdated() {
             return; // The transfer fails, and the leader stays.
+        }
+        if self.is_leader() && self.node.raft.prs().get(msg.from).is_some() {
+            self.heard.insert(msg.from, self.ticks);
         }
         // Errors here are messages from unknown peers or stale ones; Raft
         // tolerates losing them.
@@ -1521,18 +1485,6 @@ impl Replica {
         }
         match m.kind {
             Some(ipb::peer_message::Kind::Fetch(f)) => self.serve_chunk(m.from, m.index, f),
-            Some(ipb::peer_message::Kind::Status(st)) => {
-                if self.is_leader() {
-                    let d = Debt {
-                        frozen: st.frozen as usize,
-                        max_frozen: st.max_frozen as usize,
-                        l0_runs: st.l0_runs as usize,
-                        log_unsynced: st.log_unsynced as usize,
-                        max_log_unsynced: st.max_log_unsynced as usize,
-                    };
-                    self.follower_debts.insert(m.from, (self.ticks, d));
-                }
-            }
             Some(ipb::peer_message::Kind::Chunk(c)) => {
                 let db = &self.db;
                 let Some(f) = &mut self.fetch else { return };
@@ -1601,24 +1553,27 @@ impl Replica {
 
     /// With a shared engine: whether this range waits for the engine's
     /// memtables to be flushed, to install a snapshot or delete its state.
+    /// Not once they hold nothing of it: it goes on by itself at its next
+    /// pass or tick, and further freezes would only write tiny runs.
     pub fn needs_flush(&self) -> bool {
-        self.installing.is_some() || self.wiping.as_ref().is_some_and(|s| s.is_done())
-    }
-
-    /// Whether every entry this replica applied is durable in its log: the
-    /// engine may then freeze its writes (E-0048).
-    pub fn applied_is_logged(&self) -> bool {
-        self.applied <= self.persisted()
+        let wiping = self.wiping.as_ref().filter(|s| s.is_done());
+        let installing = self.installing.as_ref().map(|f| &f.stage);
+        // An error means that it never can be installed: no flush helps.
+        installing
+            .into_iter()
+            .chain(wiping)
+            .any(|s| !self.db.can_install(s).unwrap_or(true))
     }
 
     /// With a shared engine: whether this range's log or applied bytes
     /// call for a checkpoint.
     pub fn wants_checkpoint(&self) -> bool {
-        self.applied_bytes >= self.tuning.checkpoint_bytes
-            || self.node.store().entry_bytes() >= self.max_log()
-            // Only if a freeze would let it compact: else every flush
-            // would freeze again.
-            || (self.pins_log() && self.applied > self.durable_applied)
+        // Only if a freeze would let it compact: else every flush would
+        // freeze again.
+        self.applied > self.durable_applied
+            && (self.applied_bytes >= self.tuning.checkpoint_bytes
+                || self.node.store().entry_bytes() >= self.max_log()
+                || self.pins_log())
     }
 
     /// This range keeps the shared log's oldest segment, and so every
@@ -1641,11 +1596,6 @@ impl Replica {
         } else {
             self.tuning.max_log_bytes
         }
-    }
-
-    /// Note log writes that completed (the store waited for them).
-    pub fn poll_log(&mut self) -> io::Result<()> {
-        self.poll_persisted()
     }
 
     /// With a shared engine: the store froze the engine with this range's
@@ -2258,18 +2208,20 @@ impl Replica {
         if newest.is_none_or(|t| t + election <= self.ticks) {
             self.renewing = false;
         }
-        // raft-rs silently drops ReadIndex requests until the leader has
-        // committed an entry in its own term: wait for that.
-        let can_read = self.is_leader() && self.node.raft.commit_to_current_term();
         if self.node.raft.lead_transferee.is_some() {
             self.revoke_lease_for_transfer();
         }
-        let renew = can_read
-            && !self.renewing
+        let renew = !self.renewing
             && self.transfer_term != self.term()
             && self.node.raft.lead_transferee.is_none()
             && (self.lease.term != self.term() || self.lease.until <= self.ticks + election / 2);
-        if can_read && (!self.new_reads.is_empty() || renew) {
+        // raft-rs silently drops ReadIndex requests until the leader has
+        // committed an entry in its own term: wait for that. Asked last, as
+        // it may take the log's lock, which all of the node's ranges share.
+        if self.is_leader()
+            && (!self.new_reads.is_empty() || renew)
+            && self.node.raft.commit_to_current_term()
+        {
             let ctx = self.next_read_ctx;
             self.next_read_ctx += 1;
             self.renewing = true;
@@ -2507,7 +2459,6 @@ impl Replica {
     /// or installed a snapshot; [`Replica::persisted`], which bounds what
     /// the state machine may make durable, still waits for the fsync.
     fn poll_persisted(&mut self) -> io::Result<()> {
-        // Asking takes the log's lock, which all of the node's ranges share.
         if self.awaited_job().is_none() {
             return Ok(());
         }
@@ -2563,7 +2514,8 @@ impl Replica {
 
     /// The last index up to which this node's durable log holds the
     /// entries the log holds now. The state machine may become durable only
-    /// up to here, or recovery would find it ahead of the log. raft-rs
+    /// up to here, or recovery would find it ahead of the log; with a shared
+    /// engine, its flush sees to that ([`crate::store`]). raft-rs
     /// tracks the same index (rising as writes complete, checking terms,
     /// falling when a conflicting suffix is replaced), but its term check
     /// cannot tell an old write of the same entries' indexes and term from
@@ -2785,7 +2737,7 @@ impl Replica {
             }
         }
         if !leader {
-            self.follower_debts.clear();
+            self.heard.clear();
         }
         self.was_leader = leader;
     }
@@ -2972,6 +2924,10 @@ mod tests {
         }
 
         fn wait_all(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn wait_for(&self, _: u64) -> io::Result<()> {
             Ok(())
         }
 

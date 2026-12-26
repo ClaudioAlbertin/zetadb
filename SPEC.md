@@ -369,8 +369,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     one more evicts the session used least recently, by a counter in the
     replicated state, so every replica evicts the same one. A request in
     an unknown or evicted session is refused with `SESSION_EXPIRED` and
-    not executed. The client then registers a new session; requests it
-    sent in the old one keep an unknown outcome.
+    not executed. The client then looks up the keyspace's range again if it
+    was not known before (R-PART-6), and registers a new session there;
+    requests it sent in the old one keep an unknown outcome.
   - **Retries.** A client retries reads, registrations and writes in a
     session after a failure whose outcome is unknown. Any other write it
     does not retry after it may have been sent, and so not a transaction
@@ -454,7 +455,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     - for a cross-range transaction, its commit timestamp (below);
     - for a read at a timestamp (`session`, `bounded`, `as_of`, a scan's
       later pages), that timestamp;
-    - for a `strong` read, the range's last commit timestamp.
+    - for a `strong` read, the range's last commit timestamp, or that of the
+      earlier state it reads if it had to wait for an intent (R-TXN-6).
   - **Strong reads are up to date.** A `strong` read that would return a
     record which has expired by the leader's HLC, but not yet by the last
     commit timestamp, first has the leader commit an entry, and reads
@@ -462,7 +464,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     timestamp, a scan's first page or the first part of a `get_many`, if
     any record of the range has so expired. So once a record's expiry has
     passed on the leader's clock, no `strong` read that begins then
-    returns it, and none ever returns it again, whichever node leads next.
+    returns it, and none ever returns it again, whichever node leads next,
+    but for one that began before and had to wait for an intent (R-TXN-6).
     Only such a read pays for the consensus round. Clocks that disagree
     between nodes can shift an expiry by as much.
   - **Cross-range transactions** (R-TXN-6). A range evaluates its part at
@@ -595,6 +598,15 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     than twice the clock bound (R-TXN-7) ahead of the serving node's
     clock is refused as `INVALID_ARGUMENT`: no node gives one out, and no
     wait would resolve it.
+  - **In the API** [PROPOSED]. A client reports the timestamp of the snapshot
+    read with each scan page, and on request with each single `get` and
+    `get_many`, also when there is no such record; not with the reads of a
+    `batch`. An `as_of` read at it sees the same state. What was read is at
+    most as old as its timestamp says, but for clock skew, and can be more
+    recent: a leader that serves a read as a strong one reports its range's
+    last commit, in an idle range usually up to about a second ago
+    (R-TXN-10), or the state it began at if it had to wait (R-TXN-6). That can be further back than a `bounded` read's bound
+    although the data is current.
 
 ### 3.3 Transactions [PROPOSED]
 
@@ -927,6 +939,9 @@ Latency targets, measured at the server and excluding the client's network hop:
   never wait. The hard
   limits remain only as a backstop. The pacing is deterministic: it
   depends only on the debts, times and write sizes it is given (E-0071).
+  The present policy does not reach this under every load: with far more
+  writes than storage absorbs, the debt still meets the hard limits
+  (E-0292, issue #150).
 
 ### 4.3 Execution model [PROPOSED]
 
@@ -1366,7 +1381,35 @@ The system tolerates, with no data loss:
   - [PROPOSED] **Conflicts.** A write or prepare that meets an intent
     waits for it, by wait-die: an older transaction (by its first attempt)
     waits; a younger one aborts with a retryable conflict and is retried,
-    keeping its age. A read that meets an intent waits for its resolution.
+    keeping its age. Those that wait for an intent do so in one line, in the
+    memory of the range's leader. A transaction that gave way tries again once the lock it met is
+    released, rather than after a guessed pause: it waits at the leader of
+    that range, holding nothing, so it cannot cause a deadlock. After
+    its second attempt it also pauses first, as the leader cannot foresee
+    every lock, such as one on an index key. Of
+    those in line, transactions that may hold other locks go first, the
+    youngest before older ones, so that wait-die still holds; then whatever
+    holds none, single-range writes included, the oldest first, so
+    that these get their turn on a key that is always wanted. The next one goes as
+    soon as the release is on its way to the log. The line only saves work. It may be wrong, as after a
+    failover; the intents decide.
+    A node coordinates a limited number of transactions at once, so that
+    under overload they do not keep aborting each other. The others wait
+    their turn before they lock anything, for at most half of the time they
+    have left, and are then refused as overloaded (R-LAT-2). One that meets a
+    range without a leader gives its turn back, so that those between other
+    ranges go on (R-HA-3).
+  - [PROPOSED] **Reads do not queue.** A strong read that meets an intent
+    goes on as of that moment (R-TXN-7). It waits for the transactions that
+    held its keys then, as they may have been acknowledged before the read
+    began, and sees what they committed. A transaction that prepares later was
+    not, so the read passes over its intents. It sees neither its writes nor
+    those of later single-range writes. It holds up nobody, and however many
+    come after it, it does not wait for them. A
+    scan does the same with the intents of its whole keyspace. The
+    timestamp a read reports is that of the state it saw. The read begins
+    again, once, if a record it returns has expired meanwhile (R-API-9). It
+    reads the latest state if the earlier one is no longer in the history.
   - [PROPOSED] **Recovery.** Whoever needs the outcome of a `STAGING`
     record whose coordinator is gone asks every participant. One that has
     not prepared records a refusal through its log, so a late prepare
@@ -1374,9 +1417,9 @@ The system tolerates, with no data loss:
     timestamp: committed; otherwise aborted. A step refused as
     overloaded did not run (R-LAT-2) and is tried again while its
     deadline allows, not taken for an unknown outcome. A coordinator
-    stops trying 8 s after the transaction began, whatever the client's
-    deadline (outcome unknown, R-API-5), so one that
-    began over 10 s ago is taken for abandoned: the leader of each range
+    stops trying 8 s after the transaction got its turn, whatever the client's
+    deadline (outcome unknown, R-API-5), so one that got its turn over
+    10 s ago is taken for abandoned: the leader of each range
     holding a part of it recovers it in the background, on a budget
     (R-LAT-3), and a request that meets one of its locks recovers it at
     once instead of waiting first.

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{Error, Result};
 use crate::limits::limit_name;
 use crate::tuple::{Component, Tuple};
-use crate::types::{Origin, TxnOutcome, TxnPart, WriteOutcome};
+use crate::types::{HeldLock, Holder, Origin, TxnOutcome, TxnPart, WriteOutcome};
 
 /// A reply kept for a retry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,12 +265,13 @@ fn error(c: &mut Vec<Component>, e: &Error) {
             c.push(Component::U64(16));
             c.push(Component::I64(*value));
         }
-        Error::Locked { anchor, id, age } => {
+        Error::Locked(HeldLock { key, holder }) => {
             c.push(Component::U64(17));
-            c.push(Component::U64(*anchor as u64));
-            c.push(Component::U64((*id >> 64) as u64));
-            c.push(Component::U64(*id as u64));
-            c.push(Component::U64(*age));
+            c.push(Component::Bytes(key.clone()));
+            c.push(Component::U64(holder.anchor as u64));
+            c.push(Component::U64((holder.id >> 64) as u64));
+            c.push(Component::U64(holder.id as u64));
+            c.push(Component::U64(holder.age));
         }
         Error::Conflict => c.push(Component::U64(18)),
         Error::SnapshotExpired => c.push(Component::U64(19)),
@@ -366,11 +367,17 @@ impl Reader {
             },
             15 => Error::SessionExpired,
             16 => Error::OutOfRange { value: self.i64()? },
-            17 => Error::Locked {
-                anchor: u32::try_from(self.u64()?).map_err(|_| bad())?,
-                id: ((self.u64()? as u128) << 64) | self.u64()? as u128,
-                age: self.u64()?,
-            },
+            17 => Error::Locked(HeldLock {
+                key: match self.0.next() {
+                    Some(Component::Bytes(k)) => k,
+                    _ => return Err(bad()),
+                },
+                holder: Holder {
+                    anchor: u32::try_from(self.u64()?).map_err(|_| bad())?,
+                    id: ((self.u64()? as u128) << 64) | self.u64()? as u128,
+                    age: self.u64()?,
+                },
+            }),
             18 => Error::Conflict,
             19 => Error::SnapshotExpired,
             21 => Error::CursorExpired,
@@ -416,11 +423,14 @@ mod tests {
             },
             Error::SessionExpired,
             Error::OutOfRange { value: i64::MIN },
-            Error::Locked {
-                anchor: 3,
-                id: u128::MAX - 5,
-                age: 9,
-            },
+            Error::Locked(HeldLock {
+                key: vec![0, 1, 255],
+                holder: Holder {
+                    anchor: 3,
+                    id: u128::MAX - 5,
+                    age: 9,
+                },
+            }),
             Error::Conflict,
         ];
         let mut replies = vec![

@@ -51,11 +51,19 @@
 # and run.sh's settings (MODE, WORKLOADS, CONNECTIONS, ...), passed through,
 # except ZETA_BIN, which works only locally.
 # Each database container may use all but 1 GB of its server's memory and
-# all its CPUs.
+# all its CPUs, except that TigerBeetle's get 3 GB, and TiKV (with
+# three stores, the first) shares its server with its placement driver
+# (1 CPU, 1 GB).
 #
-# Targets: zeta1, zeta1r, postgres, redis and scylla1 on one database server; zeta3,
-# zeta3r, zeta3mem, pgsync and scylla3 on three. The others build images or run containers outside the per-node helpers and
-# would need work to place them on the right server.
+# Targets: every one of run.sh's, by name (not `all`). On one database server: zeta1, zeta1r,
+# postgres, mariadb, redis, sqlite, tikv, fdb and scylla1; on three: zeta3,
+# zeta3r, zeta3mem, pgsync, galera3, tikv3, tigerbeetle and scylla3. SQLite
+# runs inside the load generator, on that server's disk.
+#
+# Before each target every server's fsync latency is measured, and across
+# it the share of CPU time that the host gave to others (steal). They go to
+# bench-results/<time>.servers.ndjson, next to the results, for each
+# target that finishes.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 # shellcheck source=remote/ssh.sh
@@ -67,8 +75,8 @@ DO_SIZE=${DO_SIZE:-s-4vcpu-8gb}
 DO_CLIENT_SIZE=${DO_CLIENT_SIZE:-s-4vcpu-8gb}
 # DigitalOcean's Docker image: Ubuntu 24.04 with Docker installed.
 IMAGE=docker-20-04
-SINGLE_TARGETS="zeta1 zeta1r postgres redis scylla1"
-MULTI_TARGETS="zeta3 zeta3r zeta3mem pgsync scylla3"
+SINGLE_TARGETS="zeta1 zeta1r postgres mariadb redis sqlite tikv fdb scylla1"
+MULTI_TARGETS="zeta3 zeta3r zeta3mem pgsync galera3 tikv3 tigerbeetle scylla3"
 # Without debug information (scripts/build-linux.sh): the same code,
 # a fifth of the upload.
 BIN_AMD64="$PWD/target/linux-amd64/stripped"
@@ -87,7 +95,7 @@ check_targets() {
   local t
   for t in "$@"; do
     [[ " $SINGLE_TARGETS $MULTI_TARGETS " == *" $t "* ]] ||
-      die "$t does not run remotely yet; these do: $SINGLE_TARGETS $MULTI_TARGETS"
+      die "unknown target $t; the targets are: $SINGLE_TARGETS $MULTI_TARGETS"
   done
 }
 
@@ -180,6 +188,7 @@ up() {
     fi
     remote "$h" docker version >/dev/null || die "docker is missing on $h"
     remote "$h" rsync --version >/dev/null || die "rsync is missing on $h"
+    remote "$h" python3 --version >/dev/null || die "python3 is missing on $h"
     remote "$h" sh -c '! ufw status 2>/dev/null | grep -q "Status: active"' || die "ufw is still on on $h"
   done
 
@@ -212,7 +221,7 @@ run() {
   [ "${BUILD:-1}" = 0 ] || PLATFORM=linux/amd64 scripts/build-linux.sh
   # Each server gets only what it runs, compressed: the binaries carry
   # debug information and the upload is the slow part.
-  local h files
+  local h files pids=()
   for h in $(all_hosts); do
     remote "$h" mkdir -p "$BIN_AMD64" "$PWD/bench-results"
     if [ "$h" = "$(host_ip client)" ]; then
@@ -221,8 +230,12 @@ run() {
       files=("$BIN_AMD64"/zeta-server)
     fi
     rsync -az -e "ssh ${SSH_OPTS[*]}" "${files[@]}" "root@$h:$BIN_AMD64/" &
+    pids+=($!)
   done
-  wait
+  # A server left with an earlier build would run under this one's name.
+  for h in "${pids[@]}"; do
+    wait "$h" || die "copying the binaries to the servers failed"
+  done
   local db client cpus mem ccpus rc=0
   db=$(host_ip db1)
   client=$(host_ip client)

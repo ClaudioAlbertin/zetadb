@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use zeta_core::lsm::{Lsm, LsmOptions, ReadView};
 use zeta_core::rng::SimRng;
-use zeta_core::vfs::SimVfs;
+use zeta_core::vfs::{SimVfs, Vfs};
 use zeta_core::{Error, Result};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -464,6 +464,53 @@ fn writes_carry_their_own_timestamp() {
         lsm.freeze(1);
         while lsm.background_work().unwrap() {}
     }
+}
+
+/// A memtable frozen with a hold can be read at once, but becomes durable
+/// only once the hold has returned: a crash or a failed hold before that
+/// leaves the state before it, without files of the abandoned flush.
+// spec: R-STOR-3
+#[test]
+fn a_held_memtable_is_not_durable_before_its_hold_returns() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let vfs = SimVfs::new();
+    let open = |vfs: &SimVfs| Lsm::open(Arc::new(vfs.clone()), "s", LsmOptions::default()).unwrap();
+    let lsm = open(&vfs);
+    let get = |lsm: &Lsm, k: &[u8]| lsm.read().get(k).unwrap();
+    lsm.write(|w| w.insert(b"a", b"1")).unwrap();
+    lsm.freeze(1);
+    while lsm.background_work().unwrap() {}
+    let files = vfs.list().unwrap().len();
+    lsm.write(|w| w.insert(b"b", b"2")).unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    // What a crash while the flush waits would leave.
+    let crashed = Arc::new(std::sync::Mutex::new(None));
+    let (r, c, v) = (ready.clone(), crashed.clone(), vfs.clone());
+    lsm.freeze_until(
+        2,
+        Arc::new(move || {
+            *c.lock().unwrap() = Some(v.crash(&mut SimRng::new(1)));
+            match r.load(Ordering::Relaxed) {
+                true => Ok(()),
+                false => Err(Error::Storage("not yet".into())),
+            }
+        }),
+    );
+    assert!(lsm.background_work().is_err());
+    assert_eq!((lsm.durable_tag(), lsm.frozen()), (1, 1));
+    assert_eq!(vfs.list().unwrap().len(), files, "the flush left files");
+    assert_eq!(get(&lsm, b"b"), Some(b"2".to_vec()));
+    let after = open(&crashed.lock().unwrap().take().unwrap());
+    assert_eq!(after.durable_tag(), 1);
+    assert_eq!(get(&after, b"a"), Some(b"1".to_vec()));
+    assert_eq!(get(&after, b"b"), None);
+
+    // The flush is tried again.
+    ready.store(true, Ordering::Relaxed);
+    while lsm.background_work().unwrap() {}
+    assert_eq!((lsm.durable_tag(), lsm.frozen()), (2, 0));
+    let after = open(&vfs.crash(&mut SimRng::new(1)));
+    assert_eq!(get(&after, b"b"), Some(b"2".to_vec()));
 }
 
 /// A write rolled back to a savepoint leaves an earlier write of the same

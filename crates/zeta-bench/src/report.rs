@@ -115,11 +115,15 @@ pub fn record(cfg: &Config, w: Workload, mode: &str, s: &Sample, extra: Value) {
     if let (Value::Object(line), Value::Object(extra)) = (&mut line, extra) {
         line.extend(extra);
     }
-    append(cfg, &line);
+    append(cfg, line);
 }
 
-/// Append one JSON object to `--out`, if given.
-pub fn append(cfg: &Config, line: &Value) {
+/// Append one JSON object to `--out`, if given, with the `--build` it
+/// belongs to.
+pub fn append(cfg: &Config, mut line: Value) {
+    if let Some(build) = &cfg.build {
+        line["build"] = json!(build);
+    }
     if let Some(path) = &cfg.out {
         std::fs::OpenOptions::new()
             .create(true)
@@ -201,4 +205,45 @@ pub fn summarize(files: &[String]) -> Result<(), String> {
     }
     println!("\nrated: ops/s is the rated capacity; the latencies are at 80% of it.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_result_names_the_build() {
+        let out = std::env::temp_dir().join(format!("zeta-bench-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let args = |build: &[&str]| -> Vec<String> {
+            ["--target", "zeta", "--out", out.to_str().unwrap()]
+                .iter()
+                .chain(build)
+                .map(|a| a.to_string())
+                .collect()
+        };
+        let sample = Sample {
+            hist: Sample::histogram(),
+            errors: 0,
+            error_hist: Sample::histogram(),
+            secs: 1.0,
+            offered: None,
+            unsent: 0,
+            late_ms: 0.0,
+            wait_ms: 0.0,
+        };
+        let cfg = crate::cli::parse(&args(&["--build", "a b"])).unwrap();
+        record(&cfg, Workload::W1, "closed", &sample, json!({}));
+        append(&cfg, json!({ "mode": "rated" }));
+        let cfg = crate::cli::parse(&args(&[])).unwrap();
+        record(&cfg, Workload::W1, "closed", &sample, json!({}));
+
+        let text = std::fs::read_to_string(&out).unwrap();
+        std::fs::remove_file(&out).unwrap();
+        let builds: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["build"].clone())
+            .collect();
+        assert_eq!(builds, [json!("a b"), json!("a b"), Value::Null]);
+    }
 }

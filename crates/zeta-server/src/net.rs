@@ -33,6 +33,8 @@ pub(crate) enum PeerMsg {
     Raft(u32, RaftMessage),
     Peer(u32, ipb::PeerMessage),
     Leads(ipb::Leads),
+    /// How far behind this node's storage is.
+    Debt(ipb::NodeDebt),
 }
 
 pub(crate) fn node_frame(body: Body) -> ipb::NodeFrame {
@@ -275,6 +277,7 @@ fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
         PeerMsg::Raft(r, m) => (r, Kind::Raft(Bytes::from(m.encode_to_vec()))),
         PeerMsg::Peer(r, m) => (r, Kind::Peer(m)),
         PeerMsg::Leads(l) => (0, Kind::Leads(l)),
+        PeerMsg::Debt(d) => (0, Kind::Debt(d)),
     };
     let m = ipb::ReplicaMessage {
         range,
@@ -333,6 +336,11 @@ pub(crate) async fn accept_connections(
 const KEEPALIVE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// With less than this to send, a connection's writer waits a moment for
+/// more. Copying more than this costs more than the call that sends it, and
+/// it would be gone from the CPU's cache by then.
+const GATHER: usize = 16 << 10;
+
 /// Serve a connection, whose first frame is `first` if it was read already.
 async fn handle_conn(mut stream: TcpStream, from: SocketAddr, first: Option<First>, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
@@ -389,10 +397,18 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, first: Option<Firs
     let (resp_tx, mut resp_rx) =
         mpsc::channel::<(u64, pb::Response)>(ctx.cfg.max_inflight_per_conn);
     let gauges = ctx.gauges.clone();
+    let max_inflight = ctx.cfg.max_inflight_per_conn;
+    let inflight = Arc::new(Semaphore::new(max_inflight));
+    let running = inflight.clone();
     let writer = tokio::spawn(async move {
         let mut buf = BytesMut::with_capacity(64 << 10);
         while let Some((id, resp)) = resp_rx.recv().await {
             wire::response_frame(&mut buf, id, resp);
+            // A write to the socket costs more than most small requests: with
+            // others under way, let those that can finish now do so first.
+            if buf.len() < GATHER && running.available_permits() < max_inflight {
+                tokio::task::yield_now().await;
+            }
             // Coalesce whatever else is ready into the same write.
             while buf.len() < (256 << 10) {
                 match resp_rx.try_recv() {
@@ -407,7 +423,6 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, first: Option<Firs
             wire::clear_buffer(&mut buf, 1 << 20);
         }
     });
-    let inflight = Arc::new(Semaphore::new(ctx.cfg.max_inflight_per_conn));
     // Whether the peer on this connection said hello with our range count.
     let mut hello_ok = false;
     loop {
@@ -471,6 +486,10 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, first: Option<Firs
                     Some(Kind::Peer(p)) => Some(Input::Peer(range, p)),
                     Some(Kind::Leads(l)) => {
                         ctx.announced.hear(l);
+                        continue;
+                    }
+                    Some(Kind::Debt(d)) => {
+                        ctx.debts.hear(&d, std::time::Instant::now());
                         continue;
                     }
                     None => None,

@@ -8,7 +8,7 @@
 #
 # Usage: scripts/bench/run.sh [TARGET...]
 #   With no targets, the default set:
-#     zeta1 zeta3 postgres pgsync mariadb redis sqlite tikv fdb scylla1 scylla3
+#     zeta1 zeta3 postgres pgsync mariadb redis sqlite tikv tikv3 fdb scylla1 scylla3
 #   On request only: zeta1r zeta3r zeta3mem galera3 tigerbeetle. `all` runs every target.
 #
 # Settings, as environment variables:
@@ -44,14 +44,15 @@
 #                scripts/build-linux.sh leaves them in target/linux/stripped.
 #                To compare server builds, copy that directory per build and
 #                give every copy the same zeta-bench, so that only the server
-#                differs. The results do not name the build; note which file
-#                is whose.
+#                differs. That zeta-bench must know --build.
 #   ZETA_ARGS    extra zeta-server flags, for experiments
 #   PG_DEFAULTS=1, RANGES, MARIA_VERSION, FDB_VERSION, TB_VERSION,
 #   TB_TRANSFERS: see the target files.
 #
 # Results go to bench-results/<time>.jsonl, and a table of them is
 # printed at the end (zeta-bench report FILE does the same for any file).
+# The field `build` of a zeta-bench result holds the directory of the
+# binaries and the first 12 digits of zeta-server's SHA-256.
 #
 # Caveat: all containers share one host disk and the host's CPUs, so the
 # replicas' fsyncs contend with each other in a way they would not on
@@ -68,7 +69,7 @@ for f in "$HERE"/targets/*.sh; do
   source "$f"
 done
 
-DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb redis sqlite tikv fdb scylla1 scylla3"
+DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb redis sqlite tikv tikv3 fdb scylla1 scylla3"
 ALL_TARGETS="$DEFAULT_TARGETS zeta1r zeta3r zeta3mem galera3 tigerbeetle"
 if [ $# -eq 0 ]; then
   read -ra targets <<< "$DEFAULT_TARGETS"
@@ -84,11 +85,12 @@ check_mode
 use_prebuilt
 
 [ "${BUILD:-1}" = 0 ] || scripts/build-linux.sh
+name_build
 start
 for size in ${VALUE_SIZES//,/ }; do
   use_value_size "$size"
   for t in "${targets[@]}"; do
-    "run_$t"
+    run_target "$t"
   done
 done
 summary

@@ -210,9 +210,10 @@ Still to do:
   - Cross-range parallel commit, ordered by locks (R-TXN-6, E-0117):
     done, with recovery of a lost coordinator (E-0118..E-0120), of
     transactions abandoned with a part prepared, in the background
-    (E-0197), and retries of steps refused as overloaded (E-0199). Still to
-    do: deduplicating retries by session (T-059), forgetting markers and
-    peer-only steps (T-060).
+    (E-0197), retries of steps refused as overloaded (E-0199), a limit on
+    how many a node coordinates at once (E-0298), and lines to wait in for
+    each other's locks (E-0299 to E-0301). Still to do: deduplicating retries by
+    session (T-059), forgetting markers and peer-only steps (T-060).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075).
   - Atomic increment on values that are 64-bit integers (R-API-7), so a
@@ -265,8 +266,8 @@ Still to do:
     single-range one by the linearizability checker too (E-0283);
     idle ranges read at followers are advanced every 200 ms (E-0154);
     reads go to the client's zone once it names it (E-0155).
-    Left out: the client does not find its own zone, and reports a read's
-    timestamp for a scan page and the session, not for each `get`.
+    Left out: the client does not find its own zone, and does not report
+    the timestamps of a batch's reads.
   - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
     at the first page's timestamp (E-0128).
 - **Change data capture** (E-0131): a state feed, the current state then
@@ -314,8 +315,8 @@ Still to do:
 
 - **Storage.** Decide the storage engine (Q-5) from what earlier stages
   measured. Large values already go to blob files (E-0102); point reads
-  of them read the value alone and cache it on its second miss, and
-  scans read a span per file (E-0164, E-0167, E-0172, E-0175); the rest
+  of them read the value alone and cache it, once the cache is full
+  only on its second miss (E-0297), and scans read a span per file (E-0164, E-0167, E-0172, E-0175); the rest
   of their read cost is T-043. Run blocks start on 4 KiB pages (E-0176),
   and run and blob files are read without the kernel's readahead
   (E-0177).

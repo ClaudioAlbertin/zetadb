@@ -366,8 +366,13 @@ async fn wait_for_leader(nodes: &BTreeMap<u64, Server>) -> u64 {
     wait_for_leader_of(nodes, FIRST).await
 }
 
+/// The leader of `range`, once it has one. A candidate and then its voter
+/// sync to disk before a vote counts, and elections here time out after 100
+/// to 200 ms: while a busy machine's syncs take about that long, hardly any
+/// succeeds. So this waits far longer than an election takes, for such a
+/// spell to pass.
 async fn wait_for_leader_of(nodes: &BTreeMap<u64, Server>, range: u32) -> u64 {
-    for _ in 0..500 {
+    for _ in 0..3000 {
         for (id, s) in nodes {
             if s.leader_of(range) == *id {
                 return *id;
@@ -375,7 +380,7 @@ async fn wait_for_leader_of(nodes: &BTreeMap<u64, Server>, range: u32) -> u64 {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("no leader elected");
+    panic!("no leader elected for range {range}");
 }
 
 /// Start a node right after killing it. A kill stops the old node's
@@ -2896,6 +2901,16 @@ async fn reads_in_every_mode() {
                 .any(|(_, i)| r.value == i.to_be_bytes().to_vec())
         );
     }
+    // Each read reports its own snapshot's timestamp, whoever serves it: one
+    // at that timestamp finds the same.
+    for mode in [&session, &bounded] {
+        for _ in 0..10 {
+            let (r, ts) = mode.get_ts("k", &tuple![1u64]).await.unwrap();
+            let then = c.with_read_mode(ReadMode::AsOf(ts));
+            let again = then.get_ts("k", &tuple![1u64]).await.unwrap();
+            assert_eq!(again, (r, ts));
+        }
+    }
     // A scan in a mode reports its snapshot's timestamp.
     let page = c
         .with_read_mode(ReadMode::AsOf(stamps[10].0))
@@ -4371,21 +4386,6 @@ async fn caught_up(node: std::net::SocketAddr, ts: u64) {
     panic!("the node never caught up");
 }
 
-/// The first page of a scan from a node itself, once it has the state at
-/// `ts`.
-async fn first_page_from(node: std::net::SocketAddr, ts: u64) -> (u64, Vec<u64>, bytes::Bytes) {
-    for _ in 0..500 {
-        let page = scan_page(node, Some(ANY_AGE), Default::default())
-            .await
-            .unwrap();
-        if page.0 >= ts {
-            return page;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the node never caught up");
-}
-
 /// Behind a load balancer a client cannot keep a scan's pages on one node
 /// (E-0158). Its pages are still of one snapshot, whichever nodes serve them
 /// and in whichever mode, and each node that serves one holds it.
@@ -4456,13 +4456,14 @@ async fn a_scan_behind_a_load_balancer_reads_one_snapshot() {
 /// past the history window, a node that has not served it before refuses to
 /// go on, rather than return another state. A strong scan goes on
 /// through any node while the leader stays, as it serves all of the pages.
-// spec: R-CONS-2, R-CONS-3, R-WIRE-2
+// spec: R-CONS-2, R-CONS-3, R-STOR-4, R-WIRE-2
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scan_that_changes_nodes_has_only_the_history_window() {
     let (peers, data) = three_peers();
+    const HISTORY_MS: u64 = 10_000; // The least there is.
     let cfg = |id| {
         let mut cfg = node_config(id, &peers, &data);
-        cfg.db.history_ms = 10_000; // The least there is.
+        cfg.db.history_ms = HISTORY_MS;
         cfg
     };
     let nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
@@ -4475,17 +4476,26 @@ async fn a_scan_that_changes_nodes_has_only_the_history_window() {
     let mut followers = nodes.values().map(|n| n.addr).filter(|a| *a != leader);
     let (one, other) = (followers.next().unwrap(), followers.next().unwrap());
 
-    let (ts, _, relaxed) = first_page_from(one, c.session_ts()).await;
+    // Once it has the records: before, it might forward the scan, and the
+    // leader would hold the snapshot instead.
+    caught_up(one, c.session_ts()).await;
+    let (ts, _, relaxed) = scan_page(one, Some(ANY_AGE), Default::default())
+        .await
+        .unwrap();
     // Another snapshot, so that the leader does not hold the first.
     write_range(&c, 0, 20).await;
     let (strong_ts, _, strong) = scan_page(leader, None, Default::default()).await.unwrap();
     assert!(strong_ts > ts);
-    let until = std::time::Instant::now() + Duration::from_secs(11);
-    while std::time::Instant::now() < until {
+    // A node's window ends at the last commit it applied, not at the clock:
+    // write until a commit is past it, then wait until each node has that.
+    while c.session_ts() <= ts + zeta_core::hlc::from_millis(HISTORY_MS) {
         for i in 0..20u64 {
             c.put("k", tuple![i], [9; 8]).await.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for node in [one, other, leader] {
+        caught_up(node, c.session_ts()).await;
     }
     let (at, found, _) = scan_page(one, Some(ANY_AGE), relaxed.clone())
         .await
@@ -5625,7 +5635,9 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
         "{r:?}"
     );
 
-    // Each node logs one slow request a second, so give each its turn.
+    // Each node logs one slow request a second. Tries further apart than that
+    // are logged by both, whatever each logged before; closer together, the
+    // two could take turns for ever.
     let lines = |trace: &str| -> Vec<String> {
         let all = String::from_utf8(logged().lock().unwrap().clone()).unwrap();
         all.lines()
@@ -5651,7 +5663,7 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
         let r = raw_request(&mut s, &req, false).await;
         assert!(r.timing.is_none(), "{r:?}");
         found = lines(&format!("\"trace\":\"{}\"", format!("{n:02x}").repeat(16)));
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
     }
     let (sent, ran): (Vec<_>, Vec<_>) = found.iter().partition(|l| l.contains("\"sent_to\""));
     let field = |l: &str, name: &str| -> String {
@@ -7269,6 +7281,60 @@ async fn records_expire() {
         .put_with_ttl(ks, tuple![0u64], b"x".as_slice(), Duration::ZERO)
         .await;
     assert!(matches!(refused, Err(Error::InvalidArgument(_))));
+}
+
+/// A read says on request which snapshot it read, whether it found a record
+/// or not, and a read at that timestamp finds the same.
+// spec: R-CONS-4, R-CONS-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_reports_its_timestamp() {
+    use zeta_client::{ReadMode, index_key};
+    let (_server, c) = start().await;
+    let db = c.api();
+    let index = IndexDef::new("email", true);
+    c.create_keyspace("k", &[index]).await.unwrap();
+    let email = || index_key("email", tuple!["a@x"]);
+    let (none, before) = db.get("k", tuple![1u64]).with_ts().await.unwrap();
+    assert_eq!(none, None);
+    db.put("k", tuple![1u64], "old")
+        .index_key("email", tuple!["a@x"])
+        .await
+        .unwrap();
+    let written = db.session_ts();
+    assert!(before < written);
+
+    // Whether read by its key, by an index or among many. The last are more
+    // than one request has.
+    let pks = vec![tuple![1u64]; 2500];
+    let (old, by_pk) = db.get("k", tuple![1u64]).with_ts().await.unwrap();
+    assert_eq!(old.as_ref().unwrap().value, b"old");
+    let (r, by_index) = db.get("k", email()).with_ts().await.unwrap();
+    assert_eq!(r, old);
+    let (many, of_many) = db.get_many("k", &pks).with_ts().await.unwrap();
+    assert_eq!(many, vec![old.clone(); pks.len()]);
+    assert!(by_pk >= written && by_index >= by_pk && of_many >= by_index);
+
+    db.delete("k", tuple![1u64]).await.unwrap();
+    let (r, deleted) = db.get("k", email()).with_ts().await.unwrap();
+    assert_eq!(r, None);
+    assert!(deleted > of_many);
+    for (ts, want) in [
+        (before, None),
+        (by_pk, old.clone()),
+        (by_index, old.clone()),
+        (of_many, old),
+        (deleted, None),
+    ] {
+        let then = db.with_read_mode(ReadMode::AsOf(ts));
+        let one = then.get("k", tuple![1u64]).with_ts().await.unwrap();
+        assert_eq!(one, (want.clone(), ts));
+        let many = then.get_many("k", &pks[..2]).with_ts().await.unwrap();
+        assert_eq!(many, (vec![want; 2], ts));
+    }
+    // Not the session's latest, but its own.
+    assert!(db.session_ts() >= deleted);
+    let nothing = db.get_many("k", &[]).with_ts().await.unwrap();
+    assert_eq!(nothing, (vec![], db.session_ts()));
 }
 
 /// `put` replaces a record whole, `insert` only creates, and `update`

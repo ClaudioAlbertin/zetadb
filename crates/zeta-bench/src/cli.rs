@@ -49,6 +49,7 @@ OPTIONS:
     --no-load           use the data already there
     --out FILE          append one JSON object per result to FILE
     --label TEXT        a name for this setup in the results
+    --build TEXT        the build measured, noted in each result
     --keyspaces N       zeta: spread the records over N keyspaces (default 1)
     --order-style S     postgres, mariadb: how W8 places an order.
                         lock (default): an interactive transaction that
@@ -102,6 +103,8 @@ pub struct Config {
     pub load: bool,
     pub out: Option<String>,
     pub label: String,
+    /// `--build`, if given.
+    pub build: Option<String>,
     pub keyspaces: u64,
     /// `--order-style`, if given.
     pub order_style: Option<String>,
@@ -146,6 +149,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         load: true,
         out: None,
         label: String::new(),
+        build: None,
         keyspaces: 1,
         order_style: None,
         write_style: None,
@@ -185,6 +189,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
             "--no-load" => c.load = false,
             "--out" => c.out = Some(v()?.to_string()),
             "--label" => c.label = v()?.to_string(),
+            "--build" => c.build = Some(v()?.to_string()),
             "--keyspaces" => c.keyspaces = number(a, v()?)?,
             "--order-style" => c.order_style = Some(v()?.to_string()),
             "--write-style" => c.write_style = Some(v()?.to_string()),

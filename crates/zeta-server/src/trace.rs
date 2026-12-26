@@ -34,7 +34,7 @@ use crate::net::decode_node_frame;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     /// Held back, or tried again, until storage or a queue keeps up
-    /// (R-LAT-4).
+    /// (R-LAT-4), or enough transactions across ranges are done (R-TXN-6).
     Pacing,
     /// Until a replica thread takes it.
     Queue,

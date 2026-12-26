@@ -16,6 +16,7 @@ use zeta_replica::membership::slot_of;
 
 use crate::config::Config;
 use crate::datadir::Recovery;
+use crate::debts::Debts;
 use crate::export::Exporter;
 use crate::join::Founding;
 use crate::leads::Announced;
@@ -37,6 +38,12 @@ pub(crate) struct Ctx {
     /// another transaction, or for a lock whose holder seemed gone
     /// (R-TXN-6).
     pub(crate) cross_recoveries: AtomicU64,
+    /// Turns to coordinate a transaction across ranges
+    /// (`cross::MAX_COORDINATED`).
+    pub(crate) coordinating: Semaphore,
+    /// Who waits for the locks of transactions across ranges, in the ranges
+    /// this node leads.
+    pub(crate) lines: crate::lines::Lines,
     /// Change feed pages being read (R-CDC-6).
     pub(crate) feed_reads: AtomicU64,
     pub(crate) input: Router,
@@ -45,13 +52,15 @@ pub(crate) struct Ctx {
     /// (E-0104).
     pub(crate) gates: Vec<Arc<ReadGate>>,
     /// Paces writes to what storage absorbs (R-LAT-4), from `epoch`.
-    pub(crate) pacer: std::sync::Mutex<Pacer>,
+    pub(crate) pacer: Pacer,
     pub(crate) epoch: Instant,
     /// The id of each range's leader as this node's replica of it knows,
     /// 0 if none. See [`Ctx::leads`] and [`Ctx::leader`].
     pub(crate) leaders: Arc<Vec<AtomicU64>>,
     /// What the ranges' leaders announce.
     pub(crate) announced: Arc<Announced>,
+    /// What other nodes report of their storage debt.
+    pub(crate) debts: Arc<Debts>,
     /// The storage debt of the followers commits wait for: the worst over
     /// the ranges this node leads, one slot per replica thread. The pacer
     /// takes the worst slot, as there is one engine and one pacer.
@@ -195,10 +204,7 @@ impl Ctx {
     /// The range holding keyspace `name`, as this node's replica of the
     /// meta range's directory says (R-PART-6).
     pub(crate) fn locate(&self, name: &str) -> Option<u32> {
-        self.dbs[layout::META_RANGE as usize]
-            .directory()
-            .locate(name)
-            .ok()
+        self.dbs[layout::META_RANGE as usize].locate(name).ok()
     }
 
     /// Whether keyspace `name` of directory `dir` is in place in its range:

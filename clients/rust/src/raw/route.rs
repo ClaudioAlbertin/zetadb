@@ -584,3 +584,155 @@ pub(crate) fn unexpected() -> Error {
 pub(super) fn unavailable(e: impl std::fmt::Display) -> Error {
     Error::Unavailable(e.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{Arc, Mutex};
+
+    use zeta_core::tuple;
+
+    use super::*;
+    use crate::raw::tests::{fake_node, fake_server, written};
+
+    fn leaders(c: &Client) -> Vec<Option<String>> {
+        c.shared.leaders.lock().unwrap().clone()
+    }
+
+    fn not_leader(leader: Option<String>) -> pb::response::Result {
+        pb::response::Result::Error(wire::error_to_pb(&Error::NotLeader { leader }))
+    }
+
+    /// A redirect is followed and remembered for its range alone, and so is
+    /// a leader that steps down without naming another.
+    // spec: R-API-5, R-WIRE-2
+    #[tokio::test]
+    async fn a_redirect_is_its_ranges_own() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let steps_down = Arc::new(AtomicU32::new(0));
+        let (seen, step) = (asked.clone(), steps_down.clone());
+        let other = fake_server(move |_| {
+            seen.lock().unwrap().push("other");
+            match step.swap(0, Ordering::Relaxed) {
+                0 => written(),
+                _ => not_leader(None),
+            }
+        })
+        .await
+        .to_string();
+        let (seen, to) = (asked.clone(), other.clone());
+        let seed = fake_server(move |op| {
+            seen.lock().unwrap().push("seed");
+            match wire::request_keyspace(&op) {
+                Some("far") => not_leader(Some(to.clone())),
+                _ => written(),
+            }
+        })
+        .await;
+        let c = Client::connect(seed).await.unwrap();
+        let seed = Some(seed.to_string());
+        assert_eq!(leaders(&c), [seed.clone(), seed.clone()]);
+        // The nodes that a write reaches, in turn.
+        let reached = async |ks: &str| {
+            asked.lock().unwrap().clear();
+            c.put(ks, tuple![1], "").await.unwrap();
+            asked.lock().unwrap().clone()
+        };
+        assert_eq!(reached("k").await, ["seed"]);
+        assert_eq!(reached("far").await, ["seed", "other"]);
+        assert_eq!(leaders(&c), [seed.clone(), Some(other.clone())]);
+        assert_eq!(reached("far").await, ["other"]);
+        assert_eq!(reached("k").await, ["seed"]);
+        steps_down.store(1, Ordering::Relaxed);
+        // No one is named, so the seed is asked, which names it again.
+        assert_eq!(reached("far").await, ["other", "seed", "other"]);
+        assert_eq!(leaders(&c), [seed.clone(), Some(other.clone())]);
+        // A range that does not exist has no leader to note.
+        c.set_leader(2, Some(other.clone()));
+        assert_eq!(leaders(&c), [seed.clone(), Some(other.clone())]);
+        c.set_leader(1, None);
+        assert_eq!(leaders(&c), [seed, None]);
+    }
+
+    /// A node that cannot be reached leads none of its ranges any more; the
+    /// others keep their leaders.
+    // spec: R-HA-3, R-WIRE-2
+    #[tokio::test]
+    async fn a_lost_node_leads_no_range() {
+        // Nothing listens there.
+        let gone = "127.0.0.1:1".to_string();
+        let lost = gone.clone();
+        let addr = fake_node(
+            |_| Some(written()),
+            move |t| {
+                t.ranges = 4;
+                // Of the last range, it does not say.
+                t.leaders.truncate(1);
+                t.leaders.extend([lost.clone(), lost.clone()]);
+                true
+            },
+        )
+        .await;
+        let c = Client::connect(addr).await.unwrap();
+        let (seed, gone) = (Some(addr.to_string()), Some(gone));
+        assert_eq!(leaders(&c), [seed.clone(), gone.clone(), gone, None]);
+        c.put("far", tuple![1], "").await.unwrap();
+        assert_eq!(leaders(&c), [seed, None, None, None]);
+    }
+
+    /// A keyspace that no node knows goes to the meta range, and is looked up
+    /// again the next time; once found, it is not.
+    // spec: R-PART-5, R-PART-6
+    #[tokio::test]
+    async fn only_a_known_placement_is_remembered() {
+        let lookups = Arc::new(AtomicU32::new(0));
+        let asked = lookups.clone();
+        let addr = fake_node(
+            |_| None,
+            move |t| {
+                for p in &mut t.placements {
+                    p.range = match asked.fetch_add(1, Ordering::Relaxed) {
+                        0 => None,
+                        // No such range.
+                        1 => Some(2),
+                        _ => Some(1),
+                    };
+                }
+                true
+            },
+        )
+        .await;
+        let c = Client::connect(addr).await.unwrap();
+        let get = pb::request::Op::Get(pb::GetRequest {
+            keyspace: "new".into(),
+            pk: None,
+        });
+        for (range, known, asked) in [(0, None, 1), (0, None, 2), (1, Some(1), 3), (1, Some(1), 3)]
+        {
+            assert_eq!(c.range(&get, c.deadline()).await, Ok(range));
+            assert_eq!(c.placement("new"), known);
+            assert_eq!(lookups.load(Ordering::Relaxed), asked);
+        }
+    }
+
+    /// A number of ranges that no cluster can have is not taken in: the
+    /// client keeps state for each.
+    // spec: R-PART-5
+    #[tokio::test]
+    async fn an_impossible_number_of_ranges_is_refused() {
+        for (ranges, ok) in [(0, false), (1 << 16, true), ((1 << 16) + 1, false)] {
+            let addr = fake_node(
+                |_| None,
+                move |t| {
+                    t.ranges = ranges;
+                    true
+                },
+            )
+            .await;
+            match Client::connect(addr).await {
+                Ok(c) => assert!(ok && leaders(&c).len() == ranges as usize, "{ranges}"),
+                Err(e) => assert!(!ok && matches!(e, Error::Unavailable(_)), "{ranges}: {e}"),
+            }
+        }
+    }
+}

@@ -17,7 +17,8 @@
   read as of a timestamp. A range's leader recovers cross-range
   transactions abandoned by their coordinator in the background.
 - A node admits at most 16,384 requests at once, and refuses the rest as
-  `Overloaded` before running them.
+  `Overloaded` before running them. Of transactions across ranges it
+  coordinates 1024 at once; the others wait their turn.
 - Reads come in four modes: strong, session, bounded and as of. Any
   replica that is fresh enough serves the last three, and clients can
   prefer replicas in their own zone. Scans hold their snapshot across
@@ -134,7 +135,7 @@ the snapshot is fresh enough (§3.4).
 
 | Part | What it does |
 |---|---|
-| network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. A node serves at most 4096 client connections. Both are settings. |
+| network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. Another writes the answers, all that are ready at once; if that is under 16 KiB and more requests are under way, it first lets other tasks run, so that answers nearly ready share the write. A node serves at most 4096 client connections. Both are settings. |
 | input queue | A bounded queue (16384) per replica thread for writes, schema changes and Raft messages from peers. The same number bounds the client requests a node works on at once, on any path (§ limits). |
 | replica threads | One per core, and no more than there are ranges. Each batches its ranges' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). |
 | log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs, then wakes the replica threads that wait for one of them, and thread 0, which maintains the store (`Wakers`, E-0279). With `--ack memory`, jobs count as written once queued. |
@@ -255,7 +256,7 @@ Arrows point from a crate to what it depends on.
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
-| `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
+| `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), through any node. Shipped in the server image. | zeta-client, tokio |
 | `zeta-bench` | Load generator for W1–W8 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, SQLite, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, at a fixed rate, or as a search for rated capacity within a p99 target (R-PERF-5, E-0160); `zeta-bench report` turns results into tables. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, rusqlite, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
 
@@ -266,9 +267,11 @@ Inside `zeta-server`, a request passes through these files in order:
 | `net.rs` | frames, a connection's task, the links to the other nodes |
 | `request.rs` | a client request, from its frame to its response |
 | `leads.rs` | which node leads each range, and telling the others |
+| `debts.rs` | how far the storage of other nodes is behind, and telling them about this one's |
 | `forward.rs` | requests sent on to the range's leader |
 | `read.rs` | read modes, and the permission a strong read needs |
 | `cross.rs` | transactions across ranges: coordination, lock waits, recovery |
+| `lines.rs` | who waits for which lock of a transaction across ranges, and who is next; which reads to call once one is gone |
 | `queue.rs` | the replica threads' input queues, admission and write pacing |
 | `driver.rs` | a replica thread: proposing, ticking, routing results, members |
 | `logwriter.rs` | the log-writer thread |
@@ -322,7 +325,8 @@ its I/O, time and randomness as inputs.
 ### 2.1 The Go client
 
 `clients/go` is the Rust client's counterpart (R-WIRE-6, E-0221) and works
-the same way (§1.2). Its only dependency is Go's protobuf library.
+the same way (§1.2). Its only dependency is Go's protobuf library; its
+tests also use testify (`require` to stop a test, `assert` to go on).
 
 | File | Holds | In the Rust client |
 |---|---|---|
@@ -520,12 +524,13 @@ meta range at first.
 Sharing one engine and one log has consequences the `Store` handles:
 
 - **Freezing the memtable.** The memtable is shared, so the store, not a
-  range, decides when to freeze it. It does so only when every range's
-  applied entries are durable in the log (the freeze rule), and only when
-  the memtable is full, a range's log or applied bytes call for a
-  checkpoint, or a range waits to install a snapshot. The freeze records
-  each range's applied index. Once that freeze is flushed, each range may
-  compact its log up to it.
+  range, decides when to freeze it: when the memtable is full, a range's
+  log or applied bytes call for a checkpoint, or a range waits to install
+  a snapshot. The freeze records each range's applied index and the last
+  log write handed over. Ranges may have applied entries that their own
+  log does not hold durably yet, so the flush waits for that log write
+  before it installs (the freeze rule, E-0295). Once that freeze is
+  flushed, each range may compact its log up to its recorded index.
 - **One flush for every group.** One log flush job covers every group's
   appends.
 - **Snapshots.** A range receiving a snapshot stops applying until it is
@@ -635,10 +640,12 @@ The numbered points below give the details.
    just begun (R-REPL-5). Committed
    entries are applied as soon as raft-rs's commit index covers them, even
    before this node's own copy is durable (Raft thesis §10.2.1), so a
-   leader with a slow disk still answers. The state machine never freezes
-   past what this node's log has fsynced (`Replica::persisted`, the
-   smaller of raft-rs's persisted index and its own count), so after a
-   crash it is never ahead of the log.
+   leader with a slow disk still answers. The state machine never becomes
+   durable past what this node's log has fsynced, so after a crash it is
+   never ahead of the log: the flush of the node's shared memtable waits
+   for the log (§3.2, "Freezing the memtable"), and a replica with an
+   engine of its own (tests) freezes only up to `Replica::persisted`, the
+   smaller of raft-rs's persisted index and its own count.
    - The server's writer is a thread (`zeta-log`) with a bounded queue
      of 1024 jobs, at most 256 per fsync; a full queue blocks the replica
      thread.
@@ -692,10 +699,12 @@ results and read permits to waiting requests).
   (`Lsm::write_disjoint`): ranges own disjoint keys, and each is applied
   by one thread.
 - Thread 0 alone maintains the store (freezes and checkpoints), every
-  5 ms or when the memtable is full, with every range locked. Whether there
-  is anything to do it finds out by locking one range at a time. No range
-  applies while the memtable freezes, so the applied indexes a freeze
-  records are exact.
+  5 ms or when the memtable is full. Whether there is anything to do, and
+  what a flush made durable, it handles by locking one range at a time.
+  Only the freeze itself locks every range: none applies meanwhile, so the
+  applied indexes it records are exact. Locking them all takes until each
+  has ended its pass, but once they are locked it waits for no disk: the
+  flush waits for the log instead (E-0295).
 - Each thread publishes the quorum debt of the ranges it leads in its own
   slot; the pacer takes the worst.
 - With one thread (one core) this is the single replica
@@ -708,9 +717,11 @@ node (`LogStore`) shared by all Raft groups:
 
 - Records carry a group id. Each group reads and appends through its own
   `RaftLog` handle, and one flush makes every group's appends durable.
-- What a replica asks on every pass (its last index, its compaction point,
-  its log's size, whether the log is past its limit) its handle reads
-  without the store's lock (`Bounds`, E-0279).
+- What a replica asks on every pass its handle reads without the store's
+  lock (`Summary`, E-0279, E-0293): its last index and that entry's term, its
+  compaction point, its log's size, which replica it is, which change its
+  members reflect and whether a swap of two is under way, and whether the log is
+  past its limit. A flush with nothing to do takes no lock either.
 - A segment is deleted once no group needs an entry in it.
 - Which replica of the group the node holds, and whether it was deleted, is
   a record too (`KIND_REPLICA`, E-0251), restated in every segment. One that
@@ -914,7 +925,8 @@ bounds read in it:
   installed snapshot (meta key `history_floor`, written by the install).
   Below it the read fails with `SnapshotExpired`.
 - A read stopped by an unresolved part below the last commit fails with
-  `Locked` instead, naming the part's transaction. The server waits for
+  `Locked` instead, naming a key it has locked and
+  the part's transaction. The server waits for
   it as for any lock and recovers it if it stays.
 - Every commit stores its commit timestamp, with or without a log index.
 
@@ -1050,13 +1062,17 @@ flowchart TD
   served from it. Otherwise a point read reads the value alone, and a
   scan reads an 8 KiB span from the value on, in its direction, uncached;
   near the end of the file the span stops there.
-- A value is cached only on its second miss (a doorkeeper of recent
-  misses, as in TinyLFU), and values may take at most an eighth of each
-  cache shard, so values read once never evict the run blocks every read
-  needs (E-0164, E-0172).
+- Values that point reads miss fill the room that run blocks leave free in
+  a cache shard. Once it is full, a value is cached only on its second miss
+  (a doorkeeper of recent misses, as in TinyLFU), and the values beyond an
+  eighth of the shard are evicted before any block, so values never keep out
+  the run blocks every read needs (E-0164, E-0172, E-0297). A value
+  larger than that eighth is never cached.
 - A scanning cursor keeps the last span it read from each of up to 32
   files and serves the next values from them without a lookup, so a
-  short scan reads each file about once. Each value is checked against its pointer's checksum as it is served. A scan
+  short scan reads each file about once. A value is checked against its
+  pointer's checksum when it is read from its file, and each time a span
+  serves it; one from the cache was checked before it got there. A scan
   reads a value only for the entry the merge returns, never for shadowed
   versions.
 - Each run records the blob files it points into and how many bytes of
@@ -1102,12 +1118,18 @@ Compaction is leveled, as in RocksDB.
 #### Background work
 
 - Flushes and compactions run on the server's three `zeta-storage`
-  threads, or in the simulator at random moments, never on a replica
-  thread.
+  threads, or in the simulator at random moments. A replica thread does
+  them only when it has to make room (below).
+- They stop when the last replica thread has ended, so they still work
+  while any thread hands its ranges off.
 - Each worker flushes first. Background work runs one compaction at a
   time, so a worker is always free to flush (E-0057).
 - Two flushes may run at once, since half of a flush is waiting for the
   disk; they install in the order their memtables were frozen (E-0059).
+- A flush installs only once the log writes handed over before the freeze
+  are durable (E-0295). It waits holding its place among the two, so a
+  writer that makes room, or a snapshot install, which waits for flushes
+  in progress, can wait for the log too.
 - A replaced version is freed by background work once no reader holds it
   (at most 64 wait), never by the reader or writer that drops the last
   reference, so none of them pays for freeing a flushed memtable or
@@ -1139,15 +1161,25 @@ limit.
   below 1 MiB/s.
 - The pacer takes the time as an argument, so it is deterministic
   (E-0071).
+- Every connection shares the pacer, but no write waits for another in it
+  (E-0292): a write reads the rate and takes its turn with atomic
+  operations. A lock guards only what changes the rate, about once in
+  100 ms, and a write that finds it taken goes by the rate as it is.
+- Pacing does not hold the debt below the hard limits under every load: in
+  the simulation it does with 240 MB/s of writes on a disk of 1 GB/s, but
+  not with twice as many (issue #150).
 - A write waiting in the pacer holds its bytes of the node's queued-bytes
   budget (section 5) but no place in the input queue, so its body counts
   against memory while reads still get in.
-- **Quorum debt.** Followers report their debt to the leader once per
-  heartbeat interval (a `PeerStatus` peer message). A commit waits for a
-  quorum, so the leader paces by the worst debt among the healthiest
-  followers that make one with it, when that presses harder than its own.
-  Reports older than an election timeout are ignored, and a leader that
-  steps down forgets them (E-0079). With `--ack memory` a commit does
+- **Quorum debt** (`debts.rs`). A node's ranges share its storage, so each
+  node reports its debt once for all of them, every heartbeat interval (200 ms),
+  to the nodes that lead a range it holds (`NodeDebt`, E-0294). A commit
+  waits for a quorum, so the leader paces by the worst debt among the healthiest
+  followers that make one with it, when that presses harder than its own. The
+  replica threads work it out on every tick. Reports older than an election
+  timeout are ignored (E-0079), and so is a follower that has not answered the
+  leader for as long: a node that lost its data reports for its new replica
+  while the old one is still a voter. With `--ack memory` a commit does
   not wait for a follower's fsync, but a follower's log lag still counts:
   a log writer at its bound blocks that follower's replica thread.
 - Backpressure runs before a commit (`make_room`), never after, so a write
@@ -1531,13 +1563,47 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   checks them; the writer raises the count before the commit that lays
   locks and lowers it only after the one that releases them, and a
   snapshot install counts as locked while it runs (E-0204).
+- **Taking turns.** A node coordinates 1024 transactions at once
+  (`take_turn`), as with thousands they keep giving way to each other
+  (E-0298). One whose step gets no proper answer, as from a range without a
+  leader, gives its turn back, and takes a new one if it starts again.
+- **Waiting in line** (`lines.rs`, E-0299). A prepare on its way to the log
+  first looks for locks on the records it names (`Db::blocked`), so one that
+  would meet a lock costs no log entry. If it may wait, it joins the line for that key
+  in the leader's memory. One younger than the transaction it
+  would wait for gives way instead, and once its
+  attempt is undone, its coordinator joins the line for the next attempt,
+  with a `CrossRequest` that has `only_wait` set. When the holder's resolve
+  is queued for the log, the first in line goes on, and its prepare lands
+  behind that resolve; the others then wait behind it. First are those that
+  may hold locks elsewhere, the youngest before older ones, so each waits
+  only for younger ones; then those that hold none, the oldest first. A place is given up
+  after 100 ms (`LINE_UP`), so that the coordinator can recover a
+  holder that is gone, and taken again. A lock that the line cannot
+  see, such as on an index key, is found by the prepare in the log, and
+  waited for with pauses: before its third attempt, a transaction pauses
+  for 1 ms before it joins a line, then twice as long each time, up to 8 ms.
 - **Meeting a lock.** A single-range write, transaction or read that
-  touches a locked key stops with `Locked`, undone and never remembered.
-  The server re-runs it from its request bytes after a pause doubling
-  from 1 ms to 8 ms. After 200 ms on the same transaction, it recovers
+  touches a locked key stops with `Locked`, which names the key and the
+  holder, undone and never remembered. A write waits in the same line
+  (`wait_turn`), among those that hold no locks, and is then re-run from its
+  request bytes. It goes on when the holder's resolve is queued, and lets
+  the next one go once it is queued itself, as it leaves no lock.
+- **A read that meets a lock** (E-0301) does not queue. It notes the moment
+  (`Db::moment`): the range's last commit, and every transaction with an
+  intent there. It waits until the holder's resolve is applied
+  (`wait_gone`), and then reads the state as of the moment (`Db::since`), but
+  late enough to have those of the noted transactions that committed since:
+  the highest of their commit timestamps, which their markers have. A
+  lock counts only if its intent prepared at or below that timestamp, so
+  the read may wait for a few that it noted, one after the other, but not for
+  those who come later. If a marker is gone, or the timestamp is below the
+  history, it reads the latest state, as at first. A scan looks at all locks of
+  its keyspace, not only those within its bounds (#194).
+- **Holders that are gone.** After 200 ms on the same transaction, a request recovers
   that transaction (`coord::Recovery`, at most 64 at once); at once, if
   the transaction began over 10 s ago (`STALE_AFTER`); its coordinator
-  stops trying at 8 s, whatever the deadline. A cross-range
+  stops trying 8 s after it got its turn, whatever the deadline. A cross-range
   transaction that keeps giving way to the same older one, across its
   attempts, recovers it the same way.
 - **Abandoned transactions.** Each node looks every second through the
@@ -1556,7 +1622,7 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   timestamp (§3.11). A part
   whose reply is lost, or that gave way (wait-die), is recovered by the
   attempt itself. An aborted attempt retries with a new id and the same
-  age. One still undecided at the deadline answers an unknown outcome and
+  age, once it has waited in line where it gave way. One still undecided at the deadline answers an unknown outcome and
   is finished in the background (at most 4096 background tasks per node).
 - **After the reply.** Resolves are sent after the client's answer, so a
   client's next request may meet the transaction's own locks for about
@@ -1606,8 +1672,8 @@ per request, and its in-memory stamps change only after the batch commits.
 
 **The client side.**
 
-- The client registers a random session on its first write and gives each
-  write a new sequence number.
+- The client registers a random session on its first write to each range,
+  and gives each write a new sequence number in its range's session.
 - It retries a write with an unknown outcome (a dropped connection, a
   failover) with the same origin until its deadline. That includes
   `Overloaded` once an earlier attempt may have run.
@@ -1618,10 +1684,15 @@ per request, and its in-memory stamps change only after the batch commits.
   without an origin and is not sent again once it may have run (T-059).
 - Looking up a keyspace's range and creating a keyspace or an index are
   tried again until the deadline as well.
-- On `SessionExpired` it registers a new session, and resends the write
-  only if no earlier attempt may have run. Otherwise, as at the deadline,
-  the outcome is reported unknown, as `Error::UnknownOutcome`, which only
-  the client makes.
+- On `SessionExpired` it resends the write in a new session, but only if
+  no earlier attempt may have run. Otherwise, as at the deadline, the
+  outcome is reported unknown, as `Error::UnknownOutcome`, which only the
+  client makes.
+- Before that resend it pauses, 5 ms and then twice as long each time up
+  to 200 ms, and looks the keyspace's range up again if the node asked did
+  not know it. Such a write went to the meta range, with a session there; a
+  node that has learned of the keyspace meanwhile passes it to the
+  keyspace's own range, which lacks that session and refuses it.
 
 ### 3.9 Atomic increment (R-API-7)
 
@@ -1797,7 +1868,7 @@ agree, whatever each has deleted:
 | Operation | Timestamp |
 |---|---|
 | write, transaction, condition, unique key check (`db/ops.rs`) | the log entry's |
-| read at a timestamp, a scan's later pages (`At`) | that timestamp |
+| read at a timestamp, a scan's later pages, a read that waited for a lock (`At`) | that timestamp |
 | read of the latest state (`db/read.rs`) | the last commit's in the view read |
 | cross-range prepare (`cross.rs`) | the prepare's, see below |
 
@@ -1810,7 +1881,9 @@ agree, whatever each has deleted:
   quiet range can be a second behind the clock. If a strong read returns a
   record that has expired by the leader's clock, the server writes an
   entry that does nothing (a `Forget` of no transaction), which moves the
-  commit timestamp past the clock, and reads again. Such writes share an
+  commit timestamp past the clock, and reads again. A read that waited for a
+  lock (§3.7) then goes on as of a new moment, but only once, so that
+  expiring records cannot keep it waiting. Such writes share an
   entry with whatever else is waiting. Other strong reads only compare the
   expiries of the records they return, if any has one. The first page of
   a scan, or part of a large `get_many`, also looks up the first expiry in
@@ -1893,7 +1966,7 @@ multiplexed and may complete out of order. Nodes decode every frame as
 | `NodeFrame` field | Between | Carries |
 |---|---|---|
 | `request` (1), `response` (2) | client and node, node and node (forwarding) | a request or a response; the public `Frame` has only these |
-| `replica` (3) | nodes | `ReplicaMessage`: the range (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch, a snapshot chunk, or a `PeerStatus` with storage debt), or `Leads`, for no range: which ranges the sender leads |
+| `replica` (3) | nodes | `ReplicaMessage`: the range (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch or a snapshot chunk), or, for no range, `Leads`: which ranges the sender leads, or `NodeDebt`: how far its storage is behind |
 | `hello` (4) | nodes | the first frame on a peer connection, with the sender's range count |
 | `probe` (5), `probe_reply` (6) | nodes | one start-up probe exchange, on a connection of its own |
 
@@ -1910,7 +1983,7 @@ a varint takes 8 or 9 bytes.
 | `register_session` | 20 | |
 | `increment` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | range count, leaders, nodes holding each range, keyspace ranges |
-| `cross` | 23 | between nodes only: a step of a cross-range transaction |
+| `cross` | 23 | between nodes only: a step of a cross-range transaction, or a wait until its prepare would meet no lock |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
 | `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone, change the replication factor |
 | `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
@@ -1966,6 +2039,8 @@ refuses or delays work instead of running out of memory.
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
+| Cross-range transactions coordinated | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302) | the others wait their turn, first come, first served, without locks; `Overloaded` after half of their time |
+| Wait in line for a cross-range lock | 100 ms at a time (`LINE_UP`); as many as there are requests in hand | the coordinator, or the single-range request itself, may recover the holder, and joins again; a request whose node no longer leads goes to who does. Reads wait beside the line, on the same terms |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |
@@ -1993,6 +2068,8 @@ flowchart LR
 | LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, and crashes, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging and records that expire |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
+| Write pacing | `zeta-core/tests/pacing.rs` | the engine and the pacer on a disk with virtual time and bandwidth, for a minute of writes that make storage fall behind: the debt stays below the hard limits and every second takes writes, where the same writes unpaced stand still for seconds |
+| Paced writes in a server | `zeta-server/src/queue.rs` tests | a real server whose compaction is held back: writes refused by pacing are answered early and never executed, and those waiting their turn are committed |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
@@ -2000,7 +2077,8 @@ flowchart LR
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | Serializability checker | `zeta-core/src/serialize.rs` | what must come before what, from the versions and writers that clients saw and from real time between accesses that share a range, forms no cycle (R-CONS-1). It lets the R-CONS-7 anomaly pass, and can tell whether a history has it |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
-| Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: retries, sessions, batches and how calls end; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
+| Rust client | unit tests in `clients/rust/src/` | against scripted servers: retries, batches, subscriptions and how calls end; the state it keeps for each range (its session, window and leader), and that one range's trouble leaves the others alone |
+| Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: the same as the Rust client; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp, and at the locks of cross-range transactions whose coordinator died with one range prepared, with all, or with only the anchor told the outcome; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 
@@ -2054,6 +2132,8 @@ flowchart LR
   snapshots of their own span. Node clocks up to 250 ms apart. Each node
   proposes a different change feed retention. Odd seeds keep idle ranges
   advanced every 200 ms (E-0153, E-0154, E-0156).
+- Maintaining the store must never complete a log write, and a flush must
+  install only once every one submitted before its freeze is durable (E-0295).
 - Faults: loss, duplication, delay, partitions, and crashes with lost and
   torn log writes.
 - Checks: every key's history is linearizable, and every range's replicas
@@ -2159,8 +2239,11 @@ request cannot affect is skipped.
   `WORKLOADS` in the environment; each database's setup is a file in
   `scripts/bench/targets/`. `ZETA_BIN` names a directory of prebuilt
   binaries to run instead of building this checkout, to compare server
-  builds (local runs only); `scripts/bench/test.sh`, in the quick tier,
-  checks that with a stand-in for Docker.
+  builds (local runs only). Each `zeta-bench` result names its build, in the
+  field `build`: the directory of the binaries and the start of
+  `zeta-server`'s SHA-256. `scripts/bench/test.sh`, in the quick tier,
+  checks both with a stand-in for Docker, and with one for SSH that a
+  remote run places every container and file on the right server.
 - Remote benchmarks: `scripts/bench/do.sh session [targets]` creates
   DigitalOcean droplets for the database nodes (three if a target needs
   them, else one) and one for the load generator, runs
@@ -2172,14 +2255,22 @@ request cannot affect is skipped.
   servers form a Docker swarm whose overlay network carries the
   containers' traffic; `scripts/bench/remote/docker.sh` sends each Docker
   command to the server holding the container it names, so the target
-  scripts run unchanged. Only Zeta, Postgres and Redis run remotely so
-  far.
+  scripts run unchanged. Every target runs remotely; SQLite runs inside
+  the load generator, on that server's disk. Before each target the run
+  measures every server's fsync latency, and across it the CPU steal
+  (time the host gave to others), and writes both, once it finishes, to
+  `bench-results/<time>.servers.ndjson`.
 - Storage engine against other engines, in process: `bench/engines`
   (its own crate, outside the workspace; engines `zeta`, `fjall`,
   `rocksdb`, `rocksdb-blob`, `rocksdb-universal`, `bftree`, and
   `hashlog`, a store with every key in memory and values in an
   append-only log, for comparison only). Results are appended to
   `bench-results/*.jsonl`.
+  - `scripts/lint.sh` checks that it still compiles, without its default
+    feature `rocksdb`, whose C++ build is slow. So nothing checks the
+    RocksDB part, nor, in CI, the part for macOS. The crate has its own
+    `Cargo.lock`, which the check updates after a change of dependencies:
+    commit it.
   - `scripts/bench-engines.sh` runs rounds of them, interleaved, and
     `scripts/engines-table.py` makes the medians table.
   - The harness counts the bytes the process wrote and read from the
