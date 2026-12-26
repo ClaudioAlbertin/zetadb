@@ -123,6 +123,8 @@ A third way, between Calvin's one sequencer and locks: the ranges a transaction 
 
 It cannot deadlock: a transaction waits only for earlier ones, and the earliest undecided one waits for none. The gain is on popular records: the range that holds one can work through its queue in memory once it has the others' answers, instead of handing a lock on through the log for each transaction. Transactions that do not compete gain little, as they still write to each range's log.
 
+[ordered-groups.md](../proposals/ordered-groups.md) works this out further, with rules for these problems.
+
 Open problems, hardest first:
 
 - **Recovery.** A new leader must reach the same answers. They depend on other ranges' answers, so those must stay available until each range has logged the outcome.
