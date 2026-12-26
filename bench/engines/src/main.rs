@@ -18,7 +18,7 @@
 
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -100,6 +100,8 @@ struct Zeta {
     pacer: std::sync::Mutex<Pacer>,
     epoch: Instant,
     stop: Arc<AtomicBool>,
+    /// Background threads inside the engine now, for `settle`.
+    working: Arc<AtomicUsize>,
     bg: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -117,13 +119,22 @@ impl Zeta {
         };
         let lsm = Arc::new(Lsm::open(vfs, "state", opts).unwrap());
         let stop = Arc::new(AtomicBool::new(false));
+        let working = Arc::new(AtomicUsize::new(0));
         // Three background threads, as the server's `zeta-storage` threads.
         let bg = (0..3)
             .map(|_| {
-                let (lsm, stop) = (lsm.clone(), stop.clone());
+                let (lsm, stop, working) = (lsm.clone(), stop.clone(), working.clone());
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
-                        if !lsm.background_work().unwrap() {
+                        working.fetch_add(1, Ordering::SeqCst);
+                        let worked = lsm.background_work().unwrap_or_else(|e| {
+                            // A thread that only died would leave `settle`
+                            // waiting for its work for ever.
+                            eprintln!("background work failed: {e}");
+                            std::process::exit(1);
+                        });
+                        working.fetch_sub(1, Ordering::SeqCst);
+                        if !worked {
                             std::thread::sleep(Duration::from_millis(5));
                         }
                     }
@@ -136,6 +147,7 @@ impl Zeta {
             pacer: std::sync::Mutex::new(Pacer::new()),
             epoch: Instant::now(),
             stop,
+            working,
             bg: std::sync::Mutex::new(bg),
         }
     }
@@ -219,15 +231,15 @@ impl Engine for Zeta {
     fn settle(&self) {
         let tag = *self.tag.lock().unwrap();
         self.lsm.freeze(tag);
-        // Done once several checks in a row find nothing to flush, no merge
-        // in progress and none to start: a worker may claim runs between
-        // two of these checks.
+        // Done once several checks in a row find nothing to flush, no
+        // background thread at work and no merge to start: a thread may
+        // start one between two of these checks.
         let mut quiet = 0;
         while quiet < 5 {
             let idle = self.lsm.frozen() == 0
-                && self.lsm.merging() == 0
+                && self.working.load(Ordering::SeqCst) == 0
                 && !self.lsm.background_work().unwrap()
-                && self.lsm.merging() == 0;
+                && self.working.load(Ordering::SeqCst) == 0;
             quiet = if idle { quiet + 1 } else { 0 };
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -303,11 +315,13 @@ impl Engine for Fjall {
 
 // ---- RocksDB ----
 
+#[cfg(feature = "rocksdb")]
 struct Rocks {
     db: rocksdb::DB,
     wo: rocksdb::WriteOptions,
 }
 
+#[cfg(feature = "rocksdb")]
 impl Rocks {
     fn open(dir: &Path, universal: bool, blobs: bool) -> Rocks {
         let mut bo = rocksdb::BlockBasedOptions::default();
@@ -347,6 +361,7 @@ impl Rocks {
     }
 }
 
+#[cfg(feature = "rocksdb")]
 impl Engine for Rocks {
     fn write_batch(&self, kvs: &[(Vec<u8>, Vec<u8>)]) {
         let mut b = rocksdb::WriteBatch::default();
@@ -818,8 +833,11 @@ fn main() {
     let e: Arc<dyn Engine> = match name.as_str() {
         "zeta" => Arc::new(Zeta::open(&dir)),
         "fjall" => Arc::new(Fjall::open(&dir)),
+        #[cfg(feature = "rocksdb")]
         "rocksdb" => Arc::new(Rocks::open(&dir, false, false)),
+        #[cfg(feature = "rocksdb")]
         "rocksdb-blob" => Arc::new(Rocks::open(&dir, false, true)),
+        #[cfg(feature = "rocksdb")]
         "rocksdb-universal" => Arc::new(Rocks::open(&dir, true, false)),
         "bftree" => Arc::new(Bf::open(&dir)),
         "hashlog" => Arc::new(Hash(hashlog::HashLog::open(&dir))),
