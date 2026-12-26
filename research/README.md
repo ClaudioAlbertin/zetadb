@@ -94,6 +94,7 @@ Design proposals built on these notes live in
 | [mariadb.md](mariadb.md) | MariaDB as a benchmark baseline: its storage engines (InnoDB, MyRocks) and what a Galera commit promises | 2026-12-21 |
 | [cockroachdb.md](cockroachdb.md) | CockroachDB's KV layer: leases, parallel commits, admission control | 2026-12-17 |
 | [yugabytedb.md](yugabytedb.md) | YugabyteDB: DocDB, Raft per tablet, hybrid time | 2026-12-17 |
+| [oceanbase.md](oceanbase.md) | OceanBase: from one Paxos group per partition to a few log streams per node, its replicated log, commit protocol and storage engine | 2026-12-26 |
 | [scylladb.md](scylladb.md) | ScyllaDB above storage: shard per core, tablets, shard-aware drivers | 2026-12-17 |
 | [spanner.md](spanner.md) | Spanner: TrueTime, Paxos groups, transactions | 2026-12-17 |
 | [dynamodb.md](dynamodb.md) | DynamoDB: Multi-Paxos partitions, admission control, log-only replicas | 2026-12-17 |
