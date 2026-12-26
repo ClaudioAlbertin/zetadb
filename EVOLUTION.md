@@ -8729,3 +8729,44 @@ what rust-protobuf wrote.
 140 -> 101 ns with an entry of 128 bytes, 798 -> 711 and 1572 -> 1280 ns with 16
 of 1 KiB, and the same as before with 256 KiB. Too little to see in a benchmark of Zeta
 (E-0288).
+
+## E-0292 · 2026-12-26 · Decision · One log limit per node, and quiet ranges keep their entries
+
+Affects: R-STOR-5. Extends E-0085 and E-0077. #76, #88.
+
+**What was left of the problem.** Since E-0085, a range that keeps the log's
+oldest segment past the limit compacts, and that limit already counted the whole
+node's segments. In a test of 8 ranges with a limit of 16 segments and a follower
+down, busy ranges reached 18, not 8 times 16 as #88 and the user guide said. Two
+gaps were real:
+- **Snapshots.** A range keeps its log while it sends one, up to twice the limit
+  of its own. All 8 sending at once reached 480 segments, now 34: past twice the
+  limit, the range with the oldest segment lets go.
+- **Quiet ranges.** A range with a handful of entries in an old segment compacted
+  like a busy one, so its follower got a copy of the whole range for lack of
+  them. It now writes them again at the log's end, as Raft Engine does.
+
+**How few is few.** At most 1 MiB, so that a replica thread is not held up, and at
+most the range's share of half the limit. All that is ever carried then fits in
+half the limit and never keeps the log above it. At worst, half of what the log
+writes is carried. A leader first compacts what every follower has and a
+checkpoint holds, and carries the rest. A follower cannot tell, and may lead next, so it carries all.
+
+**All of a range's entries go into one record.** An ENTRIES record replaces every
+later entry of its range on replay. Split over two records, a crash between them
+would lose entries that were durable in the old segments.
+
+**Stale tails look like gaps.** Until now the segments a range needed went oldest
+first. Carrying frees them all at once, except those that another range keeps, and
+one of those may hold only entries that were truncated since. Replay took them for
+the range's log with its start missing, and the node refused to start. The STATE
+record, which says where the log ends, now settles that. The first random crash
+test did not reach this case: it needed tails longer than a segment.
+
+**Durable carries and compactions that are not.** The review found that a carry
+becoming durable deleted segments by compaction points still on their way to the
+disk. A test whose log writer finishes each job at once cannot see that, so the
+crash test now queues them.
+
+**Not done:** a busy range still drops all it has checkpointed once the node is
+past the limit, not only what the oldest segment holds (#160).

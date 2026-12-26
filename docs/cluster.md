@@ -32,7 +32,7 @@ yet keep data in it that exists nowhere else.
   clock that is further off. Clocks of different nodes need not agree.
 
 Zeta is designed to need no tuning. What requests may take in memory is
-limited, and so is the log each range keeps in memory
+limited, and so is the log a node keeps in memory
 (`--follower-log-size`); beyond that, memory grows slowly with the data
 stored (1-2% of it with values of 1 KiB, more with keys over 4 KiB). The setting that trades
 memory for speed is the block cache (`--cache-mb`, 256 MiB by default).
@@ -129,7 +129,7 @@ clusters; nodes may differ while you change them with a rolling restart:
 | `--max-waiting-size SIZE` | 256MiB | Memory for writes waiting for their turn, or room for two of the largest requests if that is more; further writes fail with `Overloaded`. |
 | `--max-feed-reads N` | 4 | Pages of change feeds read at once. Clients try again shortly. More serves more consumers, at the expense of other requests. |
 | `--write-buffer-size SIZE` | 64MiB | Writes collected in memory before they are written out as sorted files. A larger one writes less to the disk in all, takes a few times its size in memory, and makes a restart take longer. |
-| `--follower-log-size SIZE` | 1GiB | Log kept, per range, for a follower that is behind. One further behind gets a copy of the whole range instead. It is held in memory too: while a follower is down, a node whose ranges are all busy may come to hold this much for each, 12 GiB with the defaults. With less than the write buffer, that is written out earlier. |
+| `--follower-log-size SIZE` | 1GiB | Log a node keeps for followers that are behind, all its ranges together. A follower further behind gets a copy of the whole range instead, but not of a range with few writes, whose log is kept. It is held in memory too, and may grow to twice this while such a copy is sent; what was written since the last checkpoint comes on top. With less than the write buffer, that is written out earlier. |
 | `--history DURATION` | 30s | How long overwritten and deleted versions are kept, for reads `AsOf` a timestamp and for scans; at least `10s`. Longer takes more disk where records are overwritten often. |
 | `--scan-idle-timeout DURATION` | 1m | How long a scan's snapshot is kept after its last page. |
 | `--scan-max-age DURATION` | 1h | How long a scan may take in all. While it runs, no version newer than its snapshot is removed from the disk. |

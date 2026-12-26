@@ -70,7 +70,7 @@ use zeta_core::{
 };
 use zeta_proto::{self as wire, ipb};
 
-use crate::log::{INIT_INDEX, INIT_TERM, InlineWriter, LogWriter, RaftLog};
+use crate::log::{INIT_INDEX, INIT_TERM, InlineWriter, LogWriter, Pin, RaftLog};
 use crate::membership::Members;
 
 /// Identifies a client request across the replica boundary.
@@ -88,6 +88,7 @@ pub struct Tuning {
     pub checkpoint_bytes: u64,
     /// Above this much retained log, compact to the checkpoint even if a
     /// follower still needs older entries (it will then need a snapshot).
+    /// Ranges that share a log share the limit too.
     pub max_log_bytes: u64,
     pub segment_bytes: u64,
     /// Largest append message, in entry bytes.
@@ -1621,16 +1622,21 @@ impl Replica {
             || (self.pins_log() && self.applied > self.durable_applied)
     }
 
-    /// This range keeps the shared log's oldest segment, and so every
-    /// later one, on disk while the log is past its limit: a quiet range
-    /// with a small log of its own, or one keeping entries for a lagging
-    /// follower. It compacts anyway (T-028).
+    /// What to do about this range keeping the shared log's oldest segment,
+    /// and so every later one, on disk while the log is past its limit. One
+    /// with few entries writes them again; one with many, which it keeps for a
+    /// lagging follower, compacts anyway (E-0085, E-0292).
+    fn pin(&self) -> Pin {
+        if self.shared {
+            self.node.store().pin(self.tuning.max_log_bytes)
+        } else {
+            Pin::None
+        }
+    }
+
+    /// Whether this range must compact for the shared log's sake.
     fn pins_log(&self) -> bool {
-        self.shared
-            && self
-                .node
-                .store()
-                .pins_oldest_segment(self.tuning.max_log_bytes)
+        self.pin() == Pin::Compact
     }
 
     /// The log size past which a checkpoint compacts it: twice the usual
@@ -2800,7 +2806,8 @@ impl Replica {
         // A range of a shared log compacts only once its log has grown:
         // each compaction syncs the shared log, and thousands of ranges
         // compacting after every flush would each cost an fsync.
-        let pins_log = self.pins_log();
+        let shared_pin = self.pin();
+        let pins_log = shared_pin == Pin::Compact;
         if pins_log && !self.paused() && self.db.applied_index() < self.applied {
             // The state records the index of commands only, and the log
             // is never compacted past it, so a range whose last entries
@@ -2812,7 +2819,7 @@ impl Replica {
                 .map_err(io_err)?;
         }
         let small = if self.shared {
-            log_bytes < max_log / 2 && !pins_log
+            log_bytes < max_log / 2 && shared_pin == Pin::None
         } else {
             self.applied_bytes < t.checkpoint_bytes && log_bytes < max_log
         };
@@ -2829,9 +2836,6 @@ impl Replica {
             self.applied_bytes = 0;
             d
         };
-        if durable <= self.node.store().snap_index() {
-            return Ok(());
-        }
         let mut target = durable;
         if self.is_leader() && log_bytes < t.max_log_bytes && !pins_log {
             // Keep what lagging followers still need, so they catch up
@@ -2843,10 +2847,24 @@ impl Replica {
                 }
             }
         }
+        // As with its own log, up to twice the limit of the one it shares:
+        // else every range that sends a snapshot could keep that much.
         if let Some(p) = pin
             && log_bytes < max_log
+            && !(self.shared
+                && (self.node.store()).pins_oldest_segment(t.max_log_bytes.saturating_mul(2)))
         {
             target = target.min(p);
+        }
+        // Few entries: a leader gives up those that no follower lacks, and
+        // carries the rest. A follower cannot tell which those are, and may
+        // lead next.
+        let nothing = target <= self.node.store().snap_index();
+        if shared_pin == Pin::Carry && (nothing || !self.is_leader()) {
+            return self.node.mut_store().carry();
+        }
+        if nothing {
+            return Ok(());
         }
         self.node.mut_store().compact(target)
     }

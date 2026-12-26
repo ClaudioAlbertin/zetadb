@@ -712,6 +712,14 @@ node (`LogStore`) shared by all Raft groups:
   its log's size, whether the log is past its limit) its handle reads
   without the store's lock (`Bounds`, E-0279).
 - A segment is deleted once no group needs an entry in it.
+- The closed segments have one limit for the node (`max_log_bytes`, E-0292).
+  Past it, each group with an entry in the oldest one lets go of it
+  (`RaftLog::pin`). One with few entries writes them again at the log's end
+  (`RaftLog::carry`), in one record, and loses none; a leader first compacts
+  those that every follower has and a checkpoint holds. "Few" is at most
+  1 MiB, a segment, and its share of half the limit. One with more compacts. No further group starts
+  while 1 MiB is on its way like this. A group of which only a truncated
+  tail is left there writes a RESET record.
 - Which replica of the group the node holds, and whether it was deleted, is
   a record too (`KIND_REPLICA`, E-0251), restated in every segment. One that
   names another replica than before voids all that the group wrote earlier.
@@ -742,7 +750,9 @@ node (`LogStore`) shared by all Raft groups:
 
 Every 64 MiB of applied log (or as much as `--write-buffer-size`), a checkpoint makes the state durable, and
 the log is compacted up to the newest durable index. On the leader the
-log is also kept for what followers still need, unless it exceeds 1 GiB.
+log is also kept for what followers still need, unless the range's part of it,
+or the node's whole log, exceeds 1 GiB. A range with few entries keeps them
+even then.
 A checkpoint only freezes the memtable; a storage thread flushes it
 (§3.5), so apply never waits for it. (It used to wait about 190 ms, with
 redb: E-0037.)
@@ -789,9 +799,9 @@ sequenceDiagram
   and no step costs more than a chunk. Runs of an abandoned fetch are
   removed with it, and after a crash on open, as no manifest names them.
 - **Log kept for the follower.** While a follower fetches, the leader
-  keeps its log from the pinned index, up to twice `max_log_bytes`, so the
-  follower can continue from the log once installed instead of needing
-  another snapshot.
+  keeps its log from the pinned index, up to twice `max_log_bytes` for the
+  range and for the node's whole log, so the follower can continue from the
+  log once installed instead of needing another snapshot.
 - **No fetch needed.** A snapshot Raft would not need (the follower
   already has its entry, or committed past it) goes straight to Raft.
 - Peer frames: Raft's message and the fetch and chunks
@@ -1949,7 +1959,7 @@ refuses or delays work instead of running out of memory.
 | Peer send queue | 4096 messages | dropped; Raft retransmits |
 | Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |
 | Raft in flight | 256 appends, 256 MiB uncommitted, or two of the largest requests if that is more | proposals rejected |
-| Log size | 1 GiB (`--follower-log-size`) | leader compacts even if a follower then needs a snapshot |
+| Log size | 1 GiB per node (`--follower-log-size`), twice that while a snapshot is sent, and what was written since the last checkpoint | ranges with few entries write them again; others compact, even if a follower then needs a snapshot |
 | Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied |
 | Names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 256 MiB for a record's index keys together, each with its index's name and the primary key | `LimitExceeded` |
 | One transaction's work in a range | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`); 1500 MiB written for a cross-range part, which is one stored value until decided | aborted at the condition or operation reached, `LimitExceeded` |
