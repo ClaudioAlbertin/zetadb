@@ -9,15 +9,22 @@ publish = false
 # dependencies of Zeta, and RocksDB's C++ build stays out of the test tiers.
 [workspace]
 
+[features]
+default = ["rocksdb"]
+# Optional so that scripts/lint.sh can check that the rest compiles, without
+# RocksDB's C++ build.
+rocksdb = ["dep:rocksdb"]
+
 [dependencies]
 zeta-core = { path = "../../crates/zeta-core" }
 zeta-server = { path = "../../crates/zeta-server" }
 fjall = "3"
-rocksdb = { version = "0.25", default-features = false, features = ["lz4"] }
+rocksdb = { version = "0.25", default-features = false, features = ["lz4"], optional = true }
 hdrhistogram = "7"
 bf-tree = "0.5"
 # The server's allocator (E-0106); already in the tree through zeta-server.
-tikv-jemallocator = "0.8"
+# Any version: only one can be linked, and zeta-server says which.
+tikv-jemallocator = ">=0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "0.14"

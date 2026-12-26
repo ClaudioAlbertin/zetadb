@@ -2217,6 +2217,11 @@ request cannot affect is skipped.
   `hashlog`, a store with every key in memory and values in an
   append-only log, for comparison only). Results are appended to
   `bench-results/*.jsonl`.
+  - `scripts/lint.sh` checks that it still compiles, without its default
+    feature `rocksdb`, whose C++ build is slow. So nothing checks the
+    RocksDB part, nor, in CI, the part for macOS. The crate has its own
+    `Cargo.lock`, which the check updates after a change of dependencies:
+    commit it.
   - `scripts/bench-engines.sh` runs rounds of them, interleaved, and
     `scripts/engines-table.py` makes the medians table.
   - The harness counts the bytes the process wrote and read from the
