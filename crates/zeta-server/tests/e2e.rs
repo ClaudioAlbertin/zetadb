@@ -4340,21 +4340,6 @@ async fn caught_up(node: std::net::SocketAddr, ts: u64) {
     panic!("the node never caught up");
 }
 
-/// The first page of a scan from a node itself, once it has the state at
-/// `ts`.
-async fn first_page_from(node: std::net::SocketAddr, ts: u64) -> (u64, Vec<u64>, bytes::Bytes) {
-    for _ in 0..500 {
-        let page = scan_page(node, Some(ANY_AGE), Default::default())
-            .await
-            .unwrap();
-        if page.0 >= ts {
-            return page;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the node never caught up");
-}
-
 /// Behind a load balancer a client cannot keep a scan's pages on one node
 /// (E-0158). Its pages are still of one snapshot, whichever nodes serve them
 /// and in whichever mode, and each node that serves one holds it.
@@ -4425,13 +4410,14 @@ async fn a_scan_behind_a_load_balancer_reads_one_snapshot() {
 /// past the history window, a node that has not served it before refuses to
 /// go on, rather than return another state. A strong scan goes on
 /// through any node while the leader stays, as it serves all of the pages.
-// spec: R-CONS-2, R-CONS-3, R-WIRE-2
+// spec: R-CONS-2, R-CONS-3, R-STOR-4, R-WIRE-2
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scan_that_changes_nodes_has_only_the_history_window() {
     let (peers, data) = three_peers();
+    const HISTORY_MS: u64 = 10_000; // The least there is.
     let cfg = |id| {
         let mut cfg = node_config(id, &peers, &data);
-        cfg.db.history_ms = 10_000; // The least there is.
+        cfg.db.history_ms = HISTORY_MS;
         cfg
     };
     let nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
@@ -4444,17 +4430,26 @@ async fn a_scan_that_changes_nodes_has_only_the_history_window() {
     let mut followers = nodes.values().map(|n| n.addr).filter(|a| *a != leader);
     let (one, other) = (followers.next().unwrap(), followers.next().unwrap());
 
-    let (ts, _, relaxed) = first_page_from(one, c.session_ts()).await;
+    // Once it has the records: before, it might forward the scan, and the
+    // leader would hold the snapshot instead.
+    caught_up(one, c.session_ts()).await;
+    let (ts, _, relaxed) = scan_page(one, Some(ANY_AGE), Default::default())
+        .await
+        .unwrap();
     // Another snapshot, so that the leader does not hold the first.
     write_range(&c, 0, 20).await;
     let (strong_ts, _, strong) = scan_page(leader, None, Default::default()).await.unwrap();
     assert!(strong_ts > ts);
-    let until = std::time::Instant::now() + Duration::from_secs(11);
-    while std::time::Instant::now() < until {
+    // A node's window ends at the last commit it applied, not at the clock:
+    // write until a commit is past it, then wait until each node has that.
+    while c.session_ts() <= ts + zeta_core::hlc::from_millis(HISTORY_MS) {
         for i in 0..20u64 {
             c.put("k", tuple![i], [9; 8]).await.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for node in [one, other, leader] {
+        caught_up(node, c.session_ts()).await;
     }
     let (at, found, _) = scan_page(one, Some(ANY_AGE), relaxed.clone())
         .await
