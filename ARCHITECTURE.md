@@ -1059,13 +1059,17 @@ flowchart TD
   served from it. Otherwise a point read reads the value alone, and a
   scan reads an 8 KiB span from the value on, in its direction, uncached;
   near the end of the file the span stops there.
-- A value is cached only on its second miss (a doorkeeper of recent
-  misses, as in TinyLFU), and values may take at most an eighth of each
-  cache shard, so values read once never evict the run blocks every read
-  needs (E-0164, E-0172).
+- Values that point reads miss fill the room that run blocks leave free in
+  a cache shard. Once it is full, a value is cached only on its second miss
+  (a doorkeeper of recent misses, as in TinyLFU), and the values beyond an
+  eighth of the shard are evicted before any block, so values never keep out
+  the run blocks every read needs (E-0164, E-0172, E-0297). A value
+  larger than that eighth is never cached.
 - A scanning cursor keeps the last span it read from each of up to 32
   files and serves the next values from them without a lookup, so a
-  short scan reads each file about once. Each value is checked against its pointer's checksum as it is served. A scan
+  short scan reads each file about once. A value is checked against its
+  pointer's checksum when it is read from its file, and each time a span
+  serves it; one from the cache was checked before it got there. A scan
   reads a value only for the entry the merge returns, never for shadowed
   versions.
 - Each run records the blob files it points into and how many bytes of

@@ -8860,3 +8860,39 @@ so a range now asks only while a freeze would help it.
 - **Not measured.** The share of the old pause in p99 is unknown, and so is the
   gain. What remains is the time to lock every range, each of which may be in
   the middle of a pass, with an fsync of its own in rare cases.
+
+## E-0297 · 2026-12-26 · Decision · Large values may fill the cache's free room
+
+Affects: R-LAT-1. Changes the limit on cached values of E-0172 and E-0175.
+
+Values could take at most an eighth of the block cache, and only from their
+second miss on, also while the rest of the cache was empty. A node whose data
+fitted in its cache therefore read most values from their files, forever.
+
+Now a value is cached at once while its shard has room. When the shard is full,
+values beyond their eighth go first, before any run block, so with data far
+beyond the cache nothing changes. A single value larger than that eighth
+(512 KiB with the default cache) is still never cached.
+
+Measured on a Mac with a RAM disk, one node, records of 1 KiB, the builds in turn:
+
+| Load | Before | After |
+|---|---|---|
+| W4 (100 records through an index), 100 k records, 256 MiB cache | 18.3-19.2 k/s, 366-380 µs of CPU | 27.3-27.7 k/s, 201-207 µs |
+| W4, 200 k records, 32 MiB cache | 12.0-12.6 k/s | the same |
+| W1 (point reads), 100 k records, 256 MiB cache | | 5-10% less CPU |
+
+E-0175 found no difference between ways to read large values because its data was
+beyond the caches. A cache has to be measured with data that fits it, too.
+
+**Tried in the same session and dropped,** as each gained about 2%:
+
+- **Gathering the log records of several ranges into one write.** With 12 ranges it
+  made a sixth of the log's writes (134 k to 21 k), for 2% more overwrites per
+  second on three nodes, and p99.9 was no better.
+- **Letting messages to another node wait one turn of the scheduler,** so that they
+  share a write to the socket, as answers to clients now do. It gave 2% under a
+  heavy load and cost 2% of the median under a light one: the replica
+  threads, which send them, do not run on that scheduler.
+- **The same for requests in the Rust client.** Point reads fell from 280-299 k/s to
+  251 k/s, though their p99 fell from 1.3 to 0.9 ms.

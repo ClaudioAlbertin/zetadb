@@ -329,14 +329,15 @@ pub struct Run {
 impl Run {
     /// The value of a blob pointer held by this run. A value the cache
     /// holds is served from it. Otherwise a point read reads the value
-    /// alone, and caches it on its second miss, in the values' share of
-    /// the cache, so values read once do not evict the run blocks every
-    /// read needs (E-0164, E-0172). A scan reads [`SCAN_SPAN`] bytes from
+    /// alone, and caches it at once while there is room, and otherwise on its
+    /// second miss, so that values read once do not evict others (E-0172). A
+    /// scan reads [`SCAN_SPAN`] bytes from
     /// the value on, in its direction, uncached: values next to each other
     /// in key order sit next to each other in their file, and `near`, the
     /// spans a scan read last from each file, serves the next ones without
-    /// even a cache lookup. Every value is checked against its pointer's
-    /// checksum as it is served, as a span has none of its own (E-0175).
+    /// even a cache lookup. A value is checked against its pointer's
+    /// checksum when it is read from the file alone, and each time a span
+    /// serves it, as a span has none of its own (E-0175).
     pub fn blob_value(&self, ptr: &[u8], near: &[BlobValue], read: BlobRead) -> Result<BlobValue> {
         let (num, len) = blob_target(ptr);
         let off = u64::from_le_bytes(ptr[8..16].try_into().expect("8 bytes"));
@@ -363,9 +364,10 @@ impl Run {
         }) {
             return checked(at(n.block.clone(), n.start));
         }
-        if let Some(v) = self.cache.get(num, off, true) {
-            return checked(at(v, off));
-        }
+        let room = match self.cache.value(num, off, len as usize) {
+            Ok(v) => return Ok(at(v, off)),
+            Err(room) => room,
+        };
         let b = self.blob_ref(num)?;
         let file = b.file.as_ref().expect("checked by blob_ref");
         if let BlobRead::Scan { reverse } = read {
@@ -402,7 +404,7 @@ impl Run {
             skip: 0,
             heads: Vec::new(),
         });
-        if self.cache.second_miss(num, off) {
+        if room || self.cache.second_miss(num, off) {
             self.cache.insert_value(num, off, block.clone());
         }
         Ok(at(block, off))
@@ -813,7 +815,7 @@ pub struct BlockCache {
     shards: Vec<Mutex<CacheShard>>,
     shard_bytes: usize,
     /// Values missed once, a bit per hash (a doorkeeper, as in TinyLFU):
-    /// a value is cached on its second miss. It is
+    /// in a full shard a value is cached on its second miss. It is
     /// cleared after as many misses as the values' share holds values, so
     /// it remembers only recent ones, and a value read twice in a while
     /// out of many more (uniform reads) is rarely admitted.
@@ -860,8 +862,9 @@ struct CacheShard {
     misses: u64,
 }
 
-/// The share of a shard that blob values may take: the rest stays for
-/// run blocks.
+/// The share of a shard that blob values keep when it is full. They may
+/// fill what room the run blocks leave, but every read needs the blocks, so
+/// values beyond this share are evicted before any block.
 const VALUE_SHARE: usize = 8;
 
 impl BlockCache {
@@ -946,49 +949,52 @@ impl BlockCache {
         }
         s.order.push_back((run, off));
         s.bytes += size;
-        while s.bytes > self.shard_bytes {
-            // Blocks first: values are held to their share already.
-            let (old, value) = match s.order.pop_front() {
-                Some(b) => (b, false),
-                None => (s.values.pop_front().expect("bytes > 0 means entries"), true),
-            };
-            let b = s.map.remove(&old).expect("order and map agree");
-            s.bytes -= b.bytes();
-            if value {
-                s.value_bytes -= b.bytes();
-            }
-        }
+        self.evict(&mut s);
     }
 
-    /// Cache a blob value in the values' share of its
-    /// shard ([`VALUE_SHARE`]), evicting the oldest values first.
+    /// The blob value at `off` of file `num`, `len` bytes long, or whether
+    /// caching it would evict nothing.
+    fn value(&self, num: u64, off: u64, len: usize) -> std::result::Result<Arc<Block>, bool> {
+        let mut s = self.shard(num, off);
+        if let Some(v) = s.map.get(&(num, off)).cloned() {
+            s.hits += 1;
+            return Ok(v);
+        }
+        s.misses += 1;
+        Err(s.bytes + len <= self.shard_bytes)
+    }
+
+    /// Cache a blob value.
     fn insert_value(&self, num: u64, off: u64, block: Arc<Block>) {
         let size = block.bytes();
-        let share = self.shard_bytes / VALUE_SHARE;
-        if size > share {
+        if size > self.shard_bytes / VALUE_SHARE {
             return;
         }
         let mut s = self.shard(num, off);
         if s.map.contains_key(&(num, off)) {
             return;
         }
-        while s.value_bytes + size > share {
-            let old = s.values.pop_front().expect("value bytes > 0 means values");
-            let b = s.map.remove(&old).expect("values and map agree");
-            s.value_bytes -= b.bytes();
-            s.bytes -= b.bytes();
-        }
         s.map.insert((num, off), block);
         s.values.push_back((num, off));
         s.value_bytes += size;
         s.bytes += size;
+        self.evict(&mut s);
+    }
+
+    /// Make a shard fit its size again: the oldest values go while they
+    /// take more than their share, then the oldest blocks.
+    fn evict(&self, s: &mut CacheShard) {
         while s.bytes > self.shard_bytes {
-            let old = s
-                .order
-                .pop_front()
-                .expect("bytes over the shard mean blocks");
-            let b = s.map.remove(&old).expect("order and map agree");
+            let value = s.value_bytes > self.shard_bytes / VALUE_SHARE;
+            let queue = if value { &mut s.values } else { &mut s.order };
+            // Invariant: a shard over its size holds more blocks than fit
+            // beside the values' share, or more values than that share.
+            let old = queue.pop_front().expect("something to evict");
+            let b = s.map.remove(&old).expect("the queues and the map agree");
             s.bytes -= b.bytes();
+            if value {
+                s.value_bytes -= b.bytes();
+            }
         }
     }
 }
@@ -1760,14 +1766,38 @@ mod tests {
             c.insert(1, off << 12, cached(4000));
         }
         assert!(c.get(1, 0, true).is_none() && c.get(1, 39 << 12, true).is_some());
-        // Values take at most their share, and blocks keep the rest.
+        // In a full cache values take at most their share, and blocks keep
+        // the rest.
+        let held = |c: &BlockCache| {
+            let s = c.shard(0, 0);
+            assert!(s.bytes <= c.shard_bytes);
+            assert_eq!(s.map.len(), s.order.len() + s.values.len());
+            (s.order.len(), s.values.len())
+        };
         for off in 0..40 {
             c.insert_value(2, off << 12, cached(1000));
         }
-        let s = c.shard(2, 0);
-        assert!(s.value_bytes <= c.shard_bytes / VALUE_SHARE && s.value_bytes > 0);
-        assert!(s.bytes <= c.shard_bytes);
-        drop(s);
+        let (blocks, values) = held(&c);
+        assert!(blocks * 4000 >= c.shard_bytes * 3 / 4);
+        // Beyond their share only in what the last block evicted left free.
+        assert!(values > 0 && values * 1000 <= c.shard_bytes / VALUE_SHARE + 4096);
+        assert!(c.value(2, 39 << 12, 1000).is_ok());
+        assert!(matches!(c.value(2, 0, 4096), Err(false)));
+        // While there is room they may fill it. The
+        // blocks that come later take it back, down to the values' share.
+        let c = BlockCache::new(64 << 10);
+        for off in 0..50 {
+            assert!(matches!(c.value(2, off << 12, 1000), Err(true)));
+            c.insert_value(2, off << 12, cached(1000));
+        }
+        assert_eq!(held(&c), (0, 50));
+        for off in 0..40 {
+            c.insert(1, off << 12, cached(4000));
+        }
+        let (blocks, values) = held(&c);
+        assert!(blocks * 4000 >= c.shard_bytes * 3 / 4);
+        assert!(values > 0 && values * 1000 <= c.shard_bytes / VALUE_SHARE);
+        assert!(c.get(2, 49 << 12, true).is_some() && c.get(2, 0, true).is_none());
         // A value is admitted on its second miss, not its first.
         assert!(!c.second_miss(3, 512));
         assert!(c.second_miss(3, 512));

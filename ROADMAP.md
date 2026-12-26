@@ -314,8 +314,8 @@ Still to do:
 
 - **Storage.** Decide the storage engine (Q-5) from what earlier stages
   measured. Large values already go to blob files (E-0102); point reads
-  of them read the value alone and cache it on its second miss, and
-  scans read a span per file (E-0164, E-0167, E-0172, E-0175); the rest
+  of them read the value alone and cache it, once the cache is full
+  only on its second miss (E-0297), and scans read a span per file (E-0164, E-0167, E-0172, E-0175); the rest
   of their read cost is T-043. Run blocks start on 4 KiB pages (E-0176),
   and run and blob files are read without the kernel's readahead
   (E-0177).
